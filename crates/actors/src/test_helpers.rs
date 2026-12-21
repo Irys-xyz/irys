@@ -23,50 +23,8 @@ pub(crate) fn replace_ingress_signature_with_old_rlp(
     signer: &irys_types::irys::IrysSigner,
     proof: &mut irys_types::IngressProof,
 ) {
-    use alloy_rlp::Encodable as _;
-    use irys_types::{DataRoot, H256, IngressRoot, IrysSignature};
-
-    #[derive(alloy_rlp::RlpEncodable)]
-    struct OldIngressSigningPayload {
-        tx_id: H256,
-        data_root: DataRoot,
-        data_size: u64,
-        chunk_start: u32,
-        chunk_end: u32,
-        ingress_root: IngressRoot,
-        chain_id: u64,
-        anchor: H256,
-    }
-
-    let tx_id = proof.tx_id;
-    let data_root = proof.data_root;
-    let data_size = proof.data_size;
-    let chunk_start = proof.chunk_start;
-    let chunk_end = proof.chunk_end;
-    let ingress_root = proof.ingress_root;
-    let chain_id = proof.chain_id;
-    let anchor = proof.anchor;
-    let mut payload = Vec::new();
-    OldIngressSigningPayload {
-        tx_id,
-        data_root,
-        data_size,
-        chunk_start,
-        chunk_end,
-        ingress_root,
-        chain_id,
-        anchor,
-    }
-    .encode(&mut payload);
-    let mut wrapped = Vec::new();
-    irys_types::encode_rlp_version(payload, 2, &mut wrapped);
-    let prehash = alloy_primitives::keccak256(&wrapped).0;
-    let signature: irys_types::Signature = signer
-        .signer
-        .sign_prehash_recoverable(&prehash)
-        .expect("old preimage signs")
-        .into();
-    proof.signature = IrysSignature::new(signature);
+    irys_types::ingress::resign_ingress_proof_with_legacy_rlp(signer, proof)
+        .expect("old preimage signs");
 }
 
 pub use test_helpers::build_test_service_senders;

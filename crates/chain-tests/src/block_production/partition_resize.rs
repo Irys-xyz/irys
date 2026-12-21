@@ -119,11 +119,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
         .start_and_wait_for_packing("RESIZE", 30)
         .await;
     node.mine_blocks(3).await?;
-    let parent = node
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot();
+    let parent = node.get_canonical_epoch_snapshot();
     let inventory = parent.all_active_partitions.clone();
     assert!(parent.partition_resize.is_none());
     assert_eq!(parent.partition_chunks(), 20);
@@ -131,11 +127,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     assert_eq!(previous.version(), 1);
     let activation = node.mine_block().await?;
     assert_eq!(activation.version(), 1);
-    let epoch = node
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot();
+    let epoch = node.get_canonical_epoch_snapshot();
     let state = epoch
         .partition_resize
         .expect("partition resize activates at height 4");
@@ -244,10 +236,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     })
     .await?;
     assert_eq!(
-        node.node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
+        node.get_canonical_epoch_snapshot()
             .partition_resize
             .unwrap()
             .preserved_id_floor,
@@ -256,10 +245,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     let restarted = node.stop().await.start().await;
     assert_eq!(
         restarted
-            .node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
+            .get_canonical_epoch_snapshot()
             .partition_resize
             .unwrap()
             .preserved_id_floor,
@@ -316,17 +302,8 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
         .await;
     peer.wait_until_height(after_restart.height, 30).await?;
     assert_eq!(
-        peer.node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
-            .partition_resize,
-        restarted
-            .node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
-            .partition_resize
+        peer.get_canonical_epoch_snapshot().partition_resize,
+        restarted.get_canonical_epoch_snapshot().partition_resize
     );
     peer.stop().await;
 
@@ -610,28 +587,16 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
     peer.wait_until_height(split_height, 30).await?;
     assert!(
         genesis
-            .node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
+            .get_canonical_epoch_snapshot()
             .partition_resize
             .is_none()
     );
-    let pre_e = assigned_packings(
-        &genesis
-            .node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot(),
-    );
+    let pre_e = assigned_packings(&genesis.get_canonical_epoch_snapshot());
     genesis.gossip_disable();
     peer.gossip_disable();
     genesis.mine_blocks(2).await?;
     let old = genesis
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot()
+        .get_canonical_epoch_snapshot()
         .partition_resize
         .unwrap();
     peer.mine_blocks(3).await?;
@@ -650,10 +615,7 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
             > genesis.get_max_difficulty_block().cumulative_diff
     );
     let replacement = peer
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot()
+        .get_canonical_epoch_snapshot()
         .partition_resize
         .unwrap();
     assert_ne!(old.activation_hash, replacement.activation_hash);
@@ -693,19 +655,10 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
     }
     reorg.await?;
     assert_eq!(
-        genesis
-            .node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
-            .partition_resize,
+        genesis.get_canonical_epoch_snapshot().partition_resize,
         Some(replacement)
     );
-    let settled = genesis
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot();
+    let settled = genesis.get_canonical_epoch_snapshot();
     let legacy = PartitionPacking::legacy(&settled.config.consensus);
     let fission = PartitionPacking::Sha256Matrix {
         iterations: fission_iterations,
@@ -753,10 +706,7 @@ async fn partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()
     let activation = node.mine_block().await?;
     assert_eq!(activation.height, 4);
     assert!(
-        node.node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
+        node.get_canonical_epoch_snapshot()
             .partition_resize
             .is_some()
     );
@@ -1008,11 +958,7 @@ async fn heavy_partition_resize_from_genesis_and_restart(
     if let Some(fixed) = activation_difficulty {
         assert_eq!(genesis.diff, fixed);
     }
-    let epoch = node
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot();
+    let epoch = node.get_canonical_epoch_snapshot();
     let state = epoch.partition_resize.expect("genesis is E");
     assert_eq!(state.activation_height, 0);
     assert_eq!(state.activation_hash, genesis.block_hash);
@@ -1052,11 +998,7 @@ async fn heavy_partition_resize_from_genesis_and_restart(
     );
 
     let restarted = node.stop().await.start().await;
-    let restarted_epoch = restarted
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot();
+    let restarted_epoch = restarted.get_canonical_epoch_snapshot();
     assert_eq!(restarted_epoch.partition_resize, Some(state));
     assert_same_partition_state(&epoch, &restarted_epoch);
     let after_restart = restarted.mine_block().await?;
@@ -1090,10 +1032,7 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines(
         assert_eq!(genesis_block.diff, fixed);
     }
     let genesis_resize = genesis
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot()
+        .get_canonical_epoch_snapshot()
         .partition_resize
         .expect("genesis is E");
     assert_eq!(genesis_resize.activation_height, 0);
@@ -1104,11 +1043,7 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines(
         assert_eq!(peer.get_block_by_height(0).await?.diff, fixed);
         assert_eq!(genesis.get_block_by_height(1).await?.diff, fixed);
     }
-    let epoch = peer
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot();
+    let epoch = peer.get_canonical_epoch_snapshot();
     assert_eq!(epoch.partition_resize, Some(genesis_resize));
     assert_eq!(epoch.partition_chunks(), 8);
 
@@ -1138,16 +1073,8 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines(
         genesis_block.block_hash
     );
     // Same tip, so the same epoch block: the peer replayed it to the same state.
-    let genesis_epoch = genesis
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot();
-    let peer_epoch = peer
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot();
+    let genesis_epoch = genesis.get_canonical_epoch_snapshot();
+    let peer_epoch = peer.get_canonical_epoch_snapshot();
     assert_eq!(
         peer_epoch.epoch_block.block_hash,
         genesis_epoch.epoch_block.block_hash

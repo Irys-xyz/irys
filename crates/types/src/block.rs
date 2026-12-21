@@ -2008,8 +2008,29 @@ mod tests {
         assert_eq!(canonical, buffer);
     }
 
-    fn sample_vdf_limiter_info() -> VDFLimiterInfo {
-        VDFLimiterInfo {
+    fn assert_rlp_round_trip<T>(data: &T)
+    where
+        T: alloy_rlp::Encodable + Decodable + PartialEq + std::fmt::Debug,
+    {
+        let mut buffer = vec![];
+        data.encode(&mut buffer);
+        let decoded = T::decode(&mut buffer.as_slice()).unwrap();
+        assert_eq!(*data, decoded);
+    }
+
+    fn assert_compact_round_trip<T>(data: &T)
+    where
+        T: Compact + PartialEq + std::fmt::Debug,
+    {
+        let mut buffer = vec![];
+        data.to_compact(&mut buffer);
+        let (decoded, ..) = T::from_compact(buffer.as_slice(), buffer.len());
+        assert_eq!(*data, decoded);
+    }
+
+    #[test]
+    fn test_vdf_limiter_info_round_trips() {
+        let data = VDFLimiterInfo {
             output: H256::random(),
             global_step_number: 42,
             seed: H256::random(),
@@ -2019,38 +2040,13 @@ mod tests {
             steps: H256List(vec![H256::random(), H256::random()]),
             vdf_difficulty: Some(123),
             next_vdf_difficulty: Some(321),
-        }
-    }
-
-    #[test]
-    fn test_vdf_limiter_info_rlp_round_trip() {
-        let data = sample_vdf_limiter_info();
-
-        // action
-        let mut buffer = vec![];
-        data.encode(&mut buffer);
-        let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
-
-        // Assert
-        assert_eq!(data, decoded);
-    }
-
-    #[test]
-    fn test_vdf_limiter_info_compact_round_trip() {
-        let data = sample_vdf_limiter_info();
-
-        // action
-        let mut buffer = vec![];
-        data.to_compact(&mut buffer);
-        let (decoded, ..) = VDFLimiterInfo::from_compact(buffer.as_slice(), buffer.len());
-
-        // Assert
-        assert_eq!(data, decoded);
+        };
+        assert_rlp_round_trip(&data);
+        assert_compact_round_trip(&data);
     }
 
     #[test]
     fn test_storage_transaction_ledger_rlp_round_trip() {
-        // setup
         let data = DataTransactionLedger {
             ledger_id: DataLedger::Submit.into(),
             tx_root: H256::random(),
@@ -2073,31 +2069,16 @@ mod tests {
             ]])),
             required_proof_count: None,
         };
-
-        // action
-        let mut buffer = vec![];
-        data.encode(&mut buffer);
-        let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
-
-        // Assert
-        assert_eq!(data, decoded);
+        assert_rlp_round_trip(&data);
     }
 
     #[test]
     fn test_system_transaction_ledger_rlp_round_trip() {
-        // setup
         let system = SystemTransactionLedger {
             ledger_id: SystemLedger::Commitment.into(),
             tx_ids: H256List(vec![H256::random(), H256::random()]),
         };
-
-        // action
-        let mut buffer = vec![];
-        system.encode(&mut buffer);
-        let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
-
-        // Assert
-        assert_eq!(system, decoded);
+        assert_rlp_round_trip(&system);
     }
 
     #[test]
@@ -2505,16 +2486,13 @@ mod tests {
     }
 
     #[test]
-    fn test_block_header_serialization() {
+    fn test_u64_max_json_serialization() {
         let header = IrysBlockHeaderV1 {
             height: u64::MAX,
             ..Default::default()
         };
         assert_eq!(assert_u64_max_json(&header, "height").height, u64::MAX);
-    }
 
-    #[test]
-    fn test_vdf_limiter_info_serialization() {
         let vdf_info = VDFLimiterInfo {
             global_step_number: u64::MAX,
             ..Default::default()
@@ -2523,10 +2501,7 @@ mod tests {
             assert_u64_max_json(&vdf_info, "globalStepNumber").global_step_number,
             u64::MAX
         );
-    }
 
-    #[test]
-    fn test_ledger_index_item_serialization() {
         let ledger_item = LedgerIndexItem {
             total_chunks: u64::MAX,
             ..Default::default()
@@ -2534,6 +2509,15 @@ mod tests {
         assert_eq!(
             assert_u64_max_json(&ledger_item, "total_chunks").total_chunks,
             u64::MAX
+        );
+
+        let ledger = DataTransactionLedger {
+            expires: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(
+            assert_u64_max_json(&ledger, "expires").expires,
+            Some(u64::MAX)
         );
     }
 
@@ -2697,84 +2681,54 @@ mod tests {
     }
 
     #[test]
-    fn test_data_transaction_ledger_expires_serialization() {
-        let ledger = DataTransactionLedger {
-            expires: Some(u64::MAX),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            assert_u64_max_json(&ledger, "expires").expires,
-            Some(u64::MAX)
-        );
-    }
-
-    #[test]
     fn test_order_transactions_rejects_extra_data_txs() {
-        // Header references one data tx
         let referenced_id = H256::random();
         let extra_id = H256::random();
-
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_ids: H256List(vec![referenced_id]),
-            ..Default::default()
-        }];
-        v1.system_ledgers = vec![];
-
-        // Body has the referenced tx plus an extra one not in the header
-        let mut referenced_tx = DataTransactionHeader::default();
-        referenced_tx.id = referenced_id;
-        let mut extra_tx = DataTransactionHeader::default();
-        extra_tx.id = extra_id;
-
-        let result =
-            SealedBlock::order_transactions(&header, vec![referenced_tx, extra_tx], vec![]);
-
-        assert!(
-            result.is_err(),
-            "Should reject body with extra data transactions not referenced by header"
+        let header = header_with_exact_ledgers(
+            vec![DataTransactionLedger {
+                ledger_id: DataLedger::Publish.into(),
+                tx_ids: H256List(vec![referenced_id]),
+                ..Default::default()
+            }],
+            vec![],
         );
-        let err_msg = result.unwrap_err().to_string();
+
+        let err = SealedBlock::order_transactions(
+            &header,
+            vec![data_tx_with_id(referenced_id), data_tx_with_id(extra_id)],
+            vec![],
+        )
+        .expect_err("Should reject body with extra data transactions not referenced by header");
         assert!(
-            err_msg.contains(&format!("{extra_id:?}")),
-            "Error should mention the extra tx id, got: {err_msg}"
+            err.to_string().contains(&format!("{extra_id:?}")),
+            "Error should mention the extra tx id, got: {err}"
         );
     }
 
     #[test]
     fn test_order_transactions_rejects_extra_commitment_txs() {
-        // Header references one commitment tx
         let referenced_id = H256::random();
         let extra_id = H256::random();
+        let header = header_with_exact_ledgers(
+            vec![],
+            vec![SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.into(),
+                tx_ids: H256List(vec![referenced_id]),
+            }],
+        );
 
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![];
-        v1.system_ledgers = vec![SystemTransactionLedger {
-            ledger_id: SystemLedger::Commitment.into(),
-            tx_ids: H256List(vec![referenced_id]),
-        }];
-
-        // Body has the referenced commitment tx plus an extra one
         let mut referenced_tx = CommitmentTransaction::default();
         referenced_tx.set_id(referenced_id);
         let mut extra_tx = CommitmentTransaction::default();
         extra_tx.set_id(extra_id);
 
-        let result =
-            SealedBlock::order_transactions(&header, vec![], vec![referenced_tx, extra_tx]);
-
+        let err = SealedBlock::order_transactions(&header, vec![], vec![referenced_tx, extra_tx])
+            .expect_err(
+                "Should reject body with extra commitment transactions not referenced by header",
+            );
         assert!(
-            result.is_err(),
-            "Should reject body with extra commitment transactions not referenced by header"
-        );
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains(&format!("{extra_id:?}")),
-            "Error should mention the extra commitment tx id, got: {err_msg}"
+            err.to_string().contains(&format!("{extra_id:?}")),
+            "Error should mention the extra commitment tx id, got: {err}"
         );
     }
 
@@ -2819,22 +2773,21 @@ mod tests {
     }
 
     fn header_with_ledgers(publish: Vec<H256>, submit: Vec<H256>) -> IrysBlockHeader {
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![
-            DataTransactionLedger {
-                ledger_id: DataLedger::Publish.into(),
-                tx_ids: H256List(publish),
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::Submit.into(),
-                tx_ids: H256List(submit),
-                ..Default::default()
-            },
-        ];
-        v1.system_ledgers = vec![];
-        header
+        header_with_exact_ledgers(
+            vec![
+                DataTransactionLedger {
+                    ledger_id: DataLedger::Publish.into(),
+                    tx_ids: H256List(publish),
+                    ..Default::default()
+                },
+                DataTransactionLedger {
+                    ledger_id: DataLedger::Submit.into(),
+                    tx_ids: H256List(submit),
+                    ..Default::default()
+                },
+            ],
+            vec![],
+        )
     }
 
     fn data_tx_with_id(id: H256) -> DataTransactionHeader {
@@ -2871,13 +2824,14 @@ mod tests {
 
     #[test]
     fn test_get_data_ledger_tx_ids_rejects_unknown_and_duplicate_ledger_ids() {
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_ids: H256List(vec![H256::random()]),
-            ..Default::default()
-        }];
+        let mut header = header_with_exact_ledgers(
+            vec![DataTransactionLedger {
+                ledger_id: DataLedger::Publish.into(),
+                tx_ids: H256List(vec![H256::random()]),
+                ..Default::default()
+            }],
+            vec![],
+        );
         let ids = header.get_data_ledger_tx_ids().expect("valid ledgers");
         assert_eq!(ids.len(), 1);
 
@@ -2920,79 +2874,48 @@ mod tests {
         );
     }
 
-    fn data_ledger(ledger: DataLedger, total_chunks: u64) -> DataTransactionLedger {
-        DataTransactionLedger {
+    fn four_data_ledgers() -> Vec<DataTransactionLedger> {
+        [
+            (DataLedger::Publish, 100),
+            (DataLedger::Submit, 200),
+            (DataLedger::OneYear, 300),
+            (DataLedger::ThirtyDay, 400),
+        ]
+        .into_iter()
+        .map(|(ledger, total_chunks)| DataTransactionLedger {
             ledger_id: ledger.into(),
             total_chunks,
             ..Default::default()
-        }
-    }
-
-    fn four_data_ledgers() -> Vec<DataTransactionLedger> {
-        vec![
-            data_ledger(DataLedger::Publish, 100),
-            data_ledger(DataLedger::Submit, 200),
-            data_ledger(DataLedger::OneYear, 300),
-            data_ledger(DataLedger::ThirtyDay, 400),
-        ]
-    }
-
-    fn two_data_ledgers() -> Vec<DataTransactionLedger> {
-        vec![
-            data_ledger(DataLedger::Publish, 0),
-            data_ledger(DataLedger::Submit, 0),
-        ]
-    }
-
-    fn index_item(ledger: DataLedger, total_chunks: u64, tx_root: H256) -> LedgerIndexItem {
-        LedgerIndexItem {
-            ledger,
-            total_chunks,
-            tx_root,
-        }
+        })
+        .collect()
     }
 
     fn four_index_items() -> Vec<LedgerIndexItem> {
-        vec![
-            index_item(DataLedger::Publish, 10, H256::random()),
-            index_item(DataLedger::Submit, 20, H256::random()),
-            index_item(DataLedger::OneYear, 30, H256::random()),
-            index_item(DataLedger::ThirtyDay, 40, H256::random()),
+        [
+            (DataLedger::Publish, 10),
+            (DataLedger::Submit, 20),
+            (DataLedger::OneYear, 30),
+            (DataLedger::ThirtyDay, 40),
         ]
-    }
-
-    fn two_index_items() -> Vec<LedgerIndexItem> {
-        vec![
-            index_item(DataLedger::Publish, 10, H256::zero()),
-            index_item(DataLedger::Submit, 20, H256::zero()),
-        ]
+        .into_iter()
+        .map(|(ledger, total_chunks)| LedgerIndexItem {
+            ledger,
+            total_chunks,
+            tx_root: H256::random(),
+        })
+        .collect()
     }
 
     #[test]
-    fn test_vec_data_transaction_ledger_index_non_contiguous_discriminants() {
-        let ledgers = four_data_ledgers();
+    fn test_vec_ledger_indexing_non_contiguous_discriminants() {
+        let mut ledgers = four_data_ledgers();
         assert_eq!(ledgers[DataLedger::Publish].total_chunks, 100);
         assert_eq!(ledgers[DataLedger::Submit].total_chunks, 200);
         assert_eq!(ledgers[DataLedger::OneYear].total_chunks, 300);
         assert_eq!(ledgers[DataLedger::ThirtyDay].total_chunks, 400);
-    }
-
-    #[test]
-    #[should_panic(expected = "No transaction ledger found")]
-    fn test_vec_data_transaction_ledger_index_missing_ledger_panics() {
-        let ledgers = two_data_ledgers();
-        let _ = &ledgers[DataLedger::OneYear];
-    }
-
-    #[test]
-    fn test_vec_data_transaction_ledger_index_mut_non_contiguous() {
-        let mut ledgers = four_data_ledgers();
         ledgers[DataLedger::OneYear].total_chunks = 999;
         assert_eq!(ledgers[DataLedger::OneYear].total_chunks, 999);
-    }
 
-    #[test]
-    fn test_vec_ledger_index_item_index_non_contiguous_discriminants() {
         let items = four_index_items();
         assert_eq!(items[DataLedger::Publish].total_chunks, 10);
         assert_eq!(items[DataLedger::Submit].total_chunks, 20);
@@ -3001,9 +2924,18 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "No transaction ledger found")]
+    fn test_vec_data_transaction_ledger_index_missing_ledger_panics() {
+        let mut ledgers = four_data_ledgers();
+        ledgers.truncate(2);
+        let _ = &ledgers[DataLedger::OneYear];
+    }
+
+    #[test]
     #[should_panic(expected = "No ledger index item found")]
     fn test_vec_ledger_index_item_missing_ledger_panics() {
-        let items = two_index_items();
+        let mut items = four_index_items();
+        items.truncate(2);
         let _ = &items[DataLedger::OneYear];
     }
 
@@ -3011,23 +2943,8 @@ mod tests {
     #[case(2_usize)]
     #[case(4_usize)]
     fn test_block_index_item_roundtrip(#[case] len: usize) {
-        let ledgers = [
-            DataLedger::Publish,
-            DataLedger::Submit,
-            DataLedger::OneYear,
-            DataLedger::ThirtyDay,
-        ]
-        .into_iter()
-        .take(len)
-        .enumerate()
-        .map(|(index, ledger)| {
-            index_item(
-                ledger,
-                100 * u64::try_from(index + 1).unwrap(),
-                H256::random(),
-            )
-        })
-        .collect();
+        let mut ledgers = four_index_items();
+        ledgers.truncate(len);
         let item = BlockIndexItem {
             block_hash: H256::random(),
             num_ledgers: u8::try_from(len).unwrap(),

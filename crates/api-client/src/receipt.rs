@@ -621,48 +621,27 @@ mod tests {
 
     #[test]
     fn missing_predecessor_ledger_entry_has_total_zero() {
-        let parent = BlockIndexItem {
-            block_hash: H256::repeat_byte(0x11),
-            num_ledgers: 1,
-            ledgers: vec![LedgerIndexItem {
-                total_chunks: 9,
-                tx_root: H256::repeat_byte(0x22),
-                ledger: DataLedger::Publish,
-            }],
-        };
-        let total = indexed_previous_total(
-            &parent,
-            H256::repeat_byte(0x11),
-            H256::repeat_byte(0x33),
-            DataLedger::Submit,
-        )
-        .expect("a parent index item with no Submit entry has total 0");
-        assert_eq!(total, 0);
-
-        let present = BlockIndexItem {
-            block_hash: H256::repeat_byte(0x11),
-            num_ledgers: 1,
-            ledgers: vec![LedgerIndexItem {
-                total_chunks: 17,
-                tx_root: H256::repeat_byte(0x22),
-                ledger: DataLedger::Submit,
-            }],
-        };
+        let parent_hash = H256::repeat_byte(0x11);
+        let child_hash = H256::repeat_byte(0x33);
+        let root = H256::repeat_byte(0x22);
+        let parent = index_ledger_item(parent_hash, DataLedger::Publish, root, 9);
         assert_eq!(
-            indexed_previous_total(
-                &present,
-                H256::repeat_byte(0x11),
-                H256::repeat_byte(0x33),
-                DataLedger::Submit,
-            )
-            .expect("present predecessor total"),
+            indexed_previous_total(&parent, parent_hash, child_hash, DataLedger::Submit)
+                .expect("a parent index item with no Submit entry has total 0"),
+            0
+        );
+
+        let present = index_ledger_item(parent_hash, DataLedger::Submit, root, 17);
+        assert_eq!(
+            indexed_previous_total(&present, parent_hash, child_hash, DataLedger::Submit)
+                .expect("present predecessor total"),
             17
         );
 
         let wrong_parent = indexed_previous_total(
             &parent,
             H256::repeat_byte(0x44),
-            H256::repeat_byte(0x33),
+            child_hash,
             DataLedger::Submit,
         );
         assert!(
@@ -800,38 +779,48 @@ mod tests {
         recorded.shutdown();
     }
 
-    fn one_leaf(
+    fn make_leaves(
         geometry: Geometry,
         ledger: DataLedger,
         prefix_size: u64,
-    ) -> (irys_types::TxReceipt, H256) {
-        let mut tx = irys_types::DataTransactionHeader::default();
-        tx.id = H256::repeat_byte(0x01);
-        tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x07));
-        tx.data_size = geometry.chunk_size();
-        tx.prefix_size = prefix_size;
-        tx.metadata_format = 1;
+        count: u8,
+    ) -> (Vec<irys_types::TxReceipt>, H256) {
+        let chunk = geometry.chunk_size();
+        let txs: Vec<_> = (0..count)
+            .map(|i| {
+                let mut tx = irys_types::DataTransactionHeader::default();
+                tx.id = H256::repeat_byte(0x01 + i);
+                tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x07 + i));
+                tx.data_size = chunk;
+                tx.prefix_size = prefix_size;
+                tx.metadata_format = 1;
+                tx
+            })
+            .collect();
         let ledger_id = u32::from(ledger);
-        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-            ledger_id,
-            std::slice::from_ref(&tx),
-            geometry.chunk_size(),
-        )
-        .expect("one-leaf tx root");
-        let receipt = irys_types::TxReceipt {
-            block_hash: H256::repeat_byte(0x44),
-            ledger_id,
-            tx_id: tx.id,
-            leaf_index: 0,
-            leaf_count: 1,
-            data_root: tx.data_root,
-            data_size: tx.data_size,
-            prefix_size: tx.prefix_size,
-            metadata_format: tx.metadata_format,
-            tx_path: irys_types::Base64(proofs[0].proof.clone()),
-            status: TxReceiptStatus::Pending,
-        };
-        (receipt, tx_root)
+        let (tx_root, proofs) =
+            irys_types::DataTransactionLedger::merklize_tx_root(ledger_id, &txs, chunk)
+                .expect("tx root");
+        let block_hash = H256::repeat_byte(0x44);
+        let receipts = txs
+            .iter()
+            .zip(&proofs)
+            .enumerate()
+            .map(|(index, (tx, proof))| irys_types::TxReceipt {
+                block_hash,
+                ledger_id,
+                tx_id: tx.id,
+                leaf_index: u32::try_from(index).unwrap(),
+                leaf_count: u32::from(count),
+                data_root: tx.data_root,
+                data_size: tx.data_size,
+                prefix_size: tx.prefix_size,
+                metadata_format: tx.metadata_format,
+                tx_path: irys_types::Base64(proof.proof.clone()),
+                status: TxReceiptStatus::Pending,
+            })
+            .collect();
+        (receipts, tx_root)
     }
 
     /// One indexed Submit inclusion. The anchor matches the receipt. Height is
@@ -845,7 +834,8 @@ mod tests {
         height: u64,
     ) -> (irys_types::TxReceipt, TrustedCanonicalBlock, Geometry) {
         let geometry = Geometry::MAINNET;
-        let (receipt, tx_root) = one_leaf(geometry, ledger, 32);
+        let (mut receipts, tx_root) = make_leaves(geometry, ledger, 32, 1);
+        let receipt = receipts.pop().unwrap();
         let canonical = TrustedCanonicalBlock::Indexed {
             height,
             anchor: irys_types::TxRootAnchor {
@@ -859,60 +849,6 @@ mod tests {
         (receipt, canonical, geometry)
     }
 
-    /// Two Submit leaves, so the path is longer than one 40-byte step. The
-    /// root is `merklize_tx_root`, the same builder the node uses.
-    fn two_submit_leaves() -> (
-        irys_types::TxReceipt,
-        irys_types::TxReceipt,
-        irys_types::TxRootAnchor,
-        Geometry,
-    ) {
-        let geometry = Geometry::MAINNET;
-        let chunk = geometry.chunk_size();
-        let mut first = irys_types::DataTransactionHeader::default();
-        first.id = H256::repeat_byte(0x01);
-        first.data_root = irys_types::DataRoot(H256::repeat_byte(0x07));
-        first.data_size = chunk;
-        first.prefix_size = 32;
-        first.metadata_format = 1;
-        let mut second = first.clone();
-        second.id = H256::repeat_byte(0x02);
-        second.data_root = irys_types::DataRoot(H256::repeat_byte(0x08));
-        let ledger_id = u32::from(DataLedger::Submit);
-        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-            ledger_id,
-            &[first.clone(), second.clone()],
-            chunk,
-        )
-        .expect("two-leaf tx root");
-        let block_hash = H256::repeat_byte(0x44);
-        let receipt = |tx: &irys_types::DataTransactionHeader, index: u32, proof: &[u8]| {
-            irys_types::TxReceipt {
-                block_hash,
-                ledger_id,
-                tx_id: tx.id,
-                leaf_index: index,
-                leaf_count: 2,
-                data_root: tx.data_root,
-                data_size: tx.data_size,
-                prefix_size: tx.prefix_size,
-                metadata_format: tx.metadata_format,
-                tx_path: irys_types::Base64(proof.to_vec()),
-                status: TxReceiptStatus::Pending,
-            }
-        };
-        let sibling = receipt(&first, 0, &proofs[0].proof);
-        let target = receipt(&second, 1, &proofs[1].proof);
-        let anchor = irys_types::TxRootAnchor {
-            block_hash,
-            ledger_id,
-            tx_root,
-            total_chunks: 2,
-            previous_total_chunks: 0,
-        };
-        (target, sibling, anchor, geometry)
-    }
-
     fn verify_class(error: ReceiptClientError) -> TxReceiptError {
         match error {
             ReceiptClientError::Verify(error) => error,
@@ -922,12 +858,21 @@ mod tests {
 
     #[tokio::test]
     async fn rewritten_two_leaf_receipt_fails_the_proof() {
-        let (target, sibling, anchor, geometry) = two_submit_leaves();
+        let geometry = Geometry::MAINNET;
+        let (receipts, tx_root) = make_leaves(geometry, DataLedger::Submit, 32, 2);
+        let [sibling, target] = receipts.try_into().unwrap();
         let path_len = target.tx_path.0.len();
         assert!(
             path_len > 40,
             "two leaves must leave a sibling byte, got {path_len}"
         );
+        let anchor = irys_types::TxRootAnchor {
+            block_hash: target.block_hash,
+            ledger_id: target.ledger_id,
+            tx_root,
+            total_chunks: 2,
+            previous_total_chunks: 0,
+        };
         let trust = scripted(
             &target,
             TrustedCanonicalBlock::Indexed { height: 8, anchor },
@@ -935,74 +880,71 @@ mod tests {
             Some(target.block_hash),
             TxReceiptStatus::Pending,
         );
-        let mut sibling_byte = target.clone();
-        sibling_byte.tx_path.0[40] ^= 0xff;
-        let mut incremented = target.clone();
-        let total = u64::from_be_bytes(incremented.tx_path.0[32..40].try_into().unwrap());
-        incremented.tx_path.0[32..40].copy_from_slice(&(total + 1).to_be_bytes());
-        let mut truncated = target.clone();
-        truncated.tx_path.0.pop();
-        let mut extended = target.clone();
-        extended.tx_path.0.push(0);
-        let mut other_ledger = target.clone();
-        other_ledger.ledger_id = DataLedger::Publish.get_id();
-        let mut flipped_root = target.clone();
-        flipped_root.data_root.0.0[0] ^= 0xff;
-
         let path =
             |error: NotedError| TxReceiptError::TransactionPath(NotedVerifyError::Noted(error));
-        let cases = [
+        let cases: [(fn(&mut irys_types::TxReceipt), Option<TxReceiptError>); 6] = [
             (
-                &sibling,
-                TxReceiptError::TxIdMismatch {
-                    expected: target.tx_id,
-                    actual: sibling.tx_id,
-                },
-            ),
-            (
-                &other_ledger,
-                TxReceiptError::LedgerIdMismatch {
+                |r| r.ledger_id = DataLedger::Publish.get_id(),
+                Some(TxReceiptError::LedgerIdMismatch {
                     receipt: DataLedger::Publish.get_id(),
                     anchor: DataLedger::Submit.get_id(),
-                },
+                }),
             ),
-            (&sibling_byte, path(NotedError::RootMismatch)),
-            (&incremented, path(NotedError::RootMismatch)),
             (
-                &truncated,
-                path(NotedError::InvalidProofLength {
+                |r| r.tx_path.0[40] ^= 0xff,
+                Some(path(NotedError::RootMismatch)),
+            ),
+            (
+                |r| {
+                    let total = u64::from_be_bytes(r.tx_path.0[32..40].try_into().unwrap());
+                    r.tx_path.0[32..40].copy_from_slice(&(total + 1).to_be_bytes());
+                },
+                Some(path(NotedError::RootMismatch)),
+            ),
+            (
+                |r| {
+                    r.tx_path.0.pop();
+                },
+                Some(path(NotedError::InvalidProofLength {
                     expected: path_len,
                     actual: path_len - 1,
-                }),
+                })),
             ),
             (
-                &extended,
-                path(NotedError::InvalidProofLength {
+                |r| r.tx_path.0.push(0),
+                Some(path(NotedError::InvalidProofLength {
                     expected: path_len,
                     actual: path_len + 1,
-                }),
+                })),
             ),
+            (|r| r.data_root.0.0[0] ^= 0xff, None),
         ];
-        for (body, expected) in cases {
-            let addr = serve_once(200, serde_json::to_vec(body).expect("receipt json"));
+        let mut payloads: Vec<(irys_types::TxReceipt, Option<TxReceiptError>)> = vec![(
+            sibling.clone(),
+            Some(TxReceiptError::TxIdMismatch {
+                expected: target.tx_id,
+                actual: sibling.tx_id,
+            }),
+        )];
+        for (mutate, expected) in cases {
+            let mut body = target.clone();
+            mutate(&mut body);
+            payloads.push((body, expected));
+        }
+        for (body, expected) in payloads {
+            let addr = serve_once(200, serde_json::to_vec(&body).expect("receipt json"));
             let got = IrysApiClient::default()
                 .fetch_verified_tx_receipt(addr, &trust, target.tx_id, DataLedger::Submit)
                 .await
                 .expect_err("rewritten receipt must fail");
-            assert_eq!(verify_class(got), expected);
+            match expected {
+                Some(expected) => assert_eq!(verify_class(got), expected),
+                None => assert!(matches!(
+                    verify_class(got),
+                    TxReceiptError::TransactionPath(NotedVerifyError::EntryMismatch { .. })
+                )),
+            }
         }
-        let addr = serve_once(
-            200,
-            serde_json::to_vec(&flipped_root).expect("receipt json"),
-        );
-        let got = IrysApiClient::default()
-            .fetch_verified_tx_receipt(addr, &trust, target.tx_id, DataLedger::Submit)
-            .await
-            .expect_err("flipped data root must fail");
-        assert!(matches!(
-            verify_class(got),
-            TxReceiptError::TransactionPath(NotedVerifyError::EntryMismatch { .. })
-        ));
     }
 
     /// Canonical view and the trusted node's own receipt, which can disagree.
@@ -1086,17 +1028,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorg_between_canonical_read_and_finality_is_not_final() {
-        // The production change that must fail this test: combining a canonical
-        // read of block A with a later finality read that no longer names A.
+    #[rstest]
+    #[case::reorg_between_reads(false, H256::repeat_byte(0x99))]
+    #[case::unseen_block(true, H256::zero())]
+    async fn non_canonical_trusted_block_is_rejected(
+        #[case] hide_canonical_block: bool,
+        #[case] trusted_receipt_hash: H256,
+    ) {
+        // Reorg between canonical read and finality read, or a block the
+        // trusted node has never seen, must both fail with BlockNotCanonical.
         let (receipt, canonical, geometry) = indexed_submit(8);
-        let trust = scripted(
+        let mut trust = scripted(
             &receipt,
             canonical,
             geometry,
-            Some(H256::repeat_byte(0x99)),
+            Some(if hide_canonical_block {
+                receipt.block_hash
+            } else {
+                trusted_receipt_hash
+            }),
             TxReceiptStatus::Final,
         );
+        if hide_canonical_block {
+            trust.block_hash = H256::repeat_byte(0x11);
+        }
         assert_block_not_canonical(&receipt, &trust).await;
     }
 
@@ -1134,14 +1089,33 @@ mod tests {
     }
 
     fn serve_index_chain(chain: &IndexChain) -> RecordedServer {
-        let child_header = chain_header_json(chain.height, chain.header_hash, chain.previous_hash);
-        let parent_header = chain_header_json(
+        let child_header = versioned_submit_header(
+            false,
+            chain.height,
+            chain.header_hash,
+            chain.previous_hash,
+            None,
+        );
+        let parent_header = versioned_submit_header(
+            false,
             chain.height.saturating_sub(1),
             chain.previous_hash,
             H256::repeat_byte(0x10),
+            None,
         );
-        let parent_item = chain_index_item(chain.previous_hash, chain.parent_total);
-        let child_item = chain_index_item(chain.index_child_hash, chain.child_total);
+        let root = H256::repeat_byte(0x22);
+        let parent_item = index_ledger_item(
+            chain.previous_hash,
+            DataLedger::Submit,
+            root,
+            chain.parent_total,
+        );
+        let child_item = index_ledger_item(
+            chain.index_child_hash,
+            DataLedger::Submit,
+            root,
+            chain.child_total,
+        );
         let height = chain.height;
         let header_hash = chain.header_hash.to_string();
         let previous_hash = chain.previous_hash.to_string();
@@ -1181,30 +1155,6 @@ mod tests {
             }
             (404, Vec::new())
         })
-    }
-
-    fn chain_header_json(height: u64, block_hash: H256, previous: H256) -> Vec<u8> {
-        let mut header = IrysBlockHeader::new_mock_header();
-        header.height = height;
-        header.block_hash = block_hash;
-        header.previous_block_hash = previous;
-        serde_json::to_vec(&CombinedBlockHeader {
-            irys: header,
-            execution: Default::default(),
-        })
-        .expect("header json")
-    }
-
-    fn chain_index_item(block_hash: H256, total_chunks: u64) -> BlockIndexItem {
-        BlockIndexItem {
-            block_hash,
-            num_ledgers: 1,
-            ledgers: vec![LedgerIndexItem {
-                total_chunks,
-                tx_root: H256::repeat_byte(0x22),
-                ledger: DataLedger::Submit,
-            }],
-        }
     }
 
     fn query_usize(target: &str, key: &str) -> Option<usize> {
@@ -1371,24 +1321,36 @@ mod tests {
         }
     }
 
+    async fn query_canonical(
+        hash: H256,
+        respond: impl Fn(&str) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> (
+        Result<Option<TrustedCanonicalBlock>, ReceiptClientError>,
+        Vec<String>,
+    ) {
+        let recorded = serve_recorded(respond);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), recorded.addr());
+        let got = trust.canonical_block(hash, DataLedger::Submit).await;
+        let paths = recorded.paths();
+        recorded.shutdown();
+        (got, paths)
+    }
+
     #[tokio::test]
     async fn known_hash_with_missing_height_is_missing_data() {
         // The hash route has the block. The height route does not, during a
         // migration lag. That is a gap, not proof the block left the chain.
         let hash = H256::repeat_byte(0x44);
-        let header = versioned_submit_header(false, 7, hash, H256::repeat_byte(0x11), 1);
+        let header = versioned_submit_header(false, 7, hash, H256::repeat_byte(0x11), Some(1));
         let hash_path = hash.to_string();
-        let recorded = serve_recorded(move |target| {
+        let (got, _) = query_canonical(hash, move |target| {
             if target.contains(&hash_path) && !target.contains("/full") {
                 (200, header.clone())
             } else {
                 (404, Vec::new())
             }
-        });
-        let addr = recorded.addr();
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust.canonical_block(hash, DataLedger::Submit).await;
-        recorded.shutdown();
+        })
+        .await;
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "a height gap is not an absent block: {got:?}"
@@ -1399,10 +1361,12 @@ mod tests {
     async fn height_route_naming_another_block_stays_not_canonical() {
         let asked = H256::repeat_byte(0x44);
         let other = H256::repeat_byte(0x55);
-        let asked_header = versioned_submit_header(false, 5, asked, H256::repeat_byte(0x11), 1);
-        let other_header = versioned_submit_header(false, 5, other, H256::repeat_byte(0x11), 1);
+        let asked_header =
+            versioned_submit_header(false, 5, asked, H256::repeat_byte(0x11), Some(1));
+        let other_header =
+            versioned_submit_header(false, 5, other, H256::repeat_byte(0x11), Some(1));
         let asked_path = asked.to_string();
-        let recorded = serve_recorded(move |target| {
+        let (got, paths) = query_canonical(asked, move |target| {
             if target.contains("/full") || target.contains(&asked_path) {
                 (200, asked_header.clone())
             } else if target.contains("/block/5") {
@@ -1410,12 +1374,8 @@ mod tests {
             } else {
                 (404, Vec::new())
             }
-        });
-        let addr = recorded.addr();
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust.canonical_block(asked, DataLedger::Submit).await;
-        let paths = recorded.paths();
-        recorded.shutdown();
+        })
+        .await;
         assert!(
             matches!(got, Ok(None)),
             "a different hash at that height is not canonical: {got:?} paths {paths:?}"
@@ -1430,11 +1390,12 @@ mod tests {
     async fn live_parent_missing_at_its_height_is_read_by_hash() {
         let child = H256::repeat_byte(0x44);
         let parent = H256::repeat_byte(0x11);
-        let child_header = versioned_submit_header(false, 5, child, parent, 10);
-        let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
+        let child_header = versioned_submit_header(false, 5, child, parent, Some(10));
+        let parent_header =
+            versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), Some(9));
         let child_path = child.to_string();
         let parent_path = parent.to_string();
-        let recorded = serve_recorded(move |target| {
+        let (got, _) = query_canonical(child, move |target| {
             if target.contains("block-index") {
                 (200, b"[]".to_vec())
             } else if target.contains("/block/4") {
@@ -1446,15 +1407,9 @@ mod tests {
             } else {
                 (404, Vec::new())
             }
-        });
-        let addr = recorded.addr();
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust
-            .canonical_block(child, DataLedger::Submit)
-            .await
-            .expect("parent is available by hash");
-        recorded.shutdown();
-        match got {
+        })
+        .await;
+        match got.expect("parent is available by hash") {
             Some(TrustedCanonicalBlock::Live {
                 header,
                 previous_total_chunks,
@@ -1469,37 +1424,10 @@ mod tests {
 
     #[tokio::test]
     async fn empty_trusted_block_body_is_missing_data() {
-        let hash = H256::repeat_byte(0x44);
-        let recorded = serve_recorded(|_| (200, b" \n".to_vec()));
-        let addr = recorded.addr();
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust.canonical_block(hash, DataLedger::Submit).await;
-        recorded.shutdown();
+        let (got, _) = query_canonical(H256::repeat_byte(0x44), |_| (200, b" \n".to_vec())).await;
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "an empty block body is not an absent block: {got:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn empty_receipt_body_is_fetch_not_not_found() {
-        let (receipt, canonical, geometry) = indexed_submit(3);
-        let trust = scripted(
-            &receipt,
-            canonical,
-            geometry,
-            Some(receipt.block_hash),
-            TxReceiptStatus::Pending,
-        );
-        let recorded = serve_recorded(|_| (200, b" \n".to_vec()));
-        let addr = recorded.addr();
-        let got = IrysApiClient::default()
-            .fetch_verified_tx_receipt(addr, &trust, receipt.tx_id, DataLedger::Submit)
-            .await;
-        recorded.shutdown();
-        assert!(
-            matches!(got, Err(ReceiptClientError::Fetch(_))),
-            "an empty receipt body is not NotFound: {got:?}"
         );
     }
 
@@ -1512,11 +1440,12 @@ mod tests {
         // not be read as an empty index page. The live header is available.
         let child = H256::repeat_byte(0x44);
         let parent = H256::repeat_byte(0x11);
-        let child_header = versioned_submit_header(false, 5, child, parent, 10);
-        let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
+        let child_header = versioned_submit_header(false, 5, child, parent, Some(10));
+        let parent_header =
+            versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), Some(9));
         let child_path = child.to_string();
         let index_body = body.to_vec();
-        let recorded = serve_recorded(move |target| {
+        let (got, _) = query_canonical(child, move |target| {
             if target.contains("block-index") {
                 (status, index_body.clone())
             } else if target.contains("/block/4") {
@@ -1526,11 +1455,8 @@ mod tests {
             } else {
                 (404, Vec::new())
             }
-        });
-        let addr = recorded.addr();
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust.canonical_block(child, DataLedger::Submit).await;
-        recorded.shutdown();
+        })
+        .await;
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "block-index status {status} is missing data: {got:?}"
@@ -1610,6 +1536,7 @@ mod tests {
     #[case::not_found(404, &b"no such tx"[..], TransportClass::NotFound)]
     #[case::server_error(500, &b"db down"[..], TransportClass::Fetch)]
     #[case::bad_json(200, &b"{"[..], TransportClass::Fetch)]
+    #[case::blank_body(200, &b" \n"[..], TransportClass::Fetch)]
     async fn receipt_transport_error_does_not_ask_the_trusted_node(
         #[case] status: u16,
         #[case] body: &'static [u8],
@@ -1647,22 +1574,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn block_the_trusted_node_has_not_seen_is_not_canonical() {
-        // The server has a receipt. The trusted node has no header for that
-        // block. That is not a verified receipt.
-        let (receipt, canonical, geometry) = indexed_submit(8);
-        let mut trust = scripted(
-            &receipt,
-            canonical,
-            geometry,
-            Some(receipt.block_hash),
-            TxReceiptStatus::Final,
-        );
-        trust.block_hash = H256::repeat_byte(0x11);
-        assert_block_not_canonical(&receipt, &trust).await;
-    }
-
-    #[tokio::test]
     async fn publish_receipt_verifies_against_a_publish_anchor() {
         // Break: ignoring the requested ledger and checking a Publish receipt
         // as Submit.
@@ -1690,18 +1601,20 @@ mod tests {
         height: u64,
         block_hash: H256,
         previous: H256,
-        submit_total: u64,
+        submit_total: Option<u64>,
     ) -> Vec<u8> {
         let mut header = IrysBlockHeader::new_mock_header();
         header.height = height;
         header.block_hash = block_hash;
         header.previous_block_hash = previous;
-        let submit = header
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("mock header has a Submit ledger");
-        submit.total_chunks = submit_total;
+        if let Some(total) = submit_total {
+            let submit = header
+                .data_ledgers
+                .iter_mut()
+                .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+                .expect("mock header has a Submit ledger");
+            submit.total_chunks = total;
+        }
         if version2 {
             let IrysBlockHeader::V1(inner) = header else {
                 panic!("mock header is version 1");
@@ -1721,10 +1634,11 @@ mod tests {
         // is enough. A /full miss must not fail the live path.
         let child = H256::repeat_byte(0x44);
         let parent = H256::repeat_byte(0x11);
-        let child_header = versioned_submit_header(true, 5, child, parent, 10);
-        let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
+        let child_header = versioned_submit_header(true, 5, child, parent, Some(10));
+        let parent_header =
+            versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), Some(9));
         let child_path = child.to_string();
-        let recorded = serve_recorded(move |target| {
+        let (got, paths) = query_canonical(child, move |target| {
             if target.contains("block-index") {
                 (200, b"[]".to_vec())
             } else if target.contains("/full") {
@@ -1736,12 +1650,8 @@ mod tests {
             } else {
                 (404, Vec::new())
             }
-        });
-        let addr = recorded.addr();
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust.canonical_block(child, DataLedger::Submit).await;
-        let paths = recorded.paths();
-        recorded.shutdown();
+        })
+        .await;
         match got {
             Ok(Some(TrustedCanonicalBlock::Live {
                 header,
@@ -1769,11 +1679,12 @@ mod tests {
         let child = H256::repeat_byte(0x44);
         let parent = H256::repeat_byte(0x11);
         let other_parent = H256::repeat_byte(0x22);
-        let plain = versioned_submit_header(false, 5, child, parent, 10);
-        let full = versioned_submit_header(false, 5, child, other_parent, 10);
-        let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
+        let plain = versioned_submit_header(false, 5, child, parent, Some(10));
+        let full = versioned_submit_header(false, 5, child, other_parent, Some(10));
+        let parent_header =
+            versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), Some(9));
         let child_path = child.to_string();
-        let recorded = serve_recorded(move |target| {
+        let (got, _) = query_canonical(child, move |target| {
             if target.contains("block-index") {
                 (200, b"[]".to_vec())
             } else if target.contains("/full") {
@@ -1785,11 +1696,8 @@ mod tests {
             } else {
                 (404, Vec::new())
             }
-        });
-        let addr = recorded.addr();
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust.canonical_block(child, DataLedger::Submit).await;
-        recorded.shutdown();
+        })
+        .await;
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "a full header with a different parent is missing data: {got:?}"
@@ -1803,11 +1711,13 @@ mod tests {
         let (receipt, _, _) = indexed_submit(8);
         let block_hash = receipt.block_hash;
         let previous = H256::repeat_byte(0x11);
-        let child_header = chain_header_json(8, block_hash, previous);
-        let parent_header = chain_header_json(7, previous, H256::repeat_byte(0x10));
+        let child_header = versioned_submit_header(false, 8, block_hash, previous, None);
+        let parent_header =
+            versioned_submit_header(false, 7, previous, H256::repeat_byte(0x10), None);
+        let root = H256::repeat_byte(0x22);
         let index = serde_json::to_vec(&vec![
-            chain_index_item(previous, 0),
-            chain_index_item(block_hash, 1),
+            index_ledger_item(previous, DataLedger::Submit, root, 0),
+            index_ledger_item(block_hash, DataLedger::Submit, root, 1),
         ])
         .expect("index json");
         let config = serde_json::to_vec(&Canonical(ConsensusConfig::testing())).expect("config");
@@ -1874,13 +1784,12 @@ mod tests {
 
     /// One chunk proved with the testing geometry. The HTTP trust serves that
     /// same geometry, so a height check cannot fail before finality.
-    /// One chunk proved with the testing geometry. The HTTP trust serves that
-    /// same geometry, so a height check cannot fail before finality.
     fn proved_receipt(ledger: DataLedger) -> (irys_types::TxReceipt, H256) {
         let geometry = ConsensusConfig::testing()
             .data_tree_geometry()
             .expect("testing geometry");
-        one_leaf(geometry, ledger, 0)
+        let (mut receipts, tx_root) = make_leaves(geometry, ledger, 0, 1);
+        (receipts.pop().unwrap(), tx_root)
     }
 
     fn index_ledger_item(
@@ -1948,7 +1857,8 @@ mod tests {
             trusted_receipt.status = TxReceiptStatus::Final;
         }
         let previous = H256::repeat_byte(0x11);
-        let child_header = chain_header_json(HEIGHT, receipt.block_hash, previous);
+        let child_header =
+            versioned_submit_header(false, HEIGHT, receipt.block_hash, previous, None);
         let page = serde_json::to_vec(&vec![
             index_ledger_item(previous, ledger, H256::repeat_byte(0x22), 0),
             index_ledger_item(receipt.block_hash, ledger, tx_root, 1),
@@ -2033,59 +1943,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leading_index_tip_does_not_finalize_a_pending_receipt() {
-        // Break: deriving finalized height 12 from tip 15 and reporting Final.
-        let fetch = fetch_against_index_tip(DataLedger::Submit, false, TrustedReply::Pending).await;
-        let got = fetch.got.expect("valid proof against the index");
-        assert_eq!(got.status(), TxReceiptStatus::Pending);
-        assert_one_config_and_no_info(&fetch.paths);
-        assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "submit");
-    }
-
-    #[tokio::test]
-    async fn receding_index_tip_does_not_finalize_a_pending_receipt() {
-        // Break: a second info or config read that derives a lower height and
-        // then reports Final, or that hides the trusted pending receipt.
-        let fetch = fetch_against_index_tip(DataLedger::Submit, true, TrustedReply::Pending).await;
-        let got = fetch.got.expect("valid proof against the index");
-        assert_eq!(got.status(), TxReceiptStatus::Pending);
-        assert_one_config_and_no_info(&fetch.paths);
-        assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "submit");
-    }
-
-    #[tokio::test]
-    async fn receding_index_tip_does_not_hide_a_final_receipt() {
-        // The old formula can move down. A trusted receipt that is already
-        // final for this block must stay final.
-        let fetch = fetch_against_index_tip(DataLedger::Submit, true, TrustedReply::Final).await;
-        let got = fetch.got.expect("the block is still canonical");
-        assert_eq!(got.status(), TxReceiptStatus::Final);
-    }
-
-    #[tokio::test]
-    async fn trusted_publish_404_after_a_valid_proof_stays_pending() {
-        // Break: treating a missing trusted receipt as MissingTrustedData, or
-        // asking for the Submit receipt.
-        let fetch =
-            fetch_against_index_tip(DataLedger::Publish, false, TrustedReply::Missing).await;
-        let got = fetch.got.expect("a missing trusted receipt stays pending");
-        assert_eq!(got.status(), TxReceiptStatus::Pending);
-        // Break: the serving node is asked for Submit while the caller asked
-        // for Publish. The fixture returns the same body for either URL.
-        assert_trusted_receipt_url(&fetch.serving_paths, fetch.tx_id, "publish");
-        assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "publish");
-    }
-
-    #[tokio::test]
-    async fn trusted_publish_500_after_a_valid_proof_is_missing_data() {
-        // Break: mapping a trusted 500 to Pending, Fetch, or NotFound.
-        let fetch = fetch_against_index_tip(DataLedger::Publish, false, TrustedReply::Failed).await;
-        assert!(
-            matches!(fetch.got, Err(ReceiptClientError::MissingTrustedData(_))),
-            "trusted 500 is missing data: {:?}",
-            fetch.got
-        );
-        assert_trusted_receipt_url(&fetch.serving_paths, fetch.tx_id, "publish");
-        assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "publish");
+    #[rstest]
+    #[case::leading_pending(
+        DataLedger::Submit,
+        false,
+        TrustedReply::Pending,
+        Some(TxReceiptStatus::Pending),
+        true
+    )]
+    #[case::receding_pending(
+        DataLedger::Submit,
+        true,
+        TrustedReply::Pending,
+        Some(TxReceiptStatus::Pending),
+        true
+    )]
+    #[case::receding_final(
+        DataLedger::Submit,
+        true,
+        TrustedReply::Final,
+        Some(TxReceiptStatus::Final),
+        false
+    )]
+    #[case::publish_404(
+        DataLedger::Publish,
+        false,
+        TrustedReply::Missing,
+        Some(TxReceiptStatus::Pending),
+        false
+    )]
+    #[case::publish_500(DataLedger::Publish, false, TrustedReply::Failed, None, false)]
+    async fn index_tip_and_trusted_receipt_status(
+        #[case] ledger: DataLedger,
+        #[case] recede: bool,
+        #[case] reply: TrustedReply,
+        #[case] expected_status: Option<TxReceiptStatus>,
+        #[case] check_no_info: bool,
+    ) {
+        let fetch = fetch_against_index_tip(ledger, recede, reply).await;
+        let ledger_str = if ledger == DataLedger::Publish {
+            "publish"
+        } else {
+            "submit"
+        };
+        match expected_status {
+            Some(status) => assert_eq!(fetch.got.expect("valid proof").status(), status),
+            None => assert!(matches!(
+                fetch.got,
+                Err(ReceiptClientError::MissingTrustedData(_))
+            )),
+        }
+        if check_no_info {
+            assert_one_config_and_no_info(&fetch.paths);
+        }
+        if ledger == DataLedger::Publish {
+            assert_trusted_receipt_url(&fetch.serving_paths, fetch.tx_id, ledger_str);
+        }
+        if expected_status != Some(TxReceiptStatus::Final) {
+            assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, ledger_str);
+        }
     }
 }

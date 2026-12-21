@@ -109,53 +109,49 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     peer.wait_for_block_in_index(publish_block.height, false, WAIT_SECONDS)
         .await?;
 
-    let submit = client
-        .get_tx_receipt(genesis.get_peer_addr(), tx.header.id, DataLedger::Submit)
-        .await?
-        .ok_or_else(|| eyre::eyre!("Submit receipt is missing"))?;
-    let publish = client
-        .get_tx_receipt(genesis.get_peer_addr(), tx.header.id, DataLedger::Publish)
-        .await?
-        .ok_or_else(|| eyre::eyre!("Publish receipt is missing"))?;
-    let submit_header = client
-        .get_block_by_hash(peer.get_peer_addr(), submit.block_hash, true)
-        .await?
-        .ok_or_else(|| eyre::eyre!("peer has no Submit block header"))?
-        .irys;
-    let publish_header = client
-        .get_block_by_hash(peer.get_peer_addr(), publish.block_hash, true)
-        .await?
-        .ok_or_else(|| eyre::eyre!("peer has no Publish block header"))?
-        .irys;
+    let expected_chunks = tx.header.data_size.div_ceil(geometry.chunk_size());
+    let mut verified_ledgers = Vec::new();
+    for ledger in [DataLedger::Submit, DataLedger::Publish] {
+        let receipt = client
+            .get_tx_receipt(genesis.get_peer_addr(), tx.header.id, ledger)
+            .await?
+            .ok_or_else(|| eyre::eyre!("{ledger:?} receipt is missing"))?;
+        let header = client
+            .get_block_by_hash(peer.get_peer_addr(), receipt.block_hash, true)
+            .await?
+            .ok_or_else(|| eyre::eyre!("peer has no {ledger:?} block header"))?
+            .irys;
+        let anchor = anchor_from_block_index(&peer, &header, ledger)?;
+        let verified = verify_tx_receipt(
+            tx.header.id,
+            ledger,
+            &receipt,
+            &header,
+            anchor.previous_total_chunks,
+            &geometry,
+        )?;
+        assert_eq!(
+            verify_tx_receipt_against_anchor(tx.header.id, &receipt, &anchor, &geometry)?,
+            verified
+        );
+        assert_eq!(verified.data_root(), tx.header.data_root);
+        assert_eq!(verified.prefix_size(), 32);
+        assert_eq!(verified.block_chunk_range(), 0..expected_chunks);
+        assert_eq!(verified.ledger_chunk_offset(), anchor.previous_total_chunks);
+        let path = receipt.tx_path.as_ref();
+        assert_eq!(path.len(), 40);
+        assert_eq!(
+            u64::from_be_bytes(path[32..40].try_into()?),
+            expected_chunks
+        );
+        verified_ledgers.push((receipt, header, anchor));
+    }
 
-    let submit_anchor = anchor_from_block_index(&peer, &submit_header, DataLedger::Submit)?;
-    let publish_anchor = anchor_from_block_index(&peer, &publish_header, DataLedger::Publish)?;
-    let submit_verified = verify_tx_receipt(
-        tx.header.id,
-        DataLedger::Submit,
-        &submit,
-        &submit_header,
-        submit_anchor.previous_total_chunks,
-        &geometry,
-    )?;
-    let publish_verified = verify_tx_receipt(
-        tx.header.id,
-        DataLedger::Publish,
-        &publish,
-        &publish_header,
-        publish_anchor.previous_total_chunks,
-        &geometry,
-    )?;
-    assert_eq!(
-        verify_tx_receipt_against_anchor(tx.header.id, &submit, &submit_anchor, &geometry)?,
-        submit_verified
-    );
-    assert_eq!(
-        verify_tx_receipt_against_anchor(tx.header.id, &publish, &publish_anchor, &geometry)?,
-        publish_verified
-    );
+    let [
+        (submit, submit_header, submit_anchor),
+        (publish, _publish_header, publish_anchor),
+    ] = verified_ledgers.try_into().expect("two ledgers");
     // Mainnet's chunk is larger, so the opened width is not the entry width.
-    let testing_chunks = tx.header.data_size.div_ceil(geometry.chunk_size());
     let mainnet_chunks = tx.header.data_size.div_ceil(Geometry::MAINNET.chunk_size());
     let wrong_width = |result: Result<_, TxReceiptError>| {
         assert!(
@@ -167,7 +163,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
                         actual,
                         ..
                     }
-                )) if expected == mainnet_chunks && actual == testing_chunks
+                )) if expected == mainnet_chunks && actual == expected_chunks
             ),
             "{result:?}"
         );
@@ -186,39 +182,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         &publish_anchor,
         &Geometry::MAINNET,
     ));
-    assert_eq!(submit_verified.data_root(), tx.header.data_root);
-    assert_eq!(publish_verified.data_root(), tx.header.data_root);
-    assert_eq!(submit_verified.prefix_size(), 32);
-    assert_eq!(publish_verified.prefix_size(), 32);
-    let expected_block_range = 0..tx.header.data_size.div_ceil(geometry.chunk_size());
-    assert_eq!(submit_verified.block_chunk_range(), expected_block_range);
-    assert_eq!(
-        publish_verified.block_chunk_range(),
-        submit_verified.block_chunk_range()
-    );
-    assert_eq!(
-        submit_verified.ledger_chunk_offset(),
-        submit_anchor.previous_total_chunks
-    );
-    assert_eq!(
-        publish_verified.ledger_chunk_offset(),
-        publish_anchor.previous_total_chunks
-    );
-    let submit_path = submit.tx_path.as_ref();
-    let publish_path = publish.tx_path.as_ref();
     // A one-leaf noted proof contains the entry hash, so the ledgers differ.
-    assert_ne!(submit_path, publish_path);
-    assert_eq!(submit_path.len(), 40);
-    assert_eq!(publish_path.len(), 40);
-    let chunk_count = tx.header.data_size.div_ceil(geometry.chunk_size());
-    assert_eq!(
-        u64::from_be_bytes(submit_path[32..40].try_into()?),
-        chunk_count
-    );
-    assert_eq!(
-        u64::from_be_bytes(publish_path[32..40].try_into()?),
-        chunk_count
-    );
+    assert_ne!(submit.tx_path.as_ref(), publish.tx_path.as_ref());
     assert_ne!(
         submit_anchor.tx_root, publish_anchor.tx_root,
         "the ledger ID changes the entry hash, the noted leaf, and the root"

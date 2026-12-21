@@ -107,136 +107,45 @@ impl PrevalidationTestContext {
         .map(|_| ())
     }
 
-    fn reseal_header(&self, mut header: IrysBlockHeader) -> Result<Arc<SealedBlock>> {
+    fn reseal_header(&self, header: IrysBlockHeader) -> Result<SealedBlock> {
+        self.reseal_with_body(header, self.block.to_block_body())
+    }
+
+    fn reseal_with_body(
+        &self,
+        mut header: IrysBlockHeader,
+        mut body: irys_types::BlockBody,
+    ) -> Result<SealedBlock> {
         self.config.signer().sign_block_header(&mut header)?;
-        let mut body = self.block.to_block_body();
         body.block_hash = header.block_hash;
-        Ok(Arc::new(SealedBlock::new(header, body)?))
+        SealedBlock::new(header, body)
+    }
+
+    fn reseal_single_submit_tx(
+        &self,
+        tx: DataTransactionHeader,
+        compute_root: bool,
+    ) -> Result<SealedBlock> {
+        let mut header = (**self.block.header()).clone();
+        let ledger = &mut header.data_ledgers[DataLedger::Submit];
+        ledger.tx_ids = H256List(vec![tx.id()]);
+        ledger.tx_root = if compute_root {
+            DataTransactionLedger::compute_tx_root(
+                DataLedger::Submit.get_id(),
+                std::slice::from_ref(&tx),
+                self.config.consensus_config().chunk_size,
+            )?
+        } else {
+            H256::zero()
+        };
+        let mut body = self.block.to_block_body();
+        body.data_transactions = vec![tx];
+        self.reseal_with_body(header, body)
     }
 
     async fn stop(self) {
         self.node.stop().await;
     }
-}
-
-#[test_log::test(tokio::test)]
-async fn canonical_header_rules_reject_through_prevalidation() -> Result<()> {
-    let ctx = PrevalidationTestContext::new().await?;
-
-    let mut header = (**ctx.block.header()).clone();
-    header.data_ledgers[DataLedger::Submit].proofs = Some(IngressProofsList(vec![]));
-    let block = ctx.reseal_header(header)?;
-    assert_eq!(
-        ctx.prevalidate(&block).await,
-        Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
-            ledger_id: DataLedger::Submit.into(),
-        })
-    );
-
-    let mut header = (**ctx.block.header()).clone();
-    header.vdf_limiter_info.vdf_difficulty = Some(0);
-    header.vdf_limiter_info.next_vdf_difficulty = Some(7);
-    let block = ctx.reseal_header(header)?;
-    assert_eq!(
-        ctx.prevalidate(&block).await,
-        Err(PreValidationError::VDFCheckpointsInvalid(
-            "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
-        ))
-    );
-
-    let mut header = (**ctx.block.header()).clone();
-    header.data_ledgers[DataLedger::Publish].expires = Some(0);
-    let block = ctx.reseal_header(header)?;
-    assert_eq!(
-        ctx.prevalidate(&block).await,
-        Err(PreValidationError::TermLedgerExpiryMismatch {
-            ledger_id: DataLedger::Publish.into(),
-            expected: None,
-            actual: Some(0),
-        })
-    );
-
-    let mut header = (**ctx.block.header()).clone();
-    header.poa.ledger_id = None;
-    header.poa.tx_path = Some(Base64(vec![1, 2, 3]));
-    let block = ctx.reseal_header(header)?;
-    assert_eq!(
-        ctx.prevalidate(&block).await,
-        Err(PreValidationError::PoALedgerIdMissing)
-    );
-
-    ctx.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
-    let ctx = PrevalidationTestContext::new().await?;
-    let honest_publish = &ctx.block.header().data_ledgers[DataLedger::Publish];
-    assert!(honest_publish.tx_ids.is_empty());
-    assert!(honest_publish.proofs.is_none());
-    let required_proof_count = honest_publish
-        .required_proof_count
-        .expect("the producer writes N on an empty Publish ledger");
-    ctx.prevalidate(&ctx.block).await?;
-
-    // Fission pins even an empty Publish ledger to exactly Some(N), so there is
-    // only one canonical encoding of the stake-clamped count.
-    for count in [None, Some(required_proof_count + 1)] {
-        let mut header = (**ctx.block.header()).clone();
-        header.data_ledgers[DataLedger::Publish].required_proof_count = count;
-        let block = ctx.reseal_header(header)?;
-        assert_eq!(
-            ctx.prevalidate(&block).await,
-            Err(PreValidationError::IngressProofCountMismatch {
-                expected: usize::from(required_proof_count),
-                actual: count.map_or(0, usize::from),
-            })
-        );
-    }
-
-    let mut header = (**ctx.block.header()).clone();
-    header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![]));
-    let block = ctx.reseal_header(header)?;
-    assert_eq!(
-        ctx.prevalidate(&block).await,
-        Err(PreValidationError::PublishLedgerProofCountMismatch {
-            proof_count: 0,
-            tx_count: 0,
-        })
-    );
-
-    let consensus = ctx.config.consensus_config();
-    let mut tx = DataTransactionHeader::new(&consensus);
-    tx.data_root = DataRoot(H256::repeat_byte(0x51));
-    tx.data_size = 1;
-    tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
-    tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
-    tx.ledger_id = DataLedger::Publish.into();
-    let tx = tx.sign(&ctx.config.signer())?;
-    let mut header = (**ctx.block.header()).clone();
-    let publish = &mut header.data_ledgers[DataLedger::Publish];
-    publish.tx_ids = H256List(vec![tx.id]);
-    publish.tx_root = DataTransactionLedger::compute_tx_root(
-        DataLedger::Publish.get_id(),
-        std::slice::from_ref(&tx),
-        consensus.chunk_size,
-    )?;
-    publish.proofs = None;
-    publish.required_proof_count = Some(required_proof_count);
-    header.poa.chunk = None;
-    ctx.config.signer().sign_block_header(&mut header)?;
-    let mut body = ctx.block.to_block_body();
-    body.data_transactions = vec![tx];
-    body.block_hash = header.block_hash;
-    let block = Arc::new(SealedBlock::new(header, body)?);
-    assert_eq!(
-        ctx.prevalidate(&block).await,
-        Err(PreValidationError::IngressProofsMissing)
-    );
-
-    ctx.stop().await;
-    Ok(())
 }
 
 fn mock_data_txs(count: usize) -> Vec<DataTransactionHeader> {
@@ -499,21 +408,117 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
     let ctx = PrevalidationTestContext::new_with_time_mode(Some(TimeMode::Real)).await?;
     ctx.node.gossip_disable();
 
+    // 0a. Canonical header rules
+    {
+        let cases: [(fn(&mut IrysBlockHeader), PreValidationError); 4] = [
+            (
+                |h| h.data_ledgers[DataLedger::Submit].proofs = Some(IngressProofsList(vec![])),
+                PreValidationError::NonPublishLedgerHasIngressProofFields {
+                    ledger_id: DataLedger::Submit.into(),
+                },
+            ),
+            (
+                |h| {
+                    h.vdf_limiter_info.vdf_difficulty = Some(0);
+                    h.vdf_limiter_info.next_vdf_difficulty = Some(7);
+                },
+                PreValidationError::VDFCheckpointsInvalid(
+                    "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+                ),
+            ),
+            (
+                |h| h.data_ledgers[DataLedger::Publish].expires = Some(0),
+                PreValidationError::TermLedgerExpiryMismatch {
+                    ledger_id: DataLedger::Publish.into(),
+                    expected: None,
+                    actual: Some(0),
+                },
+            ),
+            (
+                |h| {
+                    h.poa.ledger_id = None;
+                    h.poa.tx_path = Some(Base64(vec![1, 2, 3]));
+                },
+                PreValidationError::PoALedgerIdMissing,
+            ),
+        ];
+        for (mutate, expected) in cases {
+            let mut header = (**ctx.block.header()).clone();
+            mutate(&mut header);
+            let block = ctx.reseal_header(header)?;
+            assert_eq!(ctx.prevalidate(&block).await, Err(expected));
+        }
+    }
+
+    // 0b. Publish ledger proof fields have one canonical form
+    {
+        let honest_publish = &ctx.block.header().data_ledgers[DataLedger::Publish];
+        assert!(honest_publish.tx_ids.is_empty());
+        assert!(honest_publish.proofs.is_none());
+        let required_proof_count = honest_publish
+            .required_proof_count
+            .expect("the producer writes N on an empty Publish ledger");
+        ctx.prevalidate(&ctx.block).await?;
+
+        // Fission pins even an empty Publish ledger to exactly Some(N), so there is
+        // only one canonical encoding of the stake-clamped count.
+        for count in [None, Some(required_proof_count + 1)] {
+            let mut header = (**ctx.block.header()).clone();
+            header.data_ledgers[DataLedger::Publish].required_proof_count = count;
+            let block = ctx.reseal_header(header)?;
+            assert_eq!(
+                ctx.prevalidate(&block).await,
+                Err(PreValidationError::IngressProofCountMismatch {
+                    expected: usize::from(required_proof_count),
+                    actual: count.map_or(0, usize::from),
+                })
+            );
+        }
+
+        let mut header = (**ctx.block.header()).clone();
+        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![]));
+        let block = ctx.reseal_header(header)?;
+        assert_eq!(
+            ctx.prevalidate(&block).await,
+            Err(PreValidationError::PublishLedgerProofCountMismatch {
+                proof_count: 0,
+                tx_count: 0,
+            })
+        );
+
+        let consensus = ctx.config.consensus_config();
+        let mut tx = DataTransactionHeader::new(&consensus);
+        tx.data_root = DataRoot(H256::repeat_byte(0x51));
+        tx.data_size = 1;
+        tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
+        tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
+        tx.ledger_id = DataLedger::Publish.into();
+        let tx = tx.sign(&ctx.config.signer())?;
+        let mut header = (**ctx.block.header()).clone();
+        let publish = &mut header.data_ledgers[DataLedger::Publish];
+        publish.tx_ids = H256List(vec![tx.id]);
+        publish.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Publish.get_id(),
+            std::slice::from_ref(&tx),
+            consensus.chunk_size,
+        )?;
+        publish.proofs = None;
+        publish.required_proof_count = Some(required_proof_count);
+        header.poa.chunk = None;
+        let mut body = ctx.block.to_block_body();
+        body.data_transactions = vec![tx];
+        let block = ctx.reseal_with_body(header, body)?;
+        assert_eq!(
+            ctx.prevalidate(&block).await,
+            Err(PreValidationError::IngressProofsMissing)
+        );
+    }
+
     // 1. Tampered VDF seeds (make them parent-inconsistent)
     {
         let mut tampered_header = (**ctx.block.header()).clone();
-        let mut seed_bytes = tampered_header.vdf_limiter_info.seed.0;
-        seed_bytes[0] ^= 0xFF;
-        tampered_header.vdf_limiter_info.seed.0 = seed_bytes;
-
-        ctx.config
-            .signer()
-            .sign_block_header(&mut tampered_header)?;
-
-        let mut tampered_body = ctx.block.to_block_body();
-        tampered_body.block_hash = tampered_header.block_hash;
-        let tampered_block = Arc::new(SealedBlock::new(tampered_header, tampered_body)?);
-
+        tampered_header.vdf_limiter_info.seed.0[0] ^= 0xFF;
+        let tampered_block = ctx.reseal_header(tampered_header)?;
         let err_msg = ctx
             .prevalidate(&tampered_block)
             .await
@@ -529,30 +534,19 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
     {
         let max = ctx.config.consensus_config().mempool.max_data_txs_per_block as usize;
         let excessive_txs = mock_data_txs(max + 1);
-
-        let mut body = ctx.block.to_block_body();
-        body.data_transactions = excessive_txs.clone();
-
         let mut header = (**ctx.block.header()).clone();
-        let tx_ids: H256List = H256List(excessive_txs.iter().map(|tx| tx.id).collect());
-        let ledger = header
-            .data_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == DataLedger::Submit as u32)
-            .expect("Submit ledger should exist");
-        ledger.tx_ids = tx_ids;
-
-        ctx.config.signer().sign_block_header(&mut header)?;
-        body.block_hash = header.block_hash;
-
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-        match ctx.prevalidate(&bad_block).await {
-            Err(PreValidationError::TooManyDataTxs { max: m, got }) => {
-                assert_eq!(m, max as u64);
-                assert_eq!(got, max + 1);
-            }
-            other => panic!("expected TooManyDataTxs, got {:?}", other),
-        }
+        header.data_ledgers[DataLedger::Submit].tx_ids =
+            H256List(excessive_txs.iter().map(|tx| tx.id).collect());
+        let mut body = ctx.block.to_block_body();
+        body.data_transactions = excessive_txs;
+        let bad_block = ctx.reseal_with_body(header, body)?;
+        assert_eq!(
+            ctx.prevalidate(&bad_block).await,
+            Err(PreValidationError::TooManyDataTxs {
+                max: max as u64,
+                got: max + 1,
+            })
+        );
     }
 
     // 3. Too many publish txs in Publish ledger
@@ -563,30 +557,19 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .mempool
             .max_publish_txs_per_block as usize;
         let excessive_txs = mock_data_txs(max + 1);
-
-        let mut body = ctx.block.to_block_body();
-        body.data_transactions = excessive_txs.clone();
-
         let mut header = (**ctx.block.header()).clone();
-        let tx_ids: H256List = H256List(excessive_txs.iter().map(|tx| tx.id).collect());
-        let ledger = header
-            .data_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == DataLedger::Publish as u32)
-            .expect("Publish ledger should exist");
-        ledger.tx_ids = tx_ids;
-
-        ctx.config.signer().sign_block_header(&mut header)?;
-        body.block_hash = header.block_hash;
-
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-        match ctx.prevalidate(&bad_block).await {
-            Err(PreValidationError::TooManyPublishTxs { max: m, got }) => {
-                assert_eq!(m, max as u64);
-                assert_eq!(got, max + 1);
-            }
-            other => panic!("expected TooManyPublishTxs, got {:?}", other),
-        }
+        header.data_ledgers[DataLedger::Publish].tx_ids =
+            H256List(excessive_txs.iter().map(|tx| tx.id).collect());
+        let mut body = ctx.block.to_block_body();
+        body.data_transactions = excessive_txs;
+        let bad_block = ctx.reseal_with_body(header, body)?;
+        assert_eq!(
+            ctx.prevalidate(&bad_block).await,
+            Err(PreValidationError::TooManyPublishTxs {
+                max: max as u64,
+                got: max + 1,
+            })
+        );
     }
 
     // 4. Publish cap ignores Submit txs
@@ -599,24 +582,15 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let mut publish_txs = mock_data_txs(max + 1);
         let submit_tx = publish_txs.pop().expect("max + 1 mock txs");
 
-        let mut body = ctx.block.to_block_body();
-        body.data_transactions = publish_txs.clone();
-        body.data_transactions.push(submit_tx.clone());
-
         let mut header = (**ctx.block.header()).clone();
-        for ledger in header.data_ledgers.iter_mut() {
-            if ledger.ledger_id == DataLedger::Publish as u32 {
-                ledger.tx_ids = H256List(publish_txs.iter().map(|tx| tx.id).collect());
-            } else if ledger.ledger_id == DataLedger::Submit as u32 {
-                ledger.tx_ids = H256List(vec![submit_tx.id]);
-            }
-        }
-
-        ctx.config.signer().sign_block_header(&mut header)?;
-        body.block_hash = header.block_hash;
-
+        header.data_ledgers[DataLedger::Publish].tx_ids =
+            H256List(publish_txs.iter().map(|tx| tx.id).collect());
+        header.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![submit_tx.id]);
+        let mut body = ctx.block.to_block_body();
+        body.data_transactions = publish_txs;
+        body.data_transactions.push(submit_tx);
         // The mock txs fail a later check. Only the cap result matters here.
-        let block = Arc::new(SealedBlock::new(header, body)?);
+        let block = ctx.reseal_with_body(header, body)?;
         let result = ctx.prevalidate(&block).await;
         assert!(
             !matches!(result, Err(PreValidationError::TooManyPublishTxs { .. })),
@@ -629,28 +603,18 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
     {
         let mut header = (**ctx.block.header()).clone();
         let bogus = H256::from_low_u64_be(0xDEAD_BEEF);
-        let ledger = header
-            .data_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == DataLedger::Submit as u32)
-            .expect("Submit ledger should exist");
+        let ledger = &mut header.data_ledgers[DataLedger::Submit];
         assert_ne!(
             ledger.tx_root, bogus,
             "test value must differ from real root"
         );
         ledger.tx_root = bogus;
-
-        ctx.config.signer().sign_block_header(&mut header)?;
-        let mut body = ctx.block.to_block_body();
-        body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-
-        match ctx.prevalidate(&bad_block).await {
-            Err(PreValidationError::TxRootMismatch { ledger_id, .. }) => {
-                assert_eq!(ledger_id, DataLedger::Submit as u32);
-            }
-            other => panic!("expected TxRootMismatch, got {:?}", other),
-        }
+        let bad_block = ctx.reseal_header(header)?;
+        assert!(matches!(
+            ctx.prevalidate(&bad_block).await,
+            Err(PreValidationError::TxRootMismatch { ledger_id, .. })
+                if ledger_id == DataLedger::Submit as u32
+        ));
     }
 
     // 6. Peer-supplied required proof count differs from consensus N
@@ -660,7 +624,6 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
     //    signature recovery.
     {
         let consensus = ctx.config.consensus_config();
-
         let mut tx = DataTransactionHeader::new(&consensus);
         tx.data_root = DataRoot(H256::from_low_u64_be(0x0CE_CAFE_u64));
         tx.data_size = 1;
@@ -670,11 +633,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let tx = tx.sign(&ctx.config.signer())?;
 
         let mut header = (**ctx.block.header()).clone();
-        let publish_ledger = header
-            .data_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == DataLedger::Publish as u32)
-            .expect("Publish ledger should exist");
+        let publish_ledger = &mut header.data_ledgers[DataLedger::Publish];
         publish_ledger.tx_ids = H256List(vec![tx.id]);
         publish_ledger.tx_root = DataTransactionLedger::compute_tx_root(
             DataLedger::Publish.get_id(),
@@ -691,195 +650,92 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         // hide the count mismatch.
         publish_ledger.required_proof_count = Some(2);
 
-        ctx.config.signer().sign_block_header(&mut header)?;
         let mut body = ctx.block.to_block_body();
-        body.data_transactions = vec![tx.clone()];
-        body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-
-        match ctx.prevalidate(&bad_block).await {
-            Err(PreValidationError::IngressProofCountMismatch { expected, actual }) => {
-                assert_eq!(expected, 1);
-                assert_eq!(actual, 2);
-            }
-            other => panic!(
-                "expected IngressProofCountMismatch (the required-count pin must run before \
-                 V2 group decoding), got {:?}",
-                other
-            ),
-        }
+        body.data_transactions = vec![tx];
+        let bad_block = ctx.reseal_with_body(header, body)?;
+        assert_eq!(
+            ctx.prevalidate(&bad_block).await,
+            Err(PreValidationError::IngressProofCountMismatch {
+                expected: 1,
+                actual: 2,
+            })
+        );
     }
 
-    // 7. Zero-size data tx
+    // 7–10. Single-Submit-tx structural rejections
     {
         let consensus = ctx.config.consensus_config();
         let signer = ctx.config.signer();
+        let submit_id = DataLedger::Submit as u32;
+        let max_chunks = consensus.mempool.max_data_tx_chunks;
+
+        // 7. Zero-size data tx (tree cannot contain a zero-size leaf, so root stays zero)
         let mut ztx = DataTransactionHeader::new(&consensus);
         ztx.data_size = 0;
-        ztx.ledger_id = DataLedger::Submit as u32;
+        ztx.ledger_id = submit_id;
         let ztx = ztx.sign(&signer)?;
+        let ztx_id = ztx.id();
+        assert_eq!(
+            ctx.prevalidate(&ctx.reseal_single_submit_tx(ztx, false)?)
+                .await,
+            Err(PreValidationError::ZeroSizeDataTx {
+                ledger_id: submit_id,
+                txid: ztx_id,
+            })
+        );
 
-        let mut header = (**ctx.block.header()).clone();
-        let ledger = header
-            .data_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == DataLedger::Submit as u32)
-            .expect("Submit ledger should exist");
-        ledger.tx_ids = H256List(vec![ztx.id()]);
-        // Structural validation rejects the zero-size transaction before it
-        // checks this root. The tree cannot contain a zero-size leaf.
-        ledger.tx_root = H256::zero();
-        ctx.config.signer().sign_block_header(&mut header)?;
-
-        let mut body = ctx.block.to_block_body();
-        body.data_transactions = vec![ztx.clone()];
-        body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-
-        match ctx.prevalidate(&bad_block).await {
-            Err(PreValidationError::ZeroSizeDataTx { ledger_id, txid }) => {
-                assert_eq!(ledger_id, DataLedger::Submit as u32);
-                assert_eq!(txid, ztx.id());
-            }
-            other => panic!("expected ZeroSizeDataTx, got {:?}", other),
-        }
-    }
-
-    // 8. Prefix size exceeds data size
-    {
-        let consensus = ctx.config.consensus_config();
-        let signer = ctx.config.signer();
+        // 8. Prefix size exceeds data size
         let mut ptx = DataTransactionHeader::new(&consensus);
         ptx.data_size = 100;
         ptx.prefix_size = 101;
-        ptx.ledger_id = DataLedger::Submit as u32;
+        ptx.ledger_id = submit_id;
         let ptx = ptx.sign(&signer)?;
-
-        let mut header = (**ctx.block.header()).clone();
-        let ledger = header
-            .data_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == DataLedger::Submit as u32)
-            .expect("Submit ledger should exist");
-        ledger.tx_ids = H256List(vec![ptx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(
-            DataLedger::Submit.get_id(),
-            std::slice::from_ref(&ptx),
-            consensus.chunk_size,
-        )?;
-        ctx.config.signer().sign_block_header(&mut header)?;
-
-        let mut body = ctx.block.to_block_body();
-        body.data_transactions = vec![ptx.clone()];
-        body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-
-        match ctx.prevalidate(&bad_block).await {
+        let ptx_id = ptx.id();
+        assert_eq!(
+            ctx.prevalidate(&ctx.reseal_single_submit_tx(ptx, true)?)
+                .await,
             Err(PreValidationError::PrefixSizeExceedsDataSize {
-                ledger_id,
-                txid,
-                prefix_size,
-                data_size,
-            }) => {
-                assert_eq!(ledger_id, DataLedger::Submit as u32);
-                assert_eq!(txid, ptx.id());
-                assert_eq!(prefix_size, 101);
-                assert_eq!(data_size, 100);
-            }
-            other => panic!("expected PrefixSizeExceedsDataSize, got {:?}", other),
-        }
-    }
+                ledger_id: submit_id,
+                txid: ptx_id,
+                prefix_size: 101,
+                data_size: 100,
+            })
+        );
 
-    // 9. Oversize data tx
-    {
-        let consensus = ctx.config.consensus_config();
-        let max_chunks = consensus.mempool.max_data_tx_chunks;
-        let oversize_bytes = (max_chunks + 1) * consensus.chunk_size;
-
-        let signer = ctx.config.signer();
+        // 9. Oversize data tx
         let mut otx = DataTransactionHeader::new(&consensus);
-        otx.data_size = oversize_bytes;
-        otx.ledger_id = DataLedger::Submit as u32;
+        otx.data_size = (max_chunks + 1) * consensus.chunk_size;
+        otx.ledger_id = submit_id;
         let otx = otx.sign(&signer)?;
-
-        let mut header = (**ctx.block.header()).clone();
-        let ledger = header
-            .data_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == DataLedger::Submit as u32)
-            .expect("Submit ledger should exist");
-        ledger.tx_ids = H256List(vec![otx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(
-            DataLedger::Submit.get_id(),
-            std::slice::from_ref(&otx),
-            consensus.chunk_size,
-        )?;
-        ctx.config.signer().sign_block_header(&mut header)?;
-
-        let mut body = ctx.block.to_block_body();
-        body.data_transactions = vec![otx.clone()];
-        body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-
-        match ctx.prevalidate(&bad_block).await {
+        let otx_id = otx.id();
+        assert_eq!(
+            ctx.prevalidate(&ctx.reseal_single_submit_tx(otx, true)?)
+                .await,
             Err(PreValidationError::DataSizeExceedsMax {
-                ledger_id,
-                txid,
-                chunks,
-                max_chunks: reported_max,
-            }) => {
-                assert_eq!(ledger_id, DataLedger::Submit as u32);
-                assert_eq!(txid, otx.id());
-                assert_eq!(chunks, max_chunks + 1);
-                assert_eq!(reported_max, max_chunks);
-            }
-            other => panic!("expected DataSizeExceedsMax, got {:?}", other),
-        }
-    }
+                ledger_id: submit_id,
+                txid: otx_id,
+                chunks: max_chunks + 1,
+                max_chunks,
+            })
+        );
 
-    // 10. Data tx chain_id mismatch
-    {
-        let consensus = ctx.config.consensus_config();
-        let signer = ctx.config.signer();
+        // 10. Data tx chain_id mismatch
         let mut ftx = DataTransactionHeader::new(&consensus);
         ftx.data_size = 100;
-        ftx.ledger_id = DataLedger::Submit as u32;
+        ftx.ledger_id = submit_id;
         ftx.chain_id = consensus.chain_id + 1;
         let ftx = ftx.sign(&signer)?;
-
-        let mut header = (**ctx.block.header()).clone();
-        let ledger = header
-            .data_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == DataLedger::Submit as u32)
-            .expect("Submit ledger should exist");
-        ledger.tx_ids = H256List(vec![ftx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(
-            DataLedger::Submit.get_id(),
-            std::slice::from_ref(&ftx),
-            consensus.chunk_size,
-        )?;
-        ctx.config.signer().sign_block_header(&mut header)?;
-
-        let mut body = ctx.block.to_block_body();
-        body.data_transactions = vec![ftx.clone()];
-        body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-
-        match ctx.prevalidate(&bad_block).await {
+        let ftx_id = ftx.id();
+        assert_eq!(
+            ctx.prevalidate(&ctx.reseal_single_submit_tx(ftx, true)?)
+                .await,
             Err(PreValidationError::DataTxChainIdMismatch {
-                ledger_id,
-                txid,
-                expected,
-                actual,
-            }) => {
-                assert_eq!(ledger_id, DataLedger::Submit as u32);
-                assert_eq!(txid, ftx.id());
-                assert_eq!(expected, consensus.chain_id);
-                assert_eq!(actual, consensus.chain_id + 1);
-            }
-            other => panic!("expected DataTxChainIdMismatch, got {:?}", other),
-        }
+                ledger_id: submit_id,
+                txid: ftx_id,
+                expected: consensus.chain_id,
+                actual: consensus.chain_id + 1,
+            })
+        );
     }
 
     // 11. Too many commitment txs
@@ -889,58 +745,46 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .consensus_config()
             .mempool
             .max_commitment_txs_per_block as usize;
-
         let excessive_txs = mock_commitment_txs(max + 1);
-
-        let mut body = ctx.block.to_block_body();
-        body.commitment_transactions = excessive_txs.clone();
-
-        let mut header = (**ctx.block.header()).clone();
-        let tx_ids: H256List = H256List(
+        let tx_ids = H256List(
             excessive_txs
                 .iter()
                 .map(CommitmentTransaction::id)
                 .collect(),
         );
 
+        let mut header = (**ctx.block.header()).clone();
         // An empty mempool yields a block without a Commitment ledger; add one so the cap check runs.
-        if !header
+        if let Some(ledger) = header
             .system_ledgers
-            .iter()
-            .any(|l| l.ledger_id == SystemLedger::Commitment as u32)
+            .iter_mut()
+            .find(|l| l.ledger_id == SystemLedger::Commitment as u32)
         {
+            ledger.tx_ids = tx_ids;
+        } else {
             header
                 .system_ledgers
                 .push(irys_types::SystemTransactionLedger {
                     ledger_id: SystemLedger::Commitment as u32,
-                    tx_ids: H256List(vec![]),
+                    tx_ids,
                 });
         }
-        let ledger = header
-            .system_ledgers
-            .iter_mut()
-            .find(|l| l.ledger_id == SystemLedger::Commitment as u32)
-            .expect("Commitment ledger must exist in the fixture");
-        ledger.tx_ids = tx_ids;
-
-        ctx.config.signer().sign_block_header(&mut header)?;
-        body.block_hash = header.block_hash;
-
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
-        match ctx.prevalidate(&bad_block).await {
-            Err(PreValidationError::TooManyCommitmentTxs { max: m, got }) => {
-                assert_eq!(m, max as u64);
-                assert_eq!(got, max + 1);
-            }
-            other => panic!("expected TooManyCommitmentTxs, got {:?}", other),
-        }
+        let mut body = ctx.block.to_block_body();
+        body.commitment_transactions = excessive_txs;
+        let bad_block = ctx.reseal_with_body(header, body)?;
+        assert_eq!(
+            ctx.prevalidate(&bad_block).await,
+            Err(PreValidationError::TooManyCommitmentTxs {
+                max: max as u64,
+                got: max + 1,
+            })
+        );
     }
 
     // 12. PoA chunk length (too long -> PoAChunkTooLong; too short -> PoAChunkHashMismatch)
     {
         let chunk_size = ctx.config.consensus_config().chunk_size;
         let max_len = usize::try_from(chunk_size).unwrap();
-
         let original = ctx
             .block
             .header()
@@ -955,11 +799,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let mut long_bytes = original.clone();
         long_bytes.push(0);
         long_header.poa.chunk = Some(Base64(long_bytes));
-        ctx.config.signer().sign_block_header(&mut long_header)?;
-        let mut long_body = ctx.block.to_block_body();
-        long_body.block_hash = long_header.block_hash;
-        let long_block = SealedBlock::new(long_header, long_body)?;
-        let long_result = ctx.prevalidate(&long_block).await;
+        let long_result = ctx.prevalidate(&ctx.reseal_header(long_header)?).await;
         assert!(
             matches!(
                 long_result,
@@ -973,11 +813,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let mut short_bytes = original;
         short_bytes.pop();
         short_header.poa.chunk = Some(Base64(short_bytes));
-        ctx.config.signer().sign_block_header(&mut short_header)?;
-        let mut short_body = ctx.block.to_block_body();
-        short_body.block_hash = short_header.block_hash;
-        let short_block = SealedBlock::new(short_header, short_body)?;
-        let short_result = ctx.prevalidate(&short_block).await;
+        let short_result = ctx.prevalidate(&ctx.reseal_header(short_header)?).await;
         assert!(
             matches!(
                 short_result,

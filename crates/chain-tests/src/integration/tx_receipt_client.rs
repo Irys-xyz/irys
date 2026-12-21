@@ -308,6 +308,22 @@ impl Drop for IndexGate {
     }
 }
 
+async fn write_http_response(
+    socket: &mut TcpStream,
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> eyre::Result<()> {
+    let reason = status.canonical_reason().unwrap_or("Status");
+    let header = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status.as_u16(),
+        body.len()
+    );
+    socket.write_all(header.as_bytes()).await?;
+    socket.write_all(body).await?;
+    Ok(())
+}
+
 async fn forward_gated(
     mut socket: TcpStream,
     upstream: SocketAddr,
@@ -330,14 +346,7 @@ async fn forward_gated(
     let response = http.get(url).send().await?;
     let status = response.status();
     let body = response.bytes().await?.to_vec();
-    let reason = status.canonical_reason().unwrap_or("Status");
-    let header = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status.as_u16(),
-        body.len()
-    );
-    socket.write_all(header.as_bytes()).await?;
-    socket.write_all(&body).await?;
+    write_http_response(&mut socket, status, &body).await?;
     if header_request && gate.first_header_pending.swap(false, Ordering::SeqCst) {
         gate.first_header.notify_one();
     }
@@ -380,14 +389,7 @@ async fn forward_receipt(
         body = apply_rewrite(&body, armed)?;
         *sent.lock().expect("sent lock") = Some(body.clone());
     }
-    let reason = status.canonical_reason().unwrap_or("Status");
-    let header = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status.as_u16(),
-        body.len()
-    );
-    socket.write_all(header.as_bytes()).await?;
-    socket.write_all(&body).await?;
+    write_http_response(&mut socket, status, &body).await?;
     Ok(())
 }
 
@@ -440,35 +442,6 @@ async fn wait_for_peer_receipt(
     eyre::bail!("peer has no Submit receipt for {tx_id} after {WAIT_SECONDS}s")
 }
 
-async fn fetch(
-    client: &IrysApiClient,
-    proxy: &ReceiptProxy,
-    trust: &HttpTrustedChain,
-    tx_id: H256,
-) -> Result<VerifiedReceipt, ReceiptClientError> {
-    proxy.clear();
-    client
-        .fetch_verified_tx_receipt(proxy.addr, trust, tx_id, DataLedger::Submit)
-        .await
-}
-
-async fn fetch_rewritten(
-    client: &IrysApiClient,
-    proxy: &ReceiptProxy,
-    trust: &HttpTrustedChain,
-    tx_id: H256,
-    rewrite: ReceiptRewrite,
-) -> Result<VerifiedReceipt, ReceiptClientError> {
-    proxy.arm(rewrite);
-    let result = client
-        .fetch_verified_tx_receipt(proxy.addr, trust, tx_id, DataLedger::Submit)
-        .await;
-    // Checked before clear. A skipped matcher would still look like an honest receipt.
-    proxy.assert_rewrite_sent();
-    proxy.clear();
-    result
-}
-
 struct Nodes<'a> {
     genesis: &'a IrysNodeTest<IrysNodeCtx>,
     peer: &'a IrysNodeTest<IrysNodeCtx>,
@@ -479,7 +452,10 @@ struct Nodes<'a> {
 
 impl Nodes<'_> {
     async fn verified(&self, tx_id: H256) -> Result<VerifiedReceipt, ReceiptClientError> {
-        fetch(self.client, self.proxy, self.trust, tx_id).await
+        self.proxy.clear();
+        self.client
+            .fetch_verified_tx_receipt(self.proxy.addr, self.trust, tx_id, DataLedger::Submit)
+            .await
     }
 
     async fn rewritten(
@@ -487,7 +463,15 @@ impl Nodes<'_> {
         tx_id: H256,
         rewrite: ReceiptRewrite,
     ) -> Result<VerifiedReceipt, ReceiptClientError> {
-        fetch_rewritten(self.client, self.proxy, self.trust, tx_id, rewrite).await
+        self.proxy.arm(rewrite);
+        let result = self
+            .client
+            .fetch_verified_tx_receipt(self.proxy.addr, self.trust, tx_id, DataLedger::Submit)
+            .await;
+        // Checked before clear. A skipped matcher would still look like an honest receipt.
+        self.proxy.assert_rewrite_sent();
+        self.proxy.clear();
+        result
     }
 
     fn sent_status(&self) -> TxReceiptStatus {
@@ -694,9 +678,6 @@ async fn reject_bad_receipts(nodes: &Nodes<'_>, offset: &Offset) -> eyre::Result
     );
     let indexed = nodes.verified(offset.tx_id).await?;
     assert_offset(&indexed, offset, TxReceiptStatus::Pending);
-
-    let honest = nodes.verified(offset.tx_id).await?;
-    assert_offset(&honest, offset, TxReceiptStatus::Pending);
     let lied = nodes
         .rewritten(offset.tx_id, ReceiptRewrite::StatusFinal)
         .await?;
@@ -769,71 +750,6 @@ async fn wait_for_final_status(
         "trusted receipt did not become final for height {}: stored {stored}",
         second.height
     )
-}
-
-fn pending_receipt() -> TxReceipt {
-    TxReceipt {
-        block_hash: H256::repeat_byte(0x44),
-        ledger_id: DataLedger::Submit.get_id(),
-        tx_id: H256::repeat_byte(0x01),
-        leaf_index: 0,
-        leaf_count: 1,
-        data_root: irys_types::DataRoot(H256::repeat_byte(0x07)),
-        data_size: 1,
-        prefix_size: 0,
-        metadata_format: 0,
-        tx_path: irys_types::Base64(Vec::new()),
-        status: TxReceiptStatus::Pending,
-    }
-}
-
-async fn serve_receipt_once(body: Vec<u8>) -> eyre::Result<SocketAddr> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    tokio::spawn(async move {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
-        };
-        let mut buf = Vec::new();
-        let mut tmp = [0_u8; 1024];
-        loop {
-            let Ok(count) = socket.read(&mut tmp).await else {
-                return;
-            };
-            if count == 0 {
-                break;
-            }
-            buf.extend_from_slice(&tmp[..count]);
-            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = socket.write_all(header.as_bytes()).await;
-        let _ = socket.write_all(&body).await;
-    });
-    Ok(addr)
-}
-
-/// The proxy must consume `StatusFinal` and write `final`. Clearing the slot
-/// afterwards must not be what makes an unsent rewrite look successful.
-#[tokio::test]
-async fn proxy_sends_the_armed_final_status() -> eyre::Result<()> {
-    let receipt = pending_receipt();
-    let upstream = serve_receipt_once(serde_json::to_vec(&receipt)?).await?;
-    let proxy = ReceiptProxy::start(upstream).await?;
-    proxy.arm(ReceiptRewrite::StatusFinal);
-    let got = IrysApiClient::default()
-        .get_tx_receipt(proxy.addr, receipt.tx_id, DataLedger::Submit)
-        .await?
-        .expect("rewritten receipt");
-    proxy.assert_rewrite_sent();
-    assert_eq!(proxy.sent_receipt().status, TxReceiptStatus::Final);
-    assert_eq!(got.status, TxReceiptStatus::Final);
-    Ok(())
 }
 
 /// Two nodes: A is trusted, B serves the receipt through a rewriting proxy.

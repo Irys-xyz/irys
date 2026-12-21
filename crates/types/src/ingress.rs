@@ -635,6 +635,49 @@ pub fn verify_ingress_proof<C: AsRef<[u8]>>(
     Ok(signer)
 }
 
+/// Replace `proof.signature` with a signature of the legacy version-2 RLP preimage.
+///
+/// The tagged digest does not use this encoding.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn resign_ingress_proof_with_legacy_rlp(
+    signer: &IrysSigner,
+    proof: &mut IngressProof,
+) -> eyre::Result<()> {
+    use alloy_rlp::Encodable as _;
+
+    #[derive(alloy_rlp::RlpEncodable)]
+    struct OldIngressSigningPayload {
+        tx_id: H256,
+        data_root: DataRoot,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+        ingress_root: IngressRoot,
+        chain_id: u64,
+        anchor: H256,
+    }
+
+    let IngressProof::V2(inner) = proof;
+    let mut payload = Vec::new();
+    OldIngressSigningPayload {
+        tx_id: inner.tx_id,
+        data_root: inner.data_root,
+        data_size: inner.data_size,
+        chunk_start: inner.chunk_start,
+        chunk_end: inner.chunk_end,
+        ingress_root: inner.ingress_root,
+        chain_id: inner.chain_id,
+        anchor: inner.anchor,
+    }
+    .encode(&mut payload);
+    let mut wrapped = Vec::new();
+    encode_rlp_version(payload, 2, &mut wrapped);
+    let prehash = keccak256(&wrapped).0;
+    let signature: crate::Signature = signer.signer.sign_prehash_recoverable(&prehash)?.into();
+    proof.signature = IrysSignature::new(signature);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_rlp::{Decodable as _, Encodable as _};
@@ -825,38 +868,8 @@ mod tests {
 
     #[test]
     fn a_proof_signed_the_old_way_is_rejected() -> eyre::Result<()> {
-        #[derive(alloy_rlp::RlpEncodable)]
-        struct OldIngressSigningPayload {
-            tx_id: H256,
-            data_root: DataRoot,
-            data_size: u64,
-            chunk_start: u32,
-            chunk_end: u32,
-            ingress_root: crate::IngressRoot,
-            chain_id: u64,
-            anchor: H256,
-        }
-
         let (_config, signer, mut proof, _chunks) = one_chunk_proof()?;
-        let IngressProof::V2(inner) = &proof;
-        let mut payload = Vec::new();
-        OldIngressSigningPayload {
-            tx_id: inner.tx_id,
-            data_root: inner.data_root,
-            data_size: inner.data_size,
-            chunk_start: inner.chunk_start,
-            chunk_end: inner.chunk_end,
-            ingress_root: inner.ingress_root,
-            chain_id: inner.chain_id,
-            anchor: inner.anchor,
-        }
-        .encode(&mut payload);
-        let mut wrapped = Vec::new();
-        crate::encode_rlp_version(payload, 2, &mut wrapped);
-        let prehash = alloy_primitives::keccak256(&wrapped).0;
-        let signature: crate::Signature = signer.signer.sign_prehash_recoverable(&prehash)?.into();
-        proof.signature = IrysSignature::new(signature);
-
+        super::resign_ingress_proof_with_legacy_rlp(&signer, &mut proof)?;
         assert_ne!(
             proof.recover_signer(&signer.data_tree_geometry)?,
             signer.address()
@@ -1625,101 +1638,57 @@ mod prop_ingress_tests {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
         #[test]
-        fn prop_ingress_proof_rlp_roundtrip(
+        fn prop_ingress_proof_encoding_and_signature_invariants(
             inner in arb_ingress_proof_v2(),
         ) {
-            let original = IngressProof::V2(inner);
-            let mut buf = bytes::BytesMut::new();
-            original.encode(&mut buf);
-            let mut slice = buf.as_ref();
-            let decoded = IngressProof::decode(&mut slice).unwrap();
-            prop_assert_eq!(&original, &decoded);
-            prop_assert!(slice.is_empty(), "trailing bytes after decode");
-        }
-
-        #[test]
-        fn prop_ingress_proof_rlp_includes_signature_but_signing_hash_does_not(
-            tx_id in proptest::array::uniform32(any::<u8>()),
-            data_root in proptest::array::uniform32(any::<u8>()),
-            data_size in any::<u64>(),
-            chunk_start in any::<u32>(),
-            chunk_end in any::<u32>(),
-            proof_hash in proptest::array::uniform32(any::<u8>()),
-            chain_id in any::<u64>(),
-            anchor in proptest::array::uniform32(any::<u8>()),
-        ) {
-            let non_default_sig = IrysSignature::new(
-                crate::Signature::test_signature()
+            let without_sig = IngressProof::V2(inner.clone());
+            let non_default_sig = IrysSignature::new(crate::Signature::test_signature());
+            let mut signed_inner = inner;
+            signed_inner.signature = non_default_sig;
+            let with_sig = IngressProof::V2(signed_inner);
+            prop_assert_ne!(
+                with_sig.signature,
+                without_sig.signature,
+                "precondition: signatures must differ"
             );
-            let with_sig = IngressProof::V2(IngressProofV2 {
-                signature: non_default_sig,
-                tx_id: H256(tx_id),
-                data_root: DataRoot(H256(data_root)),
-                data_size,
-                chunk_start,
-                chunk_end,
-                ingress_root: IngressRoot(H256(proof_hash)),
-                chain_id,
-                anchor: H256(anchor),
-            });
-            let without_sig = IngressProof::V2(IngressProofV2 {
-                signature: IrysSignature::default(),
-                tx_id: H256(tx_id),
-                data_root: DataRoot(H256(data_root)),
-                data_size,
-                chunk_start,
-                chunk_end,
-                ingress_root: IngressRoot(H256(proof_hash)),
-                chain_id,
-                anchor: H256(anchor),
-            });
 
-            prop_assert_ne!(with_sig.signature, without_sig.signature,
-                "precondition: signatures must differ");
-
-            let geometry = irys_data_tree::Geometry::TESTING;
-            prop_assert_eq!(with_sig.signing_digest(&geometry), without_sig.signing_digest(&geometry));
-            prop_assert_ne!(with_sig.id(&geometry), without_sig.id(&geometry),
-                "proof identity includes the signature bytes");
-
-            let mut buf1 = bytes::BytesMut::new();
-            let mut buf2 = bytes::BytesMut::new();
-            with_sig.encode(&mut buf1);
-            without_sig.encode(&mut buf2);
-
-            prop_assert_ne!(buf1.as_ref(), buf2.as_ref(),
-                "wire encoding must include the proof signature");
-
-            let mut slice = buf1.as_ref();
-            let decoded = IngressProof::decode(&mut slice).unwrap();
-            prop_assert_eq!(decoded.signature, non_default_sig);
-        }
-
-        #[test]
-        fn prop_ingress_proof_compact_roundtrip(
-            inner in arb_ingress_proof_v2(),
-        ) {
-            let original = IngressProof::V2(inner);
-            let mut buf = Vec::new();
-            let len = original.to_compact(&mut buf);
-            let (decoded, remaining) = IngressProof::from_compact(&buf, len);
-            prop_assert_eq!(&original, &decoded);
-            prop_assert!(remaining.is_empty(), "trailing bytes after compact decode");
-        }
-
-        #[test]
-        fn prop_ingress_proof_rlp_length_consistency(
-            inner in arb_ingress_proof_v2(),
-        ) {
-            let proof = IngressProof::V2(inner);
-            let reported_len = proof.length();
-            let mut buf = bytes::BytesMut::new();
-            proof.encode(&mut buf);
+            // RLP roundtrip + Encodable::length() consistency
+            let mut rlp_without = bytes::BytesMut::new();
+            without_sig.encode(&mut rlp_without);
             prop_assert_eq!(
-                reported_len, buf.len(),
+                without_sig.length(),
+                rlp_without.len(),
                 "Encodable::length() disagrees with actual encoded size"
             );
-        }
+            let mut slice = rlp_without.as_ref();
+            prop_assert_eq!(&without_sig, &IngressProof::decode(&mut slice).unwrap());
+            prop_assert!(slice.is_empty(), "trailing bytes after decode");
 
+            // Compact roundtrip
+            let mut compact = Vec::new();
+            let len = without_sig.to_compact(&mut compact);
+            let (decoded_compact, remaining) = IngressProof::from_compact(&compact, len);
+            prop_assert_eq!(&without_sig, &decoded_compact);
+            prop_assert!(remaining.is_empty(), "trailing bytes after compact decode");
+
+            // Signature is excluded from signing_digest but included in id and wire RLP
+            let geometry = irys_data_tree::Geometry::TESTING;
+            prop_assert_eq!(with_sig.signing_digest(&geometry), without_sig.signing_digest(&geometry));
+            prop_assert_ne!(
+                with_sig.id(&geometry),
+                without_sig.id(&geometry),
+                "proof identity includes the signature bytes"
+            );
+            let mut rlp_with = bytes::BytesMut::new();
+            with_sig.encode(&mut rlp_with);
+            prop_assert_ne!(
+                rlp_with.as_ref(),
+                rlp_without.as_ref(),
+                "wire encoding must include the proof signature"
+            );
+            let mut signed_slice = rlp_with.as_ref();
+            let decoded_signed = IngressProof::decode(&mut signed_slice).unwrap();
+            prop_assert_eq!(decoded_signed.signature, non_default_sig);
+        }
     }
 }

@@ -1256,20 +1256,23 @@ mod tests {
         let promoted_json = serde_json::to_value(&promoted).expect("serialize promoted");
         assert_eq!(promoted_json["promotionHeight"], "33958");
         assert_eq!(promoted_json["asOfBlockHeight"], "33958");
-        assert!(promoted_json.get("proofs").is_some());
-        assert!(promoted_json["proofs"].is_null());
+        for field in [
+            "proofs",
+            "remaining",
+            "proofRequirementsMet",
+            "requirements",
+            "coverage",
+        ] {
+            assert!(
+                promoted_json.get(field).is_some(),
+                "{field} must be present"
+            );
+            assert!(promoted_json[field].is_null(), "{field} must be null");
+        }
         assert!(
             promoted_json.get("miners").is_none(),
             "miner attribution is inside proofs and is null once promoted"
         );
-        assert!(promoted_json.get("remaining").is_some());
-        assert!(promoted_json["remaining"].is_null());
-        assert!(promoted_json.get("proofRequirementsMet").is_some());
-        assert!(promoted_json["proofRequirementsMet"].is_null());
-        assert!(promoted_json.get("requirements").is_some());
-        assert!(promoted_json["requirements"].is_null());
-        assert!(promoted_json.get("coverage").is_some());
-        assert!(promoted_json["coverage"].is_null());
         assert!(promoted_json.get("copies").is_none());
         let promoted_parsed: IngressStatus =
             serde_json::from_value(promoted_json).expect("promoted round trip");
@@ -1376,31 +1379,21 @@ mod tests {
         .expect("publish tx write");
     }
 
-    #[derive(Clone, Copy)]
-    enum LiveRootLedger {
-        Submit,
-        Publish,
-    }
-
     #[rstest]
-    #[case::submit(LiveRootLedger::Submit, 0x11_u8)]
-    #[case::publish(LiveRootLedger::Publish, 0x55_u8)]
+    #[case::submit(DataLedger::Submit, 0x11_u8)]
+    #[case::publish(DataLedger::Publish, 0x55_u8)]
     fn stale_row_at_the_live_tree_root_is_not_a_receipt_source(
-        #[case] kind: LiveRootLedger,
+        #[case] ledger: DataLedger,
         #[case] id_byte: u8,
     ) {
         let (db, _tmp) = open_db();
         let tx_id = H256::repeat_byte(id_byte);
-        let ledger = match kind {
-            LiveRootLedger::Submit => DataLedger::Submit,
-            LiveRootLedger::Publish => DataLedger::Publish,
-        };
         let parent = signed_block(9, H256::zero(), ledger, 0, Vec::new());
         let inclusion = signed_block(10, parent.block_hash(), ledger, 4, vec![tx_id]);
         store_canonical(&db, &parent);
         store_canonical(&db, &inclusion);
-        let (visible, detail) = match kind {
-            LiveRootLedger::Submit => {
+        let (visible, detail) = match ledger {
+            DataLedger::Submit => {
                 store_submit_tx(&db, tx_id, 10);
                 (
                     db.view_eyre(|tx| canonical_submit_height(tx, &tx_id, 10))
@@ -1408,7 +1401,7 @@ mod tests {
                     "the row is a real inclusion at the tip cap",
                 )
             }
-            LiveRootLedger::Publish => {
+            DataLedger::Publish => {
                 store_publish_tx(&db, tx_id, 10);
                 (
                     db.view_eyre(|tx| canonical_promoted_height(tx, &tx_id, 10))
@@ -1416,6 +1409,7 @@ mod tests {
                     "the row is a real promotion at the tip cap",
                 )
             }
+            other => panic!("unexpected ledger: {other:?}"),
         };
         assert_eq!(visible, Some(10), "{detail}");
 
@@ -1745,20 +1739,6 @@ mod tests {
         };
     }
 
-    macro_rules! empty_receipt_app {
-        () => {{
-            let (db, tmp) = open_db();
-            let app = mount_receipt!(receipt_route(
-                one_receipt_permit(),
-                tree_at_height(0),
-                db,
-                None,
-                None,
-            ));
-            (app, tmp)
-        }};
-    }
-
     macro_rules! held_receipt_app {
         ($unwind:expr) => {{
             let (db, tmp) = open_db();
@@ -1855,20 +1835,11 @@ mod tests {
         }
     }
 
-    fn included_submit_route(
-        tx_id: H256,
-    ) -> (
-        super::ReceiptRouteState,
-        irys_testing_utils::tempfile::TempDir,
-    ) {
-        let (db, tmp, tree) = stored_inclusion(tx_id, 1);
-        let route = receipt_route(one_receipt_permit(), tree, db, None, None);
-        (route, tmp)
-    }
-
     #[test]
-    fn unmigrated_block_below_the_cache_is_a_receipt_source() {
+    fn lagging_receipt_chain_reads_unmigrated_and_caps_database_rows() {
         let chain = lagging_receipt_chain();
+
+        // Unmigrated block below the cache is still canonical
         let found = super::load_canonical_receipt_source(
             &chain.tree,
             &chain.db,
@@ -1879,11 +1850,8 @@ mod tests {
         .expect("the block below the cache is still canonical");
         assert_eq!(found.previous_total_chunks, chain.parent_total);
         assert_eq!(found.ledger_txs[0].id, chain.below_cache);
-    }
 
-    #[test]
-    fn cache_root_parent_still_in_the_tree_supplies_the_previous_total() {
-        let chain = lagging_receipt_chain();
+        // Cache-root parent still in the tree supplies the previous total
         let found = super::load_canonical_receipt_source(
             &chain.tree,
             &chain.db,
@@ -1894,11 +1862,8 @@ mod tests {
         .expect("the cache-root block is canonical");
         assert_eq!(found.previous_total_chunks, chain.below_cache_total);
         assert_eq!(found.ledger_txs[0].id, chain.cache_root);
-    }
 
-    #[test]
-    fn database_row_at_the_oldest_resident_height_is_above_the_receipt_cap() {
-        let chain = lagging_receipt_chain();
+        // A database row at the oldest resident height is above the receipt cap
         let stale_tx = H256::repeat_byte(0xB4);
         let stale_parent = signed_block(1, H256::zero(), DataLedger::Submit, 4, Vec::new());
         let stale = signed_block(
@@ -1920,7 +1885,6 @@ mod tests {
             Some(2),
             "the row is canonical at the cap used today"
         );
-
         let found = super::load_canonical_receipt_source(
             &chain.tree,
             &chain.db,
@@ -1967,8 +1931,8 @@ mod tests {
     #[actix_web::test]
     async fn receipt_route_serves_again_after_a_successful_build() {
         let tx_id = H256::repeat_byte(0x77);
-        let (route, _tmp) = included_submit_route(tx_id);
-        let app = mount_receipt!(route);
+        let (db, _tmp, tree) = stored_inclusion(tx_id, 1);
+        let app = mount_receipt!(receipt_route(one_receipt_permit(), tree, db, None, None));
         let uri = receipt_uri(tx_id, "submit");
 
         let first = actix_web::test::call_service(
@@ -1991,19 +1955,21 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn receipt_route_rejects_an_unknown_ledger() {
-        let (app, _tmp) = empty_receipt_app!();
+    async fn receipt_route_rejects_unknown_ledger_and_serves_again_after_missing_tx() {
+        let (db, _tmp) = open_db();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            None,
+            None,
+        ));
         let tx_id = H256::repeat_byte(0x99);
         assert_eq!(
             receipt_status!(&app, &receipt_uri(tx_id, "nope")).await,
             StatusCode::BAD_REQUEST
         );
-    }
-
-    #[actix_web::test]
-    async fn receipt_route_serves_again_after_a_missing_tx() {
-        let (app, _tmp) = empty_receipt_app!();
-        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
+        let uri = receipt_uri(tx_id, "submit");
         assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
         assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
     }
