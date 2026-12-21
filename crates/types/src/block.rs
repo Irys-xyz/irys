@@ -551,16 +551,6 @@ impl IrysBlockHeader {
         Ok(())
     }
 
-    /// Get the chunk hash (convenience method)
-    pub fn chunk_hash(&self) -> H256 {
-        self.chunk_hash
-    }
-
-    /// Get the timestamp (convenience method)
-    pub fn timestamp(&self) -> UnixTimestampMs {
-        self.timestamp
-    }
-
     /// Get the timestamp as seconds (convenience for hardfork comparisons)
     pub fn timestamp_secs(&self) -> crate::UnixTimestamp {
         self.timestamp.to_secs()
@@ -694,12 +684,6 @@ impl IrysBlockHeader {
         Ok(treasury_delta)
     }
 }
-
-// impl HasInnerVersion for IrysBlockHeaderV1 {
-//     fn inner_version(&self) -> u8 {
-//         self.version
-//     }
-// }
 
 /// Stores deserialized fields from a JSON formatted Irys block header.
 ///
@@ -1522,16 +1506,6 @@ impl DataLedger {
         matches!(self, Self::Publish | Self::OneYear | Self::ThirtyDay)
     }
 
-    /// Term ledgers share expiry/lifecycle mechanics.
-    pub fn is_term_ledger(&self) -> bool {
-        matches!(self, Self::Submit | Self::OneYear | Self::ThirtyDay)
-    }
-
-    /// Submit is the internal staging ledger for Publish.
-    pub fn is_staging_submit(&self) -> bool {
-        matches!(self, Self::Submit)
-    }
-
     fn from_u32(value: u32) -> Option<Self> {
         match value {
             0 => Some(Self::Publish),
@@ -1640,20 +1614,6 @@ impl LedgerIndexItem {
         bytes[8..40].copy_from_slice(self.tx_root.as_bytes()); // Next 32 bytes
         bytes
     }
-
-    fn from_bytes(bytes: &[u8]) -> Self {
-        let mut item = Self::default();
-
-        // Read ledger size (first 8 bytes)
-        let mut size_bytes = [0_u8; 8];
-        size_bytes.copy_from_slice(&bytes[0..8]);
-        item.total_chunks = u64::from_le_bytes(size_bytes);
-
-        // Read tx root (next 32 bytes)
-        item.tx_root = H256::from_slice(&bytes[8..40]);
-
-        item
-    }
 }
 
 impl Index<DataLedger> for Vec<LedgerIndexItem> {
@@ -1689,27 +1649,6 @@ impl BlockIndexItem {
         }
 
         bytes
-    }
-
-    // Deserialize bytes to BlockIndexItem
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        let mut item = Self {
-            block_hash: H256::from_slice(&bytes[0..32]),
-            num_ledgers: bytes[32],
-            ..Default::default()
-        };
-
-        // Read ledger items
-        let num_ledgers = item.num_ledgers as usize;
-        item.ledgers = Vec::with_capacity(num_ledgers);
-
-        for i in 0..num_ledgers {
-            let start = 33 + (i * 40);
-            let ledger_bytes = &bytes[start..start + 40];
-            item.ledgers.push(LedgerIndexItem::from_bytes(ledger_bytes));
-        }
-
-        item
     }
 }
 
@@ -1808,35 +1747,6 @@ impl BlockBody {
         }
 
         true
-    }
-    pub fn tx_ids_match_the_header(&self, header: &IrysBlockHeader) -> eyre::Result<bool> {
-        let res = self.verify_tx_signatures();
-
-        if !res {
-            return Ok(false);
-        }
-
-        let expected_commitment_tx_ids: HashSet<H256> =
-            header.commitment_tx_ids().iter().copied().collect();
-        let expected_data_tx_ids: HashSet<H256> = header
-            .data_ledgers
-            .iter()
-            .flat_map(|ledger| ledger.tx_ids.0.iter().copied())
-            .collect();
-
-        let actual_commitment_tx_ids: HashSet<H256> = self
-            .commitment_transactions
-            .iter()
-            .map(super::transaction::IrysTransactionCommon::id)
-            .collect();
-        let actual_data_tx_ids: HashSet<H256> = self
-            .data_transactions
-            .iter()
-            .map(super::transaction::IrysTransactionCommon::id)
-            .collect();
-
-        Ok(expected_commitment_tx_ids == actual_commitment_tx_ids
-            && expected_data_tx_ids == actual_data_tx_ids)
     }
 }
 
@@ -2083,73 +1993,269 @@ impl SealedBlock {
     reason = "Tests need Vec to exercise Index<DataLedger> for Vec<T> impls"
 )]
 mod tests {
-    use crate::DataRoot;
+    use super::{DataLedger as DL, DataTransactionLedger as Dtl, V2AdmissionError::Bound, *};
     use crate::ingress::{IngressProof, IngressProofV2};
-    use crate::{Config, DataTransactionHeaderV1, NodeConfig};
-
-    use super::*;
+    use crate::{Config, DataRoot, DataTransactionHeaderV1, NodeConfig};
     use alloy_primitives::{Signature, keccak256};
     use alloy_rlp::Decodable;
     use irys_data_tree::{NotedError, NotedProof, NotedRoot, TxRootDomain};
     use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
-    use serde_json;
     use zerocopy::IntoBytes as _;
 
-    const TX_ROOT_TEST_CHUNK_SIZE: u64 = 4;
+    const CHUNK_SZ: u64 = 4;
     const CHAIN_ID: ChainId = 1270;
 
-    fn tx_with_data_size(data_size: u64) -> DataTransactionHeader {
+    fn mock_header() -> IrysBlockHeaderV1 {
+        IrysBlockHeaderV1::new_mock_header()
+    }
+
+    fn tx_with(id: H256, data_size: u64) -> DataTransactionHeader {
         let mut tx = DataTransactionHeader::default();
+        tx.id = id;
         tx.data_size = data_size;
         tx
     }
 
-    #[test]
-    fn chunk_total_accepts_an_exact_fit() {
-        let one_chunk = tx_with_data_size(1);
-        let exact = checked_ledger_total_chunks(u64::MAX - 1, &[one_chunk], 1).unwrap();
-        assert_eq!(exact, u64::MAX);
+    fn receipt_tx(root_byte: u8, data_size: u64) -> DataTransactionHeader {
+        DataTransactionHeader::V1(crate::DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: H256::from([0x55; 32]),
+                data_root: DataRoot(H256::from([root_byte; 32])),
+                prefix_size: 7,
+                data_size,
+                metadata_format: 3,
+                ..Default::default()
+            },
+            metadata: crate::DataTransactionMetadata::new(),
+        })
+    }
 
-        let full_width = tx_with_data_size(u64::MAX);
-        let from_zero = checked_ledger_total_chunks(0, &[full_width], 1).unwrap();
-        assert_eq!(from_zero, u64::MAX);
+    fn header_with_ledgers(publish: Vec<H256>, submit: Vec<H256>) -> IrysBlockHeader {
+        let mut h = IrysBlockHeader::default();
+        h.data_ledgers = vec![
+            Dtl {
+                ledger_id: DL::Publish.into(),
+                tx_ids: H256List(publish),
+                ..Default::default()
+            },
+            Dtl {
+                ledger_id: DL::Submit.into(),
+                tx_ids: H256List(submit),
+                ..Default::default()
+            },
+        ];
+        h.system_ledgers = vec![];
+        h
+    }
 
-        let unchanged = checked_ledger_total_chunks(u64::MAX, &[], 1).unwrap();
-        assert_eq!(unchanged, u64::MAX);
+    fn rlp_rt<T: alloy_rlp::Encodable + Decodable + PartialEq + fmt::Debug>(val: &T) {
+        let mut buf = Vec::new();
+        val.encode(&mut buf);
+        assert_eq!(T::decode(&mut buf.as_slice()).unwrap(), *val);
+    }
+
+    fn compact_rt<T: Compact + PartialEq + fmt::Debug>(val: &T) -> T {
+        let mut buf = Vec::new();
+        val.to_compact(&mut buf);
+        assert!(!buf.is_empty());
+        let (dec, rest) = T::from_compact(&buf, buf.len());
+        assert!(rest.is_empty());
+        assert_eq!(&dec, val);
+        dec
+    }
+
+    fn assert_u64_max_json<T: Serialize + serde::de::DeserializeOwned>(
+        val: &T,
+        key: &str,
+        get: fn(&T) -> u64,
+    ) {
+        let json = serde_json::to_string(val).unwrap();
+        assert!(json.contains(&format!("\"{key}\":\"{}\"", u64::MAX)));
+        assert_eq!(get(&serde_json::from_str::<T>(&json).unwrap()), u64::MAX);
+    }
+
+    fn ids(count: u64) -> H256List {
+        H256List((1..=count).map(H256::from_low_u64_be).collect())
+    }
+
+    fn proof_groups(sizes: &[usize]) -> Option<IngressProofsList> {
+        let p = IngressProof::default().to_block_proof();
+        Some(IngressProofsList(
+            sizes.iter().map(|&n| vec![p.clone(); n]).collect(),
+        ))
+    }
+
+    fn set_pub(h: &mut IrysBlockHeaderV1, txs: u64, groups: &[usize]) {
+        h.data_ledgers[0].tx_ids = ids(txs);
+        h.data_ledgers[0].proofs = proof_groups(groups);
+    }
+
+    fn commit_ledger(count: u64) -> SystemTransactionLedger {
+        SystemTransactionLedger {
+            ledger_id: SystemLedger::Commitment.get_id(),
+            tx_ids: ids(count),
+        }
+    }
+
+    fn add_term_ledgers(h: &mut IrysBlockHeaderV1) {
+        for l in [DL::OneYear, DL::ThirtyDay] {
+            let mut d = h.data_ledgers[1].clone();
+            d.ledger_id = l.get_id();
+            d.proofs = None;
+            d.required_proof_count = None;
+            h.data_ledgers.push(d);
+        }
+    }
+
+    fn set_data_poa(h: &mut IrysBlockHeaderV1, chunk: Vec<u8>) {
+        h.poa.ledger_id = Some(DL::Publish.into());
+        h.poa.tx_path = Some(Base64(vec![1; 16]));
+        h.poa.data_path = Some(Base64(vec![2; 16]));
+        h.chunk_hash = H256(crate::hash_sha256(&chunk));
+        h.poa.chunk = Some(Base64(chunk));
+    }
+
+    fn unbound_v2(edit: impl FnOnce(&mut IrysBlockHeaderV1)) -> IrysBlockHeader {
+        let mut h = mock_header();
+        h.height = 1;
+        // Admission refuses an empty step list; callers replacing `steps` must
+        // set `global_step_number` to at least that length.
+        h.vdf_limiter_info.global_step_number = 1;
+        h.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        edit(&mut h);
+        IrysBlockHeader::V2(h)
+    }
+
+    fn signed_v2(cfg: &Config, edit: impl FnOnce(&mut IrysBlockHeaderV1)) -> IrysBlockHeader {
+        let mut h = unbound_v2(|inner| {
+            edit(inner);
+            // A version 2 capacity header carries no chunk. Callers that set
+            // both paths keep their data chunk.
+            if inner.poa.tx_path.is_none() && inner.poa.data_path.is_none() {
+                inner.poa.chunk = None;
+                inner.poa.ledger_id = None;
+            }
+        });
+        cfg.irys_signer().sign_block_header(&mut h).unwrap();
+        assert!(h.is_signature_valid(cfg.consensus.chain_id));
+        h
+    }
+
+    /// Admission after signing. Counters ignore the hashes `sign` already did.
+    fn groups_hashed(h: &IrysBlockHeader, c: &crate::ConsensusConfig) -> (bool, u64) {
+        crate::reset_ingress_proof_group_hash_count();
+        (
+            h.is_signature_and_poa_chunk_valid(c),
+            crate::ingress_proof_group_hash_count(),
+        )
+    }
+
+    fn mining_hashes(h: &IrysBlockHeader, c: &crate::ConsensusConfig) -> (bool, u64) {
+        crate::reset_mining_hash_count();
+        (
+            h.is_signature_and_poa_chunk_valid(c),
+            crate::mining_hash_count(),
+        )
+    }
+
+    fn assert_v2_groups(
+        cfg: &Config,
+        c: &crate::ConsensusConfig,
+        exp: (bool, u64),
+        edit: impl FnOnce(&mut IrysBlockHeaderV1),
+    ) {
+        assert_eq!(groups_hashed(&signed_v2(cfg, edit), c), exp);
+    }
+
+    fn assert_bound(
+        c: &crate::ConsensusConfig,
+        bound: &'static str,
+        at: impl FnOnce(&mut IrysBlockHeaderV1),
+        over: impl FnOnce(&mut IrysBlockHeaderV1),
+    ) {
+        unbound_v2(at).check_v2_admission_bounds(c).expect(bound);
+        assert_eq!(
+            unbound_v2(over).check_v2_admission_bounds(c),
+            Err(Bound(bound)),
+            "{bound}"
+        );
+    }
+
+    fn assert_mining_bound(
+        cfg: &Config,
+        bound: &'static str,
+        ok: &IrysBlockHeader,
+        at: impl FnOnce(&mut IrysBlockHeaderV1),
+        over: impl FnOnce(&mut IrysBlockHeaderV1),
+    ) {
+        let c = &cfg.consensus;
+        let (at_h, over_h) = (signed_v2(cfg, at), signed_v2(cfg, over));
+        assert_eq!(mining_hashes(ok, c), (true, 1));
+        at_h.check_v2_admission_bounds(c).expect(bound);
+        assert_eq!(mining_hashes(&at_h, c), (true, 1));
+        assert_eq!(over_h.check_v2_admission_bounds(c), Err(Bound(bound)));
+        assert_eq!(mining_hashes(&over_h, c), (false, 0));
+    }
+
+    fn caps_cfg(
+        cfg: &Config,
+        per_tx: u16,
+        per_blk: u16,
+        pub_txs: u64,
+        data: u64,
+        commit: u64,
+    ) -> crate::ConsensusConfig {
+        let mut c = cfg.consensus.clone();
+        c.hardforks.frontier.max_ingress_proofs_per_tx = per_tx;
+        c.hardforks.frontier.max_ingress_proofs_per_block = per_blk;
+        c.mempool.max_publish_txs_per_block = pub_txs;
+        c.mempool.max_data_txs_per_block = data;
+        c.mempool.max_commitment_txs_per_block = commit;
+        c
     }
 
     #[test]
-    fn chunk_total_rejects_overflow_and_a_zero_size() {
-        let two_chunks = tx_with_data_size(2);
-        let overflow = checked_ledger_total_chunks(u64::MAX - 1, &[two_chunks], 1).unwrap_err();
+    fn chunk_total_bounds_overflow_and_zero_size() {
+        let sz = |n| tx_with(H256::zero(), n);
         assert_eq!(
-            overflow,
+            checked_ledger_total_chunks(u64::MAX - 1, &[sz(1)], 1).unwrap(),
+            u64::MAX
+        );
+        assert_eq!(
+            checked_ledger_total_chunks(0, &[sz(u64::MAX)], 1).unwrap(),
+            u64::MAX
+        );
+        assert_eq!(
+            checked_ledger_total_chunks(u64::MAX, &[], 1).unwrap(),
+            u64::MAX
+        );
+        let err = checked_ledger_total_chunks(u64::MAX - 1, &[sz(2)], 1).unwrap_err();
+        assert_eq!(
+            err,
             NotedError::ChunkRangeOverflow {
                 start: u64::MAX - 1,
-                width: 2,
+                width: 2
             }
         );
-
-        let max_tx = tx_with_data_size(u64::MAX);
-        let sum_overflow = calculate_chunks_added(&[max_tx.clone(), max_tx], 1).unwrap_err();
+        let max_tx = sz(u64::MAX);
+        let err = calculate_chunks_added(&[max_tx.clone(), max_tx], 1).unwrap_err();
         assert_eq!(
-            sum_overflow,
+            err,
             NotedError::ChunkRangeOverflow {
                 start: u64::MAX,
-                width: u64::MAX,
+                width: u64::MAX
             }
         );
-
-        let zero = tx_with_data_size(0);
         assert_eq!(
-            calculate_chunks_added(&[zero], 32).unwrap_err(),
+            calculate_chunks_added(&[sz(0)], 32).unwrap_err(),
             NotedError::DataSizeZero
         );
     }
 
     #[test]
-    fn poa_data_rlp_round_trip_includes_chunk() {
-        let data = PoaData {
+    fn subtypes_rlp_compact_and_u64_json_round_trips() {
+        // PoaData canonical RLP includes chunk bytes.
+        let poa = PoaData {
             partition_chunk_offset: 321,
             partition_hash: H256::random(),
             chunk: Some(Base64(vec![42; 16])),
@@ -2157,23 +2263,17 @@ mod tests {
             tx_path: None,
             data_path: Some(Base64(vec![13; 16])),
         };
+        let (mut buf, mut canon) = (Vec::new(), Vec::new());
+        poa.encode(&mut buf);
+        let dec_poa = PoaData::decode(&mut buf.as_slice()).unwrap();
+        assert_eq!(dec_poa, poa);
+        dec_poa.encode(&mut canon);
+        assert_eq!(canon, buf);
 
-        let mut buffer = vec![];
-        data.encode(&mut buffer);
-
-        let decoded: PoaData = Decodable::decode(&mut buffer.as_slice()).unwrap();
-        assert_eq!(decoded, data);
-
-        let mut canonical = vec![];
-        decoded.encode(&mut canonical);
-        assert_eq!(canonical, buffer);
-    }
-
-    #[test]
-    fn test_vdf_limiter_info_rlp_round_trip() {
-        let data = VDFLimiterInfo {
+        // VDFLimiterInfo RLP, Compact, and u64::MAX stringified JSON.
+        let vdf = VDFLimiterInfo {
             output: H256::random(),
-            global_step_number: 42,
+            global_step_number: u64::MAX,
             seed: H256::random(),
             next_seed: H256::random(),
             prev_output: H256::random(),
@@ -2182,118 +2282,101 @@ mod tests {
             vdf_difficulty: Some(123),
             next_vdf_difficulty: Some(321),
         };
+        rlp_rt(&vdf);
+        compact_rt(&vdf);
+        assert_u64_max_json(&vdf, "globalStepNumber", |v| v.global_step_number);
 
-        // action
-        let mut buffer = vec![];
-        data.encode(&mut buffer);
-        let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
-
-        // Assert
-        assert_eq!(data, decoded);
-    }
-
-    #[test]
-    fn test_vdf_limiter_info_compact_round_trip() {
-        let data = VDFLimiterInfo {
-            output: H256::random(),
-            global_step_number: 42,
-            seed: H256::random(),
-            next_seed: H256::random(),
-            prev_output: H256::random(),
-            last_step_checkpoints: H256List(vec![H256::random(), H256::random()]),
-            steps: H256List(vec![H256::random(), H256::random()]),
-            vdf_difficulty: Some(123),
-            next_vdf_difficulty: Some(321),
-        };
-
-        // action
-        let mut buffer = vec![];
-        data.to_compact(&mut buffer);
-        let (decoded, ..) = VDFLimiterInfo::from_compact(buffer.as_slice(), buffer.len());
-
-        // Assert
-        assert_eq!(data, decoded);
-    }
-
-    #[test]
-    fn test_storage_transaction_ledger_rlp_round_trip() {
-        // setup
-        let data = DataTransactionLedger {
-            ledger_id: DataLedger::Submit.into(),
+        // DataTransactionLedger RLP and expires u64::MAX stringified JSON.
+        let p = IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::new(Signature::test_signature()),
+            tx_id: H256::random(),
+            data_root: DataRoot(H256::random()),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
+            ingress_root: crate::IngressRoot(H256::random()),
+            chain_id: 1,
+            anchor: H256::from([10_u8; 32]),
+        });
+        let dtl = Dtl {
+            ledger_id: DL::Submit.into(),
             tx_root: H256::random(),
             tx_ids: H256List(vec![]),
             total_chunks: 55,
-            expires: None,
-            proofs: Some(IngressProofsList(vec![vec![
-                IngressProof::V2(IngressProofV2 {
-                    signature: IrysSignature::new(Signature::test_signature()),
-                    tx_id: H256::random(),
-                    data_root: DataRoot(H256::random()),
-                    data_size: 1,
-                    chunk_start: 0,
-                    chunk_end: 1,
-                    ingress_root: crate::IngressRoot(H256::random()),
-                    chain_id: 1,
-                    anchor: H256::from([10_u8; 32]),
-                })
-                .to_block_proof(),
-            ]])),
+            expires: Some(u64::MAX),
+            proofs: Some(IngressProofsList(vec![vec![p.to_block_proof()]])),
             required_proof_count: None,
         };
+        rlp_rt(&dtl);
+        assert_u64_max_json(&dtl, "expires", |l| l.expires.unwrap());
 
-        // action
-        let mut buffer = vec![];
-        data.encode(&mut buffer);
-        let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
-
-        // Assert
-        assert_eq!(data, decoded);
-    }
-
-    #[test]
-    fn test_system_transaction_ledger_rlp_round_trip() {
-        // setup
-        let system = SystemTransactionLedger {
+        // SystemTransactionLedger RLP and LedgerIndexItem u64::MAX JSON.
+        let sys = SystemTransactionLedger {
             ledger_id: SystemLedger::Commitment.into(),
             tx_ids: H256List(vec![H256::random(), H256::random()]),
         };
-
-        // action
-        let mut buffer = vec![];
-        system.encode(&mut buffer);
-        let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
-
-        // Assert
-        assert_eq!(system, decoded);
+        rlp_rt(&sys);
+        let item = LedgerIndexItem {
+            total_chunks: u64::MAX,
+            ..Default::default()
+        };
+        assert_u64_max_json(&item, "total_chunks", |i| i.total_chunks);
     }
 
     #[test]
-    fn test_irys_block_header_serde_round_trip() {
-        // setup
-        let header = mock_header();
-
-        // action
-        let serialized = serde_json::to_string_pretty(&header).unwrap();
-        let deserialized: IrysBlockHeaderV1 = serde_json::from_str(&serialized).unwrap();
-
-        // Assert
-        assert_eq!(header, deserialized);
-    }
-
-    #[test]
-    fn version_1_signature_hash_includes_poa_chunk() {
-        let header = IrysBlockHeader::V1(mock_header());
-
-        let mut changed_chunk = header.clone();
-        changed_chunk.poa.chunk = Some(Base64(vec![0xA5; 32]));
-        assert_ne!(
-            header.signing_digest(CHAIN_ID),
-            changed_chunk.signing_digest(CHAIN_ID)
+    fn block_header_v1_and_v2_codec_round_trips() {
+        // V1 JSON (including u64::MAX height) and Compact with proofs.
+        let mut v1 = mock_header();
+        v1.height = u64::MAX;
+        assert_u64_max_json(&v1, "height", |h| h.height);
+        let v1_json = serde_json::to_string(&v1).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IrysBlockHeaderV1>(&v1_json).unwrap(),
+            v1
         );
+
+        let mut p = IngressProof::default();
+        p.signature = IrysSignature::new(Signature::test_signature());
+        let def = IngressProof::default().to_block_proof();
+        v1.data_ledgers[DL::Publish].proofs = Some(IngressProofsList(vec![vec![
+            p.to_block_proof(),
+            def.clone(),
+            def,
+        ]]));
+        compact_rt(&v1);
+
+        // Signed V2 JSON, CombinedBlockHeader JSON, and Compact round-trips.
+        let cfg = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut signed = IrysBlockHeader::V2(mock_header());
+        cfg.irys_signer().sign_block_header(&mut signed).unwrap();
+        let j = serde_json::to_string(&signed).unwrap();
+        let v2_json: IrysBlockHeader = serde_json::from_str(&j).unwrap();
+        let comb = CombinedBlockHeader {
+            irys: signed.clone(),
+            execution: ExecutionHeader::default(),
+        };
+        let cj = serde_json::to_string(&comb).unwrap();
+        let dec_comb: CombinedBlockHeader = serde_json::from_str(&cj).unwrap();
+        for h in [v2_json, dec_comb.irys, compact_rt(&signed)] {
+            assert_eq!(
+                (h.version(), h.is_signature_valid(CHAIN_ID), h),
+                (2, true, signed.clone())
+            );
+        }
     }
 
     #[test]
-    fn version_1_signing_preimage_matches_legacy_rlp() {
+    fn version_1_signing_legacy_rlp_fields_and_mismatched_proofs() {
+        // V1 signing digest covers poa.chunk.
+        let v1_base = IrysBlockHeader::V1(mock_header());
+        let mut v1_chunk = v1_base.clone();
+        v1_chunk.poa.chunk = Some(Base64(vec![0xA5; 32]));
+        assert_ne!(
+            v1_base.signing_digest(CHAIN_ID),
+            v1_chunk.signing_digest(CHAIN_ID)
+        );
+
+        // V1 signing preimage matches legacy field-by-field RLP encoding.
         #[derive(RlpEncodable)]
         #[rlp(trailing)]
         struct LegacyPoaData {
@@ -2304,7 +2387,6 @@ mod tests {
             tx_path: Option<Base64>,
             data_path: Option<Base64>,
         }
-
         #[derive(RlpEncodable)]
         #[rlp(trailing)]
         struct LegacyHeaderSigningFields {
@@ -2324,1690 +2406,671 @@ mod tests {
             miner_address: IrysAddress,
             timestamp: UnixTimestampMs,
             system_ledgers: Vec<SystemTransactionLedger>,
-            data_ledgers: Vec<DataTransactionLedger>,
+            data_ledgers: Vec<Dtl>,
             evm_block_hash: B256,
             vdf_limiter_info: VDFLimiterInfo,
             oracle_irys_price: IrysTokenPrice,
             ema_irys_price: IrysTokenPrice,
             treasury: U256,
         }
-
-        let header = mock_header();
+        let h = mock_header();
         let legacy = LegacyHeaderSigningFields {
-            height: header.height,
-            diff: header.diff,
-            cumulative_diff: header.cumulative_diff,
-            solution_hash: header.solution_hash,
-            last_diff_timestamp: header.last_diff_timestamp,
-            previous_solution_hash: header.previous_solution_hash,
-            last_epoch_hash: header.last_epoch_hash,
-            chunk_hash: header.chunk_hash,
-            previous_block_hash: header.previous_block_hash,
-            previous_cumulative_diff: header.previous_cumulative_diff,
+            height: h.height,
+            diff: h.diff,
+            cumulative_diff: h.cumulative_diff,
+            solution_hash: h.solution_hash,
+            last_diff_timestamp: h.last_diff_timestamp,
+            previous_solution_hash: h.previous_solution_hash,
+            last_epoch_hash: h.last_epoch_hash,
+            chunk_hash: h.chunk_hash,
+            previous_block_hash: h.previous_block_hash,
+            previous_cumulative_diff: h.previous_cumulative_diff,
             poa: LegacyPoaData {
-                partition_chunk_offset: header.poa.partition_chunk_offset,
-                partition_hash: header.poa.partition_hash,
-                chunk: header.poa.chunk.clone(),
-                ledger_id: header.poa.ledger_id,
-                tx_path: header.poa.tx_path.clone(),
-                data_path: header.poa.data_path.clone(),
+                partition_chunk_offset: h.poa.partition_chunk_offset,
+                partition_hash: h.poa.partition_hash,
+                chunk: h.poa.chunk.clone(),
+                ledger_id: h.poa.ledger_id,
+                tx_path: h.poa.tx_path.clone(),
+                data_path: h.poa.data_path.clone(),
             },
-            reward_address: header.reward_address,
-            reward_amount: header.reward_amount,
-            miner_address: header.miner_address,
-            timestamp: header.timestamp,
-            system_ledgers: header.system_ledgers.clone(),
-            data_ledgers: header.data_ledgers.clone(),
-            evm_block_hash: header.evm_block_hash,
-            vdf_limiter_info: header.vdf_limiter_info.clone(),
-            oracle_irys_price: header.oracle_irys_price,
-            ema_irys_price: header.ema_irys_price,
-            treasury: header.treasury,
+            reward_address: h.reward_address,
+            reward_amount: h.reward_amount,
+            miner_address: h.miner_address,
+            timestamp: h.timestamp,
+            system_ledgers: h.system_ledgers.clone(),
+            data_ledgers: h.data_ledgers.clone(),
+            evm_block_hash: h.evm_block_hash,
+            vdf_limiter_info: h.vdf_limiter_info.clone(),
+            oracle_irys_price: h.oracle_irys_price,
+            ema_irys_price: h.ema_irys_price,
+            treasury: h.treasury,
         };
-        let mut legacy_inner = Vec::new();
+        let (mut legacy_inner, mut expected) = (Vec::new(), Vec::new());
         legacy.encode(&mut legacy_inner);
-        let mut expected = Vec::new();
         encode_rlp_version(legacy_inner, 1, &mut expected);
-
         assert_eq!(
-            IrysBlockHeader::V1(header).signing_digest(CHAIN_ID),
+            IrysBlockHeader::V1(h).signing_digest(CHAIN_ID),
             keccak256(expected).0
         );
-    }
 
-    #[test]
-    fn signed_version_2_json_api_and_compact_round_trip() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let signer = config.irys_signer();
-        let mut header = IrysBlockHeader::V2(mock_header());
-        signer.sign_block_header(&mut header).unwrap();
-
-        let json = serde_json::to_string(&header).unwrap();
-        let json_header: IrysBlockHeader = serde_json::from_str(&json).unwrap();
-        assert_eq!(json_header.version(), 2);
-        assert!(json_header.is_signature_valid(CHAIN_ID));
-        assert_eq!(json_header, header);
-
-        let combined = CombinedBlockHeader {
-            irys: header.clone(),
-            execution: ExecutionHeader::default(),
-        };
-        let api_json = serde_json::to_string(&combined).unwrap();
-        let api_header: CombinedBlockHeader = serde_json::from_str(&api_json).unwrap();
-        assert_eq!(api_header.irys.version(), 2);
-        assert!(api_header.irys.is_signature_valid(CHAIN_ID));
-        assert_eq!(api_header.irys, header);
-
-        let mut buffer = Vec::new();
-        header.to_compact(&mut buffer);
-        let (compact_header, rest) = IrysBlockHeader::from_compact(&buffer, buffer.len());
-        assert!(rest.is_empty());
-        assert_eq!(compact_header.version(), 2);
-        assert!(compact_header.is_signature_valid(CHAIN_ID));
-        assert_eq!(compact_header, header);
-    }
-
-    #[test]
-    fn test_irys_header_compact_round_trip() {
-        // setup
-        let mut header = mock_header();
-        let mut buf = vec![];
-
-        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![vec![
-            IngressProof::default().to_block_proof(),
-            IngressProof::default().to_block_proof(),
-            IngressProof::default().to_block_proof(),
-        ]]));
-
-        println!("{}", serde_json::to_string_pretty(&header).unwrap());
-
-        // action
-        header.to_compact(&mut buf);
-        assert!(!buf.is_empty(), "expect data to be written into the buffer");
-        let (derived_header, rest_of_the_buffer) = IrysBlockHeaderV1::from_compact(&buf, buf.len());
-        assert!(
-            rest_of_the_buffer.is_empty(),
-            "the whole buffer should be read"
-        );
-
-        // assert
-        assert_eq!(derived_header, header);
-    }
-
-    #[test]
-    fn test_validate_tx_path() {
-        let mut txs: Vec<DataTransactionHeader> = vec![DataTransactionHeader::default(); 10];
-        for tx in txs.iter_mut() {
-            tx.data_root = DataRoot(H256::from([3_u8; 32]));
-            tx.data_size = 64
-        }
-
-        let (tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(0, &txs, TX_ROOT_TEST_CHUNK_SIZE).unwrap();
-
-        let root = NotedRoot::<TxRootDomain>::from_header(tx_root.0);
-        let mut block_chunk_offset = 0;
-        for (leaf_index, proof) in proofs.into_iter().enumerate() {
-            let entry =
-                DataTransactionLedger::tx_root_entry(0, &txs[leaf_index], TX_ROOT_TEST_CHUNK_SIZE);
-            let opened = verify_tx_root_proof_at_offset(
-                &root,
-                leaf_index,
-                txs.len(),
-                &NotedProof::from_block(proof.proof),
-                &entry,
-                block_chunk_offset,
-            )
-            .unwrap();
-            assert_eq!(opened.start, block_chunk_offset);
-            block_chunk_offset = opened.end;
-        }
-        assert_eq!(block_chunk_offset, 160);
-    }
-
-    #[test]
-    fn test_irys_block_header_signing() {
-        // setup
+        // V1 signature covers every signed field, block_hash, and ingress proof signatures.
+        let cfg = Config::new_with_random_peer_id(NodeConfig::testing());
+        let signer = cfg.irys_signer();
         let mut header = IrysBlockHeader::V1(mock_header());
-        let testing_config = NodeConfig::testing();
-        let config = Config::new_with_random_peer_id(testing_config);
-        let signer = config.irys_signer();
-
-        // action
-        // sign the block header
+        let mut proof = IngressProof::default();
+        proof.signature = IrysSignature::new(Signature::test_signature());
+        header.data_ledgers[DL::Publish].proofs =
+            Some(IngressProofsList(vec![vec![proof.to_block_proof()]]));
         signer.sign_block_header(&mut header).unwrap();
-        let block_hash = keccak256(header.signature.as_bytes()).0;
-
-        // assert signature
-        assert_eq!(H256::from(block_hash), header.block_hash);
+        assert_eq!(
+            H256::from(keccak256(header.signature.as_bytes()).0),
+            header.block_hash
+        );
         assert!(header.is_signature_valid(CHAIN_ID));
-        let mut rng = StdRng::from_seed([42_u8; 32]);
 
-        // assert that updating values changes the hash
+        let mut rng = StdRng::from_seed([42_u8; 32]);
         let fields: &[fn(&mut IrysBlockHeader) -> &mut [u8]] = &[
-            |h: &mut IrysBlockHeader| h.height.as_mut_bytes(),
-            |h: &mut IrysBlockHeader| h.last_diff_timestamp.as_mut_bytes(),
-            |h: &mut IrysBlockHeader| h.solution_hash.as_bytes_mut(),
-            |h: &mut IrysBlockHeader| h.previous_solution_hash.as_bytes_mut(),
-            |h: &mut IrysBlockHeader| h.last_epoch_hash.as_bytes_mut(),
-            |h: &mut IrysBlockHeader| h.chunk_hash.as_bytes_mut(),
-            |h: &mut IrysBlockHeader| h.previous_block_hash.as_bytes_mut(),
-            |h: &mut IrysBlockHeader| h.reward_address.as_mut_bytes(),
-            |h: &mut IrysBlockHeader| h.miner_address.as_mut_bytes(),
-            |h: &mut IrysBlockHeader| h.timestamp.as_mut_bytes(),
-            |h: &mut IrysBlockHeader| h.data_ledgers[0].ledger_id.as_mut_bytes(),
-            |h: &mut IrysBlockHeader| h.data_ledgers[0].total_chunks.as_mut_bytes(),
-            |h: &mut IrysBlockHeader| h.evm_block_hash.as_mut_bytes(),
-            |h: &mut IrysBlockHeader| h.vdf_limiter_info.global_step_number.as_mut_bytes(),
+            |h| h.height.as_mut_bytes(),
+            |h| h.last_diff_timestamp.as_mut_bytes(),
+            |h| h.solution_hash.as_bytes_mut(),
+            |h| h.previous_solution_hash.as_bytes_mut(),
+            |h| h.last_epoch_hash.as_bytes_mut(),
+            |h| h.chunk_hash.as_bytes_mut(),
+            |h| h.previous_block_hash.as_bytes_mut(),
+            |h| h.reward_address.as_mut_bytes(),
+            |h| h.miner_address.as_mut_bytes(),
+            |h| h.timestamp.as_mut_bytes(),
+            |h| h.data_ledgers[0].ledger_id.as_mut_bytes(),
+            |h| h.data_ledgers[0].total_chunks.as_mut_bytes(),
+            |h| h.evm_block_hash.as_mut_bytes(),
+            |h| h.vdf_limiter_info.global_step_number.as_mut_bytes(),
         ];
         for get_field in fields {
-            let mut header_clone = header.clone();
-            let get_field = get_field(&mut header_clone);
-            rng.fill(get_field);
-            assert!(!header_clone.is_signature_valid(CHAIN_ID));
+            let mut m = header.clone();
+            rng.fill(get_field(&mut m));
+            assert!(!m.is_signature_valid(CHAIN_ID));
         }
-
-        // assert that changing the block hash changes the validation result to invalid
+        let mut mp = header.clone();
+        mp.data_ledgers[DL::Publish].proofs.as_mut().unwrap().0[0][0].signature =
+            IrysSignature::default();
+        assert!(!mp.is_signature_valid(CHAIN_ID));
         header.block_hash = H256::random();
         assert!(!header.is_signature_valid(CHAIN_ID));
+
+        // Version 1 admission does not enforce the version 2 proof-group shape.
+        let mut v1_m = mock_header();
+        set_pub(&mut v1_m, 1, &[1, 0]);
+        let mut v1_m = IrysBlockHeader::V1(v1_m);
+        signer.sign_block_header(&mut v1_m).unwrap();
+        assert!(v1_m.is_signature_valid(cfg.consensus.chain_id));
+        assert!(v1_m.is_signature_and_poa_chunk_valid(&cfg.consensus));
     }
 
-    /// A version 2 capacity header has no PoA chunk. A data header still
-    /// binds the carried chunk to `chunk_hash` before the signature check
-    /// spends a commitment hash on a chunk that cannot pass.
+    /// A version 2 capacity header has no PoA chunk; a data header binds the
+    /// carried chunk to `chunk_hash` and `chunk_size` before hashing. Chain id
+    /// and chunk size are not interchangeable, and high-s signatures are refused.
     #[test]
-    fn version_2_capacity_header_carries_no_poa_chunk() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let consensus = &config.consensus;
-
-        let mut capacity = IrysBlockHeader::V2(mock_header());
-        capacity.vdf_limiter_info.global_step_number = 1;
-        capacity.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        capacity.poa.tx_path = None;
-        capacity.poa.data_path = None;
-        capacity.poa.ledger_id = None;
-        capacity.poa.chunk = None;
-        config
-            .irys_signer()
-            .sign_block_header(&mut capacity)
-            .unwrap();
-        crate::reset_mining_hash_count();
-        assert!(
-            capacity.is_signature_and_poa_chunk_valid(consensus),
-            "a version 2 capacity header with no chunk is authentic"
+    fn version_2_poa_chunk_capacity_chain_id_and_high_s() {
+        const SECP256K1N: alloy_primitives::U256 = alloy_primitives::uint!(
+            0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256
         );
-        assert!(
-            crate::mining_hash_count() > 0,
-            "a valid capacity header reaches the commitment hash"
-        );
-
-        let mut carried = capacity.clone();
-        carried.poa.chunk = Some(Base64(vec![0xA5; 32]));
-        assert!(carried.is_signature_valid(consensus.chain_id));
-        crate::reset_mining_hash_count();
-        assert!(
-            !carried.is_signature_and_poa_chunk_valid(consensus),
-            "a version 2 capacity header must not carry a chunk"
-        );
-        assert_eq!(
-            crate::mining_hash_count(),
-            0,
-            "a carried capacity chunk is refused before the commitment hash"
-        );
-
-        let chunk = vec![0xA5; 32];
-        let mut data = capacity;
-        data.poa.ledger_id = Some(DataLedger::Publish.into());
-        data.poa.tx_path = Some(Base64(vec![1; 16]));
-        data.poa.data_path = Some(Base64(vec![2; 16]));
-        data.poa.chunk = Some(Base64(chunk.clone()));
-        data.chunk_hash = H256::from(crate::hash_sha256(&chunk));
-        config.irys_signer().sign_block_header(&mut data).unwrap();
-        assert!(data.is_signature_and_poa_chunk_valid(consensus));
-
-        let mut missing = data;
-        missing.poa.chunk = None;
-        assert!(missing.is_signature_valid(consensus.chain_id));
-        crate::reset_mining_hash_count();
-        assert!(!missing.is_signature_and_poa_chunk_valid(consensus));
-        assert_eq!(crate::mining_hash_count(), 0);
-    }
-
-    #[test]
-    fn version_2_full_header_authentication_checks_the_poa_chunk() {
-        let chunk = vec![0xA5; 32];
-        let mut header = IrysBlockHeader::V2(mock_header());
-        header.vdf_limiter_info.global_step_number = 1;
-        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        header.poa.ledger_id = Some(DataLedger::Publish.into());
-        header.poa.tx_path = Some(Base64(vec![1; 16]));
-        header.poa.data_path = Some(Base64(vec![2; 16]));
-        header.chunk_hash = H256::from(crate::hash_sha256(&chunk));
-        header.poa.chunk = Some(Base64(chunk));
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        config.irys_signer().sign_block_header(&mut header).unwrap();
-        // The testing chunk size is not the mainnet one, so the limit must follow the config.
-        let chunk_size = config.consensus.chunk_size;
+        let cfg = Config::new_with_random_peer_id(NodeConfig::testing());
+        let c = &cfg.consensus;
+        let chunk_size = c.chunk_size;
         assert_ne!(chunk_size, crate::ConsensusConfig::CHUNK_SIZE);
+        assert_ne!(c.chain_id, chunk_size);
 
-        assert!(header.is_signature_and_poa_chunk_valid(&config.consensus));
+        // Capacity header: no chunk passes and hashes; carried chunk is refused before hashing.
+        let capacity = signed_v2(&cfg, |_| {});
+        assert_eq!(mining_hashes(&capacity, c), (true, 1));
+        let mut carried = capacity;
+        carried.poa.chunk = Some(Base64(vec![0xA5; 32]));
+        assert!(carried.is_signature_valid(c.chain_id));
+        assert_eq!(mining_hashes(&carried, c), (false, 0));
 
-        let mut changed = header.clone();
-        changed.poa.chunk = Some(Base64(vec![0x5A; 32]));
-        assert!(changed.is_signature_valid(CHAIN_ID));
-        assert!(!changed.is_signature_and_poa_chunk_valid(&config.consensus));
+        // Data header: matching chunk passes; wrong/missing/oversized chunks fail.
+        let data = signed_v2(&cfg, |h| set_data_poa(h, vec![0xA5; 32]));
+        assert!(data.is_signature_and_poa_chunk_valid(c));
 
-        let mut missing = header.clone();
+        let mut wrong = data.clone();
+        wrong.poa.chunk = Some(Base64(vec![0x5A; 32]));
+        assert!(wrong.is_signature_valid(CHAIN_ID) && !wrong.is_signature_and_poa_chunk_valid(c));
+
+        let mut missing = data.clone();
         missing.poa.chunk = None;
-        assert!(missing.is_signature_valid(CHAIN_ID));
-        assert!(!missing.is_signature_and_poa_chunk_valid(&config.consensus));
+        assert!(missing.is_signature_valid(c.chain_id));
+        assert_eq!(mining_hashes(&missing, c), (false, 0));
 
-        let mut too_long = header;
-        let chunk_limit = usize::try_from(chunk_size).unwrap();
-        let oversized_chunk = vec![0; chunk_limit + 1];
-        too_long.chunk_hash = H256::from(crate::hash_sha256(&oversized_chunk));
-        too_long.poa.chunk = Some(Base64(oversized_chunk));
-        config
-            .irys_signer()
-            .sign_block_header(&mut too_long)
-            .unwrap();
-        assert!(too_long.is_signature_valid(CHAIN_ID));
-        assert_eq!(
-            H256::from(crate::hash_sha256(
-                too_long.poa.chunk.as_ref().unwrap().as_ref()
-            )),
-            too_long.chunk_hash
-        );
-        assert!(!too_long.is_signature_and_poa_chunk_valid(&config.consensus));
+        let over = signed_v2(&cfg, |h| set_data_poa(h, vec![0; chunk_size as usize + 1]));
+        assert!(over.is_signature_valid(CHAIN_ID));
+        let h_over = H256(crate::hash_sha256(
+            over.poa.chunk.as_ref().unwrap().as_ref(),
+        ));
+        assert_eq!(h_over, over.chunk_hash);
+        assert_eq!(mining_hashes(&over, c), (false, 0));
+
+        // Exact chunk_size passes; chain_id and chunk_size are both u64 and not interchangeable.
+        let full = signed_v2(&cfg, |h| set_data_poa(h, vec![0xA5; chunk_size as usize]));
+        assert!(full.is_signature_valid(c.chain_id) && !full.is_signature_valid(c.chunk_size));
+        assert!(full.is_signature_and_poa_chunk_valid(c));
+
+        // High-s form (r, n - s, !v) keeps the block hash unchanged but fails signature check.
+        let mut hi = data;
+        let s = hi.signature.reth_signature();
+        hi.signature = IrysSignature::new(Signature::new(s.r(), SECP256K1N - s.s(), !s.v()));
+        assert_eq!(hi.compute_block_hash(CHAIN_ID), hi.block_hash);
+        assert!(!hi.is_signature_valid(CHAIN_ID));
     }
 
-    /// A peer can send proof groups that do not match the transaction ids.
-    /// The block hash still covers that list, so a correct hash and signature
-    /// are not enough. Full-header admission rejects the shape before it hashes.
+    /// Each admission bound matches full validation and rejects one step past the
+    /// limit before the commitment hash. Configured proof caps, publish-only
+    /// proof placement, shared term caps, and epoch commitment ceilings are also
+    /// enforced before hashing.
     #[test]
-    fn version_2_full_header_rejects_unmatched_proof_groups() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let consensus = &config.consensus;
-        let proof = IngressProof::default().to_block_proof();
-
-        let signed = |tx_count: usize, groups: Option<Vec<Vec<_>>>| {
-            let mut inner = mock_header();
-            inner.vdf_limiter_info.global_step_number = 1;
-            inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-            inner.data_ledgers[0].tx_ids = H256List(
-                (1..=tx_count)
-                    .map(|byte| H256::from([u8::try_from(byte).unwrap(); 32]))
-                    .collect(),
-            );
-            inner.data_ledgers[0].proofs = groups.map(IngressProofsList);
-            // The mock PoA is capacity. A version 2 capacity header has no chunk.
-            inner.poa.chunk = None;
-            inner.poa.ledger_id = None;
-            let mut header = IrysBlockHeader::V2(inner);
-            config.irys_signer().sign_block_header(&mut header).unwrap();
-            assert!(
-                header.is_signature_valid(consensus.chain_id),
-                "the block hash and signature are correct"
-            );
-            header
-        };
-
-        let absent = signed(0, None);
-        assert!(absent.is_signature_and_poa_chunk_valid(consensus));
-
-        let matched = signed(2, Some(vec![vec![proof.clone()], vec![proof.clone()]]));
-        assert!(matched.is_signature_and_poa_chunk_valid(consensus));
-
-        let extra_empty = signed(1, Some(vec![vec![proof.clone()], vec![]]));
-        assert!(!extra_empty.is_signature_and_poa_chunk_valid(consensus));
-
-        let missing = signed(2, Some(vec![vec![proof.clone()]]));
-        assert!(!missing.is_signature_and_poa_chunk_valid(consensus));
-
-        let empty_middle = signed(3, Some(vec![vec![proof.clone()], vec![], vec![proof]]));
-        assert!(!empty_middle.is_signature_and_poa_chunk_valid(consensus));
-    }
-
-    fn ids(count: u64) -> H256List {
-        H256List((1..=count).map(H256::from_low_u64_be).collect())
-    }
-
-    fn proof_groups(sizes: &[usize]) -> Option<IngressProofsList> {
-        let proof = IngressProof::default().to_block_proof();
-        Some(IngressProofsList(
-            sizes
-                .iter()
-                .map(|size| vec![proof.clone(); *size])
-                .collect(),
-        ))
-    }
-
-    fn signed_v2(config: &Config, build: impl FnOnce(&mut IrysBlockHeaderV1)) -> IrysBlockHeader {
-        let mut inner = mock_header();
-        // Admission refuses an empty step list. A caller that replaces `steps`
-        // must set `global_step_number` to at least that length.
-        inner.vdf_limiter_info.global_step_number = 1;
-        inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        build(&mut inner);
-        // A version 2 capacity header carries no chunk. Callers that set both
-        // paths keep the chunk the mock header already has.
-        if inner.poa.tx_path.is_none() && inner.poa.data_path.is_none() {
-            inner.poa.chunk = None;
-            inner.poa.ledger_id = None;
-        }
-        let mut header = IrysBlockHeader::V2(inner);
-        config.irys_signer().sign_block_header(&mut header).unwrap();
-        assert!(
-            header.is_signature_valid(config.consensus.chain_id),
-            "the block hash and signature are correct, so only the admission bounds can reject"
-        );
-        header
-    }
-
-    /// Admission after signing. The counter ignores the hashes `sign` already did.
-    fn groups_hashed_by_admission(
-        header: &IrysBlockHeader,
-        consensus: &crate::ConsensusConfig,
-    ) -> (bool, u64) {
-        crate::reset_ingress_proof_group_hash_count();
-        let admitted = header.is_signature_and_poa_chunk_valid(consensus);
-        (admitted, crate::ingress_proof_group_hash_count())
-    }
-
-    /// The mining hash reads path bytes and checkpoint lists. Signing does too,
-    /// so the count starts after the signature assert.
-    fn mining_hashes_by_admission(
-        header: &IrysBlockHeader,
-        consensus: &crate::ConsensusConfig,
-    ) -> (bool, u64) {
-        crate::reset_mining_hash_count();
-        let admitted = header.is_signature_and_poa_chunk_valid(consensus);
-        (admitted, crate::mining_hash_count())
-    }
-
-    /// Each bound uses the same limit full validation uses. A header at that
-    /// limit passes admission and hashes once. One step past it is
-    /// [`V2AdmissionError::Bound`] and rejected before the commitment hash.
-    #[test]
-    fn admission_accepts_a_header_at_each_validation_bound() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let consensus = &config.consensus;
-        let max_tx = max_tx_path_len();
+    fn version_2_admission_bounds_and_caps_before_hashing() {
+        let cfg = Config::new_with_random_peer_id(NodeConfig::testing());
+        let c = &cfg.consensus;
+        let (max_tx, max_data) = (max_tx_path_len(), irys_data_tree::max_chunk_path_len());
         assert_eq!(max_tx, 1_320);
-        let max_data = irys_data_tree::max_chunk_path_len();
-        let checkpoints = consensus.vdf.num_checkpoints_in_vdf_step;
-        let per_block = consensus.mempool.max_commitment_txs_per_block;
-        let epoch_len = consensus.epoch.num_blocks_in_epoch;
-        let ceiling = per_block.saturating_mul(epoch_len.saturating_sub(1));
-        let max_publish = consensus.mempool.max_publish_txs_per_block;
-        let max_term = consensus.mempool.max_data_txs_per_block;
-        let base = signed_v2(&config, |_| {});
+        let cp = c.vdf.num_checkpoints_in_vdf_step;
+        let (per_blk, epoch_len) = (
+            c.mempool.max_commitment_txs_per_block,
+            c.epoch.num_blocks_in_epoch,
+        );
+        let ceiling = per_blk.saturating_mul(epoch_len.saturating_sub(1));
+        let (max_pub, max_term) = (
+            c.mempool.max_publish_txs_per_block,
+            c.mempool.max_data_txs_per_block,
+        );
+        let base = signed_v2(&cfg, |_| {});
         let max_per_tx = usize::from(
-            consensus
-                .hardforks
+            c.hardforks
                 .max_ingress_proofs_per_tx_at(base.timestamp_secs()),
         );
 
-        base.check_v2_admission_bounds(consensus)
-            .expect("the base header is inside every validation bound");
+        base.check_v2_admission_bounds(c).unwrap();
         IrysBlockHeader::V1(mock_header())
-            .check_v2_admission_bounds(consensus)
-            .expect("version 1 does not use these bounds");
+            .check_v2_admission_bounds(c)
+            .unwrap();
 
-        // Mining-field bounds (paths, checkpoints, VDF steps) — rejected before the mining hash.
-        assert_v2_mining_bound(
-            consensus,
-            &signed_v2(&config, |h| h.poa.tx_path = Some(Base64(vec![0; 27 * 40]))),
-            &signed_v2(&config, |h| h.poa.tx_path = Some(Base64(vec![0; max_tx]))),
-            &signed_v2(&config, |h| {
-                h.poa.tx_path = Some(Base64(vec![0; max_tx + 1]))
-            }),
-            "transaction path",
-        );
-        assert_v2_mining_bound(
-            consensus,
-            &base,
-            &signed_v2(&config, |h| {
-                h.poa.data_path = Some(Base64(vec![0; max_data]))
-            }),
-            &signed_v2(&config, |h| {
-                h.poa.data_path = Some(Base64(vec![0; max_data + 1]));
-            }),
-            "data path",
-        );
-        let step_count = checkpoints + 8;
-        assert_v2_mining_bound(
-            consensus,
-            &base,
-            &signed_v2(&config, |h| {
-                h.vdf_limiter_info.global_step_number = u64::try_from(step_count).unwrap();
-                h.vdf_limiter_info.last_step_checkpoints =
-                    H256List(vec![H256::zero(); checkpoints]);
-                h.vdf_limiter_info.steps = H256List(vec![H256::zero(); step_count]);
-            }),
-            &signed_v2(&config, |h| {
-                h.vdf_limiter_info.last_step_checkpoints =
-                    H256List(vec![H256::zero(); checkpoints + 1]);
-            }),
-            "last step checkpoints",
-        );
-        assert_v2_mining_bound(
-            consensus,
-            &base,
-            &signed_v2(&config, |h| {
-                h.vdf_limiter_info.global_step_number = 64;
-                h.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(1); 64]);
-            }),
-            &signed_v2(&config, |h| {
-                h.vdf_limiter_info.global_step_number = 64;
-                h.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(1); 65]);
-            }),
-            "vdf steps",
-        );
-        let empty_steps = signed_v2(&config, |h| {
-            h.vdf_limiter_info.global_step_number = 1;
-            h.vdf_limiter_info.steps = H256List::new();
-        });
-        assert_eq!(
-            empty_steps.check_v2_admission_bounds(consensus),
-            Err(V2AdmissionError::Bound("vdf steps"))
-        );
-        assert_eq!(
-            mining_hashes_by_admission(&empty_steps, consensus),
-            (false, 0)
-        );
-
-        // Missing or oversized data PoA chunk is rejected before any commitment hash.
-        for header in [
-            signed_v2(&config, |h| {
-                h.poa.ledger_id = Some(DataLedger::Publish.into());
-                h.poa.tx_path = Some(Base64(vec![1; 16]));
-                h.poa.data_path = Some(Base64(vec![2; 16]));
-                h.poa.chunk = None;
-            }),
-            signed_v2(&config, |h| {
-                h.poa.ledger_id = Some(DataLedger::Publish.into());
-                h.poa.tx_path = Some(Base64(vec![1; 16]));
-                h.poa.data_path = Some(Base64(vec![2; 16]));
-                let bytes = vec![0_u8; usize::try_from(consensus.chunk_size).unwrap() + 1];
-                h.chunk_hash = H256::from(crate::hash_sha256(&bytes));
-                h.poa.chunk = Some(Base64(bytes));
-            }),
+        // Proof-group shape matching tx_ids.
+        for (n, groups, ok) in [
+            (0_u64, None, true),
+            (2, proof_groups(&[1, 1]), true),
+            (1, proof_groups(&[1, 0]), false),
+            (2, proof_groups(&[1]), false),
+            (3, proof_groups(&[1, 0, 1]), false),
         ] {
-            assert_eq!(mining_hashes_by_admission(&header, consensus), (false, 0));
+            let hdr = signed_v2(&cfg, |h| {
+                h.data_ledgers[0].tx_ids = ids(n);
+                h.data_ledgers[0].proofs = groups;
+            });
+            assert_eq!(hdr.is_signature_and_poa_chunk_valid(c), ok);
         }
 
+        // Mining-field bounds (paths, checkpoints, VDF steps) — rejected before the mining hash.
+        let tx_ok = signed_v2(&cfg, |h| h.poa.tx_path = Some(Base64(vec![0; 27 * 40])));
+        assert_mining_bound(
+            &cfg,
+            "transaction path",
+            &tx_ok,
+            |h| h.poa.tx_path = Some(Base64(vec![0; max_tx])),
+            |h| h.poa.tx_path = Some(Base64(vec![0; max_tx + 1])),
+        );
+        assert_mining_bound(
+            &cfg,
+            "data path",
+            &base,
+            |h| h.poa.data_path = Some(Base64(vec![0; max_data])),
+            |h| h.poa.data_path = Some(Base64(vec![0; max_data + 1])),
+        );
+        let step_n = cp + 8;
+        assert_mining_bound(
+            &cfg,
+            "last step checkpoints",
+            &base,
+            |h| {
+                h.vdf_limiter_info.global_step_number = step_n as u64;
+                h.vdf_limiter_info.last_step_checkpoints = H256List(vec![H256::zero(); cp]);
+                h.vdf_limiter_info.steps = H256List(vec![H256::zero(); step_n]);
+            },
+            |h| h.vdf_limiter_info.last_step_checkpoints = H256List(vec![H256::zero(); cp + 1]),
+        );
+        assert_mining_bound(
+            &cfg,
+            "vdf steps",
+            &base,
+            |h| {
+                h.vdf_limiter_info.global_step_number = 64;
+                h.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(1); 64]);
+            },
+            |h| {
+                h.vdf_limiter_info.global_step_number = 64;
+                h.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(1); 65]);
+            },
+        );
+        let empty = signed_v2(&cfg, |h| h.vdf_limiter_info.steps = H256List::new());
+        assert_eq!(empty.check_v2_admission_bounds(c), Err(Bound("vdf steps")));
+        assert_eq!(mining_hashes(&empty, c), (false, 0));
+
         // Commitment, ledger-shape, publish, term, and proof bounds.
-        assert_bound(
-            consensus,
-            unbound_v2(|h| {
-                h.height = 1;
-                h.system_ledgers = vec![commitment_ledger(per_block)];
-            }),
-            unbound_v2(|h| {
-                h.height = 1;
-                h.system_ledgers = vec![commitment_ledger(per_block + 1)];
-            }),
-            "commitment transactions",
-        );
-        assert_bound(
-            consensus,
-            unbound_v2(|h| {
-                h.height = epoch_len;
-                h.system_ledgers = vec![commitment_ledger(ceiling)];
-            }),
-            unbound_v2(|h| {
-                h.height = epoch_len;
-                h.system_ledgers = vec![commitment_ledger(ceiling + 1)];
-            }),
-            "commitment transactions",
-        );
-        let post_cascade = signed_v2(&config, |h| {
-            h.data_ledgers[0].tx_ids = ids(1);
-            h.data_ledgers[0].proofs = proof_groups(&[1]);
-            for ledger_id in [DataLedger::OneYear, DataLedger::ThirtyDay] {
-                let mut ledger = h.data_ledgers[1].clone();
-                ledger.ledger_id = ledger_id.get_id();
-                ledger.proofs = None;
-                ledger.required_proof_count = None;
-                h.data_ledgers.push(ledger);
-            }
+        for (ht, lim) in [(1, per_blk), (epoch_len, ceiling)] {
+            assert_bound(
+                c,
+                "commitment transactions",
+                |h| {
+                    h.height = ht;
+                    h.system_ledgers = vec![commit_ledger(lim)];
+                },
+                |h| {
+                    h.height = ht;
+                    h.system_ledgers = vec![commit_ledger(lim + 1)];
+                },
+            );
+        }
+        let post_cascade = signed_v2(&cfg, |h| {
+            set_pub(h, 1, &[1]);
+            add_term_ledgers(h);
         });
-        post_cascade
-            .check_v2_admission_bounds(consensus)
-            .expect("the four-ledger list is a validation shape");
-        assert_eq!(
-            groups_hashed_by_admission(&post_cascade, consensus),
-            (true, 1)
-        );
-        for bad_ledgers in [
+        post_cascade.check_v2_admission_bounds(c).unwrap();
+        assert_eq!(groups_hashed(&post_cascade, c), (true, 1));
+        for bad in [
             unbound_v2(|h| h.data_ledgers.swap(0, 1)),
-            signed_v2(&config, |h| {
-                h.data_ledgers[0].tx_ids = ids(1);
-                h.data_ledgers[0].proofs = proof_groups(&[1]);
+            signed_v2(&cfg, |h| {
+                set_pub(h, 1, &[1]);
                 for _ in 0..3 {
                     h.data_ledgers.push(h.data_ledgers[1].clone());
                 }
             }),
         ] {
-            assert_eq!(
-                bad_ledgers.check_v2_admission_bounds(consensus),
-                Err(V2AdmissionError::Bound("data ledgers"))
-            );
-            assert_eq!(
-                groups_hashed_by_admission(&bad_ledgers, consensus),
-                (false, 0)
-            );
+            assert_eq!(bad.check_v2_admission_bounds(c), Err(Bound("data ledgers")));
+            assert_eq!(groups_hashed(&bad, c), (false, 0));
         }
-
         assert_bound(
-            consensus,
-            unbound_v2(|h| {
-                h.data_ledgers[0].tx_ids = ids(max_publish);
-                h.data_ledgers[0].proofs = proof_groups(&vec![1; max_publish as usize]);
-            }),
-            unbound_v2(|h| {
-                h.data_ledgers[0].tx_ids = ids(max_publish + 1);
-                h.data_ledgers[0].proofs = proof_groups(&vec![1; max_publish as usize + 1]);
-            }),
+            c,
             "publish transactions",
+            |h| set_pub(h, max_pub, &vec![1; max_pub as usize]),
+            |h| set_pub(h, max_pub + 1, &vec![1; max_pub as usize + 1]),
         );
         assert_bound(
-            consensus,
-            unbound_v2(|h| h.data_ledgers[1].tx_ids = ids(max_term)),
-            unbound_v2(|h| h.data_ledgers[1].tx_ids = ids(max_term + 1)),
+            c,
             "term transactions",
+            |h| h.data_ledgers[1].tx_ids = ids(max_term),
+            |h| h.data_ledgers[1].tx_ids = ids(max_term + 1),
         );
         assert_bound(
-            consensus,
-            unbound_v2(|h| {
-                h.data_ledgers[0].tx_ids = ids(1);
-                h.data_ledgers[0].proofs = proof_groups(&[max_per_tx]);
-            }),
-            unbound_v2(|h| {
-                h.data_ledgers[0].tx_ids = ids(1);
-                h.data_ledgers[0].proofs = proof_groups(&[max_per_tx + 1]);
-            }),
+            c,
             "publish proofs",
+            |h| set_pub(h, 1, &[max_per_tx]),
+            |h| set_pub(h, 1, &[max_per_tx + 1]),
         );
 
         // Version 1 does not use the version 2 bounds.
-        let mut version_1 = mock_header();
-        version_1.poa.tx_path = Some(Base64(vec![0_u8; max_tx + 1]));
-        version_1.vdf_limiter_info.last_step_checkpoints =
-            H256List(vec![H256::zero(); checkpoints + 1]);
-        let mut version_1 = IrysBlockHeader::V1(version_1);
-        config
-            .irys_signer()
-            .sign_block_header(&mut version_1)
-            .unwrap();
-        assert_eq!(mining_hashes_by_admission(&version_1, consensus), (true, 0));
-    }
+        let mut v1 = mock_header();
+        v1.poa.tx_path = Some(Base64(vec![0; max_tx + 1]));
+        v1.vdf_limiter_info.last_step_checkpoints = H256List(vec![H256::zero(); cp + 1]);
+        let mut v1 = IrysBlockHeader::V1(v1);
+        cfg.irys_signer().sign_block_header(&mut v1).unwrap();
+        assert_eq!(mining_hashes(&v1, c), (true, 0));
 
-    fn unbound_v2(build: impl FnOnce(&mut IrysBlockHeaderV1)) -> IrysBlockHeader {
-        let mut inner = mock_header();
-        inner.height = 1;
-        inner.vdf_limiter_info.global_step_number = 1;
-        inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        build(&mut inner);
-        IrysBlockHeader::V2(inner)
-    }
-
-    fn commitment_ledger(count: u64) -> SystemTransactionLedger {
-        SystemTransactionLedger {
-            ledger_id: SystemLedger::Commitment.get_id(),
-            tx_ids: ids(count),
-        }
-    }
-
-    fn assert_bound(
-        consensus: &crate::ConsensusConfig,
-        at_limit: IrysBlockHeader,
-        past_limit: IrysBlockHeader,
-        bound: &'static str,
-    ) {
-        at_limit
-            .check_v2_admission_bounds(consensus)
-            .unwrap_or_else(|error| {
-                panic!("{bound} at the validation maximum must be admitted, got {error}")
-            });
-        assert_eq!(
-            past_limit.check_v2_admission_bounds(consensus),
-            Err(V2AdmissionError::Bound(bound)),
-            "{bound} one past the validation maximum"
-        );
-    }
-
-    fn assert_v2_mining_bound(
-        consensus: &crate::ConsensusConfig,
-        in_range: &IrysBlockHeader,
-        at_limit: &IrysBlockHeader,
-        past_limit: &IrysBlockHeader,
-        bound: &'static str,
-    ) {
-        assert_eq!(mining_hashes_by_admission(in_range, consensus), (true, 1));
-        at_limit
-            .check_v2_admission_bounds(consensus)
-            .unwrap_or_else(|error| panic!("{bound} at limit: {error}"));
-        assert_eq!(mining_hashes_by_admission(at_limit, consensus), (true, 1));
-        assert_eq!(
-            past_limit.check_v2_admission_bounds(consensus),
-            Err(V2AdmissionError::Bound(bound))
-        );
-        assert_eq!(
-            mining_hashes_by_admission(past_limit, consensus),
-            (false, 0)
-        );
-    }
-
-    fn consensus_with_caps(
-        config: &Config,
-        per_tx: u16,
-        per_block: u16,
-        publish: u64,
-        data: u64,
-        commitment: u64,
-    ) -> crate::ConsensusConfig {
-        let mut consensus = config.consensus.clone();
-        consensus.hardforks.frontier.max_ingress_proofs_per_tx = per_tx;
-        consensus.hardforks.frontier.max_ingress_proofs_per_block = per_block;
-        consensus.mempool.max_publish_txs_per_block = publish;
-        consensus.mempool.max_data_txs_per_block = data;
-        consensus.mempool.max_commitment_txs_per_block = commitment;
-        consensus
-    }
-
-    /// Configured proof caps, publish-only proof placement, shared term caps,
-    /// and epoch commitment ceilings are enforced before any proof group is hashed.
-    #[test]
-    fn version_2_admission_enforces_proof_term_and_epoch_caps_before_hashing() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let mut proof_consensus = consensus_with_caps(&config, 2, 4, 10, 100, 100);
-        proof_consensus
+        // Per-tx and per-block proof caps.
+        let mut proof_c = caps_cfg(&cfg, 2, 4, 10, 100, 100);
+        proof_c
             .hardforks
             .frontier
             .max_ingress_proofs_per_signer_per_tx = 2;
-
-        // Per-tx and per-block proof caps.
-        assert_eq!(
-            groups_hashed_by_admission(
-                &signed_v2(&config, |h| {
-                    h.data_ledgers[0].tx_ids = ids(2);
-                    h.data_ledgers[0].proofs = proof_groups(&[2, 2]);
-                }),
-                &proof_consensus,
-            ),
-            (true, 2)
-        );
-        for (tx_count, groups) in [(1, vec![3]), (3, vec![2, 2, 1])] {
-            let over = signed_v2(&config, |h| {
-                h.data_ledgers[0].tx_ids = ids(tx_count);
-                h.data_ledgers[0].proofs = proof_groups(&groups);
-            });
-            assert_eq!(
-                groups_hashed_by_admission(&over, &proof_consensus),
-                (false, 0)
-            );
+        assert_v2_groups(&cfg, &proof_c, (true, 2), |h| set_pub(h, 2, &[2, 2]));
+        for (txs, g) in [(1, vec![3]), (3, vec![2, 2, 1])] {
+            assert_v2_groups(&cfg, &proof_c, (false, 0), |h| set_pub(h, txs, &g));
         }
 
         // Proofs and required_proof_count belong only on non-empty Publish.
-        let consensus = &config.consensus;
-        for bad in [
-            signed_v2(&config, |h| {
+        for edit in [
+            |h: &mut IrysBlockHeaderV1| {
                 h.data_ledgers[1].tx_ids = ids(1);
                 h.data_ledgers[1].proofs = proof_groups(&[1]);
-            }),
-            signed_v2(&config, |h| {
-                h.data_ledgers[0].tx_ids = ids(1);
-                h.data_ledgers[0].proofs = proof_groups(&[1]);
+            },
+            |h: &mut IrysBlockHeaderV1| {
+                set_pub(h, 1, &[1]);
                 h.data_ledgers[1].required_proof_count = Some(1);
-            }),
-            signed_v2(&config, |h| {
+            },
+            |h: &mut IrysBlockHeaderV1| {
                 h.data_ledgers[0].tx_ids = H256List::new();
                 h.data_ledgers[0].proofs = Some(IngressProofsList::default());
-            }),
-            signed_v2(&config, |h| {
+            },
+            |h: &mut IrysBlockHeaderV1| {
                 h.data_ledgers[0].tx_ids = ids(1);
                 h.data_ledgers[0].proofs = None;
-            }),
+            },
         ] {
-            assert_eq!(groups_hashed_by_admission(&bad, consensus), (false, 0));
+            assert_v2_groups(&cfg, c, (false, 0), edit);
         }
 
         // Term ids share max_data_txs_per_block across Submit/OneYear/ThirtyDay.
-        let tight = consensus_with_caps(&config, 80, 2_200, 2, 1, 1);
-        assert_eq!(
-            groups_hashed_by_admission(
-                &signed_v2(&config, |h| {
-                    h.data_ledgers[0].tx_ids = ids(1);
-                    h.data_ledgers[0].proofs = proof_groups(&[1]);
-                    h.data_ledgers[1].tx_ids = ids(1);
-                }),
-                &tight,
-            ),
-            (true, 1)
-        );
-        let split_term = signed_v2(&config, |h| {
-            h.data_ledgers[0].tx_ids = ids(1);
-            h.data_ledgers[0].proofs = proof_groups(&[1]);
-            for ledger_id in [DataLedger::OneYear, DataLedger::ThirtyDay] {
-                let mut ledger = h.data_ledgers[1].clone();
-                ledger.ledger_id = ledger_id.get_id();
-                ledger.proofs = None;
-                ledger.required_proof_count = None;
-                h.data_ledgers.push(ledger);
-            }
+        let tight = caps_cfg(&cfg, 80, 2_200, 2, 1, 1);
+        assert_v2_groups(&cfg, &tight, (true, 1), |h| {
+            set_pub(h, 1, &[1]);
+            h.data_ledgers[1].tx_ids = ids(1);
+        });
+        assert_v2_groups(&cfg, &tight, (false, 0), |h| {
+            set_pub(h, 1, &[1]);
+            add_term_ledgers(h);
             h.data_ledgers[1].tx_ids = ids(1);
             h.data_ledgers[2].tx_ids = ids(1);
         });
-        assert_eq!(groups_hashed_by_admission(&split_term, &tight), (false, 0));
 
-        // Epoch commitment ceiling at height == epoch_len and height == 0 (V1 stays uncapped).
-        let mut epoch_consensus = consensus_with_caps(&config, 80, 2_200, 2, 100, 3);
-        epoch_consensus.epoch.num_blocks_in_epoch = 4;
-        let ceiling = 3_u64 * (4 - 1);
-        for height in [0_u64, 4] {
-            assert_eq!(
-                groups_hashed_by_admission(
-                    &signed_v2(&config, |h| {
-                        h.height = height;
-                        h.data_ledgers[0].tx_ids = ids(1);
-                        h.data_ledgers[0].proofs = proof_groups(&[1]);
-                        h.system_ledgers = vec![commitment_ledger(ceiling)];
-                    }),
-                    &epoch_consensus,
-                ),
-                (true, 1)
-            );
-            assert_eq!(
-                groups_hashed_by_admission(
-                    &signed_v2(&config, |h| {
-                        h.height = height;
-                        h.data_ledgers[0].tx_ids = ids(1);
-                        h.data_ledgers[0].proofs = proof_groups(&[1]);
-                        h.system_ledgers = vec![commitment_ledger(ceiling + 1)];
-                    }),
-                    &epoch_consensus,
-                ),
-                (false, 0)
-            );
+        // Epoch commitment ceiling at height == 0 and height == epoch_len (V1 stays uncapped).
+        let mut ep_c = caps_cfg(&cfg, 80, 2_200, 2, 100, 3);
+        ep_c.epoch.num_blocks_in_epoch = 4;
+        let ep_ceil = 3_u64 * (4 - 1);
+        for ht in [0_u64, 4] {
+            for (cnt, exp) in [(ep_ceil, (true, 1)), (ep_ceil + 1, (false, 0))] {
+                assert_v2_groups(&cfg, &ep_c, exp, |h| {
+                    h.height = ht;
+                    set_pub(h, 1, &[1]);
+                    h.system_ledgers = vec![commit_ledger(cnt)];
+                });
+            }
         }
-        let mut version_1 = mock_header();
-        version_1.height = 0;
-        version_1.system_ledgers = vec![commitment_ledger(ceiling + 1)];
-        let mut version_1 = IrysBlockHeader::V1(version_1);
-        config
-            .irys_signer()
-            .sign_block_header(&mut version_1)
-            .unwrap();
-        assert!(version_1.is_signature_and_poa_chunk_valid(&epoch_consensus));
+        let mut v1_ep = mock_header();
+        v1_ep.height = 0;
+        v1_ep.system_ledgers = vec![commit_ledger(ep_ceil + 1)];
+        let mut v1_ep = IrysBlockHeader::V1(v1_ep);
+        cfg.irys_signer().sign_block_header(&mut v1_ep).unwrap();
+        assert!(v1_ep.is_signature_and_poa_chunk_valid(&ep_c));
     }
 
-    /// Version 1 admission does not use the version 2 proof-group shape.
+    /// Sealing binds a carried V2 data chunk to `chunk_hash`, rejects a capacity
+    /// chunk before the signature check, and verifies stored id and signer.
     #[test]
-    fn version_1_full_header_keeps_a_mismatched_proof_list() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let mut inner = mock_header();
-        inner.data_ledgers[0].tx_ids = H256List(vec![H256::from([1_u8; 32])]);
-        inner.data_ledgers[0].proofs = Some(IngressProofsList(vec![
-            vec![IngressProof::default().to_block_proof()],
-            vec![],
-        ]));
-        let mut header = IrysBlockHeader::V1(inner);
-        config.irys_signer().sign_block_header(&mut header).unwrap();
-
-        assert!(header.is_signature_valid(config.consensus.chain_id));
-        assert!(header.is_signature_and_poa_chunk_valid(&config.consensus));
-    }
-
-    /// The chain id and the chunk size are both `u64`. This header is valid
-    /// only when the signature uses the chain id and the chunk limit uses the
-    /// chunk size.
-    #[test]
-    fn chain_id_and_chunk_size_are_not_interchangeable() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let consensus = &config.consensus;
-        assert_ne!(consensus.chain_id, consensus.chunk_size);
-
-        let chunk_len = usize::try_from(consensus.chunk_size).unwrap();
-        let chunk = vec![0xA5; chunk_len];
-        let mut header = IrysBlockHeader::V2(mock_header());
-        header.vdf_limiter_info.global_step_number = 1;
-        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        header.poa.ledger_id = Some(DataLedger::Publish.into());
-        header.poa.tx_path = Some(Base64(vec![1; 16]));
-        header.poa.data_path = Some(Base64(vec![2; 16]));
-        header.chunk_hash = H256::from(crate::hash_sha256(&chunk));
-        header.poa.chunk = Some(Base64(chunk));
-        config.irys_signer().sign_block_header(&mut header).unwrap();
-
-        assert!(header.is_signature_valid(consensus.chain_id));
-        assert!(!header.is_signature_valid(consensus.chunk_size));
-        assert!(header.is_signature_and_poa_chunk_valid(consensus));
-    }
-
-    /// The high-s form `(r, n - s, !v)` of a valid version 2 block signature
-    /// must be rejected. The block hash does not cover the signature.
-    #[test]
-    fn version_2_high_s_signature_is_rejected() {
-        const SECP256K1N: alloy_primitives::U256 = alloy_primitives::uint!(
-            0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256
-        );
-
-        let mut header = IrysBlockHeader::V2(mock_header());
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        config.irys_signer().sign_block_header(&mut header).unwrap();
-        assert!(header.is_signature_valid(CHAIN_ID));
-
-        let low_s = header.signature.reth_signature();
-        let high_s = Signature::new(low_s.r(), SECP256K1N - low_s.s(), !low_s.v());
-        header.signature = IrysSignature::new(high_s);
-
-        assert_eq!(header.compute_block_hash(CHAIN_ID), header.block_hash);
-        assert!(!header.is_signature_valid(CHAIN_ID));
-    }
-
-    #[test]
-    fn block_signature_covers_ingress_proof_signatures() {
-        let mut header = IrysBlockHeader::V1(mock_header());
-        let mut proof = IngressProof::default();
-        proof.signature = IrysSignature::new(Signature::test_signature());
-        header.data_ledgers[DataLedger::Publish].proofs =
-            Some(IngressProofsList(vec![vec![proof.to_block_proof()]]));
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        config.irys_signer().sign_block_header(&mut header).unwrap();
-        assert!(header.is_signature_valid(CHAIN_ID));
-
-        header.data_ledgers[DataLedger::Publish]
-            .proofs
-            .as_mut()
-            .unwrap()
-            .0[0][0]
-            .signature = IrysSignature::default();
-
-        assert!(!header.is_signature_valid(CHAIN_ID));
-    }
-
-    /// A version 2 seal requires `sha256(poa.chunk) == chunk_hash` when the
-    /// header carries a chunk. Version 1 signs the chunk bytes. A version 2
-    /// header with no chunk stays valid.
-    #[test]
-    fn version_2_seal_binds_a_carried_chunk_to_chunk_hash() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let chain_id = config.consensus.chain_id;
-
-        let mut matched = IrysBlockHeader::V2(mock_header());
-        let chunk = b"chunk-bytes".to_vec();
-        matched.chunk_hash = H256(crate::hash_sha256(&chunk));
-        matched.poa.chunk = Some(Base64(chunk));
-        matched.poa.tx_path = Some(Base64(vec![1; 8]));
-        matched.poa.data_path = Some(Base64(vec![2; 8]));
-        matched.poa.ledger_id = Some(DataLedger::Publish.into());
-        config
-            .irys_signer()
-            .sign_block_header(&mut matched)
-            .unwrap();
-        let matched_body = BlockBody {
-            block_hash: matched.block_hash,
-            ..BlockBody::default()
+    fn version_2_seal_chunk_binding_stored_id_and_signer() {
+        let cfg = Config::new_with_random_peer_id(NodeConfig::testing());
+        let cid = cfg.consensus.chain_id;
+        let seal = |h: IrysBlockHeader| {
+            let body = BlockBody {
+                block_hash: h.block_hash,
+                ..BlockBody::default()
+            };
+            SealedBlock::new(h, body, cid)
         };
-        SealedBlock::new(matched.clone(), matched_body, chain_id).expect("a matching chunk seals");
+        let seal_err = |h| seal(h).unwrap_err().to_string();
+
+        let matched = signed_v2(&cfg, |h| set_data_poa(h, b"chunk-bytes".to_vec()));
+        seal(matched.clone()).expect("matching chunk seals");
 
         let mut mismatched = matched.clone();
         mismatched.poa.chunk = Some(Base64(b"other-bytes".to_vec()));
-        assert!(mismatched.is_signature_valid(chain_id));
-        let mismatched_body = BlockBody {
-            block_hash: mismatched.block_hash,
-            ..BlockBody::default()
-        };
-        let err = SealedBlock::new(mismatched, mismatched_body, chain_id).unwrap_err();
-        assert!(err.to_string().contains("chunk hash"), "{err}");
+        assert!(mismatched.is_signature_valid(cid));
+        assert!(seal_err(mismatched).contains("chunk hash"));
 
-        let mut absent = matched;
+        let mut absent = matched.clone();
         absent.poa.chunk = None;
-        assert!(absent.is_signature_valid(chain_id));
-        let absent_body = BlockBody {
-            block_hash: absent.block_hash,
-            ..BlockBody::default()
-        };
-        SealedBlock::new(absent, absent_body, chain_id).expect("no chunk still seals");
+        assert!(absent.is_signature_valid(cid));
+        seal(absent).expect("no chunk still seals");
 
-        let mut version_1 = IrysBlockHeader::V1(mock_header());
-        version_1.poa.chunk = Some(Base64(b"v1-chunk".to_vec()));
-        version_1.chunk_hash = H256::repeat_byte(0x44);
-        config
-            .irys_signer()
-            .sign_block_header(&mut version_1)
-            .unwrap();
-        assert!(version_1.is_signature_valid(chain_id));
-        let version_1_body = BlockBody {
-            block_hash: version_1.block_hash,
-            ..BlockBody::default()
-        };
-        SealedBlock::new(version_1, version_1_body, chain_id)
-            .expect("version 1 does not bind the chunk to chunk_hash");
+        let mut v1 = IrysBlockHeader::V1(mock_header());
+        v1.poa.chunk = Some(Base64(b"v1-chunk".to_vec()));
+        v1.chunk_hash = H256::repeat_byte(0x44);
+        cfg.irys_signer().sign_block_header(&mut v1).unwrap();
+        assert!(v1.is_signature_valid(cid));
+        seal(v1).expect("V1 does not bind chunk to chunk_hash");
 
-        let mut capacity = IrysBlockHeader::V2(mock_header());
-        let capacity_chunk = capacity
-            .poa
-            .chunk
-            .clone()
-            .expect("the mock carries a chunk");
-        capacity.chunk_hash = H256(crate::hash_sha256(capacity_chunk.as_ref()));
-        assert!(capacity.poa.tx_path.is_none() && capacity.poa.data_path.is_none());
-        capacity.signature = IrysSignature::default();
-        let capacity_body = BlockBody {
-            block_hash: capacity.block_hash,
-            ..BlockBody::default()
-        };
-        let capacity_err = SealedBlock::new(capacity, capacity_body, chain_id).unwrap_err();
-        assert!(
-            capacity_err.to_string().contains("capacity"),
-            "a matching capacity chunk is refused before the signature check: {capacity_err}"
-        );
-    }
+        let mut cap = IrysBlockHeader::V2(mock_header());
+        let cap_chunk = cap.poa.chunk.clone().expect("mock carries chunk");
+        cap.chunk_hash = H256(crate::hash_sha256(cap_chunk.as_ref()));
+        assert!(cap.poa.tx_path.is_none() && cap.poa.data_path.is_none());
+        cap.signature = IrysSignature::default();
+        assert!(seal_err(cap).contains("capacity"));
 
-    /// The stored id and the signer are checked on their own. The body id stays
-    /// equal to the header id, so a later transaction mismatch cannot hide a
-    /// skipped signature check. The header is a data header. A capacity header
-    /// that carries a chunk is refused before the signature check.
-    #[test]
-    fn version_2_seal_rejects_a_changed_stored_id_or_a_different_signer() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let mut header = IrysBlockHeader::V2(mock_header());
-        header.poa.tx_path = Some(Base64(vec![1; 8]));
-        header.poa.data_path = Some(Base64(vec![2; 8]));
-        header.poa.ledger_id = Some(DataLedger::Publish.into());
-        config.irys_signer().sign_block_header(&mut header).unwrap();
-        let chain_id = config.consensus.chain_id;
-        let valid_body = BlockBody {
-            block_hash: header.block_hash,
-            ..BlockBody::default()
-        };
-        SealedBlock::new(header.clone(), valid_body, chain_id)
-            .expect("a signed version 2 header seals");
-
-        let mut changed_id = header.clone();
+        // Changed stored block_hash (with matching body id) and different signer both fail.
+        let mut changed_id = matched.clone();
         changed_id.block_hash = H256::repeat_byte(0x11);
-        assert_ne!(changed_id.block_hash, header.block_hash);
-        assert!(!changed_id.is_signature_valid(chain_id));
-        let changed_body = BlockBody {
-            block_hash: changed_id.block_hash,
-            ..BlockBody::default()
-        };
-        let changed_err = SealedBlock::new(changed_id, changed_body, chain_id).unwrap_err();
-        assert!(
-            changed_err.to_string().contains("Invalid block signature"),
-            "{changed_err}"
-        );
+        assert_ne!(changed_id.block_hash, matched.block_hash);
+        assert!(!changed_id.is_signature_valid(cid));
+        assert!(seal_err(changed_id).contains("Invalid block signature"));
 
-        let other = crate::irys::IrysSigner::random_signer(&config.consensus);
-        let digest = header.signing_digest(chain_id);
-        let signature: Signature = other
+        let other = crate::irys::IrysSigner::random_signer(&cfg.consensus);
+        let sig: Signature = other
             .signer
-            .sign_prehash_recoverable(&digest)
-            .expect("a second key signs the same digest")
+            .sign_prehash_recoverable(&matched.signing_digest(cid))
+            .unwrap()
             .into();
-        let mut wrong_signer = header;
-        wrong_signer.signature = IrysSignature::new(signature);
-        assert!(!wrong_signer.is_signature_valid(chain_id));
-        let wrong_body = BlockBody {
-            block_hash: wrong_signer.block_hash,
-            ..BlockBody::default()
-        };
-        let wrong_err = SealedBlock::new(wrong_signer, wrong_body, chain_id).unwrap_err();
-        assert!(
-            wrong_err.to_string().contains("Invalid block signature"),
-            "{wrong_err}"
-        );
-    }
-
-    fn mock_header() -> IrysBlockHeaderV1 {
-        IrysBlockHeaderV1::new_mock_header()
+        let mut wrong_signer = matched;
+        wrong_signer.signature = IrysSignature::new(sig);
+        assert!(!wrong_signer.is_signature_valid(cid));
+        assert!(seal_err(wrong_signer).contains("Invalid block signature"));
     }
 
     #[test]
-    fn test_block_header_serialization() {
-        let header = IrysBlockHeaderV1 {
-            height: u64::MAX,
-            ..Default::default()
+    fn tx_root_merklize_verify_tagged_hash_and_errors() {
+        let root_of = |lid, txs: &[DataTransactionHeader]| {
+            Dtl::merklize_tx_root(lid, txs, CHUNK_SZ).unwrap().0
         };
 
-        let json = serde_json::to_string(&header).unwrap();
-        assert!(json.contains(&format!("\"height\":\"{}\"", u64::MAX)));
-
-        let deserialized: IrysBlockHeaderV1 = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.height, u64::MAX);
-    }
-
-    #[test]
-    fn test_vdf_limiter_info_serialization() {
-        let vdf_info = VDFLimiterInfo {
-            global_step_number: u64::MAX,
-            ..Default::default()
-        };
-
-        let json = serde_json::to_string(&vdf_info).unwrap();
-        assert!(json.contains(&format!("\"globalStepNumber\":\"{}\"", u64::MAX)));
-
-        let deserialized: VDFLimiterInfo = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.global_step_number, u64::MAX);
-    }
-
-    #[test]
-    fn test_ledger_index_item_serialization() {
-        let ledger_item = LedgerIndexItem {
-            total_chunks: u64::MAX,
-            ..Default::default()
-        };
-
-        let json = serde_json::to_string(&ledger_item).unwrap();
-        assert!(json.contains(&format!("\"total_chunks\":\"{}\"", u64::MAX)));
-
-        let deserialized: LedgerIndexItem = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.total_chunks, u64::MAX);
-    }
-
-    fn receipt_tx(data_root: H256, data_size: u64) -> DataTransactionHeader {
-        let tx = DataTransactionHeaderV1 {
-            id: H256::from([0x55; 32]),
-            data_root: DataRoot(data_root),
-            prefix_size: 7,
-            data_size,
-            metadata_format: 3,
-            ..Default::default()
-        };
-        DataTransactionHeader::V1(crate::DataTransactionHeaderV1WithMetadata {
-            tx,
-            metadata: crate::DataTransactionMetadata::new(),
-        })
-    }
-
-    fn independent_tx_root_message(ledger_id: u32, tx: &DataTransactionHeader) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(85);
-        bytes.extend_from_slice(&ledger_id.to_be_bytes());
-        bytes.extend_from_slice(tx.id.as_bytes());
-        bytes.extend_from_slice(tx.data_root.0.as_bytes());
-        bytes.extend_from_slice(&tx.data_size.to_be_bytes());
-        bytes.extend_from_slice(&tx.prefix_size.to_be_bytes());
-        bytes.push(tx.metadata_format);
-        assert_eq!(bytes.len(), 85);
-        bytes
-    }
-
-    fn independent_tagged_hash(name: &str, message: &[u8]) -> H256 {
-        let tag_hash = crate::hash_sha256(name.as_bytes());
-        let mut preimage = Vec::with_capacity(64 + message.len());
-        preimage.extend_from_slice(&tag_hash);
-        preimage.extend_from_slice(&tag_hash);
-        preimage.extend_from_slice(message);
-        H256(crate::hash_sha256(&preimage))
-    }
-
-    #[test]
-    fn tx_entry_matches_independent_tagged_hash() {
-        let tx = receipt_tx(H256::from([1; 32]), 0x0102_0304_0506_0708);
-        let ledger_id = 0x1122_3344;
-        let message = independent_tx_root_message(ledger_id, &tx);
-        assert_eq!(&message[0..4], &[0x11, 0x22, 0x33, 0x44]);
+        // Independent tagged-hash check for tx_entry_hash.
+        let tx = receipt_tx(1, 0x0102_0304_0506_0708);
+        let lid = 0x1122_3344_u32;
+        let mut msg = Vec::with_capacity(85);
+        msg.extend_from_slice(&lid.to_be_bytes());
+        msg.extend_from_slice(tx.id.as_bytes());
+        msg.extend_from_slice(tx.data_root.0.as_bytes());
+        msg.extend_from_slice(&tx.data_size.to_be_bytes());
+        msg.extend_from_slice(&tx.prefix_size.to_be_bytes());
+        msg.push(tx.metadata_format);
         assert_eq!(
-            DataTransactionLedger::tx_entry_hash(ledger_id, &tx),
-            independent_tagged_hash(irys_data_tree::TreeDomainTag::TxEntry.name(), &message)
+            (msg.len(), &msg[0..4]),
+            (85, [0x11, 0x22, 0x33, 0x44].as_slice())
         );
-    }
-
-    #[test]
-    fn merklize_tx_root_empty_is_zero() {
+        let tag = crate::hash_sha256(irys_data_tree::TreeDomainTag::TxEntry.name().as_bytes());
+        let preimage = [tag.as_slice(), &tag, &msg].concat();
         assert_eq!(
-            DataTransactionLedger::merklize_tx_root(0, &[], TX_ROOT_TEST_CHUNK_SIZE)
-                .unwrap()
-                .0,
+            Dtl::tx_entry_hash(lid, &tx),
+            H256(crate::hash_sha256(&preimage))
+        );
+
+        // Empty ledger yields H256::zero().
+        assert_eq!(root_of(0, &[]), H256::zero());
+        assert_eq!(
+            Dtl::compute_tx_root(0, &[], CHUNK_SZ).unwrap(),
             H256::zero()
         );
-        assert_eq!(
-            DataTransactionLedger::compute_tx_root(0, &[], TX_ROOT_TEST_CHUNK_SIZE).unwrap(),
-            H256::zero()
+
+        // Path verification across 10 transactions.
+        let mut ten = vec![DataTransactionHeader::default(); 10];
+        for t in &mut ten {
+            t.data_root = DataRoot(H256::from([3; 32]));
+            t.data_size = 64;
+        }
+        let (tx_root, proofs) = Dtl::merklize_tx_root(0, &ten, CHUNK_SZ).unwrap();
+        let root = NotedRoot::<TxRootDomain>::from_header(tx_root.0);
+        let mut off = 0;
+        for (i, proof) in proofs.into_iter().enumerate() {
+            let e = Dtl::tx_root_entry(0, &ten[i], CHUNK_SZ);
+            let p = NotedProof::from_block(proof.proof);
+            let opened = verify_tx_root_proof_at_offset(&root, i, ten.len(), &p, &e, off).unwrap();
+            assert_eq!(opened.start, off);
+            off = opened.end;
+        }
+        assert_eq!(off, 160);
+
+        // Commits to prefix_size, metadata_format, data_root, and ledger_id; matches compute_tx_root.
+        let (a, b, c) = (receipt_tx(1, 256), receipt_tx(2, 512), receipt_tx(3, 300));
+        let base_root = root_of(0, &[a.clone(), b.clone()]);
+        for edit in [
+            |t: &mut DataTransactionHeader| t.prefix_size += 1,
+            |t: &mut DataTransactionHeader| t.metadata_format += 1,
+            |t: &mut DataTransactionHeader| t.data_root = DataRoot(H256::from([9; 32])),
+        ] {
+            let mut b2 = b.clone();
+            edit(&mut b2);
+            assert_ne!(base_root, root_of(0, &[a.clone(), b2]));
+        }
+        assert_ne!(
+            root_of(0, std::slice::from_ref(&a)),
+            root_of(1, std::slice::from_ref(&a))
         );
-    }
-
-    #[test]
-    fn merklize_tx_root_commits_all_leaf_fields() {
-        let a = receipt_tx(H256::from([1_u8; 32]), 256);
-        let b = receipt_tx(H256::from([2_u8; 32]), 512);
-
-        let root = DataTransactionLedger::merklize_tx_root(
-            0,
-            &[a.clone(), b.clone()],
-            TX_ROOT_TEST_CHUNK_SIZE,
-        )
-        .unwrap()
-        .0;
-
-        let mut b_with_other_prefix_size = b.clone();
-        b_with_other_prefix_size.prefix_size += 1;
-        let root_with_other_prefix_size = DataTransactionLedger::merklize_tx_root(
-            0,
-            &[a.clone(), b_with_other_prefix_size],
-            TX_ROOT_TEST_CHUNK_SIZE,
-        )
-        .unwrap()
-        .0;
-        assert_ne!(root, root_with_other_prefix_size);
-
-        let mut b_with_other_metadata_format = b.clone();
-        b_with_other_metadata_format.metadata_format += 1;
-        let root_with_other_metadata_format = DataTransactionLedger::merklize_tx_root(
-            0,
-            &[a.clone(), b_with_other_metadata_format],
-            TX_ROOT_TEST_CHUNK_SIZE,
-        )
-        .unwrap()
-        .0;
-        assert_ne!(root, root_with_other_metadata_format);
-
-        // A data-tree root change must change the ledger root.
-        let a_diff_data = receipt_tx(H256::from([9_u8; 32]), 256);
-        let root_diff_data =
-            DataTransactionLedger::merklize_tx_root(0, &[a_diff_data, b], TX_ROOT_TEST_CHUNK_SIZE)
-                .unwrap()
-                .0;
-        assert_ne!(root, root_diff_data);
-
-        let publish = DataTransactionLedger::merklize_tx_root(
-            0,
-            std::slice::from_ref(&a),
-            TX_ROOT_TEST_CHUNK_SIZE,
-        )
-        .unwrap()
-        .0;
-        let submit = DataTransactionLedger::merklize_tx_root(
-            1,
-            std::slice::from_ref(&a),
-            TX_ROOT_TEST_CHUNK_SIZE,
-        )
-        .unwrap()
-        .0;
-        assert_ne!(publish, submit);
-    }
-
-    #[test]
-    fn compute_tx_root_matches_merklize_root() {
-        // Block validation and block production must compute the same root.
-        let txs = vec![
-            receipt_tx(H256::from([1_u8; 32]), 100),
-            receipt_tx(H256::from([2_u8; 32]), 200),
-            receipt_tx(H256::from([3_u8; 32]), 300),
-        ];
-        for n in 0..=txs.len() {
-            let slice = &txs[..n];
+        let all = [a, b, c];
+        for n in 0..=all.len() {
             assert_eq!(
-                DataTransactionLedger::compute_tx_root(1, slice, TX_ROOT_TEST_CHUNK_SIZE).unwrap(),
-                DataTransactionLedger::merklize_tx_root(1, slice, TX_ROOT_TEST_CHUNK_SIZE)
-                    .unwrap()
-                    .0,
-                "compute_tx_root must equal merklize_tx_root().0 for {n} txs",
+                Dtl::compute_tx_root(1, &all[..n], CHUNK_SZ).unwrap(),
+                root_of(1, &all[..n])
             );
         }
-    }
 
-    #[test]
-    fn receipt_can_reconstruct_tx_root_from_headers() {
-        let signed_txs = vec![
-            receipt_tx(H256::from([7_u8; 32]), 1024),
-            receipt_tx(H256::from([8_u8; 32]), 2048),
-        ];
-        let sealed_tx_root =
-            DataTransactionLedger::merklize_tx_root(1, &signed_txs, TX_ROOT_TEST_CHUNK_SIZE)
-                .unwrap()
-                .0;
+        // Zero-size and chunk-range overflow diagnostics.
         assert_eq!(
-            DataTransactionLedger::compute_tx_root(1, &signed_txs, TX_ROOT_TEST_CHUNK_SIZE)
-                .unwrap(),
-            sealed_tx_root
+            Dtl::merklize_tx_root(0, &[receipt_tx(1, 0)], CHUNK_SZ).unwrap_err(),
+            NotedError::DataSizeZero
         );
-    }
-
-    #[test]
-    fn merklize_tx_root_rejects_zero_size() {
-        let tx = receipt_tx(H256::from([1; 32]), 0);
-        assert!(matches!(
-            DataTransactionLedger::merklize_tx_root(0, &[tx], TX_ROOT_TEST_CHUNK_SIZE),
-            Err(NotedError::DataSizeZero)
-        ));
-    }
-
-    #[test]
-    fn tx_root_builders_preserve_chunk_range_overflow_diagnostic() {
-        let txs = [
-            receipt_tx(H256::from([1; 32]), u64::MAX),
-            receipt_tx(H256::from([2; 32]), 1),
-        ];
-        let expected = NotedError::ChunkRangeOverflow {
+        let ovf = [receipt_tx(1, u64::MAX), receipt_tx(2, 1)];
+        let exp = NotedError::ChunkRangeOverflow {
             start: u64::MAX,
             width: 1,
         };
-        assert_eq!(
-            DataTransactionLedger::merklize_tx_root(0, &txs, 1).unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            DataTransactionLedger::compute_tx_root(0, &txs, 1).unwrap_err(),
-            expected
-        );
+        assert_eq!(Dtl::merklize_tx_root(0, &ovf, 1).unwrap_err(), exp);
+        assert_eq!(Dtl::compute_tx_root(0, &ovf, 1).unwrap_err(), exp);
     }
 
     #[test]
-    fn test_data_transaction_ledger_expires_serialization() {
-        use serde_json;
-
-        let ledger = DataTransactionLedger {
-            expires: Some(u64::MAX),
-            ..Default::default()
+    fn order_transactions_and_ledger_tx_ids_validation() {
+        let (id, extra) = (H256::random(), H256::random());
+        let dtx = |x| tx_with(x, 0);
+        let order_err = |h: &IrysBlockHeader, d, c| {
+            SealedBlock::order_transactions(h, d, c)
+                .unwrap_err()
+                .to_string()
         };
 
-        let json = serde_json::to_string(&ledger).unwrap();
-        assert!(json.contains(&format!("\"expires\":\"{}\"", u64::MAX)));
+        // Extra data tx and extra commitment tx rejected.
+        let hdr = header_with_ledgers(vec![id], vec![]);
+        assert!(order_err(&hdr, vec![dtx(id), dtx(extra)], vec![]).contains(&format!("{extra:?}")));
 
-        let deserialized: DataTransactionLedger = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.expires, Some(u64::MAX));
-    }
-
-    #[test]
-    fn test_order_transactions_rejects_extra_data_txs() {
-        // Header references one data tx
-        let referenced_id = H256::random();
-        let extra_id = H256::random();
-
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_ids: H256List(vec![referenced_id]),
-            ..Default::default()
-        }];
-        v1.system_ledgers = vec![];
-
-        // Body has the referenced tx plus an extra one not in the header
-        let mut referenced_tx = DataTransactionHeader::default();
-        referenced_tx.id = referenced_id;
-        let mut extra_tx = DataTransactionHeader::default();
-        extra_tx.id = extra_id;
-
-        let result =
-            SealedBlock::order_transactions(&header, vec![referenced_tx, extra_tx], vec![]);
-
-        assert!(
-            result.is_err(),
-            "Should reject body with extra data transactions not referenced by header"
-        );
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains(&format!("{extra_id:?}")),
-            "Error should mention the extra tx id, got: {err_msg}"
-        );
-    }
-
-    #[test]
-    fn test_order_transactions_rejects_extra_commitment_txs() {
-        // Header references one commitment tx
-        let referenced_id = H256::random();
-        let extra_id = H256::random();
-
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![];
-        v1.system_ledgers = vec![SystemTransactionLedger {
+        let mut sys = IrysBlockHeader::default();
+        sys.data_ledgers = vec![];
+        sys.system_ledgers = vec![SystemTransactionLedger {
             ledger_id: SystemLedger::Commitment.into(),
-            tx_ids: H256List(vec![referenced_id]),
+            tx_ids: H256List(vec![id]),
         }];
-
-        // Body has the referenced commitment tx plus an extra one
-        let mut referenced_tx = CommitmentTransaction::default();
-        referenced_tx.set_id(referenced_id);
-        let mut extra_tx = CommitmentTransaction::default();
-        extra_tx.set_id(extra_id);
-
-        let result =
-            SealedBlock::order_transactions(&header, vec![], vec![referenced_tx, extra_tx]);
-
-        assert!(
-            result.is_err(),
-            "Should reject body with extra commitment transactions not referenced by header"
+        let (mut c1, mut c2) = (
+            CommitmentTransaction::default(),
+            CommitmentTransaction::default(),
         );
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains(&format!("{extra_id:?}")),
-            "Error should mention the extra commitment tx id, got: {err_msg}"
-        );
-    }
+        c1.set_id(id);
+        c2.set_id(extra);
+        assert!(order_err(&sys, vec![], vec![c1, c2]).contains(&format!("{extra:?}")));
 
-    #[test]
-    fn test_order_transactions_rejects_duplicate_data_ledger() {
-        // A long Publish entry followed by an empty one. Without the check, the
-        // empty entry would replace the long one in the ordered txs.
-        let publish_id = H256::random();
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![
-            DataTransactionLedger {
-                ledger_id: DataLedger::Publish.into(),
-                tx_ids: H256List(vec![publish_id]),
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::Publish.into(),
-                ..Default::default()
-            },
+        // Duplicate data ledger and duplicate system ledger rejected.
+        let mut dup = header_with_ledgers(vec![id], vec![]);
+        dup.data_ledgers[1].ledger_id = DL::Publish.into();
+        assert!(order_err(&dup, vec![dtx(id)], vec![]).contains("duplicate Publish data ledger"));
+
+        sys.system_ledgers = vec![
+            SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.into(),
+                tx_ids: H256List(vec![])
+            };
+            2
         ];
-        v1.system_ledgers = vec![];
+        assert!(order_err(&sys, vec![], vec![]).contains("duplicate Commitment system ledger"));
 
-        let mut publish_tx = DataTransactionHeader::default();
-        publish_tx.id = publish_id;
+        // Tx repeated within a ledger rejected (with or without cross-ledger appearance).
+        for pub_ids in [vec![id], vec![]] {
+            let h = header_with_ledgers(pub_ids, vec![id, id]);
+            assert!(order_err(&h, vec![dtx(id)], vec![]).contains("repeats tx"));
+        }
 
-        let err = SealedBlock::order_transactions(&header, vec![publish_tx], vec![])
-            .expect_err("duplicate Publish ledger must be rejected");
-        assert!(
-            err.to_string().contains("duplicate Publish data ledger"),
-            "unexpected error: {err}"
+        // Cross-ledger tx (one entry per ledger) allowed.
+        let cross = header_with_ledgers(vec![id], vec![id]);
+        let ord = SealedBlock::order_transactions(&cross, vec![dtx(id)], vec![]).unwrap();
+        assert_eq!(
+            (
+                ord.get_ledger_txs(DL::Publish).len(),
+                ord.get_ledger_txs(DL::Submit).len()
+            ),
+            (1, 1)
         );
-    }
 
-    fn header_with_ledgers(publish: Vec<H256>, submit: Vec<H256>) -> IrysBlockHeader {
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![
-            DataTransactionLedger {
-                ledger_id: DataLedger::Publish.into(),
-                tx_ids: H256List(publish),
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::Submit.into(),
-                tx_ids: H256List(submit),
-                ..Default::default()
-            },
-        ];
-        v1.system_ledgers = vec![];
-        header
-    }
-
-    fn data_tx_with_id(id: H256) -> DataTransactionHeader {
-        let mut tx = DataTransactionHeader::default();
-        tx.id = id;
-        tx
-    }
-
-    #[test]
-    fn test_order_transactions_rejects_tx_repeated_within_ledger() {
-        let id = H256::random();
-        // Publish [A] + Submit [A, A]
-        let header = header_with_ledgers(vec![id], vec![id, id]);
-        let err = SealedBlock::order_transactions(&header, vec![data_tx_with_id(id)], vec![])
-            .expect_err("repeat within Submit must be rejected");
-        assert!(err.to_string().contains("repeats tx"), "unexpected: {err}");
-
-        // Submit [A, A] alone
-        let header = header_with_ledgers(vec![], vec![id, id]);
-        let err = SealedBlock::order_transactions(&header, vec![data_tx_with_id(id)], vec![])
-            .expect_err("repeat within Submit must be rejected");
-        assert!(err.to_string().contains("repeats tx"), "unexpected: {err}");
-    }
-
-    #[test]
-    fn test_order_transactions_allows_tx_in_two_ledgers() {
-        let id = H256::random();
-        let header = header_with_ledgers(vec![id], vec![id]);
-        let txs = SealedBlock::order_transactions(&header, vec![data_tx_with_id(id)], vec![])
-            .expect("one entry per ledger is valid");
-        assert_eq!(txs.get_ledger_txs(DataLedger::Publish).len(), 1);
-        assert_eq!(txs.get_ledger_txs(DataLedger::Submit).len(), 1);
-    }
-
-    #[test]
-    fn test_get_data_ledger_tx_ids_rejects_unknown_and_duplicate_ledger_ids() {
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_ids: H256List(vec![H256::random()]),
+        // get_data_ledger_tx_ids: valid, unknown ledger id 99, duplicate Publish.
+        let mut h = IrysBlockHeader::default();
+        h.data_ledgers = vec![Dtl {
+            ledger_id: DL::Publish.into(),
+            tx_ids: H256List(vec![id]),
             ..Default::default()
         }];
-        let ids = header.get_data_ledger_tx_ids().expect("valid ledgers");
-        assert_eq!(ids.len(), 1);
-
-        let v1 = &mut *header;
-        v1.data_ledgers.push(DataTransactionLedger {
+        assert_eq!(h.get_data_ledger_tx_ids().unwrap().len(), 1);
+        h.data_ledgers.push(Dtl {
             ledger_id: 99,
             ..Default::default()
         });
-        let err = header.get_data_ledger_tx_ids().expect_err("unknown id");
-        assert!(err.to_string().contains("unknown data ledger id 99"));
-
-        let v1 = &mut *header;
-        v1.data_ledgers[1].ledger_id = DataLedger::Publish.into();
-        let err = header.get_data_ledger_tx_ids().expect_err("duplicate id");
-        assert!(err.to_string().contains("duplicate Publish data ledger"));
-    }
-
-    #[test]
-    fn test_order_transactions_rejects_duplicate_system_ledger() {
-        let mut header = IrysBlockHeader::default();
-        let v1 = &mut *header;
-        v1.data_ledgers = vec![];
-        v1.system_ledgers = vec![
-            SystemTransactionLedger {
-                ledger_id: SystemLedger::Commitment.into(),
-                tx_ids: H256List(vec![]),
-            },
-            SystemTransactionLedger {
-                ledger_id: SystemLedger::Commitment.into(),
-                tx_ids: H256List(vec![]),
-            },
-        ];
-
-        let err = SealedBlock::order_transactions(&header, vec![], vec![])
-            .expect_err("duplicate Commitment ledger must be rejected");
         assert!(
-            err.to_string()
-                .contains("duplicate Commitment system ledger"),
-            "unexpected error: {err}"
+            h.get_data_ledger_tx_ids()
+                .unwrap_err()
+                .to_string()
+                .contains("unknown data ledger id 99")
+        );
+        h.data_ledgers[1].ledger_id = DL::Publish.into();
+        assert!(
+            h.get_data_ledger_tx_ids()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate Publish data ledger")
         );
     }
 
     #[test]
-    fn test_vec_data_transaction_ledger_index_non_contiguous_discriminants() {
-        let ledgers = vec![
-            DataTransactionLedger {
-                ledger_id: DataLedger::Publish.into(),
-                total_chunks: 100,
+    fn ledger_vec_indexing_and_mock_header_defaults() {
+        let mut ledgers: Vec<_> = DL::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| Dtl {
+                ledger_id: l.into(),
+                total_chunks: ((i + 1) * 100) as u64,
                 ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::Submit.into(),
-                total_chunks: 200,
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::OneYear.into(),
-                total_chunks: 300,
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::ThirtyDay.into(),
-                total_chunks: 400,
-                ..Default::default()
-            },
-        ];
-        assert_eq!(ledgers[DataLedger::Publish].total_chunks, 100);
-        assert_eq!(ledgers[DataLedger::Submit].total_chunks, 200);
-        assert_eq!(ledgers[DataLedger::OneYear].total_chunks, 300);
-        assert_eq!(ledgers[DataLedger::ThirtyDay].total_chunks, 400);
+            })
+            .collect();
+        for (i, l) in DL::ALL.into_iter().enumerate() {
+            assert_eq!(ledgers[l].total_chunks, ((i + 1) * 100) as u64);
+        }
+        ledgers[DL::OneYear].total_chunks = 999;
+        assert_eq!(ledgers[DL::OneYear].total_chunks, 999);
+
+        let items: Vec<_> = DL::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, ledger)| LedgerIndexItem {
+                ledger,
+                total_chunks: ((i + 1) * 10) as u64,
+                tx_root: H256::random(),
+            })
+            .collect();
+        for (i, l) in DL::ALL.into_iter().enumerate() {
+            assert_eq!(items[l].total_chunks, ((i + 1) * 10) as u64);
+        }
+
+        let h = IrysBlockHeader::new_mock_header();
+        assert_eq!(h.data_ledgers.len(), 2);
+        assert_eq!(h.data_ledgers[0].ledger_id, DL::Publish as u32);
+        assert_eq!(h.data_ledgers[1].ledger_id, DL::Submit as u32);
     }
 
     #[test]
     #[should_panic(expected = "No transaction ledger found")]
     fn test_vec_data_transaction_ledger_index_missing_ledger_panics() {
-        let ledgers = vec![
-            DataTransactionLedger {
-                ledger_id: DataLedger::Publish.into(),
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::Submit.into(),
-                ..Default::default()
-            },
-        ];
-        let _ = &ledgers[DataLedger::OneYear];
-    }
-
-    #[test]
-    fn test_vec_data_transaction_ledger_index_mut_non_contiguous() {
-        let mut ledgers = vec![
-            DataTransactionLedger {
-                ledger_id: DataLedger::Publish.into(),
-                total_chunks: 100,
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::Submit.into(),
-                total_chunks: 200,
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::OneYear.into(),
-                total_chunks: 300,
-                ..Default::default()
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::ThirtyDay.into(),
-                total_chunks: 400,
-                ..Default::default()
-            },
-        ];
-        ledgers[DataLedger::OneYear].total_chunks = 999;
-        assert_eq!(ledgers[DataLedger::OneYear].total_chunks, 999);
-    }
-
-    #[test]
-    fn test_vec_ledger_index_item_index_non_contiguous_discriminants() {
-        let items = vec![
-            LedgerIndexItem {
-                ledger: DataLedger::Publish,
-                total_chunks: 10,
-                tx_root: H256::random(),
-            },
-            LedgerIndexItem {
-                ledger: DataLedger::Submit,
-                total_chunks: 20,
-                tx_root: H256::random(),
-            },
-            LedgerIndexItem {
-                ledger: DataLedger::OneYear,
-                total_chunks: 30,
-                tx_root: H256::random(),
-            },
-            LedgerIndexItem {
-                ledger: DataLedger::ThirtyDay,
-                total_chunks: 40,
-                tx_root: H256::random(),
-            },
-        ];
-        assert_eq!(items[DataLedger::Publish].total_chunks, 10);
-        assert_eq!(items[DataLedger::Submit].total_chunks, 20);
-        assert_eq!(items[DataLedger::OneYear].total_chunks, 30);
-        assert_eq!(items[DataLedger::ThirtyDay].total_chunks, 40);
+        let ledgers = vec![Dtl {
+            ledger_id: DL::Publish.into(),
+            ..Default::default()
+        }];
+        let _ = &ledgers[DL::OneYear];
     }
 
     #[test]
     #[should_panic(expected = "No ledger index item found")]
     fn test_vec_ledger_index_item_missing_ledger_panics() {
-        let items = vec![
-            LedgerIndexItem {
-                ledger: DataLedger::Publish,
-                total_chunks: 10,
-                tx_root: H256::zero(),
-            },
-            LedgerIndexItem {
-                ledger: DataLedger::Submit,
-                total_chunks: 20,
-                tx_root: H256::zero(),
-            },
-        ];
-        let _ = &items[DataLedger::OneYear];
-    }
-
-    #[test]
-    fn test_block_index_item_roundtrip_with_four_ledgers() {
-        let item = BlockIndexItem {
-            block_hash: H256::random(),
-            num_ledgers: 4,
-            ledgers: vec![
-                LedgerIndexItem {
-                    total_chunks: 100,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::Publish,
-                },
-                LedgerIndexItem {
-                    total_chunks: 200,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::Submit,
-                },
-                LedgerIndexItem {
-                    total_chunks: 300,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::OneYear,
-                },
-                LedgerIndexItem {
-                    total_chunks: 400,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::ThirtyDay,
-                },
-            ],
-        };
-        let bytes = item.to_bytes();
-        let restored = BlockIndexItem::from_bytes(&bytes);
-        assert_eq!(restored.num_ledgers, 4);
-        assert_eq!(restored.block_hash, item.block_hash);
-        assert_eq!(restored.ledgers.len(), 4);
-        assert_eq!(restored.ledgers[0].total_chunks, 100);
-        assert_eq!(restored.ledgers[0].tx_root, item.ledgers[0].tx_root);
-        assert_eq!(restored.ledgers[1].total_chunks, 200);
-        assert_eq!(restored.ledgers[2].total_chunks, 300);
-        assert_eq!(restored.ledgers[3].total_chunks, 400);
-        assert_eq!(restored.ledgers[3].tx_root, item.ledgers[3].tx_root);
-    }
-
-    #[test]
-    fn test_block_index_item_roundtrip_with_two_ledgers() {
-        let item = BlockIndexItem {
-            block_hash: H256::random(),
-            num_ledgers: 2,
-            ledgers: vec![
-                LedgerIndexItem {
-                    total_chunks: 100,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::Publish,
-                },
-                LedgerIndexItem {
-                    total_chunks: 200,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::Submit,
-                },
-            ],
-        };
-        let bytes = item.to_bytes();
-        let restored = BlockIndexItem::from_bytes(&bytes);
-        assert_eq!(restored.num_ledgers, 2);
-        assert_eq!(restored.ledgers.len(), 2);
-        assert_eq!(restored.ledgers[0].total_chunks, 100);
-        assert_eq!(restored.ledgers[1].total_chunks, 200);
-    }
-
-    #[test]
-    fn test_mock_header_has_exactly_two_ledgers() {
-        let header = IrysBlockHeader::new_mock_header();
-        assert_eq!(header.data_ledgers.len(), 2);
-        assert_eq!(header.data_ledgers[0].ledger_id, DataLedger::Publish as u32);
-        assert_eq!(header.data_ledgers[1].ledger_id, DataLedger::Submit as u32);
+        let items = vec![LedgerIndexItem {
+            ledger: DL::Publish,
+            total_chunks: 10,
+            tx_root: H256::zero(),
+        }];
+        let _ = &items[DL::OneYear];
     }
 }

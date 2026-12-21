@@ -4182,8 +4182,13 @@ mod tests {
             IrysBlockHeader::V2(_) => unreachable!(),
         };
         let chunk = vec![0xA5; 32];
+        h.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        h.poa.tx_path = Some(Base64(vec![1; 16]));
+        h.poa.data_path = Some(Base64(vec![2; 16]));
         h.chunk_hash = H256::from(hash_sha256(&chunk));
         h.poa.chunk = Some(Base64(chunk));
+        h.vdf_limiter_info.global_step_number = 1;
+        h.vdf_limiter_info.steps = irys_types::H256List(vec![H256::zero()]);
         h.test_sign();
         Arc::new(h)
     }

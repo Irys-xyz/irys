@@ -2566,32 +2566,6 @@ pub fn height_is_valid(
     }
 }
 
-/// Tests for the typed-error → `ValidationError` dispatch used inside
-/// `generate_expected_shadow_transactions`. These tests exercise the
-/// production `classify_shadow_tx_gen_err` and `classify_commitment_refund_err`
-/// functions directly — they are NOT a copy of the mapping. If the
-/// production mapping drifts (e.g. a future variant is added and
-/// misclassified), these assertions fail at test time, not in production.
-///
-/// SAFETY: the mappings are the single point where producer-side typed
-/// failures are translated to validator-side `ValidationResult` semantics.
-/// Misclassifying e.g. `TreasuryArithmetic` as a node fault would cause a
-/// validator to panic+restart on every peer block with bad fees — a DoS
-/// vector. Misclassifying `SnapshotInvariant` as consensus would
-/// peer-attribute a local corruption.
-
-/// C1 REGRESSION TEST MODULE
-///
-/// Pins the fix for the C1 vulnerability in
-/// `get_data_poa_bounds_with_block_tree_fallback`: for a non-canonical
-/// lineage whose ancestry descends below `block_tree`'s window, the
-/// previous height-only canonical-index fallback either returned wrong-fork
-/// bounds or escalated to `BlockBoundsLookupError` → `NodeFault` →
-/// remote-triggerable panic. After the fix, the walk gates the canonical-
-/// index fallback on `MigratedBlockHashes[prev_height] == prev_hash` and
-/// returns `PoAOffCanonicalAncestor` (peer-attributable Consensus) when the
-/// predecessor is off-canonical.
-
 /// Inner error type for [`recall_recall_range_is_valid`], distinguishing a
 /// missing block-ancestry lookup, a blocking-worker join failure, and a genuine
 /// consensus mismatch.

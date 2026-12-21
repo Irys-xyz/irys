@@ -441,18 +441,14 @@ mod tests {
     // not report version 1 through `Versioned`.
     assert_not_impl_any!(IrysBlockHeaderV1: crate::Versioned);
 
-    fn hash(header: &IrysBlockHeaderV1) -> H256 {
-        HeaderCommitment::new(header, CHAIN_ID).block_hash()
+    fn hash(h: &IrysBlockHeaderV1) -> H256 {
+        HeaderCommitment::new(h, CHAIN_ID).block_hash()
     }
 
     fn proof(byte: u8) -> BlockIngressProof {
+        let b = alloy_primitives::U256::from(byte);
         BlockIngressProof::V2(BlockIngressProofV2 {
-            signature: Signature::new(
-                alloy_primitives::U256::from(byte),
-                alloy_primitives::U256::from(byte) + alloy_primitives::U256::from(1),
-                true,
-            )
-            .into(),
+            signature: Signature::new(b, b + alloy_primitives::U256::from(1), true).into(),
             chunk_start: 1,
             chunk_end: 2,
             ingress_root: IngressRoot(H256::repeat_byte(byte)),
@@ -532,19 +528,21 @@ mod tests {
         }
     }
 
-    macro_rules! flip_integer_bit {
-        ($($integer:ty),*) => {$(
-            impl FlipBit for $integer {
-                fn bit_count(&self) -> usize {
-                    <$integer>::BITS as usize
-                }
-                fn flip_bit(&mut self, bit: usize) {
-                    *self ^= 1 << bit;
-                }
-            }
-        )*};
+    macro_rules! impl_flip_int {
+        ($($t:ty),*) => {$(impl FlipBit for $t {
+            fn bit_count(&self) -> usize { <$t>::BITS as usize }
+            fn flip_bit(&mut self, bit: usize) { *self ^= 1 << bit; }
+        })*};
     }
-    flip_integer_bit!(u8, u32, u64);
+    impl_flip_int!(u8, u32, u64);
+
+    macro_rules! impl_flip_bytes {
+        ($($t:ty),*) => {$(impl FlipBit for $t {
+            fn bit_count(&self) -> usize { self.0.len() * 8 }
+            fn flip_bit(&mut self, bit: usize) { self.0.flip_bit(bit); }
+        })*};
+    }
+    impl_flip_bytes!(H256, B256, Base64);
 
     impl FlipBit for UnixTimestampMs {
         fn bit_count(&self) -> usize {
@@ -564,41 +562,14 @@ mod tests {
         }
     }
 
-    impl FlipBit for H256 {
-        fn bit_count(&self) -> usize {
-            256
-        }
-        fn flip_bit(&mut self, bit: usize) {
-            self.0.flip_bit(bit);
-        }
-    }
-
-    impl FlipBit for B256 {
-        fn bit_count(&self) -> usize {
-            256
-        }
-        fn flip_bit(&mut self, bit: usize) {
-            self.0.flip_bit(bit);
-        }
-    }
-
     impl FlipBit for IrysAddress {
         fn bit_count(&self) -> usize {
             160
         }
         fn flip_bit(&mut self, bit: usize) {
-            let mut bytes: [u8; 20] = self.as_slice().try_into().unwrap();
-            bytes.flip_bit(bit);
-            *self = Self::from(bytes);
-        }
-    }
-
-    impl FlipBit for Base64 {
-        fn bit_count(&self) -> usize {
-            self.0.len() * 8
-        }
-        fn flip_bit(&mut self, bit: usize) {
-            self.0.flip_bit(bit);
+            let mut b: [u8; 20] = self.as_slice().try_into().unwrap();
+            b.flip_bit(bit);
+            *self = Self::from(b);
         }
     }
 
@@ -608,20 +579,19 @@ mod tests {
             513
         }
         fn flip_bit(&mut self, bit: usize) {
-            let signature = self.reth_signature();
-            let mut values = [signature.r(), signature.s()];
-            let mut parity = signature.v();
+            let s = self.reth_signature();
+            let (mut vals, mut parity) = ([s.r(), s.s()], s.v());
             if bit == 512 {
                 parity = !parity;
             } else {
-                values[bit / 256] ^= alloy_primitives::U256::from(1) << (bit % 256);
+                vals[bit / 256] ^= alloy_primitives::U256::from(1) << (bit % 256);
             }
-            *self = Signature::new(values[0], values[1], parity).into();
+            *self = Signature::new(vals[0], vals[1], parity).into();
         }
     }
 
-    fn first_proof(header: &mut IrysBlockHeaderV1) -> &mut BlockIngressProofV2 {
-        &mut header.data_ledgers[0].proofs.as_mut().unwrap().0[0][0]
+    fn first_proof(h: &mut IrysBlockHeaderV1) -> &mut BlockIngressProofV2 {
+        &mut h.data_ledgers[0].proofs.as_mut().unwrap().0[0][0]
     }
 
     type Field = fn(&mut IrysBlockHeaderV1) -> &mut dyn FlipBit;
@@ -681,53 +651,46 @@ mod tests {
     ];
 
     /// The path of every scalar in the JSON form, with its value.
-    fn json_leaves(value: &Value, path: &str, leaves: &mut BTreeSet<(String, String)>) {
-        match value {
-            Value::Object(fields) => {
-                for (name, field) in fields {
-                    json_leaves(field, &format!("{path}/{name}"), leaves);
-                }
-            }
-            Value::Array(items) => {
-                for (index, item) in items.iter().enumerate() {
-                    json_leaves(item, &format!("{path}/{index}"), leaves);
-                }
-            }
+    fn json_leaves(val: &Value, path: &str, out: &mut BTreeSet<(String, String)>) {
+        match val {
+            Value::Object(m) => m
+                .iter()
+                .for_each(|(k, v)| json_leaves(v, &format!("{path}/{k}"), out)),
+            Value::Array(a) => a
+                .iter()
+                .enumerate()
+                .for_each(|(i, v)| json_leaves(v, &format!("{path}/{i}"), out)),
             leaf => {
-                leaves.insert((path.to_owned(), leaf.to_string()));
+                out.insert((path.to_owned(), leaf.to_string()));
             }
         }
     }
 
-    fn header_leaves(header: &IrysBlockHeaderV1) -> BTreeSet<(String, String)> {
-        let mut leaves = BTreeSet::new();
-        json_leaves(&serde_json::to_value(header).unwrap(), "", &mut leaves);
-        leaves
+    fn header_leaves(h: &IrysBlockHeaderV1) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        json_leaves(&serde_json::to_value(h).unwrap(), "", &mut out);
+        out
     }
 
     /// Flip every bit of each field. Return the JSON paths of the fields.
     fn flip_every_bit(fields: &[Field], expect_change: bool) -> BTreeSet<String> {
         let header = full_header();
-        let expected = hash(&header);
-        let leaves = header_leaves(&header);
+        let (expected, leaves) = (hash(&header), header_leaves(&header));
         let mut paths = BTreeSet::new();
-        for (index, field) in fields.iter().enumerate() {
-            let bit_count = field(&mut header.clone()).bit_count();
-            for bit in 0..bit_count {
+        for (i, field) in fields.iter().enumerate() {
+            for bit in 0..field(&mut header.clone()).bit_count() {
                 let mut changed = header.clone();
                 field(&mut changed).flip_bit(bit);
                 assert_eq!(
                     hash(&changed) != expected,
                     expect_change,
-                    "field {index}, bit {bit}"
+                    "field {i}, bit {bit}"
                 );
                 if bit == 0 {
-                    let changed_leaves: Vec<_> = leaves
-                        .difference(&header_leaves(&changed))
-                        .cloned()
-                        .collect();
-                    assert_eq!(changed_leaves.len(), 1, "field {index}");
-                    paths.insert(changed_leaves[0].0.clone());
+                    let next = header_leaves(&changed);
+                    let diff: Vec<_> = leaves.difference(&next).collect();
+                    assert_eq!(diff.len(), 1, "field {i}");
+                    paths.insert(diff[0].0.clone());
                 }
             }
         }
@@ -742,12 +705,11 @@ mod tests {
         paths.append(&mut flip_every_bit(UNCOVERED_FIELDS, false));
         // The proof version has one valid value, so no bit of it can change.
         paths.insert("/dataLedgers/0/proofs/0/0/version".to_owned());
-
-        let all_paths: BTreeSet<String> = header_leaves(&full_header())
+        let all: BTreeSet<_> = header_leaves(&full_header())
             .into_iter()
-            .map(|(path, _)| path)
+            .map(|(p, _)| p)
             .collect();
-        assert_eq!(paths, all_paths);
+        assert_eq!(paths, all);
     }
 
     /// `None`, zero and empty values, and the order and grouping of lists, are
@@ -790,13 +752,13 @@ mod tests {
                 h.data_ledgers[0].proofs = Some(IngressProofsList(vec![
                     vec![proof(1)],
                     vec![proof(2), proof(3)],
-                ]));
+                ]))
             },
             |h| {
                 h.data_ledgers[0].proofs = Some(IngressProofsList(vec![
                     vec![proof(2), proof(1)],
                     vec![proof(3)],
-                ]));
+                ]))
             },
             |h| h.data_ledgers[0].tx_ids.0.swap(0, 1),
             |h| h.data_ledgers.swap(0, 1),
@@ -805,12 +767,12 @@ mod tests {
             |h| h.system_ledgers[0].tx_ids = H256List(vec![]),
             |h| h.system_ledgers.clear(),
         ];
-        let hashes: BTreeSet<H256> = changes
+        let hashes: BTreeSet<_> = changes
             .iter()
-            .map(|change| {
-                let mut header = base.clone();
-                change(&mut header);
-                hash(&header)
+            .map(|c| {
+                let mut h = base.clone();
+                c(&mut h);
+                hash(&h)
             })
             .collect();
         assert_eq!(hashes.len(), changes.len());
@@ -818,324 +780,213 @@ mod tests {
 
     fn assert_codecs_keep_the_hash(header: &IrysBlockHeader) {
         let expected = header.compute_block_hash(CHAIN_ID);
-
         let mut compact = Vec::new();
         header.to_compact(&mut compact);
-        let (decoded, rest) = IrysBlockHeader::from_compact(&compact, compact.len());
+        let (dec, rest) = IrysBlockHeader::from_compact(&compact, compact.len());
         assert!(rest.is_empty());
-        assert_eq!(&decoded, header);
-        assert_eq!(decoded.compute_block_hash(CHAIN_ID), expected);
-
-        let json = serde_json::to_string(header).unwrap();
-        let decoded: IrysBlockHeader = serde_json::from_str(&json).unwrap();
-        assert_eq!(&decoded, header);
-        assert_eq!(decoded.compute_block_hash(CHAIN_ID), expected);
+        assert_eq!((&dec, dec.compute_block_hash(CHAIN_ID)), (header, expected));
+        let j = serde_json::to_string(header).unwrap();
+        let dec: IrysBlockHeader = serde_json::from_str(&j).unwrap();
+        assert_eq!((&dec, dec.compute_block_hash(CHAIN_ID)), (header, expected));
     }
 
     #[test]
     fn codecs_keep_zero_and_empty_optional_values() {
-        let mut header = full_header();
-        header.poa.ledger_id = Some(0);
-        header.poa.tx_path = Some(Base64(vec![]));
-        header.poa.data_path = Some(Base64(vec![]));
-        header.vdf_limiter_info.vdf_difficulty = Some(0);
-        header.vdf_limiter_info.next_vdf_difficulty = Some(0);
-        header.data_ledgers[0].expires = Some(0);
-        header.data_ledgers[0].required_proof_count = Some(0);
-        header.data_ledgers[0].proofs = Some(IngressProofsList(vec![]));
-        assert_codecs_keep_the_hash(&IrysBlockHeader::V2(header));
+        let mut h = full_header();
+        h.poa.ledger_id = Some(0);
+        h.poa.tx_path = Some(Base64(vec![]));
+        h.poa.data_path = Some(Base64(vec![]));
+        h.vdf_limiter_info.vdf_difficulty = Some(0);
+        h.vdf_limiter_info.next_vdf_difficulty = Some(0);
+        h.data_ledgers[0].expires = Some(0);
+        h.data_ledgers[0].required_proof_count = Some(0);
+        h.data_ledgers[0].proofs = Some(IngressProofsList(vec![]));
+        assert_codecs_keep_the_hash(&IrysBlockHeader::V2(h));
     }
 
     /// `tests/python/header_commitment_ref.py` writes the expected hashes from
     /// the design text. This test reads that file and compares it.
-    #[derive(serde::Deserialize)]
-    struct Case {
-        name: String,
-        chain_id: u64,
-        header: VectorHeader,
-        expected: Expected,
-    }
-    #[derive(serde::Deserialize)]
-    struct VectorHeader {
-        height: u64,
-        diff_hex: String,
-        cumulative_diff_hex: String,
-        previous_cumulative_diff_hex: String,
-        last_diff_timestamp_ms: u128,
-        timestamp_ms: u128,
-        solution_hash_hex: String,
-        previous_solution_hash_hex: String,
-        last_epoch_hash_hex: String,
-        chunk_hash_hex: String,
-        previous_block_hash_hex: String,
-        evm_block_hash_hex: String,
-        miner_address_hex: String,
-        reward_address_hex: String,
-        reward_amount_hex: String,
-        oracle_irys_price_hex: String,
-        ema_irys_price_hex: String,
-        treasury_hex: String,
-        poa: VectorPoa,
-        vdf: VectorVdf,
-        system_ledgers: Vec<VectorSystemLedger>,
-        data_ledgers: Vec<VectorDataLedger>,
-    }
-    #[derive(serde::Deserialize)]
-    struct VectorPoa {
-        partition_chunk_offset: u32,
-        partition_hash_hex: String,
-        ledger_id: Option<u32>,
-        tx_path_hex: Option<String>,
-        data_path_hex: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct VectorVdf {
-        output_hex: String,
-        global_step_number: u64,
-        seed_hex: String,
-        next_seed_hex: String,
-        prev_output_hex: String,
-        last_step_checkpoints_hex: Vec<String>,
-        steps_hex: Vec<String>,
-        vdf_difficulty: Option<u64>,
-        next_vdf_difficulty: Option<u64>,
-    }
-    #[derive(serde::Deserialize)]
-    struct VectorSystemLedger {
-        ledger_id: u32,
-        tx_ids_hex: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct VectorProof {
-        version: u8,
-        signature_hex: String,
-        chunk_start: u32,
-        chunk_end: u32,
-        ingress_root_hex: String,
-        anchor_hex: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct VectorDataLedger {
-        ledger_id: u32,
-        tx_root_hex: String,
-        total_chunks: u64,
-        expires: Option<u64>,
-        required_proof_count: Option<u8>,
-        tx_ids_hex: Vec<String>,
-        proofs: Option<Vec<Vec<VectorProof>>>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Expected {
-        chain: String,
-        state: String,
-        mining: String,
-        detail: String,
-        system_ledgers: String,
-        data_ledger_hashes: Vec<String>,
-        data_ledgers: String,
-        block_hash: String,
-        signature_digest: String,
-    }
-
     #[test]
     fn independent_python_rebuild_matches_block_hash() {
-        let path = std::path::PathBuf::from(
-            std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+        let raw = std::fs::read_to_string(
+            std::path::PathBuf::from(dir).join("vectors/header-commitment.json"),
         )
-        .join("vectors")
-        .join("header-commitment.json");
-        let cases: Vec<Case> =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read vectors"))
-                .expect("parse vectors");
+        .unwrap();
+        let cases: Vec<Value> = serde_json::from_str(&raw).unwrap();
         assert_eq!(cases.len(), 4);
 
-        for case in cases {
-            let built = vector_header(&case.header);
-            let commitment = HeaderCommitment::new(&built, case.chain_id);
-            let label = &case.name;
-            assert_eq!(
-                hex::encode(commitment.chain.0),
-                case.expected.chain,
-                "{label} chain"
+        for case in &cases {
+            let (label, cid) = (
+                case["name"].as_str().unwrap(),
+                case["chain_id"].as_u64().unwrap(),
             );
-            assert_eq!(
-                hex::encode(
-                    mining_hash(
-                        &built.solution_hash,
-                        &built.previous_solution_hash,
-                        &built.chunk_hash,
-                        &built.poa,
-                        &built.vdf_limiter_info,
-                    )
-                    .0
-                ),
-                case.expected.mining,
-                "{label} mining"
+            let b = parse_vector_header(&case["header"]);
+            let c = HeaderCommitment::new(&b, cid);
+            let pub_h = IrysBlockHeader::V2(b.clone());
+            let bh = c.block_hash();
+            let st = state_hash(
+                &b.diff,
+                &b.previous_cumulative_diff,
+                &b.last_diff_timestamp,
+                &b.last_epoch_hash,
+                &b.reward_address,
+                &b.reward_amount,
+                &b.oracle_irys_price,
+                &b.ema_irys_price,
+                &b.treasury,
             );
-            assert_eq!(
-                hex::encode(commitment.detail.0),
-                case.expected.detail,
-                "{label} detail"
+            let mn = mining_hash(
+                &b.solution_hash,
+                &b.previous_solution_hash,
+                &b.chunk_hash,
+                &b.poa,
+                &b.vdf_limiter_info,
             );
-            assert_eq!(
-                hex::encode(commitment.system_ledgers.0),
-                case.expected.system_ledgers,
-                "{label} system"
-            );
-            let data_hashes: Vec<String> = commitment
+            let dl = digest_hash_list(&DATA_LEDGERS, &c.data_ledger_hashes);
+            let exp = &case["expected"];
+
+            for (field, actual) in [
+                ("chain", c.chain.0),
+                ("state", st),
+                ("mining", mn.0),
+                ("detail", c.detail.0),
+                ("system_ledgers", c.system_ledgers.0),
+                ("data_ledgers", dl),
+                ("block_hash", bh.0),
+                ("signature_digest", block_signature_digest(&bh)),
+                ("block_hash", pub_h.compute_block_hash(cid).0),
+                ("signature_digest", pub_h.signing_digest(cid)),
+            ] {
+                assert_eq!(
+                    hex::encode(actual),
+                    exp[field].as_str().unwrap(),
+                    "{label} {field}"
+                );
+            }
+            let got: Vec<_> = c
                 .data_ledger_hashes
                 .iter()
-                .map(|hash| hex::encode(hash.0))
+                .map(|h| hex::encode(h.0))
                 .collect();
-            assert_eq!(
-                data_hashes, case.expected.data_ledger_hashes,
-                "{label} data leaves"
-            );
-            assert_eq!(
-                hex::encode(commitment.block_hash().0),
-                case.expected.block_hash,
-                "{label} block hash"
-            );
-            assert_eq!(
-                hex::encode(block_signature_digest(&commitment.block_hash())),
-                case.expected.signature_digest,
-                "{label} signature digest"
-            );
-            let public_header = IrysBlockHeader::V2(built.clone());
-            assert_eq!(
-                hex::encode(public_header.compute_block_hash(case.chain_id).0),
-                case.expected.block_hash,
-                "{label} public block hash"
-            );
-            assert_eq!(
-                hex::encode(public_header.signing_digest(case.chain_id)),
-                case.expected.signature_digest,
-                "{label} public signature digest"
-            );
-            assert_eq!(
-                hex::encode(state_hash(
-                    &built.diff,
-                    &built.previous_cumulative_diff,
-                    &built.last_diff_timestamp,
-                    &built.last_epoch_hash,
-                    &built.reward_address,
-                    &built.reward_amount,
-                    &built.oracle_irys_price,
-                    &built.ema_irys_price,
-                    &built.treasury,
-                )),
-                case.expected.state,
-                "{label} state"
-            );
-            assert_eq!(
-                hex::encode(digest_hash_list(
-                    &DATA_LEDGERS,
-                    &commitment.data_ledger_hashes
-                )),
-                case.expected.data_ledgers,
-                "{label} data ledgers"
-            );
+            let want: Vec<_> = exp["data_ledger_hashes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(got, want, "{label} data leaves");
         }
     }
 
-    fn vector_header(header: &VectorHeader) -> IrysBlockHeaderV1 {
+    fn v_hex(v: &Value) -> Vec<u8> {
+        hex::decode(v.as_str().unwrap()).unwrap()
+    }
+    fn v_h256(v: &Value) -> H256 {
+        H256::from_slice(&v_hex(v))
+    }
+    fn v_u256(v: &Value) -> U256 {
+        U256::from_be_bytes(v_hex(v).try_into().unwrap())
+    }
+    fn v_h256s(v: &Value) -> H256List {
+        H256List(v.as_array().unwrap().iter().map(v_h256).collect())
+    }
+
+    fn parse_vector_proof(p: &Value) -> BlockIngressProof {
+        assert_eq!(p["version"].as_u64().unwrap(), 2);
+        let raw: [u8; 65] = v_hex(&p["signature_hex"]).try_into().unwrap();
+        assert!(
+            raw[64] == 27 || raw[64] == 28,
+            "recovery byte must be 27 or 28, got {}",
+            raw[64]
+        );
+        BlockIngressProof::V2(BlockIngressProofV2 {
+            signature: IrysSignature::new(Signature::from_raw_array(&raw).unwrap()),
+            chunk_start: p["chunk_start"].as_u64().unwrap() as u32,
+            chunk_end: p["chunk_end"].as_u64().unwrap() as u32,
+            ingress_root: IngressRoot(v_h256(&p["ingress_root_hex"])),
+            anchor: v_h256(&p["anchor_hex"]),
+        })
+    }
+
+    fn parse_vector_header(h: &Value) -> IrysBlockHeaderV1 {
+        let addr = |v: &Value| IrysAddress::from(<[u8; 20]>::try_from(v_hex(v)).unwrap());
+        let opt_b64 = |v: &Value| v.as_str().map(|s| Base64(hex::decode(s).unwrap()));
+        let u = |v: &Value| v.as_u64().unwrap();
+        let ts =
+            |v: &Value| UnixTimestampMs::from_millis(serde_json::from_value(v.clone()).unwrap());
+        let (poa, vdf) = (&h["poa"], &h["vdf"]);
+
         IrysBlockHeaderV1 {
             block_hash: H256::zero(),
             signature: IrysSignature::default(),
-            height: header.height,
-            diff: vector_u256(&header.diff_hex),
-            cumulative_diff: vector_u256(&header.cumulative_diff_hex),
-            previous_cumulative_diff: vector_u256(&header.previous_cumulative_diff_hex),
-            last_diff_timestamp: UnixTimestampMs::from_millis(header.last_diff_timestamp_ms),
-            timestamp: UnixTimestampMs::from_millis(header.timestamp_ms),
-            solution_hash: vector_h256(&header.solution_hash_hex),
-            previous_solution_hash: vector_h256(&header.previous_solution_hash_hex),
-            last_epoch_hash: vector_h256(&header.last_epoch_hash_hex),
-            chunk_hash: vector_h256(&header.chunk_hash_hex),
-            previous_block_hash: vector_h256(&header.previous_block_hash_hex),
-            evm_block_hash: B256::from_slice(&hex::decode(&header.evm_block_hash_hex).unwrap()),
-            miner_address: vector_address(&header.miner_address_hex),
-            reward_address: vector_address(&header.reward_address_hex),
-            reward_amount: vector_u256(&header.reward_amount_hex),
-            oracle_irys_price: IrysTokenPrice::new(vector_u256(&header.oracle_irys_price_hex)),
-            ema_irys_price: IrysTokenPrice::new(vector_u256(&header.ema_irys_price_hex)),
-            treasury: vector_u256(&header.treasury_hex),
+            height: u(&h["height"]),
+            diff: v_u256(&h["diff_hex"]),
+            cumulative_diff: v_u256(&h["cumulative_diff_hex"]),
+            previous_cumulative_diff: v_u256(&h["previous_cumulative_diff_hex"]),
+            last_diff_timestamp: ts(&h["last_diff_timestamp_ms"]),
+            timestamp: ts(&h["timestamp_ms"]),
+            solution_hash: v_h256(&h["solution_hash_hex"]),
+            previous_solution_hash: v_h256(&h["previous_solution_hash_hex"]),
+            last_epoch_hash: v_h256(&h["last_epoch_hash_hex"]),
+            chunk_hash: v_h256(&h["chunk_hash_hex"]),
+            previous_block_hash: v_h256(&h["previous_block_hash_hex"]),
+            evm_block_hash: B256::from_slice(&v_hex(&h["evm_block_hash_hex"])),
+            miner_address: addr(&h["miner_address_hex"]),
+            reward_address: addr(&h["reward_address_hex"]),
+            reward_amount: v_u256(&h["reward_amount_hex"]),
+            oracle_irys_price: IrysTokenPrice::new(v_u256(&h["oracle_irys_price_hex"])),
+            ema_irys_price: IrysTokenPrice::new(v_u256(&h["ema_irys_price_hex"])),
+            treasury: v_u256(&h["treasury_hex"]),
             poa: PoaData {
-                partition_chunk_offset: header.poa.partition_chunk_offset,
-                partition_hash: vector_h256(&header.poa.partition_hash_hex),
+                partition_chunk_offset: u(&poa["partition_chunk_offset"]) as u32,
+                partition_hash: v_h256(&poa["partition_hash_hex"]),
                 chunk: None,
-                ledger_id: header.poa.ledger_id,
-                tx_path: header
-                    .poa
-                    .tx_path_hex
-                    .as_ref()
-                    .map(|path| Base64(hex::decode(path).unwrap())),
-                data_path: header
-                    .poa
-                    .data_path_hex
-                    .as_ref()
-                    .map(|path| Base64(hex::decode(path).unwrap())),
+                ledger_id: poa["ledger_id"].as_u64().map(|n| n as u32),
+                tx_path: opt_b64(&poa["tx_path_hex"]),
+                data_path: opt_b64(&poa["data_path_hex"]),
             },
             vdf_limiter_info: VDFLimiterInfo {
-                output: vector_h256(&header.vdf.output_hex),
-                global_step_number: header.vdf.global_step_number,
-                seed: vector_h256(&header.vdf.seed_hex),
-                next_seed: vector_h256(&header.vdf.next_seed_hex),
-                prev_output: vector_h256(&header.vdf.prev_output_hex),
-                last_step_checkpoints: H256List(
-                    header
-                        .vdf
-                        .last_step_checkpoints_hex
-                        .iter()
-                        .map(|item| vector_h256(item))
-                        .collect(),
-                ),
-                steps: H256List(
-                    header
-                        .vdf
-                        .steps_hex
-                        .iter()
-                        .map(|item| vector_h256(item))
-                        .collect(),
-                ),
-                vdf_difficulty: header.vdf.vdf_difficulty,
-                next_vdf_difficulty: header.vdf.next_vdf_difficulty,
+                output: v_h256(&vdf["output_hex"]),
+                global_step_number: u(&vdf["global_step_number"]),
+                seed: v_h256(&vdf["seed_hex"]),
+                next_seed: v_h256(&vdf["next_seed_hex"]),
+                prev_output: v_h256(&vdf["prev_output_hex"]),
+                last_step_checkpoints: v_h256s(&vdf["last_step_checkpoints_hex"]),
+                steps: v_h256s(&vdf["steps_hex"]),
+                vdf_difficulty: vdf["vdf_difficulty"].as_u64(),
+                next_vdf_difficulty: vdf["next_vdf_difficulty"].as_u64(),
             },
-            system_ledgers: header
-                .system_ledgers
+            system_ledgers: h["system_ledgers"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .map(|ledger| SystemTransactionLedger {
-                    ledger_id: ledger.ledger_id,
-                    tx_ids: H256List(
-                        ledger
-                            .tx_ids_hex
-                            .iter()
-                            .map(|item| vector_h256(item))
-                            .collect(),
-                    ),
+                .map(|l| SystemTransactionLedger {
+                    ledger_id: u(&l["ledger_id"]) as u32,
+                    tx_ids: v_h256s(&l["tx_ids_hex"]),
                 })
                 .collect(),
-            data_ledgers: header
-                .data_ledgers
+            data_ledgers: h["data_ledgers"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .map(|ledger| DataTransactionLedger {
-                    ledger_id: ledger.ledger_id,
-                    tx_root: vector_h256(&ledger.tx_root_hex),
-                    total_chunks: ledger.total_chunks,
-                    expires: ledger.expires,
-                    required_proof_count: ledger.required_proof_count,
-                    tx_ids: H256List(
-                        ledger
-                            .tx_ids_hex
-                            .iter()
-                            .map(|item| vector_h256(item))
-                            .collect(),
-                    ),
-                    proofs: ledger.proofs.as_ref().map(|groups| {
+                .map(|l| DataTransactionLedger {
+                    ledger_id: u(&l["ledger_id"]) as u32,
+                    tx_root: v_h256(&l["tx_root_hex"]),
+                    total_chunks: u(&l["total_chunks"]),
+                    expires: l["expires"].as_u64(),
+                    required_proof_count: l["required_proof_count"].as_u64().map(|n| n as u8),
+                    tx_ids: v_h256s(&l["tx_ids_hex"]),
+                    proofs: l["proofs"].as_array().map(|gs| {
                         IngressProofsList(
-                            groups
-                                .iter()
-                                .map(|group| group.iter().map(vector_proof).collect())
+                            gs.iter()
+                                .map(|g| {
+                                    g.as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .map(parse_vector_proof)
+                                        .collect()
+                                })
                                 .collect(),
                         )
                     }),
@@ -1144,49 +995,45 @@ mod tests {
         }
     }
 
-    /// The commitment hashes `signature.as_bytes()`. Parsing stores parity as
-    /// 27 or 28. Byte 2 is not a parity encoding.
+    /// The commitment hashes `signature.as_bytes()` where parity is canonicalized
+    /// to 27 or 28. Both raw parsing and JSON decoding must map equivalent
+    /// recovery bytes (0/27/35 even, 1/28/36 odd) to the same signer and group
+    /// hash, and reject byte 2.
     #[test]
-    fn ingress_proof_hash_canonicalizes_the_recovery_byte() {
+    fn ingress_proof_recovery_byte_canonicalization_and_json_decoding() {
+        use crate::ToBase58 as _;
+
+        // 1. Raw signature parsing and encoding canonicalization.
         let mut raw = [0_u8; 65];
         raw[..32].fill(0x11);
         raw[32..64].fill(0x22);
-        let proof = |recovery: u8| {
-            let mut bytes = raw;
-            bytes[64] = recovery;
-            let signature = IrysSignature::new(Signature::from_raw_array(&bytes).unwrap());
+        let encode_with = |rec: u8| {
+            let mut b = raw;
+            b[64] = rec;
             encode_ingress_proof(&BlockIngressProof::V2(BlockIngressProofV2 {
-                signature,
+                signature: IrysSignature::new(Signature::from_raw_array(&b).unwrap()),
                 chunk_start: 1,
                 chunk_end: 2,
-                ingress_root: crate::IngressRoot(H256::repeat_byte(0x33)),
+                ingress_root: IngressRoot(H256::repeat_byte(0x33)),
                 anchor: H256::repeat_byte(0x44),
             }))
         };
-        // 0 and 27 are even. 1 and 28 are odd. 35 is the first EIP-155 byte
-        // and is even: 27 + ((v - 35) % 2).
-        for (recovery, canonical) in [(0_u8, 27_u8), (1, 28), (27, 27), (28, 28), (35, 27)] {
-            let encoded = proof(recovery);
-            assert_eq!(encoded, proof(canonical), "recovery {recovery}");
-            assert_eq!(encoded[65], canonical, "recovery {recovery}");
+        // 0 and 27 are even; 1 and 28 are odd; 35 is the first EIP-155 byte: 27 + ((v - 35) % 2).
+        for (rec, canonical) in [(0_u8, 27_u8), (1, 28), (27, 27), (28, 28), (35, 27)] {
+            let enc = encode_with(rec);
+            assert_eq!(
+                (enc, enc[65]),
+                (encode_with(canonical), canonical),
+                "recovery {rec}"
+            );
         }
-
         raw[64] = 2;
-        let err = Signature::from_raw_array(&raw).unwrap_err();
-        assert!(
-            matches!(err, alloy_primitives::SignatureError::InvalidParity(2)),
-            "{err}"
-        );
-    }
+        assert!(matches!(
+            Signature::from_raw_array(&raw).unwrap_err(),
+            alloy_primitives::SignatureError::InvalidParity(2)
+        ));
 
-    /// JSON decoding is the node path. Equivalent recovery bytes of a real
-    /// signature must recover the same signer and the same group hash. The
-    /// other parity's equivalents must agree with each other. Byte 2 is refused
-    /// by that same decoder.
-    #[test]
-    fn ingress_proof_json_keeps_equivalent_recovery_bytes() {
-        use crate::ToBase58 as _;
-
+        // 2. JSON decoding path on a real signed IngressProof::V2.
         let consensus = crate::ConsensusConfig::testing();
         let signer = crate::irys::IrysSigner::random_signer(&consensus);
         let mut proof = crate::IngressProof::V2(crate::ingress::IngressProofV2 {
@@ -1200,97 +1047,53 @@ mod tests {
             chain_id: consensus.chain_id,
             anchor: H256::repeat_byte(4),
         });
-        let geometry = consensus.data_tree_geometry().unwrap();
+        let geo = consensus.data_tree_geometry().unwrap();
         signer.sign_ingress_proof(&mut proof).unwrap();
-        let expected_signer = proof.recover_signer(&geometry).unwrap();
-        assert_eq!(expected_signer, signer.address());
-        let expected_hash =
-            ingress_proofs_hash(&IngressProofsList(vec![vec![proof.to_block_proof()]]));
+        let eval = |p: &crate::IngressProof| {
+            let g = IngressProofsList(vec![vec![p.to_block_proof()]]);
+            (p.recover_signer(&geo).unwrap(), ingress_proofs_hash(&g))
+        };
+        let expected = eval(&proof);
+        assert_eq!(expected.0, signer.address());
 
         let json = serde_json::to_value(&proof).unwrap();
-        assert_eq!(json["version"], 2);
-        assert!(json["signature"].is_string());
-
+        assert!(json["version"] == 2 && json["signature"].is_string());
         let canonical = proof.signature.as_bytes();
-        let decode = |recovery: u8| -> crate::IngressProof {
-            let mut bytes = canonical;
-            bytes[64] = recovery;
-            let mut value = json.clone();
-            value["signature"] = serde_json::Value::String(bytes.as_slice().to_base58());
-            serde_json::from_value(value).unwrap_or_else(|err| panic!("recovery {recovery}: {err}"))
+        let decode = |rec: u8| {
+            let mut b = canonical;
+            b[64] = rec;
+            let mut v = json.clone();
+            v["signature"] = Value::String(b.as_slice().to_base58());
+            serde_json::from_value::<crate::IngressProof>(v)
         };
-        let signer_and_hash = |decoded: &crate::IngressProof| {
-            let signer = decoded.recover_signer(&geometry).unwrap();
-            let hash =
-                ingress_proofs_hash(&IngressProofsList(vec![vec![decoded.to_block_proof()]]));
-            (signer, hash)
-        };
-
-        // 0 and 27 are even. 1 and 28 are odd. 35 is even and 36 is odd:
-        // 27 + ((v - 35) % 2).
         let (same, other) = if canonical[64] == 27 {
             ([0_u8, 27, 35], [1_u8, 28, 36])
         } else {
             assert_eq!(canonical[64], 28);
             ([1_u8, 28, 36], [0_u8, 27, 35])
         };
-        for recovery in same {
-            let (recovered, hash) = signer_and_hash(&decode(recovery));
-            assert_eq!(recovered, expected_signer, "recovery {recovery}");
-            assert_eq!(hash, expected_hash, "recovery {recovery}");
+        for rec in same {
+            assert_eq!(eval(&decode(rec).unwrap()), expected, "recovery {rec}");
         }
-        let other_decoded: Vec<_> = other.into_iter().map(decode).collect();
-        let first = signer_and_hash(&other_decoded[0]);
-        assert_ne!(first.0, expected_signer);
-        for decoded in &other_decoded[1..] {
-            assert_eq!(signer_and_hash(decoded), first);
+        let other_res: Vec<_> = other
+            .into_iter()
+            .map(|r| eval(&decode(r).unwrap()))
+            .collect();
+        assert_ne!(other_res[0].0, expected.0);
+        for res in &other_res[1..] {
+            assert_eq!(*res, other_res[0]);
         }
-
-        let mut bytes = canonical;
-        bytes[64] = 2;
-        let mut rejected = json;
-        rejected["signature"] = serde_json::Value::String(bytes.as_slice().to_base58());
-        let err = serde_json::from_value::<crate::IngressProof>(rejected).unwrap_err();
-        assert!(err.to_string().contains("invalid parity: 2"), "{err}");
-    }
-
-    fn vector_proof(proof: &VectorProof) -> BlockIngressProof {
-        assert_eq!(proof.version, 2);
-        let raw = hex::decode(&proof.signature_hex).unwrap();
-        let raw: [u8; 65] = raw.try_into().unwrap();
-        let recovery = raw[64];
         assert!(
-            recovery == 27 || recovery == 28,
-            "recovery byte must be 27 or 28, got {recovery}"
+            decode(2)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid parity: 2")
         );
-        BlockIngressProof::V2(BlockIngressProofV2 {
-            signature: IrysSignature::new(Signature::from_raw_array(&raw).unwrap()),
-            chunk_start: proof.chunk_start,
-            chunk_end: proof.chunk_end,
-            ingress_root: IngressRoot(vector_h256(&proof.ingress_root_hex)),
-            anchor: vector_h256(&proof.anchor_hex),
-        })
-    }
-
-    fn vector_h256(hex_str: &str) -> H256 {
-        H256::from_slice(&hex::decode(hex_str).unwrap())
-    }
-
-    fn vector_u256(hex_str: &str) -> U256 {
-        let bytes: [u8; 32] = hex::decode(hex_str).unwrap().try_into().unwrap();
-        U256::from_be_bytes(bytes)
-    }
-
-    fn vector_address(hex_str: &str) -> IrysAddress {
-        let bytes = hex::decode(hex_str).unwrap();
-        IrysAddress::from(<[u8; 20]>::try_from(bytes.as_slice()).unwrap())
     }
 
     proptest::proptest! {
         #[test]
-        fn codecs_keep_every_field(
-            seed in proptest::collection::vec(any::<u8>(), 4096..=8192),
-        ) {
+        fn codecs_keep_every_field(seed in proptest::collection::vec(any::<u8>(), 4096..=8192)) {
             use arbitrary::{Arbitrary as _, Unstructured};
             let header = IrysBlockHeaderV1::arbitrary(&mut Unstructured::new(&seed));
             proptest::prop_assume!(header.is_ok());

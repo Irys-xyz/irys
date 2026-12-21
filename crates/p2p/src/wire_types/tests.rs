@@ -121,10 +121,8 @@ fn version_2_gossip_json_keeps_optional_field_forms(#[case] zero: Option<u8>) {
         }
     });
 
-    let wire_type: wire::IrysBlockHeader = canonical.clone().into();
-    let wire_json = serde_json::to_string(&wire_type).unwrap();
-    let deserialized: wire::IrysBlockHeader = serde_json::from_str(&wire_json).unwrap();
-    let roundtrip: irys_types::IrysBlockHeader = deserialized.into();
+    let wire_json = serde_json::to_string(&canonical).unwrap();
+    let roundtrip: wire::IrysBlockHeader = serde_json::from_str(&wire_json).unwrap();
 
     assert_eq!(roundtrip, canonical);
     assert_eq!(roundtrip.compute_block_hash(chain_id), canonical.block_hash);

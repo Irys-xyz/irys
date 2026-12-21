@@ -2171,14 +2171,29 @@ mod tests {
         )
     }
 
-    fn signed_v2_header() -> IrysBlockHeader {
+    fn signed_v2_capacity_header() -> IrysBlockHeader {
         let mut h = match irys_testing_utils::new_mock_signed_header() {
             IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
             IrysBlockHeader::V2(_) => unreachable!(),
         };
         h.height = 1;
         h.previous_block_hash = H256::random();
+        h.vdf_limiter_info.global_step_number = 1;
+        h.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        h.poa.ledger_id = None;
+        h.poa.tx_path = None;
+        h.poa.data_path = None;
+        h.poa.chunk = None;
+        h.test_sign();
+        h
+    }
+
+    fn signed_v2_header() -> IrysBlockHeader {
+        let mut h = signed_v2_capacity_header();
         let chunk = vec![0xA5; 32];
+        h.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        h.poa.tx_path = Some(Base64(vec![1; 16]));
+        h.poa.data_path = Some(Base64(vec![2; 16]));
         h.chunk_hash = H256::from(hash_sha256(&chunk));
         h.poa.chunk = Some(Base64(chunk));
         h.test_sign();
@@ -2495,13 +2510,18 @@ mod tests {
         let (addr, pulls) = counting_pull_server(|_| GossipResponse::Accepted(None));
         env.add_peer(0x61, addr, true);
 
-        // 1. Stored inauthentic V2 header is not served
+        // 1. Stored inauthentic V2 header is not served (`SealedBlock::new`
+        //    requires a carried chunk to match `chunk_hash`, so store unchecked).
         let mut bad_v2 = signed_v2_header();
         bad_v2.poa.chunk = Some(Base64(vec![0x5A; 32]));
         let bad_v2 = Arc::new(bad_v2);
+        let stored = Arc::new(SealedBlock::new_unchecked(
+            Arc::clone(&bad_v2),
+            irys_types::BlockTransactions::default(),
+        ));
         env.handler
             .block_pool
-            .test_insert_block_into_cache(seal(&bad_v2), false)
+            .test_insert_block_into_cache(stored, false)
             .await;
         assert!(
             env.handler
@@ -3241,295 +3261,77 @@ mod tests {
         );
     }
 
-    fn test_handler() -> (TempDir, PeerList, Arc<TestHandler>) {
+    #[tokio::test]
+    async fn v2_capacity_header_chunk_admission() {
         let env = TestEnv::new();
-        (env._dir, env.peer_list, env.handler)
+        let (addr, pulls) = counting_pull_server(|_| GossipResponse::Accepted(None));
+        env.add_peer(0x65, addr, true);
+
+        // Chunk-less V2 capacity header reaches the body pull.
+        let cap = signed_v2_capacity_header();
+        assert!(cap.poa.chunk.is_none());
+        assert!(cap.is_signature_and_poa_chunk_valid(&env.handler.config.consensus));
+        let _ = env.send_header(0x65, Arc::new(cap), addr).await;
+        let after_valid = pulls.load(Ordering::SeqCst);
+        assert!(after_valid > 0);
+
+        // V2 capacity header carrying a chunk is rejected before the body pull.
+        let mut with_chunk = signed_v2_capacity_header();
+        with_chunk.poa.chunk = Some(Base64(vec![0xA5; 32]));
+        assert!(with_chunk.is_signature_valid(env.handler.config.consensus.chain_id));
+        let rejected = env.send_header(0x65, Arc::new(with_chunk), addr).await;
+        assert_arrival_rejected(Arrival::Push, &rejected, "must not carry a chunk");
+        assert_eq!(pulls.load(Ordering::SeqCst), after_valid);
     }
 
-    fn signed_v2_capacity_header() -> IrysBlockHeader {
-        let header = irys_testing_utils::new_mock_signed_header();
-        let mut header = match header {
-            IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
-            IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
-        };
-        header.height = 1;
-        header.previous_block_hash = H256::random();
-        header.vdf_limiter_info.global_step_number = 1;
-        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        header.poa.ledger_id = None;
-        header.poa.tx_path = None;
-        header.poa.data_path = None;
-        header.poa.chunk = None;
-        header.test_sign();
-        header
-    }
+    /// Pre-signature V2 admission checks reject non-canonical PoA, over-bound
+    /// paths, and invalid ledger ids before hashing the header or pulling a body.
+    #[rstest]
+    #[case::non_canonical_poa(
+        0x67,
+        |h: &mut IrysBlockHeader| {
+            h.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+            h.poa.tx_path = Some(Base64(vec![]));
+        },
+        "PoA must carry tx_path and data_path both non-empty, or neither"
+    )]
+    #[case::admission_bound(
+        0x69,
+        |h: &mut IrysBlockHeader| {
+            h.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+            h.poa.tx_path = Some(Base64(vec![0x11; irys_types::max_tx_path_len() + 1]));
+            h.poa.data_path = Some(Base64(vec![0x22; 16]));
+        },
+        "transaction path"
+    )]
+    #[case::invalid_data_ledger(
+        0x68,
+        |h: &mut IrysBlockHeader| {
+            h.data_ledgers = vec![irys_types::DataTransactionLedger {
+                ledger_id: 99,
+                ..Default::default()
+            }];
+        },
+        "unknown data ledger id 99"
+    )]
+    #[tokio::test(flavor = "current_thread")]
+    async fn v2_header_rejected_before_signature_and_body_pull(
+        #[case] byte: u8,
+        #[case] mutate: fn(&mut IrysBlockHeader),
+        #[case] expected: &str,
+    ) {
+        let env = TestEnv::new();
+        let mut header = signed_v2_header();
+        mutate(&mut header);
+        let (addr, pulls) = counting_pull_server(|_| GossipResponse::Accepted(None));
+        env.add_peer(byte, addr, true);
 
-    #[tokio::test]
-    async fn v2_capacity_header_without_a_chunk_reaches_the_body_pull() {
-        let (_dir, peer_list, handler) = test_handler();
-        let header = signed_v2_capacity_header();
-        assert!(header.poa.chunk.is_none());
-        assert!(header.is_signature_and_poa_chunk_valid(&handler.config.consensus));
-        let pulls = Arc::new(AtomicUsize::new(0));
-        let hits = Arc::clone(&pulls);
-        let server = FakeGossipServer::new();
-        server.set_on_pull_data_request(move |_| {
-            hits.fetch_add(1, Ordering::SeqCst);
-            GossipResponse::Accepted(None)
-        });
-        let addr = server.spawn();
-        let peer = peer_list_item(0x65, addr, true, PeerScore::INITIAL);
-        let peer_id = peer.peer_id;
-        peer_list.add_or_update_peer(peer, true);
-
-        let _ = handler
-            .handle_block_header(
-                peer_id,
-                IrysAddress::repeat_byte(0x65),
-                Arc::new(header),
-                addr,
-            )
-            .await;
-        assert!(
-            pulls.load(Ordering::SeqCst) > 0,
-            "a chunk-less version 2 capacity header must reach the body pull"
-        );
-    }
-
-    #[tokio::test]
-    async fn v2_capacity_header_with_a_chunk_is_rejected_before_the_body_pull() {
-        let (_dir, peer_list, handler) = test_handler();
-        let mut header = signed_v2_capacity_header();
-        header.poa.chunk = Some(Base64(vec![0xA5; 32]));
-        assert!(header.is_signature_valid(handler.config.consensus.chain_id));
-        let pulls = Arc::new(AtomicUsize::new(0));
-        let hits = Arc::clone(&pulls);
-        let server = FakeGossipServer::new();
-        server.set_on_pull_data_request(move |_| {
-            hits.fetch_add(1, Ordering::SeqCst);
-            GossipResponse::Accepted(None)
-        });
-        let addr = server.spawn();
-        let peer = peer_list_item(0x66, addr, true, PeerScore::INITIAL);
-        let peer_id = peer.peer_id;
-        peer_list.add_or_update_peer(peer, true);
-
-        let rejected = handler
-            .handle_block_header(
-                peer_id,
-                IrysAddress::repeat_byte(0x66),
-                Arc::new(header),
-                addr,
-            )
-            .await;
-        assert!(
-            matches!(
-                &rejected,
-                Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message)))
-                    if message.contains("must not carry a chunk")
-            ),
-            "{rejected:?}"
-        );
+        irys_types::reset_mining_hash_count();
+        let result = env.send_header(byte, Arc::new(header), addr).await;
+        assert_arrival_rejected(Arrival::Push, &result, expected);
+        assert_eq!(irys_types::mining_hash_count(), 0);
         assert_eq!(pulls.load(Ordering::SeqCst), 0);
     }
-
-    /// signature-first order reports an invalid signature and hashes the header.
-    #[tokio::test]
-    async fn non_canonical_v2_header_is_rejected_before_the_signature() {
-        let (_dir, peer_list, handler) = test_handler();
-        let mut header = signed_v2_header();
-        header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
-        header.poa.tx_path = Some(Base64(vec![]));
-        irys_types::reset_mining_hash_count();
-
-        let pulls = Arc::new(AtomicUsize::new(0));
-        let hits = Arc::clone(&pulls);
-        let server = FakeGossipServer::new();
-        server.set_on_pull_data_request(move |_| {
-            hits.fetch_add(1, Ordering::SeqCst);
-            GossipResponse::Accepted(None)
-        });
-        let addr = server.spawn();
-        let peer = peer_list_item(0x67, addr, true, PeerScore::INITIAL);
-        let peer_id = peer.peer_id;
-        peer_list.add_or_update_peer(peer, true);
-
-        let result = handler
-            .handle_block_header(
-                peer_id,
-                IrysAddress::repeat_byte(0x67),
-                Arc::new(header),
-                addr,
-            )
-            .await;
-
-        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
-            panic!("expected the canonical PoA error, got {result:?}");
-        };
-        assert!(
-            message.contains("PoA must carry tx_path and data_path both non-empty, or neither"),
-            "expected the canonical PoA error, got {message}"
-        );
-        assert_eq!(
-            irys_types::mining_hash_count(),
-            0,
-            "the canonical check must not hash the header"
-        );
-        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
-    }
-
-    /// A version 2 header outside an admission bound is refused as that bound,
-    /// not as an invalid signature.
-    #[tokio::test]
-    async fn v2_admission_bound_is_not_reported_as_a_bad_signature() {
-        let (_dir, peer_list, handler) = test_handler();
-        let mut header = signed_v2_header();
-        header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
-        header.poa.tx_path = Some(Base64(vec![0x11; irys_types::max_tx_path_len() + 1]));
-        header.poa.data_path = Some(Base64(vec![0x22; 16]));
-        irys_types::reset_mining_hash_count();
-
-        let result = handler
-            .handle_block_header(
-                IrysPeerId::from(IrysAddress::repeat_byte(0x69)),
-                IrysAddress::repeat_byte(0x69),
-                Arc::new(header),
-                dummy_addr(),
-            )
-            .await;
-
-        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
-            panic!("expected the admission bound, got {result:?}");
-        };
-        assert!(
-            message.contains("transaction path"),
-            "expected the admission bound, got {message}"
-        );
-        assert_eq!(irys_types::mining_hash_count(), 0);
-        let _ = peer_list;
-    }
-
-    /// An unknown data ledger id is refused before the signature check. The
-    /// stored signature does not match this header, so a signature-first order
-    /// reports an invalid signature.
-    #[tokio::test]
-    async fn invalid_v2_data_ledgers_are_rejected_before_the_signature() {
-        let (_dir, peer_list, handler) = test_handler();
-        let mut header = signed_v2_header();
-        header.data_ledgers = vec![irys_types::DataTransactionLedger {
-            ledger_id: 99,
-            ..Default::default()
-        }];
-        irys_types::reset_mining_hash_count();
-
-        let pulls = Arc::new(AtomicUsize::new(0));
-        let hits = Arc::clone(&pulls);
-        let server = FakeGossipServer::new();
-        server.set_on_pull_data_request(move |_| {
-            hits.fetch_add(1, Ordering::SeqCst);
-            GossipResponse::Accepted(None)
-        });
-        let addr = server.spawn();
-        let peer = peer_list_item(0x68, addr, true, PeerScore::INITIAL);
-        let peer_id = peer.peer_id;
-        peer_list.add_or_update_peer(peer, true);
-
-        let result = handler
-            .handle_block_header(
-                peer_id,
-                IrysAddress::repeat_byte(0x68),
-                Arc::new(header),
-                addr,
-            )
-            .await;
-
-        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
-            panic!("expected the ledger error, got {result:?}");
-        };
-        assert!(
-            message.contains("unknown data ledger id 99"),
-            "expected the ledger error, got {message}"
-        );
-        assert_eq!(
-            irys_types::mining_hash_count(),
-            0,
-            "the ledger check must not hash the header"
-        );
-        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
-    }
-}
-
-#[cfg(test)]
-mod test_fixtures {
-    use super::*;
-    use crate::SyncChainServiceMessage;
-    use crate::tests::util::data_handler_stub_with_sync;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::PeerList;
-    use irys_domain::chain_sync_state::ChainSyncState;
-    use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::{Config, NodeConfig};
-    use std::sync::Arc;
-    use tokio::sync::mpsc::UnboundedReceiver;
-
-    pub(super) type TestHandler =
-        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
-
-    pub(super) fn test_handler_with(
-        configure: impl FnOnce(&mut NodeConfig),
-    ) -> (
-        irys_testing_utils::tempfile::TempDir,
-        PeerList,
-        Arc<TestHandler>,
-        UnboundedReceiver<SyncChainServiceMessage>,
-    ) {
-        let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        configure(&mut node_config);
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let (handler, sync_rx) =
-            data_handler_stub_with_sync(&config, &peer_list, db, ChainSyncState::new(false, false));
-        (dir, peer_list, handler, sync_rx)
-    }
-
-    pub(super) fn test_handler() -> (
-        irys_testing_utils::tempfile::TempDir,
-        PeerList,
-        Arc<TestHandler>,
-    ) {
-        let (dir, peer_list, handler, _sync_rx) = test_handler_with(|_| {});
-        (dir, peer_list, handler)
-    }
-}
-
-#[cfg(test)]
-mod proof_list_admission_order_tests {
-    use super::test_fixtures::{TestHandler, test_handler, test_handler_with as base_handler_with};
-    use super::*;
-    use crate::tests::util::{FakeGossipServer, peer_list_item};
-    use crate::types::GossipResponse;
-    use irys_domain::PeerList;
-    use irys_testing_utils::IrysBlockHeaderTestExt as _;
-    use irys_types::ingress::BlockIngressProof;
-    use irys_types::v2::GossipDataV2;
-    use irys_types::{
-        DataLedger, H256, H256List, IngressProof, IngressProofsList, IrysAddress, IrysBlockHeader,
-        PeerNetworkError, PeerScore, ingress_proof_group_hash_count,
-        reset_ingress_proof_group_hash_count,
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Groups in a list the guard accepts. Push and both pull paths hash each
-    /// group once.
-    const WELL_FORMED_GROUPS: u64 = 2;
 
     #[derive(Clone, Copy, Debug)]
     enum Arrival {
@@ -3538,105 +3340,54 @@ mod proof_list_admission_order_tests {
         PeerPull,
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum MalformedList {
-        ExtraEmptyGroup,
-        MissingGroup,
-        EmptyMiddle,
-    }
-
-    fn test_handler_with(
-        configure: impl FnOnce(&mut irys_types::ConsensusConfig),
-    ) -> (
-        irys_testing_utils::tempfile::TempDir,
-        PeerList,
-        Arc<TestHandler>,
-    ) {
-        let (dir, peer_list, handler, _sync_rx) =
-            base_handler_with(|node_config| configure(node_config.consensus.get_mut()));
-        (dir, peer_list, handler)
-    }
-
-    fn one_proof() -> BlockIngressProof {
-        IngressProof::default().to_block_proof()
-    }
-
-    fn signed_header(tx_count: u64, groups: Vec<Vec<BlockIngressProof>>) -> IrysBlockHeader {
-        let header = irys_testing_utils::new_mock_signed_header();
-        let mut header = match header {
-            IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
-            IrysBlockHeader::V2(_) => panic!("the mock helper returns version 1"),
-        };
-        header.height = 1;
-        header.previous_block_hash = H256::random();
-        header.vdf_limiter_info.global_step_number = 1;
-        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        // Capacity form: the proof-list checks do not use a PoA chunk.
-        header.poa.ledger_id = None;
-        header.poa.tx_path = None;
-        header.poa.data_path = None;
-        header.poa.chunk = None;
-        header.data_ledgers[DataLedger::Publish].tx_ids =
+    fn signed_v2_header_with_proofs(tx_count: u64, group_sizes: &[usize]) -> IrysBlockHeader {
+        let proof = IngressProof::default().to_block_proof();
+        let mut h = signed_v2_capacity_header();
+        h.data_ledgers[irys_types::DataLedger::Publish].tx_ids =
             H256List((1..=tx_count).map(H256::from_low_u64_be).collect());
-        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(groups));
-        header.test_sign();
-        header
+        h.data_ledgers[irys_types::DataLedger::Publish].proofs =
+            Some(irys_types::IngressProofsList(
+                group_sizes
+                    .iter()
+                    .map(|&n| vec![proof.clone(); n])
+                    .collect(),
+            ));
+        h.test_sign();
+        h
     }
 
-    fn malformed_header(shape: MalformedList) -> IrysBlockHeader {
-        let proof = one_proof();
-        match shape {
-            MalformedList::ExtraEmptyGroup => signed_header(1, vec![vec![proof], vec![]]),
-            MalformedList::MissingGroup => signed_header(2, vec![vec![proof]]),
-            MalformedList::EmptyMiddle => {
-                signed_header(3, vec![vec![proof.clone()], vec![], vec![proof]])
-            }
-        }
-    }
-
-    fn well_formed_header() -> IrysBlockHeader {
-        let proof = one_proof();
-        signed_header(WELL_FORMED_GROUPS, vec![vec![proof.clone()], vec![proof]])
-    }
-
-    async fn admit(
-        handler: &TestHandler,
-        peer_list: &PeerList,
+    async fn admit_header(
+        env: &TestEnv,
         header: IrysBlockHeader,
         arrival: Arrival,
     ) -> (GossipResult<()>, usize) {
         let header = Arc::new(header);
         let block_hash = header.block_hash;
         let bodies = Arc::new(AtomicUsize::new(0));
-        let bodies_for_server = Arc::clone(&bodies);
-        let served = Arc::clone(&header);
-        let server = FakeGossipServer::new();
-        server.set_on_pull_data_request(move |request| match request {
-            GossipDataRequestV2::BlockHeader(requested) if requested == served.block_hash => {
+        let (b_cb, served) = (Arc::clone(&bodies), Arc::clone(&header));
+        let srv = FakeGossipServer::new();
+        srv.set_on_pull_data_request(move |req| match req {
+            GossipDataRequestV2::BlockHeader(h) if h == served.block_hash => {
                 GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
             }
             GossipDataRequestV2::BlockBody(_) => {
-                bodies_for_server.fetch_add(1, Ordering::SeqCst);
+                b_cb.fetch_add(1, Ordering::SeqCst);
                 GossipResponse::Accepted(None)
             }
             _ => GossipResponse::Accepted(None),
         });
-        let addr = server.spawn();
+        let addr = srv.spawn();
         let peer = peer_list_item(0x91, addr, true, PeerScore::INITIAL);
         let peer_id = peer.peer_id;
-        peer_list.add_or_update_peer(peer.clone(), true);
+        env.peer_list.add_or_update_peer(peer.clone(), true);
 
         // Signing hashed the groups. Count only the admission that follows.
-        reset_ingress_proof_group_hash_count();
+        irys_types::reset_ingress_proof_group_hash_count();
         let result = match arrival {
-            Arrival::Push => {
-                handler
-                    .handle_block_header(peer_id, IrysAddress::repeat_byte(0x91), header, addr)
-                    .await
-            }
-            Arrival::Pull => handler.pull_and_process_block(block_hash, false).await,
+            Arrival::Push => env.send_header(0x91, header, addr).await,
+            Arrival::Pull => env.handler.pull_and_process_block(block_hash, false).await,
             Arrival::PeerPull => {
-                handler
+                env.handler
                     .pull_and_process_block_from_peer(block_hash, &(peer_id, peer))
                     .await
             }
@@ -3644,105 +3395,83 @@ mod proof_list_admission_order_tests {
         (result, bodies.load(Ordering::SeqCst))
     }
 
-    #[rstest::rstest]
-    #[case::extra_empty_group_push(MalformedList::ExtraEmptyGroup, Arrival::Push)]
-    #[case::extra_empty_group_pull(MalformedList::ExtraEmptyGroup, Arrival::Pull)]
-    #[case::missing_group_push(MalformedList::MissingGroup, Arrival::Push)]
-    #[case::missing_group_pull(MalformedList::MissingGroup, Arrival::Pull)]
-    #[case::empty_middle_push(MalformedList::EmptyMiddle, Arrival::Push)]
-    #[case::empty_middle_pull(MalformedList::EmptyMiddle, Arrival::Pull)]
+    fn assert_arrival_rejected(arrival: Arrival, result: &GossipResult<()>, needle: &str) {
+        let matched = match (arrival, result) {
+            (Arrival::Push, Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(msg))))
+            | (
+                Arrival::Pull,
+                Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(msg))),
+            )
+            | (
+                Arrival::PeerPull,
+                Err(GossipError::PeerNetwork(PeerNetworkError::UnexpectedData(msg))),
+            ) => msg.contains(needle),
+            _ => false,
+        };
+        assert!(matched, "{arrival:?}: expected {needle:?}, got {result:?}");
+    }
+
+    #[rstest]
+    #[case::extra_empty_group_push(1, &[1_usize, 0], Arrival::Push)]
+    #[case::extra_empty_group_pull(1, &[1_usize, 0], Arrival::Pull)]
+    #[case::missing_group_push(2, &[1_usize], Arrival::Push)]
+    #[case::missing_group_pull(2, &[1_usize], Arrival::Pull)]
+    #[case::empty_middle_push(3, &[1_usize, 0, 1], Arrival::Push)]
+    #[case::empty_middle_pull(3, &[1_usize, 0, 1], Arrival::Pull)]
     #[tokio::test(flavor = "current_thread")]
     async fn malformed_proof_list_is_refused_before_any_group_is_hashed(
-        #[case] shape: MalformedList,
+        #[case] tx_count: u64,
+        #[case] group_sizes: &[usize],
         #[case] arrival: Arrival,
     ) {
-        let (_dir, peer_list, handler) = test_handler();
-        let header = malformed_header(shape);
-        assert!(
-            header.is_signature_valid(handler.config.consensus.chain_id),
-            "the signature covers this list, so the signature check would hash it"
-        );
-
-        let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
-
-        match arrival {
-            Arrival::Push => assert!(
-                matches!(
-                    result,
-                    Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
-                        if message.contains("publish proofs")
-                ),
-                "push must reject the list before the body pull, got {result:?}"
-            ),
-            Arrival::Pull | Arrival::PeerPull => assert!(
-                matches!(
-                    result,
-                    Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
-                        if message.contains("publish proofs")
-                ),
-                "pull must reject the list before the body pull, got {result:?}"
-            ),
-        }
-        assert_eq!(
-            ingress_proof_group_hash_count(),
-            0,
-            "a malformed list must not hash a group"
-        );
-        assert_eq!(body_requests, 0, "a malformed list must not request a body");
+        let env = TestEnv::new();
+        let header = signed_v2_header_with_proofs(tx_count, group_sizes);
+        assert!(header.is_signature_valid(env.handler.config.consensus.chain_id));
+        let (result, body_requests) = admit_header(&env, header, arrival).await;
+        assert_arrival_rejected(arrival, &result, "publish proofs");
+        assert_eq!(irys_types::ingress_proof_group_hash_count(), 0);
+        assert_eq!(body_requests, 0);
     }
 
-    /// `fetch_header_with_retries` does not check the header again. The client
-    /// already did.
+    /// `fetch_header_with_retries` authenticates once (via the client), and
+    /// over-limit publish tx counts reject before building the tx-id map.
     #[tokio::test(flavor = "current_thread")]
-    async fn fetched_header_is_authenticated_once() {
-        let (_dir, peer_list, handler) = test_handler();
-        let header = Arc::new(well_formed_header());
-        let block_hash = header.block_hash;
-        let served = Arc::clone(&header);
-        let server = FakeGossipServer::new();
-        server.set_on_pull_data_request(move |request| match request {
-            GossipDataRequestV2::BlockHeader(requested) if requested == served.block_hash => {
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
-            }
-            _ => GossipResponse::Accepted(None),
-        });
-        let addr = server.spawn();
-        let peer = peer_list_item(0x92, addr, true, PeerScore::INITIAL);
-        peer_list.add_or_update_peer(peer, true);
+    async fn fetched_header_authenticated_once_and_publish_tx_cap_skips_tx_map() {
+        let env = TestEnv::new();
+        let header = Arc::new(signed_v2_header_with_proofs(2, &[1, 1]));
+        let (addr, _) = header_server(&header, Arc::new(AtomicBool::new(true)));
+        env.add_peer(0x92, addr, true);
 
-        reset_ingress_proof_group_hash_count();
-        let fetched = handler
-            .fetch_header_with_retries(block_hash, false)
+        irys_types::reset_ingress_proof_group_hash_count();
+        let fetched = env
+            .handler
+            .fetch_header_with_retries(header.block_hash, false)
             .await
             .expect("the authentic header is fetched");
-        assert_eq!(fetched.block_hash, block_hash);
+        assert_eq!(fetched.block_hash, header.block_hash);
+        assert_eq!(irys_types::ingress_proof_group_hash_count(), 2);
+
+        let cap_env = TestEnv::with_config(|nc| {
+            nc.consensus.get_mut().mempool.max_publish_txs_per_block = 1;
+        });
+        let over = signed_v2_header_with_proofs(2, &[1, 1]);
         assert_eq!(
-            ingress_proof_group_hash_count(),
-            WELL_FORMED_GROUPS,
-            "the client check is the only header check"
+            over.data_ledgers[0].ledger_id,
+            irys_types::DataLedger::Publish.get_id()
         );
+        assert_eq!(
+            over.data_ledgers[1].ledger_id,
+            irys_types::DataLedger::Submit.get_id()
+        );
+        irys_types::reset_data_ledger_tx_id_map_count();
+        let (result, body_requests) = admit_header(&cap_env, over, Arrival::Push).await;
+        assert_arrival_rejected(Arrival::Push, &result, "publish transactions");
+        assert_eq!(irys_types::data_ledger_tx_id_map_count(), 0);
+        assert_eq!(body_requests, 0);
     }
 
-    fn proof_capped_handler() -> (
-        irys_testing_utils::tempfile::TempDir,
-        PeerList,
-        Arc<TestHandler>,
-    ) {
-        test_handler_with(|consensus| {
-            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 2;
-            consensus.hardforks.frontier.max_ingress_proofs_per_block = 4;
-            consensus
-                .hardforks
-                .frontier
-                .max_ingress_proofs_per_signer_per_tx = 2;
-            // Above the proof cases, so only the proof caps decide.
-            consensus.mempool.max_publish_txs_per_block = 10;
-        })
-    }
-
-    /// The configured caps, on push and on pull. The exact header is admitted.
-    /// One proof past either cap hashes nothing and requests no body.
-    #[rstest::rstest]
+    /// Configured proof caps bind push and pull admission before any group is hashed.
+    #[rstest]
     #[case::exact_push(Arrival::Push, &[2_usize, 2], true)]
     #[case::exact_pull(Arrival::Pull, &[2_usize, 2], true)]
     #[case::exact_peer_pull(Arrival::PeerPull, &[2_usize, 2], true)]
@@ -3758,97 +3487,30 @@ mod proof_list_admission_order_tests {
         #[case] group_sizes: &[usize],
         #[case] admitted: bool,
     ) {
-        let (_dir, peer_list, handler) = proof_capped_handler();
-        let header = signed_header(
-            u64::try_from(group_sizes.len()).unwrap(),
-            group_sizes
-                .iter()
-                .map(|size| vec![one_proof(); *size])
-                .collect(),
-        );
-        assert!(
-            header.is_signature_valid(handler.config.consensus.chain_id),
-            "the signature is valid, so only the proof caps can reject"
-        );
-
-        let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
-
-        if admitted {
-            let hashes = u64::try_from(group_sizes.len()).expect("group count");
-            assert_eq!(
-                ingress_proof_group_hash_count(),
-                hashes,
-                "admission hashed a different number of groups: {result:?}"
-            );
-            assert!(
-                body_requests > 0,
-                "a header at the caps must request the body, got {result:?}"
-            );
-            return;
-        }
-
-        match arrival {
-            Arrival::Push => assert!(
-                matches!(
-                    result,
-                    Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
-                        if message.contains("publish proofs")
-                ),
-                "push must reject the list before the body pull, got {result:?}"
-            ),
-            Arrival::Pull => assert!(
-                matches!(
-                    result,
-                    Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
-                        if message.contains("publish proofs")
-                ),
-                "pull must reject the list before the body pull, got {result:?}"
-            ),
-            Arrival::PeerPull => assert!(
-                matches!(
-                    result,
-                    Err(GossipError::PeerNetwork(PeerNetworkError::UnexpectedData(ref message)))
-                        if message.contains("publish proofs")
-                ),
-                "a peer pull must reject the list before the body pull, got {result:?}"
-            ),
-        }
-        assert_eq!(ingress_proof_group_hash_count(), 0);
-        assert_eq!(
-            body_requests, 0,
-            "an over-limit list must not request a body"
-        );
-    }
-
-    /// Valid ledger ids and too many publish transactions. The rejection does
-    /// not build the transaction-id map.
-    #[tokio::test(flavor = "current_thread")]
-    async fn over_limit_publish_ids_do_not_build_the_tx_id_map() {
-        let (_dir, peer_list, handler) = test_handler_with(|consensus| {
-            consensus.mempool.max_publish_txs_per_block = 1;
+        let env = TestEnv::with_config(|nc| {
+            let c = nc.consensus.get_mut();
+            c.hardforks.frontier.max_ingress_proofs_per_tx = 2;
+            c.hardforks.frontier.max_ingress_proofs_per_block = 4;
+            c.hardforks.frontier.max_ingress_proofs_per_signer_per_tx = 2;
+            // Above the proof cases, so only the proof caps decide.
+            c.mempool.max_publish_txs_per_block = 10;
         });
-        let header = signed_header(2, vec![vec![one_proof()], vec![one_proof()]]);
-        assert_eq!(
-            header.data_ledgers[0].ledger_id,
-            DataLedger::Publish.get_id()
-        );
-        assert_eq!(
-            header.data_ledgers[1].ledger_id,
-            DataLedger::Submit.get_id()
-        );
-        irys_types::reset_data_ledger_tx_id_map_count();
+        let header =
+            signed_v2_header_with_proofs(u64::try_from(group_sizes.len()).unwrap(), group_sizes);
+        assert!(header.is_signature_valid(env.handler.config.consensus.chain_id));
 
-        let (result, body_requests) = admit(&handler, &peer_list, header, Arrival::Push).await;
-
-        assert!(
-            matches!(
-                result,
-                Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
-                    if message.contains("publish transactions")
-            ),
-            "the publish cap must reject the header, got {result:?}"
-        );
-        assert_eq!(irys_types::data_ledger_tx_id_map_count(), 0);
-        assert_eq!(body_requests, 0);
+        let (result, body_requests) = admit_header(&env, header, arrival).await;
+        if admitted {
+            assert_eq!(
+                irys_types::ingress_proof_group_hash_count(),
+                u64::try_from(group_sizes.len()).unwrap(),
+                "{result:?}"
+            );
+            assert!(body_requests > 0, "{result:?}");
+        } else {
+            assert_arrival_rejected(arrival, &result, "publish proofs");
+            assert_eq!(irys_types::ingress_proof_group_hash_count(), 0);
+            assert_eq!(body_requests, 0);
+        }
     }
 }
