@@ -583,3 +583,1691 @@ fn legacy_rows_reject_signature_parity_above_one() {
         }
     }
 }
+
+mod prop_tests {
+    use super::super::error::RowError;
+    use super::super::io::Layout;
+    use super::super::proof::{decode_proof_list, encode_proof_list};
+    use super::super::{
+        bind_block, bind_commitment, bind_data_tx, decode_block, decode_cache, decode_commitment,
+        decode_data_tx, encode_block, encode_cache, encode_commitment, encode_data_tx,
+        legacy_header_has_ingress_proofs,
+    };
+    use crate::db_cache::CachedDataRoot;
+    use crate::legacy_row_fixtures::{
+        cache_row, commitment_v1, commitment_v2, data_tx, hash32, ordinary_body,
+    };
+    use crate::row_value::{CompactCommitment, CompactIrysBlockHeader, CompactTxHeader};
+    use alloy_primitives::B256;
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use irys_types::ingress::{BlockIngressProof, BlockIngressProofV2};
+    use irys_types::{
+        Base64, BoundedFee, CommitmentTransaction, CommitmentTransactionMetadata,
+        CommitmentTransactionV1, CommitmentTransactionV2, CommitmentTypeV1, CommitmentTypeV2,
+        CommitmentV1WithMetadata, CommitmentV2WithMetadata, DataRoot, DataTransactionHeader,
+        DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionLedger,
+        DataTransactionMetadata, H256, H256List, IngressProofsList, IngressRoot, IrysAddress,
+        IrysBlockHeader, IrysBlockHeaderV1, IrysSignature, IrysTokenPrice, PoaData, Signature,
+        SystemTransactionLedger, U256, UnixTimestamp, UnixTimestampMs, VDFLimiterInfo,
+    };
+    use proptest::prelude::*;
+    use rand::rngs::SmallRng;
+    use rand::{RngCore as _, SeedableRng as _};
+    use reth_codecs::Compact;
+    use reth_db_api::table::{Compress as _, Decompress as _};
+
+    fn to_compact_bytes<T: Compact>(value: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = Compact::to_compact(value, &mut buf);
+        buf
+    }
+
+    fn commitment_metadata(tx: &CommitmentTransaction) -> CommitmentTransactionMetadata {
+        match tx {
+            CommitmentTransaction::V1(wrapper) => wrapper.metadata,
+            CommitmentTransaction::V2(wrapper) => wrapper.metadata,
+        }
+    }
+
+    fn header_has_non_empty_proofs(header: &IrysBlockHeader) -> bool {
+        header.data_ledgers.iter().any(|ledger| {
+            ledger
+                .proofs
+                .as_ref()
+                .is_some_and(|list| !list.0.is_empty())
+        })
+    }
+
+    fn verify_block_roundtrip(header: &IrysBlockHeader, alt_key: H256) {
+        let bytes = encode_block(header).expect("encode_block");
+        let expected_selector = match header {
+            IrysBlockHeader::V1(_) => 0x81_u8,
+            IrysBlockHeader::V2(_) => 0x82_u8,
+        };
+        assert_eq!(bytes[0], expected_selector);
+
+        let decoded = decode_block(&bytes).expect("decode_block");
+        assert_eq!(decoded.stored_hash, None);
+        assert_eq!(decoded.header.block_hash, H256::zero());
+
+        let bound = bind_block(decoded, header.block_hash).expect("bind original key");
+        assert_eq!(bound, *header);
+        assert_eq!(encode_block(&bound).expect("re-encode"), bytes);
+
+        let alt = bind_block(decode_block(&bytes).expect("decode"), alt_key).expect("bind alt key");
+        let mut expected_alt = header.clone();
+        expected_alt.block_hash = alt_key;
+        assert_eq!(alt, expected_alt);
+        // The row key is not stored, so re-encoding with a different key is byte-identical.
+        assert_eq!(encode_block(&alt).expect("re-encode alt"), bytes);
+
+        let zero = bind_block(decode_block(&bytes).expect("decode"), H256::zero()).expect("zero");
+        assert_eq!(zero.block_hash, H256::zero());
+
+        // New-layout headers are always rejected by the legacy ingress-proof probe.
+        assert_eq!(
+            legacy_header_has_ingress_proofs(&bytes),
+            Err(RowError {
+                reason: "bad selector",
+            })
+        );
+
+        // Table wrapper Compress/Decompress round-trip.
+        let wrapped =
+            CompactIrysBlockHeader::for_key(header.clone(), header.block_hash).expect("for_key");
+        if alt_key != header.block_hash {
+            assert!(CompactIrysBlockHeader::for_key(header.clone(), alt_key).is_err());
+        }
+        let compressed: Vec<u8> = wrapped.compress();
+        assert_eq!(compressed, bytes);
+        let decompressed = CompactIrysBlockHeader::decompress(&compressed).expect("decompress");
+        assert_eq!(
+            decompressed
+                .clone()
+                .into_value(header.block_hash)
+                .expect("into_value"),
+            *header
+        );
+        assert_eq!(decompressed.into_value(alt_key).expect("alt"), expected_alt);
+
+        // Legacy Compact format round-trip and key binding check.
+        let legacy = to_compact_bytes(header);
+        assert_eq!(legacy[0], expected_selector & 0x7F);
+        let legacy_decoded = decode_block(&legacy).expect("decode legacy block");
+        assert_eq!(legacy_decoded.stored_hash, Some(header.block_hash));
+        assert_eq!(legacy_decoded.header, *header);
+        assert_eq!(
+            bind_block(legacy_decoded, header.block_hash).expect("bind legacy"),
+            *header
+        );
+        if alt_key != header.block_hash {
+            assert_eq!(
+                bind_block(decode_block(&legacy).expect("decode legacy"), alt_key),
+                Err(RowError {
+                    reason: "id mismatch",
+                })
+            );
+        }
+        match header {
+            IrysBlockHeader::V1(_) => {
+                assert_eq!(
+                    legacy_header_has_ingress_proofs(&legacy),
+                    Ok(header_has_non_empty_proofs(header))
+                );
+            }
+            IrysBlockHeader::V2(_) => {
+                assert_eq!(
+                    legacy_header_has_ingress_proofs(&legacy),
+                    Err(RowError {
+                        reason: "bad selector",
+                    })
+                );
+            }
+        }
+        let legacy_wrapper =
+            CompactIrysBlockHeader::decompress(&legacy).expect("decompress legacy");
+        assert_eq!(
+            legacy_wrapper
+                .clone()
+                .into_value(header.block_hash)
+                .expect("bind legacy wrapper"),
+            *header
+        );
+        if alt_key != header.block_hash {
+            assert!(legacy_wrapper.into_value(alt_key).is_err());
+        }
+    }
+
+    fn verify_data_tx_roundtrip(tx: &DataTransactionHeader, alt_key: H256) {
+        let bytes = encode_data_tx(tx).expect("encode_data_tx");
+        assert_eq!(bytes[0], 0x81);
+
+        let decoded = decode_data_tx(&bytes).expect("decode_data_tx");
+        assert_eq!(decoded.stored_id, None);
+        assert_eq!(decoded.tx.id, H256::zero());
+        assert_eq!(decoded.tx.metadata(), &DataTransactionMetadata::new());
+
+        let bound = bind_data_tx(decoded, tx.id).expect("bind original id");
+        assert!(bound.eq_tx(tx));
+        assert_eq!(bound.metadata(), &DataTransactionMetadata::new());
+        assert_eq!(encode_data_tx(&bound).expect("re-encode"), bytes);
+
+        let alt = bind_data_tx(decode_data_tx(&bytes).expect("decode"), alt_key).expect("bind alt");
+        let mut expected_alt = tx.clone();
+        expected_alt.id = alt_key;
+        assert!(alt.eq_tx(&expected_alt));
+        assert_eq!(alt.metadata(), &DataTransactionMetadata::new());
+        assert_eq!(encode_data_tx(&alt).expect("re-encode alt"), bytes);
+
+        let zero =
+            bind_data_tx(decode_data_tx(&bytes).expect("decode"), H256::zero()).expect("bind zero");
+        assert_eq!(zero.id, H256::zero());
+
+        // Table wrapper Compress/Decompress round-trip.
+        let wrapped = CompactTxHeader::for_key(tx.clone(), tx.id).expect("for_key");
+        if alt_key != tx.id {
+            assert!(CompactTxHeader::for_key(tx.clone(), alt_key).is_err());
+        }
+        let compressed: Vec<u8> = wrapped.compress();
+        assert_eq!(compressed, bytes);
+        let decompressed = CompactTxHeader::decompress(&compressed).expect("decompress");
+        let restored = decompressed.clone().into_value(tx.id).expect("into_value");
+        assert!(restored.eq_tx(tx));
+        assert_eq!(restored.metadata(), &DataTransactionMetadata::new());
+        let restored_alt = decompressed.into_value(alt_key).expect("into_value alt");
+        assert!(restored_alt.eq_tx(&expected_alt));
+
+        // Legacy Compact format round-trip and key binding check.
+        let legacy = to_compact_bytes(tx);
+        assert_eq!(legacy[0], 0x01);
+        let legacy_decoded = decode_data_tx(&legacy).expect("decode legacy data_tx");
+        assert_eq!(legacy_decoded.stored_id, Some(tx.id));
+        assert!(legacy_decoded.tx.eq_tx(tx));
+        assert_eq!(
+            legacy_decoded.tx.metadata(),
+            &DataTransactionMetadata::new()
+        );
+        let legacy_bound = bind_data_tx(legacy_decoded, tx.id).expect("bind legacy");
+        assert!(legacy_bound.eq_tx(tx));
+        if alt_key != tx.id {
+            assert_eq!(
+                bind_data_tx(decode_data_tx(&legacy).expect("decode legacy"), alt_key).err(),
+                Some(RowError {
+                    reason: "id mismatch",
+                })
+            );
+        }
+        let legacy_wrapper = CompactTxHeader::decompress(&legacy).expect("decompress legacy");
+        assert!(
+            legacy_wrapper
+                .clone()
+                .into_value(tx.id)
+                .expect("bind legacy wrapper")
+                .eq_tx(tx)
+        );
+        if alt_key != tx.id {
+            assert!(legacy_wrapper.into_value(alt_key).is_err());
+        }
+    }
+
+    fn verify_commitment_roundtrip(tx: &CommitmentTransaction, alt_key: H256) {
+        let bytes = encode_commitment(tx).expect("encode_commitment");
+        let expected_selector = match tx {
+            CommitmentTransaction::V1(_) => 0x81_u8,
+            CommitmentTransaction::V2(_) => 0x82_u8,
+        };
+        assert_eq!(bytes[0], expected_selector);
+
+        let decoded = decode_commitment(&bytes).expect("decode_commitment");
+        assert_eq!(decoded.stored_id, None);
+        assert_eq!(decoded.tx.id(), H256::zero());
+        assert_eq!(
+            commitment_metadata(&decoded.tx),
+            CommitmentTransactionMetadata::new()
+        );
+
+        let bound = bind_commitment(decoded, tx.id()).expect("bind original id");
+        assert_eq!(bound, *tx);
+        assert_eq!(
+            commitment_metadata(&bound),
+            CommitmentTransactionMetadata::new()
+        );
+        assert_eq!(encode_commitment(&bound).expect("re-encode"), bytes);
+
+        let alt =
+            bind_commitment(decode_commitment(&bytes).expect("decode"), alt_key).expect("bind alt");
+        let mut expected_alt = tx.clone();
+        expected_alt.set_id(alt_key);
+        assert_eq!(alt, expected_alt);
+        assert_eq!(encode_commitment(&alt).expect("re-encode alt"), bytes);
+
+        let zero = bind_commitment(decode_commitment(&bytes).expect("decode"), H256::zero())
+            .expect("bind zero");
+        assert_eq!(zero.id(), H256::zero());
+
+        // Table wrapper Compress/Decompress round-trip.
+        let wrapped = CompactCommitment::for_key(tx.clone(), tx.id()).expect("for_key");
+        if alt_key != tx.id() {
+            assert!(CompactCommitment::for_key(tx.clone(), alt_key).is_err());
+        }
+        let compressed: Vec<u8> = wrapped.compress();
+        assert_eq!(compressed, bytes);
+        let decompressed = CompactCommitment::decompress(&compressed).expect("decompress");
+        assert_eq!(
+            decompressed
+                .clone()
+                .into_value(tx.id())
+                .expect("into_value"),
+            *tx
+        );
+        assert_eq!(decompressed.into_value(alt_key).expect("alt"), expected_alt);
+
+        // Legacy Compact format round-trip and key binding check.
+        let legacy = to_compact_bytes(tx);
+        assert_eq!(legacy[0], expected_selector & 0x7F);
+        let legacy_decoded = decode_commitment(&legacy).expect("decode legacy commitment");
+        assert_eq!(legacy_decoded.stored_id, Some(tx.id()));
+        assert_eq!(legacy_decoded.tx, *tx);
+        assert_eq!(
+            bind_commitment(legacy_decoded, tx.id()).expect("bind legacy"),
+            *tx
+        );
+        if alt_key != tx.id() {
+            assert_eq!(
+                bind_commitment(decode_commitment(&legacy).expect("decode legacy"), alt_key),
+                Err(RowError {
+                    reason: "id mismatch",
+                })
+            );
+        }
+        let legacy_wrapper = CompactCommitment::decompress(&legacy).expect("decompress legacy");
+        assert_eq!(
+            legacy_wrapper
+                .clone()
+                .into_value(tx.id())
+                .expect("bind legacy wrapper"),
+            *tx
+        );
+        if alt_key != tx.id() {
+            assert!(legacy_wrapper.into_value(alt_key).is_err());
+        }
+    }
+
+    fn verify_cache_roundtrip(row: &CachedDataRoot) {
+        let bytes = encode_cache(row).expect("encode_cache");
+        assert!(bytes.len() >= 2);
+        assert_eq!(bytes[1] & 0x80, 0x80);
+
+        let decoded = decode_cache(&bytes).expect("decode_cache");
+        assert_eq!(decoded, *row);
+        assert_eq!(encode_cache(&decoded).expect("re-encode"), bytes);
+
+        let compressed: Vec<u8> = row.clone().compress();
+        assert_eq!(compressed, bytes);
+        assert_eq!(
+            CachedDataRoot::decompress(&compressed).expect("decompress"),
+            *row
+        );
+
+        let legacy = to_compact_bytes(row);
+        assert_eq!(legacy[1] & 0x80, 0);
+        assert_eq!(decode_cache(&legacy).expect("decode legacy cache"), *row);
+        assert_eq!(
+            CachedDataRoot::decompress(&legacy).expect("decompress legacy"),
+            *row
+        );
+    }
+
+    fn assert_block_bytes_consistent(bytes: &[u8]) {
+        let res = decode_block(bytes);
+        let wrapper_res = CompactIrysBlockHeader::decompress(bytes);
+        assert_eq!(res.is_ok(), wrapper_res.is_ok());
+
+        let probe_res = legacy_header_has_ingress_proofs(bytes);
+        if bytes.first().copied() != Some(0x01) {
+            assert!(probe_res.is_err());
+        }
+
+        if let Ok(decoded) = res {
+            let re = encode_block(&decoded.header).expect("re-encode decoded block");
+            if let Some(stored) = decoded.stored_hash {
+                let re_dec = decode_block(&re).expect("re-decode");
+                assert_eq!(re_dec.stored_hash, None);
+                let bound = bind_block(re_dec, stored).expect("bind");
+                assert_eq!(bound, decoded.header);
+                assert_eq!(encode_block(&bound).expect("re-encode twice"), re);
+                match decoded.header {
+                    IrysBlockHeader::V1(_) => {
+                        assert_eq!(probe_res, Ok(header_has_non_empty_proofs(&decoded.header)));
+                    }
+                    IrysBlockHeader::V2(_) => {
+                        assert_eq!(
+                            probe_res,
+                            Err(RowError {
+                                reason: "bad selector",
+                            })
+                        );
+                    }
+                }
+            } else {
+                // New-layout encodings are strictly canonical: decoding then re-encoding must
+                // reproduce the exact input bytes.
+                assert_eq!(re, bytes);
+                let re_dec = decode_block(&re).expect("re-decode");
+                assert_eq!(re_dec.stored_hash, None);
+                assert_eq!(re_dec.header, decoded.header);
+            }
+        }
+    }
+
+    fn assert_data_tx_bytes_consistent(bytes: &[u8]) {
+        let res = decode_data_tx(bytes);
+        let wrapper_res = CompactTxHeader::decompress(bytes);
+        assert_eq!(res.is_ok(), wrapper_res.is_ok());
+
+        if let Ok(decoded) = res {
+            let re = encode_data_tx(&decoded.tx).expect("re-encode decoded data_tx");
+            if let Some(stored) = decoded.stored_id {
+                let re_dec = decode_data_tx(&re).expect("re-decode");
+                assert_eq!(re_dec.stored_id, None);
+                let bound = bind_data_tx(re_dec, stored).expect("bind");
+                assert!(bound.eq_tx(&decoded.tx));
+                assert_eq!(encode_data_tx(&bound).expect("re-encode twice"), re);
+            } else {
+                assert_eq!(re, bytes);
+                let re_dec = decode_data_tx(&re).expect("re-decode");
+                assert_eq!(re_dec.stored_id, None);
+                assert!(re_dec.tx.eq_tx(&decoded.tx));
+            }
+        }
+    }
+
+    fn assert_commitment_bytes_consistent(bytes: &[u8]) {
+        let res = decode_commitment(bytes);
+        let wrapper_res = CompactCommitment::decompress(bytes);
+        assert_eq!(res.is_ok(), wrapper_res.is_ok());
+
+        if let Ok(decoded) = res {
+            let re = encode_commitment(&decoded.tx).expect("re-encode decoded commitment");
+            if let Some(stored) = decoded.stored_id {
+                let re_dec = decode_commitment(&re).expect("re-decode");
+                assert_eq!(re_dec.stored_id, None);
+                let bound = bind_commitment(re_dec, stored).expect("bind");
+                assert_eq!(bound, decoded.tx);
+                assert_eq!(encode_commitment(&bound).expect("re-encode twice"), re);
+            } else {
+                assert_eq!(re, bytes);
+                let re_dec = decode_commitment(&re).expect("re-decode");
+                assert_eq!(re_dec.stored_id, None);
+                assert_eq!(re_dec.tx, decoded.tx);
+            }
+        }
+    }
+
+    fn assert_cache_bytes_consistent(bytes: &[u8]) {
+        let res = decode_cache(bytes);
+        let wrapper_res = CachedDataRoot::decompress(bytes);
+        assert_eq!(res.is_ok(), wrapper_res.is_ok());
+
+        if let Ok(row) = res {
+            let re = encode_cache(&row).expect("re-encode decoded cache");
+            if bytes.get(1).is_some_and(|&b| b & 0x80 != 0) {
+                assert_eq!(re, bytes);
+            }
+            let re_dec = decode_cache(&re).expect("re-decode");
+            assert_eq!(re_dec, row);
+            assert_eq!(encode_cache(&re_dec).expect("re-encode twice"), re);
+        }
+    }
+
+    fn assert_proof_list_bytes_consistent(bytes: &[u8], layout: Layout) {
+        if let Ok(list) = decode_proof_list(bytes, layout) {
+            let re = encode_proof_list(&list).expect("re-encode proof list");
+            if layout.is_new() {
+                assert_eq!(re, bytes);
+            }
+            assert_eq!(
+                decode_proof_list(&re, Layout::New).expect("re-decode"),
+                list
+            );
+        }
+    }
+
+    // ---- Shrinking proptest strategies covering minimal-width integer boundaries ----
+
+    fn arb_bytes32() -> BoxedStrategy<[u8; 32]> {
+        prop_oneof![
+            1 => Just([0_u8; 32]),
+            1 => any::<u8>().prop_map(|b| [b; 32]),
+            6 => prop::array::uniform32(any::<u8>()),
+        ]
+        .boxed()
+    }
+
+    fn arb_h256() -> BoxedStrategy<H256> {
+        arb_bytes32().prop_map(H256).boxed()
+    }
+
+    /// Generates `U256` values covering every minimal big-endian byte width `0..=32`.
+    fn arb_u256_varied() -> BoxedStrategy<U256> {
+        (0_usize..=32, prop::array::uniform32(any::<u8>()))
+            .prop_map(|(width, mut bytes)| {
+                if width == 0 {
+                    return U256::zero();
+                }
+                let start = 32 - width;
+                for slot in &mut bytes[..start] {
+                    *slot = 0;
+                }
+                if bytes[start] == 0 {
+                    bytes[start] = 1;
+                }
+                U256::from_be_bytes(bytes)
+            })
+            .boxed()
+    }
+
+    fn arb_u32_varied() -> BoxedStrategy<u32> {
+        prop_oneof![
+            1 => Just(0_u32),
+            1 => Just(1_u32),
+            1 => Just(u32::from(u8::MAX)),
+            1 => Just(u32::from(u16::MAX)),
+            1 => Just(0x00FF_FFFF_u32),
+            1 => Just(u32::MAX),
+            4 => any::<u32>(),
+        ]
+        .boxed()
+    }
+
+    fn arb_u64_varied() -> BoxedStrategy<u64> {
+        (0_usize..=8, prop::array::uniform8(any::<u8>()))
+            .prop_map(|(width, mut bytes)| {
+                if width == 0 {
+                    return 0;
+                }
+                let start = 8 - width;
+                for slot in &mut bytes[..start] {
+                    *slot = 0;
+                }
+                if bytes[start] == 0 {
+                    bytes[start] = 1;
+                }
+                u64::from_be_bytes(bytes)
+            })
+            .boxed()
+    }
+
+    fn arb_u128_varied() -> BoxedStrategy<u128> {
+        (0_usize..=16, prop::array::uniform16(any::<u8>()))
+            .prop_map(|(width, mut bytes)| {
+                if width == 0 {
+                    return 0;
+                }
+                let start = 16 - width;
+                for slot in &mut bytes[..start] {
+                    *slot = 0;
+                }
+                if bytes[start] == 0 {
+                    bytes[start] = 1;
+                }
+                u128::from_be_bytes(bytes)
+            })
+            .boxed()
+    }
+
+    fn arb_address() -> BoxedStrategy<IrysAddress> {
+        prop::array::uniform20(any::<u8>())
+            .prop_map(IrysAddress::from)
+            .boxed()
+    }
+
+    fn arb_signature() -> BoxedStrategy<IrysSignature> {
+        (arb_bytes32(), arb_bytes32(), any::<bool>())
+            .prop_map(|(r, s, parity)| {
+                Signature::new(
+                    alloy_primitives::U256::from_be_bytes(r),
+                    alloy_primitives::U256::from_be_bytes(s),
+                    parity,
+                )
+                .into()
+            })
+            .boxed()
+    }
+
+    fn arb_base64() -> BoxedStrategy<Base64> {
+        prop::collection::vec(any::<u8>(), 0..32)
+            .prop_map(Base64)
+            .boxed()
+    }
+
+    fn arb_h256_list() -> BoxedStrategy<H256List> {
+        prop::collection::vec(arb_h256(), 0..4)
+            .prop_map(H256List)
+            .boxed()
+    }
+
+    fn arb_proof() -> BoxedStrategy<BlockIngressProof> {
+        (
+            arb_signature(),
+            arb_u32_varied(),
+            arb_u32_varied(),
+            arb_h256(),
+            arb_h256(),
+        )
+            .prop_map(
+                |(signature, chunk_start, chunk_end, ingress_root, anchor)| {
+                    BlockIngressProof::V2(BlockIngressProofV2 {
+                        signature,
+                        chunk_start,
+                        chunk_end,
+                        ingress_root: IngressRoot(ingress_root),
+                        anchor,
+                    })
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_proof_list() -> BoxedStrategy<IngressProofsList> {
+        prop::collection::vec(prop::collection::vec(arb_proof(), 0..4), 0..4)
+            .prop_map(IngressProofsList)
+            .boxed()
+    }
+
+    fn arb_poa() -> BoxedStrategy<PoaData> {
+        (
+            arb_u32_varied(),
+            arb_h256(),
+            prop::option::of(arb_base64()),
+            prop::option::of(arb_u32_varied()),
+            prop::option::of(arb_base64()),
+            prop::option::of(arb_base64()),
+        )
+            .prop_map(
+                |(partition_chunk_offset, partition_hash, chunk, ledger_id, tx_path, data_path)| {
+                    PoaData {
+                        partition_chunk_offset,
+                        partition_hash,
+                        chunk,
+                        ledger_id,
+                        tx_path,
+                        data_path,
+                    }
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_vdf() -> BoxedStrategy<VDFLimiterInfo> {
+        (
+            arb_h256(),
+            arb_u64_varied(),
+            arb_h256(),
+            arb_h256(),
+            arb_h256(),
+            arb_h256_list(),
+            arb_h256_list(),
+            prop::option::of(arb_u64_varied()),
+            prop::option::of(arb_u64_varied()),
+        )
+            .prop_map(
+                |(
+                    output,
+                    global_step_number,
+                    seed,
+                    next_seed,
+                    prev_output,
+                    last_step_checkpoints,
+                    steps,
+                    vdf_difficulty,
+                    next_vdf_difficulty,
+                )| {
+                    VDFLimiterInfo {
+                        output,
+                        global_step_number,
+                        seed,
+                        next_seed,
+                        prev_output,
+                        last_step_checkpoints,
+                        steps,
+                        vdf_difficulty,
+                        next_vdf_difficulty,
+                    }
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_system_ledger() -> BoxedStrategy<SystemTransactionLedger> {
+        (arb_u32_varied(), arb_h256_list())
+            .prop_map(|(ledger_id, tx_ids)| SystemTransactionLedger { ledger_id, tx_ids })
+            .boxed()
+    }
+
+    fn arb_data_ledger() -> BoxedStrategy<DataTransactionLedger> {
+        (
+            arb_u32_varied(),
+            arb_h256(),
+            arb_h256_list(),
+            arb_u64_varied(),
+            prop::option::of(arb_u64_varied()),
+            prop::option::of(arb_proof_list()),
+            any::<Option<u8>>(),
+        )
+            .prop_map(
+                |(
+                    ledger_id,
+                    tx_root,
+                    tx_ids,
+                    total_chunks,
+                    expires,
+                    proofs,
+                    required_proof_count,
+                )| {
+                    DataTransactionLedger {
+                        ledger_id,
+                        tx_root,
+                        tx_ids,
+                        total_chunks,
+                        expires,
+                        proofs,
+                        required_proof_count,
+                    }
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_block_header() -> BoxedStrategy<IrysBlockHeader> {
+        let identity = (
+            arb_h256(),
+            arb_signature(),
+            arb_u64_varied(),
+            arb_u256_varied(),
+            arb_u256_varied(),
+            arb_h256(),
+            arb_u128_varied().prop_map(UnixTimestampMs::from_millis),
+            arb_h256(),
+            arb_h256(),
+            arb_h256(),
+        );
+        let links = (
+            arb_h256(),
+            arb_u256_varied(),
+            arb_poa(),
+            arb_address(),
+            arb_u256_varied(),
+            arb_address(),
+            arb_u128_varied().prop_map(UnixTimestampMs::from_millis),
+            prop::collection::vec(arb_system_ledger(), 0..3),
+            prop::collection::vec(arb_data_ledger(), 0..3),
+            arb_bytes32().prop_map(B256::from),
+        );
+        let state = (
+            arb_vdf(),
+            arb_u256_varied().prop_map(IrysTokenPrice::new),
+            arb_u256_varied().prop_map(IrysTokenPrice::new),
+            arb_u256_varied(),
+            any::<bool>(),
+        );
+        (identity, links, state)
+            .prop_map(
+                |(
+                    (
+                        block_hash,
+                        signature,
+                        height,
+                        diff,
+                        cumulative_diff,
+                        solution_hash,
+                        last_diff_timestamp,
+                        previous_solution_hash,
+                        last_epoch_hash,
+                        chunk_hash,
+                    ),
+                    (
+                        previous_block_hash,
+                        previous_cumulative_diff,
+                        poa,
+                        reward_address,
+                        reward_amount,
+                        miner_address,
+                        timestamp,
+                        system_ledgers,
+                        data_ledgers,
+                        evm_block_hash,
+                    ),
+                    (vdf_limiter_info, oracle_irys_price, ema_irys_price, treasury, is_v2),
+                )| {
+                    let body = IrysBlockHeaderV1 {
+                        block_hash,
+                        signature,
+                        height,
+                        diff,
+                        cumulative_diff,
+                        solution_hash,
+                        last_diff_timestamp,
+                        previous_solution_hash,
+                        last_epoch_hash,
+                        chunk_hash,
+                        previous_block_hash,
+                        previous_cumulative_diff,
+                        poa,
+                        reward_address,
+                        reward_amount,
+                        miner_address,
+                        timestamp,
+                        system_ledgers,
+                        data_ledgers,
+                        evm_block_hash,
+                        vdf_limiter_info,
+                        oracle_irys_price,
+                        ema_irys_price,
+                        treasury,
+                    };
+                    if is_v2 {
+                        IrysBlockHeader::V2(body)
+                    } else {
+                        IrysBlockHeader::V1(body)
+                    }
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_data_tx() -> BoxedStrategy<DataTransactionHeader> {
+        let fields_a = (
+            arb_h256(),
+            arb_h256(),
+            arb_address(),
+            arb_h256().prop_map(DataRoot),
+            arb_u64_varied(),
+            arb_u64_varied(),
+        );
+        let fields_b = (
+            arb_u256_varied().prop_map(BoundedFee::new),
+            arb_u32_varied(),
+            arb_u64_varied(),
+            arb_signature(),
+            any::<u8>(),
+            prop::option::of(arb_u256_varied().prop_map(BoundedFee::new)),
+            (any::<Option<u64>>(), any::<Option<u64>>()),
+        );
+        (fields_a, fields_b)
+            .prop_map(
+                |(
+                    (id, anchor, signer, data_root, data_size, prefix_size),
+                    (
+                        term_fee,
+                        ledger_id,
+                        chain_id,
+                        signature,
+                        metadata_format,
+                        perm_fee,
+                        (included_height, promoted_height),
+                    ),
+                )| {
+                    DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                        tx: DataTransactionHeaderV1 {
+                            id,
+                            anchor,
+                            signer,
+                            data_root,
+                            data_size,
+                            prefix_size,
+                            term_fee,
+                            ledger_id,
+                            chain_id,
+                            signature,
+                            metadata_format,
+                            perm_fee,
+                        },
+                        metadata: DataTransactionMetadata {
+                            included_height,
+                            promoted_height,
+                        },
+                    })
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_commitment_type_v1() -> BoxedStrategy<CommitmentTypeV1> {
+        prop_oneof![
+            Just(CommitmentTypeV1::Stake),
+            arb_u64_varied().prop_map(|pledge_count_before_executing| {
+                CommitmentTypeV1::Pledge {
+                    pledge_count_before_executing,
+                }
+            }),
+            (arb_u64_varied(), arb_h256()).prop_map(
+                |(pledge_count_before_executing, partition_hash)| CommitmentTypeV1::Unpledge {
+                    pledge_count_before_executing,
+                    partition_hash,
+                }
+            ),
+            Just(CommitmentTypeV1::Unstake),
+        ]
+        .boxed()
+    }
+
+    fn arb_commitment_type_v2() -> BoxedStrategy<CommitmentTypeV2> {
+        prop_oneof![
+            Just(CommitmentTypeV2::Stake),
+            arb_u64_varied().prop_map(|pledge_count_before_executing| {
+                CommitmentTypeV2::Pledge {
+                    pledge_count_before_executing,
+                }
+            }),
+            (arb_u64_varied(), arb_h256()).prop_map(
+                |(pledge_count_before_executing, partition_hash)| CommitmentTypeV2::Unpledge {
+                    pledge_count_before_executing,
+                    partition_hash,
+                }
+            ),
+            Just(CommitmentTypeV2::Unstake),
+            arb_address().prop_map(|new_reward_address| CommitmentTypeV2::UpdateRewardAddress {
+                new_reward_address,
+            }),
+        ]
+        .boxed()
+    }
+
+    fn arb_commitment() -> BoxedStrategy<CommitmentTransaction> {
+        let common = (
+            arb_h256(),
+            arb_h256(),
+            arb_address(),
+            arb_u64_varied(),
+            arb_u64_varied(),
+            arb_u256_varied(),
+            arb_signature(),
+            any::<Option<u64>>(),
+        );
+        prop_oneof![
+            (common.clone(), arb_commitment_type_v1()).prop_map(
+                |(
+                    (id, anchor, signer, chain_id, fee, value, signature, included_height),
+                    commitment_type,
+                )| {
+                    CommitmentTransaction::V1(CommitmentV1WithMetadata {
+                        tx: CommitmentTransactionV1 {
+                            id,
+                            anchor,
+                            signer,
+                            commitment_type,
+                            chain_id,
+                            fee,
+                            value,
+                            signature,
+                        },
+                        metadata: CommitmentTransactionMetadata { included_height },
+                    })
+                }
+            ),
+            (common, arb_commitment_type_v2()).prop_map(
+                |(
+                    (id, anchor, signer, chain_id, fee, value, signature, included_height),
+                    commitment_type,
+                )| {
+                    CommitmentTransaction::V2(CommitmentV2WithMetadata {
+                        tx: CommitmentTransactionV2 {
+                            id,
+                            anchor,
+                            signer,
+                            commitment_type,
+                            chain_id,
+                            fee,
+                            value,
+                            signature,
+                        },
+                        metadata: CommitmentTransactionMetadata { included_height },
+                    })
+                }
+            ),
+        ]
+        .boxed()
+    }
+
+    fn arb_cache_row() -> BoxedStrategy<CachedDataRoot> {
+        (
+            arb_u64_varied(),
+            arb_h256().prop_map(DataRoot),
+            prop::collection::vec(arb_h256(), 0..6),
+            prop::collection::vec(arb_h256(), 0..6),
+            prop::option::of(arb_u64_varied()),
+            arb_u64_varied().prop_map(UnixTimestamp::from_secs),
+        )
+            .prop_map(
+                |(data_size, data_root, txid_set, block_set, expiry_height, cached_at)| {
+                    CachedDataRoot {
+                        data_size,
+                        data_root,
+                        txid_set,
+                        block_set,
+                        expiry_height,
+                        cached_at,
+                    }
+                },
+            )
+            .boxed()
+    }
+
+    #[derive(Clone, Debug)]
+    enum ByteMutation {
+        BitFlip { pos: usize, bit: u8 },
+        Overwrite { pos: usize, value: u8 },
+        Xor { pos: usize, mask: u8 },
+        Insert { pos: usize, value: u8 },
+        Delete { pos: usize },
+    }
+
+    fn arb_mutation() -> BoxedStrategy<ByteMutation> {
+        prop_oneof![
+            (any::<usize>(), 0_u8..8).prop_map(|(pos, bit)| ByteMutation::BitFlip { pos, bit }),
+            (any::<usize>(), any::<u8>())
+                .prop_map(|(pos, value)| ByteMutation::Overwrite { pos, value }),
+            (any::<usize>(), 1_u8..=u8::MAX)
+                .prop_map(|(pos, mask)| ByteMutation::Xor { pos, mask }),
+            (any::<usize>(), any::<u8>())
+                .prop_map(|(pos, value)| ByteMutation::Insert { pos, value }),
+            any::<usize>().prop_map(|pos| ByteMutation::Delete { pos }),
+        ]
+        .boxed()
+    }
+
+    fn apply_mutations(original: &[u8], mutations: &[ByteMutation]) -> Vec<u8> {
+        let mut out = original.to_vec();
+        for mutation in mutations {
+            match *mutation {
+                ByteMutation::BitFlip { pos, bit } if !out.is_empty() => {
+                    let idx = pos % out.len();
+                    out[idx] ^= 1_u8 << bit;
+                }
+                ByteMutation::Overwrite { pos, value } if !out.is_empty() => {
+                    let idx = pos % out.len();
+                    out[idx] = value;
+                }
+                ByteMutation::Xor { pos, mask } if !out.is_empty() => {
+                    let idx = pos % out.len();
+                    out[idx] ^= mask;
+                }
+                ByteMutation::Insert { pos, value } => {
+                    let idx = pos % (out.len() + 1);
+                    out.insert(idx, value);
+                }
+                ByteMutation::Delete { pos } if !out.is_empty() => {
+                    let idx = pos % out.len();
+                    out.remove(idx);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    // ---- Deterministic coverage & yield test for `arbitrary::Arbitrary` ----
+
+    /// Verifies that `arbitrary::Arbitrary` generates valid structs at a high rate across all
+    /// row types and wrapper types, exercises V1/V2 and nested variants, and never produces a
+    /// struct rejected by `encode_*`.
+    #[test]
+    fn arbitrary_generators_have_high_yield_and_cover_all_variants() {
+        const SAMPLES: usize = 256;
+        let mut rng = SmallRng::seed_from_u64(0xC0DE_5EED_0000_0008);
+
+        let mut block_ok = 0_usize;
+        let mut block_v1 = 0_usize;
+        let mut block_v2 = 0_usize;
+        let mut block_with_system_ledgers = 0_usize;
+        let mut block_with_data_ledgers = 0_usize;
+        let mut block_with_proofs_some = 0_usize;
+        let mut block_with_proofs_none = 0_usize;
+        let mut block_wrapper_ok = 0_usize;
+
+        let mut tx_ok = 0_usize;
+        let mut tx_perm_some = 0_usize;
+        let mut tx_perm_none = 0_usize;
+        let mut tx_wrapper_ok = 0_usize;
+
+        let mut comm_ok = 0_usize;
+        let mut comm_v1_kinds = [false; 4];
+        let mut comm_v2_kinds = [false; 5];
+        let mut comm_wrapper_ok = 0_usize;
+
+        let mut cache_ok = 0_usize;
+        let mut cache_expiry_some = 0_usize;
+        let mut cache_expiry_none = 0_usize;
+        let mut cache_non_empty_sets = 0_usize;
+
+        let mut seed = vec![0_u8; 4096];
+        for i in 0..SAMPLES {
+            let alt_key = hash32((i as u8).wrapping_add(1));
+
+            rng.fill_bytes(&mut seed);
+            if let Ok(header) = IrysBlockHeader::arbitrary(&mut Unstructured::new(&seed)) {
+                block_ok += 1;
+                match &header {
+                    IrysBlockHeader::V1(_) => block_v1 += 1,
+                    IrysBlockHeader::V2(_) => block_v2 += 1,
+                }
+                if !header.system_ledgers.is_empty() {
+                    block_with_system_ledgers += 1;
+                }
+                if !header.data_ledgers.is_empty() {
+                    block_with_data_ledgers += 1;
+                }
+                for ledger in &header.data_ledgers {
+                    if ledger.proofs.is_some() {
+                        block_with_proofs_some += 1;
+                    } else {
+                        block_with_proofs_none += 1;
+                    }
+                }
+                verify_block_roundtrip(&header, alt_key);
+            }
+
+            rng.fill_bytes(&mut seed);
+            if let Ok(wrapper) = CompactIrysBlockHeader::arbitrary(&mut Unstructured::new(&seed)) {
+                block_wrapper_ok += 1;
+                let encoded: Vec<u8> = wrapper.compress();
+                let decoded = CompactIrysBlockHeader::decompress(&encoded).expect("decompress");
+                let bound = decoded.into_value(alt_key).expect("bind");
+                assert_eq!(bound.block_hash, alt_key);
+            }
+
+            rng.fill_bytes(&mut seed[..512]);
+            if let Ok(tx) = DataTransactionHeader::arbitrary(&mut Unstructured::new(&seed[..512])) {
+                tx_ok += 1;
+                if tx.perm_fee.is_some() {
+                    tx_perm_some += 1;
+                } else {
+                    tx_perm_none += 1;
+                }
+                verify_data_tx_roundtrip(&tx, alt_key);
+            }
+
+            rng.fill_bytes(&mut seed[..512]);
+            if let Ok(wrapper) = CompactTxHeader::arbitrary(&mut Unstructured::new(&seed[..512])) {
+                tx_wrapper_ok += 1;
+                let encoded: Vec<u8> = wrapper.compress();
+                let decoded = CompactTxHeader::decompress(&encoded).expect("decompress");
+                let bound = decoded.into_value(alt_key).expect("bind");
+                assert_eq!(bound.id, alt_key);
+            }
+
+            rng.fill_bytes(&mut seed[..512]);
+            if let Ok(tx) = CommitmentTransaction::arbitrary(&mut Unstructured::new(&seed[..512])) {
+                comm_ok += 1;
+                match &tx {
+                    CommitmentTransaction::V1(w) => match w.tx.commitment_type {
+                        CommitmentTypeV1::Stake => comm_v1_kinds[0] = true,
+                        CommitmentTypeV1::Pledge { .. } => comm_v1_kinds[1] = true,
+                        CommitmentTypeV1::Unpledge { .. } => comm_v1_kinds[2] = true,
+                        CommitmentTypeV1::Unstake => comm_v1_kinds[3] = true,
+                    },
+                    CommitmentTransaction::V2(w) => match w.tx.commitment_type {
+                        CommitmentTypeV2::Stake => comm_v2_kinds[0] = true,
+                        CommitmentTypeV2::Pledge { .. } => comm_v2_kinds[1] = true,
+                        CommitmentTypeV2::Unpledge { .. } => comm_v2_kinds[2] = true,
+                        CommitmentTypeV2::Unstake => comm_v2_kinds[3] = true,
+                        CommitmentTypeV2::UpdateRewardAddress { .. } => comm_v2_kinds[4] = true,
+                    },
+                }
+                verify_commitment_roundtrip(&tx, alt_key);
+            }
+
+            rng.fill_bytes(&mut seed[..512]);
+            if let Ok(wrapper) = CompactCommitment::arbitrary(&mut Unstructured::new(&seed[..512]))
+            {
+                comm_wrapper_ok += 1;
+                let encoded: Vec<u8> = wrapper.compress();
+                let decoded = CompactCommitment::decompress(&encoded).expect("decompress");
+                let bound = decoded.into_value(alt_key).expect("bind");
+                assert_eq!(bound.id(), alt_key);
+            }
+
+            rng.fill_bytes(&mut seed[..512]);
+            if let Ok(row) = CachedDataRoot::arbitrary(&mut Unstructured::new(&seed[..512])) {
+                cache_ok += 1;
+                if row.expiry_height.is_some() {
+                    cache_expiry_some += 1;
+                } else {
+                    cache_expiry_none += 1;
+                }
+                if !row.txid_set.is_empty() || !row.block_set.is_empty() {
+                    cache_non_empty_sets += 1;
+                }
+                verify_cache_roundtrip(&row);
+            }
+        }
+
+        assert!(
+            block_ok >= SAMPLES * 95 / 100,
+            "low IrysBlockHeader yield: {block_ok}/{SAMPLES}"
+        );
+        assert!(
+            block_wrapper_ok >= SAMPLES * 95 / 100,
+            "low CompactIrysBlockHeader yield: {block_wrapper_ok}/{SAMPLES}"
+        );
+        assert!(block_v1 > 0 && block_v2 > 0, "expected both V1 and V2");
+        assert!(block_with_system_ledgers > 0 && block_with_data_ledgers > 0);
+        assert!(block_with_proofs_some > 0 && block_with_proofs_none > 0);
+
+        assert_eq!(tx_ok, SAMPLES);
+        assert_eq!(tx_wrapper_ok, SAMPLES);
+        assert!(tx_perm_some > 0 && tx_perm_none > 0);
+
+        assert_eq!(comm_ok, SAMPLES);
+        assert_eq!(comm_wrapper_ok, SAMPLES);
+        assert!(comm_v1_kinds.iter().all(|&seen| seen), "{comm_v1_kinds:?}");
+        assert!(comm_v2_kinds.iter().all(|&seen| seen), "{comm_v2_kinds:?}");
+
+        assert_eq!(cache_ok, SAMPLES);
+        assert!(cache_expiry_some > 0 && cache_expiry_none > 0);
+        assert!(cache_non_empty_sets > 0);
+    }
+
+    // ---- Exhaustive single-bit-flip sweep across representative complex rows ----
+
+    #[test]
+    fn exhaustive_single_bit_flips_on_representative_rows_stay_consistent() {
+        let v1_block = IrysBlockHeader::V1(ordinary_body());
+        let v2_block = IrysBlockHeader::V2(ordinary_body());
+        for header in [&v1_block, &v2_block] {
+            for encoded in [
+                encode_block(header).expect("encode"),
+                to_compact_bytes(header),
+            ] {
+                for byte_idx in 0..encoded.len() {
+                    for bit in 0_u8..8 {
+                        let mut mutated = encoded.clone();
+                        mutated[byte_idx] ^= 1_u8 << bit;
+                        assert_block_bytes_consistent(&mutated);
+                    }
+                }
+            }
+        }
+
+        for tx in [
+            data_tx(None, BoundedFee::from_u64(8)),
+            data_tx(Some(BoundedFee::from_u64(1234)), BoundedFee::max_value()),
+        ] {
+            for encoded in [encode_data_tx(&tx).expect("encode"), to_compact_bytes(&tx)] {
+                for byte_idx in 0..encoded.len() {
+                    for bit in 0_u8..8 {
+                        let mut mutated = encoded.clone();
+                        mutated[byte_idx] ^= 1_u8 << bit;
+                        assert_data_tx_bytes_consistent(&mutated);
+                    }
+                }
+            }
+        }
+
+        for tx in [
+            commitment_v1(
+                CommitmentTypeV1::Unpledge {
+                    pledge_count_before_executing: 3,
+                    partition_hash: hash32(0xC3),
+                },
+                U256::from(12_u64),
+            ),
+            commitment_v2(
+                CommitmentTypeV2::UpdateRewardAddress {
+                    new_reward_address: IrysAddress::repeat_byte(0xC4),
+                },
+                U256::from(0x0102_0304_u64),
+            ),
+        ] {
+            for encoded in [
+                encode_commitment(&tx).expect("encode"),
+                to_compact_bytes(&tx),
+            ] {
+                for byte_idx in 0..encoded.len() {
+                    for bit in 0_u8..8 {
+                        let mut mutated = encoded.clone();
+                        mutated[byte_idx] ^= 1_u8 << bit;
+                        assert_commitment_bytes_consistent(&mutated);
+                    }
+                }
+            }
+        }
+
+        for row in [cache_row(Some(99)), cache_row(None)] {
+            for encoded in [encode_cache(&row).expect("encode"), to_compact_bytes(&row)] {
+                for byte_idx in 0..encoded.len() {
+                    for bit in 0_u8..8 {
+                        let mut mutated = encoded.clone();
+                        mutated[byte_idx] ^= 1_u8 << bit;
+                        assert_cache_bytes_consistent(&mutated);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Proptest: arbitrary::Arbitrary round-trips ----
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn proptest_arbitrary_block_header_roundtrip(
+            seed in prop::collection::vec(any::<u8>(), 2048..=4096),
+            alt_key in arb_h256(),
+        ) {
+            let header = IrysBlockHeader::arbitrary(&mut Unstructured::new(&seed));
+            prop_assume!(header.is_ok());
+            verify_block_roundtrip(&header.expect("checked"), alt_key);
+        }
+
+        #[test]
+        fn proptest_arbitrary_data_tx_roundtrip(
+            seed in prop::collection::vec(any::<u8>(), 256..=1024),
+            alt_key in arb_h256(),
+        ) {
+            let tx = DataTransactionHeader::arbitrary(&mut Unstructured::new(&seed))
+                .expect("512+ bytes always yields DataTransactionHeader");
+            verify_data_tx_roundtrip(&tx, alt_key);
+        }
+
+        #[test]
+        fn proptest_arbitrary_commitment_roundtrip(
+            seed in prop::collection::vec(any::<u8>(), 256..=1024),
+            alt_key in arb_h256(),
+        ) {
+            let tx = CommitmentTransaction::arbitrary(&mut Unstructured::new(&seed))
+                .expect("256+ bytes always yields CommitmentTransaction");
+            verify_commitment_roundtrip(&tx, alt_key);
+        }
+
+        #[test]
+        fn proptest_arbitrary_cache_roundtrip(
+            seed in prop::collection::vec(any::<u8>(), 256..=1024),
+        ) {
+            let row = CachedDataRoot::arbitrary(&mut Unstructured::new(&seed))
+                .expect("256+ bytes always yields CachedDataRoot");
+            verify_cache_roundtrip(&row);
+        }
+
+        #[test]
+        fn proptest_arbitrary_compact_wrappers_roundtrip(
+            block_seed in prop::collection::vec(any::<u8>(), 2048..=4096),
+            tx_seed in prop::collection::vec(any::<u8>(), 256..=1024),
+            comm_seed in prop::collection::vec(any::<u8>(), 256..=1024),
+            alt_key in arb_h256(),
+        ) {
+            let block = CompactIrysBlockHeader::arbitrary(&mut Unstructured::new(&block_seed));
+            prop_assume!(block.is_ok());
+            let block = block.expect("checked");
+            let block_bytes: Vec<u8> = block.compress();
+            let block_out = CompactIrysBlockHeader::decompress(&block_bytes)
+                .expect("decompress block")
+                .into_value(alt_key)
+                .expect("bind block");
+            prop_assert_eq!(block_out.block_hash, alt_key);
+            prop_assert_eq!(
+                CompactIrysBlockHeader::for_key(block_out, alt_key)
+                    .expect("for_key")
+                    .compress(),
+                block_bytes
+            );
+
+            let tx = CompactTxHeader::arbitrary(&mut Unstructured::new(&tx_seed))
+                .expect("256+ bytes always yields CompactTxHeader");
+            let tx_bytes: Vec<u8> = tx.compress();
+            let tx_out = CompactTxHeader::decompress(&tx_bytes)
+                .expect("decompress tx")
+                .into_value(alt_key)
+                .expect("bind tx");
+            prop_assert_eq!(tx_out.id, alt_key);
+            prop_assert_eq!(
+                CompactTxHeader::for_key(tx_out, alt_key)
+                    .expect("for_key")
+                    .compress(),
+                tx_bytes
+            );
+
+            let comm = CompactCommitment::arbitrary(&mut Unstructured::new(&comm_seed))
+                .expect("256+ bytes always yields CompactCommitment");
+            let comm_bytes: Vec<u8> = comm.compress();
+            let comm_out = CompactCommitment::decompress(&comm_bytes)
+                .expect("decompress commitment")
+                .into_value(alt_key)
+                .expect("bind commitment");
+            prop_assert_eq!(comm_out.id(), alt_key);
+            prop_assert_eq!(
+                CompactCommitment::for_key(comm_out, alt_key)
+                    .expect("for_key")
+                    .compress(),
+                comm_bytes
+            );
+        }
+    }
+
+    // ---- Proptest: shrinking structured round-trips (all integer widths & variants) ----
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_structured_block_header_roundtrip(
+            header in arb_block_header(),
+            alt_key in arb_h256(),
+        ) {
+            verify_block_roundtrip(&header, alt_key);
+        }
+
+        #[test]
+        fn proptest_structured_data_tx_roundtrip(
+            tx in arb_data_tx(),
+            alt_key in arb_h256(),
+        ) {
+            verify_data_tx_roundtrip(&tx, alt_key);
+        }
+
+        #[test]
+        fn proptest_structured_commitment_roundtrip(
+            tx in arb_commitment(),
+            alt_key in arb_h256(),
+        ) {
+            verify_commitment_roundtrip(&tx, alt_key);
+        }
+
+        #[test]
+        fn proptest_structured_cache_roundtrip(row in arb_cache_row()) {
+            verify_cache_roundtrip(&row);
+        }
+
+        #[test]
+        fn proptest_proof_list_roundtrip(list in arb_proof_list()) {
+            let new_bytes = encode_proof_list(&list).expect("encode new");
+            assert_eq!(decode_proof_list(&new_bytes, Layout::New).expect("decode new"), list);
+            assert_eq!(encode_proof_list(&decode_proof_list(&new_bytes, Layout::New).expect("decode")).expect("re"), new_bytes);
+
+            let legacy_bytes = to_compact_bytes(&list);
+            assert_eq!(decode_proof_list(&legacy_bytes, Layout::Legacy).expect("decode legacy"), list);
+        }
+    }
+
+    // ---- Proptest: random bytes, selector prefixes, flag words, adversarial counts ----
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn proptest_random_bytes_never_panic_all_decoders(
+            bytes in prop::collection::vec(any::<u8>(), 0..512),
+        ) {
+            assert_block_bytes_consistent(&bytes);
+            assert_data_tx_bytes_consistent(&bytes);
+            assert_commitment_bytes_consistent(&bytes);
+            assert_cache_bytes_consistent(&bytes);
+            assert_proof_list_bytes_consistent(&bytes, Layout::Legacy);
+            assert_proof_list_bytes_consistent(&bytes, Layout::New);
+        }
+
+        #[test]
+        fn proptest_selector_prefixed_bytes_never_panic(
+            selector in prop_oneof![
+                2 => Just(0x01_u8),
+                2 => Just(0x02_u8),
+                2 => Just(0x81_u8),
+                2 => Just(0x82_u8),
+                2 => any::<u8>(),
+            ],
+            rest in prop::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let mut bytes = Vec::with_capacity(1 + rest.len());
+            bytes.push(selector);
+            bytes.extend_from_slice(&rest);
+
+            assert_block_bytes_consistent(&bytes);
+            assert_data_tx_bytes_consistent(&bytes);
+            assert_commitment_bytes_consistent(&bytes);
+        }
+
+        #[test]
+        fn proptest_cache_flag_word_prefixed_bytes_never_panic(
+            flag0 in any::<u8>(),
+            flag1 in prop_oneof![
+                2 => Just(0x01_u8),
+                2 => Just(0x81_u8),
+                2 => Just(0x00_u8),
+                2 => Just(0x80_u8),
+                4 => any::<u8>(),
+            ],
+            rest in prop::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let mut bytes = Vec::with_capacity(2 + rest.len());
+            bytes.push(flag0);
+            bytes.push(flag1);
+            bytes.extend_from_slice(&rest);
+
+            assert_cache_bytes_consistent(&bytes);
+        }
+
+        #[test]
+        fn proptest_adversarial_varint_counts_never_oom(
+            selector in prop_oneof![
+                Just(0x01_u8),
+                Just(0x02_u8),
+                Just(0x81_u8),
+                Just(0x82_u8),
+            ],
+            prefix in prop::collection::vec(any::<u8>(), 0..16),
+            varint_len in 1_usize..=12,
+            tail in prop::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let mut bytes = Vec::with_capacity(1 + prefix.len() + varint_len + tail.len());
+            bytes.push(selector);
+            bytes.extend_from_slice(&prefix);
+            // High-bit continuation bytes trying to declare huge list/string lengths.
+            bytes.extend(std::iter::repeat_n(0xFF_u8, varint_len.saturating_sub(1)));
+            bytes.push(0x01);
+            bytes.extend_from_slice(&tail);
+
+            assert_block_bytes_consistent(&bytes);
+            assert_data_tx_bytes_consistent(&bytes);
+            assert_commitment_bytes_consistent(&bytes);
+            assert_cache_bytes_consistent(&bytes);
+            assert_proof_list_bytes_consistent(&bytes, Layout::Legacy);
+            assert_proof_list_bytes_consistent(&bytes, Layout::New);
+        }
+    }
+
+    // ---- Proptest: truncation (every cut point) & trailing bytes rejection ----
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn proptest_block_truncation_and_trailing_bytes_rejected(
+            header in arb_block_header(),
+            trailing in prop::collection::vec(any::<u8>(), 1..=32),
+        ) {
+            let new_bytes = encode_block(&header).expect("encode");
+            for cut in 0..new_bytes.len() {
+                prop_assert!(decode_block(&new_bytes[..cut]).is_err());
+            }
+            let mut extended = new_bytes;
+            extended.extend_from_slice(&trailing);
+            prop_assert_eq!(
+                decode_block(&extended).expect_err("trailing").reason,
+                "trailing bytes"
+            );
+
+            let legacy = to_compact_bytes(&header);
+            for cut in 0..legacy.len() {
+                prop_assert!(decode_block(&legacy[..cut]).is_err());
+                if matches!(header, IrysBlockHeader::V1(_)) {
+                    prop_assert!(legacy_header_has_ingress_proofs(&legacy[..cut]).is_err());
+                }
+            }
+            let mut extended_legacy = legacy;
+            extended_legacy.extend_from_slice(&trailing);
+            prop_assert_eq!(
+                decode_block(&extended_legacy).expect_err("trailing").reason,
+                "trailing bytes"
+            );
+            if matches!(header, IrysBlockHeader::V1(_)) {
+                prop_assert_eq!(
+                    legacy_header_has_ingress_proofs(&extended_legacy)
+                        .expect_err("trailing")
+                        .reason,
+                    "trailing bytes"
+                );
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn proptest_data_tx_truncation_and_trailing_bytes_rejected(
+            tx in arb_data_tx(),
+            trailing in prop::collection::vec(any::<u8>(), 1..=32),
+        ) {
+            for encoded in [encode_data_tx(&tx).expect("encode"), to_compact_bytes(&tx)] {
+                for cut in 0..encoded.len() {
+                    prop_assert!(decode_data_tx(&encoded[..cut]).is_err());
+                }
+                let mut extended = encoded;
+                extended.extend_from_slice(&trailing);
+                prop_assert_eq!(
+                    decode_data_tx(&extended).err().expect("trailing").reason,
+                    "trailing bytes"
+                );
+            }
+        }
+
+        #[test]
+        fn proptest_commitment_truncation_and_trailing_bytes_rejected(
+            tx in arb_commitment(),
+            trailing in prop::collection::vec(any::<u8>(), 1..=32),
+        ) {
+            for encoded in [
+                encode_commitment(&tx).expect("encode"),
+                to_compact_bytes(&tx),
+            ] {
+                for cut in 0..encoded.len() {
+                    prop_assert!(decode_commitment(&encoded[..cut]).is_err());
+                }
+                let mut extended = encoded;
+                extended.extend_from_slice(&trailing);
+                prop_assert_eq!(
+                    decode_commitment(&extended).err().expect("trailing").reason,
+                    "trailing bytes"
+                );
+            }
+        }
+
+        #[test]
+        fn proptest_cache_truncation_and_trailing_bytes_rejected(
+            row in arb_cache_row(),
+            trailing in prop::collection::vec(any::<u8>(), 1..=32),
+        ) {
+            for encoded in [encode_cache(&row).expect("encode"), to_compact_bytes(&row)] {
+                for cut in 0..encoded.len() {
+                    prop_assert!(decode_cache(&encoded[..cut]).is_err());
+                }
+                let mut extended = encoded;
+                extended.extend_from_slice(&trailing);
+                prop_assert_eq!(
+                    decode_cache(&extended).expect_err("trailing").reason,
+                    "trailing bytes"
+                );
+            }
+        }
+
+        #[test]
+        fn proptest_proof_list_truncation_and_trailing_bytes_rejected(
+            list in arb_proof_list(),
+            trailing in prop::collection::vec(any::<u8>(), 1..=32),
+        ) {
+            let new_bytes = encode_proof_list(&list).expect("encode");
+            for cut in 0..new_bytes.len() {
+                prop_assert!(decode_proof_list(&new_bytes[..cut], Layout::New).is_err());
+            }
+            let mut extended = new_bytes;
+            extended.extend_from_slice(&trailing);
+            prop_assert_eq!(
+                decode_proof_list(&extended, Layout::New)
+                    .expect_err("trailing")
+                    .reason,
+                "trailing bytes"
+            );
+
+            let legacy_bytes = to_compact_bytes(&list);
+            for cut in 0..legacy_bytes.len() {
+                prop_assert!(decode_proof_list(&legacy_bytes[..cut], Layout::Legacy).is_err());
+            }
+            let mut extended_legacy = legacy_bytes;
+            extended_legacy.extend_from_slice(&trailing);
+            prop_assert_eq!(
+                decode_proof_list(&extended_legacy, Layout::Legacy)
+                    .expect_err("trailing")
+                    .reason,
+                "trailing bytes"
+            );
+        }
+    }
+
+    // ---- Proptest: random mutations (bit flips, overwrites, XOR, insert, delete) ----
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_block_mutations_never_panic_and_stay_consistent(
+            header in arb_block_header(),
+            mutations in prop::collection::vec(arb_mutation(), 1..=8),
+        ) {
+            let new_bytes = encode_block(&header).expect("encode");
+            let mutated_new = apply_mutations(&new_bytes, &mutations);
+            assert_block_bytes_consistent(&mutated_new);
+
+            let legacy = to_compact_bytes(&header);
+            let mutated_legacy = apply_mutations(&legacy, &mutations);
+            assert_block_bytes_consistent(&mutated_legacy);
+        }
+
+        #[test]
+        fn proptest_data_tx_mutations_never_panic_and_stay_consistent(
+            tx in arb_data_tx(),
+            mutations in prop::collection::vec(arb_mutation(), 1..=8),
+        ) {
+            let new_bytes = encode_data_tx(&tx).expect("encode");
+            assert_data_tx_bytes_consistent(&apply_mutations(&new_bytes, &mutations));
+
+            let legacy = to_compact_bytes(&tx);
+            assert_data_tx_bytes_consistent(&apply_mutations(&legacy, &mutations));
+        }
+
+        #[test]
+        fn proptest_commitment_mutations_never_panic_and_stay_consistent(
+            tx in arb_commitment(),
+            mutations in prop::collection::vec(arb_mutation(), 1..=8),
+        ) {
+            let new_bytes = encode_commitment(&tx).expect("encode");
+            assert_commitment_bytes_consistent(&apply_mutations(&new_bytes, &mutations));
+
+            let legacy = to_compact_bytes(&tx);
+            assert_commitment_bytes_consistent(&apply_mutations(&legacy, &mutations));
+        }
+
+        #[test]
+        fn proptest_cache_mutations_never_panic_and_stay_consistent(
+            row in arb_cache_row(),
+            mutations in prop::collection::vec(arb_mutation(), 1..=8),
+        ) {
+            let new_bytes = encode_cache(&row).expect("encode");
+            assert_cache_bytes_consistent(&apply_mutations(&new_bytes, &mutations));
+
+            let legacy = to_compact_bytes(&row);
+            assert_cache_bytes_consistent(&apply_mutations(&legacy, &mutations));
+        }
+    }
+}
