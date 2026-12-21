@@ -198,11 +198,10 @@ required. Use `submit` for the first inclusion block. Use `publish` for the
 promotion block. Receipts are available only for the Submit and Publish
 ledgers. Term-ledger receipts are not supported.
 
-The receipt can be verified against a signed block header or against a trusted
-block-index anchor. A version 1 header must contain its signed PoA chunk. A
-version 2 header can have `poa.chunk` set to `null`. The version 2 signing
-preimage contains `chunkHash`, but it does not contain `poa.chunk`. Block
-validation binds the chunk bytes to this hash.
+The receipt can be verified against a signed block header, a version 2
+`ReceiptHeaderOpening`, or a trusted block-index anchor (see
+[Block header commitment](../20-datachain/05-header-commitment.md) for version
+1 vs. version 2 header and `poa.chunk` rules).
 
 The response fields are:
 
@@ -235,23 +234,11 @@ Example:
 }
 ```
 
-Pass the transaction id from the request URL and the ledger from the query
-into the verifier. A receipt for another transaction in the same block, or for
-the other ledger, does not verify. The header path checks the position and
-count against the signed transaction list and takes the previous ledger total
-from a trusted chain index. The anchor path takes the root and both ledger
-totals from a trusted block index. The anchor fixes the ledger, so that path
-takes only the requested transaction id. The node builds `txPath` with its own
-consensus geometry. A verifier passes the geometry of the chain it trusts.
-That geometry must not come from the receipt or from the serving node. The
-receipt has no geometry field. In both paths, `txPath` is a noted-tree proof:
-40-byte steps, leaf to root. The first step is the leaf value and `be64(end)`.
-Each later step is a sibling and `be64(pivot)`. The verifier rejects an opened
-end above the trusted block total (`total_chunks` minus the previous total).
-For the last leaf it also requires that end to equal the trusted block total.
-The proved block chunk range is the opened range. It does not come from a
-receipt field. The full trust rules are in
-[Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
+Verification requires the requested `tx_id`, `ledger`, trusted previous ledger
+total, and trusted chain geometry (never taken from the receipt or serving
+node). For the full verification steps, `txPath` layout, and trust rules, see
+[Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt)
+and [Receipt header opening](../20-datachain/05-header-commitment.md#receipt-header-opening).
 
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
 separate read and check them against `dataRoot` with their data paths.
@@ -262,7 +249,7 @@ separate read and check them against `dataRoot` with their data paths.
   canonical inclusion block is unavailable.
 - `500`: Receipt construction or self-verification fails, a required
   transaction header is unavailable, or another internal error occurs.
-- `503`: The canonical chain is empty, or all receipt lookup slots are occupied.
+- `503`: The canonical chain is empty, or eight receipt queries are already in flight. The second case also occurs on a healthy chain. Retry later.
 
 ## Error and probe conventions
 

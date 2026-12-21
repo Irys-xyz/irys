@@ -2042,6 +2042,7 @@ mod tests {
                             block_hash: h.block_hash,
                             ..Default::default()
                         },
+                        irys_types::ConsensusConfig::testing().chain_id,
                     )
                     .expect("seal block"),
                 )
@@ -2289,6 +2290,7 @@ mod tests {
                             block_hash: next.block_hash,
                             ..Default::default()
                         },
+                        irys_types::ConsensusConfig::testing().chain_id,
                     )
                     .expect("seal extension"),
                 );

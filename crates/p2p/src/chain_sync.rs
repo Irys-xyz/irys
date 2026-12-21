@@ -2712,10 +2712,10 @@ mod tests {
             Duration::from_secs(5),
             IrysAddress::repeat_byte(0xFF),
             IrysPeerId::from([0xAA_u8; 20]),
+            &irys_types::ConsensusConfig::testing(),
             CircuitBreakerConfig::testing(),
             tokio::runtime::Handle::current(),
             irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-            irys_types::ConsensusConfig::CHUNK_SIZE,
         )
     }
 
@@ -4072,7 +4072,13 @@ mod tests {
                 data_transactions: vec![],
                 commitment_transactions: vec![],
             };
-            (hash, Arc::new(SealedBlock::new(h, body).unwrap()))
+            (
+                hash,
+                Arc::new(
+                    SealedBlock::new(h, body, irys_types::ConsensusConfig::testing().chain_id)
+                        .unwrap(),
+                ),
+            )
         };
         let (_d3, handler, svc3, _) = service_at_index_height(0, false);
         let (h1, s1) = mk_sealed();

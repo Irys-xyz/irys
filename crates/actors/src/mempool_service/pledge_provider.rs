@@ -188,6 +188,7 @@ mod tests {
                     block_hash: child.block_hash,
                     ..BlockBody::default()
                 },
+                ConsensusConfig::testing().chain_id,
             )
             .expect("seal child"),
         );

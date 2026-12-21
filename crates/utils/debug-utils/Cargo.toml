@@ -4,10 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
-# The library and inspect_db_state have no tests. Without `test = false`, `cargo test` would
-# build a test binary for each that runs nothing. inspect_tx keeps its tests.
+# inspect_db_state has no tests of its own. The library tests the read-only open.
+# Without `test = false`, `cargo test` would build an empty binary test harness.
 [lib]
-test = false
 
 [[bin]]
 name = "inspect_db_state"

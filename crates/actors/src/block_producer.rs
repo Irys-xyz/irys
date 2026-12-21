@@ -155,11 +155,34 @@ fn ensure_payload_starts_with_shadow_txs(
     })
 }
 
+/// The header version the parent epoch's Fission state selects.
+///
+/// Activation block E stays version 1. Its children use version 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProducedHeaderVersion {
+    V1,
+    V2,
+}
+
+fn produced_header_version(
+    fission: irys_types::hardfork_config::Activation<irys_types::partition_resize::Fission>,
+) -> ProducedHeaderVersion {
+    match fission {
+        irys_types::hardfork_config::Activation::Active(_) => ProducedHeaderVersion::V2,
+        irys_types::hardfork_config::Activation::Inactive => ProducedHeaderVersion::V1,
+    }
+}
+
 /// Build PoA fields from a solution. `Ok(None)` means the tx path is not safe
 /// to publish.
+///
+/// A version 2 capacity solution from a data partition still carries that
+/// partition's `ledger_id`. Validation does not read the id when both paths
+/// are absent, so the producer clears it. Version 1 keeps the id.
 fn assemble_poa(
     solution: &SolutionContext,
     ledger_id: Option<u32>,
+    header_version: ProducedHeaderVersion,
 ) -> eyre::Result<Option<(PoaData, H256)>> {
     // `wait` can return timeout in the same instant the worker stores the
     // path. One non-blocking read keeps that path.
@@ -184,10 +207,19 @@ fn assemble_poa(
     };
     let poa_chunk = Base64(solution.chunk.clone());
     let poa_chunk_hash = H256(irys_types::hash_sha256(&poa_chunk.0));
+    let capacity = tx_path.is_none() && solution.data_path.is_none();
+    let v2_capacity = match header_version {
+        ProducedHeaderVersion::V1 => false,
+        ProducedHeaderVersion::V2 => capacity,
+    };
+    let ledger_id = if v2_capacity { None } else { ledger_id };
+    // The header hashes still come from the local chunk. A version 2 capacity
+    // header does not carry those bytes.
+    let chunk = if v2_capacity { None } else { Some(poa_chunk) };
     let poa = PoaData {
         tx_path: tx_path.map(Base64),
         data_path: solution.data_path.clone().map(Base64),
-        chunk: Some(poa_chunk),
+        chunk,
         ledger_id,
         partition_chunk_offset: solution.chunk_offset,
         partition_hash: solution.partition_hash,
@@ -698,12 +730,14 @@ pub trait BlockProdStrategy {
         &self,
         solution: &SolutionContext,
         ledger_id: Option<u32>,
+        fission: irys_types::hardfork_config::Activation<irys_types::partition_resize::Fission>,
     ) -> eyre::Result<Option<(PoaData, H256)>> {
+        let header_version = produced_header_version(fission);
         let built = if solution.tx_path.try_get().is_some() {
-            assemble_poa(solution, ledger_id)?
+            assemble_poa(solution, ledger_id, header_version)?
         } else {
             let solution = solution.clone();
-            tokio::task::spawn_blocking(move || assemble_poa(&solution, ledger_id))
+            tokio::task::spawn_blocking(move || assemble_poa(&solution, ledger_id, header_version))
                 .await
                 .map_err(|error| eyre!("tx path assemble task failed: {error}"))??
         };
@@ -977,8 +1011,9 @@ pub trait BlockProdStrategy {
 
         // A failed or late derive must not build a Reth payload. The call
         // inside `produce_block_without_broadcasting` then reads the finished job.
+        let fission = parent_epoch_snapshot.consensus_context().fission();
         let Some((poa, _)) = self
-            .create_poa_data(solution, ledger_id)
+            .create_poa_data(solution, ledger_id, fission)
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {
@@ -1563,7 +1598,7 @@ pub trait BlockProdStrategy {
         // Create PoA data using the trait method. A failed derive drops the
         // solution instead of sealing a PoA with an unverified tx path.
         let Some((poa, poa_chunk_hash)) = self
-            .create_poa_data(solution, ledger_id)
+            .create_poa_data(solution, ledger_id, consensus_context.fission())
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {
@@ -1729,9 +1764,9 @@ pub trait BlockProdStrategy {
             ema_irys_price: ema_calculation.ema,
             treasury: final_treasury,
         };
-        let mut irys_block = match consensus_context.fission() {
-            irys_types::hardfork_config::Activation::Active(_) => IrysBlockHeader::V2(header),
-            irys_types::hardfork_config::Activation::Inactive => IrysBlockHeader::V1(header),
+        let mut irys_block = match produced_header_version(consensus_context.fission()) {
+            ProducedHeaderVersion::V1 => IrysBlockHeader::V1(header),
+            ProducedHeaderVersion::V2 => IrysBlockHeader::V2(header),
         };
 
         // Validators reject a header whose signed bytes fit more than one value;
@@ -1767,8 +1802,12 @@ pub trait BlockProdStrategy {
             data_transactions: all_data_txs,
         };
 
-        let sealed_block = IrysSealedBlock::new(irys_block, block_body)
-            .map_err(BlockProductionError::irrecoverable)?;
+        let sealed_block = IrysSealedBlock::new(
+            irys_block,
+            block_body,
+            self.inner().config.consensus.chain_id,
+        )
+        .map_err(BlockProductionError::irrecoverable)?;
 
         Ok(Some((Arc::new(sealed_block), stats)))
     }
@@ -2039,16 +2078,12 @@ pub trait BlockProdStrategy {
         // reads it from that header — settles the identical expiring set.
         // Overflow fails the attempt. A saturated total would settle the wrong slots.
         let chunk_total = |ledger: DataLedger, txs: &[DataTransactionHeader]| {
-            checked_ledger_total_chunks(
+            checked_expiry_ledger_total(
                 prev_block_header.ledger_total_chunks(ledger),
                 txs,
                 chunk_size,
+                ledger,
             )
-            .map_err(|error| {
-                ledger_expiry::LedgerExpiryError::Other(eyre!(
-                    "{ledger:?} chunk total does not fit in u64: {error}"
-                ))
-            })
         };
         let submit_total = chunk_total(DataLedger::Submit, &mempool_txs.submit_tx)?;
         // Term ledgers are settled only while Cascade is active for the epoch.
@@ -2395,6 +2430,26 @@ pub async fn current_timestamp(
 }
 
 pub use irys_types::calculate_chunks_added;
+
+/// Parent ledger total plus the chunks in `txs`.
+///
+/// This is the same sum block assembly and validation use. Overflow drops
+/// this solution. A later selection can add fewer chunks.
+fn checked_expiry_ledger_total(
+    parent_total: u64,
+    txs: &[DataTransactionHeader],
+    chunk_size: u64,
+    ledger: DataLedger,
+) -> Result<u64, ledger_expiry::LedgerExpiryError> {
+    checked_ledger_total_chunks(parent_total, txs, chunk_size).map_err(|error| match error {
+        irys_types::data_tree::NotedError::ChunkRangeOverflow { .. } => {
+            ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger }
+        }
+        other => ledger_expiry::LedgerExpiryError::Other(eyre!(
+            "{ledger:?} chunk total does not fit in u64: {other}"
+        )),
+    })
+}
 
 /// Parent total plus the chunks in `txs`, or a recoverable production failure.
 ///
@@ -2798,68 +2853,205 @@ async fn check_solution_fits_partition_geometry(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::block_discovery::{BlockDiscoveryError, BlockDiscoveryInternalError};
-    use crate::block_producer::ledger_expiry::LedgerExpiryError;
-    use crate::block_validation::{PreValidationError, poa_fields_are_canonical};
-    use crate::shadow_tx_generator::ShadowTxGenError;
-    use crate::tx_selector::TxSelectorError;
-    use alloy_rpc_types_engine::PayloadStatusEnum;
-    use irys_types::block_production::{TxPathJob, TxPathSource};
-    use irys_types::{Clock, TestClock};
-    use rstest::rstest;
-    use rust_decimal_macros::dec;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+mod test_budget_tests {
+    use super::apply_test_budget_after_production;
 
     #[test]
-    fn test_budget_accounting_and_deadlock_replay() {
-        for (highest, remaining, produced, exp_highest, exp_remaining) in [
-            (Some(2), 5, 3, Some(3), 4),
-            (None, 6, 1, Some(1), 5),
-            (Some(3), 4, 3, Some(3), 4),
-            (Some(5), 2, 4, Some(5), 2),
-        ] {
-            assert_eq!(
-                apply_test_budget_after_production(highest, remaining, produced),
-                (exp_highest, exp_remaining)
-            );
-        }
+    fn advancing_height_consumes_one_slot() {
+        let (highest, remaining) = apply_test_budget_after_production(Some(2), 5, 3);
+        assert_eq!(highest, Some(3));
+        assert_eq!(remaining, 4);
+    }
 
-        // Replays CI deadlock: `mine_blocks(6)` from height 1 (target 7) where
-        // height 3 is produced twice (rejected then replaced at the same height).
-        let (mut highest, mut remaining, mut max_reached) = (None, 6_u64, 1_u64);
-        for h in [2_u64, 3, 3, 4, 5, 6, 7] {
+    #[test]
+    fn first_block_consumes_one_slot() {
+        let (highest, remaining) = apply_test_budget_after_production(None, 6, 1);
+        assert_eq!(highest, Some(1));
+        assert_eq!(remaining, 5);
+    }
+
+    #[test]
+    fn replacement_at_same_height_does_not_consume_a_slot() {
+        // Already produced height 3; a second block published at height 3 (the
+        // replacement for a rejected one) must not spend budget and must not
+        // lower the high-water mark.
+        let (highest, remaining) = apply_test_budget_after_production(Some(3), 4, 3);
+        assert_eq!(highest, Some(3));
+        assert_eq!(remaining, 4);
+    }
+
+    #[test]
+    fn lower_height_does_not_consume_a_slot() {
+        let (highest, remaining) = apply_test_budget_after_production(Some(5), 2, 4);
+        assert_eq!(highest, Some(5));
+        assert_eq!(remaining, 2);
+    }
+
+    /// Replays the exact CI deadlock: `mine_blocks(6)` from height 1 (target 7)
+    /// where height 3 is produced twice — the first published block was rejected
+    /// at prevalidation (duplicate tx) and rebuilt at the same height. With
+    /// height-increment accounting the budget reaches 0 only after height 7 is
+    /// produced, so the waiting helper observes the target. Counting both
+    /// height-3 productions (the old behaviour) would exhaust the budget at
+    /// height 6 and hang.
+    #[test]
+    fn rejected_and_replaced_block_still_reaches_target_height() {
+        // produced heights in order, including the rejected-then-replaced height 3
+        let produced = [2_u64, 3, 3, 4, 5, 6, 7];
+        let mut highest = None;
+        let mut remaining = 6_u64;
+        let mut max_height_reached_while_budget_positive = 1_u64;
+
+        for h in produced {
+            // The real producer only builds while budget > 0 (the gate at the
+            // top of the SolutionFound handler); model that here.
             if remaining == 0 {
                 break;
             }
             (highest, remaining) = apply_test_budget_after_production(highest, remaining, h);
-            max_reached = h;
+            max_height_reached_while_budget_positive = h;
         }
-        assert_eq!(max_reached, 7);
-        assert_eq!(remaining, 0);
+
+        assert_eq!(
+            max_height_reached_while_budget_positive, 7,
+            "must reach the target height (1 + 6) despite the rejected-and-replaced height 3"
+        );
+        assert_eq!(remaining, 0, "budget fully spent exactly at the target");
         assert_eq!(highest, Some(7));
     }
+}
+
+#[cfg(test)]
+mod submit_order_guard_tests {
+    use super::submit_order_matches_proof_selection;
+    use irys_types::H256;
 
     #[test]
-    fn submit_order_guard_and_shadow_tx_presence() {
-        let (first, second) = (H256::repeat_byte(1), H256::repeat_byte(2));
+    fn publish_selection_requires_the_exact_sealed_submit_order() {
+        let first = H256::repeat_byte(1);
+        let second = H256::repeat_byte(2);
+
         assert!(submit_order_matches_proof_selection(
             &[first, second],
             &[first, second],
-            true
+            true,
         ));
         assert!(!submit_order_matches_proof_selection(
             &[first, second],
             &[second, first],
-            true
+            true,
         ));
         assert!(submit_order_matches_proof_selection(
             &[first, second],
             &[],
-            false
+            false,
         ));
+    }
+}
 
+#[cfg(test)]
+mod oracle_choice_tests {
+    use super::choose_oracle_price;
+    use irys_types::{UnixTimestamp, storage_pricing::Amount};
+    use rstest::rstest;
+    use rust_decimal_macros::dec;
+
+    const MAX_AGE_SECS: u64 = 3 * 60;
+
+    #[rstest]
+    // Oracle is more than 3 minutes behind parent - use parent
+    #[case::stale_oracle(1000, 1000 - MAX_AGE_SECS - 1, true)]
+    // Oracle is exactly at the 3-minute tolerance boundary - still use oracle
+    #[case::at_tolerance_boundary(1000, 1000 - MAX_AGE_SECS, false)]
+    // Oracle is fresher than parent - definitely use oracle
+    #[case::fresher_oracle(100, 200, false)]
+    // Both at same second - prefer oracle (authoritative source)
+    #[case::equal_timestamps(500, 500, false)]
+    // Timestamp near u64::MAX must not overflow - use oracle
+    #[case::max_oracle_timestamp(1000, u64::MAX, false)]
+    fn choose_oracle_price_scenarios(
+        #[case] parent_ts_secs: u64,
+        #[case] oracle_ts_secs: u64,
+        #[case] expect_parent: bool,
+    ) {
+        let parent_price = Amount::token(dec!(2.0)).unwrap();
+        let oracle_price = Amount::token(dec!(1.0)).unwrap();
+
+        let chosen = choose_oracle_price(
+            UnixTimestamp::from_secs(parent_ts_secs),
+            parent_price,
+            oracle_price,
+            UnixTimestamp::from_secs(oracle_ts_secs),
+        );
+
+        let expected = if expect_parent {
+            parent_price
+        } else {
+            oracle_price
+        };
+        assert_eq!(chosen, expected);
+    }
+
+    #[test]
+    fn fresh_zero_oracle_price_uses_parent() {
+        let parent_price = Amount::token(dec!(0.05)).unwrap();
+        let oracle_price = Amount::token(dec!(0.0)).unwrap();
+
+        let chosen = choose_oracle_price(
+            UnixTimestamp::from_secs(1000),
+            parent_price,
+            oracle_price,
+            UnixTimestamp::from_secs(1000),
+        );
+
+        assert_eq!(chosen, parent_price);
+        assert!(!chosen.amount.is_zero());
+    }
+}
+
+#[cfg(test)]
+mod current_timestamp_tests {
+    use super::current_timestamp;
+    use irys_types::{Clock, IrysBlockHeader, TestClock, UnixTimestampMs};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn accelerated_clock_returns_now_past_parent_without_long_sleep() {
+        // Anchor ahead of the parent so the free-running clock is already past it.
+        let clock = Clock::Test(Arc::new(TestClock::new(1_767_225_600_000, 25)));
+        let mut parent = IrysBlockHeader::new_mock_header();
+        parent.timestamp = UnixTimestampMs::from_millis(1_767_225_500_000); // 100s before anchor
+
+        let start = std::time::Instant::now();
+        let ts = current_timestamp(&parent, &clock).await;
+
+        assert!(ts.to_secs().as_secs() > parent.timestamp.to_secs().as_secs());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "accelerated path must not do a ~1s real sleep"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_mode_returns_now_when_already_past_parent() {
+        let mut parent = IrysBlockHeader::new_mock_header();
+        parent.timestamp = UnixTimestampMs::from_millis(1_000); // 1970-ish
+        let before = UnixTimestampMs::now().unwrap().as_millis();
+
+        let ts = current_timestamp(&parent, &Clock::Real).await;
+
+        assert!(ts.as_millis() >= before);
+        assert!(ts.to_secs().as_secs() > parent.timestamp.to_secs().as_secs());
+    }
+}
+
+#[cfg(test)]
+mod shadow_tx_presence_tests {
+    use super::{B256, BlockProductionError, ensure_payload_starts_with_shadow_txs};
+
+    #[test]
+    fn payload_missing_a_shadow_tx_is_a_recoverable_error() {
         let (a, b, pool) = (
             B256::repeat_byte(1),
             B256::repeat_byte(2),
@@ -2878,304 +3070,511 @@ mod tests {
             ));
         }
     }
+}
 
-    const ORACLE_MAX_AGE_SECS: u64 = 3 * 60;
+#[cfg(test)]
+mod tx_path_poa_tests {
+    use super::{BlockProdStrategy, BlockProducerInner, ProducedHeaderVersion, assemble_poa};
+    use crate::block_validation::{PreValidationError, poa_fields_are_canonical};
+    use irys_types::{
+        H256,
+        block_production::{SolutionContext, TxPathJob, TxPathSource},
+    };
 
-    #[rstest]
-    #[case::stale_oracle(1000, 1000 - ORACLE_MAX_AGE_SECS - 1, dec!(2.0), dec!(1.0), true)]
-    #[case::at_tolerance_boundary(1000, 1000 - ORACLE_MAX_AGE_SECS, dec!(2.0), dec!(1.0), false)]
-    #[case::fresher_oracle(100, 200, dec!(2.0), dec!(1.0), false)]
-    #[case::equal_timestamps(500, 500, dec!(2.0), dec!(1.0), false)]
-    #[case::max_oracle_timestamp(1000, u64::MAX, dec!(2.0), dec!(1.0), false)]
-    #[case::fresh_zero_oracle_uses_parent(1000, 1000, dec!(0.05), dec!(0.0), true)]
-    fn choose_oracle_price_scenarios(
-        #[case] parent_ts_secs: u64,
-        #[case] oracle_ts_secs: u64,
-        #[case] parent_dec: rust_decimal::Decimal,
-        #[case] oracle_dec: rust_decimal::Decimal,
-        #[case] expect_parent: bool,
-    ) {
-        let parent_price = Amount::token(parent_dec).unwrap();
-        let oracle_price = Amount::token(oracle_dec).unwrap();
-        let chosen = choose_oracle_price(
-            UnixTimestamp::from_secs(parent_ts_secs),
-            parent_price,
-            oracle_price,
-            UnixTimestamp::from_secs(oracle_ts_secs),
-        );
-        assert_eq!(
-            chosen,
-            if expect_parent {
-                parent_price
-            } else {
-                oracle_price
-            }
-        );
-        assert!(!chosen.amount.is_zero());
-    }
-
-    #[tokio::test]
-    async fn current_timestamp_advances_past_parent() {
-        // Accelerated clock already past parent returns without a ~1s real sleep.
-        let clock = Clock::Test(Arc::new(TestClock::new(1_767_225_600_000, 25)));
-        let mut parent = IrysBlockHeader::new_mock_header();
-        parent.timestamp = UnixTimestampMs::from_millis(1_767_225_500_000);
-        let start = std::time::Instant::now();
-        let ts = current_timestamp(&parent, &clock).await;
-        assert!(ts.to_secs().as_secs() > parent.timestamp.to_secs().as_secs());
-        assert!(start.elapsed() < Duration::from_millis(500));
-
-        // Real clock already past parent returns current wall-clock time.
-        parent.timestamp = UnixTimestampMs::from_millis(1_000);
-        let before = UnixTimestampMs::now().unwrap().as_millis();
-        let real_ts = current_timestamp(&parent, &Clock::Real).await;
-        assert!(real_ts.as_millis() >= before);
-        assert!(real_ts.to_secs().as_secs() > parent.timestamp.to_secs().as_secs());
-    }
-
-    struct PoaOnly;
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for PoaOnly {
-        fn inner(&self) -> &BlockProducerInner {
-            unreachable!("create_poa_data reads only the overridden methods")
-        }
-        fn note_tx_path_streak(&self, _built: bool) {}
-    }
-
-    #[tokio::test]
-    async fn tx_path_derive_and_poa_canonical_checks() {
-        // Failed derive drops PoA; finished derive is reused across rebuilds.
-        let failed = SolutionContext {
-            tx_path: TxPathSource::Derive(TxPathJob::finished(Err(eyre!("header missing")))),
+    #[test]
+    fn failed_derive_does_not_build_a_poa() {
+        let job = TxPathJob::finished(Err(eyre::eyre!("header missing at height 3")));
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Derive(job),
             data_path: Some(vec![1, 2, 3]),
             chunk: vec![4, 5],
             solution_hash: H256::repeat_byte(0x11),
             ..SolutionContext::default()
         };
-        assert!(
-            assemble_poa(&failed, Some(1))
-                .expect("drop is Ok")
-                .is_none()
-        );
+        let built =
+            assemble_poa(&solution, Some(1), ProducedHeaderVersion::V1).expect("a drop is Ok");
+        assert!(built.is_none());
+    }
 
-        let reusable = SolutionContext {
-            tx_path: TxPathSource::Derive(TxPathJob::finished(Ok(vec![1, 2, 3, 4]))),
+    #[test]
+    fn derive_result_is_reused_by_a_second_build() {
+        let job = TxPathJob::finished(Ok(vec![1, 2, 3, 4]));
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Derive(job),
             chunk: vec![9],
             ..SolutionContext::default()
         };
-        for _ in 0..2 {
-            let (poa, _) = assemble_poa(&reusable, None).expect("ok").expect("path");
-            assert_eq!(poa.tx_path.expect("path").0, vec![1, 2, 3, 4]);
+        let (first, _) = assemble_poa(&solution, None, ProducedHeaderVersion::V1)
+            .expect("ok")
+            .expect("path");
+        let (second, _) = assemble_poa(&solution, None, ProducedHeaderVersion::V1)
+            .expect("ok")
+            .expect("path");
+        assert_eq!(first.tx_path.expect("first").0, vec![1, 2, 3, 4]);
+        assert_eq!(second.tx_path.expect("second").0, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    // MDBX-SUBMODULE-INDEX: delete this test with Stored(Some). Capacity still uses Stored(None), which carries no bytes.
+    fn stored_path_is_copied_into_the_poa() {
+        let bytes = vec![9, 8, 7];
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Stored(Some(bytes.clone())),
+            data_path: Some(vec![1]),
+            chunk: vec![2],
+            ..SolutionContext::default()
+        };
+        let (poa, _) = assemble_poa(&solution, None, ProducedHeaderVersion::V1)
+            .expect("ok")
+            .expect("poa");
+        assert_eq!(poa.tx_path.expect("tx path").0, bytes);
+    }
+
+    fn assembled_poa_check(
+        tx_path: Option<Vec<u8>>,
+        data_path: Option<Vec<u8>>,
+        ledger_id: Option<u32>,
+    ) -> Result<(), PreValidationError> {
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Stored(tx_path),
+            data_path,
+            chunk: vec![3],
+            ..SolutionContext::default()
+        };
+        let (poa, _) = assemble_poa(&solution, ledger_id, ProducedHeaderVersion::V1)
+            .expect("ok")
+            .expect("poa");
+        poa_fields_are_canonical(&poa)
+    }
+
+    /// A data solution whose partition has no ledger in the parent epoch snapshot
+    /// gives a PoA that block validation rejects, so the producer drops it. A
+    /// capacity PoA (no paths) and a data PoA with its ledger id are kept.
+    #[test]
+    fn data_poa_without_ledger_id_is_detected() {
+        assert_eq!(
+            assembled_poa_check(Some(vec![1]), Some(vec![2]), None),
+            Err(PreValidationError::PoALedgerIdMissing)
+        );
+        assert_eq!(
+            assembled_poa_check(Some(vec![1]), Some(vec![2]), Some(1)),
+            Ok(())
+        );
+        assert_eq!(assembled_poa_check(None, None, None), Ok(()));
+        assert_eq!(assembled_poa_check(None, None, Some(1)), Ok(()));
+    }
+
+    /// Runs `create_poa_data` only: `inner()` is never read.
+    struct PoaOnly;
+
+    #[async_trait::async_trait]
+    impl BlockProdStrategy for PoaOnly {
+        fn inner(&self) -> &BlockProducerInner {
+            unreachable!("create_poa_data reads only the overridden methods")
         }
 
-        // Honest forms are kept; non-canonical forms map to the exact PreValidationError and drop.
-        for (tx_path, data_path, ledger_id, expected) in [
-            (None, None, None, Ok(())),
-            (None, None, Some(1), Ok(())),
-            (Some(vec![1]), Some(vec![2]), Some(1), Ok(())),
-            (
-                Some(vec![1]),
-                Some(vec![2]),
-                None,
-                Err(PreValidationError::PoALedgerIdMissing),
+        fn note_tx_path_streak(&self, _built: bool) {}
+    }
+
+    /// `create_poa_data` keeps the honest forms and drops a PoA that block
+    /// validation rejects.
+    #[rstest::rstest]
+    #[case::capacity(None, None, None, true)]
+    #[case::entropy_on_data_partition(None, None, Some(1), true)]
+    #[case::data(Some(vec![1]), Some(vec![2]), Some(1), true)]
+    #[case::paths_without_ledger(Some(vec![1]), Some(vec![2]), None, false)]
+    #[case::only_tx_path(Some(vec![1]), None, Some(1), false)]
+    #[case::only_data_path(None, Some(vec![2]), Some(1), false)]
+    #[case::empty_tx_path(Some(vec![]), Some(vec![2]), Some(1), false)]
+    #[case::empty_data_path(Some(vec![1]), Some(vec![]), Some(1), false)]
+    #[tokio::test]
+    async fn create_poa_data_drops_non_canonical_poa(
+        #[case] tx_path: Option<Vec<u8>>,
+        #[case] data_path: Option<Vec<u8>>,
+        #[case] ledger_id: Option<u32>,
+        #[case] kept: bool,
+    ) {
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Stored(tx_path),
+            data_path,
+            chunk: vec![3],
+            ..SolutionContext::default()
+        };
+        let built = PoaOnly
+            .create_poa_data(
+                &solution,
+                ledger_id,
+                irys_types::hardfork_config::Activation::Inactive,
+            )
+            .await
+            .expect("ok");
+        assert_eq!(built.is_some(), kept);
+    }
+
+    /// A version 2 capacity solution mined on a data partition keeps the PoA
+    /// and clears `ledger_id`. Version 1 keeps the id. Validation accepts the
+    /// cleared form and rejects the id on version 2.
+    #[test]
+    fn v2_capacity_solution_from_a_data_partition_clears_ledger_id() {
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Stored(None),
+            data_path: None,
+            chunk: vec![3],
+            ..SolutionContext::default()
+        };
+        let (v2_poa, v2_hash) = assemble_poa(&solution, Some(1), ProducedHeaderVersion::V2)
+            .expect("ok")
+            .expect("kept");
+        assert_eq!(v2_poa.ledger_id, None);
+        assert!(v2_poa.chunk.is_none());
+        assert_eq!(v2_hash, H256(irys_types::hash_sha256(&solution.chunk)));
+        assert!(poa_fields_are_canonical(&v2_poa).is_ok());
+
+        let (v1_poa, v1_hash) = assemble_poa(&solution, Some(1), ProducedHeaderVersion::V1)
+            .expect("ok")
+            .expect("kept");
+        assert_eq!(v1_poa.ledger_id, Some(1));
+        assert!(v1_poa.chunk.is_some());
+        assert_eq!(v1_hash, v2_hash);
+
+        let mut header =
+            irys_types::IrysBlockHeader::V2(irys_types::IrysBlockHeaderV1::new_mock_header());
+        header.poa = v2_poa;
+        assert!(crate::block_validation::block_header_fields_are_canonical(&header).is_ok());
+
+        header.poa.ledger_id = Some(1);
+        assert_eq!(
+            crate::block_validation::block_header_fields_are_canonical(&header),
+            Err(PreValidationError::PoACapacityLedgerId)
+        );
+    }
+
+    /// A solution with one path, or an empty path, gives a PoA that block
+    /// validation rejects, so the producer drops it.
+    #[rstest::rstest]
+    #[case::only_tx_path(Some(vec![1]), None)]
+    #[case::only_data_path(None, Some(vec![2]))]
+    #[case::empty_tx_path(Some(vec![]), Some(vec![2]))]
+    #[case::empty_data_path(Some(vec![1]), Some(vec![]))]
+    fn data_poa_with_non_canonical_paths_is_detected(
+        #[case] tx_path: Option<Vec<u8>>,
+        #[case] data_path: Option<Vec<u8>>,
+    ) {
+        assert_eq!(
+            assembled_poa_check(tx_path, data_path, Some(1)),
+            Err(PreValidationError::PoAPathsNotCanonical)
+        );
+    }
+}
+
+#[cfg(test)]
+mod error_classification_tests {
+    use super::{
+        BlockProductionError, check_new_payload_status, classify_own_block_discovery_error,
+        classify_payload_error, classify_shadow_tx_error,
+    };
+    use crate::block_discovery::{BlockDiscoveryError, BlockDiscoveryInternalError};
+    use crate::block_producer::ledger_expiry::LedgerExpiryError;
+    use crate::block_validation::PreValidationError;
+    use crate::shadow_tx_generator::ShadowTxGenError;
+    use crate::tx_selector::TxSelectorError;
+    use alloy_rpc_types_engine::PayloadStatusEnum;
+    use irys_types::{DataLedger, DataTransactionHeader, H256, IrysBlockHeader, U256};
+    use reth::revm::primitives::B256;
+    use reth_payload_primitives::PayloadBuilderError;
+    use rstest::rstest;
+
+    #[test]
+    fn valid_payload_status_is_accepted() {
+        assert!(check_new_payload_status(&PayloadStatusEnum::Valid).is_ok());
+    }
+
+    #[rstest]
+    #[case::syncing(PayloadStatusEnum::Syncing)]
+    #[case::accepted(PayloadStatusEnum::Accepted)]
+    #[case::invalid(PayloadStatusEnum::Invalid { validation_error: "bad".into() })]
+    fn non_valid_payload_status_drops_the_attempt(#[case] status: PayloadStatusEnum) {
+        let err = check_new_payload_status(&status).expect_err("only Valid is accepted");
+        assert!(
+            matches!(
+                err,
+                BlockProductionError::Recoverable {
+                    reason: "payload_not_valid",
+                    ..
+                }
             ),
-            (
-                Some(vec![1]),
-                None,
-                Some(1),
-                Err(PreValidationError::PoAPathsNotCanonical),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn missing_parent_payload_error_is_retryable() {
+        let err = classify_payload_error(PayloadBuilderError::MissingParentHeader(B256::ZERO));
+        assert!(
+            matches!(err, BlockProductionError::Retryable { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn other_payload_builder_error_drops_the_attempt() {
+        let err = classify_payload_error(PayloadBuilderError::MissingPayload);
+        assert!(
+            matches!(
+                err,
+                BlockProductionError::Recoverable {
+                    reason: "payload_builder",
+                    ..
+                }
             ),
-            (
-                None,
-                Some(vec![2]),
-                Some(1),
-                Err(PreValidationError::PoAPathsNotCanonical),
+            "{err:?}"
+        );
+    }
+
+    // Expected outcome: `None` stops the node, `Some` is the drop reason.
+    #[rstest]
+    #[case::cache_poisoned(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::CachePoisoned { at: "test" }),
+        None
+    )]
+    #[case::add_block_failed(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::AddBlockFailed {
+            block_hash: H256::zero(),
+            reason: "test".into(),
+        }),
+        None
+    )]
+    #[case::validation_service_unreachable(
+        BlockDiscoveryError::BlockValidationError(
+            PreValidationError::ValidationServiceUnreachable
+        ),
+        None
+    )]
+    #[case::discovery_database_error(
+        BlockDiscoveryError::InternalError(BlockDiscoveryInternalError::DatabaseError(
+            eyre::eyre!("test")
+        )),
+        None
+    )]
+    #[case::parent_not_in_cache(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::ParentNotInCache {
+            parent_hash: H256::zero(),
+            expected_height: 1,
+        }),
+        Some("own_block_rejected")
+    )]
+    #[case::block_signature_invalid(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::BlockSignatureInvalid),
+        None
+    )]
+    #[case::ema_mismatch(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::EmaMismatch),
+        None
+    )]
+    #[case::poa_paths_not_canonical(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::PoAPathsNotCanonical),
+        None
+    )]
+    #[case::reward_mismatch(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::RewardMismatch {
+            got: U256::one(),
+            expected: U256::zero(),
+        }),
+        None
+    )]
+    #[case::invalid_block_height(
+        BlockDiscoveryError::InvalidBlockHeight {
+            expected: 2,
+            got: 3
+        },
+        None
+    )]
+    #[case::transaction_id_mismatch(
+        BlockDiscoveryError::TransactionIdMismatch {
+            expected: H256::zero(),
+            actual: H256::repeat_byte(1),
+        },
+        None
+    )]
+    #[case::poa_chunk_hash_mismatch(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::PoAChunkHashMismatch {
+            expected: H256::zero(),
+            got: H256::repeat_byte(1),
+            ledger_id: None,
+            ledger_chunk_offset: None,
+        }),
+        Some("own_block_rejected")
+    )]
+    #[case::timestamp_too_far_in_future(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::TimestampTooFarInFuture {
+            current: 2,
+            now: 1,
+        }),
+        Some("own_block_rejected")
+    )]
+    #[case::duplicate_transaction(
+        BlockDiscoveryError::DuplicateTransaction(H256::zero()),
+        Some("own_block_rejected_by_tx")
+    )]
+    #[case::insufficient_perm_fee(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::InsufficientPermFee {
+            tx_id: H256::zero(),
+            expected: U256::one(),
+            actual: U256::zero(),
+        }),
+        Some("own_block_rejected_by_tx")
+    )]
+    #[case::previous_block_not_found(
+        BlockDiscoveryError::PreviousBlockNotFound {
+            previous_block_hash: H256::zero(),
+        },
+        Some("own_block_rejected")
+    )]
+    fn own_block_discovery_error_is_fatal_only_for_local_faults(
+        #[case] err: BlockDiscoveryError,
+        #[case] drop_reason: Option<&'static str>,
+    ) {
+        let header = IrysBlockHeader::new_mock_header();
+        let classified = classify_own_block_discovery_error(err, &header);
+        match drop_reason {
+            None => assert!(
+                matches!(classified, BlockProductionError::Irrecoverable { .. }),
+                "{classified:?}"
             ),
-            (
-                Some(vec![]),
-                Some(vec![2]),
-                Some(1),
-                Err(PreValidationError::PoAPathsNotCanonical),
-            ),
-            (
-                Some(vec![1]),
-                Some(vec![]),
-                Some(1),
-                Err(PreValidationError::PoAPathsNotCanonical),
-            ),
-        ] {
-            let sol = SolutionContext {
-                tx_path: TxPathSource::Stored(tx_path),
-                data_path,
-                chunk: vec![3],
-                ..SolutionContext::default()
-            };
-            let (poa, _) = assemble_poa(&sol, ledger_id).expect("ok").expect("poa");
-            assert_eq!(poa_fields_are_canonical(&poa), expected);
-            assert_eq!(
-                PoaOnly
-                    .create_poa_data(&sol, ledger_id)
-                    .await
-                    .expect("ok")
-                    .is_some(),
-                expected.is_ok()
+            Some(expected) => {
+                assert_eq!(classified.reason(), expected, "{classified:?}");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::snapshot_invariant(ShadowTxGenError::SnapshotInvariant("x".into()), true)]
+    #[case::snapshot_treasury_underflow(
+        ShadowTxGenError::SnapshotTreasuryUnderflow("x".into()),
+        true
+    )]
+    #[case::treasury_arithmetic(ShadowTxGenError::TreasuryArithmetic("x".into()), false)]
+    #[case::structural(ShadowTxGenError::Structural("x".into()), false)]
+    fn shadow_tx_error_is_fatal_only_for_snapshot_invariants(
+        #[case] err: ShadowTxGenError,
+        #[case] fatal: bool,
+    ) {
+        let classified = classify_shadow_tx_error(err);
+        if fatal {
+            assert!(
+                matches!(classified, BlockProductionError::Irrecoverable { .. }),
+                "{classified:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    classified,
+                    BlockProductionError::Recoverable {
+                        reason: "shadow_tx_generation",
+                        ..
+                    }
+                ),
+                "{classified:?}"
             );
         }
     }
 
     #[test]
-    fn error_classification_invariants() {
-        // 1. Engine payload status: only Valid accepted; others drop with payload_not_valid.
-        assert!(check_new_payload_status(&PayloadStatusEnum::Valid).is_ok());
-        for status in [
-            PayloadStatusEnum::Syncing,
-            PayloadStatusEnum::Accepted,
-            PayloadStatusEnum::Invalid {
-                validation_error: "bad".into(),
-            },
-        ] {
-            assert_eq!(
-                check_new_payload_status(&status).unwrap_err().reason(),
-                "payload_not_valid"
-            );
-        }
+    fn expiry_total_chunks_overflow_drops_the_attempt() {
+        use super::checked_expiry_ledger_total;
 
-        // 2. PayloadBuilderError: missing parent is Retryable, others drop with payload_builder.
-        assert!(matches!(
-            classify_payload_error(PayloadBuilderError::MissingParentHeader(B256::ZERO)),
-            BlockProductionError::Retryable { .. }
-        ));
-        assert_eq!(
-            classify_payload_error(PayloadBuilderError::MissingPayload).reason(),
-            "payload_builder"
-        );
-
-        // 3. Own-block discovery errors: None => Irrecoverable (local fault); Some => drop reason.
-        use BlockDiscoveryError as D;
-        use BlockDiscoveryInternalError as I;
-        use PreValidationError as P;
-        let header = IrysBlockHeader::new_mock_header();
-        let (z, b1) = (H256::zero(), H256::repeat_byte(1));
-        let v = D::BlockValidationError;
-        let discovery_cases: Vec<(D, Option<&'static str>)> = vec![
-            (v(P::CachePoisoned { at: "test" }), None),
-            (
-                v(P::AddBlockFailed {
-                    block_hash: z,
-                    reason: "test".into(),
-                }),
-                None,
-            ),
-            (v(P::ValidationServiceUnreachable), None),
-            (D::InternalError(I::DatabaseError(eyre!("test"))), None),
-            (
-                v(P::ParentNotInCache {
-                    parent_hash: z,
-                    expected_height: 1,
-                }),
-                Some("own_block_rejected"),
-            ),
-            (v(P::BlockSignatureInvalid), None),
-            (v(P::EmaMismatch), None),
-            (v(P::PoAPathsNotCanonical), None),
-            (
-                v(P::RewardMismatch {
-                    got: U256::one(),
-                    expected: U256::zero(),
-                }),
-                None,
-            ),
-            (
-                D::InvalidBlockHeight {
-                    expected: 2,
-                    got: 3,
-                },
-                None,
-            ),
-            (
-                D::TransactionIdMismatch {
-                    expected: z,
-                    actual: b1,
-                },
-                None,
-            ),
-            (
-                v(P::PoAChunkHashMismatch {
-                    expected: z,
-                    got: b1,
-                    ledger_id: None,
-                    ledger_chunk_offset: None,
-                }),
-                Some("own_block_rejected"),
-            ),
-            (
-                v(P::TimestampTooFarInFuture { current: 2, now: 1 }),
-                Some("own_block_rejected"),
-            ),
-            (D::DuplicateTransaction(z), Some("own_block_rejected_by_tx")),
-            (
-                v(P::InsufficientPermFee {
-                    tx_id: z,
-                    expected: U256::one(),
-                    actual: U256::zero(),
-                }),
-                Some("own_block_rejected_by_tx"),
-            ),
-            (
-                D::PreviousBlockNotFound {
-                    previous_block_hash: z,
-                },
-                Some("own_block_rejected"),
-            ),
-            (
-                D::InternalError(I::ShuttingDown),
-                Some("own_block_rejected"),
-            ),
-        ];
-        for (err, expected) in discovery_cases {
-            let classified = classify_own_block_discovery_error(err, &header);
-            match expected {
-                None => assert!(
-                    matches!(classified, BlockProductionError::Irrecoverable { .. }),
-                    "{classified:?}"
-                ),
-                Some(reason) => assert_eq!(classified.reason(), reason, "{classified:?}"),
-            }
-        }
-
-        // 4. ShadowTxGenError: snapshot invariants are Irrecoverable; peer/calc errors drop.
-        for (err, fatal) in [
-            (ShadowTxGenError::SnapshotInvariant("x".into()), true),
-            (
-                ShadowTxGenError::SnapshotTreasuryUnderflow("x".into()),
-                true,
-            ),
-            (ShadowTxGenError::TreasuryArithmetic("x".into()), false),
-            (ShadowTxGenError::Structural("x".into()), false),
-        ] {
-            let classified = classify_shadow_tx_error(err);
-            assert_eq!(
-                classified.reason(),
-                if fatal {
-                    "irrecoverable"
-                } else {
-                    "shadow_tx_generation"
+        let tx = |data_size: u64| {
+            let mut header = DataTransactionHeader::default();
+            header.data_size = data_size;
+            header
+        };
+        let assert_overflow = |err: LedgerExpiryError| {
+            assert!(matches!(
+                err,
+                LedgerExpiryError::TotalChunksOverflow {
+                    ledger: DataLedger::Submit
                 }
+            ));
+            let classified: BlockProductionError = TxSelectorError::LedgerExpiry(err).into();
+            assert!(
+                matches!(
+                    classified,
+                    BlockProductionError::Recoverable {
+                        reason: "ledger_chunk_total_overflow",
+                        ..
+                    }
+                ),
+                "{classified:?}"
             );
-        }
+        };
 
-        // 5. LedgerExpiryError via TxSelectorError.
-        let irrec: BlockProductionError =
+        // Two selected sizes overflow before the parent total is added.
+        let selected =
+            checked_expiry_ledger_total(0, &[tx(u64::MAX), tx(1)], 1, DataLedger::Submit)
+                .unwrap_err();
+        assert_overflow(selected);
+
+        // One chunk does not fit on a parent total of `u64::MAX`.
+        let parent =
+            checked_expiry_ledger_total(u64::MAX, &[tx(1)], 1, DataLedger::Submit).unwrap_err();
+        assert_overflow(parent);
+
+        assert_eq!(
+            checked_expiry_ledger_total(u64::MAX, &[], 1, DataLedger::Submit).unwrap(),
+            u64::MAX
+        );
+        assert_eq!(
+            checked_expiry_ledger_total(u64::MAX - 1, &[tx(1)], 1, DataLedger::Submit).unwrap(),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn expired_tx_attribution_mismatch_is_irrecoverable() {
+        let err: BlockProductionError =
             TxSelectorError::LedgerExpiry(LedgerExpiryError::AttributedTxHeadersMismatch {
                 ledger: DataLedger::Submit,
             })
             .into();
-        assert!(matches!(irrec, BlockProductionError::Irrecoverable { .. }));
-        let rec: BlockProductionError =
-            TxSelectorError::LedgerExpiry(LedgerExpiryError::Other(eyre!("block missing"))).into();
-        assert_eq!(rec.reason(), "ledger_expiry");
+        assert!(
+            matches!(err, BlockProductionError::Irrecoverable { .. }),
+            "{err:?}"
+        );
     }
 
+    #[test]
+    fn other_ledger_expiry_error_drops_the_attempt() {
+        let err: BlockProductionError =
+            TxSelectorError::LedgerExpiry(LedgerExpiryError::Other(eyre::eyre!("block missing")))
+                .into();
+        assert!(
+            matches!(
+                err,
+                BlockProductionError::Recoverable {
+                    reason: "ledger_expiry",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::{BlockProdStrategy, BlockProducerInner, BlockProductionError};
+    use irys_domain::EmaSnapshot;
+    use irys_types::{
+        AdjustmentStats, IrysBlockHeader, SealedBlock as IrysSealedBlock,
+        block_production::SolutionContext,
+    };
+    use reth::payload::EthBuiltPayload;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    /// Every attempt fails with a retryable error.
     #[derive(Default)]
     struct AlwaysRetryable {
         attempts: AtomicUsize,
@@ -3184,14 +3583,16 @@ mod tests {
     #[async_trait::async_trait]
     impl BlockProdStrategy for AlwaysRetryable {
         fn inner(&self) -> &BlockProducerInner {
-            unreachable!("retry loop reads only overridden methods")
+            unreachable!("the retry loop reads only the overridden methods")
         }
+
         async fn parent_irys_block(&self) -> eyre::Result<(IrysBlockHeader, Arc<EmaSnapshot>)> {
             Ok((
                 IrysBlockHeader::new_mock_header(),
                 Arc::new(EmaSnapshot::default()),
             ))
         }
+
         async fn produce_block_with_parent(
             &self,
             _solution: &SolutionContext,
@@ -3207,7 +3608,7 @@ mod tests {
         > {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             Err(BlockProductionError::Retryable {
-                source: eyre!("parent payload not ready"),
+                source: eyre::eyre!("parent payload not ready"),
             })
         }
     }
@@ -3219,9 +3620,18 @@ mod tests {
             .fully_produce_new_block_without_gossip(&SolutionContext::default())
             .await
         else {
-            panic!("expected retries_exhausted error");
+            panic!("every attempt fails, so the loop must fail");
         };
-        assert_eq!(err.reason(), "retries_exhausted");
+        assert!(
+            matches!(
+                err,
+                BlockProductionError::Recoverable {
+                    reason: "retries_exhausted",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         assert_eq!(strategy.attempts.load(Ordering::Relaxed), 5);
     }
 
@@ -3231,17 +3641,21 @@ mod tests {
     ///    and multi-step post-parent suffixes use the captured immutable slice.
     /// 2. `capture_post_parent_steps_from_state` drops stale pre-rewrite solutions,
     ///    reconstructs evicted stalled-tip prefixes across reset boundaries, rejects
-    ///    seam mismatches, retained-window parent-output mismatches, and boundary-seed mismatches.
+    ///    seam mismatches, and rejects retained-window parent-output mismatches.
     #[tokio::test]
     async fn producer_vdf_ancestry_and_post_parent_capture_scenarios() {
-        use irys_database::DatabaseProviderTestExt as _;
-        use irys_domain::{BlockTree, ChainState};
+        use super::{capture_post_parent_steps_from_state, check_solution_fits_partition_geometry};
+        use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+        use irys_domain::{
+            BlockTree, BlockTreeReadGuard, ChainState, CommitmentSnapshot, EpochSnapshot,
+        };
         use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
         use irys_types::{
-            ConsensusConfig, ConsensusOptions, NodeConfig, block_production::Seed,
-            hardfork_config::Fission,
+            BlockBody, Config, ConsensusConfig, ConsensusOptions, H256, H256List, NodeConfig,
+            SealedBlock, UnixTimestamp, block_production::Seed, hardfork_config::Fission,
         };
-        use std::sync::{RwLock, atomic::AtomicBool};
+        use nodit::interval::ii;
+        use std::sync::{Arc, RwLock, atomic::AtomicBool};
 
         // 1. Fission partition-geometry ancestry + captured post-parent suffix.
         let tmp = TempDirBuilder::new().prefix("producer-geom-").build();
@@ -3257,7 +3671,8 @@ mod tests {
         let mut genesis = IrysBlockHeader::new_mock_header();
         genesis.height = 0;
         genesis.vdf_limiter_info.global_step_number = 0;
-        genesis.timestamp = UnixTimestampMs::from_millis(0);
+        // Before the 10 s activation, so Fission stays pending past genesis.
+        genesis.timestamp = irys_types::UnixTimestampMs::from_millis(0);
         genesis.test_sign();
 
         let (ancestry_1, ancestry_2, poison_1, step_3, step_4, part) = (
@@ -3278,12 +3693,13 @@ mod tests {
         let epoch_snap = Arc::new(EpochSnapshot::new(genesis.clone(), vec![], &config));
         let mut tree = BlockTree::new(&genesis, consensus);
         let sealed = Arc::new(
-            IrysSealedBlock::new(
+            SealedBlock::new(
                 parent.clone(),
                 BlockBody {
                     block_hash: parent.block_hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .unwrap(),
         );
@@ -3321,6 +3737,7 @@ mod tests {
             chunk_offset: u32::try_from(range_idx as u64 * geom.recall_chunks).unwrap(),
             ..SolutionContext::default()
         };
+        let empty = H256List::new();
         let fits = |sol: SolutionContext, suffix: H256List| {
             let (parent, parent_epoch, tree_guard, db, cache) = (
                 parent.clone(),
@@ -3343,13 +3760,13 @@ mod tests {
                 .unwrap()
             }
         };
-        assert!(fits(make_sol(3, step_3, ancestry_range), H256List::new()).await);
-        assert!(!fits(make_sol(3, step_3, poisoned_range), H256List::new()).await);
+        assert!(fits(make_sol(3, step_3, ancestry_range), empty.clone()).await);
+        assert!(!fits(make_sol(3, step_3, poisoned_range), empty).await);
         let step4_range = recall_of(vec![ancestry_1, ancestry_2, step_3, step_4]);
         assert!(fits(make_sol(4, step_4, step4_range), H256List(vec![step_3])).await);
 
         // 2. Post-parent step capture: stale drop, evicted-prefix reconstruction,
-        //    seam mismatch, retained-window parent-output mismatch, and boundary-seed check.
+        //    seam mismatch, and retained-window parent-output mismatch.
         let mut nc = NodeConfig::testing();
         let vdf = &mut nc.consensus.get_mut().vdf;
         vdf.reset_frequency = 4;
@@ -3369,6 +3786,7 @@ mod tests {
         cap_parent.vdf_limiter_info.seed = tip_seed;
         cap_parent.vdf_limiter_info.next_seed = tip_next_seed;
 
+        // capacity=3 (`2 * capacity = 6`) evicts steps 2..=6 by step 12.
         let mut state = irys_vdf::state::VdfState::new(3, 1, Arc::new(AtomicBool::new(false)));
         state.store_step(Seed(tip_output), 1);
         let mut running = tip_output;
@@ -3379,7 +3797,7 @@ mod tests {
             expected_steps.push(running);
             state.store_step(Seed(running), step);
         }
-        let guard = VdfStateReadonly::new(Arc::new(RwLock::new(state)));
+        let guard = irys_vdf::state::VdfStateReadonly::new(Arc::new(RwLock::new(state)));
         assert!(guard.get_steps(ii(2, 11)).is_err());
 
         let capture = |hdr: &IrysBlockHeader, sol: &SolutionContext| {
@@ -3419,12 +3837,16 @@ mod tests {
             assert!(capture(&fork_parent, &valid_sol).await.is_none());
         }
 
+        // Fast-path boundary-seed mismatch: parent at retained boundary 8 matches
+        // `buffer[8]` and `valid_sol` matches `buffer[12]`, but `next_seed = 0xCC`
+        // disagrees with `tip_next_seed` folded into `buffer[9]` -> must drop.
         let mut boundary_parent = cap_parent.clone();
         boundary_parent.vdf_limiter_info.global_step_number = 8;
         boundary_parent.vdf_limiter_info.output = expected_steps[6];
         boundary_parent.vdf_limiter_info.seed = tip_next_seed;
         boundary_parent.vdf_limiter_info.next_seed = H256::repeat_byte(0xCC);
         assert!(capture(&boundary_parent, &valid_sol).await.is_none());
+        // With the matching `next_seed`, the same retained-window capture succeeds.
         boundary_parent.vdf_limiter_info.next_seed = tip_next_seed;
         assert_eq!(
             capture(&boundary_parent, &valid_sol).await.unwrap().0,

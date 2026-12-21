@@ -33,6 +33,14 @@ pub mod tables;
 /// does not store one.
 pub mod tx_path_derive;
 
+mod compact_row;
+mod row_value;
+
+#[cfg(test)]
+mod compact_db_acceptance;
+#[cfg(test)]
+mod legacy_row_fixtures;
+
 pub use data_ledger::*;
 pub use database::*;
 pub use db::{DatabaseProviderCacheExt, DatabaseProviderTestExt};

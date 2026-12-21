@@ -607,7 +607,13 @@ mod tests {
 
     fn put_block_header(db: &DatabaseProvider, header: &IrysBlockHeader) -> eyre::Result<()> {
         db.update(|tx| -> eyre::Result<()> {
-            tx.put::<IrysBlockHeaders>(header.block_hash, header.clone().into())?;
+            tx.put::<IrysBlockHeaders>(
+                header.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    header.clone(),
+                    header.block_hash,
+                )?,
+            )?;
             Ok(())
         })??;
         Ok(())

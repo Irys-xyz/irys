@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 
 use eyre::eyre;
 use irys_database::db::IrysDatabaseExt as _;
-use irys_database::migration::ensure_db_version_compatible;
 use irys_database::reth_db::cursor::DbCursorRO as _;
 use irys_database::reth_db::mdbx::DatabaseArguments;
 use irys_database::reth_db::transaction::DbTx as _;
@@ -58,13 +57,14 @@ Cold drops file cache with posix_fadvise(DONTNEED) before each sample. Pages
 this process still has mapped can stay resident. Device read counters show
 whether the disk was read.
 
-A V7 stamp is the current stamp. It does not prove the tx-header bytes.
+A V8 stamp is the current stamp. It does not prove the tx-header bytes.
+A V7 stamp stores the previous row layout. This binary still reads those rows.
 Read headers only when the store already uses the current layout. Populated
 schema V3, V4, V5, or V6 is refused. A V6 store can still contain prefix_hash
 before the fees. A V3, V4, or V5 store can hold ingress proofs this binary
 rejects. A stamp older than V3 is refused. A read-only open does not migrate.
 --migrate-copy refuses an empty copy and does not create a database.
---prepare writes a populated V7 fixture. A blocks-only copy has no spans for
+--prepare writes a populated V8 fixture. A blocks-only copy has no spans for
 the default run.
   tx-path-derive-bench --prepare /tmp/fixture.copy
   tx-path-derive-bench --db /tmp/fixture.copy/consensus --samples 30
@@ -753,25 +753,17 @@ fn choose_ids(all: &[H256], width: usize) -> (Vec<H256>, bool) {
     (chosen, all.len() < width)
 }
 
-/// A non-current stamp with a data transaction row is not decoded. This cursor
-/// is its own read transaction, so the stamp is read here. A future stamp is
-/// refused even when the table is empty.
-fn refuse_non_current_header_rows_in_tx(
-    tx: &impl irys_database::reth_db::transaction::DbTx,
-) -> eyre::Result<()> {
-    irys_database::tx_path_derive::refuse_non_current_header_rows(tx)
-}
-
 fn load_tx_ids(db: &DatabaseEnv) -> eyre::Result<Vec<H256>> {
     db.view_eyre(|tx| {
         // Same transaction as the typed cursor. A row committed after an
         // earlier check must not be decoded under the old stamp.
-        refuse_non_current_header_rows_in_tx(tx)?;
-        let mut cursor = tx.cursor_read::<IrysDataTxHeaders>()?;
+        irys_database::tx_path_derive::refuse_non_current_header_rows(tx)?;
+        let mut cursor =
+            tx.cursor_read::<irys_database::reth_db::tables::RawTable<IrysDataTxHeaders>>()?;
         let mut ids = Vec::new();
         for row in cursor.walk(None)? {
             let (id, _) = row?;
-            ids.push(id);
+            ids.push(id.key()?);
             if ids.len().is_multiple_of(100_000) {
                 println!("tx headers scanned {}", ids.len());
             }
@@ -792,9 +784,48 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
     require_copy_dir(path, "consensus database")?;
     let cache_path = path.join("cache.copy");
     require_copy_dir(&cache_path, "cache database")?;
+    // This command migrates a copy. It does not create a database. The pair
+    // check below skips a missing file, and a later open would create one.
+    if !path.join("mdbx.dat").is_file() {
+        eyre::bail!(
+            "refusing to migrate an empty consensus copy at {}: there is no database file",
+            path.display()
+        );
+    }
+    // If consensus is already readable and empty, refuse before preflight so
+    // an empty copy never triggers cache recovery. If the read-only probe
+    // fails (for example `MDBX_WANNA_RECOVERY`), fall through to the shared
+    // pair preflight so recovery can run, then recheck emptiness below before
+    // creating either database.
+    if let Ok(env) = open_consensus_ro(path)
+        && matches!(
+            irys_database::migration::is_consensus_db_empty(&env),
+            Ok(true)
+        )
+    {
+        eyre::bail!(
+            "refusing to migrate an empty consensus copy at {}: the database has no rows",
+            path.display()
+        );
+    }
     // Before either environment is opened for write. A newer cache must not
-    // be created, or hide a store this binary cannot read.
-    refuse_unbootable_consensus_copy(path)?;
+    // be created, or hide a store this binary cannot read. The pair check
+    // covers consensus, so this path does not scan it again here.
+    let preflight = irys_database::migration::preflight_existing_store_pair(
+        path,
+        &cache_path,
+        DatabaseArguments::irys_default(DbSyncMode::Durable)?.with_exclusive(Some(true)),
+        DatabaseArguments::irys_cache(DbSyncMode::Durable)?.with_exclusive(Some(true)),
+    )?;
+    {
+        let env = open_consensus_ro(path)?;
+        if irys_database::migration::is_consensus_db_empty(&env)? {
+            eyre::bail!(
+                "refusing to migrate an empty consensus copy at {}: the database has no rows",
+                path.display()
+            );
+        }
+    }
     let cache = open_or_create_db(
         &cache_path,
         CacheTables::ALL,
@@ -805,75 +836,7 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
         ConsensusTables::ALL,
         DatabaseArguments::irys_default(DbSyncMode::Durable)?.with_exclusive(Some(true)),
     )?;
-    ensure_db_version_compatible(&db, &cache)?;
-    Ok(())
-}
-
-/// Same read-only consensus refusals as boot, when the copy is already on disk.
-/// An empty copy is refused. This command does not create a database. An older
-/// stamp with a version-1 ingress proof is refused before the cache copy is opened.
-fn refuse_unbootable_consensus_copy(path: &Path) -> eyre::Result<()> {
-    if !path.join("mdbx.dat").is_file() {
-        eyre::bail!(
-            "refusing to migrate an empty consensus copy at {}: there is no database file",
-            path.display()
-        );
-    }
-    let env = open_consensus_ro(path)?;
-    let raw = match read_schema_row(&env) {
-        Ok(raw) => raw,
-        Err(err) if missing_schema_table(&err) => {
-            if irys_database::migration::is_consensus_db_empty(&env)? {
-                eyre::bail!(
-                    "refusing to migrate an empty consensus copy at {}: the database has no tables",
-                    path.display()
-                );
-            }
-            return Err(eyre!("schema decode failed: {err}"));
-        }
-        Err(err) => return Err(eyre!("schema decode failed: {err}")),
-    };
-    // The metadata table can exist with no version row (`Ok(None)`). Refuse an
-    // empty copy here too, not only when that table is missing.
-    if raw.is_none() && irys_database::migration::is_consensus_db_empty(&env)? {
-        eyre::bail!(
-            "refusing to migrate an empty consensus copy at {}: the database has no rows",
-            path.display()
-        );
-    }
-    let stored = match raw {
-        Some(raw) => Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
-            eyre!(
-                "Consensus database schema version {} is newer than this binary supports \
-                 (version {}). Use the newer binary or restore from backup.",
-                raw,
-                DatabaseVersion::CURRENT
-            )
-        })?),
-        None => None,
-    };
-    let has_data_transactions = env.view(|tx| tx.entries::<IrysDataTxHeaders>())?? != 0;
-
-    if stored.is_none_or(|version| version < DatabaseVersion::V5) && has_data_transactions {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2
-                .into(),
-        );
-    }
-    if matches!(stored, Some(DatabaseVersion::V5 | DatabaseVersion::V6)) && has_data_transactions {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-                .into(),
-        );
-    }
-    // Same gate as boot. V6 was stamped only after this scan.
-    if stored.is_none_or(|version| version < DatabaseVersion::V6)
-        && irys_database::migration::database_contains_v5_ingress_proofs(&env)?
-    {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1.into(),
-        );
-    }
+    preflight.ensure_db_version_compatible(&db, &cache)?;
     Ok(())
 }
 
@@ -886,19 +849,6 @@ fn open_consensus_ro(path: &Path) -> eyre::Result<DatabaseEnv> {
             .with_exclusive(Some(false)),
     )
     .map_err(|err| eyre!("read-only open {}: {err}", path.display()))
-}
-
-fn read_schema_row(db: &DatabaseEnv) -> Result<Option<u32>, irys_database::reth_db::DatabaseError> {
-    db.view(irys_database::database_schema_version)
-        .map_err(|err| irys_database::reth_db::DatabaseError::Other(err.to_string()))?
-}
-
-fn missing_schema_table(err: &irys_database::reth_db::DatabaseError) -> bool {
-    use irys_database::reth_db::mdbx::Error as MdbxError;
-    matches!(
-        err,
-        irys_database::reth_db::DatabaseError::Open(info) if *info == MdbxError::NotFound.into()
-    )
 }
 
 fn read_schema(db: &DatabaseEnv) -> eyre::Result<Option<u32>> {
@@ -1086,7 +1036,9 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     drop(db);
 
     println!("prepared consensus {}", consensus.display());
-    println!("schema V7. publish spans at heights 1, 2, 3. submit span at height 4.");
+    println!(
+        "schema V8, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
+    );
     println!(
         "run: tx-path-derive-bench --db {} --samples 30",
         consensus.display(),
@@ -1550,8 +1502,10 @@ mod tests {
             empty_v6.is_none(),
             "an accepted V6 store must not print a refusal: {empty_v6:?}"
         );
-        let current = schema_notice(Some(7), true).expect("V7 still describes the stamp");
+        let current = schema_notice(Some(8), true).expect("V8 still describes the stamp");
         assert!(current.contains("current stamp"), "{current}");
+        let previous = schema_notice(Some(7), true).expect("V7 still describes the stamp");
+        assert!(previous.contains("previous row layout"), "{previous}");
     }
 
     fn temp() -> irys_testing_utils::tempfile::TempDir {
@@ -1966,11 +1920,15 @@ mod tests {
     fn load_tx_ids_refuses_populated_v6_in_the_read_transaction() {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
         use irys_database::tables::ConsensusTables;
+        use irys_database::tables::IrysDataTxHeaders;
         use irys_database::{
             IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::Compact;
         use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion, H256};
 
         let populated = TempDirBuilder::new().build();
@@ -2002,7 +1960,13 @@ mod tests {
         current_db
             .update_eyre(|tx| {
                 set_database_schema_version(tx, DatabaseVersion::V7)?;
-                insert_tx_header(tx, &header)?;
+                // A V7 row uses the previous layout. `insert_tx_header` writes a new tag.
+                let mut bytes = Vec::new();
+                Compact::to_compact(&header, &mut bytes);
+                tx.put::<RawTable<IrysDataTxHeaders>>(
+                    RawKey::new(header.id),
+                    RawValue::from_vec(bytes),
+                )?;
                 Ok(())
             })
             .expect("seed V7");
@@ -2153,10 +2117,10 @@ mod tests {
         use irys_database::reth_db::transaction::DbTxMut as _;
         use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
         use irys_database::{
-            IrysDatabaseArgs as _, insert_block_header, open_or_create_db,
-            set_database_schema_version,
+            IrysDatabaseArgs as _, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::Compact;
         use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
 
         let root = TempDirBuilder::new().build();
@@ -2170,7 +2134,13 @@ mod tests {
         let mut block = IrysBlockHeader::new_mock_header();
         block.block_hash = H256::zero();
         db.update_eyre(|tx| {
-            insert_block_header(tx, &block)?;
+            // The proof scan accepts only a version byte of 1. A new tag stops the scan.
+            let mut bytes = Vec::new();
+            Compact::to_compact(&block, &mut bytes);
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(block.block_hash),
+                RawValue::from_vec(bytes),
+            )?;
             tx.put::<RawTable<IrysBlockHeaders>>(
                 RawKey::new(H256::repeat_byte(0x22)),
                 RawValue::from_vec(

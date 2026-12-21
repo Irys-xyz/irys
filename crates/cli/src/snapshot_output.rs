@@ -529,6 +529,7 @@ pub(crate) fn snapshot_from_genesis_dir(
 
     let genesis_block = load_genesis_block_from_disk(genesis_dir)
         .map_err(|e| eyre::eyre!("loading genesis block from {:?}: {e}", genesis_dir))?;
+    irys_chain::genesis_utilities::ensure_genesis_header_version(&genesis_block)?;
 
     let commitments = load_genesis_commitments_from_disk(genesis_dir)
         .map_err(|e| eyre::eyre!("loading genesis commitments from {:?}: {e}", genesis_dir))?;
@@ -606,4 +607,23 @@ pub(crate) fn replay_current_network_snapshot<T: irys_database::reth_db::transac
     info!("Found {} commitments total", ordered_commitments.len());
 
     Ok((snapshot, ordered_commitments))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snapshot_from_genesis_dir;
+    use irys_chain::genesis_utilities::save_genesis_block_to_disk;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::{Config, IrysBlockHeader, IrysBlockHeaderV1, NodeConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn snapshot_from_genesis_dir_rejects_a_version_2_header() {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let header = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        save_genesis_block_to_disk(Arc::new(header), dir.path()).unwrap();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let error = snapshot_from_genesis_dir(dir.path(), &config).unwrap_err();
+        assert!(error.to_string().contains("version 1"), "{error}");
+    }
 }

@@ -9,9 +9,10 @@ use crate::db_cache::{
 };
 use crate::tables::{
     CacheMetadata, CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
-    CompactCachedIngressProof, CompactLedgerIndexItem, IngressProofSubKey, IngressProofs,
-    IrysBlockHeaders, IrysBlockIndexItems, IrysBlockStreamEvents, IrysCommitments,
-    IrysDataTxHeaders, IrysPoAChunks, Metadata, MigratedBlockHashes, PeerListItems,
+    CompactCachedIngressProof, CompactCommitment, CompactIrysBlockHeader, CompactLedgerIndexItem,
+    CompactTxHeader, IngressProofSubKey, IngressProofs, IrysBlockHeaders, IrysBlockIndexItems,
+    IrysBlockStreamEvents, IrysCommitments, IrysDataTxHeaders, IrysPoAChunks, Metadata,
+    MigratedBlockHashes, PeerListItems,
 };
 
 use crate::DatabaseProvider;
@@ -143,14 +144,21 @@ pub fn open_or_create_db<P: AsRef<Path>, T: TableSet + TableInfo>(
 /// Inserts a [`IrysBlockHeader`] into [`IrysBlockHeaders`]
 #[tracing::instrument(level = "debug", skip_all, fields(block_hash = ?block.block_hash))]
 pub fn insert_block_header<T: DbTxMut>(tx: &T, block: &IrysBlockHeader) -> eyre::Result<()> {
-    if let Some(chunk) = &block.poa.chunk {
-        tx.put::<IrysPoAChunks>(block.block_hash, chunk.clone().into())?;
-    } else {
-        tracing::error!(block.hash = ?block.block_hash, target = "db::block_header", "poa chunk not present when writing the header");
-    };
+    // A version 2 capacity header has no chunk and no row. A data header
+    // still stores the chunk apart from the header body.
+    if block.poa_chunk_required() {
+        if let Some(chunk) = &block.poa.chunk {
+            tx.put::<IrysPoAChunks>(block.block_hash, chunk.clone().into())?;
+        } else {
+            tracing::error!(block.hash = ?block.block_hash, target = "db::block_header", "poa chunk not present when writing the header");
+        }
+    }
     let mut block_without_chunk = block.clone();
     block_without_chunk.poa.chunk = None;
-    tx.put::<IrysBlockHeaders>(block.block_hash, block_without_chunk.into())?;
+    tx.put::<IrysBlockHeaders>(
+        block.block_hash,
+        CompactIrysBlockHeader::for_key(block_without_chunk, block.block_hash)?,
+    )?;
     Ok(())
 }
 
@@ -163,10 +171,25 @@ pub fn block_header_by_hash<T: DbTx>(
 ) -> eyre::Result<Option<IrysBlockHeader>> {
     let mut block = tx
         .get::<IrysBlockHeaders>(*block_hash)?
-        .map(IrysBlockHeader::from);
+        .map(|row| row.into_value(*block_hash))
+        .transpose()?;
 
-    if include_chunk && let Some(ref mut b) = block {
+    if include_chunk
+        && let Some(ref mut b) = block
+        && b.poa_chunk_required()
+    {
         b.poa.chunk = tx.get::<IrysPoAChunks>(*block_hash)?.map(Into::into);
+        if b.poa.chunk.is_none() {
+            match b {
+                IrysBlockHeader::V1(_) => {}
+                IrysBlockHeader::V2(_) => {
+                    eyre::bail!(
+                        "poa chunk not present when reading the header {}",
+                        block_hash
+                    );
+                }
+            }
+        }
         if b.poa.chunk.is_none() && b.height != 0 {
             tracing::error!(block.hash = ?b.block_hash, height = b.height,  target = "db::block_header", "poa chunk not present when reading the header");
         }
@@ -190,7 +213,8 @@ pub fn canonical_block_height_by_hash<T: DbTx>(
 ) -> eyre::Result<Option<u64>> {
     let Some(hdr) = tx
         .get::<IrysBlockHeaders>(*block_hash)?
-        .map(IrysBlockHeader::from)
+        .map(|row| row.into_value(*block_hash))
+        .transpose()?
     else {
         return Ok(None);
     };
@@ -239,7 +263,10 @@ pub fn canonical_header_at_height<T: DbTx>(
 
 /// Inserts a [`DataTransactionHeader`] into [`IrysDataTxHeaders`]
 pub fn insert_tx_header<T: DbTxMut>(tx: &T, tx_header: &DataTransactionHeader) -> eyre::Result<()> {
-    Ok(tx.put::<IrysDataTxHeaders>(tx_header.id, tx_header.clone().into())?)
+    Ok(tx.put::<IrysDataTxHeaders>(
+        tx_header.id,
+        CompactTxHeader::for_key(tx_header.clone(), tx_header.id)?,
+    )?)
 }
 
 /// Gets a [`DataTransactionHeader`] by it's [`IrysTransactionId`]
@@ -249,7 +276,8 @@ pub fn tx_header_by_txid<T: DbTx>(
 ) -> eyre::Result<Option<DataTransactionHeader>> {
     if let Some(mut header) = tx
         .get::<IrysDataTxHeaders>(*txid)?
-        .map(DataTransactionHeader::from)
+        .map(|row| row.into_value(*txid))
+        .transpose()?
     {
         // Load metadata from separate table if it exists
         if let Some(metadata) = crate::get_data_tx_metadata(tx, txid)? {
@@ -540,7 +568,10 @@ pub fn insert_commitment_tx<T: DbTxMut>(
     tx: &T,
     commitment_tx: &CommitmentTransaction,
 ) -> eyre::Result<()> {
-    Ok(tx.put::<IrysCommitments>(commitment_tx.id(), commitment_tx.clone().into())?)
+    Ok(tx.put::<IrysCommitments>(
+        commitment_tx.id(),
+        CompactCommitment::for_key(commitment_tx.clone(), commitment_tx.id())?,
+    )?)
 }
 
 /// Gets a [`CommitmentTransaction`] by it's [`IrysTransactionId`]
@@ -550,7 +581,8 @@ pub fn commitment_tx_by_txid<T: DbTx>(
 ) -> eyre::Result<Option<CommitmentTransaction>> {
     Ok(tx
         .get::<IrysCommitments>(*txid)?
-        .map(CommitmentTransaction::from))
+        .map(|row| row.into_value(*txid))
+        .transpose()?)
 }
 
 /// Takes a [`DataTransactionHeader`] and caches its `data_commitment` and tx.id in a
@@ -2713,6 +2745,131 @@ mod tests {
             TxChunkOffset::from(0_u32),
             &missing_key
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn version_2_capacity_header_stores_no_poa_chunk_row() -> eyre::Result<()> {
+        use crate::tables::IrysPoAChunks;
+        use irys_types::{Base64, DataLedger, IrysBlockHeaderV1};
+        use reth_db::transaction::{DbTx as _, DbTxMut as _};
+
+        let path = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let open = || {
+            open_or_create_db(
+                path.path(),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing().unwrap(),
+            )
+            .unwrap()
+        };
+        let db = open();
+
+        let mut capacity = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        capacity.poa.chunk = None;
+        capacity.poa.tx_path = None;
+        capacity.poa.data_path = None;
+        capacity.poa.ledger_id = None;
+        capacity.block_hash = H256::repeat_byte(1);
+        capacity.height = 3;
+        db.update_eyre(|tx| insert_block_header(tx, &capacity))?;
+        assert!(
+            db.view_eyre(|tx| Ok(tx.get::<IrysPoAChunks>(capacity.block_hash)?))?
+                .is_none()
+        );
+        db.update_eyre(|tx| {
+            tx.put::<IrysPoAChunks>(capacity.block_hash, Base64(vec![9]).into())?;
+            Ok(())
+        })?;
+        let full = db
+            .view_eyre(|tx| block_header_by_hash(tx, &capacity.block_hash, true))?
+            .expect("header");
+        assert!(
+            full.poa.chunk.is_none(),
+            "a stale capacity row is not a chunk"
+        );
+        let stripped = db
+            .view_eyre(|tx| block_header_by_hash(tx, &capacity.block_hash, false))?
+            .expect("header");
+        assert!(stripped.poa.chunk.is_none());
+
+        let mut data = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        data.poa.ledger_id = Some(DataLedger::Publish.into());
+        data.poa.tx_path = Some(Base64(vec![1; 16]));
+        data.poa.data_path = Some(Base64(vec![2; 16]));
+        data.poa.chunk = Some(Base64(vec![7; 4]));
+        data.block_hash = H256::repeat_byte(2);
+        data.height = 4;
+        db.update_eyre(|tx| insert_block_header(tx, &data))?;
+        let with_chunk = db
+            .view_eyre(|tx| block_header_by_hash(tx, &data.block_hash, true))?
+            .expect("data header");
+        assert_eq!(with_chunk.poa.chunk, data.poa.chunk);
+        let without_chunk = db
+            .view_eyre(|tx| block_header_by_hash(tx, &data.block_hash, false))?
+            .expect("stripped data header");
+        assert!(without_chunk.poa.chunk.is_none());
+        assert!(
+            db.view_eyre(|tx| Ok(tx.get::<IrysPoAChunks>(data.block_hash)?))?
+                .is_some(),
+            "a stripped read leaves the data row"
+        );
+
+        let mut missing = data.clone();
+        missing.block_hash = H256::repeat_byte(3);
+        missing.poa.chunk = None;
+        missing.height = 5;
+        db.update_eyre(|tx| insert_block_header(tx, &missing))?;
+        assert!(
+            db.view_eyre(|tx| Ok(tx.get::<IrysPoAChunks>(missing.block_hash)?))?
+                .is_none()
+        );
+        let missing_read = db.view_eyre(|tx| block_header_by_hash(tx, &missing.block_hash, true));
+        assert!(
+            missing_read.is_err(),
+            "a full version 2 data read needs the chunk row, got {missing_read:?}"
+        );
+        let missing_stripped = db
+            .view_eyre(|tx| block_header_by_hash(tx, &missing.block_hash, false))?
+            .expect("stripped data header");
+        assert!(missing_stripped.poa.chunk.is_none());
+
+        let mut v1 = IrysBlockHeader::new_mock_header();
+        let v1_chunk = v1.poa.chunk.clone();
+        v1.block_hash = H256::repeat_byte(4);
+        v1.height = 6;
+        assert!(v1_chunk.is_some());
+        db.update_eyre(|tx| insert_block_header(tx, &v1))?;
+        let v1_read = db
+            .view_eyre(|tx| block_header_by_hash(tx, &v1.block_hash, true))?
+            .expect("version 1 header");
+        assert_eq!(v1_read.poa.chunk, v1_chunk);
+        let mut v1_missing = IrysBlockHeader::new_mock_header();
+        v1_missing.poa.chunk = None;
+        v1_missing.block_hash = H256::repeat_byte(5);
+        v1_missing.height = 7;
+        db.update_eyre(|tx| insert_block_header(tx, &v1_missing))?;
+        let v1_missing_read = db
+            .view_eyre(|tx| block_header_by_hash(tx, &v1_missing.block_hash, true))?
+            .expect("version 1 still returns a header when the chunk row is absent");
+        assert!(v1_missing_read.poa.chunk.is_none());
+
+        drop(db);
+        let db = open();
+        let reloaded = db
+            .view_eyre(|tx| block_header_by_hash(tx, &capacity.block_hash, true))?
+            .expect("reloaded capacity header");
+        assert!(reloaded.poa.chunk.is_none());
+        let v1_reloaded = db
+            .view_eyre(|tx| block_header_by_hash(tx, &v1.block_hash, true))?
+            .expect("reloaded version 1 header");
+        assert_eq!(v1_reloaded.poa.chunk, v1_chunk);
+        let missing_reloaded =
+            db.view_eyre(|tx| block_header_by_hash(tx, &missing.block_hash, true));
+        assert!(
+            missing_reloaded.is_err(),
+            "a restart keeps the full data read in error, got {missing_reloaded:?}"
+        );
         Ok(())
     }
 

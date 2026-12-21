@@ -137,13 +137,23 @@ impl TaggedHashDomain {
         self.name
     }
 
-    fn digest(&self, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
+    /// Return the tagged hash of the concatenated parts.
+    pub fn digest(&self, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
+        self.digest_chunks(parts.iter().copied())
+    }
+
+    /// Return the tagged hash of `chunks` in order, without collecting them.
+    pub fn digest_chunks<I, B>(&self, chunks: I) -> [u8; HASH_SIZE]
+    where
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
         let mut hasher = self
             .midstate
             .get_or_init(|| tagged_midstate(self.name))
             .clone();
-        for part in parts {
-            hasher.update(part);
+        for chunk in chunks {
+            hasher.update(chunk.as_ref());
         }
         hasher.finalize().into()
     }

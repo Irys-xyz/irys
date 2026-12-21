@@ -115,6 +115,7 @@ async fn heavy_test_vdf_progress_check_fails_stalled_peer() -> eyre::Result<()> 
                 block_hash: parent_hash,
                 ..Default::default()
             },
+            irys_types::ConsensusConfig::testing().chain_id,
         )?);
 
         // Pull cloned snapshots from the parent's parent (height 2 in
@@ -440,6 +441,7 @@ async fn heavy_test_vdf_wait_is_cancelled_when_block_leaves_tree() -> eyre::Resu
                 block_hash: parent_hash,
                 ..Default::default()
             },
+            irys_types::ConsensusConfig::testing().chain_id,
         )?);
         let (grandparent_commitment, grandparent_epoch, grandparent_ema, grandparent_header) = {
             let tree = peer.node_ctx.block_tree_guard.read();

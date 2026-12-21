@@ -440,7 +440,11 @@ async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
         .sign_block_header(&mut forged_header)?;
     let mut forged_body = honest_block.to_block_body();
     forged_body.block_hash = forged_header.block_hash;
-    let block = Arc::new(SealedBlock::new(forged_header, forged_body)?);
+    let block = Arc::new(SealedBlock::new(
+        forged_header,
+        forged_body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?);
     let event_receiver = node
         .node_ctx
         .service_senders
@@ -563,7 +567,11 @@ async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
         .sign_block_header(&mut forged_header)?;
     let mut forged_body = honest_block.to_block_body();
     forged_body.block_hash = forged_header.block_hash;
-    let forged_block = Arc::new(SealedBlock::new(forged_header, forged_body)?);
+    let forged_block = Arc::new(SealedBlock::new(
+        forged_header,
+        forged_body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?);
 
     let outcome =
         crate::validation::send_block_and_read_state(&peer.node_ctx, forged_block, false).await?;
@@ -738,7 +746,11 @@ async fn block_without_a_required_assignee_proof_is_rejected() -> eyre::Result<(
         .sign_block_header(&mut forged_header)?;
     let mut forged_body = honest_block.to_block_body();
     forged_body.block_hash = forged_header.block_hash;
-    let block = Arc::new(SealedBlock::new(forged_header, forged_body)?);
+    let block = Arc::new(SealedBlock::new(
+        forged_header,
+        forged_body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?);
     let event_receiver = node
         .node_ctx
         .service_senders

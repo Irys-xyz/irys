@@ -51,12 +51,13 @@ tree with their data paths.
 The node does not use a fork switch for this change, for the same reason as
 the leaf format: no existing block includes a data transaction. The node
 ignores an unknown `prefixHash` field in a JSON data transaction header. These
-formats change in place. The current `DatabaseVersion` is V7. A V6 database
+formats change in place. The current `DatabaseVersion` is V8. A V6 database
 that contains data transactions is not supported and must be wiped. A V6
-database with no data transaction is stamped V7. The header bytes are not
-rewritten. The cache data tables and the ingress tables are cleared in the
-same transaction as the V7 cache stamp, because rows keyed by the old data
-commitment are not valid under V7.
+database with no data transaction is stamped V7, then V8. The header bytes are not rewritten. A cache below V7 clears its data, its
+ingress rows, and its sweep cursor in the transaction that writes V8. Those
+rows use the old key. A valid V7 cache keeps its data-cache tables, while
+clearing `IngressProofs` and its sweep cursor before writing V8.
+V8 reads the previous row layout and writes tagged rows.
 
 ## Tree and root
 
@@ -187,7 +188,7 @@ the data-tree spec and does not import the implementation.
 ## Transaction receipt
 
 A `TxReceipt` proves that one data transaction is in one data ledger of one
-block. It has two verification paths:
+block. It has three verification paths:
 
 - The header path uses the receipt, a signed block header, and the previous
   ledger total from a trusted chain index. The caller must trust that the block
@@ -195,36 +196,28 @@ block. It has two verification paths:
 - The anchor path uses the receipt and the current and previous ledger values
   from a block index that the caller trusts, such as its own synced node. The
   receipt must not supply any anchor value.
+- The header-opening path uses the receipt, a `ReceiptHeaderOpening`, a block
+  hash that the caller trusts, and the previous ledger total from the caller.
+  This path is for a version 2 block. It uses no signature and no full header.
+  A missing predecessor ledger entry has cumulative total 0.
 
-Neither path needs a transaction header or checks a transaction signature.
+The header path, the anchor path, and the header-opening path require the
+transaction id the caller requested. The header path and the header-opening
+path also require the ledger the caller requested. The header-opening path
+checks those two values before the block hash. A mismatch does not verify.
+The anchor fixes the ledger, so that path takes only the requested
+transaction id.
 
-Both paths take a geometry. The caller takes it from the consensus config of a
+No path needs a transaction header or checks a transaction signature.
+
+Each path takes a geometry. The caller takes it from the consensus config of a
 chain that the caller trusts. The receipt has no geometry field. The node that
 served the receipt is not a source for the geometry.
 
-The block signature covers the RLP signing preimage of the header. The header
-version selects this preimage. A version 1 preimage contains `PoaData.chunk`
-and `chunk_hash`. A version 2 preimage does not contain `PoaData.chunk`. It
-contains `chunk_hash`, which is `SHA-256(poa.chunk)`, and `solution_hash`, which
-also commits to the full chunk. Block validation must check that the chunk has
-the signed `chunk_hash` before it uses the chunk.
-
-Fission activates this change on each branch. The activation block E uses
-version 1. Each child of E and each later block uses version 2. Validation gets
-this state from the parent block's epoch snapshot. Block production uses the
-same state.
-
-Version 2 removes 256 KiB from the signing preimage. The block hash is
-`keccak(signature)`. A receipt for a version 2 header does not need the PoA
-chunk. It can use a header with `poa.chunk = None`. A receipt for a version 1
-header needs the signed PoA chunk.
-
-Version 2 is also a step toward pruning historical PoA chunks. With version 1,
-a node that deletes the PoA chunk of a block cannot check that block's
-signature or rebuild its hash, so it cannot verify or serve that header. With
-version 2, the header stays verifiable without the chunk, and a chunk that is
-fetched again later is checked against the signed `chunk_hash`. Version 1
-blocks still need their chunks.
+For header version activation, signing, and why a version 1 header requires
+its signed PoA chunk while a version 2 header stays verifiable with
+`poa.chunk = None`, see
+[Version 2 block header commitment](05-header-commitment.md).
 
 The receipt has these fields:
 
@@ -255,42 +248,85 @@ The header verifier does these steps in this order:
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
    length from the signed header.
-3. Subtract the trusted previous ledger total from the current header's signed
-   ledger `total_chunks` with checked subtraction. The result is the trusted
-   block total. A current total below the previous total is
-   `TotalChunksUnderflow`.
-4. Open `txPath` with the trusted root, position, and count, and with the entry
-   rebuilt from the receipt fields and the trusted geometry's chunk size.
-   The opened range is `[start, end)`. Reject an `end` above the trusted
-   block total (`PastLedgerTotal`). When this leaf is the last leaf, also
-   require `end` to equal that total (`LastLeafTotalMismatch`). The block
-   chunk range is the opened range. It does not come from a receipt field.
+3. Open `txPath` with the trusted root, position, and count, and with the entry
+   rebuilt from the receipt fields and the trusted geometry's chunk size. The
+   opened range is `[start, end)`. A malformed path is reported before the
+   subtraction in the next step. The block chunk range is the opened range.
+   It does not come from a receipt field.
+4. Subtract the trusted previous ledger total from the current header's signed
+   ledger `total_chunks` with checked subtraction. A missing predecessor ledger
+   entry has cumulative total 0. The result is the trusted block total. A
+   current total below the previous total is `TotalChunksUnderflow`. Reject an
+   `end` above the trusted block total (`PastLedgerTotal`). When this leaf is
+   the last leaf, also require `end` to equal that total
+   (`LastLeafTotalMismatch`).
 5. Add the trusted previous ledger total to the range start. The result is the
    absolute ledger chunk offset.
 
 The anchor verifier takes the transaction id the caller requested and a
 `TxRootAnchor` with `block_hash`, `ledger_id`, `tx_root`, `total_chunks`, and
 `previous_total_chunks`. Every anchor field must come from the caller's trusted
-block index. It first requires `txId` to equal the requested transaction id.
-The anchor fixes the ledger. It then checks that the block hash and ledger ID
-match the receipt. It then runs steps 3 to 5 with the anchor root and totals
-and with the receipt's `leafIndex` and `leafCount`.
-It requires `leafIndex < leafCount`; both values are in the `u32` range.
+block index. A missing predecessor ledger entry has cumulative total 0. It
+first requires `txId` to equal the requested transaction id. The anchor fixes
+the ledger. It then checks that the block hash and ledger ID match the receipt.
+It requires `leafIndex < leafCount`. Both values come from the receipt. Both
+are in the `u32` range. It opens `txPath` with the anchor root, the receipt
+position and count, the receipt fields, and the trusted geometry's chunk size.
+A malformed path is reported before the subtraction. It subtracts
+`previous_total_chunks` from `total_chunks` with checked subtraction. The
+result is the trusted block total. It rejects an opened `end` above that
+total. When this leaf is the last leaf, it also requires `end` to equal that
+total. It adds `previous_total_chunks` to the range start. The result is the
+absolute ledger chunk offset.
 
-The receipt position and count are safe hints. The count root binds
-`leafCount`, so another count cannot verify against the trusted `tx_root`.
-`leafIndex` selects the opened leaf. Another index either makes the path fail
-or opens another transaction entry. That entry cannot equal this receipt's
-entry because the entry binds `txId`. The anchor path stays sound without a
-uniqueness rule: a second leaf for the same transaction would contain the same
-true entry. Consensus block admission also ensures that one transaction ID
-appears at most once in one ledger. `SealedBlock::order_transactions` in
-`crates/types/src/block.rs` inserts every transaction ID into `seen_in_ledger`
-and rejects a repeated ID. This rule gives each transaction a unique position
-and makes both verification paths return the same result.
+The header-opening verifier takes the transaction id the caller requested, the
+ledger the caller requested, the receipt, a `ReceiptHeaderOpening` (defined in
+[Receipt header opening](05-header-commitment.md#receipt-header-opening)), the
+trusted block hash, the previous ledger total from the caller, and the
+configured geometry of the chain. The ledger count (`other_data_ledger_hashes.len() + 1`)
+cannot exceed the protocol's data-ledger count, and `ledger_position` must be
+within that count. The verifier does these steps:
+
+0. Require `receipt.txId` to equal the requested transaction id. Require
+   `receipt.ledgerId` to equal the requested ledger. These two checks come
+   before the block hash.
+1. Require `receipt.blockHash` to equal the trusted block hash.
+2. Rebuild the data-ledger leaf from the receipt's `ledgerId` and the opening's
+   `tx_root`, `total_chunks`, and `ledger_detail_hash`. Insert the leaf at
+   `ledger_position`. Hash that data-ledger list with `chain`, `detail`, and
+   `system_ledgers` to rebuild the block hash. Require it to equal the trusted
+   block hash.
+3. Open `txPath` against `tx_root` with the receipt fields and the trusted
+   geometry's chunk size. The opened range is `[start, end)`. A malformed
+   path is reported before the subtraction.
+4. Subtract the caller-supplied previous total from `total_chunks` with
+   checked subtraction. A missing predecessor ledger entry has cumulative
+   total 0. The result is the trusted block total. Reject an `end` above that
+   total. When this leaf is the last leaf, also require `end` to equal that
+   total. The absolute ledger chunk offset is the previous total plus `start`,
+   with checked addition.
+
+The opening verifier checks no signature. It uses no keccak and no full
+header. The caller supplies the previous total. A version 1 block hash is the
+hash of a signature, so a version 1 header has no opening.
+
+On the anchor path and the opening path, the receipt position and count are
+safe hints. The count root binds `leafCount`, so another count cannot verify
+against the trusted `tx_root`. `leafIndex` selects the opened leaf. Another
+index either makes the path fail or opens another transaction entry. That
+entry cannot equal this receipt's entry because the entry binds `txId`. The
+anchor path stays sound without a uniqueness rule: a second leaf for the same
+transaction would contain the same true entry. Consensus block admission also
+ensures that one transaction ID appears at most once in one ledger.
+`SealedBlock::order_transactions` in `crates/types/src/block.rs` inserts every
+transaction ID into `seen_in_ledger` and rejects a repeated ID. This rule gives
+each transaction a unique position and makes every verification path return
+the same result.
 
 The result contains all bound transaction-entry fields, the proved block chunk
-range, and the absolute ledger chunk offset.
+range, and the absolute ledger chunk offset `S` of the first chunk. The
+transaction owns an absolute ledger offset `X` when `S <= X < S + W`. `W` is the
+width of the block chunk range.
 
 The node builds `txPath` again from the transaction headers in the selected
 block ledger and encodes only the requested leaf's path. It checks the new root

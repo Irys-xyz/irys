@@ -6,11 +6,11 @@ use irys_chain::IrysNodeCtx;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, H256, IrysBlockHeader, NodeConfig, TxReceipt, TxReceiptError, TxReceiptStatus,
-    TxRootAnchor,
+    DataLedger, H256, IrysBlockHeader, NodeConfig, ReceiptHeaderOpening, TxReceipt, TxReceiptError,
+    TxReceiptStatus, TxRootAnchor,
     data_tree::{Geometry, NotedVerifyError},
     irys::IrysSigner,
-    verify_tx_receipt, verify_tx_receipt_against_anchor,
+    verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_opening,
 };
 use std::time::Duration;
 
@@ -161,6 +161,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         peer.wait_for_block_in_index(h, false, WAIT_SECONDS).await?;
     }
 
+    let chain_id = peer.node_ctx.config.consensus.chain_id;
     let testing_chunks = tx.header.data_size.div_ceil(g.chunk_size());
     let mainnet_chunks = tx.header.data_size.div_ceil(Geometry::MAINNET.chunk_size());
     let (mut paths, mut roots) = (Vec::new(), Vec::new());
@@ -173,9 +174,24 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
             .irys;
         let anchor = anchor_from_block_index(&peer, &header, ledger)?;
         let prev = anchor.previous_total_chunks;
-        let v = verify_tx_receipt(tx.header.id, ledger, &receipt, &header, prev, &g)?;
+        let v = verify_tx_receipt(tx.header.id, ledger, &receipt, &header, prev, chain_id, &g)?;
         assert_eq!(
             verify_tx_receipt_against_anchor(tx.header.id, &receipt, &anchor, &g)?,
+            v
+        );
+        // Testing fission is active at timestamp 0, so a mined block is version 2.
+        assert!(matches!(header, IrysBlockHeader::V2(_)));
+        let opening = ReceiptHeaderOpening::from_header(&header, ledger, chain_id)?;
+        assert_eq!(
+            verify_tx_receipt_with_header_opening(
+                receipt.tx_id,
+                ledger,
+                &receipt,
+                &opening,
+                anchor.block_hash,
+                prev,
+                &g,
+            )?,
             v
         );
         assert_eq!(v.data_root(), tx.header.data_root);
@@ -194,6 +210,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
                 &receipt,
                 &header,
                 prev,
+                chain_id,
                 &Geometry::MAINNET,
             )
         } else {
@@ -269,9 +286,18 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
         .view_eyre(|tx| irys_database::tx_header_by_txid(tx, &tx1.header.id))?;
     eyre::ensure!(stored.is_none(), "tx header in DB before migration");
 
+    let chain_id = node.node_ctx.config.consensus.chain_id;
     let r1 = fetch_receipt(&client, &node, tx1.header.id, DataLedger::Submit).await?;
     let prev1 = previous_ledger_total(&node, &b1, DataLedger::Submit)?;
-    let v1 = verify_tx_receipt(tx1.header.id, DataLedger::Submit, &r1, &b1, prev1, &g)?;
+    let v1 = verify_tx_receipt(
+        tx1.header.id,
+        DataLedger::Submit,
+        &r1,
+        &b1,
+        prev1,
+        chain_id,
+        &g,
+    )?;
     let e1 = b1
         .data_ledgers
         .iter()
@@ -304,7 +330,15 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
 
     let pending2 = fetch_receipt(&client, &node, tx2.header.id, DataLedger::Submit).await?;
     assert_eq!(pending2.status, TxReceiptStatus::Pending);
-    let v2 = verify_tx_receipt(tx2.header.id, DataLedger::Submit, &pending2, &b2, prev2, &g)?;
+    let v2 = verify_tx_receipt(
+        tx2.header.id,
+        DataLedger::Submit,
+        &pending2,
+        &b2,
+        prev2,
+        chain_id,
+        &g,
+    )?;
     let p2 = pending2.tx_path.as_ref();
     eyre::ensure!(
         p2.len() >= 40 && p2.len().is_multiple_of(40),
@@ -337,7 +371,15 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
         (final2.block_hash, &final2.tx_path),
         (pending2.block_hash, &pending2.tx_path)
     );
-    verify_tx_receipt(tx2.header.id, DataLedger::Submit, &final2, &b2, prev2, &g)?;
+    verify_tx_receipt(
+        tx2.header.id,
+        DataLedger::Submit,
+        &final2,
+        &b2,
+        prev2,
+        chain_id,
+        &g,
+    )?;
 
     node.stop().await;
     Ok(())

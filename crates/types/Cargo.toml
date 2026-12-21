@@ -86,6 +86,7 @@ workspace-hack.workspace = true
 irys-testing-utils.workspace = true
 irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
 rstest.workspace = true
+static_assertions.workspace = true
 pretty_assertions.workspace = true
 assert_matches.workspace = true
 

@@ -50,6 +50,38 @@ const FAILED_HEADER_FETCH_CAPACITY: u64 = 10_000;
 /// Header fetches for pushed bodies above this number wait for a permit.
 const MAX_CONCURRENT_HEADER_FETCHES: usize = 16;
 
+/// Unknown and repeated data ledger ids are rejected before a body pull.
+/// The check reads ledger ids only. Transaction id lists stay in the header.
+fn data_ledger_ids_are_known(header: &IrysBlockHeader) -> eyre::Result<()> {
+    let known = irys_types::DataLedger::ALL.len();
+    if header.data_ledgers.len() > known {
+        eyre::bail!(
+            "Malformed block {:?}: {} data ledgers",
+            header.block_hash,
+            header.data_ledgers.len(),
+        );
+    }
+    let mut seen = Vec::with_capacity(known);
+    for ledger in &header.data_ledgers {
+        let id = irys_types::DataLedger::try_from(ledger.ledger_id).map_err(|_| {
+            eyre::eyre!(
+                "Malformed block {:?}: unknown data ledger id {}",
+                header.block_hash,
+                ledger.ledger_id
+            )
+        })?;
+        if seen.contains(&ledger.ledger_id) {
+            eyre::bail!(
+                "Malformed block {:?}: duplicate {:?} data ledger",
+                header.block_hash,
+                id,
+            );
+        }
+        seen.push(ledger.ledger_id);
+    }
+    Ok(())
+}
+
 /// The chunk an announcement names: its commitment and chunk index.
 fn announced_chunk_key(
     claim: &crate::wire_types::ChunkAnnouncement,
@@ -870,7 +902,7 @@ where
             "Pulled block {} from peer {}, sending for processing",
             block_hash, source_peer_id
         );
-        self.handle_block_header(
+        self.continue_authenticated_block_header(
             source_peer_id,
             peer_info.mining_address,
             irys_block,
@@ -893,8 +925,7 @@ where
             .await;
         let (source_peer_id, peer_info, irys_block) =
             self.resolve_pulled_header("pull_block_header_from_peer", block_hash, pull)?;
-
-        self.handle_block_header(
+        self.continue_authenticated_block_header(
             source_peer_id,
             peer_info.mining_address,
             irys_block,
@@ -954,76 +985,6 @@ where
         false
     }
 
-    /// Validates a block header's signature and canonical fields (and optionally
-    /// data ledger IDs), penalizing the sender on failure.
-    fn validate_incoming_block_header(
-        &self,
-        source_peer_id: &IrysPeerId,
-        header: &IrysBlockHeader,
-        check_data_ledgers: bool,
-    ) -> GossipResult<()> {
-        // Version 2 signs commitments to the PoA chunk through `chunk_hash` and
-        // `solution_hash`. Bind the supplied chunk to `chunk_hash` before caching.
-        // Structural checks (`block_header_fields_are_canonical`) and full validation still apply.
-        if !header.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size) {
-            warn!(
-                "Node: {}: Block {} from {} has an invalid signature or PoA chunk",
-                self.gossip_client.mining_address, header.block_hash, source_peer_id
-            );
-
-            debug!(
-                target = "invalid_block_header_json",
-                "Invalid block: {:#}",
-                &serde_json::to_string(header).unwrap_or_else(|e| format!(
-                    // fallback to debug printing the header
-                    "error serializing block header: {}\n{:#}",
-                    e, header
-                ))
-            );
-
-            self.peer_list.decrease_peer_score_by_peer_id(
-                source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block signature or PoA chunk".into()),
-            );
-
-            return Err(GossipError::InvalidData(
-                InvalidDataError::InvalidBlockSignature,
-            ));
-        }
-
-        if let Err(error) = block_header_fields_are_canonical(header) {
-            warn!(
-                "Node: {}: Block {} from {} has non-canonical header fields: {}",
-                self.gossip_client.mining_address, header.block_hash, source_peer_id, error
-            );
-            self.peer_list.decrease_peer_score_by_peer_id(
-                source_peer_id,
-                ScoreDecreaseReason::BogusData("Non-canonical block header fields".into()),
-            );
-            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
-                error.to_string(),
-            )));
-        }
-
-        // The body pull reads the header's data ledgers, so a header with an
-        // unknown or repeated ledger id is rejected before any pull starts.
-        if check_data_ledgers && let Err(err) = header.get_data_ledger_tx_ids() {
-            warn!(
-                "Node: {}: Block {} has invalid data ledgers: {}",
-                self.gossip_client.mining_address, header.block_hash, err
-            );
-            self.peer_list.decrease_peer_score_by_peer_id(
-                source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block data ledgers".into()),
-            );
-            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
-                err.to_string(),
-            )));
-        }
-
-        Ok(())
-    }
-
     /// Dedup against a block the pool has already seen. Also re-emits
     /// `AttemptReprocessingBlock` for a parked block whose cooldown has elapsed.
     /// `skip_seen_block` does not swallow a parked entry, so a re-gossip or a
@@ -1056,8 +1017,46 @@ where
         block_header: Arc<IrysBlockHeader>,
         data_source_ip: SocketAddr,
     ) -> GossipResult<()> {
+        self.continue_block_header(
+            source_peer_id,
+            source_miner_address,
+            block_header,
+            data_source_ip,
+            true,
+        )
+        .await
+    }
+
+    /// A sync pull already authenticated this header (canonical fields,
+    /// admission bounds, and signature via `ensure_authentic_block_header`).
+    /// Sync range, dedup, and ledger ids still run here.
+    async fn continue_authenticated_block_header(
+        &self,
+        source_peer_id: IrysPeerId,
+        source_miner_address: IrysAddress,
+        block_header: Arc<IrysBlockHeader>,
+        data_source_ip: SocketAddr,
+    ) -> GossipResult<()> {
+        self.continue_block_header(
+            source_peer_id,
+            source_miner_address,
+            block_header,
+            data_source_ip,
+            false,
+        )
+        .await
+    }
+
+    async fn continue_block_header(
+        &self,
+        source_peer_id: IrysPeerId,
+        source_miner_address: IrysAddress,
+        block_header: Arc<IrysBlockHeader>,
+        data_source_ip: SocketAddr,
+        check_signature: bool,
+    ) -> GossipResult<()> {
         let block_hash = block_header.block_hash;
-        if block_header.poa.chunk.is_none() {
+        if block_header.poa.chunk.is_none() && block_header.poa_chunk_required() {
             error!("received a block without a POA chunk");
         }
         debug!(
@@ -1080,7 +1079,93 @@ where
             return Ok(());
         }
 
-        self.validate_incoming_block_header(&source_peer_id, &block_header, true)?;
+        // Canonical fields and the data-ledger shape are known from the parsed
+        // header. Check them before the commitment hash and the signature
+        // recovery. Full validation still applies after this handler accepts
+        // the header. Sync pulls already ran this via
+        // `GossipClient::ensure_authentic_block_header`.
+        if check_signature && let Err(error) = block_header_fields_are_canonical(&block_header) {
+            warn!(
+                "Node: {}: Block {} has non-canonical header fields: {}",
+                self.gossip_client.mining_address, block_header.block_hash, error
+            );
+            self.peer_list.decrease_peer_score_by_peer_id(
+                &source_peer_id,
+                ScoreDecreaseReason::BogusData("Non-canonical block header fields".into()),
+            );
+            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
+                error.to_string(),
+            )));
+        }
+
+        // The body pull reads the header's data ledgers, so a header with an
+        // unknown or repeated ledger id is rejected before any pull starts.
+        // Ledger ids are read by reference. Transaction id lists are not copied
+        // before the version 2 admission bounds.
+        if let Err(err) = data_ledger_ids_are_known(&block_header) {
+            warn!(
+                "Node: {}: Block {} has invalid data ledgers: {}",
+                self.gossip_client.mining_address, block_header.block_hash, err
+            );
+            self.peer_list.decrease_peer_score_by_peer_id(
+                &source_peer_id,
+                ScoreDecreaseReason::BogusData("Invalid block data ledgers".into()),
+            );
+            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
+                err.to_string(),
+            )));
+        }
+
+        // Admission bounds are the same limits full validation enforces. A
+        // failure here is not an invalid signature. Sync pulls already ran
+        // this via `GossipClient::ensure_authentic_block_header`.
+        if check_signature
+            && let Err(error) = block_header.check_v2_admission_bounds(&self.config.consensus)
+        {
+            warn!(
+                "Node: {}: Block {} is outside a version 2 admission bound: {}",
+                self.gossip_client.mining_address, block_header.block_hash, error
+            );
+            self.peer_list.decrease_peer_score_by_peer_id(
+                &source_peer_id,
+                ScoreDecreaseReason::BogusData(
+                    "Version 2 header outside an admission bound".into(),
+                ),
+            );
+            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
+                error.to_string(),
+            )));
+        }
+
+        // Version 2 signs commitments to the PoA chunk through `chunk_hash` and
+        // `solution_hash`. This check binds the supplied chunk to `chunk_hash`.
+        // A sync pull already ran it on the reply.
+        if check_signature && !block_header.is_signature_and_poa_chunk_valid(&self.config.consensus)
+        {
+            warn!(
+                "Node: {}: Block {} has an invalid signature or PoA chunk",
+                self.gossip_client.mining_address, block_header.block_hash
+            );
+
+            debug!(
+                target = "invalid_block_header_json",
+                "Invalid block: {:#}",
+                &serde_json::to_string(&block_header).unwrap_or_else(|e| format!(
+                    // fallback to debug printing the header
+                    "error serializing block header: {}\n{:#}",
+                    e, block_header
+                ))
+            );
+
+            self.peer_list.decrease_peer_score_by_peer_id(
+                &source_peer_id,
+                ScoreDecreaseReason::BogusData("Invalid block signature or PoA chunk".into()),
+            );
+
+            return Err(GossipError::InvalidData(
+                InvalidDataError::InvalidBlockSignature,
+            ));
+        }
 
         // Record block in cache
         self.cache
@@ -1186,17 +1271,21 @@ where
             data_source_ip.ip(),
         );
 
-        let sealed_block =
-            SealedBlock::new(Arc::clone(&block_header), block_body).map_err(|e| {
-                self.peer_list.decrease_peer_score_by_peer_id(
-                    &source_peer_id,
-                    ScoreDecreaseReason::BogusData(format!("{e:?}")),
-                );
-                GossipError::Internal(InternalGossipError::Unknown(format!(
-                    "Failed to create SealedBlock: {:?}",
-                    e
-                )))
-            })?;
+        let sealed_block = SealedBlock::new(
+            Arc::clone(&block_header),
+            block_body,
+            self.config.consensus.chain_id,
+        )
+        .map_err(|e| {
+            self.peer_list.decrease_peer_score_by_peer_id(
+                &source_peer_id,
+                ScoreDecreaseReason::BogusData(format!("{e:?}")),
+            );
+            GossipError::Internal(InternalGossipError::Unknown(format!(
+                "Failed to create SealedBlock: {:?}",
+                e
+            )))
+        })?;
 
         // Record block in cache only after header/body validation succeeds,
         // so invalid bodies don't poison the duplicate gate.
@@ -1453,7 +1542,7 @@ where
             GossipDataRequestV2::BlockHeader(block_hash) => {
                 let maybe_block = self.block_pool.get_block_header(block_hash).await?;
                 if let Some(block) = &maybe_block
-                    && !block.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size)
+                    && !block.is_signature_and_poa_chunk_valid(&self.config.consensus)
                 {
                     error!(
                         block.hash = ?block.block_hash,
@@ -1604,7 +1693,10 @@ where
                 .is_a_trusted_peer(source_miner_address, data_source_ip)
     }
 
-    /// Fetches a block header from the network with retries, validating its authenticity each time.
+    /// Fetches a block header from the network with retries.
+    ///
+    /// The client already rejects a header whose signature or PoA chunk does not
+    /// check. This function checks the canonical fields of a header the client accepted.
     async fn fetch_header_with_retries(
         &self,
         block_hash: BlockHash,
@@ -1619,10 +1711,28 @@ where
                 .await
             {
                 Ok((source_peer_id, header)) => {
-                    if let Err(error) =
-                        self.validate_incoming_block_header(&source_peer_id, &header, false)
-                    {
-                        failed_attempts.push((Some(source_peer_id), error));
+                    if let Err(error) = block_header_fields_are_canonical(&header) {
+                        warn!(
+                            "Node: {}: Block {} fetched from {} has non-canonical header fields: {} (attempt {}/{})",
+                            self.gossip_client.mining_address,
+                            header.block_hash,
+                            source_peer_id,
+                            error,
+                            attempt,
+                            HEADER_AND_BODY_RETRIES
+                        );
+                        self.peer_list.decrease_peer_score_by_peer_id(
+                            &source_peer_id,
+                            ScoreDecreaseReason::BogusData(
+                                "Non-canonical block header fields".into(),
+                            ),
+                        );
+                        failed_attempts.push((
+                            Some(source_peer_id),
+                            GossipError::InvalidData(InvalidDataError::InvalidBlock(
+                                error.to_string(),
+                            )),
+                        ));
                         continue;
                     }
                     fetched_header = Some(header);
@@ -1882,9 +1992,9 @@ mod tests {
     use irys_types::ingress::{IngressProof, IngressProofV2};
     use irys_types::v2::GossipDataV2;
     use irys_types::{
-        Base64, BlockBody, Config, DataRoot, H256, IrysAddress, IrysBlockHeader, IrysPeerId,
-        IrysSignature, NodeConfig, PeerAddress, PeerNetworkError, PeerScore, SealedBlock,
-        Signature, TxChunkOffset, hash_sha256,
+        Base64, BlockBody, Config, DataRoot, H256, H256List, IrysAddress, IrysBlockHeader,
+        IrysPeerId, IrysSignature, NodeConfig, PeerAddress, PeerNetworkError, PeerScore,
+        SealedBlock, Signature, TxChunkOffset, hash_sha256,
     };
     use irys_utils::circuit_breaker::CircuitBreakerConfig;
     use reth::primitives::proofs::calculate_ommers_root;
@@ -2083,6 +2193,7 @@ mod tests {
                     block_hash: h.block_hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .unwrap(),
         )
@@ -2345,9 +2456,8 @@ mod tests {
         let mut invalid = honest.clone();
         invalid.poa.chunk = mutate_chunk.then(|| Base64(vec![0x5A; 32]));
         assert!(
-            invalid.is_signature_valid()
-                && !invalid
-                    .is_signature_and_poa_chunk_valid(env.handler.config.consensus.chunk_size)
+            invalid.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id)
+                && !invalid.is_signature_and_poa_chunk_valid(&env.handler.config.consensus)
         );
 
         let (addr, pulls) = counting_pull_server(|_| GossipResponse::Accepted(None));
@@ -2442,7 +2552,7 @@ mod tests {
         honest.test_sign();
         let mut twin = honest.clone();
         twin.poa.ledger_id = None;
-        assert!(twin.is_signature_valid());
+        assert!(twin.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id));
         assert!(matches!(
             env.send_header(0x61, Arc::new(twin), addr).await,
             Err(GossipError::InvalidData(_))
@@ -2467,8 +2577,8 @@ mod tests {
         v1.test_sign();
         assert!(matches!(v1, IrysBlockHeader::V1(_)));
         assert_eq!(
-            v1.is_signature_and_poa_chunk_valid(env.handler.config.consensus.chunk_size),
-            v1.is_signature_valid()
+            v1.is_signature_and_poa_chunk_valid(&env.handler.config.consensus),
+            v1.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id)
         );
         let _ = env.send_header(0x61, Arc::new(v1), addr).await;
         assert!(pulls.load(Ordering::SeqCst) > after_twin);
@@ -2510,10 +2620,10 @@ mod tests {
             Duration::from_secs(5),
             u.gossip_client.mining_address,
             u.gossip_client.peer_id,
+            &irys_types::ConsensusConfig::testing(),
             CircuitBreakerConfig::p2p_defaults(),
             tokio::runtime::Handle::current(),
             irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-            irys_types::ConsensusConfig::CHUNK_SIZE,
         );
         let h2 = orphan_header();
         let served2 = Arc::clone(&h2);
@@ -3129,5 +3239,616 @@ mod tests {
                 .seen_ingress_proof_from_any_peer(&proof_id)
                 .unwrap()
         );
+    }
+
+    fn test_handler() -> (TempDir, PeerList, Arc<TestHandler>) {
+        let env = TestEnv::new();
+        (env._dir, env.peer_list, env.handler)
+    }
+
+    fn signed_v2_capacity_header() -> IrysBlockHeader {
+        let header = irys_testing_utils::new_mock_signed_header();
+        let mut header = match header {
+            IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+            IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
+        };
+        header.height = 1;
+        header.previous_block_hash = H256::random();
+        header.vdf_limiter_info.global_step_number = 1;
+        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        header.poa.ledger_id = None;
+        header.poa.tx_path = None;
+        header.poa.data_path = None;
+        header.poa.chunk = None;
+        header.test_sign();
+        header
+    }
+
+    #[tokio::test]
+    async fn v2_capacity_header_without_a_chunk_reaches_the_body_pull() {
+        let (_dir, peer_list, handler) = test_handler();
+        let header = signed_v2_capacity_header();
+        assert!(header.poa.chunk.is_none());
+        assert!(header.is_signature_and_poa_chunk_valid(&handler.config.consensus));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x65, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let _ = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x65),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+        assert!(
+            pulls.load(Ordering::SeqCst) > 0,
+            "a chunk-less version 2 capacity header must reach the body pull"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_capacity_header_with_a_chunk_is_rejected_before_the_body_pull() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = signed_v2_capacity_header();
+        header.poa.chunk = Some(Base64(vec![0xA5; 32]));
+        assert!(header.is_signature_valid(handler.config.consensus.chain_id));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x66, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let rejected = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x66),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+        assert!(
+            matches!(
+                &rejected,
+                Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message)))
+                    if message.contains("must not carry a chunk")
+            ),
+            "{rejected:?}"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0);
+    }
+
+    /// signature-first order reports an invalid signature and hashes the header.
+    #[tokio::test]
+    async fn non_canonical_v2_header_is_rejected_before_the_signature() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = signed_v2_header();
+        header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        header.poa.tx_path = Some(Base64(vec![]));
+        irys_types::reset_mining_hash_count();
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x67, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let result = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x67),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+
+        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
+            panic!("expected the canonical PoA error, got {result:?}");
+        };
+        assert!(
+            message.contains("PoA must carry tx_path and data_path both non-empty, or neither"),
+            "expected the canonical PoA error, got {message}"
+        );
+        assert_eq!(
+            irys_types::mining_hash_count(),
+            0,
+            "the canonical check must not hash the header"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
+    }
+
+    /// A version 2 header outside an admission bound is refused as that bound,
+    /// not as an invalid signature.
+    #[tokio::test]
+    async fn v2_admission_bound_is_not_reported_as_a_bad_signature() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = signed_v2_header();
+        header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        header.poa.tx_path = Some(Base64(vec![0x11; irys_types::max_tx_path_len() + 1]));
+        header.poa.data_path = Some(Base64(vec![0x22; 16]));
+        irys_types::reset_mining_hash_count();
+
+        let result = handler
+            .handle_block_header(
+                IrysPeerId::from(IrysAddress::repeat_byte(0x69)),
+                IrysAddress::repeat_byte(0x69),
+                Arc::new(header),
+                dummy_addr(),
+            )
+            .await;
+
+        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
+            panic!("expected the admission bound, got {result:?}");
+        };
+        assert!(
+            message.contains("transaction path"),
+            "expected the admission bound, got {message}"
+        );
+        assert_eq!(irys_types::mining_hash_count(), 0);
+        let _ = peer_list;
+    }
+
+    /// An unknown data ledger id is refused before the signature check. The
+    /// stored signature does not match this header, so a signature-first order
+    /// reports an invalid signature.
+    #[tokio::test]
+    async fn invalid_v2_data_ledgers_are_rejected_before_the_signature() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = signed_v2_header();
+        header.data_ledgers = vec![irys_types::DataTransactionLedger {
+            ledger_id: 99,
+            ..Default::default()
+        }];
+        irys_types::reset_mining_hash_count();
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x68, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let result = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x68),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+
+        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
+            panic!("expected the ledger error, got {result:?}");
+        };
+        assert!(
+            message.contains("unknown data ledger id 99"),
+            "expected the ledger error, got {message}"
+        );
+        assert_eq!(
+            irys_types::mining_hash_count(),
+            0,
+            "the ledger check must not hash the header"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
+    }
+}
+
+#[cfg(test)]
+mod test_fixtures {
+    use super::*;
+    use crate::SyncChainServiceMessage;
+    use crate::tests::util::data_handler_stub_with_sync;
+    use irys_database::DatabaseProvider;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::PeerList;
+    use irys_domain::chain_sync_state::ChainSyncState;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::{Config, NodeConfig};
+    use std::sync::Arc;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    pub(super) type TestHandler =
+        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
+
+    pub(super) fn test_handler_with(
+        configure: impl FnOnce(&mut NodeConfig),
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+        UnboundedReceiver<SyncChainServiceMessage>,
+    ) {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+        configure(&mut node_config);
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test db");
+        let peer_list = PeerList::test_mock().expect("peer list");
+        let (handler, sync_rx) =
+            data_handler_stub_with_sync(&config, &peer_list, db, ChainSyncState::new(false, false));
+        (dir, peer_list, handler, sync_rx)
+    }
+
+    pub(super) fn test_handler() -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+    ) {
+        let (dir, peer_list, handler, _sync_rx) = test_handler_with(|_| {});
+        (dir, peer_list, handler)
+    }
+}
+
+#[cfg(test)]
+mod proof_list_admission_order_tests {
+    use super::test_fixtures::{TestHandler, test_handler, test_handler_with as base_handler_with};
+    use super::*;
+    use crate::tests::util::{FakeGossipServer, peer_list_item};
+    use crate::types::GossipResponse;
+    use irys_domain::PeerList;
+    use irys_testing_utils::IrysBlockHeaderTestExt as _;
+    use irys_types::ingress::BlockIngressProof;
+    use irys_types::v2::GossipDataV2;
+    use irys_types::{
+        DataLedger, H256, H256List, IngressProof, IngressProofsList, IrysAddress, IrysBlockHeader,
+        PeerNetworkError, PeerScore, ingress_proof_group_hash_count,
+        reset_ingress_proof_group_hash_count,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Groups in a list the guard accepts. Push and both pull paths hash each
+    /// group once.
+    const WELL_FORMED_GROUPS: u64 = 2;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Arrival {
+        Push,
+        Pull,
+        PeerPull,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MalformedList {
+        ExtraEmptyGroup,
+        MissingGroup,
+        EmptyMiddle,
+    }
+
+    fn test_handler_with(
+        configure: impl FnOnce(&mut irys_types::ConsensusConfig),
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+    ) {
+        let (dir, peer_list, handler, _sync_rx) =
+            base_handler_with(|node_config| configure(node_config.consensus.get_mut()));
+        (dir, peer_list, handler)
+    }
+
+    fn one_proof() -> BlockIngressProof {
+        IngressProof::default().to_block_proof()
+    }
+
+    fn signed_header(tx_count: u64, groups: Vec<Vec<BlockIngressProof>>) -> IrysBlockHeader {
+        let header = irys_testing_utils::new_mock_signed_header();
+        let mut header = match header {
+            IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+            IrysBlockHeader::V2(_) => panic!("the mock helper returns version 1"),
+        };
+        header.height = 1;
+        header.previous_block_hash = H256::random();
+        header.vdf_limiter_info.global_step_number = 1;
+        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        // Capacity form: the proof-list checks do not use a PoA chunk.
+        header.poa.ledger_id = None;
+        header.poa.tx_path = None;
+        header.poa.data_path = None;
+        header.poa.chunk = None;
+        header.data_ledgers[DataLedger::Publish].tx_ids =
+            H256List((1..=tx_count).map(H256::from_low_u64_be).collect());
+        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(groups));
+        header.test_sign();
+        header
+    }
+
+    fn malformed_header(shape: MalformedList) -> IrysBlockHeader {
+        let proof = one_proof();
+        match shape {
+            MalformedList::ExtraEmptyGroup => signed_header(1, vec![vec![proof], vec![]]),
+            MalformedList::MissingGroup => signed_header(2, vec![vec![proof]]),
+            MalformedList::EmptyMiddle => {
+                signed_header(3, vec![vec![proof.clone()], vec![], vec![proof]])
+            }
+        }
+    }
+
+    fn well_formed_header() -> IrysBlockHeader {
+        let proof = one_proof();
+        signed_header(WELL_FORMED_GROUPS, vec![vec![proof.clone()], vec![proof]])
+    }
+
+    async fn admit(
+        handler: &TestHandler,
+        peer_list: &PeerList,
+        header: IrysBlockHeader,
+        arrival: Arrival,
+    ) -> (GossipResult<()>, usize) {
+        let header = Arc::new(header);
+        let block_hash = header.block_hash;
+        let bodies = Arc::new(AtomicUsize::new(0));
+        let bodies_for_server = Arc::clone(&bodies);
+        let served = Arc::clone(&header);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |request| match request {
+            GossipDataRequestV2::BlockHeader(requested) if requested == served.block_hash => {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            }
+            GossipDataRequestV2::BlockBody(_) => {
+                bodies_for_server.fetch_add(1, Ordering::SeqCst);
+                GossipResponse::Accepted(None)
+            }
+            _ => GossipResponse::Accepted(None),
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x91, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), true);
+
+        // Signing hashed the groups. Count only the admission that follows.
+        reset_ingress_proof_group_hash_count();
+        let result = match arrival {
+            Arrival::Push => {
+                handler
+                    .handle_block_header(peer_id, IrysAddress::repeat_byte(0x91), header, addr)
+                    .await
+            }
+            Arrival::Pull => handler.pull_and_process_block(block_hash, false).await,
+            Arrival::PeerPull => {
+                handler
+                    .pull_and_process_block_from_peer(block_hash, &(peer_id, peer))
+                    .await
+            }
+        };
+        (result, bodies.load(Ordering::SeqCst))
+    }
+
+    #[rstest::rstest]
+    #[case::extra_empty_group_push(MalformedList::ExtraEmptyGroup, Arrival::Push)]
+    #[case::extra_empty_group_pull(MalformedList::ExtraEmptyGroup, Arrival::Pull)]
+    #[case::missing_group_push(MalformedList::MissingGroup, Arrival::Push)]
+    #[case::missing_group_pull(MalformedList::MissingGroup, Arrival::Pull)]
+    #[case::empty_middle_push(MalformedList::EmptyMiddle, Arrival::Push)]
+    #[case::empty_middle_pull(MalformedList::EmptyMiddle, Arrival::Pull)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn malformed_proof_list_is_refused_before_any_group_is_hashed(
+        #[case] shape: MalformedList,
+        #[case] arrival: Arrival,
+    ) {
+        let (_dir, peer_list, handler) = test_handler();
+        let header = malformed_header(shape);
+        assert!(
+            header.is_signature_valid(handler.config.consensus.chain_id),
+            "the signature covers this list, so the signature check would hash it"
+        );
+
+        let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
+
+        match arrival {
+            Arrival::Push => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
+                        if message.contains("publish proofs")
+                ),
+                "push must reject the list before the body pull, got {result:?}"
+            ),
+            Arrival::Pull | Arrival::PeerPull => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
+                        if message.contains("publish proofs")
+                ),
+                "pull must reject the list before the body pull, got {result:?}"
+            ),
+        }
+        assert_eq!(
+            ingress_proof_group_hash_count(),
+            0,
+            "a malformed list must not hash a group"
+        );
+        assert_eq!(body_requests, 0, "a malformed list must not request a body");
+    }
+
+    /// `fetch_header_with_retries` does not check the header again. The client
+    /// already did.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetched_header_is_authenticated_once() {
+        let (_dir, peer_list, handler) = test_handler();
+        let header = Arc::new(well_formed_header());
+        let block_hash = header.block_hash;
+        let served = Arc::clone(&header);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |request| match request {
+            GossipDataRequestV2::BlockHeader(requested) if requested == served.block_hash => {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            }
+            _ => GossipResponse::Accepted(None),
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x92, addr, true, PeerScore::INITIAL);
+        peer_list.add_or_update_peer(peer, true);
+
+        reset_ingress_proof_group_hash_count();
+        let fetched = handler
+            .fetch_header_with_retries(block_hash, false)
+            .await
+            .expect("the authentic header is fetched");
+        assert_eq!(fetched.block_hash, block_hash);
+        assert_eq!(
+            ingress_proof_group_hash_count(),
+            WELL_FORMED_GROUPS,
+            "the client check is the only header check"
+        );
+    }
+
+    fn proof_capped_handler() -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+    ) {
+        test_handler_with(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 2;
+            consensus.hardforks.frontier.max_ingress_proofs_per_block = 4;
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 2;
+            // Above the proof cases, so only the proof caps decide.
+            consensus.mempool.max_publish_txs_per_block = 10;
+        })
+    }
+
+    /// The configured caps, on push and on pull. The exact header is admitted.
+    /// One proof past either cap hashes nothing and requests no body.
+    #[rstest::rstest]
+    #[case::exact_push(Arrival::Push, &[2_usize, 2], true)]
+    #[case::exact_pull(Arrival::Pull, &[2_usize, 2], true)]
+    #[case::exact_peer_pull(Arrival::PeerPull, &[2_usize, 2], true)]
+    #[case::group_over_push(Arrival::Push, &[3_usize], false)]
+    #[case::group_over_pull(Arrival::Pull, &[3_usize], false)]
+    #[case::group_over_peer_pull(Arrival::PeerPull, &[3_usize], false)]
+    #[case::total_over_push(Arrival::Push, &[2_usize, 2, 1], false)]
+    #[case::total_over_pull(Arrival::Pull, &[2_usize, 2, 1], false)]
+    #[case::total_over_peer_pull(Arrival::PeerPull, &[2_usize, 2, 1], false)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn proof_caps_bind_admission_before_any_group_is_hashed(
+        #[case] arrival: Arrival,
+        #[case] group_sizes: &[usize],
+        #[case] admitted: bool,
+    ) {
+        let (_dir, peer_list, handler) = proof_capped_handler();
+        let header = signed_header(
+            u64::try_from(group_sizes.len()).unwrap(),
+            group_sizes
+                .iter()
+                .map(|size| vec![one_proof(); *size])
+                .collect(),
+        );
+        assert!(
+            header.is_signature_valid(handler.config.consensus.chain_id),
+            "the signature is valid, so only the proof caps can reject"
+        );
+
+        let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
+
+        if admitted {
+            let hashes = u64::try_from(group_sizes.len()).expect("group count");
+            assert_eq!(
+                ingress_proof_group_hash_count(),
+                hashes,
+                "admission hashed a different number of groups: {result:?}"
+            );
+            assert!(
+                body_requests > 0,
+                "a header at the caps must request the body, got {result:?}"
+            );
+            return;
+        }
+
+        match arrival {
+            Arrival::Push => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
+                        if message.contains("publish proofs")
+                ),
+                "push must reject the list before the body pull, got {result:?}"
+            ),
+            Arrival::Pull => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
+                        if message.contains("publish proofs")
+                ),
+                "pull must reject the list before the body pull, got {result:?}"
+            ),
+            Arrival::PeerPull => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::PeerNetwork(PeerNetworkError::UnexpectedData(ref message)))
+                        if message.contains("publish proofs")
+                ),
+                "a peer pull must reject the list before the body pull, got {result:?}"
+            ),
+        }
+        assert_eq!(ingress_proof_group_hash_count(), 0);
+        assert_eq!(
+            body_requests, 0,
+            "an over-limit list must not request a body"
+        );
+    }
+
+    /// Valid ledger ids and too many publish transactions. The rejection does
+    /// not build the transaction-id map.
+    #[tokio::test(flavor = "current_thread")]
+    async fn over_limit_publish_ids_do_not_build_the_tx_id_map() {
+        let (_dir, peer_list, handler) = test_handler_with(|consensus| {
+            consensus.mempool.max_publish_txs_per_block = 1;
+        });
+        let header = signed_header(2, vec![vec![one_proof()], vec![one_proof()]]);
+        assert_eq!(
+            header.data_ledgers[0].ledger_id,
+            DataLedger::Publish.get_id()
+        );
+        assert_eq!(
+            header.data_ledgers[1].ledger_id,
+            DataLedger::Submit.get_id()
+        );
+        irys_types::reset_data_ledger_tx_id_map_count();
+
+        let (result, body_requests) = admit(&handler, &peer_list, header, Arrival::Push).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
+                    if message.contains("publish transactions")
+            ),
+            "the publish cap must reject the header, got {result:?}"
+        );
+        assert_eq!(irys_types::data_ledger_tx_id_map_count(), 0);
+        assert_eq!(body_requests, 0);
     }
 }

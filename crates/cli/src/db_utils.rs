@@ -47,10 +47,11 @@ pub(crate) fn import_genesis_to_db(genesis_dir: &Path, config: &Config) -> eyre:
 
     let genesis_block = load_genesis_block_from_disk(genesis_dir)
         .wrap_err_with(|| format!("loading genesis block from {:?}", genesis_dir))?;
+    irys_chain::genesis_utilities::ensure_genesis_header_version(&genesis_block)?;
     let commitments = load_genesis_commitments_from_disk(genesis_dir)
         .wrap_err_with(|| format!("loading genesis commitments from {:?}", genesis_dir))?;
 
-    if !genesis_block.is_signature_valid() {
+    if !genesis_block.is_signature_valid(config.consensus.chain_id) {
         bail!(
             "Genesis block signature is invalid for hash {}",
             genesis_block.block_hash
@@ -127,7 +128,11 @@ Use an empty/reset database before importing.",
         data_transactions: vec![],
         commitment_transactions: commitments.clone(),
     };
-    let genesis_sealed = SealedBlock::new((*genesis_block).clone(), genesis_body)?;
+    let genesis_sealed = SealedBlock::new(
+        (*genesis_block).clone(),
+        genesis_body,
+        config.consensus.chain_id,
+    )?;
 
     let write_tx = begin_scoped_rw::<Consensus>(db.consensus().as_ref())?;
     database::insert_block_header(&write_tx, &genesis_block)?;
@@ -233,11 +238,8 @@ pub(crate) fn open_irys_db(
     config: &NodeConfig,
     access: DatabaseEnvKind,
 ) -> eyre::Result<irys_database::DatabaseProvider> {
-    use irys_database::DatabaseProvider;
-    use irys_database::irys_consensus_data_db::{
-        open_or_create_irys_cache_data_db_with_args,
-        open_or_create_irys_consensus_data_db_with_args,
-    };
+    use irys_database::tables::{CacheTables, ConsensusTables};
+    use irys_database::{DatabaseProvider, open_or_create_db};
 
     let db_path = config.irys_consensus_data_dir();
     let cache_path = config.irys_cache_data_dir();
@@ -246,15 +248,25 @@ pub(crate) fn open_irys_db(
         DatabaseEnvKind::RW => {
             // Honor the full database config (sync mode AND geometry_max_size),
             // same as the node path in chain.rs — not just the sync mode.
-            let db = open_or_create_irys_consensus_data_db_with_args(
+            // Check stores that already exist before either writable open.
+            let preflight = irys_database::migration::preflight_existing_store_pair(
                 &db_path,
-                irys_database::consensus_db_args(&config.database)?,
-            )?;
-            let cache = open_or_create_irys_cache_data_db_with_args(
                 &cache_path,
+                irys_database::consensus_db_args(&config.database)?,
                 irys_database::cache_db_args(&config.database)?,
             )?;
-            irys_database::migration::ensure_db_version_compatible(&db, &cache)?;
+            // The pair was checked above. These opens must not scan the tables again.
+            let db = open_or_create_db(
+                &db_path,
+                ConsensusTables::ALL,
+                irys_database::consensus_db_args(&config.database)?,
+            )?;
+            let cache = open_or_create_db(
+                &cache_path,
+                CacheTables::ALL,
+                irys_database::cache_db_args(&config.database)?,
+            )?;
+            preflight.ensure_db_version_compatible(&db, &cache)?;
             DatabaseProvider::new(Arc::new(db), Arc::new(cache))
         }
         DatabaseEnvKind::RO => {
@@ -267,9 +279,9 @@ pub(crate) fn open_irys_db(
                 .with_log_level(None)
                 .with_exclusive(Some(false));
             let db = DatabaseEnv::open(&db_path, access, args)?;
-            // A store this binary cannot read must say so, even when the cache
-            // directory is missing. The cache hint is only for a readable store.
-            irys_database::migration::refuse_unbootable_consensus(&db)?;
+            // Read-only. A V7 store is checked once and kept; an older or
+            // unbootable store is reported before checking for the cache dir.
+            irys_database::migration::require_read_only_consensus_schema(&db)?;
             // The cache env must exist on disk — any RW invocation prior would
             // have created it via the V3→V4 migration. RO open can't create it,
             // and MDBX's error here is opaque, so surface a directed message.
@@ -284,8 +296,7 @@ pub(crate) fn open_irys_db(
                 .with_log_level(None)
                 .with_exclusive(Some(false));
             let cache = DatabaseEnv::open(&cache_path, access, cache_args)?;
-            //note: any migrations will fail, as this is RO env, but if they needed to run the database was out of date and you should open it as RW and migrate it first before continuing.
-            irys_database::migration::ensure_db_version_compatible(&db, &cache)?;
+            irys_database::migration::require_read_only_cache_schema(&cache)?;
             DatabaseProvider::new(Arc::new(db), Arc::new(cache))
         }
     };
@@ -337,5 +348,90 @@ mod tests {
             !text.contains("Run a read/write command"),
             "the cache hint must not hide the refusal, got: {text}"
         );
+    }
+
+    fn file_names(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+        fn walk(
+            dir: &std::path::Path,
+            root: &std::path::Path,
+            names: &mut std::collections::BTreeSet<std::path::PathBuf>,
+        ) {
+            for entry in std::fs::read_dir(dir).expect("read database dir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, root, names);
+                } else if path.file_name().is_some_and(|name| name != "lock") {
+                    names.insert(path.strip_prefix(root).expect("prefix").to_path_buf());
+                }
+            }
+        }
+        let mut names = std::collections::BTreeSet::new();
+        walk(root, root, &mut names);
+        names
+    }
+
+    #[test]
+    fn read_only_v7_open_keeps_stamps_and_files() {
+        use irys_database::reth_db::Database as _;
+        use irys_database::tables::CacheTables;
+
+        let root = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = root.path().to_path_buf();
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        consensus
+            .update_eyre(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V7)?;
+                Ok(())
+            })
+            .expect("stamp consensus V7");
+        drop(consensus);
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                Ok(())
+            })
+            .expect("stamp cache V7");
+        drop(cache);
+
+        let files_before = file_names(root.path());
+        let opened = open_irys_db(&config, DatabaseEnvKind::RO).expect("V7 dump open");
+        drop(opened);
+
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("reopen consensus");
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("reopen cache");
+        assert_eq!(
+            irys_database::database_schema_version(&mut consensus.tx().expect("consensus tx"))
+                .expect("consensus stamp"),
+            Some(u32::from(DatabaseVersion::V7))
+        );
+        assert_eq!(
+            irys_database::cache_database_schema_version(&mut cache.tx().expect("cache tx"))
+                .expect("cache stamp"),
+            Some(u32::from(DatabaseVersion::V7))
+        );
+        assert_eq!(file_names(root.path()), files_before);
     }
 }

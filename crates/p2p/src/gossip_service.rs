@@ -30,7 +30,7 @@ use irys_types::Traced;
 use irys_types::v2::{
     ChunkBroadcastMode, GossipBroadcastDataV2, GossipBroadcastMessageV2, GossipDataV2,
 };
-use irys_types::{Config, IrysAddress, IrysPeerId, P2PGossipConfig};
+use irys_types::{Config, ConsensusConfig, IrysAddress, IrysPeerId, P2PGossipConfig};
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use reth_tasks::TaskExecutor;
 use std::net::TcpListener;
@@ -132,18 +132,18 @@ impl P2PService {
     pub fn new(
         mining_address: IrysAddress,
         peer_id: IrysPeerId,
+        consensus: &ConsensusConfig,
         broadcast_data_receiver: UnboundedReceiver<Traced<GossipBroadcastMessageV2>>,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
-        chunk_size: u64,
     ) -> Self {
         Self::with_circuit_breaker(
             mining_address,
             peer_id,
+            consensus,
             broadcast_data_receiver,
             runtime_handle,
             max_peer_response_bytes,
-            chunk_size,
             CircuitBreakerManager::new(CircuitBreakerConfig::p2p_defaults()),
         )
     }
@@ -155,10 +155,10 @@ impl P2PService {
     pub fn with_circuit_breaker(
         mining_address: IrysAddress,
         peer_id: IrysPeerId,
+        consensus: &ConsensusConfig,
         broadcast_data_receiver: UnboundedReceiver<Traced<GossipBroadcastMessageV2>>,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
-        chunk_size: u64,
         circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     ) -> Self {
         let cache = Arc::new(GossipCache::new());
@@ -168,9 +168,9 @@ impl P2PService {
             client_timeout,
             mining_address,
             peer_id,
+            consensus,
             runtime_handle.clone(),
             max_peer_response_bytes,
-            chunk_size,
             circuit_breaker,
         );
 

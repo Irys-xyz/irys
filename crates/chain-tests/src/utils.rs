@@ -3564,9 +3564,9 @@ impl IrysNodeTest<IrysNodeCtx> {
             Duration::from_secs(5),
             self.node_ctx.config.node_config.miner_address(),
             self.node_ctx.config.peer_id(),
+            &self.node_ctx.config.consensus,
             tokio::runtime::Handle::current(),
             self.node_ctx.config.node_config.max_peer_response_bytes,
-            self.node_ctx.config.consensus.chunk_size,
         )
     }
 
@@ -4929,10 +4929,13 @@ pub fn get_block_containing_tx(
         })
         .ok()?;
 
-    // Loop tough all the blocks and find the one that contains the txid
-    for block_header in block_headers.values() {
+    // Loop through all the blocks and find the one that contains the txid.
+    for (hash, row) in &block_headers {
+        let Ok(block_header) = row.clone().into_value(*hash) else {
+            return None;
+        };
         if block_header.data_ledgers[ledger].tx_ids.0.contains(&txid) {
-            return Some(IrysBlockHeader::from(block_header.clone()));
+            return Some(block_header);
         }
     }
 
@@ -5040,7 +5043,11 @@ pub fn build_sealed_block(
         data_transactions: txs.all_data_txs().cloned().collect(),
         commitment_transactions: txs.all_system_txs().cloned().collect(),
     };
-    Ok(Arc::new(SealedBlock::new(header, block_body)?))
+    Ok(Arc::new(SealedBlock::new(
+        header,
+        block_body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?))
 }
 
 #[cfg(test)]

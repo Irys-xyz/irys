@@ -88,6 +88,11 @@ pub enum LedgerExpiryError {
     /// reads, so a difference is a local bug: every attempt computes it again.
     #[error("the expired {ledger:?} txs attributed to miners do not match the tx headers read")]
     AttributedTxHeadersMismatch { ledger: DataLedger },
+    /// The selected chunk sum does not fit in `u64`, or the parent total
+    /// cannot hold that sum. A later selection can add fewer chunks.
+    /// The producer drops the solution.
+    #[error("{ledger:?} total_chunks overflow")]
+    TotalChunksOverflow { ledger: DataLedger },
     /// Any other failure.
     #[error(transparent)]
     Other(#[from] eyre::Report),
@@ -3026,6 +3031,7 @@ mod tests {
                 data_transactions: vec![second.clone(), first.clone()],
                 commitment_transactions: vec![],
             },
+            irys_types::ConsensusConfig::testing().chain_id,
         )?);
         let sealed_parent = Arc::new(SealedBlock::new(
             parent.clone(),
@@ -3033,6 +3039,7 @@ mod tests {
                 block_hash: parent.block_hash,
                 ..Default::default()
             },
+            irys_types::ConsensusConfig::testing().chain_id,
         )?);
         let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
         tree.mark_tip(&genesis.block_hash)?;

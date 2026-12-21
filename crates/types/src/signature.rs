@@ -26,7 +26,6 @@ impl IrysSignature {
     }
 
     /// Return the inner reth_signature
-    #[cfg(test)]
     pub fn reth_signature(&self) -> Signature {
         self.0
     }

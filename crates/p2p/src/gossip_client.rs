@@ -9,14 +9,15 @@ use crate::wire_types::{self, GossipResponse, RejectionReason};
 use core::time::Duration;
 use dashmap::DashMap;
 use futures::StreamExt as _;
+use irys_actors::block_validation::block_header_fields_are_canonical;
 use irys_domain::execution_payload_cache::validate_payload_body;
 use irys_domain::{PeerList, ScoreDecreaseReason, ScoreIncreaseReason};
 use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
 use irys_types::{
-    BlockBody, BlockHash, BlockIndexItem, BlockIndexQuery, DATA_REQUEST_RETRIES, GossipCacheKey,
-    H256, HandshakeRequestV2, IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionCommon as _,
-    IrysTransactionResponse, NodeInfo, PeerAddress, PeerListItem, PeerNetworkError, PeerResponse,
-    ProtocolVersion, SealedBlock, UnpackedChunk,
+    BlockBody, BlockHash, BlockIndexItem, BlockIndexQuery, ConsensusConfig, DATA_REQUEST_RETRIES,
+    GossipCacheKey, H256, HandshakeRequestV2, IrysAddress, IrysBlockHeader, IrysPeerId,
+    IrysTransactionCommon as _, IrysTransactionResponse, NodeInfo, PeerAddress, PeerListItem,
+    PeerNetworkError, PeerResponse, ProtocolVersion, SealedBlock, UnpackedChunk,
 };
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use opentelemetry::propagation::Injector;
@@ -373,10 +374,12 @@ pub enum GossipClientError {
 pub struct GossipClient {
     pub mining_address: IrysAddress,
     pub peer_id: IrysPeerId,
+    /// Chain id for block signatures, and chunk size for a pulled PoA chunk.
+    /// One config value keeps those two `u64`s from being swapped.
+    /// Shared by clones. A detached send must not copy the genesis allocation.
+    consensus: Arc<ConsensusConfig>,
     client: Client,
     max_peer_response_bytes: u64,
-    /// Chunk size of the chain. It bounds the PoA chunk of a pulled header.
-    chunk_size: u64,
     circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     runtime_handle: tokio::runtime::Handle,
     /// Where the next `hydrate_peers_online_status` pass starts in the peer
@@ -465,18 +468,18 @@ impl GossipClient {
         timeout: Duration,
         mining_address: IrysAddress,
         peer_id: IrysPeerId,
+        consensus: &ConsensusConfig,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
-        chunk_size: u64,
     ) -> Self {
         Self::with_circuit_breaker_config(
             timeout,
             mining_address,
             peer_id,
+            consensus,
             CircuitBreakerConfig::p2p_defaults(),
             runtime_handle,
             max_peer_response_bytes,
-            chunk_size,
         )
     }
 
@@ -485,19 +488,19 @@ impl GossipClient {
         timeout: Duration,
         mining_address: IrysAddress,
         peer_id: IrysPeerId,
+        consensus: &ConsensusConfig,
         circuit_config: CircuitBreakerConfig,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
-        chunk_size: u64,
     ) -> Self {
         let circuit_breaker = CircuitBreakerManager::new(circuit_config);
         Self::with_circuit_breaker(
             timeout,
             mining_address,
             peer_id,
+            consensus,
             runtime_handle,
             max_peer_response_bytes,
-            chunk_size,
             circuit_breaker,
         )
     }
@@ -512,20 +515,20 @@ impl GossipClient {
         timeout: Duration,
         mining_address: IrysAddress,
         peer_id: IrysPeerId,
+        consensus: &ConsensusConfig,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
-        chunk_size: u64,
         circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     ) -> Self {
         Self {
             mining_address,
             peer_id,
+            consensus: Arc::new(consensus.clone()),
             client: Client::builder()
                 .timeout(timeout)
                 .build()
                 .expect("Failed to create reqwest client"),
             max_peer_response_bytes,
-            chunk_size,
             circuit_breaker,
             runtime_handle,
             hydrate_cursor: Arc::new(AtomicUsize::new(0)),
@@ -978,7 +981,7 @@ impl GossipClient {
                 serde_json::to_vec(&self.create_request_v2_ref(tx)),
             ),
             GossipDataV2::BlockHeader(header) => {
-                if header.poa.chunk.is_none() {
+                if header.poa.chunk.is_none() && header.poa_chunk_required() {
                     error!(
                         target = "p2p::gossip_client::pre_serialize",
                         block.hash = ?header.block_hash,
@@ -1187,7 +1190,7 @@ impl GossipClient {
                     .await
             }
             GossipDataV2::BlockHeader(irys_block_header) => {
-                if irys_block_header.poa.chunk.is_none() {
+                if irys_block_header.poa.chunk.is_none() && irys_block_header.poa_chunk_required() {
                     error!(
                         target = "p2p::gossip_client::send_data",
                         block.hash = ?irys_block_header.block_hash,
@@ -1745,9 +1748,12 @@ impl GossipClient {
             peer_list,
             |gossip_data| {
                 let body = Self::block_body(gossip_data)?;
-                SealedBlock::new(Arc::clone(&header), Arc::unwrap_or_clone(body)).map_err(|e| {
-                    PeerNetworkError::UnexpectedData(format!("Invalid block body: {e:?}"))
-                })
+                SealedBlock::new(
+                    Arc::clone(&header),
+                    Arc::unwrap_or_clone(body),
+                    self.consensus.chain_id,
+                )
+                .map_err(|e| PeerNetworkError::UnexpectedData(format!("Invalid block body: {e:?}")))
             },
         )
         .await
@@ -1765,13 +1771,15 @@ impl GossipClient {
             .pull_data_from_peer_with_retry(data_request, peer, peer_list, Self::block_body, true)
             .await?;
 
-        let sealed =
-            SealedBlock::new(Arc::clone(header), Arc::unwrap_or_clone(body)).map_err(|e| {
-                PeerNetworkError::InvalidBlockBody {
-                    peer_id,
-                    reason: format!("{e:?}"),
-                }
-            })?;
+        let sealed = SealedBlock::new(
+            Arc::clone(header),
+            Arc::unwrap_or_clone(body),
+            self.consensus.chain_id,
+        )
+        .map_err(|e| PeerNetworkError::InvalidBlockBody {
+            peer_id,
+            reason: format!("{e:?}"),
+        })?;
         Ok((peer_id, sealed))
     }
 
@@ -1861,7 +1869,13 @@ impl GossipClient {
         &self,
         header: &IrysBlockHeader,
     ) -> Result<(), PeerNetworkError> {
-        if !header.is_signature_and_poa_chunk_valid(self.chunk_size) {
+        if let Err(error) = block_header_fields_are_canonical(header) {
+            return Err(PeerNetworkError::UnexpectedData(error.to_string()));
+        }
+        if let Err(error) = header.check_v2_admission_bounds(&self.consensus) {
+            return Err(PeerNetworkError::UnexpectedData(error.to_string()));
+        }
+        if !header.is_signature_and_poa_chunk_valid(&self.consensus) {
             return Err(PeerNetworkError::UnexpectedData(
                 "Invalid block signature or PoA chunk".into(),
             ));
@@ -2657,10 +2671,10 @@ mod tests {
             timeout,
             IrysAddress::from([1_u8; 20]),
             IrysPeerId::from([1_u8; 20]),
+            &ConsensusConfig::testing(),
             cb,
             tokio::runtime::Handle::current(),
             cap,
-            ConsensusConfig::CHUNK_SIZE,
         )
     }
 
@@ -4177,9 +4191,10 @@ mod tests {
     fn changed_chunk(header: &IrysBlockHeader) -> Arc<IrysBlockHeader> {
         let mut c = header.clone();
         c.poa.chunk = Some(Base64(vec![0x5A; 32]));
+        let consensus = ConsensusConfig::testing();
         assert!(
-            c.is_signature_valid()
-                && !c.is_signature_and_poa_chunk_valid(ConsensusConfig::CHUNK_SIZE)
+            c.is_signature_valid(consensus.chain_id)
+                && !c.is_signature_and_poa_chunk_valid(&consensus)
         );
         Arc::new(c)
     }

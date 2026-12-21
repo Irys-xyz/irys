@@ -1,9 +1,9 @@
 use eyre::Context as _;
 use irys_database::reth_db::cursor::DbCursorRO as _;
-use irys_database::reth_db::mdbx::DatabaseArguments;
+use irys_database::reth_db::mdbx::{DatabaseArguments, MaxReadTransactionDuration};
 use irys_database::reth_db::transaction::DbTx as _;
 use irys_database::reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind};
-use irys_database::tables::{IrysBlockHeaders, IrysDataTxHeaders};
+use irys_database::tables::IrysBlockHeaders;
 use irys_reth_node_bridge::snapshot::RETH_DB_DIR;
 use reth_node_core::version::default_client_version;
 use std::collections::BTreeSet;
@@ -38,9 +38,8 @@ pub(crate) struct ImportOpts {
 /// 3. Verify SHA-256 of every manifest-declared file.
 /// 4. Refuse any extracted entry not declared in the manifest (closes the
 ///    "smuggle `jwt.hex` inside a valid archive" attack).
-/// 5. Sanity-open the staged consensus DB once. The stored stamp must match
-///    the manifest, and every refusal runs before a typed header read. A bad
-///    archive fails here and the target is never touched.
+/// 5. Sanity-open the staged consensus DB. A bad archive fails here and the
+///    target is never touched.
 /// 6. Under `--force`, also purge `storage_modules/`, which the snapshot
 ///    omits: its packing is bound to the previous tenant's mining address and
 ///    would conflict with the new consensus DB on boot. The drive map
@@ -67,10 +66,9 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     require_shared_roots(&allowed_roots)?;
     verify_no_extra_entries(staging.path(), &extracted.files)?;
     require_genesis_files_are_plain(staging.path())?;
-    // One read-only open. The stored stamp must match the manifest, a pre-V4
-    // manifest must not carry a cache directory, and every refusal runs before
-    // the typed header walk. An older stamp with no refused row still imports;
-    // startup can migrate it.
+    // One read-only open. The stored stamp must match the manifest, and every
+    // refusal runs before the typed header walk. An older stamp with no refused
+    // row still imports; startup can migrate it.
     sanity_check_consensus_db(staging.path(), &extracted)?;
 
     std::fs::create_dir_all(&opts.data_dir)
@@ -88,11 +86,10 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Open the consensus mdbx env once, read-only. Refuse before the typed header
-/// walk: the stored stamp must equal the manifest, a pre-V4 manifest must not
-/// contain a cache directory, and a stamp boot would reject is rejected here.
-/// A truncated `mdbx.dat` fails to open; an empty DB fails the header check.
-/// Run against the staging dir BEFORE placement so a bad archive never
+/// Open the consensus mdbx env once, read-only. The stored stamp must equal
+/// the manifest. Boot refusals run here, before the typed header walk. A
+/// truncated `mdbx.dat` fails to open. An empty DB fails the header check.
+/// Run against the staging dir before placement so a bad archive never
 /// overwrites the target.
 fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::Result<()> {
     let consensus_dir = root.join(IRYS_CONSENSUS_SUBDIR);
@@ -106,6 +103,7 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
         &consensus_dir,
         DatabaseEnvKind::RO,
         DatabaseArguments::new(default_client_version())
+            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             .with_log_level(None)
             .with_exclusive(Some(false)),
     )
@@ -115,13 +113,15 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
             consensus_dir.display()
         )
     })?;
-    let (stored, has_data_transactions) = {
+    // Before any typed header decode, and before purge. A version-1 ingress
+    // proof must not reach the current decoder, and must not be placed.
+    let stored = {
         let mut schema_tx = env
             .tx()
             .context("starting RO tx on snapshot consensus DB")?;
         let raw = irys_database::database_schema_version(&mut schema_tx)
             .context("reading the staged consensus schema version")?;
-        let stored = match raw {
+        match raw {
             Some(raw) => Some(irys_types::DatabaseVersion::from_u32(raw).ok_or_else(|| {
                 eyre::eyre!(
                     "Consensus database schema version {} is newer than this binary supports \
@@ -131,15 +131,7 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
                 )
             })?),
             None => None,
-        };
-        let has_data_transactions =
-            schema_tx.entries::<IrysDataTxHeaders>().with_context(|| {
-                format!(
-                    "counting staged data transaction headers at {}",
-                    consensus_dir.display()
-                )
-            })? != 0;
-        (stored, has_data_transactions)
+        }
     };
     let stored_raw = stored.map(u32::from);
     if stored_raw != Some(manifest.irys_schema_version) {
@@ -152,33 +144,9 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
             manifest.irys_schema_version
         );
     }
-    if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V5)
-        && has_data_transactions
-    {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2
-                .into(),
-        );
-    }
-    if matches!(
-        stored,
-        Some(irys_types::DatabaseVersion::V5 | irys_types::DatabaseVersion::V6)
-    ) && has_data_transactions
-    {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-                .into(),
-        );
-    }
-    // Before any typed header decode, and before purge. A version-1 ingress
-    // proof must not reach the current decoder, and must not be placed.
-    if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V6)
-        && irys_database::migration::database_contains_v5_ingress_proofs(&env)?
-    {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1.into(),
-        );
-    }
+    // Data-transaction, proof, and V7 row checks. A blocks-only older stamp
+    // still imports; startup can migrate it.
+    irys_database::migration::refuse_unbootable_consensus(&env)?;
     sanity_check_cache_db(root, manifest)?;
     sanity_check_reth_db(root)?;
     let tx = env
@@ -187,23 +155,25 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
     let mut cursor = tx
         .cursor_read::<IrysBlockHeaders>()
         .context("opening IrysBlockHeaders cursor for sanity check")?;
-    if cursor
+    let first = cursor
         .first()
-        .context("walking IrysBlockHeaders for sanity check")?
-        .is_none()
-    {
+        .context("walking IrysBlockHeaders for sanity check")?;
+    let Some((hash, row)) = first else {
         eyre::bail!(
             "snapshot consensus DB at {} has no block headers — appears empty or corrupt",
             consensus_dir.display()
         );
-    }
+    };
+    row.into_value(hash)
+        .context("binding the first staged block header")?;
+    drop(cursor);
     drop(tx);
     drop(env);
     Ok(())
 }
 
 /// A manifest from before the cache split must not carry a cache directory.
-/// The directory is not opened. A later stamp check does not replace this.
+/// The directory is not opened.
 fn refuse_pre_v4_cache_dir(root: &Path, schema_version: u32) -> eyre::Result<()> {
     if schema_version >= u32::from(irys_types::DatabaseVersion::V4) {
         return Ok(());
@@ -237,17 +207,23 @@ fn sanity_check_cache_db(root: &Path, manifest: &SnapshotManifest) -> eyre::Resu
         &cache_dir,
         DatabaseEnvKind::RO,
         DatabaseArguments::new(default_client_version())
+            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             .with_log_level(None)
             .with_exclusive(Some(false)),
     )
     .context("sanity opening snapshot cache DB")?;
     let mut tx = env.tx().context("starting RO tx on snapshot cache DB")?;
+    tx.disable_long_read_transaction_safety();
     let version = irys_database::cache_database_schema_version(&mut tx)
         .context("reading snapshot cache schema version")?;
     eyre::ensure!(
         version == Some(manifest.irys_schema_version),
         "snapshot cache schema version disagrees with consensus"
     );
+    // Same read transaction. A V7 root that does not decode must not be placed.
+    if version == Some(u32::from(irys_types::DatabaseVersion::V7)) {
+        irys_database::migration::validate_v7_cache_rows(&tx)?;
+    }
     Ok(())
 }
 
@@ -337,8 +313,7 @@ fn walk_and_verify(root: &Path, dir: &Path, allowed: &BTreeSet<&str>) -> eyre::R
 }
 
 /// Genesis entries are exactly those two files. Each of the four shared
-/// directories must contain a file. A path the Reth exporter omits is refused
-/// here too.
+/// directories must contain a file. A path the Reth exporter omits is refused.
 fn refuse_disallowed_declared_paths(files: &[ManifestFile]) -> eyre::Result<()> {
     for file in files {
         let path = file.path.as_str();
@@ -631,7 +606,9 @@ fn verify_compatibility(manifest: &SnapshotManifest, opts: &ImportOpts) -> eyre:
 mod tests {
     use super::*;
     use crate::snapshot::archive::pack;
-    use crate::snapshot::manifest::{MANIFEST_FILENAME, ManifestFile, SnapshotManifest};
+    use crate::snapshot::manifest::{
+        MANIFEST_FILENAME, ManifestFile, SNAPSHOT_FORMAT_VERSION, SnapshotManifest,
+    };
     use irys_database::tables::ConsensusTables;
     use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
     use irys_testing_utils::utils::TempDirBuilder;

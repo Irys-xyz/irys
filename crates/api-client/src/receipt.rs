@@ -27,6 +27,12 @@ pub trait TrustedChain: Send + Sync {
     /// Data-tree geometry from the trusted consensus config.
     async fn geometry(&self) -> Result<Geometry, ReceiptClientError>;
 
+    /// Chain id from the trusted consensus config.
+    ///
+    /// Used when verifying a live version 2 header whose commitment binds the
+    /// chain id.
+    async fn chain_id(&self) -> Result<u64, ReceiptClientError>;
+
     /// Canonical view of `block_hash` for `ledger`.
     ///
     /// `Ok(None)` means the hash is not on the trusted canonical chain.
@@ -236,14 +242,18 @@ impl IrysApiClient {
                 header,
                 previous_total_chunks,
                 ..
-            } => verify_tx_receipt(
-                tx_id,
-                ledger,
-                &receipt,
-                &header,
-                previous_total_chunks,
-                &geometry,
-            )?,
+            } => {
+                let chain_id = trust.chain_id().await?;
+                verify_tx_receipt(
+                    tx_id,
+                    ledger,
+                    &receipt,
+                    &header,
+                    previous_total_chunks,
+                    chain_id,
+                    &geometry,
+                )?
+            }
         };
         // Asked after the proof check. A reorg in between cannot turn the
         // orphan into Final: the trusted receipt names the block it stored.
@@ -417,6 +427,10 @@ impl TrustedChain for HttpTrustedChain {
             .await?
             .data_tree_geometry()
             .map_err(|error| missing(eyre!("trusted consensus geometry is invalid: {error}")))
+    }
+
+    async fn chain_id(&self) -> Result<u64, ReceiptClientError> {
+        Ok(self.consensus_config().await?.chain_id)
     }
 
     async fn canonical_block(
@@ -849,6 +863,13 @@ mod tests {
             match self {
                 Self::MustNotBeCalled => panic!("transport error must not read trusted geometry"),
                 Self::Scripted { .. } | Self::Failing => Ok(Geometry::MAINNET),
+            }
+        }
+
+        async fn chain_id(&self) -> Result<u64, ReceiptClientError> {
+            match self {
+                Self::MustNotBeCalled => panic!("transport error must not read trusted chain id"),
+                Self::Scripted { .. } | Self::Failing => Ok(ConsensusConfig::testing().chain_id),
             }
         }
 

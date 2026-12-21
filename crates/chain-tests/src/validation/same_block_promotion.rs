@@ -229,7 +229,11 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
         .sign_block_header(&mut wrong_header)?;
     let mut wrong_body = block.to_block_body();
     wrong_body.block_hash = wrong_header.block_hash;
-    let wrong_block = std::sync::Arc::new(irys_types::SealedBlock::new(wrong_header, wrong_body)?);
+    let wrong_block = std::sync::Arc::new(irys_types::SealedBlock::new(
+        wrong_header,
+        wrong_body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?);
     let wrong_outcome = send_block_and_read_state(&peer_node.node_ctx, wrong_block, false).await?;
     assert!(matches!(
         wrong_outcome,

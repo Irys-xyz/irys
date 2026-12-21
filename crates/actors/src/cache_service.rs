@@ -3421,7 +3421,13 @@ mod tests {
         header: &IrysBlockHeader,
     ) -> eyre::Result<()> {
         db.update(|wtx| {
-            wtx.put::<IrysBlockHeaders>(header.block_hash, header.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                header.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    header.clone(),
+                    header.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(header.height, header.block_hash)?;
             eyre::Ok(())
         })??;

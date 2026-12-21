@@ -5614,6 +5614,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "static_assertions",
  "strum 0.27.2",
  "thiserror 1.0.69",
  "tokio",

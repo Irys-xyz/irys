@@ -69,22 +69,66 @@ fn test_block_header_roundtrip() {
     assert_eq!(canonical, roundtrip);
 }
 
-#[test]
-fn test_signed_version_2_block_header_roundtrip() {
-    let inner = match canonical_block_header() {
+fn canonical_block_header_v1_inner() -> irys_types::IrysBlockHeaderV1 {
+    match canonical_block_header() {
         irys_types::IrysBlockHeader::V1(inner) => inner,
         irys_types::IrysBlockHeader::V2(_) => unreachable!("the version 1 fixture changed"),
-    };
+    }
+}
+
+fn signed_v2_block_header(
+    edit: impl FnOnce(&mut irys_types::IrysBlockHeaderV1),
+) -> irys_types::IrysBlockHeader {
+    let mut inner = canonical_block_header_v1_inner();
+    edit(&mut inner);
     let mut canonical = irys_types::IrysBlockHeader::V2(inner);
-    let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
-    signer.sign_block_header(&mut canonical).unwrap();
+    IrysSigner::random_signer(&ConsensusConfig::testing())
+        .sign_block_header(&mut canonical)
+        .unwrap();
+    canonical
+}
+
+#[test]
+fn test_signed_version_2_block_header_roundtrip() {
+    let canonical = signed_v2_block_header(|_| {});
 
     let wire_json = serde_json::to_string(&canonical).unwrap();
     let roundtrip: wire::IrysBlockHeader = serde_json::from_str(&wire_json).unwrap();
 
     assert_eq!(roundtrip.version(), 2);
-    assert!(roundtrip.is_signature_valid());
+    assert!(roundtrip.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id));
     assert_eq!(roundtrip, canonical);
+}
+
+/// The version 2 block hash tells `None`, `Some(0)` and `Some(empty)` apart, so
+/// the gossip JSON must keep them apart: a lost form changes the hash.
+#[rstest::rstest]
+#[case::absent(None)]
+#[case::zero(Some(0))]
+fn version_2_gossip_json_keeps_optional_field_forms(#[case] zero: Option<u8>) {
+    let chain_id = ConsensusConfig::testing().chain_id;
+    let canonical = signed_v2_block_header(|inner| {
+        inner.poa.ledger_id = zero.map(u32::from);
+        inner.poa.tx_path = zero.map(|_| irys_types::Base64(vec![]));
+        inner.poa.data_path = zero.map(|_| irys_types::Base64(vec![]));
+        inner.poa.chunk = zero.map(|_| irys_types::Base64(vec![]));
+        inner.vdf_limiter_info.vdf_difficulty = zero.map(u64::from);
+        inner.vdf_limiter_info.next_vdf_difficulty = zero.map(u64::from);
+        for ledger in &mut inner.data_ledgers {
+            ledger.expires = zero.map(u64::from);
+            ledger.required_proof_count = zero;
+            ledger.proofs = zero.map(|_| irys_types::IngressProofsList(vec![]));
+        }
+    });
+
+    let wire_type: wire::IrysBlockHeader = canonical.clone().into();
+    let wire_json = serde_json::to_string(&wire_type).unwrap();
+    let deserialized: wire::IrysBlockHeader = serde_json::from_str(&wire_json).unwrap();
+    let roundtrip: irys_types::IrysBlockHeader = deserialized.into();
+
+    assert_eq!(roundtrip, canonical);
+    assert_eq!(roundtrip.compute_block_hash(chain_id), canonical.block_hash);
+    assert!(roundtrip.is_signature_valid(chain_id));
 }
 
 // =============================================================================

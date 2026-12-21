@@ -278,12 +278,8 @@ mod tests {
         ConsensusConfig, GenesisConfig, GenesisEvmState, IrysRethConfig,
     };
     use crate::hardfork_config::Cascade;
-    use crate::{
-        Amount, DataLedger, Decimal, H256, IrysAddress, IrysBlockHeader, Signable as _,
-        UnixTimestamp, UnixTimestampMs,
-    };
+    use crate::{Amount, DataLedger, Decimal, H256, IrysAddress, UnixTimestamp, UnixTimestampMs};
     use alloy_primitives::B256;
-    use alloy_rlp::{Decodable as _, Encodable as _};
     use std::collections::BTreeMap;
 
     fn test_genesis_config() -> GenesisConfig {
@@ -374,16 +370,9 @@ mod tests {
             assert!(ledger.proofs.is_none());
         }
 
-        let mut encoded = Vec::new();
-        block.encode(&mut encoded);
-        let mut encoded_slice = encoded.as_slice();
-        let decoded = IrysBlockHeader::decode(&mut encoded_slice)?;
-        assert!(encoded_slice.is_empty());
-        assert_eq!(decoded, block);
-
         // The unsigned mainnet header signing preimage is consensus-frozen.
         assert_eq!(
-            H256(block.signature_hash()),
+            H256(block.signing_digest(config.chain_id)),
             H256::from_base58("26zRCnE9qZyFeK1GkNEaU3kMzXbAgH4KjqXrdwhL66mv") // spellchecker:disable-line
         );
         Ok(())
