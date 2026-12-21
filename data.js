@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797868105319,
+  "lastUpdate": 1797881694392,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -28663,6 +28663,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000121,
             "range": "± 0.000013",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9006d131e7b37e2550389ae55846c8c78a91e69b",
+          "message": "ci(coverage): add test retries and disable fail-fast (#1991)",
+          "timestamp": "2026-12-21T19:20:58Z",
+          "tree_id": "c17e12caff2d63a21dcfd59dc6ba09390f1c7482",
+          "url": "https://github.com/Irys-xyz/irys/commit/9006d131e7b37e2550389ae55846c8c78a91e69b"
+        },
+        "date": 1797881692437,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.011363,
+            "range": "± 0.000753",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.113589,
+            "range": "± 0.018575",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.172265,
+            "range": "± 0.083081",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.948022,
+            "range": "± 0.116063",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.073023,
+            "range": "± 0.004228",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 735.727743,
+            "range": "± 7.851136",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 900.93219,
+            "range": "± 31.621566",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.095613,
+            "range": "± 0.002976",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 985.915069,
+            "range": "± 36.364309",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1261.523927,
+            "range": "± 54.346279",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.075486,
+            "range": "± 0.038721",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 212.795264,
+            "range": "± 15.231611",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 198.616807,
+            "range": "± 28.496395",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000099,
+            "range": "± 0.000006",
             "unit": "ms/iter"
           }
         ]
