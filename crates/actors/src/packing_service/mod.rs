@@ -1810,9 +1810,21 @@ mod tests {
     /// absolute: assignment writes join it, not the process cwd.
     struct LegacyPack {
         _tmp: irys_testing_utils::tempfile::TempDir,
+        #[cfg_attr(
+            feature = "nvidia",
+            expect(dead_code, reason = "only read by CPU-only tests")
+        )]
         config: Config,
+        #[cfg_attr(
+            feature = "nvidia",
+            expect(dead_code, reason = "only read by CPU-only tests")
+        )]
         info: StorageModuleInfo,
         module: Arc<StorageModule>,
+        #[cfg_attr(
+            feature = "nvidia",
+            expect(dead_code, reason = "only read by CPU-only tests")
+        )]
         service: PackingService,
         handle: PackingHandle,
         _controllers: Vec<TokioServiceHandle>,
