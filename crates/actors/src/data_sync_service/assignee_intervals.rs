@@ -447,6 +447,12 @@ impl AssigneeIntervals {
         answered
     }
 
+    /// Drop every answer recorded for `peer`. Those answers came from the
+    /// API stored for that mining address. A different API must be asked again.
+    pub(crate) fn forget(&mut self, peer: &IrysAddress) {
+        self.peers.remove(peer);
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_known(
         &mut self,

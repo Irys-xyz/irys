@@ -1595,7 +1595,7 @@ impl StorageModule {
             }
             Err(error) => return Err(OccupyFailure::Write(error.into())),
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_sync_paused(super::SyncPausePoint::AfterOccupyResolved);
 
         let data_path = Arc::new(chunk.data_path.0.clone());

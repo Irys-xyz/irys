@@ -1965,14 +1965,13 @@ fn data_path_bytes(args: &Args, offset: u32) -> Vec<u8> {
 }
 
 fn tx_path_bytes(args: &Args, tx_start: u32) -> Vec<u8> {
-    let leaf_end_chunks = if args.workload.is_worst() {
-        let ordinal = u64::from(tx_start) / MAX_DATA_TX_CHUNKS;
-        ordinal.saturating_add(1).saturating_mul(MAX_DATA_TX_CHUNKS)
-    } else {
-        u64::from(tx_start).saturating_add(1)
-    };
+    let place = place_tx(args, tx_start);
+    let leaf_end_chunks = place.leaves.max(1);
     if args.workload.is_tree() {
         // Protocol-shaped noted path: (layers + 1) steps of (hash[32] || be64(chunk_note)).
+        // Models the transaction as the first leaf of a synthetic 100-leaf block
+        // whose remaining leaves have unit chunk width, preserving max depth and
+        // valid strictly increasing left-subtree boundary pivots.
         shaped_proof(
             TX_PROOF_LAYERS,
             leaf_end_chunks,
@@ -1994,19 +1993,20 @@ fn shaped_proof(layers: usize, leaf_end_chunks: u64, seed: u64) -> Vec<u8> {
         let note = if level == 0 {
             leaf_end_chunks
         } else {
-            branch_pivot(leaf_end_chunks, level - 1, layers)
+            branch_pivot(leaf_end_chunks, level - 1)
         };
         step[HASH_SIZE..].copy_from_slice(&note.to_be_bytes());
     }
     out
 }
 
-/// Synthetic left-child boundary in chunk units.
-fn branch_pivot(leaf_end_chunks: u64, level: usize, layers: usize) -> u64 {
-    let shift = u32::try_from(layers - 1 - level).unwrap_or(40).min(40);
-    let span = 1_u64 << shift;
-    let aligned = leaf_end_chunks.saturating_sub(1) / span * span;
-    aligned.max(1).min(leaf_end_chunks.max(1))
+/// Cumulative left-subtree end in chunk units for leaf 0 of a synthetic block
+/// whose leaf 0 has width `leaf_end_chunks` and every sibling leaf has width 1.
+/// Level 0 equals `leaf_end_chunks`; higher levels strictly increase as
+/// `leaf_end_chunks + (2^level - 1)`.
+fn branch_pivot(leaf_end_chunks: u64, level: usize) -> u64 {
+    let extra = (1_u64 << level.min(62)).saturating_sub(1);
+    leaf_end_chunks.saturating_add(extra)
 }
 
 fn fill_span(out: &mut [u8], state: &mut u64) {
@@ -2747,12 +2747,12 @@ mod tests {
     use super::{
         Args, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, Engines, FILLED_MAP_CEILING,
         Geometry, HASH_SIZE, HEAD_SAMPLES, MAX_DATA_TX_CHUNKS, MID_CHUNKS, MID_MDBX_PATH_BATCH,
-        MID_MDBX_TXS_PER_COMMIT, NOTE_SIZE, NOTED_STEP_SIZE, PARTITION_CHUNKS, SubmoduleIndex,
-        TX_PROOF_BYTES, TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for, crc_shape_proof,
-        data_path_bytes, hash_at, head_tail, mdbx_map_bytes, memory_predict, mid_spans,
-        pairing_layers, parse_arg_list, parse_diskstats, parse_mount_line, parse_proc_status,
-        percentile, place_tx, proof_bytes, ranks, rewritten_data_path, sample_offset, seq_offset,
-        shaped_proof, shared_data_proof, shuffled_runs, tx_count, tx_path_bytes, write_data_paths,
+        MID_MDBX_TXS_PER_COMMIT, NOTED_STEP_SIZE, PARTITION_CHUNKS, SubmoduleIndex, TX_PROOF_BYTES,
+        TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for, crc_shape_proof, data_path_bytes,
+        hash_at, head_tail, mdbx_map_bytes, memory_predict, mid_spans, pairing_layers,
+        parse_arg_list, parse_diskstats, parse_mount_line, parse_proc_status, percentile, place_tx,
+        proof_bytes, ranks, rewritten_data_path, sample_offset, seq_offset, shaped_proof,
+        shared_data_proof, shuffled_runs, tx_count, tx_path_bytes, write_data_paths,
         write_entropy_rows, write_tx_index,
     };
 
@@ -2966,15 +2966,34 @@ mod tests {
 
     #[test]
     fn shaped_proof_keeps_noted_steps_and_changes_per_chunk() {
-        let first = shaped_proof(TX_PROOF_LAYERS, 1, 1);
-        let second = shaped_proof(TX_PROOF_LAYERS, 2, 2);
-        assert_eq!(first.len(), TX_PROOF_BYTES);
-        assert_ne!(first, second);
-        assert!(first[..HASH_SIZE].iter().any(|byte| *byte != 0));
-        let leaf = &first[..NOTED_STEP_SIZE];
-        assert_eq!(&leaf[HASH_SIZE..], &1_u64.to_be_bytes());
-        let branch_note = &first[NOTED_STEP_SIZE + HASH_SIZE..NOTED_STEP_SIZE * 2];
-        assert_ne!(branch_note, &[0_u8; NOTE_SIZE]);
+        let decode_notes = |proof: &[u8]| -> Vec<u64> {
+            proof
+                .chunks_exact(NOTED_STEP_SIZE)
+                .map(|step| u64::from_be_bytes(step[HASH_SIZE..].try_into().unwrap()))
+                .collect()
+        };
+
+        let unit = shaped_proof(TX_PROOF_LAYERS, 1, 1);
+        let multi = shaped_proof(TX_PROOF_LAYERS, 3, 2);
+        let worst = shaped_proof(TX_PROOF_LAYERS, MAX_DATA_TX_CHUNKS, 3);
+        assert_eq!(unit.len(), TX_PROOF_BYTES);
+        assert_ne!(unit, multi);
+        assert!(unit[..HASH_SIZE].iter().any(|byte| *byte != 0));
+        assert_eq!(decode_notes(&unit), vec![1, 1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(decode_notes(&multi), vec![3, 3, 4, 6, 10, 18, 34, 66]);
+        assert_eq!(
+            decode_notes(&worst),
+            vec![
+                MAX_DATA_TX_CHUNKS,
+                MAX_DATA_TX_CHUNKS,
+                MAX_DATA_TX_CHUNKS + 1,
+                MAX_DATA_TX_CHUNKS + 3,
+                MAX_DATA_TX_CHUNKS + 7,
+                MAX_DATA_TX_CHUNKS + 15,
+                MAX_DATA_TX_CHUNKS + 31,
+                MAX_DATA_TX_CHUNKS + 63,
+            ]
+        );
     }
 
     #[test]

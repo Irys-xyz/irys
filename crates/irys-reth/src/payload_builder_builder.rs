@@ -1,6 +1,7 @@
 //! Payload component configuration for the Ethereum node.
 //! Original impl: https://github.com/paradigmxyz/reth/blob/2b283ae83f6c68b4c851206f8cd01491f63bb608/crates/ethereum/node/src/payload.rs#L19
 
+use alloy_primitives::Bytes;
 use reth_chainspec::{EthChainSpec as _, EthereumHardforks};
 use reth_ethereum_engine_primitives::EthBuiltPayload;
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
@@ -49,7 +50,25 @@ where
             ctx.provider().clone(),
             pool,
             evm_config,
-            EthereumBuilderConfig::new().with_gas_limit(gas_limit),
+            EthereumBuilderConfig::new()
+                .with_gas_limit(gas_limit)
+                .with_extra_data(Bytes::new()),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pin `EthereumBuilderConfig::new()` defaults so an upstream Reth change
+    /// to `extra_data` or `max_blobs_per_block` cannot silently alter built blocks.
+    #[test]
+    fn pinned_ethereum_builder_config_defaults() {
+        let cfg = EthereumBuilderConfig::new();
+        assert_eq!(cfg.extra_data, Bytes::new());
+        assert_eq!(cfg.max_blobs_per_block, None);
+        assert_eq!(cfg.desired_gas_limit, 30_000_000);
+        assert!(cfg.await_payload_on_missing);
     }
 }
