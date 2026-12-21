@@ -1897,7 +1897,10 @@ async fn local_submit_replica_fallback_errors_and_stale_discard() {
 
     assert!(fx.orch.dispatch_next());
     for v in 0..2_u32 {
-        assert!(matches!(fx.state(v), ChunkRequestState::LocalSubmitRead(_)));
+        assert!(matches!(
+            fx.state(v),
+            ChunkRequestState::LocalSubmitRead { .. }
+        ));
     }
     let (sm_id, partition_hash, slot_index, results) = fx.recv_local_submit_read().await;
     assert_eq!(sm_id, fx.sm.id);
@@ -1960,8 +1963,22 @@ async fn local_submit_replica_fallback_errors_and_stale_discard() {
     assert!(!stale.sm.is_data_write_pending_at(off(0)));
     assert!(matches!(
         stale.state(0),
-        ChunkRequestState::LocalSubmitRead(_)
+        ChunkRequestState::LocalSubmitRead { .. }
     ));
+
+    // Stale attempt_id (e.g., timed-out attempt 1 returning a miss after attempt 2
+    // started on the same assignment) -> ignored so attempt 2 stays in flight.
+    let mut stale_attempt_miss = results.clone();
+    stale_attempt_miss[0].attempt_id = stale_attempt_miss[0].attempt_id.wrapping_sub(1);
+    stale_attempt_miss[0].chunk = None;
+    stale
+        .orch
+        .on_local_submit_read_completed(partition_hash, slot_index, stale_attempt_miss);
+    assert!(matches!(
+        stale.state(0),
+        ChunkRequestState::LocalSubmitRead { .. }
+    ));
+    assert!(!stale.req(0).local_cache_miss);
 
     // Reorg changed live placement -> discarded and requeued Pending without local_cache_miss.
     results[0].expected_placement.0 = DataCommitment(H256::repeat_byte(0xAA));

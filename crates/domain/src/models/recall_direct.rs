@@ -151,7 +151,7 @@ impl RecallBufferPool {
             buf.resize(min_len, 0);
         }
         PooledVec {
-            pool: Some(Arc::clone(self)),
+            pool: Arc::clone(self),
             buf,
         }
     }
@@ -181,15 +181,13 @@ impl RecallBufferPool {
 /// RAII handle that returns a recall scratch buffer to [`RecallBufferPool`] on
 /// drop, including error and `O_DIRECT`-fallback paths.
 pub(super) struct PooledVec {
-    pool: Option<Arc<RecallBufferPool>>,
+    pool: Arc<RecallBufferPool>,
     buf: Vec<u8>,
 }
 
 impl Drop for PooledVec {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.take() {
-            pool.checkin(std::mem::take(&mut self.buf));
-        }
+        self.pool.checkin(std::mem::take(&mut self.buf));
     }
 }
 

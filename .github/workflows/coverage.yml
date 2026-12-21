@@ -58,6 +58,7 @@ jobs:
           fi
 
       - name: Build coverage summary
+        id: coverage_summary
         if: ${{ always() && hashFiles('target/llvm-cov/coverage.json') != '' }}
         env:
           COMMIT_SHA: ${{ github.sha }}
@@ -68,7 +69,8 @@ jobs:
             --output target/llvm-cov/history.json
 
       - name: Checkout gh-pages
-        if: ${{ always() && hashFiles('target/llvm-cov/lcov.info') != '' }}
+        id: checkout_gh_pages
+        if: ${{ always() && steps.coverage_summary.outcome == 'success' && hashFiles('target/llvm-cov/lcov.info') != '' }}
         uses: actions/checkout@v4
         with:
           ref: gh-pages
@@ -76,7 +78,8 @@ jobs:
           fetch-depth: 1
 
       - name: Update coverage data
-        if: ${{ always() && hashFiles('target/llvm-cov/lcov.info') != '' }}
+        id: update_coverage_pages
+        if: ${{ always() && steps.checkout_gh_pages.outcome == 'success' }}
         run: |
           mkdir -p gh-pages-deploy/coverage
           rm -rf gh-pages-deploy/coverage/html
@@ -126,7 +129,7 @@ jobs:
           PYEOF
 
       - name: Push to gh-pages
-        if: ${{ always() && hashFiles('target/llvm-cov/lcov.info') != '' }}
+        if: ${{ always() && steps.update_coverage_pages.outcome == 'success' }}
         run: |
           cd gh-pages-deploy
           git config user.name "github-actions[bot]"

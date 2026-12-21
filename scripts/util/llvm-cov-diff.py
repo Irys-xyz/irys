@@ -87,7 +87,12 @@ def get_source_lines(rel_path: str, repo_root: str, git_ref: str | None) -> list
 
 
 def cfg_test_line_ranges(lines: list[str]) -> list[tuple[int, int]]:
-    """Return 1-indexed inclusive (start, end) line ranges of all `#[cfg(test)]` items."""
+    """Return 1-indexed inclusive (start, end) line ranges of all `#[cfg(test)]` items.
+
+    Uses a Rust-aware token scanner so `{`, `}`, and `;` inside line comments,
+    nested block comments, string/byte literals, raw strings, and char literals
+    cannot corrupt brace depth.
+    """
     ranges: list[tuple[int, int]] = []
     i = 0
     n = len(lines)
@@ -98,19 +103,94 @@ def cfg_test_line_ranges(lines: list[str]) -> list[tuple[int, int]]:
             j = i
             depth = 0
             saw_brace = False
+            saw_semi = False
+            block_comment_depth = 0
+            in_string = False
+            raw_hashes: int | None = None  # None when not inside a raw string
             while j < n:
                 s = lines[j]
-                for ch in s:
+                k = 0
+                m = len(s)
+                while k < m:
+                    if block_comment_depth > 0:
+                        if k + 1 < m and s[k] == "/" and s[k + 1] == "*":
+                            block_comment_depth += 1
+                            k += 2
+                        elif k + 1 < m and s[k] == "*" and s[k + 1] == "/":
+                            block_comment_depth -= 1
+                            k += 2
+                        else:
+                            k += 1
+                        continue
+                    if raw_hashes is not None:
+                        if s[k] == '"' and s[k + 1 : k + 1 + raw_hashes] == "#" * raw_hashes:
+                            k += 1 + raw_hashes
+                            raw_hashes = None
+                        else:
+                            k += 1
+                        continue
+                    if in_string:
+                        if s[k] == "\\":
+                            k += 2
+                        elif s[k] == '"':
+                            in_string = False
+                            k += 1
+                        else:
+                            k += 1
+                        continue
+
+                    ch = s[k]
+                    # Line comment
+                    if ch == "/" and k + 1 < m and s[k + 1] == "/":
+                        break
+                    # Block comment
+                    if ch == "/" and k + 1 < m and s[k + 1] == "*":
+                        block_comment_depth = 1
+                        k += 2
+                        continue
+                    # Raw string: r"...", r#"..."#, br#"..."#, cr#"..."#
+                    if ch in ("r", "b", "c"):
+                        r_pos = k
+                        if ch in ("b", "c") and k + 1 < m and s[k + 1] == "r":
+                            r_pos = k + 1
+                        if s[r_pos] == "r":
+                            # Ensure not part of an identifier (previous char not alnum/_)
+                            if k == 0 or not (s[k - 1].isalnum() or s[k - 1] == "_"):
+                                h = r_pos + 1
+                                while h < m and s[h] == "#":
+                                    h += 1
+                                if h < m and s[h] == '"':
+                                    raw_hashes = h - (r_pos + 1)
+                                    k = h + 1
+                                    continue
+                    # Normal or byte/c string
+                    if ch == '"':
+                        in_string = True
+                        k += 1
+                        continue
+                    # Char / byte literal (avoid lifetimes like `'a` or `'static`)
+                    if ch == "'":
+                        if k + 2 < m and s[k + 1] == "\\":
+                            end_q = s.find("'", k + 3)
+                            if end_q != -1 and end_q - k <= 12:
+                                k = end_q + 1
+                                continue
+                        elif k + 2 < m and s[k + 2] == "'" and s[k + 1] != "'":
+                            k += 3
+                            continue
                     if ch == "{":
                         depth += 1
                         saw_brace = True
                     elif ch == "}":
                         depth -= 1
+                    elif ch == ";" and not saw_brace:
+                        saw_semi = True
+                    k += 1
                 if saw_brace and depth <= 0:
                     ranges.append((start, j + 1))
                     i = j + 1
                     break
-                if not saw_brace and s.rstrip().endswith(";"):
+                if not saw_brace and saw_semi:
                     ranges.append((start, j + 1))
                     i = j + 1
                     break
@@ -139,6 +219,8 @@ def is_ignored_file(fname: str) -> bool:
         or "/build/" in fname
         or fname.endswith("/build.rs")
         or fname.endswith("_tests.rs")
+        or fname.endswith("/tests.rs")
+        or fname.endswith("/test.rs")
         or fname.endswith("/test_helpers.rs")
     )
 
@@ -216,13 +298,51 @@ def load_coverage(
             test_ranges = cfg_test_line_ranges(src_lines)
 
             line_counts: dict[int, int] = {}
+            # Expand LLVM coverage segments across interior lines following
+            # `llvm-cov` LineCoverageIterator semantics: each segment carries
+            # `[line, col, count, has_count, is_region_entry, is_gap_region?]`.
+            # An active non-gap counted segment applies to every interior line
+            # until the next segment transition (and to the transition line when
+            # the first segment on that line starts at col > 1).
+            by_line: dict[int, list[tuple[int, int, bool, bool]]] = {}
             for seg in fobj.get("segments", []):
-                line, _col, count, has_count = seg[0], seg[1], seg[2], seg[3]
-                if not has_count or in_ranges(line, test_ranges):
-                    continue
-                prev = line_counts.get(line)
-                if prev is None or count > prev:
-                    line_counts[line] = count
+                line, col, count, has_count = seg[0], seg[1], seg[2], bool(seg[3])
+                is_gap = bool(seg[5]) if len(seg) > 5 else False
+                by_line.setdefault(line, []).append((col, count, has_count, is_gap))
+
+            wrapped: tuple[int, bool, bool] | None = None  # (count, has_count, is_gap)
+            prev_line: int | None = None
+            for line in sorted(by_line.keys()):
+                if (
+                    wrapped is not None
+                    and prev_line is not None
+                    and wrapped[1]
+                    and not wrapped[2]
+                ):
+                    w_count = wrapped[0]
+                    for interior in range(prev_line + 1, line):
+                        if not in_ranges(interior, test_ranges):
+                            prev = line_counts.get(interior)
+                            if prev is None or w_count > prev:
+                                line_counts[interior] = w_count
+
+                segs_on_line = by_line[line]
+                if not in_ranges(line, test_ranges):
+                    first_col = segs_on_line[0][0]
+                    if wrapped is not None and wrapped[1] and not wrapped[2] and first_col > 1:
+                        prev = line_counts.get(line)
+                        if prev is None or wrapped[0] > prev:
+                            line_counts[line] = wrapped[0]
+                    for _col, count, has_count, is_gap in segs_on_line:
+                        if not has_count or is_gap:
+                            continue
+                        prev = line_counts.get(line)
+                        if prev is None or count > prev:
+                            line_counts[line] = count
+
+                last = segs_on_line[-1]
+                wrapped = (last[1], last[2], last[3])
+                prev_line = line
 
             files[rel] = (line_counts, src_lines, test_ranges)
 
@@ -345,8 +465,15 @@ def cmd_diff(args: argparse.Namespace) -> int:
     for rel, (blines, bsrc, _) in sorted(base_files.items()):
         after_entry = after_files.get(rel)
         if after_entry is None:
-            continue
-        alines, _, _ = after_entry
+            # If the file still exists at after_ref, dropping it from the
+            # coverage export means its surviving production lines lost coverage.
+            after_src = get_source_lines(rel, repo_root, args.after_ref)
+            if not after_src:
+                continue
+            alines: dict[int, int] = {}
+            after_test_ranges = cfg_test_line_ranges(after_src)
+        else:
+            alines, _, after_test_ranges = after_entry
         lmap = map_base_to_after_lines(
             rel, repo_root, args.base_ref, args.after_ref, len(bsrc)
         )
@@ -356,7 +483,11 @@ def cmd_diff(args: argparse.Namespace) -> int:
             if bcount <= 0:
                 continue
             aline = lmap.get(bline)
-            if aline is not None and alines.get(aline, 0) == 0:
+            if (
+                aline is not None
+                and not in_ranges(aline, after_test_ranges)
+                and alines.get(aline, 0) == 0
+            ):
                 lost.append(aline)
         if lost:
             line_regs.append((rel, lost))

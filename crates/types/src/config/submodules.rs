@@ -341,20 +341,42 @@ mod tests {
     #[test]
     fn generated_config_creates_the_resolved_directories() -> eyre::Result<()> {
         let tmp = TempDirBuilder::new().build();
-        // Each nextest test runs in its own process.
-        std::env::set_current_dir(tmp.path())?;
         let cwd = std::env::current_dir()?;
-        let config = StorageSubmodulesConfig::load(PathBuf::from("node"), NodeMode::Miner)?;
+        // Build a genuine relative path from `cwd` to `tmp/node` without
+        // calling `set_current_dir`, which would poison parallel `cargo test`
+        // threads when `tmp` is dropped.
+        let target_abs = tmp.path().join("node");
+        let rel_base = {
+            let cwd_comps: Vec<_> = cwd.components().collect();
+            let tgt_comps: Vec<_> = target_abs.components().collect();
+            let common = cwd_comps
+                .iter()
+                .zip(tgt_comps.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut rel = PathBuf::new();
+            for _ in common..cwd_comps.len() {
+                rel.push("..");
+            }
+            for comp in &tgt_comps[common..] {
+                rel.push(comp.as_os_str());
+            }
+            rel
+        };
+        assert!(rel_base.is_relative(), "{}", rel_base.display());
+
+        let expected_base = std::path::absolute(&rel_base)?;
+        let config = StorageSubmodulesConfig::load(rel_base, NodeMode::Miner)?;
         for (i, path) in config.submodule_paths.iter().enumerate() {
-            let expected = cwd.join(format!("node/storage_modules/submodule_{i}"));
+            let expected = expected_base.join(format!("storage_modules/submodule_{i}"));
             assert_eq!(path, &expected);
             assert!(expected.is_dir(), "{} was not created", expected.display());
         }
         assert!(
-            !cwd.join("node/node").exists(),
+            !target_abs.join("node").exists(),
             "no double-joined directory"
         );
-        let written = fs::read_to_string(cwd.join("node").join(SUBMODULES_CONFIG_FILE_NAME))?;
+        let written = fs::read_to_string(target_abs.join(SUBMODULES_CONFIG_FILE_NAME))?;
         assert!(
             written.contains("\"storage_modules/submodule_0\""),
             "{written}"

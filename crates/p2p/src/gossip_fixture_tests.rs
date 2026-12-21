@@ -745,7 +745,32 @@ fn all_wire_types_have_fixture_coverage() {
     let excluded_names: std::collections::HashSet<&str> =
         EXCLUDED.iter().map(|(name, _)| *name).collect();
 
-    // Parse all wire type source files (skip mod.rs, tests.rs, test_helpers.rs).
+    // Parse all wire type source files (including canonical DTO re-exports in mod.rs;
+    // skip tests.rs and test_helpers.rs).
+    fn collect_use_tree_types(tree: &syn::UseTree, out: &mut Vec<String>) {
+        match tree {
+            syn::UseTree::Path(p) => collect_use_tree_types(&p.tree, out),
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    collect_use_tree_types(item, out);
+                }
+            }
+            syn::UseTree::Name(n) => {
+                let ident = n.ident.to_string();
+                if ident.chars().next().is_some_and(char::is_uppercase) {
+                    out.push(ident);
+                }
+            }
+            syn::UseTree::Rename(r) => {
+                let ident = r.rename.to_string();
+                if ident.chars().next().is_some_and(char::is_uppercase) {
+                    out.push(ident);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+
     let mut all_source_types = std::collections::HashSet::new();
     let mut missing = Vec::new();
 
@@ -754,11 +779,7 @@ fn all_wire_types_have_fixture_coverage() {
         let path = entry.path();
         let filename = path.file_name().unwrap().to_str().unwrap().to_string();
 
-        if !filename.ends_with(".rs")
-            || filename == "mod.rs"
-            || filename == "tests.rs"
-            || filename == "test_helpers.rs"
-        {
+        if !filename.ends_with(".rs") || filename == "tests.rs" || filename == "test_helpers.rs" {
             continue;
         }
 
@@ -768,24 +789,32 @@ fn all_wire_types_have_fixture_coverage() {
             syn::parse_file(&content).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
 
         for item in &file.items {
-            let name = match item {
+            let mut names = Vec::new();
+            match item {
                 syn::Item::Struct(s) if matches!(s.vis, syn::Visibility::Public(_)) => {
-                    s.ident.to_string()
+                    names.push(s.ident.to_string());
                 }
                 syn::Item::Enum(e) if matches!(e.vis, syn::Visibility::Public(_)) => {
-                    e.ident.to_string()
+                    names.push(e.ident.to_string());
+                }
+                syn::Item::Use(u)
+                    if filename == "mod.rs" && matches!(u.vis, syn::Visibility::Public(_)) =>
+                {
+                    collect_use_tree_types(&u.tree, &mut names);
                 }
                 _ => continue,
-            };
-
-            all_source_types.insert(name.clone());
-
-            if excluded_names.contains(name.as_str()) {
-                continue;
             }
 
-            if !contains_word(&test_sources, &name) {
-                missing.push(format!("  {name} (in wire_types/{filename})"));
+            for name in names {
+                all_source_types.insert(name.clone());
+
+                if excluded_names.contains(name.as_str()) {
+                    continue;
+                }
+
+                if !contains_word(&test_sources, &name) {
+                    missing.push(format!("  {name} (in wire_types/{filename})"));
+                }
             }
         }
     }

@@ -400,7 +400,13 @@ impl RecallBatch {
     }
 
     fn piece_contains(&self, offset: PartitionChunkOffset) -> bool {
-        self.pieces.iter().any(|piece| piece.contains(offset))
+        self.find_piece(offset).is_some()
+    }
+
+    fn find_piece(&self, offset: PartitionChunkOffset) -> Option<&RecallPiece> {
+        let idx = self.pieces.partition_point(|piece| piece.start <= offset);
+        let piece = idx.checked_sub(1).and_then(|i| self.pieces.get(i))?;
+        piece.contains(offset).then_some(piece)
     }
 
     /// Number of valid (non-rejected) chunks in this batch.
@@ -432,15 +438,12 @@ impl RecallBatch {
         if self.rejected.contains(offset) {
             return None;
         }
-        for piece in &self.pieces {
-            if piece.contains(*offset) {
-                return Some((
-                    piece.chunk_bytes(offset.0 - piece.start.0),
-                    piece.chunk_type,
-                ));
-            }
-        }
-        None
+        self.find_piece(*offset).map(|piece| {
+            (
+                piece.chunk_bytes(offset.0 - piece.start.0),
+                piece.chunk_type,
+            )
+        })
     }
 
     /// `true` when `offset` is present and not CRC-rejected.
@@ -2312,86 +2315,60 @@ fn read_recall_run(
     recall_batch: &mut RecallBatch,
     note: &impl Fn(&'static str),
 ) -> eyre::Result<()> {
+    const _: () = assert!(RECALL_INFLIGHT == 2);
     let pieces = recall_piece_plan(len, max_chunks);
-    let mut next = 0;
-    while next < pieces.len() {
-        let end = (next + RECALL_INFLIGHT).min(pieces.len());
-        let mut batch = Vec::with_capacity(end - next);
-        for &(done, n) in &pieces[next..end] {
+    for wave in pieces.chunks(RECALL_INFLIGHT) {
+        let make_item = |&(done, n): &(u64, u64)| {
             let piece = PartitionChunkOffset(start.0 + done as u32);
             let file_offset =
                 recall_file_byte_offset(origin_chunks, *(piece - interval_start), chunk_size);
             let nbytes = n as usize * chunk_len;
-            batch.push((piece, file_offset, n, nbytes));
-        }
+            (piece, file_offset, n, nbytes)
+        };
         let pread_started = Instant::now();
         let loaded: Vec<(
             PartitionChunkOffset,
             u64,
             std::io::Result<recall_direct::RecallBytes>,
-        )> = if batch.len() == 1 {
-            let (piece, file_offset, n, nbytes) = batch[0];
-            let result = recall_direct::read_recall_piece(
-                buffered.file(),
-                direct.map(Arc::as_ref),
-                direct_requested,
-                file_offset,
-                nbytes,
-                pool,
-            );
-            vec![(piece, n, result)]
-        } else if batch.len() == 2 {
-            let (p0, off0, n0, nbytes0) = batch[0];
-            let (p1, off1, n1, nbytes1) = batch[1];
-            let mut dispatched = None;
-            let mut worker_guard = worker.try_lock().ok();
-            if let Some(guard) = worker_guard.as_mut() {
-                if guard.is_none() {
-                    **guard = RecallIoWorker::spawn(module_id).ok();
-                }
-                if let Some(helper) = guard.as_ref() {
-                    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-                    let job = RecallPieceJob {
-                        buffered: Arc::clone(buffered),
-                        direct: direct.cloned(),
-                        direct_requested,
-                        file_offset: off1,
-                        nbytes: nbytes1,
-                        pool: Arc::clone(pool),
-                        reply: reply_tx,
-                    };
-                    if helper.submit(job).is_ok() {
-                        dispatched = Some(reply_rx);
-                    }
-                }
-            }
-            if let Some(reply_rx) = dispatched {
-                let res0 = recall_direct::read_recall_piece(
+        )> = match wave {
+            [first] => {
+                let (piece, file_offset, n, nbytes) = make_item(first);
+                let result = recall_direct::read_recall_piece(
                     buffered.file(),
                     direct.map(Arc::as_ref),
                     direct_requested,
-                    off0,
-                    nbytes0,
+                    file_offset,
+                    nbytes,
                     pool,
                 );
-                let res1 = reply_rx.recv().unwrap_or_else(|_| {
-                    Err(std::io::Error::other("recall worker exited unexpectedly"))
-                });
-                drop(worker_guard);
-                vec![(p0, n0, res0), (p1, n1, res1)]
-            } else {
-                drop(worker_guard);
-                std::thread::scope(|scope| {
-                    let h1 = scope.spawn(move || {
-                        recall_direct::read_recall_piece(
-                            buffered.file(),
-                            direct.map(Arc::as_ref),
+                vec![(piece, n, result)]
+            }
+            [first, second] => {
+                let (p0, off0, n0, nbytes0) = make_item(first);
+                let (p1, off1, n1, nbytes1) = make_item(second);
+                let mut dispatched = None;
+                let mut worker_guard = worker.try_lock().ok();
+                if let Some(guard) = worker_guard.as_mut() {
+                    if guard.is_none() {
+                        **guard = RecallIoWorker::spawn(module_id).ok();
+                    }
+                    if let Some(helper) = guard.as_ref() {
+                        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                        let job = RecallPieceJob {
+                            buffered: Arc::clone(buffered),
+                            direct: direct.cloned(),
                             direct_requested,
-                            off1,
-                            nbytes1,
-                            pool,
-                        )
-                    });
+                            file_offset: off1,
+                            nbytes: nbytes1,
+                            pool: Arc::clone(pool),
+                            reply: reply_tx,
+                        };
+                        if helper.submit(job).is_ok() {
+                            dispatched = Some(reply_rx);
+                        }
+                    }
+                }
+                if let Some(reply_rx) = dispatched {
                     let res0 = recall_direct::read_recall_piece(
                         buffered.file(),
                         direct.map(Arc::as_ref),
@@ -2400,31 +2377,38 @@ fn read_recall_run(
                         nbytes0,
                         pool,
                     );
-                    let res1 = h1.join().expect("recall read");
+                    let res1 = reply_rx.recv().unwrap_or_else(|_| {
+                        Err(std::io::Error::other("recall worker exited unexpectedly"))
+                    });
+                    drop(worker_guard);
                     vec![(p0, n0, res0), (p1, n1, res1)]
-                })
-            }
-        } else {
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(batch.len());
-                for (piece, file_offset, n, nbytes) in batch {
-                    handles.push(scope.spawn(move || {
-                        let result = recall_direct::read_recall_piece(
+                } else {
+                    drop(worker_guard);
+                    std::thread::scope(|scope| {
+                        let h1 = scope.spawn(move || {
+                            recall_direct::read_recall_piece(
+                                buffered.file(),
+                                direct.map(Arc::as_ref),
+                                direct_requested,
+                                off1,
+                                nbytes1,
+                                pool,
+                            )
+                        });
+                        let res0 = recall_direct::read_recall_piece(
                             buffered.file(),
                             direct.map(Arc::as_ref),
                             direct_requested,
-                            file_offset,
-                            nbytes,
+                            off0,
+                            nbytes0,
                             pool,
                         );
-                        (piece, n, result)
-                    }));
+                        let res1 = h1.join().expect("recall read");
+                        vec![(p0, n0, res0), (p1, n1, res1)]
+                    })
                 }
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().expect("recall read"))
-                    .collect()
-            })
+            }
+            _ => unreachable!("chunks(RECALL_INFLIGHT) yields slices of length 1 or 2"),
         };
         index_read_metrics::note_recall_pread(pread_started.elapsed());
         for (piece, n, result) in loaded {
@@ -2440,7 +2424,6 @@ fn read_recall_run(
                 bytes: loaded,
             });
         }
-        next = end;
     }
     Ok(())
 }
@@ -2458,13 +2441,23 @@ fn open_submodule_index(
     debug!("submodule_db_path: {:?}", path);
     let mdbx_dir = module_dir.join("db");
     let mdbx_dat = mdbx_dir.join("mdbx.dat");
+    let migrated_mdbx_dat = module_dir.join("db.migrated").join("mdbx.dat");
     // An empty Rocks index would hide unmigrated MDBX rows from a node that
-    // skipped the MDBX-to-RocksDB migration release.
+    // skipped the MDBX-to-RocksDB migration release, or overwrite a previously
+    // migrated drive whose `rocks/` directory is missing.
     let opened = if mdbx_dat.is_file() && !rocks_index_present(&path) {
         Err(eyre!(
             "refusing to open {}: {} exists and was not moved to RocksDB. Start an earlier release with MDBX migration support first, or clear this submodule directory to resync from scratch.",
             path.display(),
             mdbx_dat.display(),
+        ))
+    } else if migrated_mdbx_dat.is_file() && !rocks_index_present(&path) {
+        Err(eyre!(
+            "refusing to open {}: {} exists but the live RocksDB index is missing. Restore {} from backup, or remove {} and clear this submodule directory to resync from scratch.",
+            path.display(),
+            migrated_mdbx_dat.display(),
+            path.display(),
+            migrated_mdbx_dat.display(),
         ))
     } else {
         // The first submodule installs the process cache. The rest share it.
@@ -7207,7 +7200,6 @@ impl StorageModule {
     /// the index. On a checksum index, an `Entropy` span keeps a checksum-only
     /// row and drops a proof row: that checksum described data bytes, and
     /// this pass does not read `chunks.dat`. `Uninitialized` drops every row.
-    /// Reconcile non-`Data` presence rows: keep entropy checksums, drop everything else.
     fn reconcile_presence(
         submodules: &SubmoduleMap,
         intervals: &StorageIntervals,
@@ -7836,18 +7828,6 @@ impl StorageModule {
         true
     }
 
-    /// Drop settled chunks whose checksum does not match. Unknown rows are
-    /// kept and counted. `Interrupted` runs and offsets still in
-    /// `written_ahead` or `pending.chunks` are not checked.
-    ///
-    /// One range read covers the group's offsets. The returned map is every
-    /// stored row in that span, including checksum-only rows.
-    ///
-    /// A mismatch here is only a suspect. The bytes were read before this
-    /// row load, and a presence commit can land between the two. `recall`
-    /// omits the chunk and queues it. Any other caller confirms under
-    /// `sync_in_progress` before `note_crc_mismatch`. A false suspect is
-    /// put back from the fresh read.
     /// Snapshot unsettled offsets (`pending.chunks` or `written_ahead`) within
     /// `[min..=max]` under a single `pending_writes` read lock. Returns `None`
     /// in the common settled case with zero allocations.
@@ -7872,8 +7852,19 @@ impl StorageModule {
         (!unsettled.is_empty()).then_some(unsettled)
     }
 
-    /// Shared CRC verification helper over `runs`. `lookup` borrows the read
-    /// bytes for each offset without copying.
+    /// Scan settled chunks whose checksum does not match. Unknown rows are
+    /// kept and counted. `Interrupted` runs and offsets still in
+    /// `written_ahead` or `pending.chunks` are not checked.
+    ///
+    /// One range read covers the group's offsets. The returned map is every
+    /// stored row in that span, including checksum-only rows.
+    ///
+    /// A mismatch here is only a suspect. The bytes were read before this
+    /// row load, and a presence commit can land between the two. `recall`
+    /// omits the chunk and queues it. Any other caller confirms under
+    /// `sync_in_progress` before `note_crc_mismatch`. A false suspect is
+    /// put back from the fresh read. `lookup` borrows the read bytes for each
+    /// offset without copying.
     fn scan_settled_crc_mismatches<'a>(
         &self,
         runs: &[(PartitionChunkOffset, u64, ChunkType)],
@@ -11272,10 +11263,14 @@ fn import_legacy_intervals_json(
     let mid_write_path = sub_base_path.join("mid_write_intervals.json");
     match fs::read(&mid_write_path) {
         Ok(bytes) => {
+            let mut corrupt_complete_lines = 0_usize;
             for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
                 let Some(line) = raw_line.strip_suffix(b"\n") else {
                     continue;
                 };
+                if line.is_empty() {
+                    continue;
+                }
                 if let Some((crc_hex, rest)) = line.split_at_checked(8)
                     && let Some(json) = rest.strip_prefix(b" ")
                     && let Ok(hex) = std::str::from_utf8(crc_hex)
@@ -11288,7 +11283,16 @@ fn import_legacy_intervals_json(
                         let _ = parsed
                             .insert_merge_touching_if_values_equal(span, ChunkType::Interrupted);
                     }
+                } else {
+                    corrupt_complete_lines += 1;
                 }
+            }
+            if corrupt_complete_lines > 0 {
+                warn!(
+                    path = %mid_write_path.display(),
+                    corrupt_complete_lines,
+                    "skipped corrupt complete record(s) while importing legacy mid_write_intervals.json"
+                );
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

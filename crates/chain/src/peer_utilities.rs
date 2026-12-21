@@ -32,8 +32,27 @@ pub async fn block_index_endpoint_request(
     .await
 }
 
+/// Maximum bytes of an error or malformed peer response body included in diagnostics.
+const MAX_ERROR_BODY_PREVIEW_BYTES: usize = 512;
+
+fn error_body_preview(body: &str) -> String {
+    if body.len() <= MAX_ERROR_BODY_PREVIEW_BYTES {
+        return body.to_owned();
+    }
+    let mut end = MAX_ERROR_BODY_PREVIEW_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}... (truncated, {} bytes total)",
+        &body[..end],
+        body.len()
+    )
+}
+
 fn peer_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(PEER_CLIENT_TIMEOUT)
         .read_timeout(PEER_CLIENT_TIMEOUT)
         .build()
@@ -86,14 +105,19 @@ async fn get_json<T: DeserializeOwned>(
             if text.trim().is_empty() {
                 return Ok(None);
             }
-            let body = serde_json::from_str(text)
-                .map_err(|e| eyre::eyre!("{url}: Failed to parse JSON: {e} - Response: {text}"))?;
+            let body = serde_json::from_str(text).map_err(|e| {
+                eyre::eyre!(
+                    "{url}: Failed to parse JSON: {e} - Response: {}",
+                    error_body_preview(text)
+                )
+            })?;
             Ok(Some(body))
         }
         StatusCode::NOT_FOUND => Ok(None),
         _ => {
             let error_text = match read_capped_bytes(response, max_bytes).await {
                 Ok(bytes) => String::from_utf8(bytes)
+                    .map(|s| error_body_preview(&s))
                     .unwrap_or_else(|_| "peer response is not valid utf-8".to_string()),
                 Err(cap_err) => {
                     return Err(eyre::eyre!(
@@ -334,6 +358,41 @@ mod tests {
             b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\n\r\nerr".to_vec(),
         );
         assert!(fetch_block(&addr_500, &client, &item, 1024).await.is_none());
+
+        // Redirects must not be followed away from the configured peer.
+        let addr_302 = spawn_raw_server(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\n\r\n"
+                .to_vec(),
+        );
+        let redirect_err =
+            get_json::<serde_json::Value>(&client, &format!("http://{addr_302}/v1/block/x"), 1024)
+                .await
+                .expect_err("302 redirect must not be followed");
+        assert!(redirect_err.to_string().contains("302"), "{redirect_err}");
+
+        // Large error bodies are truncated in diagnostics.
+        let big_body = "x".repeat(4096);
+        let addr_big_500 = spawn_raw_server(
+            format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{big_body}",
+                big_body.len()
+            )
+            .into_bytes(),
+        );
+        let big_err = get_json::<serde_json::Value>(
+            &client,
+            &format!("http://{addr_big_500}/v1/block/x"),
+            8192,
+        )
+        .await
+        .expect_err("500 with large body must error");
+        let big_msg = big_err.to_string();
+        assert!(big_msg.contains("truncated, 4096 bytes total"), "{big_msg}");
+        assert!(
+            big_msg.len() < 1024,
+            "error preview too large: {}",
+            big_msg.len()
+        );
 
         let combined_json = serde_json::to_string(&CombinedBlockHeader::default()).unwrap();
         let addr_ok = spawn_raw_server(

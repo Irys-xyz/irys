@@ -2837,8 +2837,8 @@ mod tests {
                 self.config.irys_signer().address(),
                 self.config.data_tree_geometry(),
                 8,
-                &tokio::runtime::Handle::current(),
-            );
+            )
+            .expect("spawn test chunk-cache-writer thread");
         }
 
         fn with_before_write_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
@@ -2847,7 +2847,6 @@ mod tests {
                 self.config.irys_signer().address(),
                 self.config.data_tree_geometry(),
                 8,
-                &tokio::runtime::Handle::current(),
                 hook,
             );
         }

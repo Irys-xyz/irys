@@ -157,7 +157,7 @@ pub enum ChunkRequestState {
     /// Offloaded blocking read from local durable Submit replicas is in flight.
     /// Does not hold a peer slot. Completes via
     /// [`DataSyncServiceMessage::LocalSubmitReadCompleted`].
-    LocalSubmitRead(Instant),
+    LocalSubmitRead { started: Instant, attempt_id: u64 },
 }
 
 type ChunkPlacement = (DataCommitment, DataRoot, TxChunkOffset, u64);
@@ -167,6 +167,7 @@ type ExpectedPlacement = (DataRoot, TxChunkOffset, u64);
 #[derive(Debug, Clone)]
 pub struct LocalSubmitReadResult {
     pub offset: PartitionChunkOffset,
+    pub attempt_id: u64,
     pub expected_placement: ChunkPlacement,
     pub miss_label: &'static str,
     pub chunk: Option<UnpackedChunk>,
@@ -293,6 +294,9 @@ pub struct ChunkOrchestrator {
     rearm_probe_cursor: u32,
     /// Number of offloaded local Submit-replica read tasks currently in flight.
     in_flight_submit_reads: Arc<AtomicUsize>,
+    /// Monotonic per-dispatch token so a timed-out local Submit read cannot
+    /// match and cancel a later retry attempt on the same offset and assignment.
+    next_local_submit_attempt_id: u64,
     /// Fingerprint of live Entropy intervals from the last peerless check.
     /// `None` until checked while peerless (cleared whenever peers exist).
     /// `Some(0)` means that pass saw no Entropy. The interval list itself is
@@ -398,6 +402,7 @@ impl ChunkOrchestrator {
             local_scan_cursor: cursor,
             rearm_probe_cursor: 0,
             in_flight_submit_reads: Arc::new(AtomicUsize::new(0)),
+            next_local_submit_attempt_id: 0,
             seen_entropy_fingerprint: None,
             last_entropy_peer_check: None,
             current_peers: Default::default(),
@@ -564,7 +569,7 @@ impl ChunkOrchestrator {
                         );
                     }
                 }
-                ChunkRequestState::LocalSubmitRead(started)
+                ChunkRequestState::LocalSubmitRead { started, .. }
                     if now.saturating_duration_since(started) >= timeout =>
                 {
                     request.set_pending(now);
@@ -615,7 +620,7 @@ impl ChunkOrchestrator {
                 cr.request_state,
                 ChunkRequestState::Requested(..)
                     | ChunkRequestState::AwaitingDurability(..)
-                    | ChunkRequestState::LocalSubmitRead(..)
+                    | ChunkRequestState::LocalSubmitRead { .. }
             ) {
                 return true;
             }
@@ -1446,7 +1451,7 @@ impl ChunkOrchestrator {
                     request.request_state,
                     ChunkRequestState::Pending
                         | ChunkRequestState::Requested(..)
-                        | ChunkRequestState::LocalSubmitRead(..)
+                        | ChunkRequestState::LocalSubmitRead { .. }
                         | ChunkRequestState::AwaitingDurability(..)
                 )
             })
@@ -1482,7 +1487,7 @@ impl ChunkOrchestrator {
             if !matches!(
                 request.request_state,
                 ChunkRequestState::Completed
-                    | ChunkRequestState::LocalSubmitRead(..)
+                    | ChunkRequestState::LocalSubmitRead { .. }
                     | ChunkRequestState::Delayed { .. }
             ) {
                 request.clear_local_miss();
@@ -1669,11 +1674,17 @@ impl ChunkOrchestrator {
                     .into_iter()
                     .filter_map(|(index, offset, miss_label)| {
                         let placement = placements[index]?;
+                        self.next_local_submit_attempt_id =
+                            self.next_local_submit_attempt_id.wrapping_add(1);
+                        let attempt_id = self.next_local_submit_attempt_id;
                         if let Some(request) = self.chunk_requests.get_mut(&offset) {
-                            request.request_state = ChunkRequestState::LocalSubmitRead(now);
+                            request.request_state = ChunkRequestState::LocalSubmitRead {
+                                started: now,
+                                attempt_id,
+                            };
                         }
                         offloaded_start |= index == 0;
-                        Some((offset, placement, miss_label))
+                        Some((offset, attempt_id, placement, miss_label))
                     })
                     .collect();
                 if !batch.is_empty() {
@@ -1783,7 +1794,11 @@ impl ChunkOrchestrator {
         let mut hits = Vec::new();
         for item in results {
             let still_waiting = self.chunk_requests.get(&item.offset).is_some_and(|req| {
-                matches!(req.request_state, ChunkRequestState::LocalSubmitRead(..))
+                matches!(
+                    req.request_state,
+                    ChunkRequestState::LocalSubmitRead { attempt_id, .. }
+                        if attempt_id == item.attempt_id
+                )
             });
             if !still_waiting {
                 continue;
@@ -2793,7 +2808,7 @@ impl ChunkOrchestrator {
                         .oldest_ready_age
                         .max(now.duration_since(request.ready_since));
                 }
-                ChunkRequestState::Requested(..) | ChunkRequestState::LocalSubmitRead(..) => {
+                ChunkRequestState::Requested(..) | ChunkRequestState::LocalSubmitRead { .. } => {
                     metrics.active_requests += 1;
                 }
                 ChunkRequestState::AwaitingDurability(..) => {
@@ -2994,14 +3009,15 @@ fn entropy_interval_fingerprint(storage_module: &StorageModule) -> u64 {
 /// Tokio actor. A read error skips that replica while still checking others.
 fn read_local_submit_batch(
     submit_modules: &[Arc<StorageModule>],
-    batch: Vec<(PartitionChunkOffset, ChunkPlacement, &'static str)>,
+    batch: Vec<(PartitionChunkOffset, u64, ChunkPlacement, &'static str)>,
     geometry: &Geometry,
 ) -> Vec<LocalSubmitReadResult> {
     let mut results: Vec<LocalSubmitReadResult> = batch
         .into_iter()
         .map(
-            |(offset, expected_placement, miss_label)| LocalSubmitReadResult {
+            |(offset, attempt_id, expected_placement, miss_label)| LocalSubmitReadResult {
                 offset,
+                attempt_id,
                 expected_placement,
                 miss_label,
                 chunk: None,

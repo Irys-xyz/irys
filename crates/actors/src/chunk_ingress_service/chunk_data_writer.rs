@@ -54,9 +54,8 @@ impl ChunkDataWriter {
         address: IrysAddress,
         geometry: Geometry,
         buffer_size: usize,
-        runtime_handle: &tokio::runtime::Handle,
-    ) -> Self {
-        Self::spawn_inner(db, address, geometry, buffer_size, runtime_handle, None)
+    ) -> std::io::Result<Self> {
+        Self::spawn_inner(db, address, geometry, buffer_size, None)
     }
 
     fn spawn_inner(
@@ -64,9 +63,8 @@ impl ChunkDataWriter {
         address: IrysAddress,
         geometry: Geometry,
         buffer_size: usize,
-        _runtime_handle: &tokio::runtime::Handle,
         before_write: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel(buffer_size.max(1));
         let pending_chunk_keys = Arc::new(DashSet::new());
 
@@ -78,21 +76,15 @@ impl ChunkDataWriter {
             pending_chunk_keys: Arc::clone(&pending_chunk_keys),
             before_write,
         };
-        if let Err(error) = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("chunk-cache-writer".to_string())
-            .spawn(move || writer.run_blocking())
-        {
-            error!(
-                ?error,
-                "failed to spawn dedicated chunk-cache-writer thread; cache writes will fail with ChannelClosed"
-            );
-        }
+            .spawn(move || writer.run_blocking())?;
 
-        Self {
+        Ok(Self {
             tx,
             pending_chunk_keys,
             geometry,
-        }
+        })
     }
 
     /// A writer that runs `before_write` after it builds the batch and before
@@ -103,17 +95,10 @@ impl ChunkDataWriter {
         address: IrysAddress,
         geometry: Geometry,
         buffer_size: usize,
-        runtime_handle: &tokio::runtime::Handle,
         before_write: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        Self::spawn_inner(
-            db,
-            address,
-            geometry,
-            buffer_size,
-            runtime_handle,
-            Some(before_write),
-        )
+        Self::spawn_inner(db, address, geometry, buffer_size, Some(before_write))
+            .expect("spawn test chunk-cache-writer thread")
     }
 
     /// A writer whose channel is already closed, so `queue_write` fails before
@@ -385,8 +370,7 @@ mod tests {
             address,
             irys_types::data_tree::Geometry::TESTING,
             8,
-            &tokio::runtime::Handle::current(),
-        );
+        )?;
         let queued = writer.queue_write(chunk, signer_chunk_root).await?;
         assert!(!queued.is_duplicate());
         assert_eq!(
@@ -542,13 +526,7 @@ mod tests {
                 )?;
                 Ok(())
             })?;
-            let writer = Arc::new(ChunkDataWriter::spawn(
-                db.clone(),
-                address,
-                geometry,
-                256,
-                &tokio::runtime::Handle::current(),
-            ));
+            let writer = Arc::new(ChunkDataWriter::spawn(db.clone(), address, geometry, 256)?);
 
             // Probe Tokio reactor scheduling jitter while the burst runs.
             let stop_probe = Arc::new(AtomicBool::new(false));

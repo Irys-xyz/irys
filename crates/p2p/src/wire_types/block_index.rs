@@ -57,7 +57,7 @@ impl From<LedgerIndexItem> for irys_types::block::LedgerIndexItem {
 
 /// Serialize `ledgers` sorted by `DataLedger` position so old nodes — which
 /// derive the ledger type from array index — get the correct mapping.
-fn serialize_ledgers_positional<S>(
+pub(crate) fn serialize_ledgers_positional<S>(
     ledgers: &[LedgerIndexItem],
     serializer: S,
 ) -> Result<S::Ok, S::Error>

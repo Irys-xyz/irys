@@ -94,7 +94,7 @@ pub use arbiter_handle::*;
 #[cfg(feature = "arbitrary")]
 pub use arbitrary::Arbitrary;
 pub use chunk::*;
-pub use conversions::{AddressParseError, u256_from_le_bytes};
+pub use conversions::u256_from_le_bytes;
 pub use data_tree::{ChunkKey, DataCommitment, DataRoot, IngressRoot, generate_signer_chunk_root};
 pub use merkle::*;
 pub use node_version::*;

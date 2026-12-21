@@ -1,11 +1,5 @@
 use crate::U256;
 
-#[derive(Debug, thiserror::Error, PartialEq)]
-pub enum AddressParseError {
-    #[error("Invalid address format: {0}")]
-    InvalidFormat(String),
-}
-
 /// Convert little-endian bytes to U256
 pub fn u256_from_le_bytes(bytes: &[u8]) -> U256 {
     U256::from_little_endian(bytes)

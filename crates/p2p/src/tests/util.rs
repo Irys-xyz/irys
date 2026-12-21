@@ -681,7 +681,7 @@ impl FakeGossipDataHandler {
             on_block_index_request: Box::new(|_| GossipResponse::Accepted(Vec::new())),
             on_chunk_fetch: Box::new(|_| GossipResponse::Accepted(None)),
             chunk_pushes: None,
-            protocol_versions: vec![1, 2],
+            protocol_versions: vec![2],
         }
     }
 

@@ -159,6 +159,7 @@ pub fn validate_data_tx_ema_fees(
             if tx.perm_fee.is_none() {
                 return Err(DataTxFeeDefect::MissingPermFee);
             }
+            return check_perm_fee_sufficient(tx.perm_fee, expected_perm_fee.amount);
         }
 
         check_perm_fee_sufficient(tx.perm_fee, expected_perm_fee.amount)?;

@@ -481,8 +481,8 @@ impl ChunkIngressService {
                         ingress_address,
                         config.data_tree_geometry(),
                         chunk_writer_buffer_size,
-                        &handle_for_inner,
-                    );
+                    )
+                    .expect("failed to spawn dedicated chunk-cache-writer thread");
                     let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
 
                     let inner = Arc::new(ChunkIngressServiceInner {

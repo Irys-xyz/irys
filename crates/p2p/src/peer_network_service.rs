@@ -898,15 +898,9 @@ impl AnnounceTask {
         };
 
         let our_supported_versions = irys_types::ProtocolVersion::supported_versions_u32();
+        let required_version = irys_types::ProtocolVersion::current() as u32;
 
-        // Find the intersection of supported versions
-        let mut common_versions: Vec<u32> = peer_protocol_versions
-            .iter()
-            .filter(|v| our_supported_versions.contains(v))
-            .copied()
-            .collect();
-
-        if common_versions.is_empty() {
+        if !peer_protocol_versions.contains(&required_version) {
             warn!(
                 "Peer at {} has no compatible protocol versions. Peer supports: {:?}, We support: {:?}",
                 gossip_address, peer_protocol_versions, our_supported_versions
@@ -921,32 +915,10 @@ impl AnnounceTask {
             )));
         }
 
-        // Use the highest common version
-        common_versions.sort_unstable();
-        let negotiated_protocol_version = *common_versions.last().unwrap();
-
         debug!(
             "Negotiated protocol version {} with peer {} (peer supports: {:?}, we support: {:?})",
-            negotiated_protocol_version,
-            gossip_address,
-            peer_protocol_versions,
-            our_supported_versions
+            required_version, gossip_address, peer_protocol_versions, our_supported_versions
         );
-
-        let _protocol_version: irys_types::ProtocolVersion = match negotiated_protocol_version
-            .try_into()
-        {
-            Ok(version) => version,
-            Err(e) => {
-                // A version we advertised but cannot map is a local inconsistency,
-                // not a peer fault; retrying cannot change the outcome.
-                report_announcement_finished(&sender, api_address, gossip_address, false, false);
-                return Err(PeerListServiceError::PostVersionError(format!(
-                    "negotiated unknown protocol version with {}: {}",
-                    gossip_address, e
-                )));
-            }
-        };
 
         let handshake_request = inner.create_handshake_request_v2().await;
         let peer_response_result = gossip_client

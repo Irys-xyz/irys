@@ -48,6 +48,8 @@ impl actix_web::ResponseError for ProxyError {
 /// The client for [`proxy`]. Register one per server as `Data<reqwest::Client>`.
 pub fn proxy_client() -> reqwest::Client {
     reqwest::Client::builder()
+        // Dedicated to the node's local Reth listener: never route through HTTP_PROXY.
+        .no_proxy()
         // <- very important! Bodies pass through still encoded, and the client's
         // `Accept-Encoding` is forwarded. These hold even if a dependency turns on a
         // reqwest decompression feature.

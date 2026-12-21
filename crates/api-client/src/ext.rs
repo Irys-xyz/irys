@@ -1,33 +1,25 @@
-use crate::{ApiClient, IrysApiClient};
-use irys_types::{DataLedger, H256, TxReceipt};
-use std::net::SocketAddr;
-
-#[cfg(any(test, feature = "test-utils"))]
-use crate::Method;
-#[cfg(any(test, feature = "test-utils"))]
+use crate::{ApiClient, IrysApiClient, Method};
 use eyre::OptionExt as _;
-#[cfg(any(test, feature = "test-utils"))]
 use irys_api_server::routes::{
     anchor::AnchorResponse,
     price::PriceInfo,
     tx::{IngressStatus, PromotionStatus},
 };
-#[cfg(any(test, feature = "test-utils"))]
-use irys_types::{Base64, BlockHash, DataTransaction, TxChunkOffset, UnpackedChunk};
-#[cfg(any(test, feature = "test-utils"))]
-use std::time::{Duration, Instant};
-#[cfg(any(test, feature = "test-utils"))]
+use irys_types::{
+    Base64, BlockHash, DataLedger, DataTransaction, H256, TxChunkOffset, TxReceipt, UnpackedChunk,
+};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 use tokio::time::sleep;
-#[cfg(any(test, feature = "test-utils"))]
 use tracing::debug;
 
 /// Trait defining the interface for the extended API client
 #[async_trait::async_trait]
 pub trait ApiClientExt: ApiClient {
-    #[cfg(any(test, feature = "test-utils"))]
     async fn upload_chunks(&self, peer: SocketAddr, tx: &DataTransaction) -> eyre::Result<()>;
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn upload_chunks_iter(
         &self,
         peer: SocketAddr,
@@ -35,7 +27,6 @@ pub trait ApiClientExt: ApiClient {
         mut data: impl Iterator<Item = eyre::Result<Vec<u8>>> + Send,
     ) -> eyre::Result<()>;
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn wait_for_promotion(
         &self,
         peer: SocketAddr,
@@ -44,7 +35,6 @@ pub trait ApiClientExt: ApiClient {
     ) -> eyre::Result<()>;
 
     /// `Ok(None)` when the peer responds 404.
-    #[cfg(any(test, feature = "test-utils"))]
     async fn get_ingress_status(
         &self,
         peer: SocketAddr,
@@ -59,7 +49,6 @@ pub trait ApiClientExt: ApiClient {
         ledger: DataLedger,
     ) -> eyre::Result<Option<TxReceipt>>;
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn get_data_price(
         &self,
         peer: SocketAddr,
@@ -67,13 +56,11 @@ pub trait ApiClientExt: ApiClient {
         data_size: u64,
     ) -> eyre::Result<PriceInfo>;
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn get_anchor(&self, peer: SocketAddr) -> eyre::Result<BlockHash>;
 }
 
 #[async_trait::async_trait]
 impl ApiClientExt for IrysApiClient {
-    #[cfg(any(test, feature = "test-utils"))]
     async fn upload_chunks(&self, peer: SocketAddr, tx: &DataTransaction) -> eyre::Result<()> {
         for chunk in tx.data_chunks()? {
             let _response = self
@@ -84,7 +71,6 @@ impl ApiClientExt for IrysApiClient {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn upload_chunks_iter(
         &self,
         peer: SocketAddr,
@@ -111,7 +97,6 @@ impl ApiClientExt for IrysApiClient {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn wait_for_promotion(
         &self,
         peer: SocketAddr,
@@ -143,7 +128,6 @@ impl ApiClientExt for IrysApiClient {
         ))
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn get_ingress_status(
         &self,
         peer: SocketAddr,
@@ -183,7 +167,6 @@ impl ApiClientExt for IrysApiClient {
         self.get_receipt_json(url.as_str(), cap).await
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn get_data_price(
         &self,
         peer: SocketAddr,
@@ -202,7 +185,6 @@ impl ApiClientExt for IrysApiClient {
         response.ok_or_eyre("unable to get price info")
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
     async fn get_anchor(&self, peer: SocketAddr) -> eyre::Result<BlockHash> {
         Ok(self
             .make_request::<AnchorResponse, _>(peer, Method::GET, "/anchor", None::<&()>)

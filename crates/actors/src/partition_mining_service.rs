@@ -498,14 +498,18 @@ impl PartitionMiningServiceInner {
         // chunk is examined, matching the sequential scan; if no earlier
         // winner succeeds, return that invalid chunk's error.
         let slices = chunks.as_slices();
-        let first_invalid = slices.iter().position(|&(_, _, chunk_type)| {
-            matches!(
-                chunk_type,
-                ChunkType::Uninitialized | ChunkType::Interrupted
-            )
-        });
+        let first_invalid = slices
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &(_, _, chunk_type))| {
+                matches!(
+                    chunk_type,
+                    ChunkType::Uninitialized | ChunkType::Interrupted
+                )
+                .then_some((idx, chunk_type))
+            });
         let valid_prefix = match first_invalid {
-            Some(idx) => &slices[..idx],
+            Some((idx, _)) => &slices[..idx],
             None => &slices[..],
         };
 
@@ -612,16 +616,14 @@ impl PartitionMiningServiceInner {
             return Ok(Some(solution));
         }
 
-        if let Some(invalid_idx) = first_invalid {
-            match slices[invalid_idx].2 {
-                ChunkType::Uninitialized => {
-                    return Err(eyre::eyre!("Cannot mine uninitialized chunks"));
+        if let Some((_, bad_type)) = first_invalid {
+            return match bad_type {
+                ChunkType::Uninitialized => Err(eyre::eyre!("Cannot mine uninitialized chunks")),
+                ChunkType::Interrupted => Err(eyre::eyre!("Cannot mine interrupted chunks")),
+                ChunkType::Entropy | ChunkType::Data => {
+                    unreachable!("first_invalid only matches Uninitialized or Interrupted")
                 }
-                ChunkType::Interrupted => {
-                    return Err(eyre::eyre!("Cannot mine interrupted chunks"));
-                }
-                ChunkType::Entropy | ChunkType::Data => {}
-            }
+            };
         }
 
         Ok(None)

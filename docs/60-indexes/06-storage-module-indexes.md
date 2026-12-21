@@ -171,10 +171,14 @@ reset the storage module.
 
 Feature flags are a metadata row of 24 bytes: three little-endian u64
 bitsets, `compat`, then `ro_compat`, then `incompat`. A missing row
-means all zeros. This release sets no bits. An unknown `incompat` bit
-refuses every open. The error names the bits and says this binary is
-too old. An unknown `ro_compat` bit refuses a writable open and still
-allows a read-only open. An unknown `compat` bit is ignored.
+means all zeros. Once RocksDB chunk intervals are written, this release
+sets `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` (`incompat` bit 0, `1 << 0`)
+and retires legacy `intervals.json` / `mid_write_intervals.json` files;
+older binaries that do not understand bit 0 refuse to open the index. An
+unknown `incompat` bit refuses every open. The error names the bits and
+says this binary is too old. An unknown `ro_compat` bit refuses a
+writable open and still allows a read-only open. An unknown `compat` bit
+is ignored.
 
 Open reads the on-disk column-family list and opens every family. A
 family this binary does not know is opened with auto compaction

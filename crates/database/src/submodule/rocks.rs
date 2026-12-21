@@ -1077,15 +1077,6 @@ impl RocksSubmoduleStore {
         Self::open_inner(path, tuning, true, true, None)
     }
 
-    /// Bench open. Same cache and table scan as [`Self::open_with_stats`].
-    ///
-    /// An empty directory is RocksDB v1. A schema file that is not that
-    /// marker is refused.
-    #[cfg(any(test, feature = "bench"))]
-    pub fn open_bench(path: impl AsRef<Path>, tuning: RocksTuning) -> eyre::Result<Self> {
-        Self::open_inner(path, tuning, true, true, None)
-    }
-
     /// Baseline open on an explicit resource set.
     ///
     /// The set wins over the process `OnceLock`. Tests use this to measure

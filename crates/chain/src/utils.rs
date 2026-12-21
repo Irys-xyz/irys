@@ -170,11 +170,5 @@ mod tests {
         let genesis_loaded = load_with_env(&[("CONFIG", &config_path_str), ("GENESIS", "1")])
             .expect("GENESIS env var must override node_mode");
         assert_eq!(genesis_loaded.node_mode, NodeMode::Genesis);
-
-        // Exercise the default "config.toml" fallback and the public load_config() wrapper
-        // without mutating process-global environment variables.
-        if std::env::var_os("GENERATE_CONFIG").is_none() {
-            let _ = load_config();
-        }
     }
 }

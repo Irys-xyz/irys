@@ -2009,14 +2009,8 @@ impl IrysNode {
             epoch_snapshot.finalized_partition_resize(block_index_guard.read())?;
         let logical_chunks = epoch_snapshot.partition_chunks();
 
-        let storage_modules = Self::init_storage_modules(
-            &config,
-            storage_module_infos,
-            Arc::clone(irys_db.consensus()),
-            logical_chunks,
-            finalized_resize,
-        )
-        .await?;
+        let storage_modules =
+            Self::init_storage_modules(&config, storage_module_infos, finalized_resize).await?;
         for module in storage_modules.read().unwrap().iter() {
             module.set_chain_identity(chain_identity.genesis_hash);
             module.set_partition_chunks(logical_chunks)?;
@@ -2857,15 +2851,11 @@ impl IrysNode {
     async fn init_storage_modules(
         config: &Config,
         storage_module_infos: Vec<StorageModuleInfo>,
-        consensus: Arc<irys_database::reth_db::DatabaseEnv>,
-        partition_chunks: u64,
         finalized_resize: Option<irys_types::partition_resize::PartitionResizeState>,
     ) -> eyre::Result<Arc<RwLock<Vec<Arc<StorageModule>>>>> {
         let storage_modules = crate::storage_module_init::open_storage_modules(
             config,
             storage_module_infos,
-            consensus,
-            partition_chunks,
             finalized_resize,
             #[cfg(test)]
             Duration::ZERO,

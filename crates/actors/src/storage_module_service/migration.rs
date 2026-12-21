@@ -171,18 +171,6 @@ pub(super) async fn on_block_migrated(
         )?;
     }
 
-    // Collect deduplicated touched module IDs before moving `touched` into the
-    // blocking WAL-sync task so we can wake DataSyncService once indexes are durable.
-    let mut touched_ids = Vec::new();
-    {
-        let mut seen = HashSet::new();
-        for module in &touched {
-            if seen.insert(module.id) {
-                touched_ids.push(module.id);
-            }
-        }
-    }
-
     // One SyncWAL per submodule this block wrote. Per-tx registrations
     // stay unsynced. `IndexesMigrated` and `OnBlockMigrated` below treat the
     // rows as durable, so a failed sync must not publish them.
@@ -202,7 +190,7 @@ pub(super) async fn on_block_migrated(
         result
     })
     .await;
-    match synced {
+    let touched_ids = match synced {
         Ok(result) => result?,
         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
         Err(err) => {
@@ -210,7 +198,7 @@ pub(super) async fn on_block_migrated(
                 "index sync task ended: {err}"
             )));
         }
-    }
+    };
 
     // Wake DataSyncService now that the new index rows are durable so locally
     // cached or Submit-held bodies drain immediately without waiting for the
@@ -250,8 +238,9 @@ pub(super) async fn on_block_migrated(
 ///
 /// `sync_group` is a no-op on a clean submodule. A failure returns
 /// [`MigrationError::ChunkIndexWrite`].
-fn sync_block_indexes(touched: &[Arc<StorageModule>]) -> Result<(), MigrationError> {
+fn sync_block_indexes(touched: &[Arc<StorageModule>]) -> Result<Vec<usize>, MigrationError> {
     let mut seen = HashSet::new();
+    let mut synced_ids = Vec::new();
     for module in touched {
         if !seen.insert(module.id) {
             continue;
@@ -264,8 +253,9 @@ fn sync_block_indexes(touched: &[Arc<StorageModule>]) -> Result<(), MigrationErr
             );
             return Err(MigrationError::ChunkIndexWrite);
         }
+        synced_ids.push(module.id);
     }
-    Ok(())
+    Ok(synced_ids)
 }
 
 /// Indexes one ledger's transactions for a migrated block. **Index only**: the

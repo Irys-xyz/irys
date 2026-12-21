@@ -189,7 +189,7 @@ fn open_bench_rocks(path: &Path, args: &Args) -> eyre::Result<RocksSubmoduleStor
     } else {
         args.rocks
     };
-    RocksSubmoduleStore::open_bench(path, tuning)
+    RocksSubmoduleStore::open_with_stats(path, tuning)
 }
 
 fn main() -> eyre::Result<()> {
@@ -1866,7 +1866,7 @@ fn refuse_large_payload(args: &Args) -> eyre::Result<()> {
     }
     if args.workload.is_mid() {
         eyre::bail!(
-            "--mid writes {raw} raw data-path bytes per engine (about 9 GiB on disk, two engines). Set IRYS_INDEX_BENCH_LARGE=1 to run it."
+            "--mid writes {raw} raw data-path bytes to RocksDB. Set IRYS_INDEX_BENCH_LARGE=1 to run it."
         );
     }
     if memory_over {
@@ -2840,7 +2840,7 @@ VmHWM:\t   8600000 kB
         let dir = irys_testing_utils::TempDirBuilder::new()
             .prefix(prefix)
             .build();
-        let store = RocksSubmoduleStore::open_bench(dir.path().join("rocks"), args.rocks)?;
+        let store = RocksSubmoduleStore::open_with_stats(dir.path().join("rocks"), args.rocks)?;
         Ok((dir, args, store))
     }
 
@@ -3404,9 +3404,9 @@ VmHWM:\t   8600000 kB
             .expect("placement");
         drop(store);
         super::read_phase(&path, &args, &|dir| {
-            RocksSubmoduleStore::open_bench(dir, args.rocks)
+            RocksSubmoduleStore::open_with_stats(dir, args.rocks)
         })?;
-        let store = RocksSubmoduleStore::open_bench(&path, args.rocks)?;
+        let store = RocksSubmoduleStore::open_with_stats(&path, args.rocks)?;
         assert_eq!(store.view(|tx| tx.placement_at(offset))?, Some(before));
         Ok(())
     }

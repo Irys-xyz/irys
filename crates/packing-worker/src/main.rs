@@ -42,10 +42,16 @@ pub enum Commands {
     // TODO: add a `Bench` subcommand
 }
 
-#[tokio::main]
-async fn main() -> eyre::Result<()> {
+fn main() -> eyre::Result<()> {
     init_tracing();
 
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> eyre::Result<()> {
     let cli = IrysCli::try_parse()?;
 
     let config_path = std::env::var("CONFIG")

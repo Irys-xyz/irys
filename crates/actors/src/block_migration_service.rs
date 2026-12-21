@@ -1283,7 +1283,7 @@ mod tests {
     //! `recover_from_network_partition` rollback of storage module offsets.
     //!
     //! The function only touches `self.db`; the other service fields
-    //! (block_index_guard, cache, chunk_migration_sender, supply_state) are
+    //! (block_index_guard, cache, storage_module_sender, supply_state) are
     //! satisfied with cheap placeholders.
     use super::*;
     use crate::block_reward::reward_curve_from_config;

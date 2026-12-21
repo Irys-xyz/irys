@@ -67,7 +67,7 @@ rejects. A stamp older than V3 is refused. A read-only open does not migrate.
 --prepare writes a populated V7 fixture. A blocks-only copy has no spans for
 the default run.
   tx-path-derive-bench --prepare /tmp/fixture.copy
-  tx-path-derive-bench --db /tmp/fixture.copy/consensus --index /tmp/fixture.copy/submodule-db.copy --samples 30
+  tx-path-derive-bench --db /tmp/fixture.copy/consensus --samples 30
 
 derive-real and derive-synthetic call the production derive.
 ";

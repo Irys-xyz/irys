@@ -7,15 +7,12 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
-use irys_database::reth_db::DatabaseEnv;
 use irys_domain::{StorageModule, StorageModuleInfo};
 use irys_types::{Config, partition_resize::PartitionResizeState};
 
 pub(super) async fn open_storage_modules(
     config: &Config,
     infos: Vec<StorageModuleInfo>,
-    _consensus: Arc<DatabaseEnv>,
-    _partition_chunks: u64,
     finalized_resize: Option<PartitionResizeState>,
     #[cfg(test)] open_delay: Duration,
 ) -> eyre::Result<Vec<Arc<StorageModule>>> {
@@ -72,13 +69,8 @@ fn module_label(info: &StorageModuleInfo) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use irys_database::{
-        IrysDatabaseArgs as _, open_or_create_db, reth_db::mdbx::DatabaseArguments,
-        tables::ConsensusTables,
-    };
     use irys_domain::StorageModuleInfo;
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::storage::ii;
@@ -98,14 +90,6 @@ mod tests {
             ..ConsensusConfig::testing()
         });
         Config::new_with_random_peer_id(node_config)
-    }
-
-    fn test_consensus(base: &Path) -> eyre::Result<Arc<irys_database::reth_db::DatabaseEnv>> {
-        Ok(Arc::new(open_or_create_db(
-            base.join("consensus"),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing()?,
-        )?))
     }
 
     fn info(id: usize, name: &str) -> StorageModuleInfo {
@@ -132,19 +116,10 @@ mod tests {
         let tmp = TempDirBuilder::new().prefix("sm-open-parallel").build();
         let base = tmp.path();
         let config = test_config(base);
-        let consensus = test_consensus(base)?;
         let names = ["good-0", "good-1", "good-2"];
         let infos = vec![info(10, "good-0"), info(20, "good-1"), info(30, "good-2")];
         let started = Instant::now();
-        let opened = open_storage_modules(
-            &config,
-            infos,
-            consensus.clone(),
-            u64::from(CHUNKS),
-            None,
-            DELAY,
-        )
-        .await?;
+        let opened = open_storage_modules(&config, infos, None, DELAY).await?;
         let elapsed = started.elapsed();
         let ids: Vec<_> = opened.iter().map(|module| module.id).collect();
         assert_eq!(ids, vec![10, 20, 30]);
@@ -164,22 +139,30 @@ mod tests {
 
         let bad_first = "bad-1";
         let bad_second = "bad-3";
+        let bad_migrated = "bad-migrated";
         let fresh = "fresh";
         for bad in [bad_first, bad_second] {
             let db_dir = base.join(bad).join("db");
             std::fs::create_dir_all(&db_dir)?;
             std::fs::write(db_dir.join("mdbx.dat"), b"mdbx")?;
         }
+        let migrated_dir = base.join(bad_migrated).join("db.migrated");
+        std::fs::create_dir_all(&migrated_dir)?;
+        std::fs::write(migrated_dir.join("mdbx.dat"), b"mdbx")?;
+
         let err = open_storage_modules(
             &config,
-            vec![info(1, bad_first), info(3, bad_second), info(5, fresh)],
-            consensus,
-            u64::from(CHUNKS),
+            vec![
+                info(1, bad_first),
+                info(3, bad_second),
+                info(4, bad_migrated),
+                info(5, fresh),
+            ],
             None,
             Duration::ZERO,
         )
         .await
-        .expect_err("legacy db/mdbx.dat without rocks/ must be refused");
+        .expect_err("legacy db/mdbx.dat and db.migrated/mdbx.dat without rocks/ must be refused");
         let text = format!("{err:#}");
         assert!(
             text.contains("storage module 1") && text.contains(bad_first),
@@ -188,6 +171,16 @@ mod tests {
         assert!(
             text.contains("storage module 3") && text.contains(bad_second),
             "{text}"
+        );
+        assert!(
+            text.contains("storage module 4")
+                && text.contains(bad_migrated)
+                && text.contains("live RocksDB index is missing"),
+            "{text}"
+        );
+        assert!(
+            !base.join(bad_migrated).join("rocks").exists(),
+            "refused migrated drive must not create a fresh empty rocks/ dir"
         );
         assert!(
             !text.contains("storage module 5 "),

@@ -112,7 +112,7 @@ impl From<NodeInfo> for NodeInfoV1Shim {
 struct BlockIndexItemV1Shim {
     block_hash: irys_types::H256,
     num_ledgers: u8,
-    #[serde(serialize_with = "serialize_ledgers_positional_v1")]
+    #[serde(serialize_with = "wire_types::serialize_ledgers_positional")]
     ledgers: Vec<wire_types::LedgerIndexItem>,
 }
 
@@ -124,25 +124,6 @@ impl From<BlockIndexItem> for BlockIndexItemV1Shim {
             ledgers: src.ledgers.into_iter().map(Into::into).collect(),
         }
     }
-}
-
-fn serialize_ledgers_positional_v1<S>(
-    ledgers: &[wire_types::LedgerIndexItem],
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    use serde::ser::SerializeSeq as _;
-
-    let mut sorted: Vec<&wire_types::LedgerIndexItem> = ledgers.iter().collect();
-    sorted.sort_by_key(|l| l.ledger as u32);
-
-    let mut seq = serializer.serialize_seq(Some(sorted.len()))?;
-    for item in sorted {
-        seq.serialize_element(item)?;
-    }
-    seq.end()
 }
 
 /// Handshake `peers` payload: unique advertised addresses, then shuffle+cap.
