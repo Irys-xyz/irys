@@ -942,7 +942,7 @@ Each thing that a holder of a v1 path or root could do is listed here. "Provided
 | Open the signer-bound leaf hash of an ingress proof with no bytes | Provided by `verify_ingress_chunk_root`; `ingress_path_opens_the_signer_root_without_bytes` |
 | Check an ingress proof from the bytes of its range | Provided by `verify_ingress_proof` in `irys-types` (§12.8), which also proves that the bytes are the named data; `standalone_check_accepts_full_and_partial_ranges` |
 | Build every path up front | Provided by `DataTree::chunk_proof`, on demand; `every_chunk_verifies` |
-| Read the leaf hash from a stored transaction path | Provided by the noted path's first 32 bytes (§13); verified against the rebuilt transaction entry hash |
+| Read the leaf hash from a stored transaction path | Provided by the noted path's 40-byte first step (§13): the first 32 bytes give the transaction entry hash (leaf value) and the remaining 8 bytes give its note, supplying the inputs to the noted leaf hash (`H(0x00 ‖ value ‖ be64(note))`), verified against the rebuilt transaction entry hash |
 | Non-overlapping ranges in `tx_root` | Provided structurally by `NotedTree<TxRootDomain>` (§13), even without rebuilding the block |
 | Build an ingress segment path | No public function builds one. One can be added with no format change |
 

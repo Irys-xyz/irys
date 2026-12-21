@@ -1054,22 +1054,42 @@ async fn failed_push_during_a_fetch_resumes_from_saved_sources() -> eyre::Result
 #[tokio::test]
 async fn wrong_first_claim_does_not_block_the_correct_one() -> eyre::Result<()> {
     let chunk = valid_chunk(32, 26);
-    let (receiver, handle) = receiver_for(std::slice::from_ref(&chunk), 0).await;
+    let (receiver, handle) = receiver_for(std::slice::from_ref(&chunk), 1_000).await;
     let (liar, _) = serving_fake(vec![]);
     // clone: the honest fake serves the body the correct claim names
     let (honest, _) = serving_fake(vec![chunk.clone()]);
     let liar_peer = add_fake_peer(&receiver, 0x66, spawn_fake(liar).await);
     let honest_peer = add_fake_peer(&receiver, 0x67, spawn_fake(honest).await);
+    let handler = receiver.data_handler().expect("handler");
+
+    // Hold every fetch slot, so the wrong claim is still live when the correct
+    // one arrives.
+    let permits = handler.chunk_announce.fetch_permits.available_permits();
+    let held_permits = Arc::clone(&handler.chunk_announce.fetch_permits)
+        .acquire_many_owned(u32::try_from(permits).expect("fits"))
+        .await
+        .expect("hold fetch permits");
 
     let mut wrong = ChunkAnnouncement::from(&chunk);
+    wrong.data_size = chunk.data_size * 6;
     wrong.tx_offset = TxChunkOffset::from(5_i32);
-    post_announce(receiver.gossip_addr(), &liar_peer, wrong).await;
+    assert!(matches!(
+        post_announce(receiver.gossip_addr(), &liar_peer, wrong).await,
+        GossipResponse::Accepted(())
+    ));
+    assert_eq!(handler.chunk_announce.claim_count(), 1);
     post_announce(
         receiver.gossip_addr(),
         &honest_peer,
         ChunkAnnouncement::from(&chunk),
     )
     .await;
+    assert_eq!(
+        handler.chunk_announce.claim_count(),
+        2,
+        "the correct claim does not join the wrong one"
+    );
+    drop(held_permits);
     poll_until(Duration::from_secs(10), "correct claim fetched", || {
         held(&receiver, &chunk)
     })
