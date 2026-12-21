@@ -21,36 +21,31 @@ fn make_manifest(entries: Vec<(&str, u64)>) -> GenesisMinerManifest {
     }
 }
 
-#[test]
-fn into_entries_rejects_duplicate_mining_keys() {
-    let manifest = make_manifest(vec![(KEY_A, 5), (KEY_A, 3)]);
-    let result = manifest.into_entries();
-    match result {
-        Ok(_) => panic!("should reject duplicate mining keys"),
-        Err(e) => {
-            let msg = e.to_string().to_lowercase();
-            assert!(
-                msg.contains("duplicate"),
-                "error should mention 'duplicate', got: {msg}"
-            );
-        }
-    }
+#[derive(Clone, Copy, Debug)]
+enum BadManifest {
+    Duplicate,
+    ZeroPledge,
 }
 
+#[rstest::rstest]
+#[case::duplicate(BadManifest::Duplicate, "duplicate")]
+#[case::zero_pledge(BadManifest::ZeroPledge, "pledge_count")]
 #[test]
-fn into_entries_rejects_zero_pledge_count() {
-    let manifest = make_manifest(vec![(KEY_A, 0)]);
-    let result = manifest.into_entries();
-    match result {
-        Ok(_) => panic!("should reject zero pledge_count"),
-        Err(e) => {
-            let msg = e.to_string().to_lowercase();
-            assert!(
-                msg.contains("pledge_count"),
-                "error should mention 'pledge_count', got: {msg}"
-            );
-        }
-    }
+fn into_entries_rejects(#[case] kind: BadManifest, #[case] needle: &str) {
+    let entries = match kind {
+        BadManifest::Duplicate => vec![(KEY_A, 5), (KEY_A, 3)],
+        BadManifest::ZeroPledge => vec![(KEY_A, 0)],
+    };
+    let msg = make_manifest(entries)
+        .into_entries()
+        .err()
+        .expect("manifest must be rejected")
+        .to_string()
+        .to_lowercase();
+    assert!(
+        msg.contains(needle),
+        "error should mention '{needle}', got: {msg}"
+    );
 }
 
 #[test]
@@ -288,15 +283,11 @@ async fn build_genesis_from_commitments_rejects_duplicate_txids() {
 
     let result =
         build_genesis_block_from_commitments(&config, duped, &test_miners()[0].signing_key);
-    assert!(result.is_err(), "should reject duplicate commitment txids");
-    let msg = result
-        .err()
-        .expect("expected Err")
-        .to_string()
-        .to_lowercase();
-    assert!(
-        msg.contains("duplicate"),
-        "error should mention 'duplicate', got: {msg}"
+    assert_builder_err(
+        result
+            .err()
+            .expect("should reject duplicate commitment txids"),
+        "duplicate",
     );
 }
 
@@ -309,18 +300,11 @@ async fn build_signed_genesis_rejects_non_canonical_miner_order() {
     miners.reverse();
 
     let result = build_signed_genesis_block(&config, &miners).await;
-    assert!(
-        result.is_err(),
-        "should reject non-canonical miner ordering"
-    );
-    let msg = result
-        .err()
-        .expect("expected Err")
-        .to_string()
-        .to_lowercase();
-    assert!(
-        msg.contains("sorted"),
-        "error should mention sorting, got: {msg}"
+    assert_builder_err(
+        result
+            .err()
+            .expect("should reject non-canonical miner ordering"),
+        "sorted",
     );
 }
 
@@ -346,15 +330,19 @@ async fn build_genesis_from_commitments_rejects_missing_stake() {
 
     let result =
         build_genesis_block_from_commitments(&config, pledges_only, &test_miners()[0].signing_key);
-    assert!(result.is_err(), "should reject commitments without a stake");
-    let msg = result
-        .err()
-        .expect("expected Err")
-        .to_string()
-        .to_lowercase();
+    assert_builder_err(
+        result
+            .err()
+            .expect("should reject commitments without a stake"),
+        "stake",
+    );
+}
+
+fn assert_builder_err(err: impl std::fmt::Display, needle: &str) {
+    let msg = err.to_string().to_lowercase();
     assert!(
-        msg.contains("stake"),
-        "error should mention 'stake', got: {msg}"
+        msg.contains(needle),
+        "error should mention '{needle}', got: {msg}"
     );
 }
 
@@ -541,19 +529,31 @@ async fn fission_genesis_starts_as_if_always_active() {
         iterations: state.params.entropy_packing_iterations,
     };
     assert_ne!(fission, PartitionPacking::legacy(&fission_config.consensus));
-    let assignments: Vec<_> = resized
-        .partition_assignments
-        .data_partitions
-        .values()
-        .chain(resized.partition_assignments.capacity_partitions.values())
-        .collect();
-    assert!(!assignments.is_empty());
-    for assignment in assignments {
-        assert_eq!(
-            assignment.packing, fission,
-            "genesis partition {} is not packed at the Fission count",
-            assignment.partition_hash
-        );
+    assert_genesis_assignments_use(&resized, fission);
+
+    let again_output = build_signed_genesis_block(&fission_config, &miners)
+        .await
+        .unwrap();
+    let again = EpochSnapshot::new(
+        again_output.block,
+        again_output.commitments,
+        &fission_config,
+    );
+    assert_eq!(resized.partition_resize, again.partition_resize);
+    for ledger in resized.ledgers.active_ledgers() {
+        let first: Vec<_> = resized
+            .ledgers
+            .get_slots(ledger)
+            .iter()
+            .map(|slot| slot.partitions.clone())
+            .collect();
+        let second: Vec<_> = again
+            .ledgers
+            .get_slots(ledger)
+            .iter()
+            .map(|slot| slot.partitions.clone())
+            .collect();
+        assert_eq!(first, second);
     }
 
     let pledges: Vec<_> = resized
@@ -605,6 +605,26 @@ fn expected_genesis_pool(snapshot: &EpochSnapshot) -> u64 {
         )
 }
 
+fn assert_genesis_assignments_use(
+    snapshot: &EpochSnapshot,
+    packing: irys_types::partition_packing::PartitionPacking,
+) {
+    let assignments: Vec<_> = snapshot
+        .partition_assignments
+        .data_partitions
+        .values()
+        .chain(snapshot.partition_assignments.capacity_partitions.values())
+        .collect();
+    assert!(!assignments.is_empty());
+    for assignment in assignments {
+        assert_eq!(
+            assignment.packing, packing,
+            "genesis partition {} is not packed at the Fission count",
+            assignment.partition_hash
+        );
+    }
+}
+
 fn with_consensus(config: &Config, change: impl FnOnce(&mut ConsensusConfig)) -> Config {
     let mut node_config = config.node_config.clone();
     change(node_config.consensus.get_mut());
@@ -647,14 +667,7 @@ async fn fission_genesis_pool_meets_configured_minimum(#[case] fission_minimum: 
     let fission = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
         iterations: state.params.entropy_packing_iterations,
     };
-    assert!(
-        snapshot
-            .partition_assignments
-            .data_partitions
-            .values()
-            .chain(snapshot.partition_assignments.capacity_partitions.values())
-            .all(|assignment| assignment.packing == fission)
-    );
+    assert_genesis_assignments_use(&snapshot, fission);
 }
 
 /// With fewer distinct miners than replicas per slot, backfill fills each
@@ -705,43 +718,6 @@ async fn fission_genesis_with_too_few_distinct_miners() {
             .all(|pledge| pledge.partition_hash.is_some()),
         "a genesis pledge has no partition"
     );
-}
-
-/// Every node that builds the genesis epoch snapshot (the genesis node, a
-/// restart, a syncing peer) gets the same pool and assignments.
-#[tokio::test]
-async fn fission_genesis_snapshot_is_deterministic() {
-    let config = test_config_with_fission(0);
-    let output = build_signed_genesis_block(&config, &test_miners())
-        .await
-        .unwrap();
-    let first = EpochSnapshot::new(output.block.clone(), output.commitments.clone(), &config);
-    let second = EpochSnapshot::new(output.block, output.commitments, &config);
-    assert_eq!(first.partition_resize, second.partition_resize);
-    assert_eq!(first.all_active_partitions, second.all_active_partitions);
-    assert_eq!(
-        first.partition_assignments.data_partitions,
-        second.partition_assignments.data_partitions
-    );
-    assert_eq!(
-        first.partition_assignments.capacity_partitions,
-        second.partition_assignments.capacity_partitions
-    );
-    for ledger in first.ledgers.active_ledgers() {
-        let first_slots: Vec<_> = first
-            .ledgers
-            .get_slots(ledger)
-            .iter()
-            .map(|slot| slot.partitions.clone())
-            .collect();
-        let second_slots: Vec<_> = second
-            .ledgers
-            .get_slots(ledger)
-            .iter()
-            .map(|slot| slot.partitions.clone())
-            .collect();
-        assert_eq!(first_slots, second_slots);
-    }
 }
 
 /// A config that makes genesis Fission's activation block is refused for a
@@ -863,27 +839,26 @@ async fn fission_genesis_uses_fixed_activation_difficulty() {
         .unwrap()
         .activation_difficulty = Some(U256::from(1_000_000_u64));
     let later_config = Config::new_with_random_peer_id(later_config);
-    let err = build_signed_genesis_block(&later_config, &miners)
+    let signed = build_signed_genesis_block(&later_config, &miners)
         .await
         .err()
-        .expect("a later E must reject the fixed difficulty");
-    assert!(
-        err.to_string().contains("activation_difficulty")
-            && err.to_string().contains("not the Fission activation block"),
-        "{err}"
-    );
-    let err = build_genesis_block_from_commitments(
+        .expect("a later E must reject the fixed difficulty")
+        .to_string();
+    let from_commitments = build_genesis_block_from_commitments(
         &later_config,
         legacy.commitments.clone(),
         &miners[0].signing_key,
     )
     .err()
-    .expect("a later E must reject the fixed difficulty");
-    assert!(
-        err.to_string().contains("activation_difficulty")
-            && err.to_string().contains("not the Fission activation block"),
-        "{err}"
-    );
+    .expect("a later E must reject the fixed difficulty")
+    .to_string();
+    for err in [signed, from_commitments] {
+        assert!(
+            err.contains("activation_difficulty")
+                && err.contains("not the Fission activation block"),
+            "{err}"
+        );
+    }
 
     // With no fixed value, a later activation passes as before.
     let later_config = test_config_with_fission(1_800_000_000);

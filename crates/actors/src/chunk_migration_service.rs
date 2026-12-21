@@ -1848,50 +1848,33 @@ mod tests {
         Ok(())
     }
 
-    /// A present previous item that has no Submit entry means this ledger
-    /// starts here. The tx is indexed at offset 0.
-    #[test]
-    fn previous_item_without_this_ledger_indexes_at_zero() -> eyre::Result<()> {
-        let mut f = fixture(1, Some(u64::MAX))?;
-        set_block_height(&mut f, 1);
-        f.block_index.push_item(
-            &BlockIndexItem {
-                block_hash: H256::random(),
-                num_ledgers: 1,
-                ledgers: vec![LedgerIndexItem {
-                    total_chunks: 9,
-                    tx_root: H256::zero(),
-                    ledger: DataLedger::Publish,
-                }],
-            },
-            0,
-        )?;
-        f.ensure_block_indexed()?;
-
-        index_fixture_block(&f)?;
-
-        let rows = f.rows()?;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, PartitionChunkOffset::from(0));
-        assert_eq!(rows[0].1.start_offset.0, 0);
-        Ok(())
-    }
-
     /// The previous item's chunk count for this ledger is this block's start.
-    /// A 1-chunk tx after 4 existing chunks lands at partition offset 4.
+    /// No Submit entry starts this ledger at 0. A Submit total of 4 starts
+    /// the tx at partition offset 4.
+    #[rstest::rstest]
+    #[case::no_submit_entry(DataLedger::Publish, 9, 0)]
+    #[case::submit_total(DataLedger::Submit, 4, 4)]
     #[test]
-    fn previous_ledger_total_is_the_start_offset() -> eyre::Result<()> {
+    fn previous_ledger_sets_the_start_offset(
+        #[case] ledger: DataLedger,
+        #[case] total_chunks: u64,
+        #[case] start: i32,
+    ) -> eyre::Result<()> {
         let mut f = fixture(1, Some(u64::MAX))?;
         set_block_height(&mut f, 1);
-        let submit = &f.block.data_ledgers[DataLedger::Submit];
+        let tx_root = if ledger == DataLedger::Submit {
+            f.block.data_ledgers[DataLedger::Submit].tx_root
+        } else {
+            H256::zero()
+        };
         f.block_index.push_item(
             &BlockIndexItem {
                 block_hash: H256::random(),
                 num_ledgers: 1,
                 ledgers: vec![LedgerIndexItem {
-                    total_chunks: 4,
-                    tx_root: submit.tx_root,
-                    ledger: DataLedger::Submit,
+                    total_chunks,
+                    tx_root,
+                    ledger,
                 }],
             },
             0,
@@ -1902,15 +1885,17 @@ mod tests {
 
         let rows = f.rows()?;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, PartitionChunkOffset::from(4));
-        assert_eq!(rows[0].1.start_offset.0, 4);
-        assert_eq!(
-            f.sm.partition_offsets_for_commitment_chunk(
-                f.tx.header.data_commitment(&f.config.data_tree_geometry()),
-                TxChunkOffset::from(0)
-            )?,
-            Some(vec![PartitionChunkOffset::from(4)])
-        );
+        assert_eq!(rows[0].0, PartitionChunkOffset::from(start));
+        assert_eq!(rows[0].1.start_offset.0, start);
+        if start != 0 {
+            assert_eq!(
+                f.sm.partition_offsets_for_commitment_chunk(
+                    f.tx.header.data_commitment(&f.config.data_tree_geometry()),
+                    TxChunkOffset::from(0)
+                )?,
+                Some(vec![PartitionChunkOffset::from(start)])
+            );
+        }
         Ok(())
     }
 
@@ -2709,19 +2694,24 @@ mod tests {
         Ok(())
     }
 
-    /// One uninitialized interval over a large span must be classified in one
-    /// interval read. A per-offset `get_chunk_type` walk is what a crashed
-    /// node repeats every tick until packing finishes.
-    #[tokio::test]
-    async fn worker_classifies_large_uninitialized_span_without_per_chunk_scan() -> eyre::Result<()>
-    {
-        const SPAN: u64 = 1_000_000;
+    /// One Submit module over `span` chunks, indexed, and a worker.
+    /// `fragment` writes `Interrupted` on every even offset before the index,
+    /// so the span is many short runs. The shutdown signal stays alive for the
+    /// drain: dropping it stops the worker.
+    struct LargeSpanWorker {
+        _tmp: irys_testing_utils::utils::tempfile::TempDir,
+        _shutdown: reth::tasks::shutdown::Signal,
+        sm: Arc<StorageModule>,
+        worker: BodyMigrationWorker,
+    }
+
+    fn large_uninitialized_worker(span: u64, fragment: bool) -> eyre::Result<LargeSpanWorker> {
         let chunk_size = 8_u64;
         let tmp = TempDirBuilder::new().with_tracing().build();
         let mut node_config = NodeConfig {
             consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
                 chunk_size,
-                num_chunks_in_partition: SPAN,
+                num_chunks_in_partition: span,
                 num_chunks_in_recall_range: 2,
                 num_partitions_per_slot: irys_types::ReplicaCount::new(1),
                 entropy_packing_iterations: 1,
@@ -2745,20 +2735,29 @@ mod tests {
                         &config.consensus,
                     ),
                 }),
-                submodules: vec![(partition_chunk_offset_ie!(0, SPAN), "hdd0".into())],
+                submodules: vec![(partition_chunk_offset_ie!(0, span), "hdd0".into())],
             },
             &config,
         )?);
-        let data_root = H256::random();
+        if fragment {
+            let mut intervals = sm.intervals().write().unwrap();
+            for offset in (0..span).step_by(2) {
+                StorageModule::cut_then_insert_interval_if_touching(
+                    &mut intervals,
+                    PartitionChunkOffset::from(offset),
+                    ChunkType::Interrupted,
+                );
+            }
+        }
         let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_root: DataRoot(data_root),
-                data_size: SPAN * chunk_size,
+                data_root: DataRoot(H256::random()),
+                data_size: span * chunk_size,
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let last = u32::try_from(SPAN - 1)?;
+        let last = u32::try_from(span - 1)?;
         sm.index_transaction_data(
             &data_tx,
             &vec![1, 2, 3, 4],
@@ -2766,13 +2765,12 @@ mod tests {
             1,
             DataLedger::Submit,
         )?;
-
         let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![sm.clone()])));
         let db = DatabaseProvider::for_testing(
             &(tmp.path().join("irys_db")),
             &(tmp.path().join("irys_db")).join("cache"),
         )?;
-        let (_shutdown_signal, shutdown) = reth::tasks::shutdown::signal();
+        let (shutdown_signal, shutdown) = reth::tasks::shutdown::signal();
         let (senders, _receivers) = ServiceSenders::new();
         let worker = BodyMigrationWorker::new(
             guard,
@@ -2782,9 +2780,24 @@ mod tests {
             shutdown,
             senders.data_sync.clone(),
         );
+        Ok(LargeSpanWorker {
+            _tmp: tmp,
+            _shutdown: shutdown_signal,
+            sm,
+            worker,
+        })
+    }
 
+    /// One uninitialized interval over a large span must be classified in one
+    /// interval read. A per-offset `get_chunk_type` walk is what a crashed
+    /// node repeats every tick until packing finishes.
+    #[tokio::test]
+    async fn worker_classifies_large_uninitialized_span_without_per_chunk_scan() -> eyre::Result<()>
+    {
+        const SPAN: u64 = 1_000_000;
+        let opened = large_uninitialized_worker(SPAN, false)?;
         let drain_started = std::time::Instant::now();
-        let pass = worker.drain_pass().await;
+        let pass = opened.worker.drain_pass().await;
         let drain = drain_started.elapsed();
         eprintln!(
             "large uninitialized span: drain_pass={drain:?} unwritable={} written={} chunk_type_reads={}",
@@ -2792,7 +2805,7 @@ mod tests {
         );
         assert_eq!(pass.written, 0);
         assert_eq!(pass.unwritable, SPAN as usize);
-        assert_eq!(sm.pending_body_migrations()?[0].1.attempts, 0);
+        assert_eq!(opened.sm.pending_body_migrations()?[0].1.attempts, 0);
         assert_eq!(
             pass.chunk_type_reads, 0,
             "an uninitialized span is one interval jump; a per-offset scan calls get_chunk_type once per chunk"
@@ -2807,85 +2820,10 @@ mod tests {
     #[tokio::test]
     async fn worker_jumps_fragmented_uninitialized_span_in_one_pass() -> eyre::Result<()> {
         const SPAN: u64 = 40_000;
-        let chunk_size = 8_u64;
-        let tmp = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig {
-            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
-                chunk_size,
-                num_chunks_in_partition: SPAN,
-                num_chunks_in_recall_range: 2,
-                num_partitions_per_slot: irys_types::ReplicaCount::new(1),
-                entropy_packing_iterations: 1,
-                chain_id: 1,
-                ..ConsensusConfig::testing()
-            }),
-            base_directory: tmp.path().to_path_buf(),
-            ..NodeConfig::testing()
-        };
-        node_config.storage.max_pending_write_bytes = Some(u64::MAX);
-        let config = Config::new_with_random_peer_id(node_config);
-        let sm = Arc::new(StorageModule::new(
-            &StorageModuleInfo {
-                id: 0,
-                partition_assignment: Some(PartitionAssignment {
-                    ledger_id: Some(DataLedger::Submit.into()),
-                    slot_index: Some(0),
-                    miner_address: IrysAddress::from([0xAA; 20]),
-                    partition_hash: H256::random(),
-                    packing: irys_types::partition_packing::PartitionPacking::legacy(
-                        &config.consensus,
-                    ),
-                }),
-                submodules: vec![(partition_chunk_offset_ie!(0, SPAN), "hdd0".into())],
-            },
-            &config,
-        )?);
-        {
-            let mut intervals = sm.intervals().write().unwrap();
-            for offset in (0..SPAN).step_by(2) {
-                StorageModule::cut_then_insert_interval_if_touching(
-                    &mut intervals,
-                    PartitionChunkOffset::from(offset),
-                    ChunkType::Interrupted,
-                );
-            }
-        }
-        let data_root = H256::random();
-        let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                data_root: DataRoot(data_root),
-                data_size: SPAN * chunk_size,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        let last = u32::try_from(SPAN - 1)?;
-        sm.index_transaction_data(
-            &data_tx,
-            &vec![1, 2, 3, 4],
-            LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(0_u32, last)),
-            1,
-            DataLedger::Submit,
-        )?;
-
-        let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![sm.clone()])));
-        let db = DatabaseProvider::for_testing(
-            &(tmp.path().join("irys_db")),
-            &(tmp.path().join("irys_db")).join("cache"),
-        )?;
-        let (_shutdown_signal, shutdown) = reth::tasks::shutdown::signal();
-        let (senders, _receivers) = ServiceSenders::new();
-        let worker = BodyMigrationWorker::new(
-            guard,
-            db,
-            config,
-            Arc::new(Notify::new()),
-            shutdown,
-            senders.data_sync.clone(),
-        );
-
+        let opened = large_uninitialized_worker(SPAN, true)?;
+        let sm = &opened.sm;
         let drain_started = std::time::Instant::now();
-        let pass = worker.drain_pass().await;
+        let pass = opened.worker.drain_pass().await;
         let drain = drain_started.elapsed();
         eprintln!(
             "fragmented uninitialized span: drain_pass={drain:?} unwritable={} written={} classify_index_steps={}",
@@ -3240,6 +3178,37 @@ mod tests {
         Ok(())
     }
 
+    /// Install the named pause on the fill thread and run one offset-0 lookup.
+    fn spawn_paused_fill(
+        snapshot_lookup: bool,
+        gate: Arc<SubmitIndexBodyPause>,
+        guard: StorageModulesReadGuard,
+        data_commitment: DataCommitment,
+        data_root: DataRoot,
+        data_size: u64,
+        geometry: Geometry,
+    ) -> std::thread::JoinHandle<(Result<bool, MigrationError>, Vec<Option<UnpackedChunk>>)> {
+        std::thread::spawn(move || {
+            if snapshot_lookup {
+                SUBMIT_SNAPSHOT_LOOKUP_PAUSE.with(|slot| *slot.borrow_mut() = Some(gate));
+            } else {
+                SUBMIT_INDEX_BODY_PAUSE.with(|slot| *slot.borrow_mut() = Some(gate));
+            }
+            let mut bodies = vec![None];
+            let unread = fill_submit_misses(
+                &guard,
+                data_commitment,
+                data_root,
+                data_size,
+                TxChunkOffset::from(0),
+                &[0],
+                &mut bodies,
+                &geometry,
+            );
+            (unread, bodies)
+        })
+    }
+
     /// An empty lookup is a miss only if the assignment stays unchanged.
     #[test]
     fn submit_fallback_reports_unread_when_assignment_changes_before_index_lookup()
@@ -3269,23 +3238,15 @@ mod tests {
         f.sm.force_sync_pending_chunks()?;
 
         let gate = Arc::new(SubmitIndexBodyPause::new());
-        let gate_worker = Arc::clone(&gate);
-        let guard = f.guard.clone();
-        let worker = std::thread::spawn(move || {
-            SUBMIT_SNAPSHOT_LOOKUP_PAUSE.with(|slot| *slot.borrow_mut() = Some(gate_worker));
-            let mut bodies = vec![None];
-            let unread = fill_submit_misses(
-                &guard,
-                data_commitment,
-                data_root,
-                data_size,
-                TxChunkOffset::from(0),
-                &[0],
-                &mut bodies,
-                &geometry,
-            );
-            (unread, bodies)
-        });
+        let worker = spawn_paused_fill(
+            true,
+            Arc::clone(&gate),
+            f.guard.clone(),
+            data_commitment,
+            data_root,
+            data_size,
+            geometry,
+        );
 
         assert!(
             gate.wait_arrived(Duration::from_secs(10)),
@@ -3322,27 +3283,16 @@ mod tests {
         f.sm.force_sync_pending_chunks()?;
 
         let gate = Arc::new(SubmitIndexBodyPause::new());
-        let gate_worker = Arc::clone(&gate);
-        let guard = f.guard.clone();
         let geometry = f.config.data_tree_geometry();
-        let data_commitment = f.tx.header.data_commitment(&geometry);
-        let data_root = f.tx.header.data_root;
-        let data_size = f.tx.header.data_size;
-        let worker = std::thread::spawn(move || {
-            SUBMIT_INDEX_BODY_PAUSE.with(|slot| *slot.borrow_mut() = Some(gate_worker));
-            let mut bodies = vec![None];
-            let unread = fill_submit_misses(
-                &guard,
-                data_commitment,
-                data_root,
-                data_size,
-                TxChunkOffset::from(0),
-                &[0],
-                &mut bodies,
-                &geometry,
-            );
-            (unread, bodies)
-        });
+        let worker = spawn_paused_fill(
+            false,
+            Arc::clone(&gate),
+            f.guard.clone(),
+            f.tx.header.data_commitment(&geometry),
+            f.tx.header.data_root,
+            f.tx.header.data_size,
+            geometry,
+        );
 
         assert!(
             gate.wait_arrived(Duration::from_secs(10)),
@@ -3363,12 +3313,71 @@ mod tests {
         Ok(())
     }
 
-    /// Publish migration, cache empty. The earlier Submit module's durable
-    /// read fails. The later Submit module holds the body. That body is copied
-    /// onto the Publish module.
+    #[derive(Clone, Copy, Debug)]
+    enum SubmitReadFault {
+        /// Truncate the chunk file so the durable body read fails.
+        DurableBody,
+        /// Fail data-root index reads. The body stays on disk.
+        DataRootIndex,
+    }
+
+    /// Apply `fault` and check it took. A durable fault truncates the file.
+    /// An index fault fails the lookup and leaves the body readable.
+    fn break_submit(
+        module: &StorageModule,
+        fault: SubmitReadFault,
+        data_commitment: DataCommitment,
+    ) -> eyre::Result<()> {
+        match fault {
+            SubmitReadFault::DurableBody => {
+                truncate_chunk_file(module)?;
+                let broken_read = module.read_durable_bodies(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                );
+                assert!(
+                    broken_read.is_err(),
+                    "the Submit module's body read must fail, got {broken_read:?}"
+                );
+            }
+            SubmitReadFault::DataRootIndex => {
+                module.fail_data_root_index_reads(true);
+                let index_read = module.partition_offsets_for_commitment_chunk(
+                    data_commitment,
+                    TxChunkOffset::from(0),
+                );
+                assert!(
+                    index_read.is_err(),
+                    "the Submit module's index read must fail, got {index_read:?}"
+                );
+                assert!(
+                    module
+                        .read_durable_bodies(
+                            PartitionChunkOffset::from(0),
+                            PartitionChunkOffset::from(0),
+                        )?
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .is_some(),
+                    "the Submit module's body is still readable"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish migration, cache empty. The earlier Submit read fails. The
+    /// later Submit module holds the body, and that body is copied onto
+    /// Publish. A durable-body fault is applied before index publish. An
+    /// index fault is applied after, so publish can still read the data root.
+    #[rstest::rstest]
+    #[case::durable_body(SubmitReadFault::DurableBody)]
+    #[case::data_root_index(SubmitReadFault::DataRootIndex)]
     #[tokio::test]
-    async fn submit_fallback_migrates_from_later_module_when_earlier_read_fails() -> eyre::Result<()>
-    {
+    async fn submit_fallback_migrates_when_the_earlier_read_fails(
+        #[case] fault: SubmitReadFault,
+    ) -> eyre::Result<()> {
         let f = fixture(1, Some(u64::MAX))?;
         let broken = submit_module(&f.config, 1, 0)?;
         let healthy = submit_module(&f.config, 2, 0)?;
@@ -3391,13 +3400,10 @@ mod tests {
             .map_err(|err| eyre::eyre!("write healthy replica: {err:?}"))?;
         broken.force_sync_pending_chunks()?;
         healthy.force_sync_pending_chunks()?;
-        truncate_chunk_file(&broken)?;
-        let broken_read = broken
-            .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0));
-        assert!(
-            broken_read.is_err(),
-            "the earlier Submit module's body read must fail, got {broken_read:?}"
-        );
+        let commitment = f.tx.header.data_commitment(&f.config.data_tree_geometry());
+        if matches!(fault, SubmitReadFault::DurableBody) {
+            break_submit(&broken, fault, commitment)?;
+        }
         assert!(
             healthy
                 .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?
@@ -3416,6 +3422,9 @@ mod tests {
             publish.clone(),
         ])));
         index_publish(&f, &guard)?;
+        if matches!(fault, SubmitReadFault::DataRootIndex) {
+            break_submit(&broken, fault, commitment)?;
+        }
         assert_eq!(publish.pending_body_migrations()?.len(), 1);
         assert_eq!(publish.pending_body_migrations()?[0].1.attempts, 0);
 
@@ -3439,9 +3448,15 @@ mod tests {
 
     /// The only Submit replica cannot be read. That pass is not "no local
     /// source": the row stays, and the attempt count stays at zero, including
-    /// after `MAX_BODY_MIGRATION_ATTEMPTS` passes.
+    /// after `MAX_BODY_MIGRATION_ATTEMPTS` passes. A durable-body fault is
+    /// applied before index publish. An index fault is applied after.
+    #[rstest::rstest]
+    #[case::durable_body(SubmitReadFault::DurableBody)]
+    #[case::data_root_index(SubmitReadFault::DataRootIndex)]
     #[tokio::test]
-    async fn unread_submit_replica_does_not_count_toward_retirement() -> eyre::Result<()> {
+    async fn unread_submit_does_not_count_toward_retirement(
+        #[case] fault: SubmitReadFault,
+    ) -> eyre::Result<()> {
         let f = fixture(1, Some(u64::MAX))?;
         let broken = submit_module(&f.config, 1, 0)?;
         let publish = publish_module(&f.config, 3, 0)?;
@@ -3455,142 +3470,10 @@ mod tests {
             .write_data_chunk(&unpacked_at(&f, 0))
             .map_err(|err| eyre::eyre!("write broken replica: {err:?}"))?;
         broken.force_sync_pending_chunks()?;
-        truncate_chunk_file(&broken)?;
-        let broken_read = broken
-            .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0));
-        assert!(
-            broken_read.is_err(),
-            "the Submit module's body read must fail, got {broken_read:?}"
-        );
-        clear_pending(&broken)?;
-
-        let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![
-            broken.clone(),
-            publish.clone(),
-        ])));
-        index_publish(&f, &guard)?;
-        let worker = worker_for(&f, guard);
-        for pass_n in 1..=MAX_BODY_MIGRATION_ATTEMPTS {
-            let pass = worker.drain_pass().await;
-            assert_eq!(pass.written, 0, "pass {pass_n}");
-            assert_eq!(pass.retired, 0, "pass {pass_n}");
-            let rows = publish.pending_body_migrations()?;
-            assert_eq!(
-                rows.len(),
-                1,
-                "pass {pass_n} must keep the row while the Submit replica is unreadable"
-            );
-            assert_eq!(
-                rows[0].1.attempts, 0,
-                "pass {pass_n} must not count an unread Submit replica"
-            );
+        let commitment = f.tx.header.data_commitment(&f.config.data_tree_geometry());
+        if matches!(fault, SubmitReadFault::DurableBody) {
+            break_submit(&broken, fault, commitment)?;
         }
-        Ok(())
-    }
-
-    /// Publish migration, cache empty. The earlier Submit module's index read
-    /// fails. Its body is still on disk. The later Submit module holds the
-    /// same body, and that body is copied onto the Publish module.
-    #[tokio::test]
-    async fn submit_fallback_migrates_when_earlier_index_read_fails() -> eyre::Result<()> {
-        let f = fixture(1, Some(u64::MAX))?;
-        let broken = submit_module(&f.config, 1, 0)?;
-        let healthy = submit_module(&f.config, 2, 0)?;
-        let publish = publish_module(&f.config, 3, 0)?;
-        publish.pack_with_zeros();
-        write_real_entropy(&broken, &f.config)?;
-        write_real_entropy(&healthy, &f.config)?;
-
-        let submit_guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![
-            broken.clone(),
-            healthy.clone(),
-        ])));
-        index_on(&f, &submit_guard)?;
-        let chunk = unpacked_at(&f, 0);
-        broken
-            .write_data_chunk(&chunk)
-            .map_err(|err| eyre::eyre!("write broken replica: {err:?}"))?;
-        healthy
-            .write_data_chunk(&chunk)
-            .map_err(|err| eyre::eyre!("write healthy replica: {err:?}"))?;
-        broken.force_sync_pending_chunks()?;
-        healthy.force_sync_pending_chunks()?;
-        clear_pending(&broken)?;
-        clear_pending(&healthy)?;
-
-        let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![
-            broken.clone(),
-            healthy.clone(),
-            publish.clone(),
-        ])));
-        index_publish(&f, &guard)?;
-        broken.fail_data_root_index_reads(true);
-        let index_read = broken.partition_offsets_for_commitment_chunk(
-            f.tx.header.data_commitment(&f.config.data_tree_geometry()),
-            TxChunkOffset::from(0),
-        );
-        assert!(
-            index_read.is_err(),
-            "the earlier Submit module's index read must fail, got {index_read:?}"
-        );
-        assert!(
-            broken
-                .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?
-                .into_iter()
-                .next()
-                .flatten()
-                .is_some(),
-            "the earlier Submit module's body is still readable"
-        );
-        assert!(
-            healthy
-                .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?
-                .into_iter()
-                .next()
-                .flatten()
-                .is_some(),
-            "the later Submit module holds the body"
-        );
-        assert_eq!(publish.pending_body_migrations()?.len(), 1);
-        assert_eq!(publish.pending_body_migrations()?[0].1.attempts, 0);
-
-        let pass = worker_for(&f, guard).drain_pass().await;
-        assert_eq!(
-            pass.written, 1,
-            "the body on the later Submit module must migrate"
-        );
-        assert_eq!(pass.retired, 0);
-        assert!(
-            publish.is_data_write_pending_at(PartitionChunkOffset::from(0)),
-            "Publish must queue the body copied from the later Submit module"
-        );
-        assert_eq!(
-            publish.pending_body_migrations()?[0].1.attempts,
-            0,
-            "a copied body is progress, not a stall"
-        );
-        Ok(())
-    }
-
-    /// The only Submit replica's index cannot be read. The body is still on
-    /// disk. That pass is not "no local source": the row stays, and the
-    /// attempt count stays at zero, including after
-    /// `MAX_BODY_MIGRATION_ATTEMPTS` passes.
-    #[tokio::test]
-    async fn unread_submit_index_does_not_count_toward_retirement() -> eyre::Result<()> {
-        let f = fixture(1, Some(u64::MAX))?;
-        let broken = submit_module(&f.config, 1, 0)?;
-        let publish = publish_module(&f.config, 3, 0)?;
-        publish.pack_with_zeros();
-        write_real_entropy(&broken, &f.config)?;
-        index_on(
-            &f,
-            &StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![broken.clone()]))),
-        )?;
-        broken
-            .write_data_chunk(&unpacked_at(&f, 0))
-            .map_err(|err| eyre::eyre!("write broken replica: {err:?}"))?;
-        broken.force_sync_pending_chunks()?;
         clear_pending(&broken)?;
 
         let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![
@@ -3598,25 +3481,14 @@ mod tests {
             publish.clone(),
         ])));
         index_publish(&f, &guard)?;
-        broken.fail_data_root_index_reads(true);
-        let index_read = broken.partition_offsets_for_commitment_chunk(
-            f.tx.header.data_commitment(&f.config.data_tree_geometry()),
-            TxChunkOffset::from(0),
-        );
-        assert!(
-            index_read.is_err(),
-            "the Submit module's index read must fail, got {index_read:?}"
-        );
-        assert!(
-            broken
-                .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?
-                .into_iter()
-                .next()
-                .flatten()
-                .is_some(),
-            "the Submit module's body is still readable"
-        );
+        if matches!(fault, SubmitReadFault::DataRootIndex) {
+            break_submit(&broken, fault, commitment)?;
+        }
 
+        let why = match fault {
+            SubmitReadFault::DurableBody => "Submit replica",
+            SubmitReadFault::DataRootIndex => "Submit index",
+        };
         let worker = worker_for(&f, guard);
         for pass_n in 1..=MAX_BODY_MIGRATION_ATTEMPTS {
             let pass = worker.drain_pass().await;
@@ -3626,11 +3498,11 @@ mod tests {
             assert_eq!(
                 rows.len(),
                 1,
-                "pass {pass_n} must keep the row while the Submit index is unreadable"
+                "pass {pass_n} must keep the row while the {why} is unreadable"
             );
             assert_eq!(
                 rows[0].1.attempts, 0,
-                "pass {pass_n} must not count an unread Submit index"
+                "pass {pass_n} must not count an unread {why}"
             );
         }
         Ok(())
@@ -3649,21 +3521,16 @@ mod tests {
     }
 
     /// No pending rows: the pass did sample the backlog, and the sample is 0.
+    /// A pause with nothing queued is the same sample, not a skipped backlog.
+    #[rstest::rstest]
+    #[case::empty(false)]
+    #[case::paused(true)]
     #[tokio::test]
-    async fn empty_pass_records_a_zero_pending_gauge() -> eyre::Result<()> {
+    async fn empty_pass_records_a_zero_pending_gauge(#[case] paused: bool) -> eyre::Result<()> {
         let f = fixture(3, Some(u64::MAX))?;
-        let pass = f.worker().drain_pass().await;
-        assert!(pass.recorded_gauges);
-        assert_eq!(pass.rows, 0);
-        assert!(f.rows()?.is_empty());
-        Ok(())
-    }
-
-    /// A pause with nothing queued is not a skipped backlog.
-    #[tokio::test]
-    async fn paused_module_with_no_pending_rows_still_records_zero() -> eyre::Result<()> {
-        let f = fixture(3, Some(u64::MAX))?;
-        f.sm.pause_data_writes();
+        if paused {
+            f.sm.pause_data_writes();
+        }
         let pass = f.worker().drain_pass().await;
         assert!(
             pass.recorded_gauges,

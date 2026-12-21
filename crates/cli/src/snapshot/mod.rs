@@ -550,37 +550,14 @@ mod round_trip_tests {
         build_source(src_keep.path());
         let (_keep, archive) = build_snapshot(src_keep.path(), 4245);
         for name in [SUBMODULES_FILE, ".IRYS_SUBMODULES.TOML"] {
-            let staging = TempDirBuilder::new().build();
-            let f = std::fs::File::open(&archive).expect("open");
-            let dec = zstd::Decoder::new(std::io::BufReader::new(f)).expect("dec");
-            tar::Archive::new(dec)
-                .unpack(staging.path())
-                .expect("unpack");
-            std::fs::write(
-                staging.path().join(name),
-                b"submodule_paths = [\"/attacker\"]",
-            )
-            .expect("write declared map");
-            let files = super::archive::build_file_list(staging.path()).unwrap();
-            let mut manifest: super::manifest::SnapshotManifest = serde_json::from_str(
-                &std::fs::read_to_string(staging.path().join("manifest.json")).unwrap(),
-            )
-            .unwrap();
-            manifest.files = files;
-            std::fs::write(
-                staging.path().join("manifest.json"),
-                serde_json::to_string_pretty(&manifest).unwrap(),
-            )
-            .expect("rewrite manifest");
-            let out_dir = TempDirBuilder::new().build();
-            let crafted = out_dir.path().join("map.tar.zst");
-            let out_f = std::fs::File::create(&crafted).expect("create");
-            let enc = zstd::Encoder::new(std::io::BufWriter::new(out_f), 3).expect("enc");
-            let mut builder = tar::Builder::new(enc);
-            builder.follow_symlinks(false);
-            builder.append_dir_all(".", staging.path()).expect("append");
-            builder.into_inner().unwrap().finish().expect("finish");
-
+            let (_crafted_keep, crafted) = repack(
+                &archive,
+                Some(&|staging: &Path| {
+                    std::fs::write(staging.join(name), b"submodule_paths = [\"/attacker\"]")
+                        .expect("write declared map");
+                }),
+                None,
+            );
             let target_keep = TempDirBuilder::new().build();
             let target_dir = target_keep.path().join("node");
             std::fs::create_dir_all(&target_dir).expect("mk target");
@@ -610,44 +587,17 @@ mod round_trip_tests {
         let src_keep = TempDirBuilder::new().build();
         build_source(src_keep.path());
         let (_keep, archive) = build_snapshot(src_keep.path(), 4244);
-
-        // Corrupt by stamping over the consensus mdbx with garbage post-pack.
-        let staging = TempDirBuilder::new().build();
-        let f = std::fs::File::open(&archive).expect("open");
-        let dec = zstd::Decoder::new(std::io::BufReader::new(f)).expect("dec");
-        tar::Archive::new(dec)
-            .unpack(staging.path())
-            .expect("unpack");
-        std::fs::write(
-            staging.path().join("irys_consensus_data/mdbx.dat"),
-            b"not-a-real-mdbx",
-        )
-        .expect("corrupt mdbx");
-
-        // Rebuild manifest checksums against the now-corrupted file so checksum
-        // validation passes during import; sanity check is the layer under test.
-        let files = super::archive::build_file_list(staging.path()).unwrap();
-        let mut manifest: super::manifest::SnapshotManifest = serde_json::from_str(
-            &std::fs::read_to_string(staging.path().join("manifest.json")).unwrap(),
-        )
-        .unwrap();
-        manifest.files = files;
-        std::fs::write(
-            staging.path().join("manifest.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .expect("rewrite manifest");
-
-        // Output the archive into a SEPARATE dir so it isn't picked up by
-        // build_file_list above.
-        let out_dir = TempDirBuilder::new().build();
-        let bad_path = out_dir.path().join("bad.tar.zst");
-        let out_f = std::fs::File::create(&bad_path).expect("create");
-        let enc = zstd::Encoder::new(std::io::BufWriter::new(out_f), 3).expect("enc");
-        let mut builder = tar::Builder::new(enc);
-        builder.follow_symlinks(false);
-        builder.append_dir_all(".", staging.path()).expect("append");
-        builder.into_inner().unwrap().finish().expect("finish");
+        let (_crafted_keep, bad_path) = repack(
+            &archive,
+            Some(&|staging: &Path| {
+                std::fs::write(
+                    staging.join("irys_consensus_data/mdbx.dat"),
+                    b"not-a-real-mdbx",
+                )
+                .expect("corrupt mdbx");
+            }),
+            None,
+        );
 
         let target_keep = TempDirBuilder::new().build();
         let target_dir = target_keep.path().join("preserve_me");
@@ -677,22 +627,8 @@ mod round_trip_tests {
     #[test]
     fn import_rejects_existing_non_empty_data_dir_without_force() {
         let src_keep = TempDirBuilder::new().build();
-        let src_dir = src_keep.path().to_path_buf();
-        build_source(&src_dir);
-
-        let out_dir = TempDirBuilder::new().build();
-        let archive_path = out_dir.path().join("snap.tar.zst");
-        run_export(ExportOpts {
-            data_dir: src_dir,
-            output: archive_path.clone(),
-            include_caches: false,
-            chain_id: 11,
-            copy_flags: irys_database::snapshot::CopyFlags {
-                compact: true,
-                throttle_mvcc: true,
-            },
-        })
-        .expect("export");
+        build_source(src_keep.path());
+        let (_out, archive_path) = build_snapshot(src_keep.path(), 11);
 
         let target_keep = TempDirBuilder::new().build();
         let target_dir = target_keep.path().join("populated");
@@ -712,28 +648,11 @@ mod round_trip_tests {
 
     #[test]
     fn forced_import_of_v6_with_a_data_transaction_leaves_the_target_unchanged() {
-        let src_keep = TempDirBuilder::new().build();
-        let src_dir = src_keep.path().to_path_buf();
-        build_v6_source(&src_dir, true);
-        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
-
-        let (_target_keep, target_dir) = populated_target();
-        let before = file_bytes(&target_dir);
-        let err = run_import(ImportOpts {
-            input: archive_path,
-            data_dir: target_dir.clone(),
-            force: true,
-            expected_chain_id: 4242,
-            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
-        })
-        .expect_err("a V6 snapshot with a data transaction must be refused");
-        assert_eq!(
-            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
-            Some(
-                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-            )
+        forced_import_refuses_data_transactions(
+            DatabaseVersion::V6,
+            4242,
+            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader,
         );
-        assert_eq!(file_bytes(&target_dir), before);
     }
 
     #[test]
@@ -781,121 +700,78 @@ mod round_trip_tests {
         assert_eq!(file_bytes(&target_dir), before);
     }
 
-    /// A declared path under a genesis file, or a declared node-local Reth file,
-    /// is refused before the target changes.
+    /// A declared path that is not an exported chain file is refused before
+    /// the target changes.
+    #[derive(Clone, Copy, Debug)]
+    enum PathEdit {
+        GenesisDir,
+        Secret,
+        Sidecar,
+        BareFile,
+    }
+
+    #[rstest::rstest]
+    #[case::genesis(".irys_genesis.json/part", PathEdit::GenesisDir, 4246, "plain file")]
+    #[case::jwt("reth/jwt.hex", PathEdit::Secret, 4246, "not an exported Reth path")]
+    #[case::sidecar("reth/db/other", PathEdit::Sidecar, 4246, "not an exported Reth path")]
+    #[case::bare_block_index("block_index", PathEdit::BareFile, 4251, "directory")]
+    #[case::jwt_upper("reth/JWT.HEX", PathEdit::Secret, 4252, "not an exported Reth path")]
+    #[case::mdbx_upper(
+        "reth/db/MDBX.DAT",
+        PathEdit::Secret,
+        4252,
+        "not an exported Reth path"
+    )]
     #[test]
-    fn forced_import_refuses_a_genesis_descendant_and_a_declared_jwt() {
+    fn forced_import_refuses_a_declared_path(
+        #[case] rel: &str,
+        #[case] edit: PathEdit,
+        #[case] chain_id: u64,
+        #[case] needle: &str,
+    ) {
         let src_keep = TempDirBuilder::new().build();
         build_source(src_keep.path());
-        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4246);
-
-        let cases: &[(&str, Box<dyn Fn(&Path)>)] = &[
-            (
-                ".irys_genesis.json/part",
-                Box::new(|staging: &Path| {
+        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), chain_id);
+        let (_crafted_keep, crafted) = repack(
+            &archive_path,
+            Some(&|staging: &Path| match edit {
+                PathEdit::GenesisDir => {
                     let genesis = staging.join(".irys_genesis.json");
                     std::fs::remove_file(&genesis).expect("remove genesis file");
                     std::fs::create_dir(&genesis).expect("genesis dir");
                     std::fs::write(genesis.join("part"), b"part").expect("write part");
-                }),
-            ),
-            (
-                "reth/jwt.hex",
-                Box::new(|staging: &Path| {
-                    std::fs::write(staging.join("reth/jwt.hex"), b"secret").expect("write jwt");
-                }),
-            ),
-            (
-                "reth/db/other",
-                Box::new(|staging: &Path| {
-                    std::fs::write(staging.join("reth/db/other"), b"sidecar")
-                        .expect("write sidecar");
-                }),
-            ),
-        ];
-        for (label, edit) in cases {
-            let (_crafted_keep, crafted) =
-                repack_with_rebuilt_manifest(&archive_path, edit.as_ref());
-            let (_target_keep, target_dir) = populated_target();
-            let before = file_bytes(&target_dir);
-            let err = run_import(ImportOpts {
-                input: crafted,
-                data_dir: target_dir.clone(),
-                force: true,
-                expected_chain_id: 4246,
-                expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
-            })
-            .unwrap_err();
-            if label.starts_with("reth/") {
-                assert!(
-                    err.to_string().contains("not an exported Reth path"),
-                    "{label}: {err}"
-                );
-            } else {
-                assert!(err.to_string().contains("plain file"), "{label}: {err}");
-            }
-            assert_eq!(file_bytes(&target_dir), before, "{label}");
-        }
-    }
-
-    /// A bare `block_index` file is not the block-index directory. Forced import
-    /// must refuse it before the target changes.
-    #[test]
-    fn forced_import_refuses_a_bare_block_index_file() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4251);
-        let (_crafted_keep, crafted) =
-            repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
-                std::fs::write(staging.join("block_index"), b"not-a-directory").expect("bare file");
-            });
-
+                }
+                PathEdit::Secret => {
+                    std::fs::write(staging.join(rel), b"secret").expect("write path");
+                }
+                PathEdit::Sidecar => {
+                    std::fs::write(staging.join(rel), b"sidecar").expect("write sidecar");
+                }
+                PathEdit::BareFile => {
+                    std::fs::write(staging.join(rel), b"not-a-directory").expect("bare file");
+                }
+            }),
+            None,
+        );
         let (_target_keep, target_dir) = populated_target();
         let before = file_bytes(&target_dir);
         let err = run_import(ImportOpts {
             input: crafted,
             data_dir: target_dir.clone(),
             force: true,
-            expected_chain_id: 4251,
+            expected_chain_id: chain_id,
             expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
         })
-        .expect_err("a bare block_index file must be refused");
-        assert!(
-            err.to_string().contains("block_index") && err.to_string().contains("directory"),
-            "{err}"
-        );
-        assert_eq!(file_bytes(&target_dir), before);
-    }
-
-    /// Export writes `reth/db/mdbx.dat` and files under `reth/static_files/`.
-    /// Forced import must refuse `reth/JWT.HEX` and `reth/db/MDBX.DAT`.
-    #[test]
-    fn forced_import_refuses_a_mixed_case_reth_jwt() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4252);
-        for rel in ["reth/JWT.HEX", "reth/db/MDBX.DAT"] {
-            let (_crafted_keep, crafted) =
-                repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
-                    std::fs::write(staging.join(rel), b"secret").expect("write path");
-                });
-
-            let (_target_keep, target_dir) = populated_target();
-            let before = file_bytes(&target_dir);
-            let err = run_import(ImportOpts {
-                input: crafted,
-                data_dir: target_dir.clone(),
-                force: true,
-                expected_chain_id: 4252,
-                expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
-            })
-            .expect_err(rel);
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(needle), "{rel}: {message}");
+        if rel == "block_index" {
             assert!(
-                err.to_string().contains("not an exported Reth path"),
-                "{rel}: {err}"
+                message.contains("block_index") && message.contains("directory"),
+                "{message}"
             );
-            assert_eq!(file_bytes(&target_dir), before, "{rel}");
         }
+        assert_eq!(file_bytes(&target_dir), before, "{rel}");
     }
 
     /// A V3 manifest that says it includes a cache, and that carries a cache
@@ -903,37 +779,11 @@ mod round_trip_tests {
     #[test]
     fn forced_import_of_v3_with_a_cache_leaves_the_target_unchanged() {
         let src_keep = TempDirBuilder::new().build();
-        let src_dir = src_keep.path();
-        let db = open_or_create_db(
-            src_dir.join(IRYS_CONSENSUS_SUBDIR),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open consensus");
-        db.update(|tx| set_database_schema_version(tx, DatabaseVersion::V3))
-            .expect("stamp outer")
-            .expect("stamp inner");
-        drop(db);
-
-        let reth_db = src_dir.join("reth/db");
-        std::fs::create_dir_all(&reth_db).expect("mk reth");
-        let reth = DatabaseEnv::open(
-            &reth_db,
-            DatabaseEnvKind::RW,
-            DatabaseArguments::new(default_client_version())
-                .with_log_level(None)
-                .with_exclusive(Some(false)),
-        )
-        .expect("open reth");
-        reth.update(|_tx| Ok::<(), eyre::Report>(()))
-            .expect("reth outer")
-            .expect("reth inner");
-        drop(reth);
-
+        build_stamped_source(src_keep.path(), DatabaseVersion::V3, false);
         let out = TempDirBuilder::new().build();
         let archive_path = out.path().join("snap.tar.zst");
         run_export(ExportOpts {
-            data_dir: src_dir.to_path_buf(),
+            data_dir: src_keep.path().to_path_buf(),
             output: archive_path.clone(),
             include_caches: true,
             chain_id: 4253,
@@ -943,13 +793,15 @@ mod round_trip_tests {
             },
         })
         .expect("export");
-
-        let (_crafted_keep, crafted) =
-            repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
+        let (_crafted_keep, crafted) = repack(
+            &archive_path,
+            Some(&|staging: &Path| {
                 let cache = staging.join(IRYS_CACHE_SUBDIR);
                 std::fs::create_dir(&cache).expect("cache dir");
                 std::fs::write(cache.join("mdbx.dat"), b"cache").expect("cache file");
-            });
+            }),
+            None,
+        );
 
         let (_target_keep, target_dir) = populated_target();
         let before = file_bytes(&target_dir);
@@ -965,9 +817,13 @@ mod round_trip_tests {
         assert_eq!(file_bytes(&target_dir), before);
     }
 
-    fn repack_with_rebuilt_manifest(
+    /// Unpack `original`, optionally edit files and the manifest, and repack.
+    /// The file list is rebuilt only when files were edited, so a schema-only
+    /// edit still fails on the schema and not on checksums.
+    fn repack(
         original: &Path,
-        edit: &dyn Fn(&Path),
+        edit_files: Option<&dyn Fn(&Path)>,
+        edit_manifest: Option<&dyn Fn(&mut super::manifest::SnapshotManifest)>,
     ) -> (tempfile::TempDir, PathBuf) {
         let staging = TempDirBuilder::new().build();
         let f = std::fs::File::open(original).expect("open");
@@ -975,18 +831,26 @@ mod round_trip_tests {
         tar::Archive::new(dec)
             .unpack(staging.path())
             .expect("unpack");
-        edit(staging.path());
-        let files = super::archive::build_file_list(staging.path()).expect("file list");
+        if let Some(edit) = edit_files {
+            edit(staging.path());
+        }
         let manifest_path = staging.path().join("manifest.json");
         let mut manifest: super::manifest::SnapshotManifest =
             serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("read manifest"))
                 .expect("parse manifest");
-        manifest.files = files;
-        std::fs::write(
-            &manifest_path,
-            serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
-        )
-        .expect("rewrite manifest");
+        if edit_files.is_some() {
+            manifest.files = super::archive::build_file_list(staging.path()).expect("file list");
+        }
+        if let Some(edit) = edit_manifest {
+            edit(&mut manifest);
+        }
+        if edit_files.is_some() || edit_manifest.is_some() {
+            std::fs::write(
+                &manifest_path,
+                serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+            )
+            .expect("rewrite manifest");
+        }
         let out_dir = TempDirBuilder::new().build();
         let out_path = out_dir.path().join("edited.tar.zst");
         let out_f = std::fs::File::create(&out_path).expect("create");
@@ -1006,9 +870,13 @@ mod round_trip_tests {
         let src_dir = src_keep.path().to_path_buf();
         build_v6_source(&src_dir, false);
         let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
-        let (_crafted_keep, crafted) = repack_with_manifest_schema(&archive_path, |manifest| {
-            manifest.irys_schema_version = u32::from(DatabaseVersion::CURRENT);
-        });
+        let (_crafted_keep, crafted) = repack(
+            &archive_path,
+            None,
+            Some(&|manifest: &mut super::manifest::SnapshotManifest| {
+                manifest.irys_schema_version = u32::from(DatabaseVersion::CURRENT);
+            }),
+        );
 
         let (_target_keep, target_dir) = populated_target();
         let before = file_bytes(&target_dir);
@@ -1025,37 +893,6 @@ mod round_trip_tests {
             "expected a schema mismatch, got: {err}"
         );
         assert_eq!(file_bytes(&target_dir), before);
-    }
-
-    fn repack_with_manifest_schema(
-        original: &Path,
-        edit: impl FnOnce(&mut super::manifest::SnapshotManifest),
-    ) -> (tempfile::TempDir, PathBuf) {
-        let staging = TempDirBuilder::new().build();
-        let f = std::fs::File::open(original).expect("open");
-        let dec = zstd::Decoder::new(std::io::BufReader::new(f)).expect("dec");
-        tar::Archive::new(dec)
-            .unpack(staging.path())
-            .expect("unpack");
-        let manifest_path = staging.path().join("manifest.json");
-        let mut manifest: super::manifest::SnapshotManifest =
-            serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("read manifest"))
-                .expect("parse manifest");
-        edit(&mut manifest);
-        std::fs::write(
-            &manifest_path,
-            serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
-        )
-        .expect("rewrite manifest");
-        let out_dir = TempDirBuilder::new().build();
-        let out_path = out_dir.path().join("edited.tar.zst");
-        let out_f = std::fs::File::create(&out_path).expect("create");
-        let enc = zstd::Encoder::new(std::io::BufWriter::new(out_f), 3).expect("enc");
-        let mut builder = tar::Builder::new(enc);
-        builder.follow_symlinks(false);
-        builder.append_dir_all(".", staging.path()).expect("append");
-        builder.into_inner().unwrap().finish().expect("finish");
-        (out_dir, out_path)
     }
 
     #[test]
