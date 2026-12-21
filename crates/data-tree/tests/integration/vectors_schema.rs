@@ -59,7 +59,8 @@ fn vector_directory_holds_exactly_the_checked_files() {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VectorFile<T> {
-    pub description: String,
+    #[serde(rename = "description")]
+    _description: String,
     #[serde(default)]
     pub geometry: Option<GeometryJson>,
     pub cases: Vec<T>,

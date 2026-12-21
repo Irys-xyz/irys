@@ -455,14 +455,48 @@ fn reference_matches_mainnet_root_vectors() {
 
 #[test]
 fn reference_matches_ingress_vectors() {
+    let fixed_signer = [0x31; 20];
+    assert_eq!(
+        hex_of(&reference::ingress_segment_leaf(&fixed_signer, b"segment")),
+        "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002"
+    );
+    assert_eq!(
+        hex_of(&reference::ingress_empty(&fixed_signer, 0)),
+        "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d"
+    );
+    let printed = [
+        (
+            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
+            "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
+            "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
+            "91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6",
+        ),
+        (
+            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
+            "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
+            "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
+            "c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40",
+        ),
+    ];
+
     let file = read_vector_file::<IngressCase>("ingress.json");
+    assert_eq!(file.cases.len(), printed.len());
     let mut uploads = UploadSet::default();
-    for case in &file.cases {
+    for (case, (expected_empty, expected_chunk, expected_range_root, expected_root)) in
+        file.cases.iter().zip(printed)
+    {
         let upload = uploads.get(case.geometry, &case.pattern, case.data_size);
         let commitment = upload.commitment();
         assert_eq!(hex_of(&commitment), case.data_commitment);
         let signer_bytes = hex::decode(&case.signer).expect("signer hex");
         let signer = <[u8; 20]>::try_from(signer_bytes.as_slice()).expect("signer is 20 bytes");
+        assert_eq!(
+            hex_of(&reference::ingress_empty(
+                &signer,
+                upload.geometry.subtree_height()
+            )),
+            expected_empty
+        );
         let data = pattern_bytes(
             &case.pattern,
             0,
@@ -481,6 +515,7 @@ fn reference_matches_ingress_vectors() {
                 .collect::<Vec<_>>(),
             case.signer_chunk_roots
         );
+        assert_eq!(case.signer_chunk_roots[1], expected_chunk);
         assert_eq!(
             hex_of(&reference::ingress_range_root(
                 case.chunk_start,
@@ -488,6 +523,7 @@ fn reference_matches_ingress_vectors() {
             )),
             case.range_root
         );
+        assert_eq!(case.range_root, expected_range_root);
         let root = reference::ingress_root(
             &upload.geometry,
             &commitment,
@@ -498,6 +534,7 @@ fn reference_matches_ingress_vectors() {
             &data,
         );
         assert_eq!(hex_of(&root), case.ingress_root);
+        assert_eq!(case.ingress_root, expected_root);
     }
 }
 
@@ -545,84 +582,6 @@ fn reference_matches_ingress_proof_signature_vectors() {
             &hash_of(&case.anchor_hex),
         );
         assert_eq!(hex_of(&digest), case.digest_hex, "{}", case.name);
-    }
-}
-
-#[test]
-fn reference_rederives_every_printed_ingress_value() {
-    let signer = [0x31; 20];
-    assert_eq!(
-        hex_of(&reference::ingress_segment_leaf(&signer, b"segment")),
-        "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002"
-    );
-    assert_eq!(
-        hex_of(&reference::ingress_empty(&signer, 0)),
-        "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d"
-    );
-
-    let cases = [
-        (
-            Geometry::new(32, 4).unwrap(),
-            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
-            "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
-            "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
-            "91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6",
-        ),
-        (
-            Geometry::new(262_144, 64).unwrap(),
-            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
-            "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
-            "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
-            "c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40",
-        ),
-    ];
-    for (geometry, expected_empty, expected_chunk, expected_range_root, expected_root) in cases {
-        let data_size = geometry.chunk_size + 1;
-        let data = pattern_bytes(MOD251, 0, usize::try_from(data_size).unwrap());
-        let chunk_roots = data
-            .chunks(usize::try_from(geometry.chunk_size).unwrap())
-            .map(|chunk| reference::chunk_root(&geometry, chunk))
-            .collect::<Vec<_>>();
-        let chunk_leaves = reference::chunk_leaves(&chunk_roots);
-        let data_root = reference::data_root(&chunk_leaves);
-        let commitment = reference::data_commitment(&geometry, &data_root, data_size);
-        assert_eq!(
-            hex_of(&reference::ingress_empty(
-                &signer,
-                geometry.subtree_height()
-            )),
-            expected_empty
-        );
-        assert_eq!(
-            hex_of(&reference::ingress_chunk_root(
-                &geometry,
-                &signer,
-                &data[usize::try_from(geometry.chunk_size).unwrap()..],
-            )),
-            expected_chunk
-        );
-        assert_eq!(
-            hex_of(&reference::ingress_range_root(
-                0,
-                &data
-                    .chunks(usize::try_from(geometry.chunk_size).unwrap())
-                    .map(|chunk| reference::ingress_chunk_root(&geometry, &signer, chunk))
-                    .collect::<Vec<_>>(),
-            )),
-            expected_range_root
-        );
-        assert_eq!(
-            hex_of(&reference::ingress_root(
-                &geometry,
-                &commitment,
-                data_size,
-                &signer,
-                0,
-                2,
-                &data,
-            )),
-            expected_root
-        );
     }
 }
 
@@ -1971,80 +1930,51 @@ mod differential {
     }
 
     #[derive(Clone, Copy)]
-    enum DifferentialGeometry {
-        Testing,
-        OneSegment,
-        TwoSegments,
-        EightSegments,
+    enum SizeGrid {
+        All,
+        Dense,
         MaxSegments,
         Mainnet,
     }
 
-    fn differential_plan(geometry: DifferentialGeometry) -> Plan {
-        match geometry {
-            DifferentialGeometry::Testing => Plan {
-                chunk_size: TESTING_CHUNK_SIZE,
-                segments_per_chunk: TESTING_SEGMENTS_PER_CHUNK,
-                sizes: all_sizes(TESTING_CHUNK_SIZE, SMALL_GEOMETRY_CHUNK_LIMIT),
-                mutated_sizes: dense_then_boundary_sizes(TESTING_CHUNK_SIZE, 1),
-                every_segment: true,
-            },
-            DifferentialGeometry::OneSegment => {
-                let (chunk_size, segments_per_chunk) = (8, 1);
-                Plan {
-                    chunk_size,
-                    segments_per_chunk,
-                    sizes: all_sizes(chunk_size, SMALL_GEOMETRY_CHUNK_LIMIT),
-                    mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
-                    every_segment: true,
-                }
-            }
-            DifferentialGeometry::TwoSegments => {
-                let (chunk_size, segments_per_chunk) = (64, 2);
-                Plan {
-                    chunk_size,
-                    segments_per_chunk,
-                    sizes: dense_then_boundary_sizes(chunk_size, DENSE_CHUNK_LIMIT)
-                        .into_iter()
-                        .collect(),
-                    mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
-                    every_segment: true,
-                }
-            }
-            DifferentialGeometry::EightSegments => {
-                // A chunk size that is not a power of two: 8 segments of 3 bytes.
-                let (chunk_size, segments_per_chunk) = (24, 8);
-                Plan {
-                    chunk_size,
-                    segments_per_chunk,
-                    sizes: dense_then_boundary_sizes(chunk_size, DENSE_CHUNK_LIMIT)
-                        .into_iter()
-                        .collect(),
-                    mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
-                    every_segment: true,
-                }
-            }
-            DifferentialGeometry::MaxSegments => {
-                // 256 segments of 1 byte. Segment edges near both ends and the middle of the
-                // first two chunks, and every chunk boundary up to 12 chunks.
-                let (chunk_size, segments_per_chunk) = (256, 256);
+    #[rstest]
+    #[case::testing(TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK, SizeGrid::All)]
+    #[case::one_segment(8, 1, SizeGrid::All)]
+    #[case::two_segments(64, 2, SizeGrid::Dense)]
+    #[case::eight_segments(24, 8, SizeGrid::Dense)]
+    #[case::max_segments(256, 256, SizeGrid::MaxSegments)]
+    #[case::mainnet(MAINNET_CHUNK_SIZE, MAINNET_SEGMENTS_PER_CHUNK, SizeGrid::Mainnet)]
+    fn reference_matches_crate(
+        #[case] chunk_size: u64,
+        #[case] segments_per_chunk: u32,
+        #[case] grid: SizeGrid,
+    ) {
+        let (sizes, mutated_sizes, every_segment) = match grid {
+            SizeGrid::All => (
+                all_sizes(chunk_size, SMALL_GEOMETRY_CHUNK_LIMIT),
+                dense_then_boundary_sizes(chunk_size, 1),
+                true,
+            ),
+            SizeGrid::Dense => (
+                dense_then_boundary_sizes(chunk_size, DENSE_CHUNK_LIMIT)
+                    .into_iter()
+                    .collect(),
+                dense_then_boundary_sizes(chunk_size, 1),
+                true,
+            ),
+            SizeGrid::MaxSegments => {
+                // 256 segments of 1 byte: edges near both ends and middle of first two chunks, plus boundaries up to 12 chunks.
                 let mut sizes = chunk_boundary_sizes(chunk_size, MAX_SEGMENT_GEOMETRY_CHUNK_LIMIT);
                 sizes.extend(segment_edge_sizes(
                     chunk_size,
                     segments_per_chunk,
                     &[1, 2, 127, 128, 129, 254, 255],
                 ));
-                Plan {
-                    chunk_size,
-                    segments_per_chunk,
-                    mutated_sizes: sizes.iter().copied().step_by(5).collect(),
-                    sizes: sizes.into_iter().collect(),
-                    every_segment: false,
-                }
+                let mutated = sizes.iter().copied().step_by(5).collect();
+                (sizes.into_iter().collect(), mutated, false)
             }
-            DifferentialGeometry::Mainnet => {
-                // 1 byte; one segment; one full chunk; 3.5 chunks (spec §4); and 3 full
-                // chunks plus a short last chunk that holds one segment and one byte.
+            SizeGrid::Mainnet => {
+                // 1 byte; one segment; one full chunk; 3.5 chunks (spec §4); and 3 full chunks + 1 segment + 1 byte.
                 let sizes = vec![
                     1,
                     4_096,
@@ -2052,30 +1982,22 @@ mod differential {
                     917_504,
                     3 * MAINNET_CHUNK_SIZE + 4_097,
                 ];
-                Plan {
-                    chunk_size: MAINNET_CHUNK_SIZE,
-                    segments_per_chunk: MAINNET_SEGMENTS_PER_CHUNK,
-                    mutated_sizes: sizes.iter().copied().collect(),
-                    sizes,
-                    every_segment: false,
-                }
+                let mutated = sizes.iter().copied().collect();
+                (sizes, mutated, false)
             }
-        }
-    }
-
-    #[rstest]
-    #[case::testing(DifferentialGeometry::Testing)]
-    #[case::one_segment(DifferentialGeometry::OneSegment)]
-    #[case::two_segments(DifferentialGeometry::TwoSegments)]
-    #[case::eight_segments(DifferentialGeometry::EightSegments)]
-    #[case::max_segments(DifferentialGeometry::MaxSegments)]
-    #[case::mainnet(DifferentialGeometry::Mainnet)]
-    fn reference_matches_crate(#[case] geometry: DifferentialGeometry) {
-        let plan = differential_plan(geometry);
-        run(&plan);
-        if matches!(geometry, DifferentialGeometry::Mainnet) {
-            let pair = Pair::new(plan.chunk_size, plan.segments_per_chunk);
-            assert_eq!(pair.crate_geometry, CrateGeometry::MAINNET);
+        };
+        run(&Plan {
+            chunk_size,
+            segments_per_chunk,
+            sizes,
+            mutated_sizes,
+            every_segment,
+        });
+        if matches!(grid, SizeGrid::Mainnet) {
+            assert_eq!(
+                Pair::new(chunk_size, segments_per_chunk).crate_geometry,
+                CrateGeometry::MAINNET
+            );
         }
     }
 

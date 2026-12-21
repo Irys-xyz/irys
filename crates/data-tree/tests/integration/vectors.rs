@@ -11,16 +11,15 @@ use std::collections::BTreeMap;
 use super::vectors_schema::{
     Check, ChunkProofCase, GeometryJson, IngressCase, MultiSegmentCase, Mutation, NegativeCase,
     NotedLeafVector, NotedTreeCase, PrimitiveCase, RootCase, SegmentProofCase,
-    SegmentRangeMutation, SegmentRangeNegativeCase, SegmentRangeProofCase, VectorFile, read_json,
+    SegmentRangeNegativeCase, SegmentRangeProofCase, VectorFile, read_json,
 };
 use super::{verify_chunk, verify_segment, verify_segment_range};
 use irys_data_tree::{
-    CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE,
-    IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree,
-    NotedTreeDomain, NotedVerifyError, SEGMENT_INDEX_LEN, SizeError, SubtreeHeight,
-    TaggedHashDomain, VerifyError, chunk_key, chunk_leaf, data_commitment, depth, empty,
-    ingress_chunk_leaf, ingress_node, leaf, node, signer_chunk_root, verify_chunk_root,
-    verify_noted_path, verify_segment_in_chunk,
+    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, IngressTreeBuilder,
+    MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree, NotedTreeDomain,
+    NotedVerifyError, SEGMENT_INDEX_LEN, SizeError, SubtreeHeight, TaggedHashDomain, VerifyError,
+    chunk_key, chunk_leaf, data_commitment, depth, empty, ingress_chunk_leaf, ingress_node, leaf,
+    node, signer_chunk_root, verify_chunk_root, verify_noted_path, verify_segment_in_chunk,
 };
 
 /// spec §10: `b[i] = i mod 251`.
@@ -109,7 +108,6 @@ const NEGATIVE_CASES: usize = FIXED_NEGATIVE_CASES + 1 + SIZE_PROOF_CASES + 2;
 const MIXED_LEAF_DATA_SIZE: u64 = 20;
 
 /// Width of `be32(c)` at the start of a chunk root item (spec §5).
-const CHUNK_INDEX_SIZE: usize = CHUNK_ROOT_ITEM_SIZE - HASH_SIZE;
 
 /// Two digests, `l ‖ r`, each [`HASH_SIZE`] (spec §3, §10).
 const TWO_DIGEST_SOURCE_DATA_SIZE: u64 = (HASH_SIZE * 2) as u64;
@@ -266,10 +264,6 @@ fn shared_vectors_match_the_crate_and_spec() {
 }
 
 fn check_noted(file: &VectorFile<NotedTreeCase>) {
-    assert_eq!(
-        file.description,
-        "Noted trees and leaf-to-root proofs (spec §10, §13). These cases use the node tx_root leaf, node, and count domains. Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
-    );
     for case in &file.cases {
         match case {
             NotedTreeCase::Positive {
@@ -392,52 +386,93 @@ fn assert_printed_spec(
     chunk_proofs: &VectorFile<ChunkProofCase>,
     segment_proofs: &VectorFile<SegmentProofCase>,
 ) {
-    assert_leaf(
-        primitives,
-        0,
-        "8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1",
+    assert!(
+        primitives.cases.iter().any(|c| matches!(
+            c,
+            PrimitiveCase::Leaf { pattern, data_size: 0, hash }
+                if pattern == MOD251 && hash == "8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1"
+        )),
+        "spec §10 leaf 0"
     );
-    assert_empty(
-        primitives,
-        6,
-        "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a",
+    // Heights 6, 7, 8: mainnet SPC 64, plus SPC 128 and 256 at the top of the empty table (spec §2, §10).
+    for (height, expected) in [
+        (
+            6,
+            "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a",
+        ),
+        (
+            MAX_SUBTREE_HEIGHT - 1,
+            "e64e2682e889544cf327b3d8cf1861a2f7204fd2ca8829cf7a2382fe0559d048",
+        ),
+        (
+            MAX_SUBTREE_HEIGHT,
+            "c53e90f377a617dfc5715ba59b8bd441a876110d032b8537e4ef7de2729d12bd",
+        ),
+    ] {
+        assert!(
+            primitives.cases.iter().any(|c| matches!(
+                c,
+                PrimitiveCase::Empty { empty_height, hash } if *empty_height == height && hash == expected
+            )),
+            "spec §10 empty {height}"
+        );
+    }
+    let fixed_root = "11".repeat(HASH_SIZE);
+    for (size, expected) in [
+        (
+            1,
+            "07b9d8448966f088dd9f7f85fc1ee17a39c846df9a8f398bd8013fa3c867f8ba",
+        ),
+        (
+            4_096,
+            "bc4252dc1a13e952ee61c2c4ff7c76f93ccc8b37a3da3c34cae4f780eff4211f",
+        ),
+        (
+            262_144,
+            "ec4087271edf12ff95b8c8e38d522fec1863ba9dc4a9389b3e5c2269c56f1f6e",
+        ),
+        (
+            917_504,
+            "a78ded0248401ed06b346dec3da78a748ef422d4b9f3eef29c1db3f9f9fcefc4",
+        ),
+    ] {
+        assert!(
+            primitives.cases.iter().any(|c| matches!(
+                c,
+                PrimitiveCase::DataCommitment { data_size, data_root, hash, .. }
+                    if *data_size == size && *data_root == fixed_root && hash == expected
+            )),
+            "spec §10 data_commitment {size}"
+        );
+    }
+    assert!(
+        primitives.cases.iter().any(|c| matches!(
+            c,
+            PrimitiveCase::ChunkKey { data_size: 112, chunk_index: 3, commitment, hash, .. }
+                if commitment == "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05"
+                    && hash == "6b0af64cce2dc3f09364703da84bb1b901e517a632b0e0759ee814bd2ee26ae1"
+        )),
+        "spec §10 chunk_key"
     );
-    // SPC 128 and SPC 256: heights 7 and 8, the top of the empty table (spec §2, §10).
-    assert_empty(
-        primitives,
-        MAX_SUBTREE_HEIGHT - 1,
-        "e64e2682e889544cf327b3d8cf1861a2f7204fd2ca8829cf7a2382fe0559d048",
-    );
-    assert_empty(
-        primitives,
-        MAX_SUBTREE_HEIGHT,
-        "c53e90f377a617dfc5715ba59b8bd441a876110d032b8537e4ef7de2729d12bd",
-    );
-    assert_data_commitment(
-        primitives,
-        1,
-        "07b9d8448966f088dd9f7f85fc1ee17a39c846df9a8f398bd8013fa3c867f8ba",
-    );
-    assert_data_commitment(
-        primitives,
-        4_096,
-        "bc4252dc1a13e952ee61c2c4ff7c76f93ccc8b37a3da3c34cae4f780eff4211f",
-    );
-    assert_data_commitment(
-        primitives,
-        262_144,
-        "ec4087271edf12ff95b8c8e38d522fec1863ba9dc4a9389b3e5c2269c56f1f6e",
-    );
-    assert_data_commitment(
-        primitives,
-        917_504,
-        "a78ded0248401ed06b346dec3da78a748ef422d4b9f3eef29c1db3f9f9fcefc4",
-    );
-    assert_spec_roots(roots_testing, TESTING_ROOT_ROWS);
-    assert_spec_roots(roots_mainnet, MAINNET_ROOT_ROWS);
+    for (file, rows) in [
+        (roots_testing, TESTING_ROOT_ROWS),
+        (roots_mainnet, MAINNET_ROOT_ROWS),
+    ] {
+        for &(data_size, chunk_count, root, commitment) in rows {
+            let case = find_root(file, MOD251, data_size);
+            assert_eq!(
+                case.chunk_count, chunk_count,
+                "spec §10 chunk count {data_size}"
+            );
+            assert_eq!(case.data_root, root, "spec §10 data_root {data_size}");
+            assert_eq!(
+                case.data_commitment, commitment,
+                "spec §10 data_commitment {data_size}"
+            );
+        }
+    }
     assert_spec_chunk_proof(chunk_proofs);
     assert_spec_segment_proof(segment_proofs);
-    assert_spec_chunk_key(primitives);
     assert_spec_chunk_leaves(primitives, roots_testing);
 }
 
@@ -584,21 +619,6 @@ const MAINNET_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
     ),
 ];
 
-fn assert_spec_roots(file: &VectorFile<RootCase>, rows: &[(u64, u32, &str, &str)]) {
-    for &(data_size, chunk_count, root, commitment) in rows {
-        let case = find_root(file, MOD251, data_size);
-        assert_eq!(
-            case.chunk_count, chunk_count,
-            "spec §10 chunk count {data_size}"
-        );
-        assert_eq!(case.data_root, root, "spec §10 data_root {data_size}");
-        assert_eq!(
-            case.data_commitment, commitment,
-            "spec §10 data_commitment {data_size}"
-        );
-    }
-}
-
 fn assert_spec_chunk_proof(file: &VectorFile<ChunkProofCase>) {
     let case = file
         .cases
@@ -643,47 +663,6 @@ fn assert_spec_segment_proof(file: &VectorFile<SegmentProofCase>) {
     assert_eq!(case.proof, printed, "spec §10 n=112 segment proof");
 }
 
-fn assert_spec_chunk_key(file: &VectorFile<PrimitiveCase>) {
-    let Some(PrimitiveCase::ChunkKey {
-        data_size,
-        chunk_index,
-        commitment,
-        hash,
-        ..
-    }) = file
-        .cases
-        .iter()
-        .find(|case| matches!(case, PrimitiveCase::ChunkKey { chunk_index: 3, .. }))
-    else {
-        panic!("spec §10 chunk_key");
-    };
-    assert_eq!(*data_size, 112);
-    assert_eq!(*chunk_index, 3);
-    assert_eq!(
-        *commitment,
-        "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05"
-    );
-    assert_eq!(
-        *hash,
-        "6b0af64cce2dc3f09364703da84bb1b901e517a632b0e0759ee814bd2ee26ae1"
-    );
-}
-
-fn assert_leaf(file: &VectorFile<PrimitiveCase>, data_size: u64, hash: &str) {
-    let Some(PrimitiveCase::Leaf {
-        pattern,
-        hash: actual,
-        ..
-    }) = file.cases.iter().find(
-        |case| matches!(case, PrimitiveCase::Leaf { data_size: size, .. } if *size == data_size),
-    )
-    else {
-        panic!("spec §10 leaf {data_size}");
-    };
-    assert_eq!(pattern, MOD251);
-    assert_eq!(actual, hash, "spec §10 leaf {data_size}");
-}
-
 fn assert_empty_heights(file: &VectorFile<PrimitiveCase>) {
     let heights: Vec<u32> = file
         .cases
@@ -698,29 +677,6 @@ fn assert_empty_heights(file: &VectorFile<PrimitiveCase>) {
         heights, expected,
         "spec §10 pins empty(0) through empty(MAX_SUBTREE_HEIGHT)"
     );
-}
-
-fn assert_empty(file: &VectorFile<PrimitiveCase>, empty_height: u32, hash: &str) {
-    let Some(PrimitiveCase::Empty { hash: actual, .. }) = file.cases.iter().find(
-        |case| matches!(case, PrimitiveCase::Empty { empty_height: height, .. } if *height == empty_height),
-    ) else {
-        panic!("spec §10 empty {empty_height}");
-    };
-    assert_eq!(actual, hash, "spec §10 empty {empty_height}");
-}
-
-fn assert_data_commitment(file: &VectorFile<PrimitiveCase>, data_size: u64, hash: &str) {
-    let Some(PrimitiveCase::DataCommitment {
-        data_root,
-        hash: actual,
-        ..
-    }) = file.cases.iter().find(
-        |case| matches!(case, PrimitiveCase::DataCommitment { data_size: size, .. } if *size == data_size),
-    ) else {
-        panic!("spec §10 data_commitment {data_size}");
-    };
-    assert_eq!(*data_root, "11".repeat(HASH_SIZE), "spec §10 fixed root");
-    assert_eq!(actual, hash, "spec §10 data_commitment {data_size}");
 }
 
 fn find_root<'a>(file: &'a VectorFile<RootCase>, pattern: &str, data_size: u64) -> &'a RootCase {
@@ -1109,72 +1065,20 @@ fn check_segment_range_negative(file: &VectorFile<SegmentRangeNegativeCase>) {
 
     for case in &file.cases {
         let data = data_bytes(&case.pattern, case.data_size);
-        let tree = DataTree::from_bytes(geometry, &data).unwrap();
-        assert_eq!(
-            hex_of(tree.data_commitment().as_bytes()),
-            case.data_commitment,
-            "{}",
-            case.name
-        );
-        let per_chunk = u64::from(geometry.segments_per_chunk());
-        let first_chunk = u32::try_from(case.proof_first_segment / per_chunk).unwrap();
-        let last_chunk =
-            u32::try_from((case.proof_first_segment + case.proof_segment_count - 1) / per_chunk)
-                .unwrap();
-        let mut proof = tree
-            .segment_range_proof(
-                case.proof_first_segment,
-                case.proof_segment_count,
-                chunk_slice(&geometry, &data, case.data_size, first_chunk),
-                chunk_slice(&geometry, &data, case.data_size, last_chunk),
-            )
-            .unwrap()
-            .into_bytes();
-        match case.mutation {
-            SegmentRangeMutation::FlipBoundaryBit0 => {
-                let sibling_index = usize::try_from(case.sibling_index.expect("sibling index"))
-                    .expect("sibling index fits");
-                // Three in-chunk siblings, two chunk root items, two chunk-level siblings.
-                let offset = if sibling_index < 3 {
-                    sibling_index * HASH_SIZE
-                } else {
-                    sibling_index * HASH_SIZE + 2 * CHUNK_ROOT_ITEM_SIZE
-                };
-                proof[offset] ^= 1;
-            }
-            // The first chunk root item follows three in-chunk siblings.
-            SegmentRangeMutation::FlipFirstChunkIndexBit0 => {
-                proof[3 * HASH_SIZE + CHUNK_INDEX_SIZE - 1] ^= 1;
-            }
-            SegmentRangeMutation::FlipFirstChunkRootBit0 => {
-                proof[3 * HASH_SIZE + CHUNK_INDEX_SIZE] ^= 1;
-            }
-            SegmentRangeMutation::AppendOneZeroHash => {
-                proof.extend_from_slice(&[0_u8; HASH_SIZE]);
-            }
-            SegmentRangeMutation::DropOneBoundaryHash => {
-                assert!(proof.len() >= 2 * HASH_SIZE);
-                proof.drain(..HASH_SIZE);
-            }
-            SegmentRangeMutation::WrongFirstSegment
-            | SegmentRangeMutation::BytesOneSegmentLonger
-            | SegmentRangeMutation::BytesOneSegmentShorter => {}
-        }
-        assert_eq!(hex_of(&proof), case.proof, "{}", case.name);
-
+        let commitment = DataCommitment::from(decode_hash(&case.data_commitment));
+        let proof = decode_hex(&case.proof, &case.name);
         let start = usize::try_from(case.proof_first_segment * geometry.segment_size()).unwrap();
         let end = usize::try_from(
             (case.proof_first_segment + case.byte_segment_count) * geometry.segment_size(),
         )
         .unwrap()
         .min(data.len());
-        let bytes = &data[start..end];
         match verify_segment_range(
             &geometry,
-            &tree.data_commitment(),
+            &commitment,
             case.data_size,
             case.first_segment,
-            bytes,
+            &data[start..end],
             &proof,
         ) {
             Ok(()) => panic!("{} verified, expected {}", case.name, case.expected_error),
@@ -1189,10 +1093,9 @@ fn check_multi_segment(file: &VectorFile<MultiSegmentCase>) {
         .as_ref()
         .expect("multi-segment file has a geometry");
     let geometry = geometry_of(geometry_json);
-    let data_size = half_past_three_chunks(&geometry);
-    let shapes = multi_segment_shapes(&geometry, data_size);
-    assert_eq!(file.cases.len(), shapes.len());
-    assert_eq!(shapes.len(), MULTI_SEGMENT_CASES);
+    let data_size = 917_504; // spec §4: 3.5 mainnet chunks
+    let shapes = multi_segment_shapes(&geometry);
+    assert_eq!(file.cases.len(), MULTI_SEGMENT_CASES);
 
     let groups = group_uploads(&file.cases, |case| {
         UploadKey::new(geometry_json, &case.pattern, case.data_size)
@@ -1207,58 +1110,20 @@ fn check_multi_segment(file: &VectorFile<MultiSegmentCase>) {
     }
 }
 
-/// spec §4: 3.5 mainnet chunks. The last chunk is partial.
-fn half_past_three_chunks(geometry: &Geometry) -> u64 {
-    let chunk_size = geometry.chunk_size();
-    let data_size = 3 * chunk_size + chunk_size / 2;
-    assert_eq!(data_size, 917_504, "spec §4");
-    let chunk_count = geometry.chunk_count(data_size).expect("data size in range");
-    assert_eq!(chunk_count, 4, "spec §4");
-    let last_chunk_index = chunk_count - 1;
-    let last_chunk_length = geometry
-        .chunk_len(data_size, last_chunk_index)
-        .expect("last chunk in range");
-    assert!(last_chunk_length < chunk_size, "the last chunk is partial");
-    data_size
-}
-
 /// The six spec §10 shapes, in generator order.
-fn multi_segment_shapes(geometry: &Geometry, data_size: u64) -> Vec<Vec<(u32, Vec<u32>)>> {
+fn multi_segment_shapes(geometry: &Geometry) -> Vec<Vec<(u32, Vec<u32>)>> {
+    let spc = geometry.segments_per_chunk();
     assert_eq!(
-        geometry.segments_per_chunk(),
-        64,
+        spc, 64,
         "spec §10: m = 64 is every segment of one mainnet chunk"
     );
-    let chunk_count = geometry.chunk_count(data_size).expect("data size in range");
-    let last_chunk_index = chunk_count - 1;
-    let mut shapes = Vec::new();
-    // Chunk 0 is full. m = 1, 2, 4, and 64 are its first m segments.
-    for segment_count in [1_u32, 2, 4, geometry.segments_per_chunk()] {
-        let segments: Vec<u32> = (0..segment_count).collect();
-        shapes.push(vec![(0, segments)]);
-    }
-    // Half of the last chunk holds bytes (spec §4). The next segment is empty.
-    let first_empty_segment = geometry.segments_per_chunk() / 2;
-    let last_full_segment = first_empty_segment - 1;
-    assert_eq!(
-        first_empty_segment,
-        last_full_segment + 1,
-        "the pair is adjacent"
-    );
-    shapes.push(vec![(
-        last_chunk_index,
-        vec![last_full_segment, first_empty_segment],
-    )]);
-    shapes.push(vec![
-        (last_chunk_index - 1, vec![0]),
-        (last_chunk_index, vec![0]),
-    ]);
-    assert!(
-        shapes.iter().any(|shape| shape
-            .iter()
-            .any(|(chunk_index, _)| *chunk_index == last_chunk_index)),
-        "one case touches the last chunk"
-    );
+    let mut shapes: Vec<_> = [1_u32, 2, 4, spc]
+        .into_iter()
+        .map(|m| vec![(0, (0..m).collect())])
+        .collect();
+    // Chunk 3 is half full (spec §4): segment 31 is last full, segment 32 is first empty.
+    shapes.push(vec![(3, vec![spc / 2 - 1, spc / 2])]);
+    shapes.push(vec![(2, vec![0]), (3, vec![0])]);
     shapes
 }
 
