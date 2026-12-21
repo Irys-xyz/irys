@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797854371981,
+  "lastUpdate": 1797855488217,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -28015,6 +28015,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000001",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e36fed0aa433a867482c8eca201b68666d43a5b3",
+          "message": "test(consensus): pin Reth, Alloy, and Revm consensus defaults (#1985)\n\n* test(consensus): pin Reth, Alloy, and Revm consensus defaults\n\n* test(consensus): harden EvmEnv, BlockEnv, and Compact golden pins",
+          "timestamp": "2026-12-21T11:52:37Z",
+          "tree_id": "d9597f22b0ccf5e989a22abc0cb5ebbf7ccd1690",
+          "url": "https://github.com/Irys-xyz/irys/commit/e36fed0aa433a867482c8eca201b68666d43a5b3"
+        },
+        "date": 1797855482436,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008371,
+            "range": "± 0.000745",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.083568,
+            "range": "± 0.005991",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.975606,
+            "range": "± 0.017273",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.241243,
+            "range": "± 0.10307",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065952,
+            "range": "± 0.000977",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 660.905155,
+            "range": "± 2.26998",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 855.534653,
+            "range": "± 3.01543",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.104991,
+            "range": "± 0.008343",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 1141.566747,
+            "range": "± 108.678874",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1249.946087,
+            "range": "± 46.457532",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.028693,
+            "range": "± 0.004541",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 146.970778,
+            "range": "± 3.745335",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 238.229766,
+            "range": "± 18.64427",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000131,
+            "range": "± 0.000007",
             "unit": "ms/iter"
           }
         ]
