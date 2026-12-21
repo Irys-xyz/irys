@@ -20,6 +20,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import signal
@@ -113,13 +114,28 @@ def is_ignored_file(fname: str) -> bool:
     )
 
 
+def map_base_to_after_lines(
+    base_src: list[str], after_src: list[str]
+) -> dict[int, int]:
+    """Map 1-indexed unchanged source lines from base_src to after_src."""
+    if base_src == after_src:
+        return {i: i for i in range(1, len(base_src) + 1)}
+    sm = difflib.SequenceMatcher(None, base_src, after_src, autojunk=False)
+    mapping: dict[int, int] = {}
+    for tag, i1, i2, j1, _j2 in sm.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                mapping[i1 + offset + 1] = j1 + offset + 1
+    return mapping
+
+
 def load_file_coverage(
     path: str, repo_root: str, git_ref: str | None
-) -> dict[str, dict[int, int]]:
+) -> dict[str, tuple[dict[int, int], list[str]]]:
     with open(path, "r") as f:
         data = json.load(f)
     prefix = repo_root.rstrip("/") + "/"
-    files: dict[str, dict[int, int]] = {}
+    files: dict[str, tuple[dict[int, int], list[str]]] = {}
     for entry in data["data"]:
         for fobj in entry["files"]:
             fname = fobj["filename"]
@@ -137,7 +153,7 @@ def load_file_coverage(
                 if prev is None or count > prev:
                     line_counts[line] = count
 
-            files[fname] = line_counts
+            files[fname] = (line_counts, src_lines)
     return files
 
 
@@ -173,15 +189,19 @@ def cmd_diff(args: argparse.Namespace) -> int:
     after = load_file_coverage(args.after, repo_root, args.after_ref)
 
     regressions: list[tuple[str, list[int]]] = []
-    for fname, blines in sorted(base.items()):
-        alines = after.get(fname)
-        if alines is None:
+    for fname, (blines, bsrc) in sorted(base.items()):
+        after_entry = after.get(fname)
+        if after_entry is None:
             continue
-        lost = [
-            line
-            for line, bcount in sorted(blines.items())
-            if bcount > 0 and alines.get(line, 0) == 0
-        ]
+        alines, asrc = after_entry
+        line_map = map_base_to_after_lines(bsrc, asrc)
+        lost = []
+        for bline, bcount in sorted(blines.items()):
+            if bcount <= 0:
+                continue
+            aline = line_map.get(bline)
+            if aline is not None and alines.get(aline, 0) == 0:
+                lost.append(aline)
         if lost:
             regressions.append((fname, lost))
 
