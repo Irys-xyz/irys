@@ -1296,6 +1296,7 @@ mod tests {
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{ConsensusConfig, H256List, U256};
+    use rstest::rstest;
     use std::sync::RwLock;
 
     fn open_db() -> (
@@ -1375,27 +1376,51 @@ mod tests {
         .expect("publish tx write");
     }
 
-    #[test]
-    fn stale_submit_row_at_the_live_tree_root_is_not_a_receipt_source() {
+    #[derive(Clone, Copy)]
+    enum LiveRootLedger {
+        Submit,
+        Publish,
+    }
+
+    #[rstest]
+    #[case::submit(LiveRootLedger::Submit, 0x11_u8)]
+    #[case::publish(LiveRootLedger::Publish, 0x55_u8)]
+    fn stale_row_at_the_live_tree_root_is_not_a_receipt_source(
+        #[case] kind: LiveRootLedger,
+        #[case] id_byte: u8,
+    ) {
         let (db, _tmp) = open_db();
-        let tx_id = H256::repeat_byte(0x11);
-        let parent = signed_block(9, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let inclusion = signed_block(10, parent.block_hash(), DataLedger::Submit, 4, vec![tx_id]);
+        let tx_id = H256::repeat_byte(id_byte);
+        let ledger = match kind {
+            LiveRootLedger::Submit => DataLedger::Submit,
+            LiveRootLedger::Publish => DataLedger::Publish,
+        };
+        let parent = signed_block(9, H256::zero(), ledger, 0, Vec::new());
+        let inclusion = signed_block(10, parent.block_hash(), ledger, 4, vec![tx_id]);
         store_canonical(&db, &parent);
         store_canonical(&db, &inclusion);
-        store_submit_tx(&db, tx_id, 10);
-
-        let visible = db
-            .view_eyre(|tx| canonical_submit_height(tx, &tx_id, 10))
-            .expect("height read");
-        assert_eq!(
-            visible,
-            Some(10),
-            "the row is a real inclusion at the tip cap"
-        );
+        let (visible, detail) = match kind {
+            LiveRootLedger::Submit => {
+                store_submit_tx(&db, tx_id, 10);
+                (
+                    db.view_eyre(|tx| canonical_submit_height(tx, &tx_id, 10))
+                        .expect("height read"),
+                    "the row is a real inclusion at the tip cap",
+                )
+            }
+            LiveRootLedger::Publish => {
+                store_publish_tx(&db, tx_id, 10);
+                (
+                    db.view_eyre(|tx| canonical_promoted_height(tx, &tx_id, 10))
+                        .expect("height read"),
+                    "the row is a real promotion at the tip cap",
+                )
+            }
+        };
+        assert_eq!(visible, Some(10), "{detail}");
 
         let tree = tree_at_height(10);
-        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Submit, tx_id)
+        let found = super::load_canonical_receipt_source(&tree, &db, ledger, tx_id)
             .expect("receipt source");
         assert!(
             found.is_none(),
@@ -1422,34 +1447,6 @@ mod tests {
         assert!(
             found.is_none(),
             "a tree rooted at genesis does not read the database"
-        );
-    }
-
-    #[test]
-    fn stale_publish_row_at_the_live_tree_root_is_not_a_receipt_source() {
-        let (db, _tmp) = open_db();
-        let tx_id = H256::repeat_byte(0x55);
-        let parent = signed_block(9, H256::zero(), DataLedger::Publish, 0, Vec::new());
-        let inclusion = signed_block(10, parent.block_hash(), DataLedger::Publish, 4, vec![tx_id]);
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        store_publish_tx(&db, tx_id, 10);
-
-        let visible = db
-            .view_eyre(|tx| canonical_promoted_height(tx, &tx_id, 10))
-            .expect("height read");
-        assert_eq!(
-            visible,
-            Some(10),
-            "the row is a real promotion at the tip cap"
-        );
-
-        let tree = tree_at_height(10);
-        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Publish, tx_id)
-            .expect("receipt source");
-        assert!(
-            found.is_none(),
-            "a Publish database row at the live tree root is above the cap"
         );
     }
 
@@ -1490,10 +1487,15 @@ mod tests {
         assert_eq!(found.ledger_txs[0].id, tx_id);
     }
 
-    #[test]
-    fn migrated_receipt_builds_from_the_blocking_path() {
-        let (db, _tmp) = open_db();
-        let tx_id = H256::repeat_byte(0x77);
+    fn stored_inclusion(
+        tx_id: H256,
+        total_chunks: u64,
+    ) -> (
+        irys_database::DatabaseProvider,
+        irys_testing_utils::tempfile::TempDir,
+        BlockTreeReadGuard,
+    ) {
+        let (db, tmp) = open_db();
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
@@ -1512,8 +1514,13 @@ mod tests {
         )
         .expect("one-chunk root");
         let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let mut inclusion =
-            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
+        let mut inclusion = signed_block(
+            1,
+            parent.block_hash(),
+            DataLedger::Submit,
+            total_chunks,
+            vec![tx_id],
+        );
         inclusion
             .data_ledgers
             .iter_mut()
@@ -1528,8 +1535,13 @@ mod tests {
             Ok(())
         })
         .expect("submit tx write");
+        (db, tmp, tree_at_height(2))
+    }
 
-        let tree = tree_at_height(2);
+    #[test]
+    fn migrated_receipt_builds_from_the_blocking_path() {
+        let tx_id = H256::repeat_byte(0x77);
+        let (db, _tmp, tree) = stored_inclusion(tx_id, 1);
         let receipt =
             super::assemble_tx_receipt(&tree, &db, Geometry::TESTING, DataLedger::Submit, tx_id)
                 .expect("receipt");
@@ -1541,44 +1553,8 @@ mod tests {
 
     #[test]
     fn receipt_rejects_a_header_total_that_disagrees_with_the_path() {
-        let (db, _tmp) = open_db();
         let tx_id = H256::repeat_byte(0x78);
-        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: tx_id,
-                data_root: DataRoot(H256::repeat_byte(0x22)),
-                ledger_id: u32::from(DataLedger::Submit),
-                data_size: 32,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
-        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let mut inclusion =
-            signed_block(1, parent.block_hash(), DataLedger::Submit, 4, vec![tx_id]);
-        inclusion
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("submit ledger")
-            .tx_root = tx_root;
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        db.update_eyre(|tx| {
-            insert_tx_header(tx, &tx_header)?;
-            set_data_tx_included_height(tx, &tx_id, 1)?;
-            Ok(())
-        })
-        .expect("submit tx write");
-
-        let tree = tree_at_height(2);
+        let (db, _tmp, tree) = stored_inclusion(tx_id, 4);
         let error =
             super::assemble_tx_receipt(&tree, &db, Geometry::TESTING, DataLedger::Submit, tx_id)
                 .expect_err("a header total of 4 is not the one-chunk path");
@@ -1769,6 +1745,36 @@ mod tests {
         };
     }
 
+    macro_rules! empty_receipt_app {
+        () => {{
+            let (db, tmp) = open_db();
+            let app = mount_receipt!(receipt_route(
+                one_receipt_permit(),
+                tree_at_height(0),
+                db,
+                None,
+                None,
+            ));
+            (app, tmp)
+        }};
+    }
+
+    macro_rules! held_receipt_app {
+        ($unwind:expr) => {{
+            let (db, tmp) = open_db();
+            let (hold, release_tx) = hold_pair($unwind);
+            let finished = finished_flag();
+            let app = mount_receipt!(receipt_route(
+                one_receipt_permit(),
+                tree_at_height(0),
+                db,
+                Some(Arc::clone(&hold)),
+                Some(Arc::clone(&finished)),
+            ));
+            (app, tmp, hold, release_tx, finished)
+        }};
+    }
+
     macro_rules! receipt_status {
         ($app:expr, $uri:expr) => {
             async {
@@ -1855,42 +1861,8 @@ mod tests {
         super::ReceiptRouteState,
         irys_testing_utils::tempfile::TempDir,
     ) {
-        let (db, tmp) = open_db();
-        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: tx_id,
-                data_root: DataRoot(H256::repeat_byte(0x22)),
-                ledger_id: u32::from(DataLedger::Submit),
-                data_size: 32,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
-        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let mut inclusion =
-            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
-        inclusion
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("submit ledger")
-            .tx_root = tx_root;
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        db.update_eyre(|tx| {
-            insert_tx_header(tx, &tx_header)?;
-            set_data_tx_included_height(tx, &tx_id, 1)?;
-            Ok(())
-        })
-        .expect("submit tx write");
-        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
+        let (db, tmp, tree) = stored_inclusion(tx_id, 1);
+        let route = receipt_route(one_receipt_permit(), tree, db, None, None);
         (route, tmp)
     }
 
@@ -1970,16 +1942,7 @@ mod tests {
     async fn cancelled_receipt_waiter_stays_unavailable_until_the_build_exits() {
         use actix_web::dev::Service as _;
 
-        let (db, _tmp) = open_db();
-        let (hold, release_tx) = hold_pair(false);
-        let finished = finished_flag();
-        let app = mount_receipt!(receipt_route(
-            one_receipt_permit(),
-            tree_at_height(0),
-            db,
-            Some(Arc::clone(&hold)),
-            Some(Arc::clone(&finished)),
-        ));
+        let (app, _tmp, hold, release_tx, finished) = held_receipt_app!(false);
         let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
         let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
         let mut call = Box::pin(app.call(request));
@@ -2029,14 +1992,7 @@ mod tests {
 
     #[actix_web::test]
     async fn receipt_route_rejects_an_unknown_ledger() {
-        let (db, _tmp) = open_db();
-        let app = mount_receipt!(receipt_route(
-            one_receipt_permit(),
-            tree_at_height(0),
-            db,
-            None,
-            None,
-        ));
+        let (app, _tmp) = empty_receipt_app!();
         let tx_id = H256::repeat_byte(0x99);
         assert_eq!(
             receipt_status!(&app, &receipt_uri(tx_id, "nope")).await,
@@ -2046,14 +2002,7 @@ mod tests {
 
     #[actix_web::test]
     async fn receipt_route_serves_again_after_a_missing_tx() {
-        let (db, _tmp) = open_db();
-        let app = mount_receipt!(receipt_route(
-            one_receipt_permit(),
-            tree_at_height(0),
-            db,
-            None,
-            None,
-        ));
+        let (app, _tmp) = empty_receipt_app!();
         let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
         assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
         assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
@@ -2063,16 +2012,7 @@ mod tests {
     async fn receipt_route_serves_again_after_the_build_unwinds() {
         use actix_web::dev::Service as _;
 
-        let (db, _tmp) = open_db();
-        let (hold, release_tx) = hold_pair(true);
-        let finished = finished_flag();
-        let app = mount_receipt!(receipt_route(
-            one_receipt_permit(),
-            tree_at_height(0),
-            db,
-            Some(Arc::clone(&hold)),
-            Some(Arc::clone(&finished)),
-        ));
+        let (app, _tmp, hold, release_tx, finished) = held_receipt_app!(true);
         let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
         let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
         let mut call = Box::pin(app.call(request));

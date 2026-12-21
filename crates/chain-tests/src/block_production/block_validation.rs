@@ -402,7 +402,7 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
 }
 
 #[test_log::test(tokio::test)]
-async fn exact_ingress_proof_block_cap_passes_prevalidation_and_reports_sizes() -> Result<()> {
+async fn ingress_proof_block_cap_passes_and_one_more_precedes_other_work() -> Result<()> {
     let mut ctx = PrevalidationTestContext::new_with_config(capacity_config()).await?;
     let block = build_capacity_block(&mut ctx)?;
     ctx.prevalidate(&block).await?;
@@ -414,14 +414,7 @@ async fn exact_ingress_proof_block_cap_passes_prevalidation_and_reports_sizes() 
         compact.len(),
         json.len()
     );
-    ctx.stop().await;
-    Ok(())
-}
 
-#[test_log::test(tokio::test)]
-async fn ingress_proof_cap_plus_one_precedes_other_prevalidation_work() -> Result<()> {
-    let mut ctx = PrevalidationTestContext::new_with_config(capacity_config()).await?;
-    let block = build_capacity_block(&mut ctx)?;
     let mut header = (**block.header()).clone();
     let publish = &mut header.data_ledgers[DataLedger::Publish];
     publish

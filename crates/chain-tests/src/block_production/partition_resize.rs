@@ -4,6 +4,7 @@ use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::StatusCode;
 use actix_web::test::{TestRequest, call_service, read_body_json};
+use irys_chain::IrysNodeCtx;
 use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
 use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
@@ -26,6 +27,48 @@ pub(crate) fn activation_after_genesis(c: &mut ConsensusConfig) -> UnixTimestamp
     UnixTimestamp::from_secs(genesis_secs + 1)
 }
 
+fn wide_legacy_geometry(consensus: &mut ConsensusConfig) {
+    consensus.num_chunks_in_partition = 20;
+    consensus.num_chunks_in_recall_range = 10;
+    consensus.epoch.submit_ledger_epoch_length = 100;
+}
+
+fn fission_at(activation_timestamp: UnixTimestamp, entropy_packing_iterations: u32) -> Fission {
+    Fission {
+        activation_timestamp,
+        partition_chunks: 8,
+        recall_chunks: 2,
+        target_ingress_bytes_per_second: 32,
+        minimum_partition_ids: 0,
+        entropy_packing_iterations,
+        activation_difficulty: None,
+    }
+}
+
+fn assert_resize_journals(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    epoch: &EpochSnapshot,
+) -> eyre::Result<()> {
+    let module_infos = irys_domain::drive_verdict::startup_storage_module_infos(
+        epoch,
+        &node.submodule_paths(),
+        node.node_ctx.genesis_hash,
+    );
+    assert!(
+        module_infos.iter().any(|m| !m.submodules.is_empty()),
+        "no storage submodule to check truncation on"
+    );
+    let max_len = 8 * epoch.config.consensus.chunk_size;
+    for module in &module_infos {
+        for (_, path) in &module.submodules {
+            let path = node.cfg.base_directory.join(path);
+            assert!(path.join("partition_resize.json").exists());
+            assert!(std::fs::metadata(path.join("chunks.dat"))?.len() <= max_len);
+        }
+    }
+    Ok(())
+}
+
 /// Fission from genesis, with the fixed `activation_difficulty` set when
 /// `fixed_activation_difficulty`. The fixed case sets one packed partition so
 /// the test can compute the derived and legacy genesis difficulties. The fixed
@@ -35,19 +78,14 @@ fn fission_from_genesis(
     consensus: &mut ConsensusConfig,
     fixed_activation_difficulty: bool,
 ) -> Option<U256> {
-    let mut fission = Fission {
-        activation_timestamp: UnixTimestamp::from_secs(0),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-        // Above the legacy count, so genesis assignments must pack and mine at Fission's.
-        entropy_packing_iterations: consensus
+    // Above the legacy count, so genesis assignments must pack and mine at Fission's.
+    let mut fission = fission_at(
+        UnixTimestamp::from_secs(0),
+        consensus
             .entropy_packing_iterations
             .checked_mul(2)
             .expect("twice the testing iterations fits in u32"),
-        activation_difficulty: None,
-    };
+    );
     if fixed_activation_difficulty {
         consensus.genesis.initial_packed_partitions = Some(1.0);
         let derived =
@@ -71,21 +109,11 @@ fn fission_from_genesis(
 async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
     let c = config.consensus.get_mut();
-    c.num_chunks_in_partition = 20;
-    c.num_chunks_in_recall_range = 10;
+    wide_legacy_geometry(c);
     c.difficulty_adjustment.difficulty_adjustment_interval = 6;
     c.block_migration_depth = 2;
     c.block_tree_depth = 6;
-    c.epoch.submit_ledger_epoch_length = 100;
-    let resize = Fission {
-        activation_timestamp: activation_after_genesis(c),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-        entropy_packing_iterations: c.entropy_packing_iterations,
-        activation_difficulty: None,
-    };
+    let resize = fission_at(activation_after_genesis(c), c.entropy_packing_iterations);
     c.hardforks.fission = Some(resize);
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE", 30)
@@ -335,21 +363,11 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
     let fission_iterations = legacy_iterations
         .checked_mul(2)
         .expect("twice the testing iterations fits in u32");
-    c.num_chunks_in_partition = 20;
-    c.num_chunks_in_recall_range = 10;
+    wide_legacy_geometry(c);
     c.difficulty_adjustment.difficulty_adjustment_interval = 6;
     c.block_migration_depth = 2;
     c.block_tree_depth = 6;
-    c.epoch.submit_ledger_epoch_length = 100;
-    c.hardforks.fission = Some(Fission {
-        activation_timestamp: activation_after_genesis(c),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-        entropy_packing_iterations: fission_iterations,
-        activation_difficulty: None,
-    });
+    c.hardforks.fission = Some(fission_at(activation_after_genesis(c), fission_iterations));
 
     let genesis = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_PACK", 30)
@@ -547,26 +565,16 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
     let signer = config.new_random_signer();
     config.fund_genesis_accounts(vec![&signer]);
     let c = config.consensus.get_mut();
-    c.num_chunks_in_partition = 20;
-    c.num_chunks_in_recall_range = 10;
+    wide_legacy_geometry(c);
     c.difficulty_adjustment.difficulty_adjustment_interval = 8;
     c.block_migration_depth = 10;
     c.block_tree_depth = 20;
-    c.epoch.submit_ledger_epoch_length = 100;
     // A few above legacy. The same count would hide a restamp of pre-E assignments.
     let fission_iterations = c
         .entropy_packing_iterations
         .checked_add(4)
         .expect("legacy iterations plus 4 fits in u32");
-    c.hardforks.fission = Some(Fission {
-        activation_timestamp: UnixTimestamp::from_secs(0),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-        entropy_packing_iterations: fission_iterations,
-        activation_difficulty: None,
-    });
+    c.hardforks.fission = Some(fission_at(UnixTimestamp::from_secs(0), fission_iterations));
     let resize = c.hardforks.fission.take().unwrap();
     let genesis = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_FORK", 30)
@@ -723,18 +731,11 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
 async fn partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
     let c = config.consensus.get_mut();
-    c.num_chunks_in_partition = 20;
-    c.num_chunks_in_recall_range = 10;
-    c.epoch.submit_ledger_epoch_length = 100;
-    c.hardforks.fission = Some(Fission {
-        activation_timestamp: activation_after_genesis(c),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-        entropy_packing_iterations: c.entropy_packing_iterations,
-        activation_difficulty: None,
-    });
+    wide_legacy_geometry(c);
+    c.hardforks.fission = Some(fission_at(
+        activation_after_genesis(c),
+        c.entropy_packing_iterations,
+    ));
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_PENDING", 30)
         .await;
@@ -996,11 +997,9 @@ async fn heavy_partition_resize_from_genesis_and_restart(
 ) -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
     let c = config.consensus.get_mut();
-    c.num_chunks_in_partition = 20;
-    c.num_chunks_in_recall_range = 10;
+    wide_legacy_geometry(c);
     c.block_migration_depth = 2;
     c.block_tree_depth = 6;
-    c.epoch.submit_ledger_epoch_length = 100;
     let activation_difficulty = fission_from_genesis(c, fixed_activation_difficulty);
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_GENESIS", 30)
@@ -1031,23 +1030,7 @@ async fn heavy_partition_resize_from_genesis_and_restart(
 
     // Final at once: every drive has the journal and the resized length
     // before any block is mined.
-    let module_infos = irys_domain::drive_verdict::startup_storage_module_infos(
-        &epoch,
-        &node.submodule_paths(),
-        node.node_ctx.genesis_hash,
-    );
-    assert!(
-        module_infos.iter().any(|m| !m.submodules.is_empty()),
-        "no storage submodule to check truncation on"
-    );
-    let max_len = 8 * epoch.config.consensus.chunk_size;
-    for module in &module_infos {
-        for (_, path) in &module.submodules {
-            let path = node.cfg.base_directory.join(path);
-            assert!(path.join("partition_resize.json").exists());
-            assert!(std::fs::metadata(path.join("chunks.dat"))?.len() <= max_len);
-        }
-    }
+    assert_resize_journals(&node, &epoch)?;
 
     let signer = node.cfg.signer();
     let tx = node.post_publish_data_tx(&signer, vec![7; 64]).await?;
@@ -1097,9 +1080,7 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines(
     let signer = config.new_random_signer();
     config.fund_genesis_accounts(vec![&signer]);
     let c = config.consensus.get_mut();
-    c.num_chunks_in_partition = 20;
-    c.num_chunks_in_recall_range = 10;
-    c.epoch.submit_ledger_epoch_length = 100;
+    wide_legacy_geometry(c);
     let activation_difficulty = fission_from_genesis(c, fixed_activation_difficulty);
     let genesis = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_GENESIS_NET", 30)
@@ -1131,23 +1112,7 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines(
     assert_eq!(epoch.partition_resize, Some(genesis_resize));
     assert_eq!(epoch.partition_chunks(), 8);
 
-    let module_infos = irys_domain::drive_verdict::startup_storage_module_infos(
-        &epoch,
-        &peer.submodule_paths(),
-        peer.node_ctx.genesis_hash,
-    );
-    assert!(
-        module_infos.iter().any(|m| !m.submodules.is_empty()),
-        "no storage submodule to check truncation on"
-    );
-    let max_len = 8 * epoch.config.consensus.chunk_size;
-    for module in &module_infos {
-        for (_, path) in &module.submodules {
-            let path = peer.cfg.base_directory.join(path);
-            assert!(path.join("partition_resize.json").exists());
-            assert!(std::fs::metadata(path.join("chunks.dat"))?.len() <= max_len);
-        }
-    }
+    assert_resize_journals(&peer, &epoch)?;
 
     let peer_block = peer.mine_block().await?;
     assert_eq!(peer_block.miner_address, signer.address());

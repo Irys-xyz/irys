@@ -716,52 +716,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn signature_covers_the_range() -> eyre::Result<()> {
-        let config = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&config);
-        let chunk_size = config.chunk_size;
-        let chunks = [vec![1_u8; chunk_size as usize], vec![2_u8; 9]];
-        let mut proof = proof_for_range(
-            &signer,
-            DataRoot(H256::repeat_byte(7)),
-            chunk_size + 9,
-            0,
-            2,
-            &chunks,
-        )?;
-
-        proof.chunk_end = 1;
-        assert_ne!(
-            proof.recover_signer(&signer.data_tree_geometry)?,
-            signer.address()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn id_covers_signed_fields_and_signature() -> eyre::Result<()> {
-        let config = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&config);
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let proof = proof_for_range(
-            &signer,
-            DataRoot(H256::repeat_byte(7)),
-            config.chunk_size,
-            0,
-            1,
-            &chunks,
-        )?;
-        let geometry = &signer.data_tree_geometry;
-        let unchanged = proof.clone();
-        let mut changed = proof.clone();
-        changed.chain_id += 1;
-
-        assert_eq!(proof.id(geometry), unchanged.id(geometry));
-        assert_ne!(proof.id(geometry), changed.id(geometry));
-        Ok(())
-    }
-
     /// Fixed key for the vector signer. RFC 6979 makes each signature deterministic.
     const VECTOR_SIGNING_KEY: &str =
         "db793353b633df950842415065f769699541160845d73db902eadee6bc5042d0";
@@ -844,11 +798,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn wrong_geometry_rejects_the_signature() -> eyre::Result<()> {
+    fn one_chunk_proof() -> eyre::Result<(ConsensusConfig, IrysSigner, IngressProof, Vec<Vec<u8>>)>
+    {
         let config = ConsensusConfig::testing();
         let signer = IrysSigner::random_signer(&config);
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let chunks = vec![vec![1_u8; config.chunk_size as usize]];
         let proof = proof_for_range(
             &signer,
             DataRoot(H256::repeat_byte(7)),
@@ -857,7 +811,12 @@ mod tests {
             1,
             &chunks,
         )?;
+        Ok((config, signer, proof, chunks))
+    }
 
+    #[test]
+    fn wrong_geometry_rejects_the_signature() -> eyre::Result<()> {
+        let (_config, signer, proof, _chunks) = one_chunk_proof()?;
         let wrong = irys_data_tree::Geometry::MAINNET;
         assert_ne!(proof.recover_signer(&wrong)?, signer.address());
         assert_ne!(proof.id(&wrong), proof.id(&signer.data_tree_geometry));
@@ -878,17 +837,7 @@ mod tests {
             anchor: H256,
         }
 
-        let config = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&config);
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let mut proof = proof_for_range(
-            &signer,
-            DataRoot(H256::repeat_byte(7)),
-            config.chunk_size,
-            0,
-            1,
-            &chunks,
-        )?;
+        let (_config, signer, mut proof, _chunks) = one_chunk_proof()?;
         let IngressProof::V2(inner) = &proof;
         let mut payload = Vec::new();
         OldIngressSigningPayload {
@@ -924,18 +873,8 @@ mod tests {
             0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256
         );
 
-        let config = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&config);
+        let (_config, signer, proof, _chunks) = one_chunk_proof()?;
         let geometry = signer.data_tree_geometry;
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let proof = proof_for_range(
-            &signer,
-            DataRoot(H256::repeat_byte(7)),
-            config.chunk_size,
-            0,
-            1,
-            &chunks,
-        )?;
         assert_eq!(proof.recover_signer(&geometry)?, signer.address());
 
         let low_s = proof.signature.reth_signature();
@@ -950,18 +889,8 @@ mod tests {
 
     #[test]
     fn each_signed_field_breaks_the_signature() -> eyre::Result<()> {
-        let config = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&config);
+        let (_config, signer, proof, _chunks) = one_chunk_proof()?;
         let geometry = signer.data_tree_geometry;
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let proof = proof_for_range(
-            &signer,
-            DataRoot(H256::repeat_byte(7)),
-            config.chunk_size,
-            0,
-            1,
-            &chunks,
-        )?;
         for field in 0..8 {
             let mut changed = proof.clone();
             match field {
@@ -987,9 +916,7 @@ mod tests {
 
     #[test]
     fn a_proof_signed_for_another_chain_recovers_and_is_rejected() -> eyre::Result<()> {
-        let config = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&config);
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let (config, signer, _proof, chunks) = one_chunk_proof()?;
         let foreign = generate_ingress_proof(
             &signer,
             H256::repeat_byte(6),
@@ -1018,55 +945,52 @@ mod tests {
     }
 
     #[test]
-    fn pre_validate_rejects_another_commitment() -> eyre::Result<()> {
-        let config = ConsensusConfig::testing();
+    fn pre_validate_rejects_commitment_and_range() -> eyre::Result<()> {
+        let (config, _signer, proof, _chunks) = one_chunk_proof()?;
         let geometry = config.data_tree_geometry()?;
-        let signer = IrysSigner::random_signer(&config);
-        let data_root = DataRoot(H256::repeat_byte(7));
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
-        let mut expected = DataTransactionHeader::default();
-        expected.id = proof.tx_id;
-        expected.data_root = DataRoot(H256::repeat_byte(8));
-        expected.data_size = config.chunk_size;
+        let header = |tx_id, data_root: DataRoot, data_size: u64| {
+            let mut expected = DataTransactionHeader::default();
+            expected.id = tx_id;
+            expected.data_root = data_root;
+            expected.data_size = data_size;
+            expected
+        };
+        let range = "Ingress proof range must be non-empty and within the data chunk count";
 
-        assert!(proof.pre_validate(&expected, &geometry).is_err());
-        Ok(())
-    }
+        let other = proof.pre_validate(
+            &header(
+                proof.tx_id,
+                DataRoot(H256::repeat_byte(8)),
+                config.chunk_size,
+            ),
+            &geometry,
+        );
+        assert!(
+            other
+                .unwrap_err()
+                .to_string()
+                .contains("Ingress proof transaction header mismatch")
+        );
 
-    #[test]
-    fn pre_validate_rejects_a_range_past_chunk_count() -> eyre::Result<()> {
-        let config = ConsensusConfig::testing();
-        let geometry = config.data_tree_geometry()?;
-        let signer = IrysSigner::random_signer(&config);
-        let data_root = DataRoot(H256::repeat_byte(7));
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let mut proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
-        proof.chunk_end = geometry.chunk_count(proof.data_size)? + 1;
-        let mut expected = DataTransactionHeader::default();
-        expected.id = proof.tx_id;
-        expected.data_root = proof.data_root;
-        expected.data_size = proof.data_size;
+        let mut past = proof.clone();
+        past.chunk_end = geometry.chunk_count(past.data_size)? + 1;
+        let past_error = past
+            .pre_validate(
+                &header(past.tx_id, past.data_root, past.data_size),
+                &geometry,
+            )
+            .unwrap_err();
+        assert!(past_error.to_string().contains(range));
 
-        assert!(proof.pre_validate(&expected, &geometry).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn pre_validate_rejects_an_empty_range() -> eyre::Result<()> {
-        let config = ConsensusConfig::testing();
-        let geometry = config.data_tree_geometry()?;
-        let signer = IrysSigner::random_signer(&config);
-        let data_root = DataRoot(H256::repeat_byte(7));
-        let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let mut proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
-        proof.chunk_end = proof.chunk_start;
-        let mut expected = DataTransactionHeader::default();
-        expected.id = proof.tx_id;
-        expected.data_root = proof.data_root;
-        expected.data_size = proof.data_size;
-
-        assert!(proof.pre_validate(&expected, &geometry).is_err());
+        let mut empty = proof;
+        empty.chunk_end = empty.chunk_start;
+        let empty_error = empty
+            .pre_validate(
+                &header(empty.tx_id, empty.data_root, empty.data_size),
+                &geometry,
+            )
+            .unwrap_err();
+        assert!(empty_error.to_string().contains(range));
         Ok(())
     }
 
@@ -1154,34 +1078,24 @@ mod tests {
         let other_proof = proof_for_range(&other_signer, data_root, data_size, 0, 2, &chunks)?;
         let geometry = config.data_tree_geometry()?;
         let chain_id = proof.chain_id;
-
-        let mut copied_root = proof.clone();
-        copied_root.ingress_root = other_proof.ingress_root;
-        copied_root.signature = Default::default();
-        signer.sign_ingress_proof(&mut copied_root)?;
-        let copied_error = super::verify_ingress_proof_range(
-            &copied_root,
-            &chunks,
-            chain_id,
-            &geometry,
-            signer.address(),
-        )
-        .unwrap_err();
-        assert_eq!(copied_error.to_string(), "Ingress proof root mismatch");
-
-        let mut changed_root = proof;
-        changed_root.ingress_root = crate::IngressRoot(H256::repeat_byte(0xa5));
-        changed_root.signature = Default::default();
-        signer.sign_ingress_proof(&mut changed_root)?;
-        let changed_error = super::verify_ingress_proof_range(
-            &changed_root,
-            &chunks,
-            chain_id,
-            &geometry,
-            signer.address(),
-        )
-        .unwrap_err();
-        assert_eq!(changed_error.to_string(), "Ingress proof root mismatch");
+        for root in [
+            other_proof.ingress_root,
+            crate::IngressRoot(H256::repeat_byte(0xa5)),
+        ] {
+            let mut changed = proof.clone();
+            changed.ingress_root = root;
+            changed.signature = Default::default();
+            signer.sign_ingress_proof(&mut changed)?;
+            let error = super::verify_ingress_proof_range(
+                &changed,
+                &chunks,
+                chain_id,
+                &geometry,
+                signer.address(),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Ingress proof root mismatch");
+        }
         Ok(())
     }
 

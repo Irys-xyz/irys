@@ -611,11 +611,13 @@ fn missing(error: eyre::Report) -> ReceiptClientError {
 mod tests {
     use super::*;
     use irys_types::CombinedBlockHeader;
+    use irys_types::data_tree::{NotedError, NotedVerifyError};
+    use rstest::rstest;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[test]
     fn missing_predecessor_ledger_entry_has_total_zero() {
@@ -702,129 +704,134 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn derived_index_tip_does_not_lead_a_pending_height() {
-        // Tip 15, tree depth 4, and migration depth 1 used to derive 12.
-        // That marked height 11 final. The trusted receipt says pending.
-        let (receipt, _, _) = indexed_submit(11);
-        let body = serde_json::to_vec(&receipt).expect("receipt json");
-        let addr = serve_json(body);
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let trusted = trust
-            .trusted_receipt(receipt.tx_id, DataLedger::Submit)
-            .await
-            .expect("trusted receipt")
-            .expect("the trusted node still includes the transaction");
-        assert_eq!(trusted.block_hash, receipt.block_hash);
-        assert_eq!(trusted.status, TxReceiptStatus::Pending);
+    fn other_transaction(receipt: &mut irys_types::TxReceipt) {
+        receipt.tx_id = H256::repeat_byte(0x02);
+    }
+
+    fn other_ledger(receipt: &mut irys_types::TxReceipt) {
+        receipt.ledger_id = DataLedger::Publish.get_id();
     }
 
     #[tokio::test]
-    async fn trusted_receipt_rejects_a_different_transaction() {
-        let (receipt, _, _) = indexed_submit(8);
-        let mut other = receipt.clone();
-        other.tx_id = H256::repeat_byte(0x02);
-        let addr = serve_json(serde_json::to_vec(&other).expect("receipt json"));
+    #[rstest]
+    #[case::transaction(other_transaction)]
+    #[case::ledger(other_ledger)]
+    async fn trusted_receipt_rejects_a_different_identity(
+        #[case] mutate: fn(&mut irys_types::TxReceipt),
+    ) {
+        let (mut other, _, _) = indexed_submit(8);
+        let asked = other.tx_id;
+        mutate(&mut other);
+        let addr = serve_once(200, serde_json::to_vec(&other).expect("receipt json"));
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust
-            .trusted_receipt(receipt.tx_id, DataLedger::Submit)
-            .await;
+        let got = trust.trusted_receipt(asked, DataLedger::Submit).await;
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
-            "a receipt for another transaction is not this request: {got:?}"
+            "a receipt for another transaction or ledger is not this request: {got:?}"
         );
     }
 
-    #[tokio::test]
-    async fn trusted_receipt_rejects_a_different_ledger() {
-        let (receipt, _, _) = indexed_submit(8);
-        let mut other = receipt.clone();
-        other.ledger_id = DataLedger::Publish.get_id();
-        let addr = serve_json(serde_json::to_vec(&other).expect("receipt json"));
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust
-            .trusted_receipt(receipt.tx_id, DataLedger::Submit)
-            .await;
-        assert!(
-            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
-            "a Publish receipt is not the Submit request: {got:?}"
-        );
-    }
-
-    /// One response per body, then the thread exits. The caller joins it.
-    /// A short count fails the accept wait instead of blocking until process exit.
-    fn serve(bodies: Vec<Vec<u8>>) -> (u16, std::thread::JoinHandle<usize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        listener.set_nonblocking(true).expect("nonblocking");
-        let handle = std::thread::spawn(move || {
-            let mut served = 0_usize;
-            for body in bodies {
-                let started = Instant::now();
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(
-                                started.elapsed() < Duration::from_secs(2),
-                                "timed out waiting for request {served}"
-                            );
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(error) => panic!("accept: {error}"),
-                    }
-                };
-                stream.set_nonblocking(false).expect("blocking");
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("timeout");
-                let mut buf = Vec::new();
-                let mut tmp = [0_u8; 1024];
-                loop {
-                    match stream.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(count) => {
-                            buf.extend_from_slice(&tmp[..count]);
-                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                || error.kind() == std::io::ErrorKind::TimedOut =>
-                        {
-                            break;
-                        }
-                        Err(error) => panic!("read request: {error}"),
+    fn read_http_target(stream: &mut std::net::TcpStream) -> String {
+        stream.set_nonblocking(false).ok();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 2048];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(count) => {
+                    buf.extend_from_slice(&tmp[..count]);
+                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
                     }
                 }
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(header.as_bytes()).expect("headers");
-                stream.write_all(&body).expect("body");
-                served += 1;
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(error) => panic!("read request: {error}"),
             }
-            served
+        }
+        let text = String::from_utf8_lossy(&buf);
+        text.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn write_http(stream: &mut std::net::TcpStream, status: u16, body: &[u8]) {
+        let reason = if status == 200 { "OK" } else { "ERR" };
+        let header = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes()).expect("headers");
+        stream.write_all(body).expect("body");
+    }
+
+    /// One response, then the thread exits. The socket stays up after this
+    /// returns: the detached thread accepts the client's request.
+    fn serve_once(status: u16, body: Vec<u8>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _target = read_http_target(&mut stream);
+            write_http(&mut stream, status, &body);
         });
-        (port, handle)
+        addr
     }
 
     #[tokio::test]
     async fn http_trust_reads_geometry() {
         let config = ConsensusConfig::testing();
         let config_body = serde_json::to_vec(&Canonical(config.clone())).expect("config json");
-        // One config read. Join so a spare accept cannot outlive the test.
-        let (port, server) = serve(vec![config_body]);
-        let trust = HttpTrustedChain::new(
-            IrysApiClient::default(),
-            format!("127.0.0.1:{port}").parse().expect("addr"),
-        );
+        let recorded = serve_recorded(move |_target| (200, config_body.clone()));
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), recorded.addr());
 
         let geometry = trust.geometry().await.expect("geometry");
         assert_eq!(geometry, config.data_tree_geometry().expect("geometry"));
-        assert_eq!(server.join().expect("geometry server"), 1);
+        assert_eq!(recorded.paths().len(), 1, "exactly one config request");
+        recorded.shutdown();
+    }
+
+    fn one_leaf(
+        geometry: Geometry,
+        ledger: DataLedger,
+        prefix_size: u64,
+    ) -> (irys_types::TxReceipt, H256) {
+        let mut tx = irys_types::DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(0x01);
+        tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x07));
+        tx.data_size = geometry.chunk_size();
+        tx.prefix_size = prefix_size;
+        tx.metadata_format = 1;
+        let ledger_id = u32::from(ledger);
+        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            ledger_id,
+            std::slice::from_ref(&tx),
+            geometry.chunk_size(),
+        )
+        .expect("one-leaf tx root");
+        let receipt = irys_types::TxReceipt {
+            block_hash: H256::repeat_byte(0x44),
+            ledger_id,
+            tx_id: tx.id,
+            leaf_index: 0,
+            leaf_count: 1,
+            data_root: tx.data_root,
+            data_size: tx.data_size,
+            prefix_size: tx.prefix_size,
+            metadata_format: tx.metadata_format,
+            tx_path: irys_types::Base64(proofs[0].proof.clone()),
+            status: TxReceiptStatus::Pending,
+        };
+        (receipt, tx_root)
     }
 
     /// One indexed Submit inclusion. The anchor matches the receipt. Height is
@@ -838,38 +845,12 @@ mod tests {
         height: u64,
     ) -> (irys_types::TxReceipt, TrustedCanonicalBlock, Geometry) {
         let geometry = Geometry::MAINNET;
-        let mut tx = irys_types::DataTransactionHeader::default();
-        tx.id = H256::repeat_byte(0x01);
-        tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x07));
-        tx.data_size = geometry.chunk_size();
-        tx.prefix_size = 32;
-        tx.metadata_format = 1;
-        let ledger_id = u32::from(ledger);
-        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-            ledger_id,
-            std::slice::from_ref(&tx),
-            geometry.chunk_size(),
-        )
-        .expect("one-leaf tx root");
-        let block_hash = H256::repeat_byte(0x44);
-        let receipt = irys_types::TxReceipt {
-            block_hash,
-            ledger_id,
-            tx_id: tx.id,
-            leaf_index: 0,
-            leaf_count: 1,
-            data_root: tx.data_root,
-            data_size: tx.data_size,
-            prefix_size: tx.prefix_size,
-            metadata_format: tx.metadata_format,
-            tx_path: irys_types::Base64(proofs[0].proof.clone()),
-            status: TxReceiptStatus::Pending,
-        };
+        let (receipt, tx_root) = one_leaf(geometry, ledger, 32);
         let canonical = TrustedCanonicalBlock::Indexed {
             height,
             anchor: irys_types::TxRootAnchor {
-                block_hash,
-                ledger_id,
+                block_hash: receipt.block_hash,
+                ledger_id: receipt.ledger_id,
                 tx_root,
                 total_chunks: 1,
                 previous_total_chunks: 0,
@@ -878,42 +859,150 @@ mod tests {
         (receipt, canonical, geometry)
     }
 
-    fn serve_json(body: Vec<u8>) -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let mut buf = Vec::new();
-            let mut tmp = [0_u8; 1024];
-            loop {
-                match stream.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        buf.extend_from_slice(&tmp[..count]);
-                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.kind() == std::io::ErrorKind::TimedOut =>
-                    {
-                        break;
-                    }
-                    Err(error) => panic!("read request: {error}"),
-                }
+    /// Two Submit leaves, so the path is longer than one 40-byte step. The
+    /// root is `merklize_tx_root`, the same builder the node uses.
+    fn two_submit_leaves() -> (
+        irys_types::TxReceipt,
+        irys_types::TxReceipt,
+        irys_types::TxRootAnchor,
+        Geometry,
+    ) {
+        let geometry = Geometry::MAINNET;
+        let chunk = geometry.chunk_size();
+        let mut first = irys_types::DataTransactionHeader::default();
+        first.id = H256::repeat_byte(0x01);
+        first.data_root = irys_types::DataRoot(H256::repeat_byte(0x07));
+        first.data_size = chunk;
+        first.prefix_size = 32;
+        first.metadata_format = 1;
+        let mut second = first.clone();
+        second.id = H256::repeat_byte(0x02);
+        second.data_root = irys_types::DataRoot(H256::repeat_byte(0x08));
+        let ledger_id = u32::from(DataLedger::Submit);
+        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            ledger_id,
+            &[first.clone(), second.clone()],
+            chunk,
+        )
+        .expect("two-leaf tx root");
+        let block_hash = H256::repeat_byte(0x44);
+        let receipt = |tx: &irys_types::DataTransactionHeader, index: u32, proof: &[u8]| {
+            irys_types::TxReceipt {
+                block_hash,
+                ledger_id,
+                tx_id: tx.id,
+                leaf_index: index,
+                leaf_count: 2,
+                data_root: tx.data_root,
+                data_size: tx.data_size,
+                prefix_size: tx.prefix_size,
+                metadata_format: tx.metadata_format,
+                tx_path: irys_types::Base64(proof.to_vec()),
+                status: TxReceiptStatus::Pending,
             }
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(header.as_bytes()).expect("headers");
-            stream.write_all(&body).expect("body");
-        });
-        addr
+        };
+        let sibling = receipt(&first, 0, &proofs[0].proof);
+        let target = receipt(&second, 1, &proofs[1].proof);
+        let anchor = irys_types::TxRootAnchor {
+            block_hash,
+            ledger_id,
+            tx_root,
+            total_chunks: 2,
+            previous_total_chunks: 0,
+        };
+        (target, sibling, anchor, geometry)
+    }
+
+    fn verify_class(error: ReceiptClientError) -> TxReceiptError {
+        match error {
+            ReceiptClientError::Verify(error) => error,
+            other => panic!("expected a verify error, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rewritten_two_leaf_receipt_fails_the_proof() {
+        let (target, sibling, anchor, geometry) = two_submit_leaves();
+        let path_len = target.tx_path.0.len();
+        assert!(
+            path_len > 40,
+            "two leaves must leave a sibling byte, got {path_len}"
+        );
+        let trust = scripted(
+            &target,
+            TrustedCanonicalBlock::Indexed { height: 8, anchor },
+            geometry,
+            Some(target.block_hash),
+            TxReceiptStatus::Pending,
+        );
+        let mut sibling_byte = target.clone();
+        sibling_byte.tx_path.0[40] ^= 0xff;
+        let mut incremented = target.clone();
+        let total = u64::from_be_bytes(incremented.tx_path.0[32..40].try_into().unwrap());
+        incremented.tx_path.0[32..40].copy_from_slice(&(total + 1).to_be_bytes());
+        let mut truncated = target.clone();
+        truncated.tx_path.0.pop();
+        let mut extended = target.clone();
+        extended.tx_path.0.push(0);
+        let mut other_ledger = target.clone();
+        other_ledger.ledger_id = DataLedger::Publish.get_id();
+        let mut flipped_root = target.clone();
+        flipped_root.data_root.0.0[0] ^= 0xff;
+
+        let path =
+            |error: NotedError| TxReceiptError::TransactionPath(NotedVerifyError::Noted(error));
+        let cases = [
+            (
+                &sibling,
+                TxReceiptError::TxIdMismatch {
+                    expected: target.tx_id,
+                    actual: sibling.tx_id,
+                },
+            ),
+            (
+                &other_ledger,
+                TxReceiptError::LedgerIdMismatch {
+                    receipt: DataLedger::Publish.get_id(),
+                    anchor: DataLedger::Submit.get_id(),
+                },
+            ),
+            (&sibling_byte, path(NotedError::RootMismatch)),
+            (&incremented, path(NotedError::RootMismatch)),
+            (
+                &truncated,
+                path(NotedError::InvalidProofLength {
+                    expected: path_len,
+                    actual: path_len - 1,
+                }),
+            ),
+            (
+                &extended,
+                path(NotedError::InvalidProofLength {
+                    expected: path_len,
+                    actual: path_len + 1,
+                }),
+            ),
+        ];
+        for (body, expected) in cases {
+            let addr = serve_once(200, serde_json::to_vec(body).expect("receipt json"));
+            let got = IrysApiClient::default()
+                .fetch_verified_tx_receipt(addr, &trust, target.tx_id, DataLedger::Submit)
+                .await
+                .expect_err("rewritten receipt must fail");
+            assert_eq!(verify_class(got), expected);
+        }
+        let addr = serve_once(
+            200,
+            serde_json::to_vec(&flipped_root).expect("receipt json"),
+        );
+        let got = IrysApiClient::default()
+            .fetch_verified_tx_receipt(addr, &trust, target.tx_id, DataLedger::Submit)
+            .await
+            .expect_err("flipped data root must fail");
+        assert!(matches!(
+            verify_class(got),
+            TxReceiptError::TransactionPath(NotedVerifyError::EntryMismatch { .. })
+        ));
     }
 
     /// Canonical view and the trusted node's own receipt, which can disagree.
@@ -957,98 +1046,58 @@ mod tests {
         }
     }
 
+    fn scripted(
+        receipt: &irys_types::TxReceipt,
+        canonical: TrustedCanonicalBlock,
+        geometry: Geometry,
+        seen: Option<H256>,
+        status: TxReceiptStatus,
+    ) -> ScriptedTrust {
+        ScriptedTrust {
+            geometry,
+            block_hash: receipt.block_hash,
+            canonical,
+            trusted_block_hash: seen,
+            trusted_status: status,
+        }
+    }
+
     async fn fetch_scripted(
         receipt: &irys_types::TxReceipt,
         trust: &ScriptedTrust,
     ) -> Result<VerifiedReceipt, ReceiptClientError> {
         let body = serde_json::to_vec(receipt).expect("receipt json");
-        let addr = serve_json(body);
+        let addr = serve_once(200, body);
         IrysApiClient::default()
             .fetch_verified_tx_receipt(addr, trust, receipt.tx_id, DataLedger::Submit)
             .await
     }
 
-    #[tokio::test]
-    async fn reorg_between_canonical_read_and_finality_is_not_final() {
-        // The production change that must fail this test: combining a canonical
-        // read of block A with a later finality read that no longer names A.
-        let height = 8;
-        let (receipt, canonical, geometry) = indexed_submit(height);
-        let trust = ScriptedTrust {
-            geometry,
-            block_hash: receipt.block_hash,
-            canonical,
-            trusted_block_hash: Some(H256::repeat_byte(0x99)),
-            trusted_status: TxReceiptStatus::Final,
-        };
-        let result = fetch_scripted(&receipt, &trust).await;
+    async fn assert_block_not_canonical(receipt: &irys_types::TxReceipt, trust: &ScriptedTrust) {
+        let result = fetch_scripted(receipt, trust).await;
         assert!(
             matches!(
                 result,
                 Err(ReceiptClientError::BlockNotCanonical { block_hash })
                     if block_hash == receipt.block_hash
             ),
-            "orphan must not be final when finality moves to another block: {result:?}"
+            "not canonical: {result:?}"
         );
     }
 
     #[tokio::test]
-    async fn finalized_height_lead_does_not_mark_a_pending_receipt_final() {
-        // The old client marks Final when inclusion height <= finalized_height.
-        // A leading height must not override a trusted receipt that is still pending.
-        let height = 11;
-        let (receipt, canonical, geometry) = indexed_submit(height);
-        let trust = ScriptedTrust {
-            geometry,
-            block_hash: receipt.block_hash,
+    async fn reorg_between_canonical_read_and_finality_is_not_final() {
+        // The production change that must fail this test: combining a canonical
+        // read of block A with a later finality read that no longer names A.
+        let (receipt, canonical, geometry) = indexed_submit(8);
+        let trust = scripted(
+            &receipt,
             canonical,
-            trusted_block_hash: Some(receipt.block_hash),
-            trusted_status: TxReceiptStatus::Pending,
-        };
-        let got = fetch_scripted(&receipt, &trust)
-            .await
-            .expect("the block is still canonical");
-        assert_eq!(got.status(), TxReceiptStatus::Pending);
-    }
-
-    #[tokio::test]
-    async fn missing_trusted_receipt_stays_pending() {
-        // Break: mapping no trusted receipt to MissingTrustedData. The trusted
-        // status is final and must still be ignored when that node has no row.
-        let height = 8;
-        let (receipt, canonical, geometry) = indexed_submit(height);
-        let trust = ScriptedTrust {
             geometry,
-            block_hash: receipt.block_hash,
-            canonical,
-            trusted_block_hash: None,
-            trusted_status: TxReceiptStatus::Final,
-        };
-        let got = fetch_scripted(&receipt, &trust)
-            .await
-            .expect("no trusted receipt stays pending");
-        assert_eq!(got.status(), TxReceiptStatus::Pending);
-        assert_eq!(got.block_hash(), receipt.block_hash);
-        assert_eq!(got.tx_id(), receipt.tx_id);
-    }
-
-    #[tokio::test]
-    async fn receding_finalized_height_does_not_hide_a_final_receipt() {
-        // The old formula can move down. A trusted receipt that is already
-        // final for this block must stay final.
-        let height = 8;
-        let (receipt, canonical, geometry) = indexed_submit(height);
-        let trust = ScriptedTrust {
-            geometry,
-            block_hash: receipt.block_hash,
-            canonical,
-            trusted_block_hash: Some(receipt.block_hash),
-            trusted_status: TxReceiptStatus::Final,
-        };
-        let got = fetch_scripted(&receipt, &trust)
-            .await
-            .expect("the block is still canonical");
-        assert_eq!(got.status(), TxReceiptStatus::Final);
+            Some(H256::repeat_byte(0x99)),
+            TxReceiptStatus::Final,
+        );
+        assert_block_not_canonical(&receipt, &trust).await;
     }
 
     #[tokio::test]
@@ -1056,15 +1105,14 @@ mod tests {
         // The anchor proof checks the receipt against the anchor ledger only.
         // A Publish anchor must not pass a Submit request.
         let (receipt, canonical, geometry) = indexed_inclusion(DataLedger::Publish, 8);
-        let trust = ScriptedTrust {
-            geometry,
-            block_hash: receipt.block_hash,
+        let trust = scripted(
+            &receipt,
             canonical,
-            trusted_block_hash: Some(receipt.block_hash),
-            trusted_status: TxReceiptStatus::Final,
-        };
-        let body = serde_json::to_vec(&receipt).expect("receipt json");
-        let addr = serve_json(body);
+            geometry,
+            Some(receipt.block_hash),
+            TxReceiptStatus::Final,
+        );
+        let addr = serve_once(200, serde_json::to_vec(&receipt).expect("receipt json"));
         let result = IrysApiClient::default()
             .fetch_verified_tx_receipt(addr, &trust, receipt.tx_id, DataLedger::Submit)
             .await;
@@ -1220,46 +1268,10 @@ mod tests {
                 }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).ok();
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .expect("timeout");
-                        let mut buf = Vec::new();
-                        let mut tmp = [0_u8; 2048];
-                        loop {
-                            match stream.read(&mut tmp) {
-                                Ok(0) => break,
-                                Ok(count) => {
-                                    buf.extend_from_slice(&tmp[..count]);
-                                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                                        break;
-                                    }
-                                }
-                                Err(error)
-                                    if error.kind() == std::io::ErrorKind::WouldBlock
-                                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                                {
-                                    break;
-                                }
-                                Err(error) => panic!("read request: {error}"),
-                            }
-                        }
-                        let text = String::from_utf8_lossy(&buf);
-                        let target = text
-                            .lines()
-                            .next()
-                            .and_then(|line| line.split_whitespace().nth(1))
-                            .unwrap_or("")
-                            .to_string();
+                        let target = read_http_target(&mut stream);
                         recorded_paths.lock().expect("paths").push(target.clone());
                         let (status, body) = respond(&target);
-                        let reason = if status == 200 { "OK" } else { "ERR" };
-                        let header = format!(
-                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        stream.write_all(header.as_bytes()).expect("headers");
-                        stream.write_all(&body).expect("body");
+                        write_http(&mut stream, status, &body);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         if stop_flag.load(Ordering::SeqCst) {
@@ -1280,16 +1292,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conflicting_index_row_is_not_a_live_block() {
+    #[rstest]
+    #[case::height_five(5, 9, 10)]
+    #[case::height_zero(0, 0, 1)]
+    async fn conflicting_index_row_is_not_a_live_block(
+        #[case] height: u64,
+        #[case] parent_total: u64,
+        #[case] child_total: u64,
+    ) {
         // A different hash in the index row must not fall through to the live
-        // header. The old client requests /full and returns that header.
+        // header. Height 0 skips the parent branch in `serve_index_chain`.
         let chain = IndexChain {
-            height: 5,
+            height,
             header_hash: H256::repeat_byte(0x44),
             previous_hash: H256::repeat_byte(0x11),
             index_child_hash: H256::repeat_byte(0x55),
-            parent_total: 9,
-            child_total: 10,
+            parent_total,
+            child_total,
         };
         let recorded = serve_index_chain(&chain);
         let trust = HttpTrustedChain::new(IrysApiClient::default(), recorded.addr());
@@ -1306,33 +1325,6 @@ mod tests {
         assert!(
             paths.iter().all(|path| !path.contains("/full")),
             "a conflicting index row must not fetch the live header: {paths:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn conflicting_index_row_at_height_zero_is_not_a_live_block() {
-        let chain = IndexChain {
-            height: 0,
-            header_hash: H256::repeat_byte(0x44),
-            previous_hash: H256::repeat_byte(0x11),
-            index_child_hash: H256::repeat_byte(0x55),
-            parent_total: 0,
-            child_total: 1,
-        };
-        let recorded = serve_index_chain(&chain);
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), recorded.addr());
-        let got = trust
-            .canonical_block(chain.header_hash, DataLedger::Submit)
-            .await;
-        let paths = recorded.paths();
-        recorded.shutdown();
-        assert!(
-            matches!(got, Ok(None)),
-            "genesis index hash differs from the header: {got:?} paths {paths:?}",
-        );
-        assert!(
-            paths.iter().all(|path| !path.contains("/full")),
-            "a conflicting genesis index row must not fetch the live header: {paths:?}"
         );
     }
 
@@ -1379,30 +1371,12 @@ mod tests {
         }
     }
 
-    fn submit_header(height: u64, block_hash: H256, previous: H256, submit_total: u64) -> Vec<u8> {
-        let mut header = IrysBlockHeader::new_mock_header();
-        header.height = height;
-        header.block_hash = block_hash;
-        header.previous_block_hash = previous;
-        let submit = header
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("mock header has a Submit ledger");
-        submit.total_chunks = submit_total;
-        serde_json::to_vec(&CombinedBlockHeader {
-            irys: header,
-            execution: Default::default(),
-        })
-        .expect("header json")
-    }
-
     #[tokio::test]
     async fn known_hash_with_missing_height_is_missing_data() {
         // The hash route has the block. The height route does not, during a
         // migration lag. That is a gap, not proof the block left the chain.
         let hash = H256::repeat_byte(0x44);
-        let header = submit_header(7, hash, H256::repeat_byte(0x11), 1);
+        let header = versioned_submit_header(false, 7, hash, H256::repeat_byte(0x11), 1);
         let hash_path = hash.to_string();
         let recorded = serve_recorded(move |target| {
             if target.contains(&hash_path) && !target.contains("/full") {
@@ -1425,8 +1399,8 @@ mod tests {
     async fn height_route_naming_another_block_stays_not_canonical() {
         let asked = H256::repeat_byte(0x44);
         let other = H256::repeat_byte(0x55);
-        let asked_header = submit_header(5, asked, H256::repeat_byte(0x11), 1);
-        let other_header = submit_header(5, other, H256::repeat_byte(0x11), 1);
+        let asked_header = versioned_submit_header(false, 5, asked, H256::repeat_byte(0x11), 1);
+        let other_header = versioned_submit_header(false, 5, other, H256::repeat_byte(0x11), 1);
         let asked_path = asked.to_string();
         let recorded = serve_recorded(move |target| {
             if target.contains("/full") || target.contains(&asked_path) {
@@ -1456,8 +1430,8 @@ mod tests {
     async fn live_parent_missing_at_its_height_is_read_by_hash() {
         let child = H256::repeat_byte(0x44);
         let parent = H256::repeat_byte(0x11);
-        let child_header = submit_header(5, child, parent, 10);
-        let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
+        let child_header = versioned_submit_header(false, 5, child, parent, 10);
+        let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
         let child_path = child.to_string();
         let parent_path = parent.to_string();
         let recorded = serve_recorded(move |target| {
@@ -1510,13 +1484,13 @@ mod tests {
     #[tokio::test]
     async fn empty_receipt_body_is_fetch_not_not_found() {
         let (receipt, canonical, geometry) = indexed_submit(3);
-        let trust = ScriptedTrust {
-            geometry,
-            block_hash: receipt.block_hash,
+        let trust = scripted(
+            &receipt,
             canonical,
-            trusted_block_hash: Some(receipt.block_hash),
-            trusted_status: TxReceiptStatus::Pending,
-        };
+            geometry,
+            Some(receipt.block_hash),
+            TxReceiptStatus::Pending,
+        );
         let recorded = serve_recorded(|_| (200, b" \n".to_vec()));
         let addr = recorded.addr();
         let got = IrysApiClient::default()
@@ -1530,17 +1504,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn block_index_404_is_missing_data() {
-        // The height is in the index route's failure, not an empty page.
-        // A live header is available so the old client can still verify it.
+    #[rstest]
+    #[case::not_found(404, &b""[..])]
+    #[case::blank_body(200, &b" \n"[..])]
+    async fn block_index_failure_is_missing_data(#[case] status: u16, #[case] body: &'static [u8]) {
+        // A 404 must not fall through to the live header. A blank 200 must
+        // not be read as an empty index page. The live header is available.
         let child = H256::repeat_byte(0x44);
         let parent = H256::repeat_byte(0x11);
-        let child_header = submit_header(5, child, parent, 10);
-        let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
+        let child_header = versioned_submit_header(false, 5, child, parent, 10);
+        let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
         let child_path = child.to_string();
+        let index_body = body.to_vec();
         let recorded = serve_recorded(move |target| {
             if target.contains("block-index") {
-                (404, Vec::new())
+                (status, index_body.clone())
             } else if target.contains("/block/4") {
                 (200, parent_header.clone())
             } else if target.contains(&child_path) || target.contains("/block/5") {
@@ -1555,75 +1533,8 @@ mod tests {
         recorded.shutdown();
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
-            "a block-index 404 is not an empty index: {got:?}"
+            "block-index status {status} is missing data: {got:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn block_index_empty_body_is_missing_data() {
-        let child = H256::repeat_byte(0x44);
-        let parent = H256::repeat_byte(0x11);
-        let child_header = submit_header(5, child, parent, 10);
-        let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
-        let child_path = child.to_string();
-        let recorded = serve_recorded(move |target| {
-            if target.contains("block-index") {
-                (200, b" \n".to_vec())
-            } else if target.contains("/block/4") {
-                (200, parent_header.clone())
-            } else if target.contains(&child_path) || target.contains("/block/5") {
-                (200, child_header.clone())
-            } else {
-                (404, Vec::new())
-            }
-        });
-        let addr = recorded.addr();
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
-        let got = trust.canonical_block(child, DataLedger::Submit).await;
-        recorded.shutdown();
-        assert!(
-            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
-            "an empty block-index body is not an empty index: {got:?}"
-        );
-    }
-
-    fn serve_status(status: u16, body: &'static [u8]) -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let mut buf = Vec::new();
-            let mut tmp = [0_u8; 1024];
-            loop {
-                match stream.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        buf.extend_from_slice(&tmp[..count]);
-                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.kind() == std::io::ErrorKind::TimedOut =>
-                    {
-                        break;
-                    }
-                    Err(error) => panic!("read request: {error}"),
-                }
-            }
-            let reason = if status == 200 { "OK" } else { "ERR" };
-            let header = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(header.as_bytes()).expect("headers");
-            stream.write_all(body).expect("body");
-        });
-        addr
     }
 
     /// A receipt transport failure must not be reclassified by the trust source.
@@ -1688,37 +1599,36 @@ mod tests {
             .await
     }
 
-    #[tokio::test]
-    async fn missing_receipt_is_not_found() {
-        // Break: mapping HTTP 404 to Fetch, or asking the trusted node first.
-        let addr = serve_status(404, b"no such tx");
-        let got = fetch_untrusted(addr, &TrustMustNotBeCalled, DataLedger::Submit).await;
-        assert!(
-            matches!(got, Err(ReceiptClientError::NotFound)),
-            "404 is NotFound: {got:?}"
-        );
+    #[derive(Clone, Copy)]
+    enum TransportClass {
+        NotFound,
+        Fetch,
     }
 
     #[tokio::test]
-    async fn receipt_server_error_is_fetch() {
-        // Break: mapping HTTP 500 to NotFound or MissingTrustedData.
-        let addr = serve_status(500, b"db down");
+    #[rstest]
+    #[case::not_found(404, &b"no such tx"[..], TransportClass::NotFound)]
+    #[case::server_error(500, &b"db down"[..], TransportClass::Fetch)]
+    #[case::bad_json(200, &b"{"[..], TransportClass::Fetch)]
+    async fn receipt_transport_error_does_not_ask_the_trusted_node(
+        #[case] status: u16,
+        #[case] body: &'static [u8],
+        #[case] class: TransportClass,
+    ) {
+        // Break: mapping 404 to Fetch, 500 or bad JSON to NotFound, or asking
+        // the trusted node before the transport error is classified.
+        let addr = serve_once(status, body.to_vec());
         let got = fetch_untrusted(addr, &TrustMustNotBeCalled, DataLedger::Submit).await;
-        assert!(
-            matches!(got, Err(ReceiptClientError::Fetch(_))),
-            "500 is Fetch: {got:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn receipt_bad_json_is_fetch() {
-        // Break: treating a 200 with unparsable JSON as NotFound.
-        let addr = serve_status(200, b"{");
-        let got = fetch_untrusted(addr, &TrustMustNotBeCalled, DataLedger::Submit).await;
-        assert!(
-            matches!(got, Err(ReceiptClientError::Fetch(_))),
-            "bad JSON is Fetch: {got:?}"
-        );
+        match class {
+            TransportClass::NotFound => assert!(
+                matches!(got, Err(ReceiptClientError::NotFound)),
+                "404 is NotFound: {got:?}"
+            ),
+            TransportClass::Fetch => assert!(
+                matches!(got, Err(ReceiptClientError::Fetch(_))),
+                "status {status} is Fetch: {got:?}"
+            ),
+        }
     }
 
     #[tokio::test]
@@ -1726,7 +1636,7 @@ mod tests {
         // Break: turning a trusted-node error into BlockNotCanonical or Fetch.
         let (receipt, _, _) = indexed_submit(3);
         let body = serde_json::to_vec(&receipt).expect("receipt json");
-        let addr = serve_json(body);
+        let addr = serve_once(200, body);
         let got = IrysApiClient::default()
             .fetch_verified_tx_receipt(addr, &FailingTrust, receipt.tx_id, DataLedger::Submit)
             .await;
@@ -1741,22 +1651,15 @@ mod tests {
         // The server has a receipt. The trusted node has no header for that
         // block. That is not a verified receipt.
         let (receipt, canonical, geometry) = indexed_submit(8);
-        let trust = ScriptedTrust {
-            geometry,
-            block_hash: H256::repeat_byte(0x11),
+        let mut trust = scripted(
+            &receipt,
             canonical,
-            trusted_block_hash: Some(receipt.block_hash),
-            trusted_status: TxReceiptStatus::Final,
-        };
-        let result = fetch_scripted(&receipt, &trust).await;
-        assert!(
-            matches!(
-                result,
-                Err(ReceiptClientError::BlockNotCanonical { block_hash })
-                    if block_hash == receipt.block_hash
-            ),
-            "a block the trusted node has not seen is not canonical: {result:?}"
+            geometry,
+            Some(receipt.block_hash),
+            TxReceiptStatus::Final,
         );
+        trust.block_hash = H256::repeat_byte(0x11);
+        assert_block_not_canonical(&receipt, &trust).await;
     }
 
     #[tokio::test]
@@ -1764,15 +1667,14 @@ mod tests {
         // Break: ignoring the requested ledger and checking a Publish receipt
         // as Submit.
         let (receipt, canonical, geometry) = indexed_inclusion(DataLedger::Publish, 8);
-        let trust = ScriptedTrust {
-            geometry,
-            block_hash: receipt.block_hash,
+        let trust = scripted(
+            &receipt,
             canonical,
-            trusted_block_hash: Some(receipt.block_hash),
-            trusted_status: TxReceiptStatus::Final,
-        };
-        let body = serde_json::to_vec(&receipt).expect("receipt json");
-        let addr = serve_json(body);
+            geometry,
+            Some(receipt.block_hash),
+            TxReceiptStatus::Final,
+        );
+        let addr = serve_once(200, serde_json::to_vec(&receipt).expect("receipt json"));
         let got = IrysApiClient::default()
             .fetch_verified_tx_receipt(addr, &trust, receipt.tx_id, DataLedger::Publish)
             .await
@@ -1925,7 +1827,7 @@ mod tests {
             }
         });
         let trust_addr = recorded.addr();
-        let server = serve_json(receipt_body);
+        let server = serve_once(200, receipt_body);
         let trust = HttpTrustedChain::new(IrysApiClient::default(), trust_addr);
         let got = IrysApiClient::default()
             .fetch_verified_tx_receipt(server, &trust, receipt.tx_id, DataLedger::Submit)
@@ -1936,7 +1838,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_verified_fetch_reads_consensus_config_once() {
+    async fn foreign_index_proof_fails_without_a_trusted_receipt() {
+        // Break: reading the trusted receipt before the proof check. A 404
+        // there is still Pending, so the fetch error stays Verify.
         let (got, paths) = fetch_submit_receipt_against_foreign_index().await;
         let config_reads = paths
             .iter()
@@ -1944,22 +1848,11 @@ mod tests {
             .count();
         assert!(
             matches!(got, Err(ReceiptClientError::Verify(_))),
-            "the fixture proof does not match the index, so verification must fail after config: {got:?} paths {paths:?}"
+            "the fixture proof does not match the index: {got:?} paths {paths:?}"
         );
         assert_eq!(
             config_reads, 1,
             "consensus config is read once per verified fetch: {paths:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_proof_does_not_request_a_trusted_receipt() {
-        // Break: reading the trusted receipt before the proof check. A 404
-        // there is still Pending, so the fetch error stays Verify.
-        let (got, paths) = fetch_submit_receipt_against_foreign_index().await;
-        assert!(
-            matches!(got, Err(ReceiptClientError::Verify(_))),
-            "a proof that does not match the index fails verification: {got:?} paths {paths:?}"
         );
         assert!(
             paths.iter().all(|path| request_segment(path) != "receipt"),
@@ -1981,37 +1874,13 @@ mod tests {
 
     /// One chunk proved with the testing geometry. The HTTP trust serves that
     /// same geometry, so a height check cannot fail before finality.
+    /// One chunk proved with the testing geometry. The HTTP trust serves that
+    /// same geometry, so a height check cannot fail before finality.
     fn proved_receipt(ledger: DataLedger) -> (irys_types::TxReceipt, H256) {
         let geometry = ConsensusConfig::testing()
             .data_tree_geometry()
             .expect("testing geometry");
-        let mut tx = irys_types::DataTransactionHeader::default();
-        tx.id = H256::repeat_byte(0x01);
-        tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x07));
-        tx.data_size = geometry.chunk_size();
-        tx.prefix_size = 0;
-        tx.metadata_format = 1;
-        let ledger_id = u32::from(ledger);
-        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-            ledger_id,
-            std::slice::from_ref(&tx),
-            geometry.chunk_size(),
-        )
-        .expect("one-leaf tx root");
-        let receipt = irys_types::TxReceipt {
-            block_hash: H256::repeat_byte(0x44),
-            ledger_id,
-            tx_id: tx.id,
-            leaf_index: 0,
-            leaf_count: 1,
-            data_root: tx.data_root,
-            data_size: tx.data_size,
-            prefix_size: tx.prefix_size,
-            metadata_format: tx.metadata_format,
-            tx_path: irys_types::Base64(proofs[0].proof.clone()),
-            status: TxReceiptStatus::Pending,
-        };
-        (receipt, tx_root)
+        one_leaf(geometry, ledger, 0)
     }
 
     fn index_ledger_item(
@@ -2050,6 +1919,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum TrustedReply {
         Pending,
+        Final,
         Missing,
         Failed,
     }
@@ -2073,6 +1943,10 @@ mod tests {
     ) -> HttpFetch {
         const HEIGHT: u64 = 11;
         let (receipt, tx_root) = proved_receipt(ledger);
+        let mut trusted_receipt = receipt.clone();
+        if matches!(reply, TrustedReply::Final) {
+            trusted_receipt.status = TxReceiptStatus::Final;
+        }
         let previous = H256::repeat_byte(0x11);
         let child_header = chain_header_json(HEIGHT, receipt.block_hash, previous);
         let page = serde_json::to_vec(&vec![
@@ -2080,8 +1954,8 @@ mod tests {
             index_ledger_item(receipt.block_hash, ledger, tx_root, 1),
         ])
         .expect("index json");
-        let receipt_body = serde_json::to_vec(&receipt).expect("receipt json");
-        let serving_body = receipt_body.clone();
+        let receipt_body = serde_json::to_vec(&trusted_receipt).expect("receipt json");
+        let serving_body = serde_json::to_vec(&receipt).expect("receipt json");
         let hash_path = receipt.block_hash.to_string();
         let config_count = Arc::new(AtomicUsize::new(0));
         let info_count = Arc::new(AtomicUsize::new(0));
@@ -2107,7 +1981,7 @@ mod tests {
             }
             if segment == "receipt" {
                 return match reply {
-                    TrustedReply::Pending => (200, receipt_body.clone()),
+                    TrustedReply::Pending | TrustedReply::Final => (200, receipt_body.clone()),
                     TrustedReply::Missing => (404, Vec::new()),
                     TrustedReply::Failed => (500, b"db down".to_vec()),
                 };
@@ -2177,6 +2051,15 @@ mod tests {
         assert_eq!(got.status(), TxReceiptStatus::Pending);
         assert_one_config_and_no_info(&fetch.paths);
         assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "submit");
+    }
+
+    #[tokio::test]
+    async fn receding_index_tip_does_not_hide_a_final_receipt() {
+        // The old formula can move down. A trusted receipt that is already
+        // final for this block must stay final.
+        let fetch = fetch_against_index_tip(DataLedger::Submit, true, TrustedReply::Final).await;
+        let got = fetch.got.expect("the block is still canonical");
+        assert_eq!(got.status(), TxReceiptStatus::Final);
     }
 
     #[tokio::test]

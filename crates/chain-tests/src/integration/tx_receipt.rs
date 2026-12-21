@@ -6,7 +6,7 @@ use irys_chain::IrysNodeCtx;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, TxReceiptError, TxRootAnchor,
+    DataLedger, TxReceiptError, TxRootAnchor,
     data_tree::{Geometry, NotedVerifyError},
     irys::IrysSigner,
     verify_tx_receipt, verify_tx_receipt_against_anchor,
@@ -14,20 +14,6 @@ use irys_types::{
 use std::time::Duration;
 
 const WAIT_SECONDS: usize = 30;
-
-fn receipt_config() -> NodeConfig {
-    NodeConfig::testing()
-        .with_consensus(|consensus| {
-            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-            consensus.num_chunks_in_partition = 8;
-            consensus.num_chunks_in_recall_range = 2;
-            consensus.block_migration_depth = 1;
-            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-            consensus.hardforks.cascade = None;
-            consensus.match_fission_geometry();
-        })
-        .with_genesis_peer_discovery_timeout(1000)
-}
 
 async fn wait_for_ledger_block(
     node: &IrysNodeTest<IrysNodeCtx>,
@@ -81,7 +67,7 @@ fn anchor_from_block_index(
 #[test_log::test(tokio::test)]
 async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     initialize_tracing();
-    let mut config = receipt_config();
+    let mut config = super::receipt_node_config(Some(1));
     let geometry = config.consensus_config().data_tree_geometry()?;
     assert_eq!(geometry, Geometry::TESTING);
     let user = IrysSigner::random_signer(&config.consensus_config());
@@ -243,35 +229,13 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     Ok(())
 }
 
-fn unmigrated_receipt_config() -> NodeConfig {
-    NodeConfig::testing()
-        .with_consensus(|consensus| {
-            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-            consensus.num_chunks_in_partition = 8;
-            consensus.num_chunks_in_recall_range = 2;
-            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-            consensus.hardforks.cascade = None;
-            consensus.match_fission_geometry();
-        })
-        .with_genesis_peer_discovery_timeout(1000)
-}
-
-fn ledger_total(header: &irys_types::IrysBlockHeader, ledger: DataLedger) -> eyre::Result<u64> {
-    header
-        .data_ledgers
-        .iter()
-        .find(|entry| entry.ledger_id == u32::from(ledger))
-        .map(|entry| entry.total_chunks)
-        .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
-}
-
 /// A Submit receipt for a canonical block that has not migrated still verifies
 /// after the mempool copy of the header is gone.
 #[test_log::test(tokio::test)]
 async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() -> eyre::Result<()>
 {
     initialize_tracing();
-    let mut config = unmigrated_receipt_config();
+    let mut config = super::receipt_node_config(None);
     let user = IrysSigner::random_signer(&config.consensus_config());
     config.fund_genesis_accounts(vec![&user]);
 
@@ -330,7 +294,7 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
         0
     } else {
         let parent = node.get_block_by_hash(&submit_block.previous_block_hash)?;
-        ledger_total(&parent, DataLedger::Submit)?
+        super::ledger_total(&parent, DataLedger::Submit)?
     };
     let geometry = node.node_ctx.config.data_tree_geometry();
     assert_eq!(geometry, Geometry::TESTING);
@@ -368,12 +332,14 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
     Ok(())
 }
 
-/// A fresh inclusion is pending. The same receipt is final once the stored
-/// finalized height reaches that block. The proof does not depend on status.
+/// A fresh inclusion is pending. A later inclusion keeps the parent total in
+/// the leaf. Both receipts are final once the stored height reaches the later
+/// block, and the proof does not depend on status.
 #[test_log::test(tokio::test)]
-async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
+async fn slow_heavy_receipt_is_pending_then_final_with_the_previous_ledger_total()
+-> eyre::Result<()> {
     initialize_tracing();
-    let mut config = receipt_config();
+    let mut config = super::receipt_node_config(Some(1));
     config.consensus.get_mut().block_tree_depth = 3;
     let user = IrysSigner::random_signer(&config.consensus_config());
     config.fund_genesis_accounts(vec![&user]);
@@ -390,6 +356,8 @@ async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
         submit_block.height > 0,
         "a genesis inclusion is already at the stored finalized height"
     );
+    let first_total = super::ledger_total(&submit_block, DataLedger::Submit)?;
+    eyre::ensure!(first_total > 0, "the first inclusion adds no chunks");
 
     let client = IrysApiClient::default();
     let pending = client
@@ -402,22 +370,61 @@ async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
         0
     } else {
         let parent = node.get_block_by_hash(&submit_block.previous_block_hash)?;
-        ledger_total(&parent, DataLedger::Submit)?
+        super::ledger_total(&parent, DataLedger::Submit)?
     };
+
+    let later_tx = node.create_signed_data_tx(&user, vec![9_u8; 64]).await?;
+    node.post_data_tx_raw(&later_tx.header).await;
+    let later_block = wait_for_ledger_block(&node, later_tx.header.id, DataLedger::Submit).await?;
+    eyre::ensure!(
+        later_block.height > submit_block.height,
+        "the second transaction is not in a later block"
+    );
+    let later_parent = node.get_block_by_hash(&later_block.previous_block_hash)?;
+    let later_previous = super::ledger_total(&later_parent, DataLedger::Submit)?;
+    assert_eq!(later_previous, first_total);
+    assert!(later_previous > 0);
+
+    let later_pending = client
+        .get_tx_receipt(node.get_peer_addr(), later_tx.header.id, DataLedger::Submit)
+        .await?
+        .ok_or_else(|| eyre::eyre!("Submit receipt is missing for the later inclusion"))?;
+    let geometry = node.node_ctx.config.data_tree_geometry();
+    assert_eq!(geometry, Geometry::TESTING);
+    let verified = verify_tx_receipt(
+        later_tx.header.id,
+        DataLedger::Submit,
+        &later_pending,
+        &later_block,
+        later_previous,
+        &geometry,
+    )?;
+    let path = later_pending.tx_path.as_ref();
+    eyre::ensure!(
+        path.len() >= 40 && path.len().is_multiple_of(40),
+        "tx path is not a sequence of 40-byte noted steps"
+    );
+    // The first noted step is the leaf: entry hash, then the exclusive end.
+    let proved_leaf_end = u64::from_be_bytes(path[32..40].try_into()?);
+    let later_total = super::ledger_total(&later_block, DataLedger::Submit)?;
+    assert_eq!(verified.block_chunk_range().end, proved_leaf_end);
+    assert_eq!(proved_leaf_end, later_total - later_previous);
+    assert_eq!(verified.block_chunk_range().start, 0);
+    assert_eq!(verified.ledger_chunk_offset(), later_previous);
 
     let mut finalized =
         irys_domain::forkchoice_markers::stored_finalized_height(&node.node_ctx.db)?;
     for _ in 0..20 {
-        if finalized >= submit_block.height {
+        if finalized >= later_block.height {
             break;
         }
         node.mine_blocks(1).await?;
         finalized = irys_domain::forkchoice_markers::stored_finalized_height(&node.node_ctx.db)?;
     }
     eyre::ensure!(
-        finalized >= submit_block.height,
+        finalized >= later_block.height,
         "stored finalized height {finalized} did not reach inclusion height {}",
-        submit_block.height
+        later_block.height
     );
 
     let final_receipt = client
@@ -427,9 +434,6 @@ async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
     assert_eq!(final_receipt.status, irys_types::TxReceiptStatus::Final);
     assert_eq!(final_receipt.block_hash, pending.block_hash);
     assert_eq!(final_receipt.tx_path, pending.tx_path);
-
-    let geometry = node.node_ctx.config.data_tree_geometry();
-    assert_eq!(geometry, Geometry::TESTING);
     verify_tx_receipt(
         tx.header.id,
         DataLedger::Submit,
@@ -439,71 +443,13 @@ async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
         &geometry,
     )?;
 
-    node.stop().await;
-    Ok(())
-}
-
-/// The second Submit inclusion has a nonzero parent total. The ledger offset
-/// is that total plus the block-relative start from the path. A route that
-/// drops the previous total cannot return this receipt.
-#[test_log::test(tokio::test)]
-async fn slow_heavy_later_block_receipt_adds_the_previous_ledger_total() -> eyre::Result<()> {
-    initialize_tracing();
-    let mut config = receipt_config();
-    let user = IrysSigner::random_signer(&config.consensus_config());
-    config.fund_genesis_accounts(vec![&user]);
-
-    let node = IrysNodeTest::new_genesis(config)
-        .with_time_mode(TimeMode::Accelerated)
-        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
-        .await;
-
-    let first_tx = node.create_signed_data_tx(&user, vec![7_u8; 64]).await?;
-    node.post_data_tx_raw(&first_tx.header).await;
-    let first_block = wait_for_ledger_block(&node, first_tx.header.id, DataLedger::Submit).await?;
-    let first_total = ledger_total(&first_block, DataLedger::Submit)?;
-    eyre::ensure!(first_total > 0, "the first inclusion adds no chunks");
-
-    let later_tx = node.create_signed_data_tx(&user, vec![9_u8; 64]).await?;
-    node.post_data_tx_raw(&later_tx.header).await;
-    let later_block = wait_for_ledger_block(&node, later_tx.header.id, DataLedger::Submit).await?;
-    eyre::ensure!(
-        later_block.height > first_block.height,
-        "the second transaction is not in a later block"
-    );
-
-    let parent = node.get_block_by_hash(&later_block.previous_block_hash)?;
-    let previous_total = ledger_total(&parent, DataLedger::Submit)?;
-    assert_eq!(previous_total, first_total);
-    assert!(previous_total > 0);
-
-    let client = IrysApiClient::default();
-    let receipt = client
+    let later_final = client
         .get_tx_receipt(node.get_peer_addr(), later_tx.header.id, DataLedger::Submit)
         .await?
-        .ok_or_else(|| eyre::eyre!("Submit receipt is missing for the later inclusion"))?;
-    let geometry = node.node_ctx.config.data_tree_geometry();
-    assert_eq!(geometry, Geometry::TESTING);
-    let verified = verify_tx_receipt(
-        later_tx.header.id,
-        DataLedger::Submit,
-        &receipt,
-        &later_block,
-        previous_total,
-        &geometry,
-    )?;
-    let path = receipt.tx_path.as_ref();
-    eyre::ensure!(
-        path.len() >= 40 && path.len().is_multiple_of(40),
-        "tx path is not a sequence of 40-byte noted steps"
-    );
-    // The first noted step is the leaf: entry hash, then the exclusive end.
-    let proved_leaf_end = u64::from_be_bytes(path[32..40].try_into()?);
-    let later_total = ledger_total(&later_block, DataLedger::Submit)?;
-    assert_eq!(verified.block_chunk_range().end, proved_leaf_end);
-    assert_eq!(proved_leaf_end, later_total - previous_total);
-    assert_eq!(verified.block_chunk_range().start, 0);
-    assert_eq!(verified.ledger_chunk_offset(), previous_total);
+        .ok_or_else(|| eyre::eyre!("later Submit receipt is missing after finality"))?;
+    assert_eq!(later_final.status, irys_types::TxReceiptStatus::Final);
+    assert_eq!(later_final.block_hash, later_pending.block_hash);
+    assert_eq!(later_final.tx_path, later_pending.tx_path);
 
     node.stop().await;
     Ok(())
