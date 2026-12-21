@@ -2160,6 +2160,7 @@ impl IngressProofReadinessContext {
         let mut tx_ids = cdr.txid_set.clone();
         tx_ids.sort_unstable();
         tx_ids.dedup();
+        let mut anchor_checked = false;
         for tx_id in tx_ids {
             let canonical_placements =
                 match crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
@@ -2309,6 +2310,36 @@ impl IngressProofReadinessContext {
                     };
                     if range_is_held(&held, 0, chunk_count) {
                         complete_units.push((0, chunk_count));
+                    }
+                }
+            }
+
+            if complete_units.is_empty() {
+                continue;
+            }
+            if !anchor_checked {
+                anchor_checked = true;
+                match super::ingress_proofs::latest_migrated_anchor(
+                    &self.block_tree_read_guard,
+                    &self.block_index_guard,
+                    &self.config,
+                ) {
+                    Ok(_) => {}
+                    Err(error @ IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
+                        debug!(
+                            proof.data_commitment = ?data_commitment,
+                            %tx_id,
+                            "Skipped ingress proof generation: {error}"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        debug!(
+                            proof.data_commitment = ?data_commitment,
+                            %tx_id,
+                            ?error,
+                            "Migrated-anchor precheck failed; deferring to per-unit generation path"
+                        );
                     }
                 }
             }
@@ -11772,6 +11803,84 @@ mod tests {
         })?;
         assert_eq!(anchor, Some(hashes[1]));
         assert_ne!(hashes[1], hashes[2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_readiness_precheck_defers_before_acquiring_lease_when_block_index_lags()
+    -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-readiness-anchor-lag")
+            .build();
+        let (inner, mut receivers, data_commitment, _hashes) =
+            upload_chain_fixture(&tmp, true, 6, 0)?;
+        let tx_id = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("root")
+                .txid_set[0])
+        })?;
+        // Hold the range lease so entering the per-unit loop would record a pending check.
+        let held_lease = inner
+            .ingress_proof_generation_state
+            .try_acquire(tx_id, data_commitment, 0, 2)
+            .expect("test owns generation lease");
+        let metrics = crate::metrics::capture_test_metrics();
+
+        let mut context = IngressProofReadinessContext::from(&inner);
+        context.generate_inline = true;
+        context.try_generate_ingress_proof_for_root(data_commitment)?;
+
+        assert!(
+            !inner
+                .ingress_proof_generation_state
+                .has_pending_check(tx_id, 0, 2),
+            "lag precheck must short-circuit before the per-unit lease loop"
+        );
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 1);
+        drop(held_lease);
+
+        context.try_generate_ingress_proof_for_root(data_commitment)?;
+        let address = inner.config.irys_signer().address();
+        assert!(
+            inner
+                .irys_db
+                .view_cache_eyre(|tx| {
+                    irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address)
+                })?
+                .is_empty()
+        );
+        assert!(receivers.gossip_broadcast.try_recv().is_err());
+        assert_eq!(
+            inner.ingress_proof_generation_state.reserve_retry(tx_id),
+            Some(std::time::Duration::from_secs(1)),
+            "lag deferral must not reserve a failure retry"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_readiness_skips_anchor_precheck_when_no_units_are_complete() -> eyre::Result<()>
+    {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-readiness-incomplete-lag")
+            .build();
+        let (inner, _receivers, data_commitment, _hashes) = upload_chain_fixture(&tmp, true, 6, 0)?;
+        inner.irys_db.update_cache_eyre(|tx| {
+            tx.delete::<CachedChunksIndex>(data_commitment, None)?;
+            Ok(())
+        })?;
+        let metrics = crate::metrics::capture_test_metrics();
+
+        let mut context = IngressProofReadinessContext::from(&inner);
+        context.generate_inline = true;
+        context.try_generate_ingress_proof_for_root(data_commitment)?;
+
+        assert_eq!(
+            metrics.migration_lag_warning_count("stalled"),
+            0,
+            "anchor precheck must not run when complete_units is empty"
+        );
         Ok(())
     }
 

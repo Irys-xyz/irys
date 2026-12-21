@@ -1055,10 +1055,63 @@ impl ProofCheckResult {
     }
 }
 
+const MIGRATION_LAG_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct MigrationLagWarnState {
+    last_emitted: std::time::Instant,
+    last_observed_stalled: bool,
+}
+
+struct MigrationLagWarnLimiter {
+    interval: Duration,
+    last: std::sync::Mutex<Option<MigrationLagWarnState>>,
+}
+
+impl MigrationLagWarnLimiter {
+    const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Emits immediately on the first alert or when escalating from approaching
+    /// to stalled, and otherwise at most once per `self.interval`.
+    fn should_warn_at(&self, now: std::time::Instant, stalled: bool) -> bool {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_emit = match *last {
+            None => true,
+            Some(prev) => {
+                (stalled && !prev.last_observed_stalled)
+                    || now.saturating_duration_since(prev.last_emitted) >= self.interval
+            }
+        };
+        let last_emitted = if should_emit {
+            now
+        } else {
+            last.map_or(now, |prev| prev.last_emitted)
+        };
+        *last = Some(MigrationLagWarnState {
+            last_emitted,
+            last_observed_stalled: stalled,
+        });
+        should_emit
+    }
+}
+
+static MIGRATION_LAG_WARN_LIMITER: MigrationLagWarnLimiter =
+    MigrationLagWarnLimiter::new(MIGRATION_LAG_WARN_INTERVAL);
+
 /// The latest migrated block, as the anchor of a new or reanchored proof.
 ///
 /// Reads the block index first, then the canonical tip, so a tip move between
-/// the two reads raises the signing floor.
+/// the two reads raises the signing floor. Records the observed migration lag
+/// metric and emits a rate-limited `warn!` once lag crosses the early-warning
+/// threshold.
 ///
 /// # Errors
 ///
@@ -1068,6 +1121,22 @@ pub(crate) fn latest_migrated_anchor(
     block_tree_guard: &BlockTreeReadGuard,
     block_index_guard: &BlockIndexReadGuard,
     config: &Config,
+) -> Result<(u64, H256), IngressProofGenerationError> {
+    latest_migrated_anchor_with_limiter(
+        block_tree_guard,
+        block_index_guard,
+        config,
+        &MIGRATION_LAG_WARN_LIMITER,
+        std::time::Instant::now(),
+    )
+}
+
+fn latest_migrated_anchor_with_limiter(
+    block_tree_guard: &BlockTreeReadGuard,
+    block_index_guard: &BlockIndexReadGuard,
+    config: &Config,
+    limiter: &MigrationLagWarnLimiter,
+    now: std::time::Instant,
 ) -> Result<(u64, H256), IngressProofGenerationError> {
     let (anchor_height, anchor) = block_index_guard
         .read()
@@ -1091,8 +1160,59 @@ pub(crate) fn latest_migrated_anchor(
                     .to_string(),
             )
         })?;
+    observe_migration_lag(tip_height, anchor_height, config, limiter, now);
     let anchor = select_migrated_anchor(tip_height, anchor_height, anchor, config)?;
     Ok((anchor_height, anchor))
+}
+
+fn observe_migration_lag(
+    tip_height: u64,
+    anchor_height: u64,
+    config: &Config,
+    limiter: &MigrationLagWarnLimiter,
+    now: std::time::Instant,
+) {
+    let lag = tip_height.saturating_sub(anchor_height);
+    let min_anchor_height = min_signing_anchor_height(tip_height, config);
+    let alert_lag_threshold = ingress_proof_migration_lag_alert_threshold(config);
+    let stalled = anchor_height < min_anchor_height;
+    let warning_state = if stalled {
+        Some("stalled")
+    } else if lag > alert_lag_threshold {
+        Some("approaching")
+    } else {
+        None
+    };
+    crate::metrics::record_ingress_proof_migration_lag(lag, warning_state);
+    if warning_state.is_some() && limiter.should_warn_at(now, stalled) {
+        let stall_lag = signing_stall_lag(
+            u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth),
+            u64::from(config.consensus.block_migration_depth),
+        );
+        if stalled {
+            warn!(
+                tip_height,
+                anchor_height,
+                lag,
+                alert_lag_threshold,
+                stall_lag,
+                min_signing_anchor_height = min_anchor_height,
+                stalled,
+                "Block-migration lag has stalled local ingress-proof signing"
+            );
+        } else {
+            warn!(
+                tip_height,
+                anchor_height,
+                lag,
+                alert_lag_threshold,
+                stall_lag,
+                min_signing_anchor_height = min_anchor_height,
+                stalled,
+                "Block-migration lag is approaching the local ingress-proof signing stall threshold"
+            );
+        }
+    }
 }
 
 /// Accepts `anchor` when its height meets the signing floor for `tip_height`.
@@ -1145,6 +1265,35 @@ pub(crate) fn min_signing_anchor_height(tip_height: u64, config: &Config) -> u64
         tip_height.saturating_add(u64::from(config.consensus.block_migration_depth)),
         config,
     )
+}
+
+/// Maximum `tip_height - anchor_height` lag before signing stalls under `min_headroom`.
+pub(crate) fn signing_stall_lag(expiry_depth: u64, min_headroom: u64) -> u64 {
+    expiry_depth.saturating_sub(min_headroom)
+}
+
+/// Lag threshold strictly above which migration lag emits an early warning.
+///
+/// Computed from the remaining slack between normal `anchor_depth` and the
+/// signing stall point (`expiry_depth - min_headroom`), clamped to
+/// [`signing_stall_lag`] so `alert_lag_threshold <= stall_lag` holds even on
+/// unvalidated test configs.
+pub(crate) fn migration_lag_alert_threshold(
+    expiry_depth: u64,
+    anchor_depth: u64,
+    min_headroom: u64,
+) -> u64 {
+    let stall_lag = signing_stall_lag(expiry_depth, min_headroom);
+    let effective_ttl = expiry_depth.saturating_sub(anchor_depth);
+    let stall_slack = effective_ttl.saturating_sub(min_headroom);
+    anchor_depth.saturating_add(stall_slack / 2).min(stall_lag)
+}
+
+/// Early-warning lag threshold for current `block_index` anchoring.
+pub(crate) fn ingress_proof_migration_lag_alert_threshold(config: &Config) -> u64 {
+    let expiry_depth = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
+    let migration_depth = u64::from(config.consensus.block_migration_depth);
+    migration_lag_alert_threshold(expiry_depth, migration_depth, migration_depth)
 }
 
 #[cfg(test)]
@@ -3107,7 +3256,9 @@ mod ingest_tests {
 #[cfg(test)]
 mod migrated_anchor_tests {
     use super::*;
-    use irys_types::NodeConfig;
+    use irys_types::{ConsensusConfig, ConsensusOptions, NodeConfig};
+    use proptest::prelude::*;
+    use rstest::rstest;
 
     #[test]
     fn select_migrated_anchor_uses_the_live_tip_as_the_signing_floor() {
@@ -3131,5 +3282,257 @@ mod migrated_anchor_tests {
             select_migrated_anchor(10, 7, anchor, &config).unwrap(),
             anchor
         );
+    }
+
+    #[rstest]
+    #[case::mainnet(200, 6, 6, 100, 194)]
+    #[case::tight_valid_m6(13, 6, 6, 6, 7)]
+    #[case::tight_valid_m2(5, 2, 2, 2, 3)]
+    #[case::tight_valid_m1(3, 1, 1, 1, 2)]
+    #[case::general_deeper_anchor(17, 10, 6, 10, 11)]
+    #[case::general_lower_bound(4, 2, 1, 2, 3)]
+    #[case::unvalidated_test_fixture(8, 6, 6, 2, 2)]
+    fn migration_lag_alert_threshold_never_exceeds_stall_lag(
+        #[case] expiry_depth: u64,
+        #[case] anchor_depth: u64,
+        #[case] min_headroom: u64,
+        #[case] expected_alert: u64,
+        #[case] expected_stall: u64,
+    ) {
+        let stall = signing_stall_lag(expiry_depth, min_headroom);
+        let alert = migration_lag_alert_threshold(expiry_depth, anchor_depth, min_headroom);
+        assert_eq!(stall, expected_stall);
+        assert_eq!(alert, expected_alert);
+        assert!(
+            alert <= stall,
+            "alert threshold {alert} must be <= stall lag {stall}"
+        );
+    }
+
+    #[test]
+    fn config_alert_threshold_matches_mainnet_testnet_and_tight_valid_configs() {
+        for consensus in [
+            ConsensusConfig::mainnet(),
+            ConsensusConfig::testnet(),
+            {
+                let mut tight = ConsensusConfig::testing();
+                tight.block_migration_depth = 6;
+                tight.mempool.ingress_proof_anchor_expiry_depth = 13;
+                tight
+            },
+            {
+                let mut tight_min = ConsensusConfig::testing();
+                tight_min.block_migration_depth = 1;
+                tight_min.mempool.ingress_proof_anchor_expiry_depth = 3;
+                tight_min
+            },
+        ] {
+            let expiry = u64::from(consensus.mempool.ingress_proof_anchor_expiry_depth);
+            let migration = u64::from(consensus.block_migration_depth);
+            let mut node_config = NodeConfig::testing();
+            node_config.consensus = ConsensusOptions::Custom(consensus);
+            let config = Config::new_with_random_peer_id(node_config);
+            let alert = ingress_proof_migration_lag_alert_threshold(&config);
+            let stall = signing_stall_lag(expiry, migration);
+            assert_eq!(
+                alert,
+                migration_lag_alert_threshold(expiry, migration, migration)
+            );
+            assert!(
+                alert < stall,
+                "valid config (E={expiry}, m={migration}) must alert strictly before stall ({alert} < {stall})"
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn migration_lag_alert_threshold_is_bounded_by_stall_lag(
+            expiry_depth in 0_u64..10_000,
+            anchor_depth in 0_u64..10_000,
+            min_headroom in 0_u64..10_000,
+        ) {
+            let stall = signing_stall_lag(expiry_depth, min_headroom);
+            let alert = migration_lag_alert_threshold(expiry_depth, anchor_depth, min_headroom);
+            prop_assert!(alert <= stall);
+            if expiry_depth > anchor_depth.saturating_add(min_headroom) {
+                prop_assert!(alert >= anchor_depth);
+                prop_assert!(alert < stall);
+            }
+        }
+    }
+
+    #[test]
+    fn migration_lag_warn_limiter_rate_limits_and_escalates_on_stall() {
+        let limiter = MigrationLagWarnLimiter::new(Duration::from_secs(30));
+        let t0 = std::time::Instant::now();
+
+        assert!(limiter.should_warn_at(t0, false));
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(10), false));
+        assert!(
+            limiter.should_warn_at(t0 + Duration::from_secs(15), true),
+            "escalating from approaching to stalled must warn immediately"
+        );
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(20), true));
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(44), true));
+        assert!(limiter.should_warn_at(t0 + Duration::from_secs(45), true));
+
+        // Dropping back to approaching during the cooldown is suppressed, yet
+        // must update observed state so a later re-escalation to stalled warns
+        // immediately without resetting the periodic emission timestamp.
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(55), false));
+        assert!(
+            limiter.should_warn_at(t0 + Duration::from_secs(60), true),
+            "re-escalating after a suppressed approaching observation must warn immediately"
+        );
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(70), false));
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(89), false));
+        assert!(limiter.should_warn_at(t0 + Duration::from_secs(90), false));
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn latest_migrated_anchor_silent_below_threshold_and_warns_approaching_then_stalled() {
+        use irys_database::DatabaseProviderTestExt as _;
+        use irys_domain::{
+            BlockIndex, BlockState, BlockTree, ChainState, CommitmentSnapshot, EpochSnapshot,
+            dummy_ema_snapshot,
+        };
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
+        use irys_types::{BlockBody, BlockIndexItem, SealedBlock, U256};
+
+        let temp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("migration-lag-warn")
+            .build();
+        let db = DatabaseProvider::for_testing(temp.path(), &temp.path().join("cache"))
+            .expect("open test database");
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = temp.path().to_path_buf();
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.block_migration_depth = 4;
+            consensus.mempool.ingress_proof_anchor_expiry_depth = 20;
+        }
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let mut genesis = new_mock_signed_header();
+        genesis.height = 0;
+        genesis.cumulative_diff = U256::from(0);
+        genesis.test_sign();
+        let genesis_hash = genesis.block_hash;
+
+        let block_index = BlockIndex::new_for_testing(db);
+        block_index
+            .push_item(
+                &BlockIndexItem {
+                    block_hash: genesis_hash,
+                    num_ledgers: 0,
+                    ledgers: Vec::new(),
+                },
+                0,
+            )
+            .expect("index genesis");
+        let block_index_guard = BlockIndexReadGuard::new(block_index);
+        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+        let block_tree_guard =
+            BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(block_tree)));
+
+        let push_blocks = |count: u64| {
+            let mut tree = block_tree_guard.write();
+            for _ in 0..count {
+                let parent = tree.get_latest_canonical_entry().header().clone();
+                let mut child = new_mock_signed_header();
+                child.height = parent.height + 1;
+                child.previous_block_hash = parent.block_hash;
+                child.cumulative_diff = parent.cumulative_diff + U256::from(1);
+                child.test_sign();
+                let sealed = Arc::new(
+                    SealedBlock::new(
+                        child.clone(),
+                        BlockBody {
+                            block_hash: child.block_hash,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("seal block"),
+                );
+                tree.add_common(
+                    child.block_hash,
+                    &sealed,
+                    Arc::new(CommitmentSnapshot::default()),
+                    Arc::new(EpochSnapshot::default()),
+                    dummy_ema_snapshot(),
+                    ChainState::Validated(BlockState::ValidBlock),
+                )
+                .expect("add child");
+                tree.mark_tip(&child.block_hash).expect("mark tip");
+            }
+        };
+
+        let limiter = MigrationLagWarnLimiter::new(Duration::from_secs(30));
+        let t0 = std::time::Instant::now();
+        let metrics = crate::metrics::capture_test_metrics();
+
+        // E = 20, m = 4 -> alert_lag_threshold = 10, stall_lag = 16.
+        push_blocks(10);
+        let at_threshold = latest_migrated_anchor_with_limiter(
+            &block_tree_guard,
+            &block_index_guard,
+            &config,
+            &limiter,
+            t0,
+        )
+        .expect("lag equal to alert threshold still succeeds");
+        assert_eq!(at_threshold, (0, genesis_hash));
+        assert!(!logs_contain("WARN"));
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 0);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 0);
+
+        push_blocks(1);
+        let approaching = latest_migrated_anchor_with_limiter(
+            &block_tree_guard,
+            &block_index_guard,
+            &config,
+            &limiter,
+            t0,
+        )
+        .expect("approaching lag still signs");
+        assert_eq!(approaching, (0, genesis_hash));
+        assert!(logs_contain("WARN"));
+        assert!(logs_contain("approaching"));
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 1);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 0);
+
+        // Second approaching call inside the 30 s window records the metric without stalling.
+        let approaching_repeat = latest_migrated_anchor_with_limiter(
+            &block_tree_guard,
+            &block_index_guard,
+            &config,
+            &limiter,
+            t0 + Duration::from_secs(1),
+        )
+        .expect("approaching lag still signs");
+        assert_eq!(approaching_repeat, (0, genesis_hash));
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 2);
+
+        // Tip 17 -> min_signing = (17 + 4) - 20 = 1 > 0 -> stalled.
+        push_blocks(6);
+        let stalled = latest_migrated_anchor_with_limiter(
+            &block_tree_guard,
+            &block_index_guard,
+            &config,
+            &limiter,
+            t0 + Duration::from_secs(2),
+        )
+        .expect_err("lag past stall threshold refuses signing");
+        assert!(matches!(
+            stalled,
+            IngressProofGenerationError::MigratedAnchorTooOld {
+                anchor_height: 0,
+                min_anchor_height: 1,
+            }
+        ));
+        assert!(logs_contain("stalled"));
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 1);
     }
 }

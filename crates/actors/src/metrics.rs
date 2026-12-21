@@ -32,6 +32,8 @@ irys_utils::define_metrics! {
     gauge INGRESS_PROOF_SWEEP_LAST_TICK_AGE("irys.ingress_proof_sweep.last_tick_age_secs", "Monotonic age of the last completed ingress-proof sweep tick");
     gauge INGRESS_PROOF_SWEEP_CACHED_COMMITMENTS("irys.ingress_proof_sweep.cached_commitments", "Cached commitments visible to the ingress-proof sweep");
     gauge INGRESS_PROOF_SWEEP_ACTIVE_REMAINING("irys.ingress_proof_sweep.active_build_remaining_chunks", "Chunks remaining in the active ingress-proof build");
+    gauge INGRESS_PROOF_MIGRATION_LAG_BLOCKS("irys.ingress_proof.migration_lag_blocks", "Canonical tip height minus latest migrated block-index height observed when selecting an ingress-proof signing anchor");
+    counter INGRESS_PROOF_MIGRATION_LAG_WARNINGS("irys.ingress_proof.migration_lag_warnings_total", "Ingress-proof anchor checks where block-migration lag exceeded the early-warning threshold, labelled by state (approaching or stalled)");
     counter BLOCK_DISCOVERY_ERRORS("irys.block_discovery.errors_total", "Block discovery errors by type");
     counter BLOCK_DISCOVERY_SUCCESS("irys.block_discovery.success_total", "Successful block pre-validations");
     // `chunks_completed_total` is kept as a durable-store success counter (historical name).
@@ -255,7 +257,7 @@ pub(crate) fn record_ingress_proof_sweep(
     outcomes: &[(&'static str, u64)],
     body_chunks_read: u64,
     large_builds: &[(&'static str, u64)],
-    cached_commitments: u64,
+    cached_commitments: Option<u64>,
     active_build_remaining_chunks: u64,
     last_tick_age_secs: u64,
 ) {
@@ -265,14 +267,151 @@ pub(crate) fn record_ingress_proof_sweep(
     INGRESS_PROOF_SWEEP_WRAPS.add(wraps, &[]);
     for (outcome, count) in outcomes {
         INGRESS_PROOF_SWEEP_OUTCOMES.add(*count, &[KeyValue::new("outcome", *outcome)]);
+        #[cfg(test)]
+        if *count > 0 {
+            TEST_METRICS_SCOPE.with(|slot| {
+                if let Some(handle) = slot.borrow().as_ref() {
+                    let mut counts = handle
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *counts.sweep_outcomes.entry(*outcome).or_insert(0) += *count;
+                }
+            });
+        }
     }
     INGRESS_PROOF_SWEEP_BODY_CHUNKS.add(body_chunks_read, &[]);
     for (outcome, count) in large_builds {
         INGRESS_PROOF_SWEEP_LARGE_BUILDS.add(*count, &[KeyValue::new("outcome", *outcome)]);
     }
-    INGRESS_PROOF_SWEEP_CACHED_COMMITMENTS.record(cached_commitments, &[]);
+    if let Some(cached_commitments) = cached_commitments {
+        INGRESS_PROOF_SWEEP_CACHED_COMMITMENTS.record(cached_commitments, &[]);
+        #[cfg(test)]
+        TEST_METRICS_SCOPE.with(|slot| {
+            if let Some(handle) = slot.borrow().as_ref() {
+                let mut counts = handle
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                counts.last_cached_commitments = Some(cached_commitments);
+            }
+        });
+    }
     INGRESS_PROOF_SWEEP_ACTIVE_REMAINING.record(active_build_remaining_chunks, &[]);
     INGRESS_PROOF_SWEEP_LAST_TICK_AGE.record(last_tick_age_secs, &[]);
+}
+
+/// Record live block-migration lag observed while selecting an ingress-proof signing anchor.
+pub(crate) fn record_ingress_proof_migration_lag(
+    lag_blocks: u64,
+    warning_state: Option<&'static str>,
+) {
+    INGRESS_PROOF_MIGRATION_LAG_BLOCKS.record(lag_blocks, &[]);
+    if let Some(state) = warning_state {
+        INGRESS_PROOF_MIGRATION_LAG_WARNINGS.add(1, &[KeyValue::new("state", state)]);
+        #[cfg(test)]
+        TEST_METRICS_SCOPE.with(|slot| {
+            if let Some(handle) = slot.borrow().as_ref() {
+                let mut counts = handle
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *counts.migration_lag_warnings.entry(state).or_insert(0) += 1;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestMetricsCounts {
+    migration_lag_warnings: std::collections::HashMap<&'static str, u64>,
+    sweep_outcomes: std::collections::HashMap<&'static str, u64>,
+    last_cached_commitments: Option<u64>,
+}
+
+/// Handle to a test-scoped metrics recorder that can be propagated across `spawn_blocking`.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestMetricsHandle(std::sync::Arc<std::sync::Mutex<TestMetricsCounts>>);
+
+/// Thread-local guard that captures metric updates for the current test without cross-test races.
+#[cfg(test)]
+#[must_use = "dropping the guard ends scoped metric capture"]
+pub(crate) struct TestMetricsGuard {
+    handle: TestMetricsHandle,
+    previous: Option<TestMetricsHandle>,
+}
+
+#[cfg(test)]
+impl TestMetricsGuard {
+    pub(crate) fn migration_lag_warning_count(&self, state: &'static str) -> u64 {
+        self.handle
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .migration_lag_warnings
+            .get(state)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn sweep_outcome_count(&self, outcome: &'static str) -> u64 {
+        self.handle
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sweep_outcomes
+            .get(outcome)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn last_cached_commitments(&self) -> Option<u64> {
+        self.handle
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_cached_commitments
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMetricsGuard {
+    fn drop(&mut self) {
+        TEST_METRICS_SCOPE.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_METRICS_SCOPE: std::cell::RefCell<Option<TestMetricsHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Start capturing migration-lag and sweep metric increments on the current thread.
+#[cfg(test)]
+pub(crate) fn capture_test_metrics() -> TestMetricsGuard {
+    let handle = TestMetricsHandle(std::sync::Arc::new(std::sync::Mutex::new(
+        TestMetricsCounts::default(),
+    )));
+    enter_test_metrics_scope(handle)
+}
+
+/// Snapshot the active thread-local test metrics scope so worker threads can join it.
+#[cfg(test)]
+pub(crate) fn current_test_metrics_scope() -> Option<TestMetricsHandle> {
+    TEST_METRICS_SCOPE.with(|slot| slot.borrow().clone())
+}
+
+/// Install `handle` as the active thread-local test metrics scope until the guard drops.
+#[cfg(test)]
+pub(crate) fn enter_test_metrics_scope(handle: TestMetricsHandle) -> TestMetricsGuard {
+    // clone: shared Arc handle between the thread-local slot and the returned guard.
+    let previous = TEST_METRICS_SCOPE.with(|slot| slot.borrow_mut().replace(handle.clone()));
+    TestMetricsGuard { handle, previous }
 }
 
 pub(crate) fn record_cache_prune_pass(tally: &crate::cache_service::PruneTally) {
@@ -653,5 +792,38 @@ mod anchor_gauge_tests {
         set_anchor_unresolvable(0);
         set_anchor_unresolvable(42);
         set_anchor_unresolvable(-1); // exercise the clamp path
+    }
+}
+
+#[cfg(test)]
+mod migration_lag_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn record_ingress_proof_migration_lag_tracks_approaching_stalled_and_healthy() {
+        let metrics = capture_test_metrics();
+
+        record_ingress_proof_migration_lag(6, None);
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 0);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 0);
+
+        record_ingress_proof_migration_lag(120, Some("approaching"));
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 1);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 0);
+
+        record_ingress_proof_migration_lag(195, Some("stalled"));
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 1);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 1);
+    }
+
+    #[test]
+    fn record_ingress_proof_sweep_tracks_anchor_deferred_outcome() {
+        let metrics = capture_test_metrics();
+        record_ingress_proof_sweep(0, 0, 0, &[], 0, &[], Some(4), 0, 0);
+        assert_eq!(metrics.last_cached_commitments(), Some(4));
+
+        record_ingress_proof_sweep(0, 0, 0, &[("anchor_deferred", 1)], 0, &[], None, 0, 0);
+        assert_eq!(metrics.sweep_outcome_count("anchor_deferred"), 1);
+        assert_eq!(metrics.last_cached_commitments(), Some(4));
     }
 }
