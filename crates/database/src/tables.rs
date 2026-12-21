@@ -20,10 +20,7 @@ use irys_types::{
 use irys_types::{
     ChunkKey, DataCommitment, DataRoot, H256, PartitionChunkOffset, TxChunkOffset, decode_address,
 };
-use irys_types::{
-    CommitmentTransactionMetadata, CommitmentTransactionV1, CommitmentTransactionV2,
-    DataTransactionHeaderV1, DataTransactionMetadata, Versioned as _,
-};
+use irys_types::{CommitmentTransactionMetadata, DataTransactionMetadata};
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
 use reth_db::{TableType, TableViewer};
@@ -189,54 +186,6 @@ fn block_header_min_compact_len() -> usize {
     1 + irys_types::IrysBlockHeaderV1::bitflag_encoded_bytes()
 }
 
-fn storage_selector_ok(byte: u8, versions: &[u8]) -> bool {
-    versions.contains(&(byte & 0x7F))
-}
-
-impl CompactRowCheck for CompactIrysBlockHeader {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        crate::compact_row::decode_block(buf)
-            .map(|_| ())
-            .map_err(|error| error.reason.to_owned())
-    }
-}
-
-impl CompactRowCheck for CompactTxHeader {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        let Some(&selector) = buf.first() else {
-            return Err("row is empty: missing storage selector".to_string());
-        };
-        if !storage_selector_ok(selector, &[DataTransactionHeaderV1::VERSION]) {
-            return Err(format!("unsupported storage selector {selector}"));
-        }
-        require_min_compact_row_len(buf, 1 + DataTransactionHeaderV1::bitflag_encoded_bytes())
-    }
-}
-
-impl CompactRowCheck for CompactCommitment {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        let Some(&selector) = buf.first() else {
-            return Err("row is empty: missing storage selector".to_string());
-        };
-        if !storage_selector_ok(
-            selector,
-            &[
-                CommitmentTransactionV1::VERSION,
-                CommitmentTransactionV2::VERSION,
-            ],
-        ) {
-            return Err(format!("unsupported storage selector {selector}"));
-        }
-        let version = selector & 0x7F;
-        let flags = if version == CommitmentTransactionV1::VERSION {
-            CommitmentTransactionV1::bitflag_encoded_bytes()
-        } else {
-            CommitmentTransactionV2::bitflag_encoded_bytes()
-        };
-        require_min_compact_row_len(buf, 1 + flags)
-    }
-}
-
 /// Byte offset of `IngressProof`'s variant byte: after the 24-byte dupsort subkey
 /// (`CachedIngressProof` has no flag header).
 const CACHED_INGRESS_PROOF_VARIANT_OFFSET: usize = 24;
@@ -263,7 +212,7 @@ impl CompactRowCheck for CompactCachedIngressProof {
     }
 }
 
-impl_compact_row_check_for_flag_header!(CachedDataRoot, ChunkPathHashes, PendingBodyMigration);
+impl_compact_row_check_for_flag_header!(ChunkPathHashes, PendingBodyMigration);
 
 /// Longest varint `usize` the walk accepts. `decode_varuint` reads up to 33 bytes, but its
 /// shift overflows (and panics in debug builds) from the 11th byte on, and no valid length
@@ -754,7 +703,10 @@ mod marker_trait_sanity {
 mod compact_row_check_tests {
     use super::*;
     use crate::db_cache::GlobalChunkOffset;
-    use irys_types::{CommitmentTransaction, IrysBlockHeader, IrysBlockHeaderV1};
+    use irys_types::{
+        CommitmentTransaction, CommitmentTransactionV1, IrysBlockHeader, IrysBlockHeaderV1,
+        Versioned as _,
+    };
     use rstest::rstest;
 
     /// One table value type, reduced to what the checks need.
@@ -1123,10 +1075,10 @@ mod compact_golden_vectors {
     use super::*;
     use alloy_primitives::hex;
     use irys_types::{
-        BoundedFee, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2,
-        CommitmentV1WithMetadata, CommitmentV2WithMetadata, DataTransactionHeader,
-        DataTransactionHeaderV1WithMetadata, IrysBlockHeader, IrysBlockHeaderV1, IrysSignature,
-        Signature, U256, UnixTimestampMs,
+        BoundedFee, CommitmentTransaction, CommitmentTransactionV1, CommitmentTransactionV2,
+        CommitmentTypeV1, CommitmentTypeV2, CommitmentV1WithMetadata, CommitmentV2WithMetadata,
+        DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
+        IrysBlockHeader, IrysBlockHeaderV1, IrysSignature, Signature, U256, UnixTimestampMs,
     };
 
     fn assert_compact_golden<T>(value: &T, expected_hex: &str)

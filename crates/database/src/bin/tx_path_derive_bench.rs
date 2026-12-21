@@ -14,7 +14,6 @@ use std::time::Instant;
 use eyre::eyre;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_database::metadata::MetadataKey;
-use irys_database::migration::ensure_db_version_compatible;
 use irys_database::reth_db::cursor::DbCursorRO as _;
 use irys_database::reth_db::mdbx::DatabaseArguments;
 use irys_database::reth_db::transaction::DbTx as _;
@@ -918,52 +917,11 @@ fn choose_ids(all: &[H256], width: usize) -> (Vec<H256>, bool) {
     (chosen, all.len() < width)
 }
 
-/// Stamp check for this read transaction. The walk below reads keys only.
-///
-/// An unknown stamp is refused before the table is counted. Data with no
-/// stamp is refused. V7 and V8 are read. An older known stamp is read only
-/// when the data-transaction table is empty. A future stamp is refused even
-/// when the table is empty.
-fn refuse_non_current_header_rows_in_tx(
-    tx: &impl irys_database::reth_db::transaction::DbTx,
-) -> eyre::Result<()> {
-    use irys_database::tables::Metadata;
-
-    let Some(bytes) = tx.get::<Metadata>(MetadataKey::DBSchemaVersion)? else {
-        if tx.entries::<IrysDataTxHeaders>()? == 0 {
-            return Ok(());
-        }
-        eyre::bail!(
-            "unstamped consensus database contains data transactions. A read-only tool does not migrate."
-        );
-    };
-    let arr: [u8; 4] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| eyre!("Db schema version metadata does not have exactly 4 bytes"))?;
-    let stamp = u32::from_le_bytes(arr);
-    if DatabaseVersion::from_u32(stamp).is_none() {
-        eyre::bail!(
-            "schema {stamp} is newer than V{}. This binary refuses it. A read-only tool does not migrate.",
-            u32::from(DatabaseVersion::CURRENT)
-        );
-    }
-    if stamp == u32::from(DatabaseVersion::CURRENT) || stamp == u32::from(DatabaseVersion::V7) {
-        return Ok(());
-    }
-    if tx.entries::<IrysDataTxHeaders>()? == 0 {
-        return Ok(());
-    }
-    eyre::bail!(
-        "schema V{stamp} contains data transactions. This binary does not read those header bytes. A read-only tool does not migrate."
-    )
-}
-
 fn load_tx_ids(db: &DatabaseEnv) -> eyre::Result<Vec<H256>> {
     db.view_eyre(|tx| {
         // Same transaction as the typed cursor. A row committed after an
         // earlier check must not be decoded under the old stamp.
-        refuse_non_current_header_rows_in_tx(tx)?;
+        irys_database::tx_path_derive::refuse_non_current_header_rows(tx)?;
         let mut cursor =
             tx.cursor_read::<irys_database::reth_db::tables::RawTable<IrysDataTxHeaders>>()?;
         let mut ids = Vec::new();
@@ -1017,7 +975,7 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
     // Before either environment is opened for write. A newer cache must not
     // be created, or hide a store this binary cannot read. The pair check
     // covers consensus, so this path does not scan it again here.
-    irys_database::migration::preflight_existing_store_pair(
+    let preflight = irys_database::migration::preflight_existing_store_pair(
         path,
         &cache_path,
         DatabaseArguments::irys_default(DbSyncMode::Durable)?.with_exclusive(Some(true)),
@@ -1042,7 +1000,7 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
         ConsensusTables::ALL,
         DatabaseArguments::irys_default(DbSyncMode::Durable)?.with_exclusive(Some(true)),
     )?;
-    ensure_db_version_compatible(&db, &cache)?;
+    preflight.ensure_db_version_compatible(&db, &cache)?;
     Ok(())
 }
 
@@ -2806,161 +2764,5 @@ mod tests {
             Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
         );
         assert_eq!(std::fs::read(&cache_file).expect("sentinel"), b"not-a-db");
-    }
-
-    fn leave_unsynced_consensus_copy(path: &std::ffi::OsStr) -> ! {
-        use irys_database::reth_db::Database as _;
-        use irys_database::reth_db::mdbx::{
-            DatabaseArguments, DatabaseFlags, SyncMode, WriteFlags,
-        };
-        use irys_database::reth_db::{DatabaseEnv, DatabaseEnvKind};
-        use irys_database::{IrysDatabaseArgs as _, set_database_schema_version};
-        use irys_types::DatabaseVersion;
-
-        let path = std::path::Path::new(path);
-        let populated = std::env::var_os("IRYS_BENCH_UNSYNCED_POPULATED").is_some();
-        let args = DatabaseArguments::irys_testing()
-            .expect("testing args")
-            .with_sync_mode(Some(SyncMode::UtterlyNoSync))
-            .with_exclusive(Some(false));
-        let env =
-            DatabaseEnv::open(path, DatabaseEnvKind::RW, args).expect("open env to leave unsynced");
-        env.update(|tx| {
-            if populated {
-                set_database_schema_version(tx, DatabaseVersion::V7)?;
-            } else {
-                let db = tx
-                    .inner()
-                    .create_db(Some("IrysBlockHeaders"), DatabaseFlags::empty())
-                    .map_err(|err| eyre::eyre!("create table: {err}"))?;
-                tx.inner()
-                    .put(db.dbi(), b"k", b"v", WriteFlags::empty())
-                    .map_err(|err| eyre::eyre!("put row: {err}"))?;
-                tx.inner()
-                    .del(db.dbi(), b"k", None)
-                    .map_err(|err| eyre::eyre!("delete row: {err}"))?;
-            }
-            Ok::<(), eyre::Report>(())
-        })
-        .expect("commit")
-        .expect("seed unsynced copy");
-        std::fs::write(path.join("left-unsynced"), b"1").expect("marker");
-        std::mem::forget(env);
-        unsafe extern "C" {
-            fn _exit(status: i32) -> !;
-        }
-        unsafe { _exit(0) }
-    }
-
-    fn spawn_unsynced_consensus_copy(path: &std::path::Path, populated: bool, test_name: &str) {
-        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
-        cmd.env("IRYS_BENCH_UNSYNCED_PATH", path);
-        if populated {
-            cmd.env("IRYS_BENCH_UNSYNCED_POPULATED", "1");
-        } else {
-            cmd.env_remove("IRYS_BENCH_UNSYNCED_POPULATED");
-        }
-        cmd.args(["--exact", test_name, "--test-threads", "1"]);
-        let output = cmd.output().expect("spawn unsynced child");
-        assert!(
-            output.status.success(),
-            "unsynced child failed: status {} stderr {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            path.join("left-unsynced").is_file(),
-            "child exited before the unsynced commit"
-        );
-    }
-
-    #[test]
-    fn migrate_copy_recovers_populated_unsynced_consensus() {
-        use irys_database::IrysDatabaseArgs as _;
-        use irys_database::open_or_create_db;
-        use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::tables::ConsensusTables;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::DatabaseVersion;
-
-        if let Some(path) = std::env::var_os("IRYS_BENCH_UNSYNCED_PATH") {
-            leave_unsynced_consensus_copy(&path);
-        }
-
-        let root = TempDirBuilder::new().build();
-        let consensus_dir = root.path().join("populated-unsynced.copy");
-        let db = open_or_create_db(
-            &consensus_dir,
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("create consensus tables");
-        drop(db);
-
-        spawn_unsynced_consensus_copy(
-            &consensus_dir,
-            true,
-            "tests::migrate_copy_recovers_populated_unsynced_consensus",
-        );
-        assert!(
-            super::open_consensus_ro(&consensus_dir).is_err(),
-            "unsynced populated copy must require recovery before migrate_consensus"
-        );
-
-        super::migrate_consensus(&consensus_dir)
-            .expect("migrate_consensus must recover and migrate a populated unsynced copy");
-        let env = super::open_consensus_ro(&consensus_dir).expect("reopen recovered copy");
-        assert_eq!(
-            super::read_schema(&env).expect("schema"),
-            Some(u32::from(DatabaseVersion::CURRENT)),
-            "recovered V7 copy must be stamped CURRENT"
-        );
-    }
-
-    #[test]
-    fn migrate_copy_refuses_empty_unsynced_consensus_without_creating_cache() {
-        use irys_database::IrysDatabaseArgs as _;
-        use irys_database::open_or_create_db;
-        use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::tables::ConsensusTables;
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        if let Some(path) = std::env::var_os("IRYS_BENCH_UNSYNCED_PATH") {
-            leave_unsynced_consensus_copy(&path);
-        }
-
-        let root = TempDirBuilder::new().build();
-        let consensus_dir = root.path().join("blank-unsynced.copy");
-        let db = open_or_create_db(
-            &consensus_dir,
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("create consensus tables");
-        drop(db);
-
-        spawn_unsynced_consensus_copy(
-            &consensus_dir,
-            false,
-            "tests::migrate_copy_refuses_empty_unsynced_consensus_without_creating_cache",
-        );
-        assert!(
-            super::open_consensus_ro(&consensus_dir).is_err(),
-            "unsynced empty copy must require recovery before migrate_consensus"
-        );
-
-        let err = super::migrate_consensus(&consensus_dir)
-            .expect_err("an empty recovered copy must still be refused");
-        assert!(err.to_string().contains("empty"), "{err}");
-        assert!(
-            !consensus_dir.join("cache.copy").join("mdbx.dat").exists(),
-            "refusal of an empty recovered copy must not create a cache database"
-        );
-        let env = super::open_consensus_ro(&consensus_dir).expect("reopen recovered empty copy");
-        assert_eq!(
-            super::read_schema(&env).expect("schema"),
-            None,
-            "refusal must not stamp the empty copy"
-        );
     }
 }

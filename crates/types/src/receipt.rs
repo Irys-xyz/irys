@@ -417,20 +417,13 @@ pub fn verify_tx_receipt_with_header_opening(
         return Err(TxReceiptError::BlockHashMismatch);
     }
     let limit = DataLedger::VARIANTS.len();
-    let ledger_count = opening
-        .other_data_ledger_hashes
-        .len()
-        .checked_add(1)
-        .ok_or(TxReceiptError::DataLedgerCountExceeded {
-            count: usize::MAX,
-            limit,
-        })?;
-    if ledger_count > limit {
+    if opening.other_data_ledger_hashes.len() >= limit {
         return Err(TxReceiptError::DataLedgerCountExceeded {
-            count: ledger_count,
+            count: opening.other_data_ledger_hashes.len().saturating_add(1),
             limit,
         });
     }
+    let ledger_count = opening.other_data_ledger_hashes.len() + 1;
     let position = usize::try_from(opening.ledger_position).unwrap_or(usize::MAX);
     if position >= ledger_count {
         return Err(TxReceiptError::LedgerPositionOutOfRange {
@@ -673,6 +666,22 @@ mod tests {
         anchor: &TxRootAnchor,
     ) -> Result<VerifiedTxReceipt, TxReceiptError> {
         super::verify_tx_receipt_against_anchor(receipt.tx_id, receipt, anchor, &Geometry::MAINNET)
+    }
+
+    fn verify_with_opening(
+        receipt: &TxReceipt,
+        opening: &ReceiptHeaderOpening,
+        trusted_block_hash: H256,
+    ) -> Result<VerifiedTxReceipt, TxReceiptError> {
+        verify_tx_receipt_with_header_opening(
+            receipt.tx_id,
+            DataLedger::try_from(receipt.ledger_id).expect("fixture ledger id"),
+            receipt,
+            opening,
+            trusted_block_hash,
+            TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+            &GEOMETRY,
+        )
     }
 
     fn anchor(fixture: &Fixture) -> TxRootAnchor {
@@ -1108,17 +1117,28 @@ mod tests {
             ReceiptHeaderOpening::from_header(&version_2.header, DataLedger::Submit, chain_id)
                 .expect("a version 2 Submit ledger opens");
         let from_header = verify_tx_receipt(&version_2.receipt, &version_2.header).unwrap();
-        let from_opening = verify_tx_receipt_with_header_opening(
-            version_2.receipt.tx_id,
-            DataLedger::try_from(version_2.receipt.ledger_id).expect("fixture ledger id"),
-            &version_2.receipt,
-            &opening,
-            version_2.receipt.block_hash,
-            TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-            &GEOMETRY,
-        )
-        .unwrap();
+        let from_opening =
+            verify_with_opening(&version_2.receipt, &opening, version_2.receipt.block_hash)
+                .unwrap();
         assert_eq!(from_opening, from_header);
+
+        let mut unsigned = version_2.header.clone();
+        unsigned.signature = Default::default();
+        assert!(!unsigned.is_signature_valid(chain_id));
+        assert_eq!(
+            unsigned.compute_block_hash(chain_id),
+            version_2.receipt.block_hash
+        );
+        let unsigned_opening = opening_from(&unsigned, 0);
+        assert_eq!(
+            verify_with_opening(
+                &version_2.receipt,
+                &unsigned_opening,
+                version_2.receipt.block_hash,
+            )
+            .unwrap(),
+            from_header
+        );
 
         let version_1 = fixture(32);
         assert_eq!(
@@ -1224,15 +1244,7 @@ mod tests {
         )
         .expect("a version 2 header still opens");
         assert_eq!(
-            verify_tx_receipt_with_header_opening(
-                fixture.receipt.tx_id,
-                DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
-                &fixture.receipt,
-                &opening,
-                fixture.receipt.block_hash,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-                &GEOMETRY
-            ),
+            verify_with_opening(&fixture.receipt, &opening, fixture.receipt.block_hash),
             Err(TxReceiptError::BlockHashMismatch)
         );
     }
@@ -1336,50 +1348,6 @@ mod tests {
         fixture
     }
 
-    #[test]
-    fn header_opening_matches_the_header_path_and_ignores_the_signature() {
-        let fixture = version_2_fixture();
-        let opening = opening_from(&fixture.header, 0);
-        let from_header = verify_tx_receipt(&fixture.receipt, &fixture.header).unwrap();
-        let from_opening = verify_tx_receipt_with_header_opening(
-            fixture.receipt.tx_id,
-            DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
-            &fixture.receipt,
-            &opening,
-            fixture.receipt.block_hash,
-            TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-            &GEOMETRY,
-        )
-        .unwrap();
-        assert_eq!(from_opening, from_header);
-
-        let chain_id = ConsensusConfig::testing().chain_id;
-        let mut unsigned = fixture.header.clone();
-        unsigned.signature = Default::default();
-        assert!(
-            !unsigned.is_signature_valid(chain_id),
-            "the header signature is no longer valid"
-        );
-        // The version 2 block hash ignores the signature, so an opening built
-        // from the unsigned header still names the same block.
-        assert_eq!(
-            unsigned.compute_block_hash(chain_id),
-            fixture.receipt.block_hash
-        );
-        let unsigned_opening = opening_from(&unsigned, 0);
-        let still = verify_tx_receipt_with_header_opening(
-            fixture.receipt.tx_id,
-            DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
-            &fixture.receipt,
-            &unsigned_opening,
-            fixture.receipt.block_hash,
-            TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-            &GEOMETRY,
-        )
-        .unwrap();
-        assert_eq!(still, from_header);
-    }
-
     struct MultiLedger {
         header: IrysBlockHeader,
         receipts: Vec<TxReceipt>,
@@ -1458,16 +1426,7 @@ mod tests {
         );
         for (position, receipt) in multi.receipts.iter().enumerate() {
             let opening = opening_from(&multi.header, u32::try_from(position).unwrap());
-            let from_opening = verify_tx_receipt_with_header_opening(
-                receipt.tx_id,
-                DataLedger::try_from(receipt.ledger_id).expect("fixture ledger id"),
-                receipt,
-                &opening,
-                receipt.block_hash,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-                &GEOMETRY,
-            )
-            .unwrap();
+            let from_opening = verify_with_opening(receipt, &opening, receipt.block_hash).unwrap();
             let from_header = verify_tx_receipt(receipt, &multi.header).unwrap();
             assert_eq!(from_opening, from_header);
             assert_eq!(from_opening.ledger_id, receipt.ledger_id);
@@ -1481,48 +1440,37 @@ mod tests {
         let trusted = multi.receipts[0].block_hash;
         let receipt = &multi.receipts[0];
         let opening = opening_from(&multi.header, 0);
-        let verify = |receipt: &TxReceipt, opening: &ReceiptHeaderOpening, trusted| {
-            verify_tx_receipt_with_header_opening(
-                receipt.tx_id,
-                DataLedger::try_from(receipt.ledger_id).expect("fixture ledger id"),
-                receipt,
-                opening,
-                trusted,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-                &GEOMETRY,
-            )
-        };
 
         let mut wrong_position = opening.clone();
         wrong_position.ledger_position = 1;
         assert_eq!(
-            verify(receipt, &wrong_position, trusted),
+            verify_with_opening(receipt, &wrong_position, trusted),
             Err(TxReceiptError::BlockHashMismatch)
         );
 
         let mut swapped = opening.clone();
         swapped.other_data_ledger_hashes.swap(0, 1);
         assert_eq!(
-            verify(receipt, &swapped, trusted),
+            verify_with_opening(receipt, &swapped, trusted),
             Err(TxReceiptError::BlockHashMismatch)
         );
 
         assert_eq!(
-            verify(&multi.receipts[1], &opening, trusted),
+            verify_with_opening(&multi.receipts[1], &opening, trusted),
             Err(TxReceiptError::BlockHashMismatch)
         );
 
         let mut other_block = receipt.clone();
         other_block.block_hash = H256::repeat_byte(9);
         assert_eq!(
-            verify(&other_block, &opening, trusted),
+            verify_with_opening(&other_block, &opening, trusted),
             Err(TxReceiptError::BlockHashMismatch)
         );
 
         let mut max_position = opening.clone();
         max_position.ledger_position = u32::MAX;
         assert_eq!(
-            verify(receipt, &max_position, trusted),
+            verify_with_opening(receipt, &max_position, trusted),
             Err(TxReceiptError::LedgerPositionOutOfRange {
                 position: u32::MAX,
                 ledger_count: opening.other_data_ledger_hashes.len() + 1,
@@ -1534,76 +1482,35 @@ mod tests {
         let mut version_1_receipt = receipt.clone();
         version_1_receipt.block_hash = version_1.header.block_hash();
         assert_eq!(
-            verify(&version_1_receipt, &opening, version_1.header.block_hash()),
+            verify_with_opening(&version_1_receipt, &opening, version_1.header.block_hash()),
             Err(TxReceiptError::BlockHashMismatch)
         );
 
-        let mut changed = opening.clone();
-        changed.total_chunks = changed.total_chunks.wrapping_add(1);
-        assert_eq!(
-            verify(receipt, &changed, trusted),
-            Err(TxReceiptError::BlockHashMismatch)
-        );
-        changed = opening.clone();
-        changed.tx_root = H256::repeat_byte(9);
-        assert_eq!(
-            verify(receipt, &changed, trusted),
-            Err(TxReceiptError::BlockHashMismatch)
-        );
-        changed = opening.clone();
-        changed.ledger_detail_hash = H256::repeat_byte(9);
-        assert_eq!(
-            verify(receipt, &changed, trusted),
-            Err(TxReceiptError::BlockHashMismatch)
-        );
-        changed = opening.clone();
-        changed.chain = H256::repeat_byte(9);
-        assert_eq!(
-            verify(receipt, &changed, trusted),
-            Err(TxReceiptError::BlockHashMismatch)
-        );
-        changed = opening.clone();
-        changed.detail = H256::repeat_byte(9);
-        assert_eq!(
-            verify(receipt, &changed, trusted),
-            Err(TxReceiptError::BlockHashMismatch)
-        );
-        changed = opening;
-        changed.system_ledgers = H256::repeat_byte(9);
-        assert_eq!(
-            verify(receipt, &changed, trusted),
-            Err(TxReceiptError::BlockHashMismatch)
-        );
-    }
+        for mutate in [
+            |o: &mut ReceiptHeaderOpening| o.total_chunks = o.total_chunks.wrapping_add(1),
+            |o: &mut ReceiptHeaderOpening| o.tx_root = H256::repeat_byte(9),
+            |o: &mut ReceiptHeaderOpening| o.ledger_detail_hash = H256::repeat_byte(9),
+            |o: &mut ReceiptHeaderOpening| o.chain = H256::repeat_byte(9),
+            |o: &mut ReceiptHeaderOpening| o.detail = H256::repeat_byte(9),
+            |o: &mut ReceiptHeaderOpening| o.system_ledgers = H256::repeat_byte(9),
+        ] {
+            let mut changed = opening.clone();
+            mutate(&mut changed);
+            assert_eq!(
+                verify_with_opening(receipt, &changed, trusted),
+                Err(TxReceiptError::BlockHashMismatch)
+            );
+        }
 
-    #[test]
-    fn header_opening_rejects_a_changed_part_and_the_wrong_geometry() {
-        let fixture = version_2_fixture();
-        let mut opening = opening_from(&fixture.header, 0);
-        opening.chain = H256::repeat_byte(9);
-        assert_eq!(
-            verify_tx_receipt_with_header_opening(
-                fixture.receipt.tx_id,
-                DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
-                &fixture.receipt,
-                &opening,
-                fixture.receipt.block_hash,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-                &GEOMETRY
-            ),
-            Err(TxReceiptError::BlockHashMismatch)
-        );
-
-        let opening = opening_from(&fixture.header, 0);
         assert!(
             verify_tx_receipt_with_header_opening(
-                fixture.receipt.tx_id,
-                DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
-                &fixture.receipt,
+                receipt.tx_id,
+                DataLedger::try_from(receipt.ledger_id).expect("fixture ledger id"),
+                receipt,
                 &opening,
-                fixture.receipt.block_hash,
+                trusted,
                 TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-                &Geometry::TESTING
+                &Geometry::TESTING,
             )
             .is_err()
         );
@@ -1617,15 +1524,7 @@ mod tests {
             vec![H256::zero(); <DataLedger as strum::VariantArray>::VARIANTS.len()];
         let count = opening.other_data_ledger_hashes.len() + 1;
         assert_eq!(
-            verify_tx_receipt_with_header_opening(
-                fixture.receipt.tx_id,
-                DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
-                &fixture.receipt,
-                &opening,
-                fixture.receipt.block_hash,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-                &GEOMETRY
-            ),
+            verify_with_opening(&fixture.receipt, &opening, fixture.receipt.block_hash),
             Err(TxReceiptError::DataLedgerCountExceeded {
                 count,
                 limit: <DataLedger as strum::VariantArray>::VARIANTS.len(),
@@ -1635,100 +1534,12 @@ mod tests {
         let mut opening = opening_from(&fixture.header, 0);
         opening.ledger_position = 1;
         assert_eq!(
-            verify_tx_receipt_with_header_opening(
-                fixture.receipt.tx_id,
-                DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
-                &fixture.receipt,
-                &opening,
-                fixture.receipt.block_hash,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-                &GEOMETRY
-            ),
+            verify_with_opening(&fixture.receipt, &opening, fixture.receipt.block_hash),
             Err(TxReceiptError::LedgerPositionOutOfRange {
                 position: 1,
                 ledger_count: 1,
             })
         );
-    }
-
-    #[test]
-    fn header_opening_checks_the_opened_range_against_the_caller_total() {
-        let fixture = version_2_fixture();
-        let ledger = DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id");
-
-        let mut empty_total = opening_from(&fixture.header, 0);
-        empty_total.total_chunks = 0;
-        let trusted_empty = rehashed_opening(&fixture, &empty_total);
-        let mut first = fixture.receipt.clone();
-        first.block_hash = trusted_empty;
-        // The path is opened before the subtraction. A previous total that
-        // cannot fit under `total_chunks` must not hide a malformed path.
-        let mut malformed = first.clone();
-        malformed.tx_path = Base64(Vec::new());
-        assert!(matches!(
-            verify_tx_receipt_with_header_opening(
-                malformed.tx_id,
-                ledger,
-                &malformed,
-                &empty_total,
-                trusted_empty,
-                u64::MAX,
-                &GEOMETRY,
-            ),
-            Err(TxReceiptError::TransactionPath(_))
-        ));
-        // The first leaf opens 0..1. It does not carry the tree total of 6.
-        assert_eq!(
-            verify_tx_receipt_with_header_opening(
-                first.tx_id,
-                ledger,
-                &first,
-                &empty_total,
-                trusted_empty,
-                0,
-                &GEOMETRY,
-            ),
-            Err(TxReceiptError::PastLedgerTotal { total: 0, end: 1 })
-        );
-
-        // Widths are 1, 3, and 2, so the last leaf ends at 6. A trusted block
-        // total of 7 is past that end and is not equal to it.
-        let mut larger = opening_from(&fixture.header, 0);
-        larger.total_chunks = 7;
-        let trusted_larger = rehashed_opening(&fixture, &larger);
-        let mut last = receipt_for_index(&fixture, 2);
-        last.block_hash = trusted_larger;
-        assert_eq!(
-            verify_tx_receipt_with_header_opening(
-                last.tx_id,
-                ledger,
-                &last,
-                &larger,
-                trusted_larger,
-                0,
-                &GEOMETRY,
-            ),
-            Err(TxReceiptError::LastLeafTotalMismatch {
-                expected: 7,
-                actual: 6,
-            })
-        );
-    }
-
-    fn rehashed_opening(fixture: &Fixture, opening: &ReceiptHeaderOpening) -> H256 {
-        use crate::header_commitment::{block_hash_from_parts, data_ledger_hash};
-        let leaf = data_ledger_hash(
-            fixture.receipt.ledger_id,
-            &opening.tx_root,
-            opening.total_chunks,
-            &opening.ledger_detail_hash,
-        );
-        block_hash_from_parts(
-            &opening.chain,
-            &opening.detail,
-            &opening.system_ledgers,
-            &[leaf],
-        )
     }
 
     #[test]

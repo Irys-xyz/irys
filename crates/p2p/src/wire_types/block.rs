@@ -91,7 +91,7 @@ pub enum IrysBlockHeader {
 
 impl_json_version_tagged_serde!(IrysBlockHeader {
     1 => V1(IrysBlockHeaderV1Inner),
-    2 => V2(IrysBlockHeaderV1Inner) check(irys_types::v2_header_json_recovery_is_strict) encode(irys_types::omit_v2_capacity_chunk_key) decode(irys_types::restore_v2_capacity_chunk_key),
+    2 => V2(IrysBlockHeaderV1Inner),
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

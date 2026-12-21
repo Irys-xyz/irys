@@ -183,22 +183,13 @@ impl Compress for CachedDataRoot {
     type Compressed = Vec<u8>;
 
     fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-        let bytes = crate::compact_row::encode_cache(self).expect("cache row encode");
+        let bytes = crate::compact_row::encode_cache(self);
         buf.put_slice(&bytes);
     }
 }
 
 impl Decompress for CachedDataRoot {
     fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-        if let Err(reason) = <Self as CompactRowCheck>::check_compact_row(value) {
-            tracing::error!(
-                table_value_type = "CachedDataRoot",
-                buffer_len = value.len(),
-                %reason,
-                "malformed table row"
-            );
-            return Err(DatabaseError::Decode);
-        }
         crate::compact_row::decode_cache(value).map_err(|error| {
             tracing::error!(%error, "malformed cache row");
             DatabaseError::Decode

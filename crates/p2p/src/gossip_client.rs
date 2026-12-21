@@ -7033,11 +7033,30 @@ mod tests {
             )
         }
 
-        #[tokio::test]
-        async fn client_clones_share_the_consensus_config() {
-            let client = test_client();
-            let cloned = client.clone();
-            assert!(Arc::ptr_eq(&client.consensus, &cloned.consensus));
+        async fn pull_single_peer_header(
+            peer_byte: u8,
+            requested: H256,
+            served: Arc<IrysBlockHeader>,
+        ) -> (
+            Result<(IrysPeerId, Arc<IrysBlockHeader>), PeerNetworkError>,
+            PeerList,
+            IrysPeerId,
+        ) {
+            use crate::tests::util::{FakeGossipServer, peer_list_item};
+
+            let server = FakeGossipServer::new();
+            server.set_on_pull_data_request(move |_| {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            });
+            let peer = peer_list_item(peer_byte, server.spawn(), true, PeerScore::INITIAL);
+            let peer_id = peer.peer_id;
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(peer.clone(), true);
+
+            let result = test_client()
+                .pull_block_header_from_peer(requested, &(peer_id, peer), &peer_list)
+                .await;
+            (result, peer_list, peer_id)
         }
 
         #[tokio::test]
@@ -7080,25 +7099,9 @@ mod tests {
 
         #[tokio::test]
         async fn single_peer_pull_of_other_header_lowers_the_peer_score() {
-            use crate::tests::util::{FakeGossipServer, peer_list_item};
-
-            let server = FakeGossipServer::new();
             let requested = header_with_hash(1);
-            server.set_on_pull_data_request(|_| {
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(header_with_hash(2))))
-            });
-            let peer = peer_list_item(0x71, server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-            let client = test_client();
-
-            let result = client
-                .pull_block_header_from_peer(
-                    requested.block_hash,
-                    &(peer.peer_id, peer.clone()),
-                    &peer_list,
-                )
-                .await;
+            let (result, peer_list, peer_id) =
+                pull_single_peer_header(0x71, requested.block_hash, header_with_hash(2)).await;
 
             assert!(
                 matches!(result, Err(PeerNetworkError::UnexpectedData(_))),
@@ -7106,7 +7109,7 @@ mod tests {
             );
             assert!(
                 peer_list
-                    .get_peer(&peer.peer_id)
+                    .get_peer(&peer_id)
                     .expect("peer in the list")
                     .reputation_score
                     .get()
@@ -7117,25 +7120,9 @@ mod tests {
 
         #[tokio::test]
         async fn single_peer_pull_rejects_a_changed_v2_poa_chunk() {
-            use crate::tests::util::{FakeGossipServer, peer_list_item};
-
             let honest = signed_v2_header();
-            let changed = changed_chunk(&honest);
-            let server = FakeGossipServer::new();
-            server.set_on_pull_data_request(move |_| {
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
-            });
-            let peer = peer_list_item(0x72, server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-
-            let result = test_client()
-                .pull_block_header_from_peer(
-                    honest.block_hash,
-                    &(peer.peer_id, peer.clone()),
-                    &peer_list,
-                )
-                .await;
+            let (result, peer_list, peer_id) =
+                pull_single_peer_header(0x72, honest.block_hash, changed_chunk(&honest)).await;
 
             let err = result.expect_err("the changed PoA chunk must be rejected");
             assert!(
@@ -7145,7 +7132,7 @@ mod tests {
             );
             assert!(
                 peer_list
-                    .get_peer(&peer.peer_id)
+                    .get_peer(&peer_id)
                     .expect("peer in the list")
                     .reputation_score
                     .get()
@@ -7156,21 +7143,9 @@ mod tests {
 
         #[tokio::test]
         async fn single_peer_pull_accepts_a_version_2_capacity_header() {
-            use crate::tests::util::{FakeGossipServer, peer_list_item};
-
             let header = signed_v2_capacity_header();
-            let served = Arc::clone(&header);
-            let server = FakeGossipServer::new();
-            server.set_on_pull_data_request(move |_| {
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
-            });
-            let peer = peer_list_item(0x74, server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-
-            let result = test_client()
-                .pull_block_header_from_peer(header.block_hash, &(peer.peer_id, peer), &peer_list)
-                .await;
+            let (result, _peer_list, _peer_id) =
+                pull_single_peer_header(0x74, header.block_hash, Arc::clone(&header)).await;
 
             let (_peer_id, got) =
                 result.expect("a chunk-less version 2 capacity header is accepted");
@@ -7180,29 +7155,17 @@ mod tests {
 
         #[tokio::test]
         async fn single_peer_pull_rejects_a_version_2_capacity_chunk() {
-            use crate::tests::util::{FakeGossipServer, peer_list_item};
-
             let mut header = (*signed_v2_capacity_header()).clone();
             header.poa.chunk = Some(Base64(vec![0xA5; 32]));
             let requested = header.block_hash;
-            let served = Arc::new(header);
-            let server = FakeGossipServer::new();
-            server.set_on_pull_data_request(move |_| {
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
-            });
-            let peer = peer_list_item(0x75, server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-
-            let result = test_client()
-                .pull_block_header_from_peer(requested, &(peer.peer_id, peer.clone()), &peer_list)
-                .await;
+            let (result, peer_list, peer_id) =
+                pull_single_peer_header(0x75, requested, Arc::new(header)).await;
 
             let err = result.expect_err("a carried capacity chunk must be rejected");
             assert!(err.to_string().contains("must not carry a chunk"), "{err}");
             assert!(
                 peer_list
-                    .get_peer(&peer.peer_id)
+                    .get_peer(&peer_id)
                     .expect("peer in the list")
                     .reputation_score
                     .get()

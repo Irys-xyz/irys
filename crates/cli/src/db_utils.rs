@@ -249,7 +249,7 @@ pub(crate) fn open_irys_db(
             // Honor the full database config (sync mode AND geometry_max_size),
             // same as the node path in chain.rs — not just the sync mode.
             // Check stores that already exist before either writable open.
-            irys_database::migration::preflight_existing_store_pair(
+            let preflight = irys_database::migration::preflight_existing_store_pair(
                 &db_path,
                 &cache_path,
                 irys_database::consensus_db_args(&config.database)?,
@@ -266,7 +266,7 @@ pub(crate) fn open_irys_db(
                 CacheTables::ALL,
                 irys_database::cache_db_args(&config.database)?,
             )?;
-            irys_database::migration::ensure_db_version_compatible(&db, &cache)?;
+            preflight.ensure_db_version_compatible(&db, &cache)?;
             DatabaseProvider::new(Arc::new(db), Arc::new(cache))
         }
         DatabaseEnvKind::RO => {
@@ -279,9 +279,9 @@ pub(crate) fn open_irys_db(
                 .with_log_level(None)
                 .with_exclusive(Some(false));
             let db = DatabaseEnv::open(&db_path, access, args)?;
-            // A store this binary cannot read must say so, even when the cache
-            // directory is missing. The cache hint is only for a readable store.
-            irys_database::migration::refuse_unbootable_consensus(&db)?;
+            // Read-only. A V7 store is checked once and kept; an older or
+            // unbootable store is reported before checking for the cache dir.
+            irys_database::migration::require_read_only_consensus_schema(&db)?;
             // The cache env must exist on disk — any RW invocation prior would
             // have created it via the V3→V4 migration. RO open can't create it,
             // and MDBX's error here is opaque, so surface a directed message.
@@ -296,52 +296,12 @@ pub(crate) fn open_irys_db(
                 .with_log_level(None)
                 .with_exclusive(Some(false));
             let cache = DatabaseEnv::open(&cache_path, access, cache_args)?;
-            // Read-only. A V7 store is checked and kept. An older store is reported.
-            // This path does not stamp or clear either database.
-            require_read_only_schemas(&db, &cache)?;
+            irys_database::migration::require_read_only_cache_schema(&cache)?;
             DatabaseProvider::new(Arc::new(db), Arc::new(cache))
         }
     };
 
     Ok(db_env)
-}
-
-/// A read-only command may read V7 and V8. It does not migrate.
-fn require_read_only_schemas(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
-    use irys_database::db::IrysDatabaseExt as _;
-    use irys_database::reth_db::Database as _;
-    use irys_types::DatabaseVersion;
-
-    let current = u32::from(DatabaseVersion::CURRENT);
-    let v7 = u32::from(DatabaseVersion::V7);
-    let consensus_version = consensus.view(irys_database::database_schema_version)??;
-    match consensus_version {
-        Some(version) if version == current || version == v7 => {}
-        Some(version) => bail!(
-            "Consensus database schema version {version} needs migration. Open the database read-write before this command."
-        ),
-        None => bail!(
-            "Consensus database has no schema stamp. Open the database read-write before this command."
-        ),
-    }
-
-    let cache_version = cache.view(irys_database::cache_database_schema_version)??;
-    match cache_version {
-        Some(version) if version == current => {}
-        Some(version) if version == v7 => {
-            cache.view_eyre(irys_database::migration::validate_v7_cache_rows)?;
-        }
-        Some(version) if version > current => bail!(
-            "Cache database schema version {version} is newer than this binary supports (version {current}). Use the newer binary or restore from backup."
-        ),
-        Some(version) => bail!(
-            "Cache database schema version {version} needs migration. Open the database read-write before this command."
-        ),
-        None => bail!(
-            "Cache database has no schema stamp. Open the database read-write before this command."
-        ),
-    }
-    Ok(())
 }
 
 #[cfg(test)]

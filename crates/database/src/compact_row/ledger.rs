@@ -2,8 +2,8 @@
 
 use super::error::{RowResult, err};
 use super::io::{
-    FlagBuf, Layout, Reader, pack, take_len, write_framed, write_hashes, write_opt_u8,
-    write_opt_u64, write_u32, write_u64, write_varint,
+    FlagBuf, Layout, Reader, pack, take_len, write_hashes, write_opt_u8, write_opt_u64, write_u32,
+    write_u64, write_varint,
 };
 use super::proof::{decode_proof_list, encode_proof_list};
 use irys_types::{DataTransactionLedger, H256List, IngressProofsList, SystemTransactionLedger};
@@ -32,20 +32,22 @@ pub(crate) fn decode_data_ledgers(
 }
 
 pub(crate) fn encode_system_ledgers(ledgers: &[SystemTransactionLedger]) -> Vec<u8> {
-    let parts = ledgers.iter().map(encode_system_ledger).collect::<Vec<_>>();
-    let mut buf = Vec::new();
-    write_framed(&mut buf, &parts);
-    buf
+    encode_framed(ledgers, encode_system_ledger)
 }
 
-pub(crate) fn encode_data_ledgers(ledgers: &[DataTransactionLedger]) -> RowResult<Vec<u8>> {
-    let mut parts = Vec::with_capacity(ledgers.len());
-    for ledger in ledgers {
-        parts.push(encode_data_ledger(ledger)?);
-    }
+pub(crate) fn encode_data_ledgers(ledgers: &[DataTransactionLedger]) -> Vec<u8> {
+    encode_framed(ledgers, encode_data_ledger)
+}
+
+fn encode_framed<T>(items: &[T], encode: impl Fn(&T) -> Vec<u8>) -> Vec<u8> {
     let mut buf = Vec::new();
-    write_framed(&mut buf, &parts);
-    Ok(buf)
+    write_varint(&mut buf, items.len());
+    for item in items {
+        let part = encode(item);
+        write_varint(&mut buf, part.len());
+        buf.extend_from_slice(&part);
+    }
+    buf
 }
 
 fn decode_system_ledger(bytes: &[u8], layout: Layout) -> RowResult<SystemTransactionLedger> {
@@ -121,7 +123,7 @@ fn encode_system_ledger(ledger: &SystemTransactionLedger) -> Vec<u8> {
     pack(flags, 1, payload)
 }
 
-fn encode_data_ledger(ledger: &DataTransactionLedger) -> RowResult<Vec<u8>> {
+fn encode_data_ledger(ledger: &DataTransactionLedger) -> Vec<u8> {
     let mut payload = Vec::new();
     let mut flags = FlagBuf::default();
     write_u32(&mut payload, &mut flags, ledger.ledger_id);
@@ -129,24 +131,19 @@ fn encode_data_ledger(ledger: &DataTransactionLedger) -> RowResult<Vec<u8>> {
     write_hashes(&mut payload, &ledger.tx_ids.0);
     write_u64(&mut payload, &mut flags, ledger.total_chunks);
     write_opt_u64(&mut payload, &mut flags, ledger.expires);
-    write_opt_proofs(&mut payload, &mut flags, ledger.proofs.as_ref())?;
+    write_opt_proofs(&mut payload, &mut flags, ledger.proofs.as_ref());
     write_opt_u8(&mut payload, &mut flags, ledger.required_proof_count);
-    Ok(pack(flags, 2, payload))
+    pack(flags, 2, payload)
 }
 
-fn write_opt_proofs(
-    buf: &mut Vec<u8>,
-    flags: &mut FlagBuf,
-    proofs: Option<&IngressProofsList>,
-) -> RowResult<()> {
+fn write_opt_proofs(buf: &mut Vec<u8>, flags: &mut FlagBuf, proofs: Option<&IngressProofsList>) {
     match proofs {
         None => flags.push(0, 1),
         Some(list) => {
             flags.push(1, 1);
-            let body = encode_proof_list(list)?;
+            let body = encode_proof_list(list);
             write_varint(buf, body.len());
             buf.extend(body);
         }
     }
-    Ok(())
 }

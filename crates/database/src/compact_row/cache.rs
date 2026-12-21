@@ -2,13 +2,13 @@
 
 use super::error::{RowResult, err};
 use super::io::{
-    FlagBuf, Layout, Reader, take_len, write_cached_at, write_hash, write_hashes, write_opt_u64,
-    write_u64,
+    FlagBuf, Layout, Reader, pack, take_len, write_cached_at, write_hash, write_hashes,
+    write_opt_u64, write_u64,
 };
 use crate::db_cache::CachedDataRoot;
 use irys_types::DataRoot;
 
-pub(crate) fn encode_cache(row: &CachedDataRoot) -> RowResult<Vec<u8>> {
+pub(crate) fn encode_cache(row: &CachedDataRoot) -> Vec<u8> {
     let mut payload = Vec::new();
     let mut flags = FlagBuf::default();
     write_u64(&mut payload, &mut flags, row.data_size);
@@ -20,10 +20,7 @@ pub(crate) fn encode_cache(row: &CachedDataRoot) -> RowResult<Vec<u8>> {
     flags.push(0, 6);
     flags.push(1, 1);
 
-    let mut out = Vec::with_capacity(2 + payload.len());
-    flags.append_to(&mut out, 2);
-    out.extend(payload);
-    Ok(out)
+    pack(flags, 2, payload)
 }
 
 pub(crate) fn decode_cache(bytes: &[u8]) -> RowResult<CachedDataRoot> {
@@ -37,7 +34,6 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> RowResult<CachedDataRoot> {
     if reserved != 0 {
         return err("reserved bits");
     }
-    flags.expect_clear()?;
     let layout = if tag == 0 {
         Layout::Legacy
     } else {

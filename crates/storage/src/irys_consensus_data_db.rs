@@ -65,6 +65,10 @@ pub fn open_or_create_irys_consensus_data_db_with_args(
 /// proof, before the caller creates the cache env. The same checks run again
 /// under the writer lock.
 fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
+    use irys_database::migration::{
+        is_consensus_db_empty, is_missing_named_table, is_wanna_recovery,
+    };
+
     if !path.join("mdbx.dat").is_file() {
         return Ok(());
     }
@@ -92,7 +96,7 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
             drop(tx);
             // No metadata table. Skip only when every named table is absent or
             // empty. A row without the stamp is still refused.
-            if named_tables_are_empty(&env)? {
+            if is_consensus_db_empty(&env)? {
                 return Ok(());
             }
             return Err(err.into());
@@ -103,35 +107,6 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
     // Same gates as startup, including a V7 row check. A later stamp is refused.
     irys_database::migration::refuse_unbootable_consensus(&env)?;
     Ok(())
-}
-
-/// `MDBX_WANNA_RECOVERY` wrapped by reth. A read-only open cannot repair the
-/// store, so the caller continues to the writable open.
-fn is_wanna_recovery(err: &reth_db::DatabaseError) -> bool {
-    database_error_code(err) == Some(reth_db::mdbx::Error::WannaRecovery.to_err_code())
-}
-
-/// Missing DBI. `database_schema_version` returns this when `Metadata` was never
-/// created. A missing key inside an existing table is `Ok(None)`, not this error.
-fn is_missing_named_table(err: &reth_db::DatabaseError) -> bool {
-    database_error_code(err) == Some(reth_db::mdbx::Error::NotFound.to_err_code())
-}
-
-fn database_error_code(err: &reth_db::DatabaseError) -> Option<i32> {
-    match err {
-        reth_db::DatabaseError::Open(info)
-        | reth_db::DatabaseError::InitTx(info)
-        | reth_db::DatabaseError::Read(info) => Some(info.code),
-        _ => None,
-    }
-}
-
-/// `true` when every named table in the MDBX main database is empty.
-///
-/// This is the same walk as [`irys_database::migration::is_consensus_db_empty`].
-/// A fixed name list would ignore a table this binary does not know.
-fn named_tables_are_empty(env: &DatabaseEnv) -> eyre::Result<bool> {
-    irys_database::migration::is_consensus_db_empty(env)
 }
 
 /// Test-oriented convenience for opening the cache-side MDBX environment, with the
@@ -206,8 +181,8 @@ mod tests {
 
         let recovery = DatabaseError::Open(MdbxError::WannaRecovery.into());
         let corrupted = DatabaseError::Open(MdbxError::Corrupted.into());
-        assert!(super::is_wanna_recovery(&recovery));
-        assert!(!super::is_wanna_recovery(&corrupted));
+        assert!(irys_database::migration::is_wanna_recovery(&recovery));
+        assert!(!irys_database::migration::is_wanna_recovery(&corrupted));
     }
 
     #[test]

@@ -127,15 +127,11 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn u64_len(&mut self, len: usize, canonical: bool) -> RowResult<u64> {
-        Ok(u64::from_be_bytes(pad8(
-            &self.uint_bytes(len, 8, canonical)?,
-        )?))
+        Ok(u64::from_be_bytes(pad(self.uint_bytes(len, 8, canonical)?)))
     }
 
     pub(crate) fn u32_len(&mut self, len: usize, canonical: bool) -> RowResult<u32> {
-        Ok(u32::from_be_bytes(pad4(
-            &self.uint_bytes(len, 4, canonical)?,
-        )?))
+        Ok(u32::from_be_bytes(pad(self.uint_bytes(len, 4, canonical)?)))
     }
 
     pub(crate) fn u8_len(&mut self, len: usize, canonical: bool) -> RowResult<u8> {
@@ -144,9 +140,9 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn u128_len(&mut self, len: usize, canonical: bool) -> RowResult<u128> {
-        Ok(u128::from_be_bytes(pad16(
-            &self.uint_bytes(len, 16, canonical)?,
-        )?))
+        Ok(u128::from_be_bytes(pad(
+            self.uint_bytes(len, 16, canonical)?
+        )))
     }
 
     pub(crate) fn word(&mut self, len: usize, layout: Layout) -> RowResult<U256> {
@@ -154,7 +150,7 @@ impl<'a> Reader<'a> {
             if len > 32 {
                 return err("word length");
             }
-            Ok(be_u256(&self.uint_bytes(len, 32, true)?)?)
+            Ok(be_u256(self.uint_bytes(len, 32, true)?))
         } else if len == 32 {
             Ok(U256::from_be_bytes(self.array()?))
         } else {
@@ -185,7 +181,7 @@ impl<'a> Reader<'a> {
             if len > 32 {
                 return err("price length");
             }
-            be_u256(&self.uint_bytes(len, 32, true)?)?
+            be_u256(self.uint_bytes(len, 32, true)?)
         } else {
             U256::from_be_bytes(self.array()?)
         };
@@ -226,7 +222,7 @@ impl<'a> Reader<'a> {
             if flag > 32 {
                 return err("fee length");
             }
-            be_u256(&self.uint_bytes(usize::from(flag), 32, true)?)?
+            be_u256(self.uint_bytes(usize::from(flag), 32, true)?)
         } else if flag == 32 {
             U256::from_be_bytes(self.array()?)
         } else {
@@ -302,11 +298,11 @@ impl<'a> Reader<'a> {
         Ok(Some(len))
     }
 
-    fn uint_bytes(&mut self, len: usize, max: usize, canonical: bool) -> RowResult<Vec<u8>> {
+    fn uint_bytes(&mut self, len: usize, max: usize, canonical: bool) -> RowResult<&'a [u8]> {
         if len > max {
             return err("integer length");
         }
-        let bytes = self.take(len)?.to_vec();
+        let bytes = self.take(len)?;
         if canonical && bytes.first() == Some(&0) {
             return err("leading zero");
         }
@@ -366,6 +362,19 @@ impl FlagBuf {
 
 pub(crate) fn pack(flags: FlagBuf, width: usize, payload: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(width + payload.len());
+    flags.append_to(&mut out, width);
+    out.extend(payload);
+    out
+}
+
+pub(crate) fn pack_with_selector(
+    version: u8,
+    flags: FlagBuf,
+    width: usize,
+    payload: Vec<u8>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + width + payload.len());
+    out.push(selector_byte(version));
     flags.append_to(&mut out, width);
     out.extend(payload);
     out
@@ -447,30 +456,26 @@ pub(crate) fn write_addr(buf: &mut Vec<u8>, address: &IrysAddress) {
     buf.extend_from_slice(address.0.as_slice());
 }
 
-pub(crate) fn write_sig(buf: &mut Vec<u8>, signature: &IrysSignature) -> RowResult<()> {
+pub(crate) fn write_sig(buf: &mut Vec<u8>, signature: &IrysSignature) {
     let inner = signature.reth_signature();
-    let parity = inner.v() as u8;
-    if parity > 1 {
-        return err("signature parity");
-    }
     buf.extend_from_slice(inner.r().as_le_bytes().as_ref());
     buf.extend_from_slice(inner.s().as_le_bytes().as_ref());
-    buf.push(parity);
-    Ok(())
+    buf.push(u8::from(inner.v()));
+}
+
+fn write_len_prefixed_word(buf: &mut Vec<u8>, value: &U256) {
+    let be = value.to_be_bytes();
+    let len = minimal_len(&be);
+    buf.push(len as u8);
+    buf.extend_from_slice(&be[be.len() - len..]);
 }
 
 pub(crate) fn write_price(buf: &mut Vec<u8>, price: &IrysTokenPrice) {
-    let be = price.amount.to_be_bytes();
-    let len = minimal_len(&be);
-    buf.push(len as u8);
-    buf.extend_from_slice(&be[be.len() - len..]);
+    write_len_prefixed_word(buf, &price.amount);
 }
 
 pub(crate) fn write_fee(buf: &mut Vec<u8>, fee: &BoundedFee) {
-    let be = fee.get().to_be_bytes();
-    let len = minimal_len(&be);
-    buf.push(len as u8);
-    buf.extend_from_slice(&be[be.len() - len..]);
+    write_len_prefixed_word(buf, &fee.get());
 }
 
 pub(crate) fn write_opt_u64(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: Option<u64>) {
@@ -503,30 +508,13 @@ pub(crate) fn write_opt_blob(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: Opti
 }
 
 pub(crate) fn write_opt_fee(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: Option<&BoundedFee>) {
-    match value {
-        None => flags.push(0, 1),
-        Some(fee) => {
-            flags.push(1, 1);
-            let mut body = Vec::new();
-            write_fee(&mut body, fee);
-            write_varint(buf, body.len());
-            buf.extend(body);
-        }
-    }
+    write_opt(buf, flags, value, write_fee);
 }
 
 pub(crate) fn write_hashes(buf: &mut Vec<u8>, hashes: &[H256]) {
     write_varint(buf, hashes.len());
     for hash in hashes {
         write_hash(buf, hash);
-    }
-}
-
-pub(crate) fn write_framed(buf: &mut Vec<u8>, parts: &[Vec<u8>]) {
-    write_varint(buf, parts.len());
-    for part in parts {
-        write_varint(buf, part.len());
-        buf.extend_from_slice(part);
     }
 }
 
@@ -553,44 +541,15 @@ fn write_opt<T>(
     }
 }
 
-fn be_u256(bytes: &[u8]) -> RowResult<U256> {
-    Ok(U256::from_be_bytes(pad32(bytes)?))
+fn be_u256(bytes: &[u8]) -> U256 {
+    U256::from_be_bytes(pad(bytes))
 }
 
-fn pad4(bytes: &[u8]) -> RowResult<[u8; 4]> {
-    let mut out = [0_u8; 4];
-    if bytes.len() > 4 {
-        return err("integer length");
-    }
-    out[4 - bytes.len()..].copy_from_slice(bytes);
-    Ok(out)
-}
-
-fn pad8(bytes: &[u8]) -> RowResult<[u8; 8]> {
-    let mut out = [0_u8; 8];
-    if bytes.len() > 8 {
-        return err("integer length");
-    }
-    out[8 - bytes.len()..].copy_from_slice(bytes);
-    Ok(out)
-}
-
-fn pad16(bytes: &[u8]) -> RowResult<[u8; 16]> {
-    let mut out = [0_u8; 16];
-    if bytes.len() > 16 {
-        return err("integer length");
-    }
-    out[16 - bytes.len()..].copy_from_slice(bytes);
-    Ok(out)
-}
-
-fn pad32(bytes: &[u8]) -> RowResult<[u8; 32]> {
-    let mut out = [0_u8; 32];
-    if bytes.len() > 32 {
-        return err("integer length");
-    }
-    out[32 - bytes.len()..].copy_from_slice(bytes);
-    Ok(out)
+fn pad<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    debug_assert!(bytes.len() <= N);
+    let mut out = [0_u8; N];
+    out[N - bytes.len()..].copy_from_slice(bytes);
+    out
 }
 
 #[cfg(test)]

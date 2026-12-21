@@ -2,8 +2,8 @@
 
 use super::error::{RowResult, err};
 use super::io::{
-    FlagBuf, Reader, read_selector, selector_byte, take_len, write_addr, write_hash, write_sig,
-    write_u64, write_word,
+    FlagBuf, Reader, pack_with_selector, read_selector, take_len, write_addr, write_hash,
+    write_sig, write_u64, write_word,
 };
 use irys_types::{
     CommitmentTransaction, CommitmentTransactionMetadata, CommitmentTransactionV1,
@@ -16,11 +16,10 @@ pub(crate) struct DecodedCommitment {
     pub(crate) stored_id: Option<H256>,
 }
 
-pub(crate) fn encode_commitment(tx: &CommitmentTransaction) -> RowResult<Vec<u8>> {
-    let (version, id_ignored, anchor, signer, chain_id, fee, value, signature, kind) = match tx {
+pub(crate) fn encode_commitment(tx: &CommitmentTransaction) -> Vec<u8> {
+    let (version, anchor, signer, chain_id, fee, value, signature, kind) = match tx {
         CommitmentTransaction::V1(wrapper) => (
             1_u8,
-            wrapper.tx.id,
             wrapper.tx.anchor,
             wrapper.tx.signer,
             wrapper.tx.chain_id,
@@ -31,7 +30,6 @@ pub(crate) fn encode_commitment(tx: &CommitmentTransaction) -> RowResult<Vec<u8>
         ),
         CommitmentTransaction::V2(wrapper) => (
             2,
-            wrapper.tx.id,
             wrapper.tx.anchor,
             wrapper.tx.signer,
             wrapper.tx.chain_id,
@@ -41,22 +39,17 @@ pub(crate) fn encode_commitment(tx: &CommitmentTransaction) -> RowResult<Vec<u8>
             Kind::V2(wrapper.tx.commitment_type),
         ),
     };
-    let _ = id_ignored;
     let mut payload = Vec::new();
     let mut flags = FlagBuf::default();
     write_hash(&mut payload, &anchor);
     write_addr(&mut payload, &signer);
-    write_kind(&mut payload, kind)?;
+    write_kind(&mut payload, kind);
     write_u64(&mut payload, &mut flags, chain_id);
     write_u64(&mut payload, &mut flags, fee);
     write_word(&mut payload, &mut flags, &value);
-    write_sig(&mut payload, &signature)?;
+    write_sig(&mut payload, &signature);
 
-    let mut out = Vec::with_capacity(1 + 2 + payload.len());
-    out.push(selector_byte(version));
-    flags.append_to(&mut out, 2);
-    out.extend(payload);
-    Ok(out)
+    pack_with_selector(version, flags, 2, payload)
 }
 
 pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
@@ -75,43 +68,47 @@ pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
     };
     let anchor = reader.hash()?;
     let signer = reader.addr()?;
-    let canonical = selector.layout.is_new();
-    let tx = match selector.version {
-        1 => {
-            let commitment_type = read_kind_v1(&mut reader)?;
-            CommitmentTransaction::V1(CommitmentV1WithMetadata {
-                tx: CommitmentTransactionV1 {
-                    id: stored_id.unwrap_or_else(H256::zero),
-                    anchor,
-                    signer,
-                    commitment_type,
-                    chain_id: reader.u64_len(chain_len, canonical)?,
-                    fee: reader.u64_len(fee_len, canonical)?,
-                    value: reader.word(value_len, selector.layout)?,
-                    signature: reader.sig()?,
-                },
-                metadata: CommitmentTransactionMetadata::new(),
-            })
-        }
-        2 => {
-            let commitment_type = read_kind_v2(&mut reader)?;
-            CommitmentTransaction::V2(CommitmentV2WithMetadata {
-                tx: CommitmentTransactionV2 {
-                    id: stored_id.unwrap_or_else(H256::zero),
-                    anchor,
-                    signer,
-                    commitment_type,
-                    chain_id: reader.u64_len(chain_len, canonical)?,
-                    fee: reader.u64_len(fee_len, canonical)?,
-                    value: reader.word(value_len, selector.layout)?,
-                    signature: reader.sig()?,
-                },
-                metadata: CommitmentTransactionMetadata::new(),
-            })
-        }
+    let kind = match selector.version {
+        1 => Kind::V1(read_kind_v1(&mut reader)?),
+        2 => Kind::V2(read_kind_v2(&mut reader)?),
         _ => return err("bad selector"),
     };
+    let canonical = selector.layout.is_new();
+    let id = stored_id.unwrap_or_else(H256::zero);
+    let chain_id = reader.u64_len(chain_len, canonical)?;
+    let fee = reader.u64_len(fee_len, canonical)?;
+    let value = reader.word(value_len, selector.layout)?;
+    let signature = reader.sig()?;
     reader.finish()?;
+
+    let tx = match kind {
+        Kind::V1(commitment_type) => CommitmentTransaction::V1(CommitmentV1WithMetadata {
+            tx: CommitmentTransactionV1 {
+                id,
+                anchor,
+                signer,
+                commitment_type,
+                chain_id,
+                fee,
+                value,
+                signature,
+            },
+            metadata: CommitmentTransactionMetadata::new(),
+        }),
+        Kind::V2(commitment_type) => CommitmentTransaction::V2(CommitmentV2WithMetadata {
+            tx: CommitmentTransactionV2 {
+                id,
+                anchor,
+                signer,
+                commitment_type,
+                chain_id,
+                fee,
+                value,
+                signature,
+            },
+            metadata: CommitmentTransactionMetadata::new(),
+        }),
+    };
     Ok(DecodedCommitment { tx, stored_id })
 }
 
@@ -134,7 +131,7 @@ enum Kind {
     V2(CommitmentTypeV2),
 }
 
-fn write_kind(buf: &mut Vec<u8>, kind: Kind) -> RowResult<()> {
+fn write_kind(buf: &mut Vec<u8>, kind: Kind) {
     match kind {
         Kind::V1(CommitmentTypeV1::Stake) | Kind::V2(CommitmentTypeV2::Stake) => buf.push(1),
         Kind::V1(CommitmentTypeV1::Pledge {
@@ -164,7 +161,6 @@ fn write_kind(buf: &mut Vec<u8>, kind: Kind) -> RowResult<()> {
             write_addr(buf, &new_reward_address);
         }
     }
-    Ok(())
 }
 
 fn read_kind_v1(reader: &mut Reader<'_>) -> RowResult<CommitmentTypeV1> {

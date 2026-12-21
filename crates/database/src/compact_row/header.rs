@@ -2,8 +2,8 @@
 
 use super::error::{RowResult, err};
 use super::io::{
-    FlagBuf, Layout, Reader, read_selector, selector_byte, take_len, write_addr, write_hash,
-    write_price, write_sig, write_u64, write_u128, write_word,
+    FlagBuf, Layout, Reader, pack_with_selector, read_selector, take_len, write_addr, write_hash,
+    write_hashes, write_price, write_sig, write_u64, write_u128, write_word,
 };
 use super::ledger::{
     decode_data_ledgers, decode_system_ledgers, encode_data_ledgers, encode_system_ledgers,
@@ -17,14 +17,14 @@ pub(crate) struct DecodedBlock {
     pub(crate) stored_hash: Option<H256>,
 }
 
-pub(crate) fn encode_block(header: &IrysBlockHeader) -> RowResult<Vec<u8>> {
+pub(crate) fn encode_block(header: &IrysBlockHeader) -> Vec<u8> {
     let (version, body) = match header {
         IrysBlockHeader::V1(body) => (1_u8, body),
         IrysBlockHeader::V2(body) => (2, body),
     };
     let mut payload = Vec::new();
     let mut flags = FlagBuf::default();
-    write_sig(&mut payload, &body.signature)?;
+    write_sig(&mut payload, &body.signature);
     write_u64(&mut payload, &mut flags, body.height);
     write_word(&mut payload, &mut flags, &body.diff);
     write_word(&mut payload, &mut flags, &body.cumulative_diff);
@@ -45,18 +45,14 @@ pub(crate) fn encode_block(header: &IrysBlockHeader) -> RowResult<Vec<u8>> {
     write_addr(&mut payload, &body.miner_address);
     write_u128(&mut payload, &mut flags, body.timestamp.as_millis());
     payload.extend(encode_system_ledgers(&body.system_ledgers));
-    payload.extend(encode_data_ledgers(&body.data_ledgers)?);
+    payload.extend(encode_data_ledgers(&body.data_ledgers));
     payload.extend_from_slice(body.evm_block_hash.as_slice());
     payload.extend(encode_vdf(&body.vdf_limiter_info));
     write_price(&mut payload, &body.oracle_irys_price);
     write_price(&mut payload, &body.ema_irys_price);
     write_word(&mut payload, &mut flags, &body.treasury);
 
-    let mut out = Vec::with_capacity(1 + 6 + payload.len());
-    out.push(selector_byte(version));
-    flags.append_to(&mut out, 6);
-    out.extend(payload);
-    Ok(out)
+    pack_with_selector(version, flags, 6, payload)
 }
 
 pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<DecodedBlock> {
@@ -225,8 +221,8 @@ fn encode_vdf(vdf: &VDFLimiterInfo) -> Vec<u8> {
     write_hash(&mut payload, &vdf.seed);
     write_hash(&mut payload, &vdf.next_seed);
     write_hash(&mut payload, &vdf.prev_output);
-    write_hash_list(&mut payload, &vdf.last_step_checkpoints);
-    write_hash_list(&mut payload, &vdf.steps);
+    write_hashes(&mut payload, &vdf.last_step_checkpoints.0);
+    write_hashes(&mut payload, &vdf.steps.0);
     super::io::write_opt_u64(&mut payload, &mut flags, vdf.vdf_difficulty);
     super::io::write_opt_u64(&mut payload, &mut flags, vdf.next_vdf_difficulty);
     super::io::pack(flags, 1, payload)
@@ -250,8 +246,4 @@ fn decode_vdf(reader: &mut Reader<'_>, layout: Layout) -> RowResult<VDFLimiterIn
         vdf_difficulty: reader.opt_u64(difficulty_present, canonical)?,
         next_vdf_difficulty: reader.opt_u64(next_present, canonical)?,
     })
-}
-
-fn write_hash_list(buf: &mut Vec<u8>, list: &H256List) {
-    super::io::write_hashes(buf, &list.0);
 }

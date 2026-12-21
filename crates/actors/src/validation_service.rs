@@ -417,10 +417,6 @@ pub(crate) struct ValidationServiceInner {
     /// Reth node adapter for RPC calls.
     #[cfg(not(test))]
     pub(crate) reth_node_adapter: IrysRethNodeAdapter,
-    /// Entries into the production capacity closure. Each fixture has its own
-    /// service, so the count does not cross tests.
-    #[cfg(test)]
-    pub(crate) capacity_job_starts: Arc<std::sync::atomic::AtomicUsize>,
     /// Database provider for transaction lookups
     pub(crate) db: DatabaseProvider,
     /// Block tree read guard to get access to the canonical chain
@@ -444,10 +440,6 @@ pub(crate) struct ValidationServiceInner {
     /// The node's block reward curve, shared with block production and
     /// prevalidation.
     pub(crate) reward_curve: Arc<HalvingCurve>,
-    /// Shared bound for version 2 capacity entropy jobs. Trusted sync starts
-    /// one job per completed VDF stage and does not wait for the previous job.
-    /// The permit stays inside the job, so a cancel does not free it early.
-    pub(crate) v2_capacity_permits: Arc<tokio::sync::Semaphore>,
     /// Bounded hash-keyed cache of fork-local VDF recall windows so consecutive
     /// blocks on any branch extend their parent's prefix in O(1) without MDBX.
     pub(crate) recall_window_cache: Arc<RecallWindowCache>,
@@ -531,17 +523,12 @@ impl ValidationService {
                         reth_node_adapter: Some(reth_node_adapter),
                         #[cfg(not(test))]
                         reth_node_adapter,
-                        #[cfg(test)]
-                        capacity_job_starts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                         db,
                         execution_payload_provider,
                         storage_modules_guard,
                         validation_enabled: validation_enabled_clone,
                         chain_sync_state,
                         reward_curve,
-                        v2_capacity_permits: Arc::new(tokio::sync::Semaphore::new(
-                            std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
-                        )),
                         recall_window_cache: Arc::new(RecallWindowCache::new()),
                         ingress_signer_cache: Mutex::new(VecDeque::new()),
                     }),

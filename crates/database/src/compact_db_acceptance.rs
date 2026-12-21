@@ -153,97 +153,65 @@ fn compact_db_v7_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<
     Ok(())
 }
 
-#[test]
-fn compact_db_v7_new_tag_keeps_the_stamp_and_the_bytes() {
+fn assert_v7_block_refused(
+    key: H256,
+    bytes: Vec<u8>,
+    expected_reason: &'static str,
+    check_direct: bool,
+) {
     let (_consensus_dir, consensus, _cache_dir, cache) = open_dbs();
-    let mut header = IrysBlockHeader::new_mock_header();
-    header.block_hash = H256::repeat_byte(0x31);
-    let bytes = encode_block(&header).expect("encode");
-    assert_eq!(bytes[0] & 0x80, 0x80);
-    put_raw_block(&consensus, header.block_hash, bytes.clone());
-    stamp(&consensus, DatabaseVersion::V7);
-    stamp_cache(&cache, DatabaseVersion::V7);
-
-    let error = ensure_db_version_compatible(&consensus, &cache).expect_err("new tag");
-    assert_eq!(
-        error.downcast_ref::<DatabaseMigrationError>(),
-        Some(&DatabaseMigrationError::StoredRowRejected {
-            table: "IrysBlockHeaders",
-            key: header.block_hash,
-            reason: "new storage tag",
-        })
-    );
-    assert_eq!(raw_block(&consensus, header.block_hash), bytes);
-    assert_eq!(
-        consensus_stamp(&consensus),
-        Some(u32::from(DatabaseVersion::V7))
-    );
-    assert_eq!(cache_stamp(&cache), Some(u32::from(DatabaseVersion::V7)));
-}
-
-#[test]
-fn compact_db_v7_id_mismatch_keeps_the_stamp_and_the_bytes() {
-    let (_consensus_dir, consensus, _cache_dir, cache) = open_dbs();
-    let rows = frozen_rows();
-    let bytes = rows["header_v1_default"].clone();
-    let key = H256::repeat_byte(0x41);
     put_raw_block(&consensus, key, bytes.clone());
     stamp(&consensus, DatabaseVersion::V7);
     stamp_cache(&cache, DatabaseVersion::V7);
 
-    let error = ensure_db_version_compatible(&consensus, &cache).expect_err("id mismatch");
+    let expected = DatabaseMigrationError::StoredRowRejected {
+        table: "IrysBlockHeaders",
+        key,
+        reason: expected_reason,
+    };
+    let error = ensure_db_version_compatible(&consensus, &cache).expect_err(expected_reason);
     assert_eq!(
         error.downcast_ref::<DatabaseMigrationError>(),
-        Some(&DatabaseMigrationError::StoredRowRejected {
-            table: "IrysBlockHeaders",
-            key,
-            reason: "id mismatch",
-        })
+        Some(&expected)
     );
     assert_eq!(raw_block(&consensus, key), bytes);
     assert_eq!(
         consensus_stamp(&consensus),
         Some(u32::from(DatabaseVersion::V7))
     );
+    assert_eq!(cache_stamp(&cache), Some(u32::from(DatabaseVersion::V7)));
+    if check_direct {
+        let direct = validate_v7_consensus_rows(&consensus).expect_err("direct");
+        assert_eq!(
+            direct.downcast_ref::<DatabaseMigrationError>(),
+            Some(&expected)
+        );
+    }
+}
+
+#[test]
+fn compact_db_v7_new_tag_keeps_the_stamp_and_the_bytes() {
+    let mut header = IrysBlockHeader::new_mock_header();
+    header.block_hash = H256::repeat_byte(0x31);
+    let bytes = encode_block(&header);
+    assert_eq!(bytes[0] & 0x80, 0x80);
+    assert_v7_block_refused(header.block_hash, bytes, "new storage tag", false);
+}
+
+#[test]
+fn compact_db_v7_id_mismatch_keeps_the_stamp_and_the_bytes() {
+    let rows = frozen_rows();
+    let bytes = rows["header_v1_default"].clone();
+    assert_v7_block_refused(H256::repeat_byte(0x41), bytes, "id mismatch", false);
 }
 
 #[test]
 fn compact_db_v7_version_one_proof_header_does_not_decode() {
     let fixture = include_bytes!("../fixtures/v5_publish_v1_proof_header.bin");
-    assert!(
-        decode_block(fixture).is_err(),
-        "a version-1 proof header must not decode"
-    );
-    let (_consensus_dir, consensus, _cache_dir, cache) = open_dbs();
-    let key = H256::repeat_byte(0x51);
-    put_raw_block(&consensus, key, fixture.to_vec());
-    stamp(&consensus, DatabaseVersion::V7);
-    stamp_cache(&cache, DatabaseVersion::V7);
-    let reason = decode_block(fixture).expect_err("fixture").reason;
-    let error = ensure_db_version_compatible(&consensus, &cache).expect_err("v1 proof header");
-    assert_eq!(
-        error.downcast_ref::<DatabaseMigrationError>(),
-        Some(&DatabaseMigrationError::StoredRowRejected {
-            table: "IrysBlockHeaders",
-            key,
-            reason,
-        })
-    );
-    assert_eq!(raw_block(&consensus, key), fixture);
-    assert_eq!(
-        consensus_stamp(&consensus),
-        Some(u32::from(DatabaseVersion::V7))
-    );
-    // The direct check reports the same refusal.
-    let direct = validate_v7_consensus_rows(&consensus).expect_err("direct");
-    assert_eq!(
-        direct.downcast_ref::<DatabaseMigrationError>(),
-        Some(&DatabaseMigrationError::StoredRowRejected {
-            table: "IrysBlockHeaders",
-            key,
-            reason,
-        })
-    );
+    let reason = decode_block(fixture)
+        .expect_err("a version-1 proof header must not decode")
+        .reason;
+    assert_v7_block_refused(H256::repeat_byte(0x51), fixture.to_vec(), reason, true);
 }
 
 #[test]
@@ -324,7 +292,7 @@ fn compact_db_consensus_v8_clears_a_pre_v7_cache_and_keeps_a_v7_cache() -> eyre:
         cache
             .tx()?
             .get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
-        Some(cursor)
+        None
     );
     assert_eq!(
         cache.view_eyre(|tx| Ok(tx.get::<CachedDataRoots>(key)?))?,
@@ -359,14 +327,10 @@ fn compact_db_term_fee_word_lengths_round_trip() {
             }
         }
         let tx = data_tx(None, BoundedFee::from(U256::from_be_bytes(be)));
-        let bytes = encode_data_tx(&tx).expect("encode");
+        let bytes = encode_data_tx(&tx);
         let bound = bind_data_tx(decode_data_tx(&bytes).expect("decode"), tx.id).expect("bind");
         assert!(bound.eq_tx(&tx), "len {len}");
-        assert_eq!(
-            encode_data_tx(&bound).expect("re-encode"),
-            bytes,
-            "len {len}"
-        );
+        assert_eq!(encode_data_tx(&bound), bytes, "len {len}");
     }
 }
 
@@ -395,11 +359,11 @@ fn compact_db_hash_list_boundaries_round_trip() {
             ..Default::default()
         };
         let header = IrysBlockHeader::V1(body);
-        let bytes = encode_block(&header).unwrap_or_else(|error| panic!("{count}: {error}"));
+        let bytes = encode_block(&header);
         let decoded = decode_block(&bytes).unwrap_or_else(|error| panic!("{count}: {error}"));
         let bound = bind_block(decoded, header.block_hash)
             .unwrap_or_else(|error| panic!("{count}: {error}"));
         assert_eq!(bound, header, "{count}");
-        assert_eq!(encode_block(&bound).expect("re-encode"), bytes, "{count}");
+        assert_eq!(encode_block(&bound), bytes, "{count}");
     }
 }

@@ -3051,7 +3051,7 @@ fn init_reth_db(
 fn init_irys_db(node_config: &NodeConfig) -> Result<DatabaseProvider, eyre::Error> {
     // Existing stores are checked before either environment is created.
     // A missing database file must not become a directory.
-    irys_database::migration::preflight_existing_store_pair(
+    let preflight = irys_database::migration::preflight_existing_store_pair(
         &node_config.irys_consensus_data_dir(),
         &node_config.irys_cache_data_dir(),
         irys_database::consensus_db_args(&node_config.database)?,
@@ -3071,7 +3071,7 @@ fn init_irys_db(node_config: &NodeConfig) -> Result<DatabaseProvider, eyre::Erro
         // Cache env: `cache_sync_mode` plus the same geometry cap.
         irys_database::cache_db_args(&node_config.database)?,
     )?;
-    irys_database::migration::ensure_db_version_compatible(&consensus, &cache)?;
+    preflight.ensure_db_version_compatible(&consensus, &cache)?;
     let db = DatabaseProvider::new(Arc::new(consensus), Arc::new(cache));
     debug!("Irys DB initialized (consensus + cache)");
     Ok(db)
@@ -3472,38 +3472,13 @@ mod tests {
 
     #[test]
     fn bad_v7_cache_without_consensus_does_not_create_the_consensus_dir() {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
-        use irys_database::reth_db::transaction::DbTxMut as _;
-        use irys_database::tables::{CacheTables, CachedDataRoots};
-        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
         use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{DataCommitment, DatabaseVersion, H256};
 
         let dir = TempDirBuilder::new().build();
-        let mut config = NodeConfig::testing();
-        config.base_directory = dir.path().to_path_buf();
+        let config = testing_config(dir.path());
         let consensus_dir = config.irys_consensus_data_dir();
-        let cache_dir = config.irys_cache_data_dir();
         assert!(!consensus_dir.exists());
-        let cache = open_or_create_db(
-            &cache_dir,
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open cache");
-        cache
-            .update_eyre(|tx| {
-                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
-                tx.put::<RawTable<CachedDataRoots>>(
-                    RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
-                    RawValue::from_vec(vec![0, 0x80]),
-                )?;
-                Ok(())
-            })
-            .expect("seed a tagged V7 cache row");
-        drop(cache);
+        seed_bad_v7_cache(&config.irys_cache_data_dir());
 
         let err = super::init_irys_db(&config).expect_err("a bad V7 cache must be refused");
         assert!(err.to_string().contains("CachedDataRoots"), "{err}");
@@ -3524,20 +3499,6 @@ mod tests {
             .expect("testing consensus args")
             .with_log_level(None)
             .with_exclusive(Some(false))
-    }
-
-    fn open_error_code(err: &irys_database::reth_db::DatabaseError) -> Option<i32> {
-        match err {
-            irys_database::reth_db::DatabaseError::Open(info)
-            | irys_database::reth_db::DatabaseError::InitTx(info)
-            | irys_database::reth_db::DatabaseError::Read(info) => Some(info.code),
-            _ => None,
-        }
-    }
-
-    fn is_wanna_recovery(err: &irys_database::reth_db::DatabaseError) -> bool {
-        open_error_code(err)
-            == Some(irys_database::reth_db::mdbx::Error::WannaRecovery.to_err_code())
     }
 
     /// The child commits with `UtterlyNoSync` and exits without closing the
@@ -3618,18 +3579,47 @@ mod tests {
         )
         .expect_err("read-only open of an unsynced env");
         assert!(
-            is_wanna_recovery(&err),
+            irys_database::migration::is_wanna_recovery(&err),
             "expected MDBX recovery, got {err:?}"
         );
     }
 
+    fn seed_bad_v7_cache(path: &std::path::Path) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheTables, CachedDataRoots};
+        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
+        use irys_types::{DataCommitment, DatabaseVersion, H256};
+
+        let cache = open_or_create_db(
+            path,
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                tx.put::<RawTable<CachedDataRoots>>(
+                    RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
+                    RawValue::from_vec(vec![0, 0x80]),
+                )?;
+                Ok(())
+            })
+            .expect("seed a tagged V7 cache row");
+    }
+
     #[test]
-    fn existing_v8_pair_scans_consensus_twice() {
+    fn existing_v8_pair_opens_without_scanning_consensus() {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::open_or_create_db;
-        use irys_database::tables::{CacheTables, ConsensusTables};
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheTables, ConsensusTables, IrysBlockHeaders};
         use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::DatabaseVersion;
+        use irys_types::{DatabaseVersion, H256};
 
         let dir = TempDirBuilder::new().build();
         let config = testing_config(dir.path());
@@ -3648,6 +3638,12 @@ mod tests {
         consensus
             .update_eyre(|tx| {
                 irys_database::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                // A corrupt row would fail a full-table scan; an already-V8 DB
+                // opens in O(1) without scanning tables.
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(H256::repeat_byte(0xAA)),
+                    RawValue::from_vec(vec![0xFF, 0x00]),
+                )?;
                 Ok(())
             })
             .expect("stamp consensus V8");
@@ -3657,12 +3653,11 @@ mod tests {
                 Ok(())
             })
             .expect("stamp cache V8");
-        irys_database::migration::reset_full_consensus_scans(&consensus);
         drop(cache);
         drop(consensus);
 
-        let db = super::init_irys_db(&config).expect("open an existing V8 pair");
-        assert_eq!(irys_database::migration::full_consensus_scans(&db), 2);
+        let db = super::init_irys_db(&config).expect("open an existing V8 pair in O(1)");
+        assert_current_pair(&db);
     }
 
     #[test]
@@ -3671,56 +3666,20 @@ mod tests {
 
         let dir = TempDirBuilder::new().build();
         let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
-        let env = irys_database::reth_db::DatabaseEnv::open(
-            &consensus_dir,
-            irys_database::reth_db::DatabaseEnvKind::RW,
-            consensus_open_args(),
-        )
-        .expect("create an env with no named tables");
-        drop(env);
+        create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
 
         super::init_irys_db(&config).expect("an empty store with no named tables must open");
     }
 
     #[test]
     fn rows_without_a_metadata_table_are_refused_through_init() {
-        use irys_database::reth_db::Database as _;
         use irys_testing_utils::utils::TempDirBuilder;
 
         let dir = TempDirBuilder::new().build();
         let config = testing_config(dir.path());
         let consensus_dir = config.irys_consensus_data_dir();
         let cache_dir = config.irys_cache_data_dir();
-        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
-        let env = irys_database::reth_db::DatabaseEnv::open(
-            &consensus_dir,
-            irys_database::reth_db::DatabaseEnvKind::RW,
-            consensus_open_args(),
-        )
-        .expect("create an env with no named tables");
-        env.update(|tx| {
-            let db = tx
-                .inner()
-                .create_db(
-                    Some("IrysBlockHeaders"),
-                    irys_database::reth_db::mdbx::DatabaseFlags::empty(),
-                )
-                .map_err(|err| eyre::eyre!("create table: {err}"))?;
-            tx.inner()
-                .put(
-                    db.dbi(),
-                    b"k",
-                    b"v",
-                    irys_database::reth_db::mdbx::WriteFlags::empty(),
-                )
-                .map_err(|err| eyre::eyre!("put row: {err}"))?;
-            Ok::<(), eyre::Report>(())
-        })
-        .expect("write txn")
-        .expect("seed one block-header row");
-        drop(env);
+        write_raw_row(&consensus_dir, "IrysBlockHeaders", consensus_open_args());
 
         let err = super::init_irys_db(&config)
             .expect_err("a named table with a row and no metadata table must be refused");
@@ -3811,10 +3770,7 @@ mod tests {
         };
         match read {
             Ok(Ok(_)) => false,
-            Ok(Err(err)) | Err(err) => {
-                open_error_code(&err)
-                    == Some(irys_database::reth_db::mdbx::Error::NotFound.to_err_code())
-            }
+            Ok(Err(err)) | Err(err) => irys_database::migration::is_missing_named_table(&err),
         }
     }
 
@@ -3854,36 +3810,23 @@ mod tests {
         assert_eq!(cache, Some(u32::from(DatabaseVersion::CURRENT)));
     }
 
-    /// An empty consensus file has no `Metadata` table. A V7 cache must not
+    /// An empty consensus file has no `Metadata` table. A V7 or V8 cache must not
     /// make that missing table a hard error.
-    #[test]
-    fn empty_consensus_with_v7_cache_opens_through_init() {
+    #[rstest::rstest]
+    #[case::v7(irys_types::DatabaseVersion::V7)]
+    #[case::v8(irys_types::DatabaseVersion::CURRENT)]
+    fn empty_consensus_with_stamped_cache_opens_through_init(
+        #[case] cache_version: irys_types::DatabaseVersion,
+    ) {
         use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::DatabaseVersion;
 
         let dir = TempDirBuilder::new().build();
         let config = testing_config(dir.path());
         create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
-        stamp_opened_cache(&config.irys_cache_data_dir(), DatabaseVersion::V7);
+        stamp_opened_cache(&config.irys_cache_data_dir(), cache_version);
 
         let db = super::init_irys_db(&config)
-            .expect("an empty consensus store paired with a V7 cache must open");
-        assert_current_pair(&db);
-    }
-
-    /// Same pair as the V7 case, with a cache that is already at the current stamp.
-    #[test]
-    fn empty_consensus_with_v8_cache_opens_through_init() {
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::DatabaseVersion;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
-        stamp_opened_cache(&config.irys_cache_data_dir(), DatabaseVersion::CURRENT);
-
-        let db = super::init_irys_db(&config)
-            .expect("an empty consensus store paired with a V8 cache must open");
+            .expect("an empty consensus store paired with a stamped cache must open");
         assert_current_pair(&db);
     }
 
@@ -4075,14 +4018,12 @@ mod tests {
             irys_database::cache_db_args(&config.database).expect("cache args"),
         )
         .expect_err("a no-retry open of an unsynced store must fail");
-        let code = err.chain().find_map(|cause| {
-            cause
-                .downcast_ref::<irys_database::reth_db::DatabaseError>()
-                .and_then(open_error_code)
-        });
-        assert_eq!(
-            code,
-            Some(irys_database::reth_db::mdbx::Error::WannaRecovery.to_err_code()),
+        assert!(
+            err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<irys_database::reth_db::DatabaseError>()
+                    .is_some_and(irys_database::migration::is_wanna_recovery)
+            }),
             "{err:?}"
         );
         assert!(
@@ -4133,14 +4074,7 @@ mod tests {
 
     #[test]
     fn readable_bad_cache_is_refused_before_consensus_recovery() {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
-        use irys_database::reth_db::transaction::DbTxMut as _;
-        use irys_database::tables::{CacheTables, CachedDataRoots};
-        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
         use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{DataCommitment, DatabaseVersion, H256};
 
         if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
             leave_unsynced_consensus(&path);
@@ -4155,24 +4089,7 @@ mod tests {
             "chain::tests::readable_bad_cache_is_refused_before_consensus_recovery",
         );
         assert_consensus_wants_recovery(&consensus_dir);
-
-        let cache = open_or_create_db(
-            config.irys_cache_data_dir(),
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open cache");
-        cache
-            .update_eyre(|tx| {
-                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
-                tx.put::<RawTable<CachedDataRoots>>(
-                    RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
-                    RawValue::from_vec(vec![0, 0x80]),
-                )?;
-                Ok(())
-            })
-            .expect("seed a tagged V7 cache row");
-        drop(cache);
+        seed_bad_v7_cache(&config.irys_cache_data_dir());
 
         let err = super::init_irys_db(&config).expect_err("a bad V7 cache must be refused");
         assert!(err.to_string().contains("CachedDataRoots"), "{err}");
@@ -4434,13 +4351,9 @@ mod tests {
             BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader, NodeMode,
             PeerAddress, RethPeerInfo,
         };
-        use std::io::{ErrorKind, Read as _, Write as _};
-        use std::net::TcpListener;
         use std::panic::AssertUnwindSafe;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc::{self, TryRecvError};
-        use std::time::Duration;
 
         #[derive(Clone, Copy, Debug)]
         enum HeaderFault {
@@ -4532,105 +4445,64 @@ mod tests {
             }
         }
 
-        const REQUEST_LINE_LIMIT: usize = 8192;
-
-        /// Stops the accept loop when dropped.
-        struct ServeGuard(Option<mpsc::Sender<()>>);
-
-        impl Drop for ServeGuard {
-            fn drop(&mut self) {
-                if let Some(shutdown) = self.0.take() {
-                    let _ = shutdown.send(());
-                }
-            }
-        }
-
-        /// Read until the request line ends, the size bound, EOF, or the 2 s
-        /// read timeout. `partial_reads` counts reads that have not reached
-        /// the terminator yet.
-        fn read_request(stream: &mut std::net::TcpStream, partial_reads: &AtomicUsize) -> String {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = Vec::new();
-            let mut tmp = [0_u8; 512];
-            while buf.len() < REQUEST_LINE_LIMIT && !buf.windows(2).any(|window| window == b"\r\n")
-            {
-                match stream.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let room = REQUEST_LINE_LIMIT - buf.len();
-                        buf.extend_from_slice(&tmp[..n.min(room)]);
-                        if !buf.windows(2).any(|window| window == b"\r\n") {
-                            partial_reads.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        }
-
         /// Serves the block index and the header. A transaction route returns
-        /// 404 and counts the request. The listener stops when the guard drops.
-        /// `split_body` writes the headers and then the body. The body is larger
-        /// than one 4,096-byte read and smaller than the 8,192-byte limit, so
-        /// that one read cannot include the end marker. The genesis tests
-        /// leave the split off.
+        /// 404 and counts the request.
         fn serve(
             index_json: String,
             block_json: String,
             tx_requests: Arc<AtomicUsize>,
-            split_body: bool,
-        ) -> (std::net::SocketAddr, ServeGuard, Arc<AtomicUsize>) {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind the mock peer");
-            listener.set_nonblocking(true).expect("nonblocking accept");
-            let addr = listener.local_addr().expect("mock peer address");
-            let (shutdown_tx, shutdown_rx) = mpsc::channel();
-            let partial_reads = Arc::new(AtomicUsize::new(0));
-            let partial = Arc::clone(&partial_reads);
-            std::thread::spawn(move || {
-                loop {
-                    match shutdown_rx.try_recv() {
-                        Ok(()) | Err(TryRecvError::Disconnected) => break,
-                        Err(TryRecvError::Empty) => {}
-                    }
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let request = read_request(&mut stream, &partial);
-                            let line = request.lines().next().unwrap_or("");
-                            let (status, body) = if line.contains("/v1/tx/") {
-                                tx_requests.fetch_add(1, Ordering::SeqCst);
-                                ("404 Not Found", String::new())
-                            } else if line.contains("block-index") {
-                                ("200 OK", index_json.clone())
-                            } else if line.contains("/v1/block/") {
-                                ("200 OK", block_json.clone())
-                            } else {
-                                ("404 Not Found", String::new())
-                            };
-                            let headers = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            if split_body {
-                                let _ = stream.set_nodelay(true);
-                                let _ = stream.write_all(headers.as_bytes());
-                                let _ = stream.flush();
-                                let _ = stream.write_all(body.as_bytes());
-                                let _ = stream.flush();
-                            } else {
-                                let _ = stream.write_all(headers.as_bytes());
-                                let _ = stream.write_all(body.as_bytes());
+        ) -> (std::net::SocketAddr, actix_web::dev::ServerHandle) {
+            use actix_web::{App, HttpResponse, HttpServer, web};
+
+            let server = HttpServer::new(move || {
+                let index_json = index_json.clone();
+                let block_json = block_json.clone();
+                let tx_requests = Arc::clone(&tx_requests);
+                App::new()
+                    .route(
+                        "/v1/block-index",
+                        web::get().to(move || {
+                            let body = index_json.clone();
+                            async move {
+                                HttpResponse::Ok()
+                                    .content_type("application/json")
+                                    .body(body)
                             }
-                        }
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            (addr, ServeGuard(Some(shutdown_tx)), partial_reads)
+                        }),
+                    )
+                    .route(
+                        "/v1/block/{tail:.*}",
+                        web::get().to(move || {
+                            let body = block_json.clone();
+                            async move {
+                                HttpResponse::Ok()
+                                    .content_type("application/json")
+                                    .body(body)
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/tx/{tail:.*}",
+                        web::get().to(move || {
+                            let tx_requests = Arc::clone(&tx_requests);
+                            async move {
+                                tx_requests.fetch_add(1, Ordering::SeqCst);
+                                HttpResponse::NotFound().finish()
+                            }
+                        }),
+                    )
+                    .default_service(web::to(|| async { HttpResponse::NotFound().finish() }))
+            })
+            .workers(1)
+            .disable_signals()
+            .bind(("127.0.0.1", 0))
+            .expect("bind the mock peer");
+
+            let addr = server.addrs()[0];
+            let server = server.run();
+            let handle = server.handle();
+            tokio::spawn(server);
+            (addr, handle)
         }
 
         #[rstest::rstest]
@@ -4651,8 +4523,7 @@ mod tests {
             })
             .expect("block json");
             let tx_requests = Arc::new(AtomicUsize::new(0));
-            let (peer, _guard, _partial_reads) =
-                serve(index_json, block_json, Arc::clone(&tx_requests), false);
+            let (peer, server_handle) = serve(index_json, block_json, Arc::clone(&tx_requests));
 
             let dir = TempDirBuilder::new().build();
             let mut node_config = NodeConfig::testing();
@@ -4673,6 +4544,7 @@ mod tests {
                 node.fetch_genesis_from_trusted_peer(pin),
             ))
             .await;
+            server_handle.stop(false).await;
             let text = panic_text(result.expect_err("a bad genesis header panics"));
             assert!(
                 text.contains(expected_panic(fault)),
@@ -4683,73 +4555,6 @@ mod tests {
                 tx_requests.load(Ordering::SeqCst),
                 0,
                 "a rejected header must not request its transactions"
-            );
-        }
-
-        /// A read that ends inside `/v1/block/` must wait for the rest of the
-        /// request line. Routing the first fragment returns 404. The response
-        /// body is larger than one 4,096-byte read and smaller than the
-        /// 8,192-byte limit. Its end marker is present only when the read
-        /// continues through the body.
-        #[test]
-        fn split_request_line_reaches_the_block_route() {
-            let marker = "END-OF-BODY";
-            let body_len = 5_000;
-            assert!(
-                body_len > 4_096 && body_len < REQUEST_LINE_LIMIT,
-                "the body must exceed one 4096-byte read and fit under 8192"
-            );
-            let mut body_bytes = vec![b'a'; body_len];
-            let marker_at = body_len - marker.len();
-            body_bytes[marker_at..].copy_from_slice(marker.as_bytes());
-            let body = String::from_utf8(body_bytes).expect("the marker body is ascii");
-            let (addr, _guard, partial_reads) =
-                serve(String::new(), body, Arc::new(AtomicUsize::new(0)), true);
-            let mut stream = std::net::TcpStream::connect(addr).expect("connect");
-            stream.set_nodelay(true).expect("nodelay");
-            stream.write_all(b"GET /v1/bl").expect("partial line");
-            let started = std::time::Instant::now();
-            while partial_reads.load(Ordering::SeqCst) == 0 {
-                assert!(
-                    started.elapsed() < Duration::from_secs(2),
-                    "the server did not observe the partial line"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            stream
-                .write_all(b"ock/abc HTTP/1.1\r\nHost: peer\r\n\r\n")
-                .expect("rest of the request line");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("read timeout");
-            let mut buf = Vec::new();
-            let mut tmp = [0_u8; 512];
-            while buf.len() < REQUEST_LINE_LIMIT {
-                match stream.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let room = REQUEST_LINE_LIMIT - buf.len();
-                        buf.extend_from_slice(&tmp[..n.min(room)]);
-                    }
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err)
-                        if err.kind() == ErrorKind::WouldBlock
-                            || err.kind() == ErrorKind::TimedOut =>
-                    {
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            let response = String::from_utf8_lossy(&buf);
-            assert!(
-                response.starts_with("HTTP/1.1 200"),
-                "a split request line still selects the block route, got {response}"
-            );
-            assert!(
-                response.ends_with(marker),
-                "the read must include the end marker, got {} bytes",
-                response.len()
             );
         }
     }

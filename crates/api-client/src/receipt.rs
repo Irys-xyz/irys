@@ -1398,21 +1398,7 @@ mod tests {
     }
 
     fn submit_header(height: u64, block_hash: H256, previous: H256, submit_total: u64) -> Vec<u8> {
-        let mut header = IrysBlockHeader::new_mock_header();
-        header.height = height;
-        header.block_hash = block_hash;
-        header.previous_block_hash = previous;
-        let submit = header
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("mock header has a Submit ledger");
-        submit.total_chunks = submit_total;
-        serde_json::to_vec(&CombinedBlockHeader {
-            irys: header,
-            execution: Default::default(),
-        })
-        .expect("header json")
+        versioned_submit_header(false, height, block_hash, previous, submit_total)
     }
 
     #[tokio::test]

@@ -2,8 +2,8 @@
 
 use super::error::{RowResult, err};
 use super::io::{
-    FlagBuf, Reader, read_selector, selector_byte, take_len, write_addr, write_fee, write_hash,
-    write_opt_fee, write_sig, write_u8, write_u32, write_u64,
+    FlagBuf, Reader, pack_with_selector, read_selector, take_len, write_addr, write_fee,
+    write_hash, write_opt_fee, write_sig, write_u8, write_u32, write_u64,
 };
 use irys_types::{
     DataRoot, DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
@@ -15,7 +15,7 @@ pub(crate) struct DecodedDataTx {
     pub(crate) stored_id: Option<H256>,
 }
 
-pub(crate) fn encode_data_tx(tx: &DataTransactionHeader) -> RowResult<Vec<u8>> {
+pub(crate) fn encode_data_tx(tx: &DataTransactionHeader) -> Vec<u8> {
     let DataTransactionHeader::V1(wrapper) = tx;
     let body = &wrapper.tx;
     let mut payload = Vec::new();
@@ -28,15 +28,11 @@ pub(crate) fn encode_data_tx(tx: &DataTransactionHeader) -> RowResult<Vec<u8>> {
     write_fee(&mut payload, &body.term_fee);
     write_u32(&mut payload, &mut flags, body.ledger_id);
     write_u64(&mut payload, &mut flags, body.chain_id);
-    write_sig(&mut payload, &body.signature)?;
+    write_sig(&mut payload, &body.signature);
     write_u8(&mut payload, &mut flags, body.metadata_format);
     write_opt_fee(&mut payload, &mut flags, body.perm_fee.as_ref());
 
-    let mut out = Vec::with_capacity(1 + 3 + payload.len());
-    out.push(selector_byte(1));
-    flags.append_to(&mut out, 3);
-    out.extend(payload);
-    Ok(out)
+    pack_with_selector(1, flags, 3, payload)
 }
 
 pub(crate) fn decode_data_tx(bytes: &[u8]) -> RowResult<DecodedDataTx> {

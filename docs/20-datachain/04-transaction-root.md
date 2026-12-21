@@ -213,28 +213,10 @@ Each path takes a geometry. The caller takes it from the consensus config of a
 chain that the caller trusts. The receipt has no geometry field. The node that
 served the receipt is not a source for the geometry.
 
-A version 1 block signature covers the RLP signing preimage of the header.
-That preimage contains `PoaData.chunk` and `chunk_hash`. The version 1 block
-hash is `keccak(signature)`. A receipt for a version 1 header needs the signed
-PoA chunk.
-
-[Version 2 block header commitment](05-header-commitment.md) defines the
-version 2 block hash and the version 2 signature. A receipt for a version 2
-header can use a header with `poa.chunk = None`. `chunk_hash` is
-`SHA-256(poa.chunk)`, and `solution_hash` also commits to the full chunk. A
-node must check the chunk against `chunk_hash` before it uses the chunk.
-
-Fission activates version 2 on each branch. The activation block E uses
-version 1. Each child of E and each later block uses version 2. Validation gets
-this state from the parent block's epoch snapshot. Block production uses the
-same state.
-
-With version 1, the block hash is the keccak hash of the signature. A node
-that deletes the PoA chunk can still rebuild that hash from the signature.
-The missing chunk prevents authenticating the signed fields, because the
-version 1 signature covers the chunk. With version 2, the header stays
-verifiable without the chunk. A chunk that is fetched again later is checked
-against `chunk_hash`.
+For header version activation, signing, and why a version 1 header requires
+its signed PoA chunk while a version 2 header stays verifiable with
+`poa.chunk = None`, see
+[Version 2 block header commitment](05-header-commitment.md).
 
 The receipt has these fields:
 
@@ -297,22 +279,12 @@ total. It adds `previous_total_chunks` to the range start. The result is the
 absolute ledger chunk offset.
 
 The header-opening verifier takes the transaction id the caller requested, the
-ledger the caller requested, the receipt, a `ReceiptHeaderOpening`, the
+ledger the caller requested, the receipt, a `ReceiptHeaderOpening` (defined in
+[Receipt header opening](05-header-commitment.md#receipt-header-opening)), the
 trusted block hash, the previous ledger total from the caller, and the
-configured geometry of the chain. The opening carries:
-
-- `ledger_position`: the index of this ledger in the header list, not the
-  ledger id.
-- `total_chunks`, `tx_root`, and `ledger_detail_hash` of that ledger.
-- `other_data_ledger_hashes`: the hashes of the other data ledgers, in list
-  order, with this ledger removed.
-- `chain`, `detail`, and `system_ledgers`.
-
-The ledger count is the number of other hashes plus one. That count cannot
-exceed the number of data ledgers the protocol defines. `ledger_position` must
-be inside that count. The byte layout of each hash is in
-[Version 2 block header commitment](05-header-commitment.md). The verifier does
-these steps:
+configured geometry of the chain. The ledger count (`other_data_ledger_hashes.len() + 1`)
+cannot exceed the protocol's data-ledger count, and `ledger_position` must be
+within that count. The verifier does these steps:
 
 0. Require `receipt.txId` to equal the requested transaction id. Require
    `receipt.ledgerId` to equal the requested ledger. These two checks come

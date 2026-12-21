@@ -2167,9 +2167,6 @@ pub async fn prevalidate_block(
         IrysBlockHeader::V2(block) => block.poa.tx_path.is_none() && block.poa.data_path.is_none(),
     };
     let poa_chunk: Option<&[u8]> = if v2_capacity {
-        if block.poa.chunk.is_some() {
-            return Err(PreValidationError::PoACapacityChunkPresent);
-        }
         None
     } else {
         let Some(chunk) = &block.poa.chunk else {
@@ -16008,7 +16005,7 @@ mod canonical_header_field_tests {
 
         let carried = PoaData {
             chunk: Some(Base64(entropy)),
-            ..poa
+            ..poa.clone()
         };
         let carried_error =
             v2_capacity_poa_is_valid(&carried, &snapshot, &consensus, &miner, 1, &link);
@@ -16018,6 +16015,23 @@ mod canonical_header_field_tests {
                 Err(PreValidationError::PoACapacityChunkPresent)
             ),
             "{carried_error:?}"
+        );
+
+        consensus.hardforks.echo = ConsensusConfig::testing().hardforks.echo;
+        let unowned_error = v2_capacity_poa_is_valid(
+            &poa,
+            &snapshot,
+            &consensus,
+            &IrysAddress::repeat_byte(0xEE),
+            1,
+            &link,
+        );
+        assert!(
+            matches!(
+                unowned_error,
+                Err(PreValidationError::PoAPartitionNotOwned { .. })
+            ),
+            "{unowned_error:?}"
         );
     }
 

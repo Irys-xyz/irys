@@ -9,14 +9,14 @@ use super::{
 use crate::db_cache::CachedDataRoot;
 use crate::legacy_row_fixtures::{
     cache_row, commitment_v1, commitment_v2, data_tx, frozen_rows, hash32, header_with_proofs,
+    legacy_block_cases, legacy_cache_cases, legacy_commitment_cases, legacy_data_tx_cases,
     one_block_proof, ordinary_body,
 };
 use irys_types::{
-    Base64, BoundedFee, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2,
-    DataTransactionHeader, H256, H256List, IngressProofsList, IrysAddress, IrysBlockHeader,
-    IrysBlockHeaderV1, PoaData, SystemTransactionLedger, U256,
+    BoundedFee, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2, DataTransactionHeader,
+    H256, H256List, IngressProofsList, IrysAddress, IrysBlockHeader, IrysBlockHeaderV1,
+    SystemTransactionLedger, U256,
 };
-use reth_codecs::Compact;
 use std::collections::HashMap;
 
 fn rows() -> HashMap<&'static str, Vec<u8>> {
@@ -45,32 +45,50 @@ fn assert_legacy_block(
     assert_eq!(wrong.expect_err(name).reason, "id mismatch");
 }
 
-fn assert_new_block(header: &IrysBlockHeader, legacy_len: usize) {
-    let bytes = encode_block(header).expect("encode");
-    assert_eq!(bytes[0] & 0x80, 0x80);
-    assert_eq!(bytes[0] & 0x7F, header.version_byte());
-    assert!(bytes.len() < legacy_len, "{} >= {legacy_len}", bytes.len());
-    let decoded = decode_block(&bytes).expect("decode new");
-    assert_eq!(decoded.stored_hash, None);
-    assert_eq!(decoded.header.block_hash, H256::zero());
-    let bound = bind_block(decode_block(&bytes).expect("decode"), header.block_hash).expect("bind");
-    assert_eq!(bound, *header);
-    let zero = bind_block(decode_block(&bytes).expect("decode"), H256::zero()).expect("zero key");
-    assert_eq!(zero.block_hash, H256::zero());
-    assert_eq!(encode_block(&bound).expect("re-encode"), bytes);
-}
-
-trait VersionByte {
-    fn version_byte(&self) -> u8;
-}
-
-impl VersionByte for IrysBlockHeader {
-    fn version_byte(&self) -> u8 {
-        match self {
-            Self::V1(_) => 1,
-            Self::V2(_) => 2,
-        }
+fn assert_new_keyed_row<T, D>(
+    value: &T,
+    expected_selector: u8,
+    legacy_len: Option<usize>,
+    encode: impl Fn(&T) -> Vec<u8>,
+    decode: impl Fn(&[u8]) -> super::error::RowResult<D>,
+    stored_key: impl Fn(&D) -> Option<H256>,
+    decoded_id: impl Fn(&D) -> H256,
+    bind: impl Fn(D, H256) -> super::error::RowResult<T>,
+    get_id: impl Fn(&T) -> H256,
+    assert_eq_val: impl Fn(&T, &T),
+) {
+    let bytes = encode(value);
+    assert_eq!(bytes[0], expected_selector);
+    if let Some(legacy_len) = legacy_len {
+        assert!(bytes.len() < legacy_len, "{} >= {legacy_len}", bytes.len());
     }
+    let decoded = decode(&bytes).expect("decode new");
+    assert_eq!(stored_key(&decoded), None);
+    assert_eq!(decoded_id(&decoded), H256::zero());
+    let bound = bind(decode(&bytes).expect("decode"), get_id(value)).expect("bind");
+    assert_eq_val(&bound, value);
+    let zero = bind(decode(&bytes).expect("decode"), H256::zero()).expect("zero key");
+    assert_eq!(get_id(&zero), H256::zero());
+    assert_eq!(encode(&bound), bytes);
+}
+
+fn assert_new_block(header: &IrysBlockHeader, legacy_len: usize) {
+    let selector = match header {
+        IrysBlockHeader::V1(_) => 0x81,
+        IrysBlockHeader::V2(_) => 0x82,
+    };
+    assert_new_keyed_row(
+        header,
+        selector,
+        Some(legacy_len),
+        encode_block,
+        decode_block,
+        |d| d.stored_hash,
+        |d| d.header.block_hash,
+        bind_block,
+        |h| h.block_hash,
+        |a, b| assert_eq!(a, b),
+    );
 }
 
 fn assert_tx_eq(left: &DataTransactionHeader, right: &DataTransactionHeader, name: &str) {
@@ -91,17 +109,19 @@ fn assert_legacy_tx(
     assert_tx_eq(&bound, &expected, name);
 }
 
-fn assert_new_tx(tx: &DataTransactionHeader) {
-    let bytes = encode_data_tx(tx).expect("encode");
-    assert_eq!(bytes[0], 0x81);
-    let decoded = decode_data_tx(&bytes).expect("decode");
-    assert_eq!(decoded.stored_id, None);
-    assert_eq!(decoded.tx.id, H256::zero());
-    let bound = bind_data_tx(decode_data_tx(&bytes).expect("decode"), tx.id).expect("bind");
-    assert_tx_eq(&bound, tx, "round trip");
-    let zero = bind_data_tx(decode_data_tx(&bytes).expect("decode"), H256::zero()).expect("zero");
-    assert_eq!(zero.id, H256::zero());
-    assert_eq!(encode_data_tx(&bound).expect("re-encode"), bytes);
+fn assert_new_tx(tx: &DataTransactionHeader, legacy_len: Option<usize>) {
+    assert_new_keyed_row(
+        tx,
+        0x81,
+        legacy_len,
+        encode_data_tx,
+        decode_data_tx,
+        |d| d.stored_id,
+        |d| d.tx.id,
+        bind_data_tx,
+        |t| t.id,
+        |a, b| assert_tx_eq(a, b, "round trip"),
+    );
 }
 
 fn assert_legacy_commitment(
@@ -121,15 +141,23 @@ fn assert_legacy_commitment(
     assert_eq!(bound, expected);
 }
 
-fn assert_new_commitment(tx: &CommitmentTransaction) {
-    let bytes = encode_commitment(tx).expect("encode");
-    assert_eq!(bytes[0] & 0x80, 0x80);
-    let decoded = decode_commitment(&bytes).expect("decode");
-    assert_eq!(decoded.stored_id, None);
-    assert_eq!(decoded.tx.id(), H256::zero());
-    let bound = bind_commitment(decode_commitment(&bytes).expect("decode"), tx.id()).expect("bind");
-    assert_eq!(bound, *tx);
-    assert_eq!(encode_commitment(&bound).expect("re-encode"), bytes);
+fn assert_new_commitment(tx: &CommitmentTransaction, legacy_len: Option<usize>) {
+    let selector = match tx {
+        CommitmentTransaction::V1(_) => 0x81,
+        CommitmentTransaction::V2(_) => 0x82,
+    };
+    assert_new_keyed_row(
+        tx,
+        selector,
+        legacy_len,
+        encode_commitment,
+        decode_commitment,
+        |d| d.stored_id,
+        |d| d.tx.id(),
+        bind_commitment,
+        CommitmentTransaction::id,
+        |a, b| assert_eq!(a, b),
+    );
 }
 
 fn assert_legacy_cache(
@@ -144,164 +172,23 @@ fn assert_legacy_cache(
 }
 
 #[test]
-fn compact_db_new_header_starts_with_storage_tag() {
-    let header = IrysBlockHeader::default();
-    let mut legacy = Vec::new();
-    let _ = Compact::to_compact(&header, &mut legacy);
-    assert_eq!(legacy.first().copied(), Some(0x01));
-
-    let bytes = encode_block(&header).expect("encode new header");
-    assert_eq!(bytes.first().copied(), Some(0x81));
-    assert_ne!(bytes, legacy);
-}
-
-#[test]
 fn compact_db_legacy_rows_decode_to_frozen_objects() {
     let rows = rows();
 
-    assert_legacy_block(
-        &rows,
-        "header_v1_default",
-        IrysBlockHeader::V1(IrysBlockHeaderV1::default()),
-    );
-    let ordinary = ordinary_body();
-    assert_legacy_block(
-        &rows,
-        "header_v1_ordinary",
-        IrysBlockHeader::V1(ordinary.clone()),
-    );
-    assert_legacy_block(&rows, "header_v2_ordinary", IrysBlockHeader::V2(ordinary));
-
-    assert_legacy_block(&rows, "header_v1_proofs_none", header_with_proofs(None));
-    assert_legacy_block(
-        &rows,
-        "header_v1_proofs_empty_list",
-        header_with_proofs(Some(IngressProofsList(vec![]))),
-    );
-    assert_legacy_block(
-        &rows,
-        "header_v1_proofs_empty_group",
-        header_with_proofs(Some(IngressProofsList(vec![vec![]]))),
-    );
-    assert_legacy_block(
-        &rows,
-        "header_v1_proofs_one",
-        header_with_proofs(Some(IngressProofsList(vec![vec![one_block_proof()]]))),
-    );
-
-    let with_chunk = IrysBlockHeaderV1 {
-        block_hash: hash32(0xE0),
-        poa: PoaData {
-            chunk: Some(Base64(vec![0xAB, 0xCD, 0xEF, 0x01])),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    assert_legacy_block(
-        &rows,
-        "header_v1_poa_chunk",
-        IrysBlockHeader::V1(with_chunk),
-    );
-
-    let capacity = IrysBlockHeaderV1 {
-        block_hash: hash32(0xE1),
-        ..Default::default()
-    };
-    assert_legacy_block(&rows, "header_v2_capacity", IrysBlockHeader::V2(capacity));
-
-    assert_legacy_tx(
-        &rows,
-        "data_tx_perm_absent",
-        data_tx(None, BoundedFee::from_u64(8)),
-    );
-    assert_legacy_tx(
-        &rows,
-        "data_tx_perm_zero",
-        data_tx(Some(BoundedFee::zero()), BoundedFee::zero()),
-    );
-    assert_legacy_tx(
-        &rows,
-        "data_tx_perm_max",
-        data_tx(Some(BoundedFee::max_value()), BoundedFee::max_value()),
-    );
+    for (name, expected) in legacy_block_cases() {
+        assert_legacy_block(&rows, name, expected);
+    }
+    for (name, expected) in legacy_data_tx_cases() {
+        assert_legacy_tx(&rows, name, expected);
+    }
     assert!(decode_data_tx(row(&rows, "data_tx_mainnet_prefix_hash")).is_err());
 
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v1_stake",
-        commitment_v1(CommitmentTypeV1::Stake, U256::from(10_u64)),
-    );
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v1_pledge",
-        commitment_v1(
-            CommitmentTypeV1::Pledge {
-                pledge_count_before_executing: 3,
-            },
-            U256::from(11_u64),
-        ),
-    );
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v1_unpledge",
-        commitment_v1(
-            CommitmentTypeV1::Unpledge {
-                pledge_count_before_executing: 3,
-                partition_hash: hash32(0xC3),
-            },
-            U256::from(12_u64),
-        ),
-    );
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v1_unstake",
-        commitment_v1(CommitmentTypeV1::Unstake, U256::from(13_u64)),
-    );
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v2_stake",
-        commitment_v2(CommitmentTypeV2::Stake, U256::from(10_u64)),
-    );
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v2_pledge",
-        commitment_v2(
-            CommitmentTypeV2::Pledge {
-                pledge_count_before_executing: 3,
-            },
-            U256::from(11_u64),
-        ),
-    );
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v2_unpledge",
-        commitment_v2(
-            CommitmentTypeV2::Unpledge {
-                pledge_count_before_executing: 3,
-                partition_hash: hash32(0xC3),
-            },
-            U256::from(12_u64),
-        ),
-    );
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v2_unstake",
-        commitment_v2(CommitmentTypeV2::Unstake, U256::from(13_u64)),
-    );
-    assert_legacy_commitment(
-        &rows,
-        "commitment_v2_update_reward",
-        commitment_v2(
-            CommitmentTypeV2::UpdateRewardAddress {
-                new_reward_address: IrysAddress::repeat_byte(0xC4),
-            },
-            U256::from(0_u64),
-        ),
-    );
-
-    assert_legacy_cache(&rows, "cache_default", CachedDataRoot::default());
-    assert_legacy_cache(&rows, "cache_with_expiry", cache_row(Some(99)));
-    assert_legacy_cache(&rows, "cache_no_expiry", cache_row(None));
+    for (name, expected) in legacy_commitment_cases() {
+        assert_legacy_commitment(&rows, name, expected);
+    }
+    for (name, expected) in legacy_cache_cases() {
+        assert_legacy_cache(&rows, name, expected);
+    }
 
     assert!(
         decode_proof_list(row(&rows, "flat_ingress_list"), Layout::Legacy).is_err(),
@@ -347,49 +234,54 @@ fn compact_db_new_rows_round_trip_and_are_shorter() {
         assert_new_block(&header_with_proofs(proofs), row(&rows, name).len());
     }
 
-    let absent = data_tx(None, BoundedFee::from_u64(8));
-    let absent_new = encode_data_tx(&absent).expect("encode");
-    assert!(absent_new.len() < row(&rows, "data_tx_perm_absent").len());
-    assert_new_tx(&absent);
-    assert_new_tx(&data_tx(Some(BoundedFee::zero()), BoundedFee::zero()));
-    assert_new_tx(&data_tx(
-        Some(BoundedFee::max_value()),
-        BoundedFee::max_value(),
-    ));
-
-    let stake = commitment_v1(CommitmentTypeV1::Stake, U256::from(10_u64));
-    assert!(
-        encode_commitment(&stake).expect("encode").len() < row(&rows, "commitment_v1_stake").len()
+    assert_new_tx(
+        &data_tx(None, BoundedFee::from_u64(8)),
+        Some(row(&rows, "data_tx_perm_absent").len()),
     );
-    assert_new_commitment(&stake);
-    assert_new_commitment(&commitment_v1(
-        CommitmentTypeV1::Unpledge {
-            pledge_count_before_executing: 3,
-            partition_hash: hash32(0xC3),
-        },
-        U256::from(12_u64),
-    ));
-    assert_new_commitment(&commitment_v2(
-        CommitmentTypeV2::UpdateRewardAddress {
-            new_reward_address: IrysAddress::repeat_byte(0xC4),
-        },
-        U256::from(0_u64),
-    ));
+    assert_new_tx(&data_tx(Some(BoundedFee::zero()), BoundedFee::zero()), None);
+    assert_new_tx(
+        &data_tx(Some(BoundedFee::max_value()), BoundedFee::max_value()),
+        None,
+    );
+
+    assert_new_commitment(
+        &commitment_v1(CommitmentTypeV1::Stake, U256::from(10_u64)),
+        Some(row(&rows, "commitment_v1_stake").len()),
+    );
+    assert_new_commitment(
+        &commitment_v1(
+            CommitmentTypeV1::Unpledge {
+                pledge_count_before_executing: 3,
+                partition_hash: hash32(0xC3),
+            },
+            U256::from(12_u64),
+        ),
+        None,
+    );
+    assert_new_commitment(
+        &commitment_v2(
+            CommitmentTypeV2::UpdateRewardAddress {
+                new_reward_address: IrysAddress::repeat_byte(0xC4),
+            },
+            U256::from(0_u64),
+        ),
+        None,
+    );
 
     let cache = cache_row(Some(99));
-    let cache_bytes = encode_cache(&cache).expect("encode");
+    let cache_bytes = encode_cache(&cache);
     assert_eq!(cache_bytes[1] & 0x80, 0x80);
     assert_eq!(decode_cache(&cache_bytes).expect("decode"), cache);
     assert!(cache_bytes.len() < row(&rows, "cache_with_expiry").len());
     assert_eq!(
-        encode_cache(&decode_cache(&cache_bytes).expect("decode")).expect("re"),
+        encode_cache(&decode_cache(&cache_bytes).expect("decode")),
         cache_bytes
     );
 }
 
 #[test]
 fn compact_db_rejects_bad_selectors_and_broken_rows() {
-    let header = encode_block(&IrysBlockHeader::default()).expect("encode");
+    let header = encode_block(&IrysBlockHeader::default());
     for bad in [0x00_u8, 0x03, 0x7F, 0x83, 0xFF] {
         let mut bytes = header.clone();
         bytes[0] = bad;
@@ -412,7 +304,7 @@ fn compact_db_rejects_bad_selectors_and_broken_rows() {
         "signature parity"
     );
 
-    let mut tx = encode_data_tx(&data_tx(None, BoundedFee::from_u64(8))).expect("encode");
+    let mut tx = encode_data_tx(&data_tx(None, BoundedFee::from_u64(8)));
     tx[0] = 0x02;
     assert!(decode_data_tx(&tx).is_err());
     tx[0] = 0x82;
@@ -432,7 +324,7 @@ fn compact_db_new_hash_list_keeps_a_length_sized_first_byte() {
         ..Default::default()
     };
     let header = IrysBlockHeader::V1(body);
-    let bytes = encode_block(&header).expect("encode");
+    let bytes = encode_block(&header);
     let decoded = decode_block(&bytes).expect("decode");
     assert_eq!(
         decoded.header.system_ledgers[0].tx_ids.0,
@@ -447,22 +339,20 @@ fn compact_db_mixed_width_proof_group_round_trips() {
     wide.chunk_start = 300;
     wide.chunk_end = 4;
     let list = IngressProofsList(vec![vec![one_block_proof(), wide]]);
-    let bytes = encode_proof_list(&list).expect("encode");
+    let bytes = encode_proof_list(&list);
     assert_eq!(
         decode_proof_list(&bytes, Layout::New).expect("decode"),
         list
     );
-    let again = encode_proof_list(&decode_proof_list(&bytes, Layout::New).expect("decode"))
-        .expect("re-encode");
+    let again = encode_proof_list(&decode_proof_list(&bytes, Layout::New).expect("decode"));
     assert_eq!(again, bytes);
 }
 
 #[test]
 fn compact_db_proof_forms_stay_distinct() {
-    let none = encode_block(&header_with_proofs(None)).expect("none");
-    let empty = encode_block(&header_with_proofs(Some(IngressProofsList(vec![])))).expect("empty");
-    let group =
-        encode_block(&header_with_proofs(Some(IngressProofsList(vec![vec![]])))).expect("group");
+    let none = encode_block(&header_with_proofs(None));
+    let empty = encode_block(&header_with_proofs(Some(IngressProofsList(vec![]))));
+    let group = encode_block(&header_with_proofs(Some(IngressProofsList(vec![vec![]]))));
     assert_ne!(none, empty);
     assert_ne!(empty, group);
     assert_ne!(none, group);
@@ -473,24 +363,38 @@ fn impossible_list_counts_that_fit_one_byte_are_rejected() {
     use super::io::Reader;
     use super::ledger::{decode_data_ledgers, decode_system_ledgers};
 
-    let groups = decode_proof_list(&[3, 0, 0, 0], Layout::Legacy).expect_err("groups");
-    assert_eq!(groups.reason, "list count");
-
-    let mut proofs = vec![1_u8, 11, 2];
-    proofs.extend(std::iter::repeat_n(0, 10));
-    let inner = decode_proof_list(&proofs, Layout::Legacy).expect_err("proofs");
-    assert_eq!(inner.reason, "list count");
-
-    let new_groups = decode_proof_list(&[2, 0, 0, 0], Layout::New).expect_err("new groups");
-    assert_eq!(new_groups.reason, "proof count");
-
-    let mut data = Reader::new(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let ledgers = decode_data_ledgers(&mut data, Layout::Legacy, false).expect_err("ledgers");
-    assert_eq!(ledgers.reason, "list count");
-
-    let mut system = Reader::new(&[4, 0, 0, 0, 0]);
-    let rows = decode_system_ledgers(&mut system, Layout::Legacy).expect_err("system");
-    assert_eq!(rows.reason, "list count");
+    let mut inner_proofs = vec![1_u8, 11, 2];
+    inner_proofs.extend(std::iter::repeat_n(0, 10));
+    let cases: [(&str, super::error::RowResult<()>, &str); 5] = [
+        (
+            "groups",
+            decode_proof_list(&[3, 0, 0, 0], Layout::Legacy).map(|_| ()),
+            "list count",
+        ),
+        (
+            "proofs",
+            decode_proof_list(&inner_proofs, Layout::Legacy).map(|_| ()),
+            "list count",
+        ),
+        (
+            "new groups",
+            decode_proof_list(&[2, 0, 0, 0], Layout::New).map(|_| ()),
+            "proof count",
+        ),
+        (
+            "ledgers",
+            decode_data_ledgers(&mut Reader::new(&[2; 11]), Layout::Legacy, false).map(|_| ()),
+            "list count",
+        ),
+        (
+            "system",
+            decode_system_ledgers(&mut Reader::new(&[4, 0, 0, 0, 0]), Layout::Legacy).map(|_| ()),
+            "list count",
+        ),
+    ];
+    for (label, res, expected) in cases {
+        assert_eq!(res.expect_err(label).reason, expected, "{label}");
+    }
 }
 
 /// One declared proof and 132 bytes left cannot hold a proof. The count check
@@ -639,7 +543,7 @@ mod prop_tests {
     }
 
     fn verify_block_roundtrip(header: &IrysBlockHeader, alt_key: H256) {
-        let bytes = encode_block(header).expect("encode_block");
+        let bytes = encode_block(header);
         let expected_selector = match header {
             IrysBlockHeader::V1(_) => 0x81_u8,
             IrysBlockHeader::V2(_) => 0x82_u8,
@@ -652,14 +556,14 @@ mod prop_tests {
 
         let bound = bind_block(decoded, header.block_hash).expect("bind original key");
         assert_eq!(bound, *header);
-        assert_eq!(encode_block(&bound).expect("re-encode"), bytes);
+        assert_eq!(encode_block(&bound), bytes);
 
         let alt = bind_block(decode_block(&bytes).expect("decode"), alt_key).expect("bind alt key");
         let mut expected_alt = header.clone();
         expected_alt.block_hash = alt_key;
         assert_eq!(alt, expected_alt);
         // The row key is not stored, so re-encoding with a different key is byte-identical.
-        assert_eq!(encode_block(&alt).expect("re-encode alt"), bytes);
+        assert_eq!(encode_block(&alt), bytes);
 
         let zero = bind_block(decode_block(&bytes).expect("decode"), H256::zero()).expect("zero");
         assert_eq!(zero.block_hash, H256::zero());
@@ -739,7 +643,7 @@ mod prop_tests {
     }
 
     fn verify_data_tx_roundtrip(tx: &DataTransactionHeader, alt_key: H256) {
-        let bytes = encode_data_tx(tx).expect("encode_data_tx");
+        let bytes = encode_data_tx(tx);
         assert_eq!(bytes[0], 0x81);
 
         let decoded = decode_data_tx(&bytes).expect("decode_data_tx");
@@ -750,14 +654,14 @@ mod prop_tests {
         let bound = bind_data_tx(decoded, tx.id).expect("bind original id");
         assert!(bound.eq_tx(tx));
         assert_eq!(bound.metadata(), &DataTransactionMetadata::new());
-        assert_eq!(encode_data_tx(&bound).expect("re-encode"), bytes);
+        assert_eq!(encode_data_tx(&bound), bytes);
 
         let alt = bind_data_tx(decode_data_tx(&bytes).expect("decode"), alt_key).expect("bind alt");
         let mut expected_alt = tx.clone();
         expected_alt.id = alt_key;
         assert!(alt.eq_tx(&expected_alt));
         assert_eq!(alt.metadata(), &DataTransactionMetadata::new());
-        assert_eq!(encode_data_tx(&alt).expect("re-encode alt"), bytes);
+        assert_eq!(encode_data_tx(&alt), bytes);
 
         let zero =
             bind_data_tx(decode_data_tx(&bytes).expect("decode"), H256::zero()).expect("bind zero");
@@ -811,7 +715,7 @@ mod prop_tests {
     }
 
     fn verify_commitment_roundtrip(tx: &CommitmentTransaction, alt_key: H256) {
-        let bytes = encode_commitment(tx).expect("encode_commitment");
+        let bytes = encode_commitment(tx);
         let expected_selector = match tx {
             CommitmentTransaction::V1(_) => 0x81_u8,
             CommitmentTransaction::V2(_) => 0x82_u8,
@@ -832,14 +736,14 @@ mod prop_tests {
             commitment_metadata(&bound),
             CommitmentTransactionMetadata::new()
         );
-        assert_eq!(encode_commitment(&bound).expect("re-encode"), bytes);
+        assert_eq!(encode_commitment(&bound), bytes);
 
         let alt =
             bind_commitment(decode_commitment(&bytes).expect("decode"), alt_key).expect("bind alt");
         let mut expected_alt = tx.clone();
         expected_alt.set_id(alt_key);
         assert_eq!(alt, expected_alt);
-        assert_eq!(encode_commitment(&alt).expect("re-encode alt"), bytes);
+        assert_eq!(encode_commitment(&alt), bytes);
 
         let zero = bind_commitment(decode_commitment(&bytes).expect("decode"), H256::zero())
             .expect("bind zero");
@@ -902,13 +806,13 @@ mod prop_tests {
     }
 
     fn verify_cache_roundtrip(row: &CachedDataRoot) {
-        let bytes = encode_cache(row).expect("encode_cache");
+        let bytes = encode_cache(row);
         assert!(bytes.len() >= 2);
         assert_eq!(bytes[1] & 0x80, 0x80);
 
         let decoded = decode_cache(&bytes).expect("decode_cache");
         assert_eq!(decoded, *row);
-        assert_eq!(encode_cache(&decoded).expect("re-encode"), bytes);
+        assert_eq!(encode_cache(&decoded), bytes);
 
         let compressed: Vec<u8> = row.clone().compress();
         assert_eq!(compressed, bytes);
@@ -937,13 +841,13 @@ mod prop_tests {
         }
 
         if let Ok(decoded) = res {
-            let re = encode_block(&decoded.header).expect("re-encode decoded block");
+            let re = encode_block(&decoded.header);
             if let Some(stored) = decoded.stored_hash {
                 let re_dec = decode_block(&re).expect("re-decode");
                 assert_eq!(re_dec.stored_hash, None);
                 let bound = bind_block(re_dec, stored).expect("bind");
                 assert_eq!(bound, decoded.header);
-                assert_eq!(encode_block(&bound).expect("re-encode twice"), re);
+                assert_eq!(encode_block(&bound), re);
                 match decoded.header {
                     IrysBlockHeader::V1(_) => {
                         assert_eq!(probe_res, Ok(header_has_non_empty_proofs(&decoded.header)));
@@ -974,13 +878,13 @@ mod prop_tests {
         assert_eq!(res.is_ok(), wrapper_res.is_ok());
 
         if let Ok(decoded) = res {
-            let re = encode_data_tx(&decoded.tx).expect("re-encode decoded data_tx");
+            let re = encode_data_tx(&decoded.tx);
             if let Some(stored) = decoded.stored_id {
                 let re_dec = decode_data_tx(&re).expect("re-decode");
                 assert_eq!(re_dec.stored_id, None);
                 let bound = bind_data_tx(re_dec, stored).expect("bind");
                 assert!(bound.eq_tx(&decoded.tx));
-                assert_eq!(encode_data_tx(&bound).expect("re-encode twice"), re);
+                assert_eq!(encode_data_tx(&bound), re);
             } else {
                 assert_eq!(re, bytes);
                 let re_dec = decode_data_tx(&re).expect("re-decode");
@@ -996,13 +900,13 @@ mod prop_tests {
         assert_eq!(res.is_ok(), wrapper_res.is_ok());
 
         if let Ok(decoded) = res {
-            let re = encode_commitment(&decoded.tx).expect("re-encode decoded commitment");
+            let re = encode_commitment(&decoded.tx);
             if let Some(stored) = decoded.stored_id {
                 let re_dec = decode_commitment(&re).expect("re-decode");
                 assert_eq!(re_dec.stored_id, None);
                 let bound = bind_commitment(re_dec, stored).expect("bind");
                 assert_eq!(bound, decoded.tx);
-                assert_eq!(encode_commitment(&bound).expect("re-encode twice"), re);
+                assert_eq!(encode_commitment(&bound), re);
             } else {
                 assert_eq!(re, bytes);
                 let re_dec = decode_commitment(&re).expect("re-decode");
@@ -1018,19 +922,19 @@ mod prop_tests {
         assert_eq!(res.is_ok(), wrapper_res.is_ok());
 
         if let Ok(row) = res {
-            let re = encode_cache(&row).expect("re-encode decoded cache");
+            let re = encode_cache(&row);
             if bytes.get(1).is_some_and(|&b| b & 0x80 != 0) {
                 assert_eq!(re, bytes);
             }
             let re_dec = decode_cache(&re).expect("re-decode");
             assert_eq!(re_dec, row);
-            assert_eq!(encode_cache(&re_dec).expect("re-encode twice"), re);
+            assert_eq!(encode_cache(&re_dec), re);
         }
     }
 
     fn assert_proof_list_bytes_consistent(bytes: &[u8], layout: Layout) {
         if let Ok(list) = decode_proof_list(bytes, layout) {
-            let re = encode_proof_list(&list).expect("re-encode proof list");
+            let re = encode_proof_list(&list);
             if layout.is_new() {
                 assert_eq!(re, bytes);
             }
@@ -1689,6 +1593,12 @@ mod prop_tests {
                 let decoded = CompactIrysBlockHeader::decompress(&encoded).expect("decompress");
                 let bound = decoded.into_value(alt_key).expect("bind");
                 assert_eq!(bound.block_hash, alt_key);
+                assert_eq!(
+                    CompactIrysBlockHeader::for_key(bound, alt_key)
+                        .expect("for_key")
+                        .compress(),
+                    encoded
+                );
             }
 
             rng.fill_bytes(&mut seed[..512]);
@@ -1709,6 +1619,12 @@ mod prop_tests {
                 let decoded = CompactTxHeader::decompress(&encoded).expect("decompress");
                 let bound = decoded.into_value(alt_key).expect("bind");
                 assert_eq!(bound.id, alt_key);
+                assert_eq!(
+                    CompactTxHeader::for_key(bound, alt_key)
+                        .expect("for_key")
+                        .compress(),
+                    encoded
+                );
             }
 
             rng.fill_bytes(&mut seed[..512]);
@@ -1740,6 +1656,12 @@ mod prop_tests {
                 let decoded = CompactCommitment::decompress(&encoded).expect("decompress");
                 let bound = decoded.into_value(alt_key).expect("bind");
                 assert_eq!(bound.id(), alt_key);
+                assert_eq!(
+                    CompactCommitment::for_key(bound, alt_key)
+                        .expect("for_key")
+                        .compress(),
+                    encoded
+                );
             }
 
             rng.fill_bytes(&mut seed[..512]);
@@ -1785,22 +1707,24 @@ mod prop_tests {
 
     // ---- Exhaustive single-bit-flip sweep across representative complex rows ----
 
+    fn sweep_bit_flips(encoded: &[u8], check: impl Fn(&[u8])) {
+        for byte_idx in 0..encoded.len() {
+            for bit in 0_u8..8 {
+                let mut mutated = encoded.to_vec();
+                mutated[byte_idx] ^= 1_u8 << bit;
+                check(&mutated);
+            }
+        }
+    }
+
     #[test]
     fn exhaustive_single_bit_flips_on_representative_rows_stay_consistent() {
-        let v1_block = IrysBlockHeader::V1(ordinary_body());
-        let v2_block = IrysBlockHeader::V2(ordinary_body());
-        for header in [&v1_block, &v2_block] {
-            for encoded in [
-                encode_block(header).expect("encode"),
-                to_compact_bytes(header),
-            ] {
-                for byte_idx in 0..encoded.len() {
-                    for bit in 0_u8..8 {
-                        let mut mutated = encoded.clone();
-                        mutated[byte_idx] ^= 1_u8 << bit;
-                        assert_block_bytes_consistent(&mutated);
-                    }
-                }
+        for header in [
+            IrysBlockHeader::V1(ordinary_body()),
+            IrysBlockHeader::V2(ordinary_body()),
+        ] {
+            for encoded in [encode_block(&header), to_compact_bytes(&header)] {
+                sweep_bit_flips(&encoded, assert_block_bytes_consistent);
             }
         }
 
@@ -1808,14 +1732,8 @@ mod prop_tests {
             data_tx(None, BoundedFee::from_u64(8)),
             data_tx(Some(BoundedFee::from_u64(1234)), BoundedFee::max_value()),
         ] {
-            for encoded in [encode_data_tx(&tx).expect("encode"), to_compact_bytes(&tx)] {
-                for byte_idx in 0..encoded.len() {
-                    for bit in 0_u8..8 {
-                        let mut mutated = encoded.clone();
-                        mutated[byte_idx] ^= 1_u8 << bit;
-                        assert_data_tx_bytes_consistent(&mutated);
-                    }
-                }
+            for encoded in [encode_data_tx(&tx), to_compact_bytes(&tx)] {
+                sweep_bit_flips(&encoded, assert_data_tx_bytes_consistent);
             }
         }
 
@@ -1834,129 +1752,15 @@ mod prop_tests {
                 U256::from(0x0102_0304_u64),
             ),
         ] {
-            for encoded in [
-                encode_commitment(&tx).expect("encode"),
-                to_compact_bytes(&tx),
-            ] {
-                for byte_idx in 0..encoded.len() {
-                    for bit in 0_u8..8 {
-                        let mut mutated = encoded.clone();
-                        mutated[byte_idx] ^= 1_u8 << bit;
-                        assert_commitment_bytes_consistent(&mutated);
-                    }
-                }
+            for encoded in [encode_commitment(&tx), to_compact_bytes(&tx)] {
+                sweep_bit_flips(&encoded, assert_commitment_bytes_consistent);
             }
         }
 
         for row in [cache_row(Some(99)), cache_row(None)] {
-            for encoded in [encode_cache(&row).expect("encode"), to_compact_bytes(&row)] {
-                for byte_idx in 0..encoded.len() {
-                    for bit in 0_u8..8 {
-                        let mut mutated = encoded.clone();
-                        mutated[byte_idx] ^= 1_u8 << bit;
-                        assert_cache_bytes_consistent(&mutated);
-                    }
-                }
+            for encoded in [encode_cache(&row), to_compact_bytes(&row)] {
+                sweep_bit_flips(&encoded, assert_cache_bytes_consistent);
             }
-        }
-    }
-
-    // ---- Proptest: arbitrary::Arbitrary round-trips ----
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(128))]
-
-        #[test]
-        fn proptest_arbitrary_block_header_roundtrip(
-            seed in prop::collection::vec(any::<u8>(), 4096..=8192),
-            alt_key in arb_h256(),
-        ) {
-            let header = IrysBlockHeader::arbitrary(&mut Unstructured::new(&seed));
-            prop_assume!(header.is_ok());
-            verify_block_roundtrip(&header.expect("checked"), alt_key);
-        }
-
-        #[test]
-        fn proptest_arbitrary_data_tx_roundtrip(
-            seed in prop::collection::vec(any::<u8>(), 512..=1024),
-            alt_key in arb_h256(),
-        ) {
-            let tx = DataTransactionHeader::arbitrary(&mut Unstructured::new(&seed))
-                .expect("512+ bytes always yields DataTransactionHeader");
-            verify_data_tx_roundtrip(&tx, alt_key);
-        }
-
-        #[test]
-        fn proptest_arbitrary_commitment_roundtrip(
-            seed in prop::collection::vec(any::<u8>(), 512..=1024),
-            alt_key in arb_h256(),
-        ) {
-            let tx = CommitmentTransaction::arbitrary(&mut Unstructured::new(&seed))
-                .expect("512+ bytes always yields CommitmentTransaction");
-            verify_commitment_roundtrip(&tx, alt_key);
-        }
-
-        #[test]
-        fn proptest_arbitrary_cache_roundtrip(
-            seed in prop::collection::vec(any::<u8>(), 512..=1024),
-        ) {
-            let row = CachedDataRoot::arbitrary(&mut Unstructured::new(&seed))
-                .expect("512+ bytes always yields CachedDataRoot");
-            verify_cache_roundtrip(&row);
-        }
-
-        #[test]
-        fn proptest_arbitrary_compact_wrappers_roundtrip(
-            block_seed in prop::collection::vec(any::<u8>(), 4096..=8192),
-            tx_seed in prop::collection::vec(any::<u8>(), 512..=1024),
-            comm_seed in prop::collection::vec(any::<u8>(), 512..=1024),
-            alt_key in arb_h256(),
-        ) {
-            let block = CompactIrysBlockHeader::arbitrary(&mut Unstructured::new(&block_seed));
-            prop_assume!(block.is_ok());
-            let block = block.expect("checked");
-            let block_bytes: Vec<u8> = block.compress();
-            let block_out = CompactIrysBlockHeader::decompress(&block_bytes)
-                .expect("decompress block")
-                .into_value(alt_key)
-                .expect("bind block");
-            prop_assert_eq!(block_out.block_hash, alt_key);
-            prop_assert_eq!(
-                CompactIrysBlockHeader::for_key(block_out, alt_key)
-                    .expect("for_key")
-                    .compress(),
-                block_bytes
-            );
-
-            let tx = CompactTxHeader::arbitrary(&mut Unstructured::new(&tx_seed))
-                .expect("512+ bytes always yields CompactTxHeader");
-            let tx_bytes: Vec<u8> = tx.compress();
-            let tx_out = CompactTxHeader::decompress(&tx_bytes)
-                .expect("decompress tx")
-                .into_value(alt_key)
-                .expect("bind tx");
-            prop_assert_eq!(tx_out.id, alt_key);
-            prop_assert_eq!(
-                CompactTxHeader::for_key(tx_out, alt_key)
-                    .expect("for_key")
-                    .compress(),
-                tx_bytes
-            );
-
-            let comm = CompactCommitment::arbitrary(&mut Unstructured::new(&comm_seed))
-                .expect("512+ bytes always yields CompactCommitment");
-            let comm_bytes: Vec<u8> = comm.compress();
-            let comm_out = CompactCommitment::decompress(&comm_bytes)
-                .expect("decompress commitment")
-                .into_value(alt_key)
-                .expect("bind commitment");
-            prop_assert_eq!(comm_out.id(), alt_key);
-            prop_assert_eq!(
-                CompactCommitment::for_key(comm_out, alt_key)
-                    .expect("for_key")
-                    .compress(),
-                comm_bytes
-            );
         }
     }
 
@@ -1996,9 +1800,9 @@ mod prop_tests {
 
         #[test]
         fn proptest_proof_list_roundtrip(list in arb_proof_list()) {
-            let new_bytes = encode_proof_list(&list).expect("encode new");
+            let new_bytes = encode_proof_list(&list);
             assert_eq!(decode_proof_list(&new_bytes, Layout::New).expect("decode new"), list);
-            assert_eq!(encode_proof_list(&decode_proof_list(&new_bytes, Layout::New).expect("decode")).expect("re"), new_bytes);
+            assert_eq!(encode_proof_list(&decode_proof_list(&new_bytes, Layout::New).expect("decode")), new_bytes);
 
             let legacy_bytes = to_compact_bytes(&list);
             assert_eq!(decode_proof_list(&legacy_bytes, Layout::Legacy).expect("decode legacy"), list);
@@ -2101,52 +1905,51 @@ mod prop_tests {
         out
     }
 
+    fn assert_adversarial_varints<T>(
+        site: &str,
+        too_large_count: u64,
+        count_reason: &str,
+        build: impl Fn(&[u8]) -> Vec<u8>,
+        decode: impl Fn(&[u8]) -> super::super::error::RowResult<T>,
+    ) {
+        let cases = [
+            (
+                "one too many",
+                encode_varint_u64(too_large_count),
+                count_reason,
+            ),
+            ("max usize", encode_varint_u64(u64::MAX), count_reason),
+            ("nonminimal", vec![0x80_u8, 0x00], "nonminimal varint"),
+            (
+                "overflow",
+                vec![
+                    0xFF_u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+                ],
+                "varint overflow",
+            ),
+        ];
+        for (label, varint, expected) in cases {
+            let buf = build(&varint);
+            let err = decode(&buf)
+                .err()
+                .unwrap_or_else(|| panic!("{site} {label}"));
+            assert_eq!(err.reason, expected, "{site} {label}");
+        }
+    }
+
     #[test]
     fn adversarial_count_fields_hit_allocation_guards() {
-        use crate::compact_row::proof::decode_proof_list;
-
-        let max_varint = encode_varint_u64(u64::MAX);
-        let nonminimal_zero = vec![0x80_u8, 0x00];
-        let overflow_varint = vec![
-            0xFF_u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
-        ];
-
         // 1. Cache row: valid V8 prefix through 2-byte flag word (tag=1, data_size_len=0,
         //    expiry=0, cached_at_len=0) + 32-byte data_root -> next byte is txid_set hash count.
         let mut cache_prefix = vec![0x00_u8, 0x80];
         cache_prefix.extend_from_slice(&[0x11_u8; 32]);
-        for (label, count_bytes, payload_tail, expected_reason) in [
-            (
-                "one hash too many",
-                encode_varint_u64(2),
-                vec![0_u8; 32],
-                "hash count",
-            ),
-            (
-                "max usize hashes",
-                max_varint.clone(),
-                vec![0_u8; 32],
-                "hash count",
-            ),
-            (
-                "nonminimal varint",
-                nonminimal_zero.clone(),
-                vec![0_u8; 32],
-                "nonminimal varint",
-            ),
-            (
-                "overflow varint",
-                overflow_varint.clone(),
-                vec![0_u8; 32],
-                "varint overflow",
-            ),
-        ] {
-            let mut buf = cache_prefix.clone();
-            buf.extend_from_slice(&count_bytes);
-            buf.extend_from_slice(&payload_tail);
-            let err = decode_cache(&buf).expect_err(label);
-            assert_eq!(err.reason, expected_reason, "cache {label}");
-        }
+        assert_adversarial_varints(
+            "cache",
+            2,
+            "hash count",
+            |varint| [cache_prefix.as_slice(), varint, &[0_u8; 32]].concat(),
+            decode_cache,
+        );
 
         // 2. Proof list outer group count (byte 0) and inner proof count (after group_count=1).
         for layout in [Layout::Legacy, Layout::New] {
@@ -2154,175 +1957,67 @@ mod prop_tests {
                 Layout::Legacy => "list count",
                 Layout::New => "proof count",
             };
-            for (label, count_bytes, payload_tail, expected_reason) in [
-                (
-                    "outer one group too many",
-                    encode_varint_u64(3),
-                    vec![0_u8; 2],
-                    count_reason,
-                ),
-                (
-                    "outer max groups",
-                    max_varint.clone(),
-                    vec![0_u8; 2],
-                    count_reason,
-                ),
-                (
-                    "outer nonminimal",
-                    nonminimal_zero.clone(),
-                    vec![0_u8; 2],
-                    "nonminimal varint",
-                ),
-                (
-                    "outer overflow",
-                    overflow_varint.clone(),
-                    vec![0_u8; 2],
-                    "varint overflow",
-                ),
-            ] {
-                let mut buf = count_bytes;
-                buf.extend_from_slice(&payload_tail);
-                let err = decode_proof_list(&buf, layout).expect_err(label);
-                assert_eq!(
-                    err.reason, expected_reason,
-                    "proof outer {layout:?} {label}"
-                );
-            }
-
+            assert_adversarial_varints(
+                &format!("proof outer {layout:?}"),
+                3,
+                count_reason,
+                |varint| [varint, &[0_u8; 2]].concat(),
+                |buf| decode_proof_list(buf, layout),
+            );
             // Inner proof count: 1 group, then inner count.
             // Legacy groups are length-framed (`framed(133, ...)`).
             // New groups store `inner_count` + width byte (0x00 -> stride 130).
-            for (label, count_bytes, expected_reason) in [
-                (
-                    "inner one proof too many",
-                    encode_varint_u64(2),
-                    count_reason,
-                ),
-                ("inner max proofs", max_varint.clone(), count_reason),
-                (
-                    "inner nonminimal",
-                    nonminimal_zero.clone(),
-                    "nonminimal varint",
-                ),
-                ("inner overflow", overflow_varint.clone(), "varint overflow"),
-            ] {
-                let mut buf = vec![0x01_u8];
-                match layout {
-                    Layout::Legacy => {
-                        let mut frame = count_bytes;
-                        frame.extend(std::iter::repeat_n(0_u8, 133));
-                        buf.extend_from_slice(&encode_varint_u64(frame.len() as u64));
-                        buf.extend_from_slice(&frame);
+            assert_adversarial_varints(
+                &format!("proof inner {layout:?}"),
+                2,
+                count_reason,
+                |varint| {
+                    let mut buf = vec![0x01_u8];
+                    match layout {
+                        Layout::Legacy => {
+                            let frame = [varint, &[0_u8; 133]].concat();
+                            buf.extend_from_slice(&encode_varint_u64(frame.len() as u64));
+                            buf.extend_from_slice(&frame);
+                        }
+                        Layout::New => {
+                            buf.extend_from_slice(varint);
+                            buf.push(0x00); // start_width=0, end_width=0 (stride=130)
+                            buf.extend_from_slice(&[0_u8; 130]);
+                        }
                     }
-                    Layout::New => {
-                        buf.extend_from_slice(&count_bytes);
-                        buf.push(0x00); // start_width=0, end_width=0 (stride=130)
-                        buf.extend(std::iter::repeat_n(0_u8, 130));
-                    }
-                }
-                let err = decode_proof_list(&buf, layout).expect_err(label);
-                assert_eq!(
-                    err.reason, expected_reason,
-                    "proof inner {layout:?} {label}"
-                );
-            }
+                    buf
+                },
+                |buf| decode_proof_list(buf, layout),
+            );
         }
 
         // 3. Block header PoA chunk blob length: valid V2 header prefix up to PoA chunk length varint.
         //    Selector 0x82 + 6 zero flag bytes + 65-byte signature + 5*32-byte hashes
         //    + PoA flag byte (0x08 = chunk_present, offset_len=0) + 32-byte partition_hash.
-        let mut poa_chunk_prefix = vec![0x82_u8];
-        poa_chunk_prefix.extend_from_slice(&[0_u8; 6]); // flags (all scalar lengths 0)
-        poa_chunk_prefix.extend_from_slice(&[0_u8; 65]); // signature (parity 0)
-        poa_chunk_prefix.extend_from_slice(&[0_u8; 5 * 32]); // 5 hashes
-        poa_chunk_prefix.push(0x08); // PoA flags: offset_len=0, chunk_present=1
-        poa_chunk_prefix.extend_from_slice(&[0_u8; 32]); // partition_hash
-        for (label, len_bytes, payload_tail, expected_reason) in [
-            (
-                "blob one byte too long",
-                encode_varint_u64(5),
-                vec![0_u8; 4],
-                "truncated",
-            ),
-            (
-                "blob max usize",
-                max_varint.clone(),
-                vec![0_u8; 4],
-                "truncated",
-            ),
-            (
-                "blob nonminimal",
-                nonminimal_zero.clone(),
-                vec![0_u8; 4],
-                "nonminimal varint",
-            ),
-            (
-                "blob overflow",
-                overflow_varint.clone(),
-                vec![0_u8; 4],
-                "varint overflow",
-            ),
-        ] {
-            let mut buf = poa_chunk_prefix.clone();
-            buf.extend_from_slice(&len_bytes);
-            buf.extend_from_slice(&payload_tail);
-            let err = decode_block(&buf).expect_err(label);
-            assert_eq!(err.reason, expected_reason, "header poa {label}");
-        }
+        let mut header_base = vec![0x82_u8];
+        header_base.extend_from_slice(&[0_u8; 6 + 65 + 5 * 32]);
+        let poa_chunk_prefix = [header_base.as_slice(), &[0x08], &[0_u8; 32]].concat();
+        assert_adversarial_varints(
+            "header poa",
+            5,
+            "truncated",
+            |varint| [poa_chunk_prefix.as_slice(), varint, &[0_u8; 4]].concat(),
+            decode_block,
+        );
 
         // 4. Block header system_ledgers count: valid V2 header prefix through miner_address.
-        //    Same header prefix + PoA (flags=0, 32-byte partition_hash) + 20-byte reward_addr
-        //    + 20-byte miner_addr -> next byte is system_ledgers count.
-        let mut sys_ledger_prefix = vec![0x82_u8];
-        sys_ledger_prefix.extend_from_slice(&[0_u8; 6]);
-        sys_ledger_prefix.extend_from_slice(&[0_u8; 65]);
-        sys_ledger_prefix.extend_from_slice(&[0_u8; 5 * 32]);
-        sys_ledger_prefix.push(0x00); // PoA flags: all absent, offset_len=0
-        sys_ledger_prefix.extend_from_slice(&[0_u8; 32]); // partition_hash
-        sys_ledger_prefix.extend_from_slice(&[0_u8; 20]); // reward_address
-        sys_ledger_prefix.extend_from_slice(&[0_u8; 20]); // miner_address
-        for (label, count_bytes, payload_tail, expected_reason) in [
-            (
-                "sys_ledgers one too many",
-                encode_varint_u64(4),
-                vec![0_u8; 3],
-                "list count",
-            ),
-            (
-                "sys_ledgers max usize",
-                max_varint,
-                vec![0_u8; 3],
-                "list count",
-            ),
-            (
-                "sys_ledgers nonminimal",
-                nonminimal_zero,
-                vec![0_u8; 3],
-                "nonminimal varint",
-            ),
-            (
-                "sys_ledgers overflow",
-                overflow_varint,
-                vec![0_u8; 3],
-                "varint overflow",
-            ),
-        ] {
-            let mut buf = sys_ledger_prefix.clone();
-            buf.extend_from_slice(&count_bytes);
-            buf.extend_from_slice(&payload_tail);
-            let err = decode_block(&buf).expect_err(label);
-            assert_eq!(err.reason, expected_reason, "header sys_ledgers {label}");
-        }
+        let sys_ledger_prefix = [header_base.as_slice(), &[0x00], &[0_u8; 32 + 20 + 20]].concat();
+        assert_adversarial_varints(
+            "header sys_ledgers",
+            4,
+            "list count",
+            |varint| [sys_ledger_prefix.as_slice(), varint, &[0_u8; 3]].concat(),
+            decode_block,
+        );
     }
 
     #[test]
     fn varint_127_128_boundary_round_trips() {
-        use crate::compact_row::proof::{decode_proof_list, encode_proof_list};
-        use irys_types::ingress::{BlockIngressProof, BlockIngressProofV2};
-        use irys_types::{
-            Base64, DataRoot, IngressProofsList, IngressRoot, IrysBlockHeaderV1, UnixTimestamp,
-        };
-
         // 1. PoA blob lengths at 127 (1-byte varint) and 128 (2-byte varint).
         for len in [127_usize, 128_usize] {
             let mut inner = IrysBlockHeaderV1::default();
@@ -2359,18 +2054,35 @@ mod prop_tests {
         });
         for count in [127_usize, 128_usize] {
             let outer = IngressProofsList(vec![Vec::new(); count]);
-            let encoded = encode_proof_list(&outer).expect("encode outer");
+            let encoded = encode_proof_list(&outer);
             let decoded = decode_proof_list(&encoded, Layout::New).expect("decode outer");
             assert_eq!(decoded, outer);
 
             let inner = IngressProofsList(vec![vec![sample_proof.clone(); count]]);
-            let encoded = encode_proof_list(&inner).expect("encode inner");
+            let encoded = encode_proof_list(&inner);
             let decoded = decode_proof_list(&encoded, Layout::New).expect("decode inner");
             assert_eq!(decoded, inner);
         }
     }
 
     // ---- Proptest: truncation (every cut point) & trailing bytes rejection ----
+
+    fn check_truncation_and_trailing<T>(
+        encoded: &[u8],
+        trailing: &[u8],
+        decode: impl Fn(&[u8]) -> super::super::error::RowResult<T>,
+    ) -> Result<(), TestCaseError> {
+        for cut in 0..encoded.len() {
+            prop_assert!(decode(&encoded[..cut]).is_err());
+        }
+        let mut extended = encoded.to_vec();
+        extended.extend_from_slice(trailing);
+        prop_assert_eq!(
+            decode(&extended).err().expect("trailing").reason,
+            "trailing bytes"
+        );
+        Ok(())
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
@@ -2380,37 +2092,11 @@ mod prop_tests {
             header in arb_block_header(),
             trailing in prop::collection::vec(any::<u8>(), 1..=32),
         ) {
-            let new_bytes = encode_block(&header).expect("encode");
-            for cut in 0..new_bytes.len() {
-                prop_assert!(decode_block(&new_bytes[..cut]).is_err());
-            }
-            let mut extended = new_bytes;
-            extended.extend_from_slice(&trailing);
-            prop_assert_eq!(
-                decode_block(&extended).expect_err("trailing").reason,
-                "trailing bytes"
-            );
-
+            check_truncation_and_trailing(&encode_block(&header), &trailing, decode_block)?;
             let legacy = to_compact_bytes(&header);
-            for cut in 0..legacy.len() {
-                prop_assert!(decode_block(&legacy[..cut]).is_err());
-                if matches!(header, IrysBlockHeader::V1(_)) {
-                    prop_assert!(legacy_header_has_ingress_proofs(&legacy[..cut]).is_err());
-                }
-            }
-            let mut extended_legacy = legacy;
-            extended_legacy.extend_from_slice(&trailing);
-            prop_assert_eq!(
-                decode_block(&extended_legacy).expect_err("trailing").reason,
-                "trailing bytes"
-            );
+            check_truncation_and_trailing(&legacy, &trailing, decode_block)?;
             if matches!(header, IrysBlockHeader::V1(_)) {
-                prop_assert_eq!(
-                    legacy_header_has_ingress_proofs(&extended_legacy)
-                        .expect_err("trailing")
-                        .reason,
-                    "trailing bytes"
-                );
+                check_truncation_and_trailing(&legacy, &trailing, legacy_header_has_ingress_proofs)?;
             }
         }
     }
@@ -2423,16 +2109,8 @@ mod prop_tests {
             tx in arb_data_tx(),
             trailing in prop::collection::vec(any::<u8>(), 1..=32),
         ) {
-            for encoded in [encode_data_tx(&tx).expect("encode"), to_compact_bytes(&tx)] {
-                for cut in 0..encoded.len() {
-                    prop_assert!(decode_data_tx(&encoded[..cut]).is_err());
-                }
-                let mut extended = encoded;
-                extended.extend_from_slice(&trailing);
-                prop_assert_eq!(
-                    decode_data_tx(&extended).err().expect("trailing").reason,
-                    "trailing bytes"
-                );
+            for encoded in [encode_data_tx(&tx), to_compact_bytes(&tx)] {
+                check_truncation_and_trailing(&encoded, &trailing, decode_data_tx)?;
             }
         }
 
@@ -2441,19 +2119,8 @@ mod prop_tests {
             tx in arb_commitment(),
             trailing in prop::collection::vec(any::<u8>(), 1..=32),
         ) {
-            for encoded in [
-                encode_commitment(&tx).expect("encode"),
-                to_compact_bytes(&tx),
-            ] {
-                for cut in 0..encoded.len() {
-                    prop_assert!(decode_commitment(&encoded[..cut]).is_err());
-                }
-                let mut extended = encoded;
-                extended.extend_from_slice(&trailing);
-                prop_assert_eq!(
-                    decode_commitment(&extended).err().expect("trailing").reason,
-                    "trailing bytes"
-                );
+            for encoded in [encode_commitment(&tx), to_compact_bytes(&tx)] {
+                check_truncation_and_trailing(&encoded, &trailing, decode_commitment)?;
             }
         }
 
@@ -2462,16 +2129,8 @@ mod prop_tests {
             row in arb_cache_row(),
             trailing in prop::collection::vec(any::<u8>(), 1..=32),
         ) {
-            for encoded in [encode_cache(&row).expect("encode"), to_compact_bytes(&row)] {
-                for cut in 0..encoded.len() {
-                    prop_assert!(decode_cache(&encoded[..cut]).is_err());
-                }
-                let mut extended = encoded;
-                extended.extend_from_slice(&trailing);
-                prop_assert_eq!(
-                    decode_cache(&extended).expect_err("trailing").reason,
-                    "trailing bytes"
-                );
+            for encoded in [encode_cache(&row), to_compact_bytes(&row)] {
+                check_truncation_and_trailing(&encoded, &trailing, decode_cache)?;
             }
         }
 
@@ -2480,31 +2139,12 @@ mod prop_tests {
             list in arb_proof_list(),
             trailing in prop::collection::vec(any::<u8>(), 1..=32),
         ) {
-            let new_bytes = encode_proof_list(&list).expect("encode");
-            for cut in 0..new_bytes.len() {
-                prop_assert!(decode_proof_list(&new_bytes[..cut], Layout::New).is_err());
-            }
-            let mut extended = new_bytes;
-            extended.extend_from_slice(&trailing);
-            prop_assert_eq!(
-                decode_proof_list(&extended, Layout::New)
-                    .expect_err("trailing")
-                    .reason,
-                "trailing bytes"
-            );
-
-            let legacy_bytes = to_compact_bytes(&list);
-            for cut in 0..legacy_bytes.len() {
-                prop_assert!(decode_proof_list(&legacy_bytes[..cut], Layout::Legacy).is_err());
-            }
-            let mut extended_legacy = legacy_bytes;
-            extended_legacy.extend_from_slice(&trailing);
-            prop_assert_eq!(
-                decode_proof_list(&extended_legacy, Layout::Legacy)
-                    .expect_err("trailing")
-                    .reason,
-                "trailing bytes"
-            );
+            check_truncation_and_trailing(&encode_proof_list(&list), &trailing, |b| {
+                decode_proof_list(b, Layout::New)
+            })?;
+            check_truncation_and_trailing(&to_compact_bytes(&list), &trailing, |b| {
+                decode_proof_list(b, Layout::Legacy)
+            })?;
         }
     }
 
@@ -2518,13 +2158,9 @@ mod prop_tests {
             header in arb_block_header(),
             mutations in prop::collection::vec(arb_mutation(), 1..=8),
         ) {
-            let new_bytes = encode_block(&header).expect("encode");
-            let mutated_new = apply_mutations(&new_bytes, &mutations);
-            assert_block_bytes_consistent(&mutated_new);
-
-            let legacy = to_compact_bytes(&header);
-            let mutated_legacy = apply_mutations(&legacy, &mutations);
-            assert_block_bytes_consistent(&mutated_legacy);
+            for encoded in [encode_block(&header), to_compact_bytes(&header)] {
+                assert_block_bytes_consistent(&apply_mutations(&encoded, &mutations));
+            }
         }
 
         #[test]
@@ -2532,11 +2168,9 @@ mod prop_tests {
             tx in arb_data_tx(),
             mutations in prop::collection::vec(arb_mutation(), 1..=8),
         ) {
-            let new_bytes = encode_data_tx(&tx).expect("encode");
-            assert_data_tx_bytes_consistent(&apply_mutations(&new_bytes, &mutations));
-
-            let legacy = to_compact_bytes(&tx);
-            assert_data_tx_bytes_consistent(&apply_mutations(&legacy, &mutations));
+            for encoded in [encode_data_tx(&tx), to_compact_bytes(&tx)] {
+                assert_data_tx_bytes_consistent(&apply_mutations(&encoded, &mutations));
+            }
         }
 
         #[test]
@@ -2544,11 +2178,9 @@ mod prop_tests {
             tx in arb_commitment(),
             mutations in prop::collection::vec(arb_mutation(), 1..=8),
         ) {
-            let new_bytes = encode_commitment(&tx).expect("encode");
-            assert_commitment_bytes_consistent(&apply_mutations(&new_bytes, &mutations));
-
-            let legacy = to_compact_bytes(&tx);
-            assert_commitment_bytes_consistent(&apply_mutations(&legacy, &mutations));
+            for encoded in [encode_commitment(&tx), to_compact_bytes(&tx)] {
+                assert_commitment_bytes_consistent(&apply_mutations(&encoded, &mutations));
+            }
         }
 
         #[test]
@@ -2556,11 +2188,9 @@ mod prop_tests {
             row in arb_cache_row(),
             mutations in prop::collection::vec(arb_mutation(), 1..=8),
         ) {
-            let new_bytes = encode_cache(&row).expect("encode");
-            assert_cache_bytes_consistent(&apply_mutations(&new_bytes, &mutations));
-
-            let legacy = to_compact_bytes(&row);
-            assert_cache_bytes_consistent(&apply_mutations(&legacy, &mutations));
+            for encoded in [encode_cache(&row), to_compact_bytes(&row)] {
+                assert_cache_bytes_consistent(&apply_mutations(&encoded, &mutations));
+            }
         }
     }
 }

@@ -600,65 +600,48 @@ async fn produced_headers_that_prevalidate_pass_admission() -> Result<()> {
     let full_ids: Vec<u32> = DataLedger::ALL.iter().map(DataLedger::get_id).collect();
     let pre_cascade_ids = vec![DataLedger::Publish.get_id(), DataLedger::Submit.get_id()];
 
-    let full = PrevalidationTestContext::new().await?;
-    let full_header = full.block.header();
-    assert_eq!(full_header.version(), 2);
-    assert_eq!(ledger_ids(full_header), full_ids);
-    assert!(
-        !full_header.height.is_multiple_of(
-            full.node
-                .node_ctx
-                .config
-                .consensus
-                .epoch
-                .num_blocks_in_epoch
-        )
-    );
-    full.prevalidate(&full.block).await?;
-    full_header
-        .check_v2_admission_bounds(&full.node.node_ctx.config.consensus)
-        .expect("the four-ledger block must pass admission after prevalidation");
-    full.stop().await;
+    let cases: [(&str, fn(&mut NodeConfig), &[u32], bool); 3] = [
+        ("four-ledger", |_| {}, &full_ids, false),
+        (
+            "two-ledger",
+            |cfg| cfg.consensus.get_mut().hardforks.cascade = None,
+            &pre_cascade_ids,
+            false,
+        ),
+        (
+            "epoch-boundary",
+            |cfg| cfg.consensus.get_mut().epoch.num_blocks_in_epoch = 1,
+            &full_ids,
+            true,
+        ),
+    ];
 
-    let mut pre_cascade = NodeConfig::testing();
-    pre_cascade.consensus.get_mut().hardforks.cascade = None;
-    let pre_cascade = PrevalidationTestContext::new_with_config(pre_cascade).await?;
-    let pre_header = pre_cascade.block.header();
-    assert_eq!(pre_header.version(), 2);
-    assert_eq!(ledger_ids(pre_header), pre_cascade_ids);
-    pre_cascade.prevalidate(&pre_cascade.block).await?;
-    pre_header
-        .check_v2_admission_bounds(&pre_cascade.node.node_ctx.config.consensus)
-        .expect("the two-ledger block must pass admission after prevalidation");
-    pre_cascade.stop().await;
-
-    let mut epoch_config = NodeConfig::testing();
-    epoch_config.consensus.get_mut().epoch.num_blocks_in_epoch = 1;
-    let epoch = PrevalidationTestContext::new_with_config(epoch_config).await?;
-    let epoch_header = epoch.block.header();
-    assert_eq!(epoch_header.version(), 2);
-    assert_eq!(ledger_ids(epoch_header), full_ids);
-    assert_eq!(epoch_header.height, 1);
-    assert!(
-        epoch_header.height.is_multiple_of(
-            epoch
-                .node
-                .node_ctx
-                .config
-                .consensus
-                .epoch
-                .num_blocks_in_epoch
-        )
-    );
-    assert!(
-        header_has_no_txs(epoch_header),
-        "the epoch fixture must stay inside the zero commitment ceiling"
-    );
-    epoch.prevalidate(&epoch.block).await?;
-    epoch_header
-        .check_v2_admission_bounds(&epoch.node.node_ctx.config.consensus)
-        .expect("the epoch-boundary block must pass admission after prevalidation");
-    epoch.stop().await;
+    for (label, configure, expected_ids, expect_epoch) in cases {
+        let mut config = NodeConfig::testing();
+        configure(&mut config);
+        let ctx = PrevalidationTestContext::new_with_config(config).await?;
+        let header = ctx.block.header();
+        assert_eq!(header.version(), 2, "{label}");
+        assert_eq!(ledger_ids(header), expected_ids, "{label}");
+        let is_epoch = header
+            .height
+            .is_multiple_of(ctx.node.node_ctx.config.consensus.epoch.num_blocks_in_epoch);
+        assert_eq!(is_epoch, expect_epoch, "{label}");
+        if expect_epoch {
+            assert_eq!(header.height, 1);
+            assert!(
+                header_has_no_txs(header),
+                "the epoch fixture must stay inside the zero commitment ceiling"
+            );
+        }
+        ctx.prevalidate(&ctx.block).await?;
+        header
+            .check_v2_admission_bounds(&ctx.node.node_ctx.config.consensus)
+            .unwrap_or_else(|err| {
+                panic!("the {label} block must pass admission after prevalidation: {err}")
+            });
+        ctx.stop().await;
+    }
     Ok(())
 }
 

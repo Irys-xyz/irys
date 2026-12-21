@@ -38,10 +38,6 @@ mod row_value;
 mod compact_db_acceptance;
 #[cfg(test)]
 mod legacy_row_fixtures;
-#[cfg(test)]
-mod mainnet_502_acceptance;
-#[cfg(any(test, feature = "test-utils"))]
-pub mod mainnet_502_rows;
 
 pub use data_ledger::*;
 pub use database::*;

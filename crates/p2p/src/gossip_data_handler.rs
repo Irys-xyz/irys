@@ -1027,8 +1027,9 @@ where
         .await
     }
 
-    /// A sync pull already authenticated this header. Sync range, dedup, ledger
-    /// ids, and admission bounds still run. The signature check does not.
+    /// A sync pull already authenticated this header (canonical fields,
+    /// admission bounds, and signature via `ensure_authentic_block_header`).
+    /// Sync range, dedup, and ledger ids still run here.
     async fn continue_authenticated_block_header(
         &self,
         source_peer_id: IrysPeerId,
@@ -1090,8 +1091,9 @@ where
         // Canonical fields and the data-ledger shape are known from the parsed
         // header. Check them before the commitment hash and the signature
         // recovery. Full validation still applies after this handler accepts
-        // the header.
-        if let Err(error) = block_header_fields_are_canonical(&block_header) {
+        // the header. Sync pulls already ran this via
+        // `GossipClient::ensure_authentic_block_header`.
+        if check_signature && let Err(error) = block_header_fields_are_canonical(&block_header) {
             warn!(
                 "Node: {}: Block {} has non-canonical header fields: {}",
                 self.gossip_client.mining_address, block_header.block_hash, error
@@ -1124,8 +1126,11 @@ where
         }
 
         // Admission bounds are the same limits full validation enforces. A
-        // failure here is not an invalid signature.
-        if let Err(error) = block_header.check_v2_admission_bounds(&self.config.consensus) {
+        // failure here is not an invalid signature. Sync pulls already ran
+        // this via `GossipClient::ensure_authentic_block_header`.
+        if check_signature
+            && let Err(error) = block_header.check_v2_admission_bounds(&self.config.consensus)
+        {
             warn!(
                 "Node: {}: Block {} is outside a version 2 admission bound: {}",
                 self.gossip_client.mining_address, block_header.block_hash, error
@@ -2126,17 +2131,62 @@ mod fetch_body_retries_tests {
 }
 
 #[cfg(test)]
-mod block_body_serve_cap_tests {
+mod test_fixtures {
     use super::*;
-    use crate::tests::util::data_handler_stub;
+    use crate::SyncChainServiceMessage;
+    use crate::tests::util::data_handler_stub_with_sync;
     use irys_database::DatabaseProvider;
     use irys_database::DatabaseProviderTestExt as _;
     use irys_domain::PeerList;
     use irys_domain::chain_sync_state::ChainSyncState;
     use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::{Config, NodeConfig};
+    use std::sync::Arc;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    pub(super) type TestHandler =
+        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
+
+    pub(super) fn test_handler_with(
+        configure: impl FnOnce(&mut NodeConfig),
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+        UnboundedReceiver<SyncChainServiceMessage>,
+    ) {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+        configure(&mut node_config);
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test db");
+        let peer_list = PeerList::test_mock().expect("peer list");
+        let (handler, sync_rx) =
+            data_handler_stub_with_sync(&config, &peer_list, db, ChainSyncState::new(false, false));
+        (dir, peer_list, handler, sync_rx)
+    }
+
+    pub(super) fn test_handler() -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+    ) {
+        let (dir, peer_list, handler, _sync_rx) = test_handler_with(|_| {});
+        (dir, peer_list, handler)
+    }
+}
+
+#[cfg(test)]
+mod block_body_serve_cap_tests {
+    use super::test_fixtures::{TestHandler, test_handler_with};
+    use super::*;
     use irys_types::{
-        BlockHash, Config, H256, IrysAddress, IrysPeerId, NodeConfig, PeerAddress, PeerListItem,
-        PeerScore,
+        BlockHash, H256, IrysAddress, IrysPeerId, PeerAddress, PeerListItem, PeerScore,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -2145,28 +2195,13 @@ mod block_body_serve_cap_tests {
 
     struct Fixture {
         _dir: irys_testing_utils::tempfile::TempDir,
-        handler: Arc<
-            GossipDataHandler<
-                crate::tests::util::MempoolStub,
-                crate::tests::util::BlockDiscoveryStub,
-            >,
-        >,
+        handler: Arc<TestHandler>,
     }
 
     fn fixture(limit: usize) -> Fixture {
-        let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        node_config.p2p_gossip.max_concurrent_block_body_serves = limit;
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let sync_state = ChainSyncState::new(false, false);
-        let handler = data_handler_stub(&config, &peer_list, db, sync_state);
+        let (dir, _peer_list, handler, _sync_rx) = test_handler_with(|node_config| {
+            node_config.p2p_gossip.max_concurrent_block_body_serves = limit;
+        });
         Fixture { _dir: dir, handler }
     }
 
@@ -2390,22 +2425,19 @@ mod block_body_serve_cap_tests {
 
 #[cfg(test)]
 mod body_fetch_recovery_tests {
+    use super::test_fixtures::{TestHandler, test_handler, test_handler_with};
     use super::*;
     use crate::SyncChainServiceMessage;
     use crate::block_pool::BlockRemovalReason;
-    use crate::tests::util::{FakeGossipServer, data_handler_stub_with_sync, peer_list_item};
+    use crate::tests::util::{FakeGossipServer, peer_list_item};
     use crate::types::GossipResponse;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
     use irys_domain::PeerList;
-    use irys_domain::chain_sync_state::ChainSyncState;
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
-    use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::SealedBlock;
     use irys_types::v2::GossipDataV2;
     use irys_types::{
         Base64, BlockBody, Config, H256, H256List, IrysAddress, IrysBlockHeader, IrysPeerId,
-        NodeConfig, PeerScore, hash_sha256,
+        PeerScore, hash_sha256,
     };
     use irys_utils::circuit_breaker::CircuitBreakerConfig;
     use std::net::SocketAddr;
@@ -2414,37 +2446,13 @@ mod body_fetch_recovery_tests {
     use std::time::Duration;
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    type TestHandler =
-        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
-
-    fn test_handler() -> (
-        irys_testing_utils::tempfile::TempDir,
-        PeerList,
-        Arc<TestHandler>,
-    ) {
-        let (dir, peer_list, handler, _sync_rx) = test_handler_with_sync();
-        (dir, peer_list, handler)
-    }
-
     fn test_handler_with_sync() -> (
         irys_testing_utils::tempfile::TempDir,
         PeerList,
         Arc<TestHandler>,
         UnboundedReceiver<SyncChainServiceMessage>,
     ) {
-        let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let (handler, sync_rx) =
-            data_handler_stub_with_sync(&config, &peer_list, db, ChainSyncState::new(false, false));
-        (dir, peer_list, handler, sync_rx)
+        test_handler_with(|_| {})
     }
 
     fn signed_orphan(config: &Config) -> Arc<IrysBlockHeader> {
@@ -3936,26 +3944,20 @@ mod body_fetch_recovery_tests {
 /// thread-local, so these tests stay on the current-thread runtime.
 #[cfg(test)]
 mod proof_list_admission_order_tests {
+    use super::test_fixtures::{TestHandler, test_handler, test_handler_with as base_handler_with};
     use super::*;
-    use crate::tests::util::{FakeGossipServer, data_handler_stub_with_sync, peer_list_item};
+    use crate::tests::util::{FakeGossipServer, peer_list_item};
     use crate::types::GossipResponse;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
     use irys_domain::PeerList;
-    use irys_domain::chain_sync_state::ChainSyncState;
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
-    use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::ingress::BlockIngressProof;
     use irys_types::v2::GossipDataV2;
     use irys_types::{
-        Config, DataLedger, H256, H256List, IngressProof, IngressProofsList, IrysAddress,
-        IrysBlockHeader, NodeConfig, PeerNetworkError, PeerScore, ingress_proof_group_hash_count,
+        DataLedger, H256, H256List, IngressProof, IngressProofsList, IrysAddress, IrysBlockHeader,
+        PeerNetworkError, PeerScore, ingress_proof_group_hash_count,
         reset_ingress_proof_group_hash_count,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    type TestHandler =
-        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
 
     /// Groups in a list the guard accepts. Push and both pull paths hash each
     /// group once.
@@ -3975,14 +3977,6 @@ mod proof_list_admission_order_tests {
         EmptyMiddle,
     }
 
-    fn test_handler() -> (
-        irys_testing_utils::tempfile::TempDir,
-        PeerList,
-        Arc<TestHandler>,
-    ) {
-        test_handler_with(|_consensus| {})
-    }
-
     fn test_handler_with(
         configure: impl FnOnce(&mut irys_types::ConsensusConfig),
     ) -> (
@@ -3990,19 +3984,8 @@ mod proof_list_admission_order_tests {
         PeerList,
         Arc<TestHandler>,
     ) {
-        let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        configure(node_config.consensus.get_mut());
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let (handler, _sync_rx) =
-            data_handler_stub_with_sync(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let (dir, peer_list, handler, _sync_rx) =
+            base_handler_with(|node_config| configure(node_config.consensus.get_mut()));
         (dir, peer_list, handler)
     }
 
@@ -4138,35 +4121,6 @@ mod proof_list_admission_order_tests {
             "a malformed list must not hash a group"
         );
         assert_eq!(body_requests, 0, "a malformed list must not request a body");
-    }
-
-    #[rstest::rstest]
-    #[case::push(Arrival::Push, WELL_FORMED_GROUPS)]
-    #[case::pull(Arrival::Pull, WELL_FORMED_GROUPS)]
-    #[case::peer_pull(Arrival::PeerPull, WELL_FORMED_GROUPS)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn admitted_proof_list_is_hashed_and_the_body_is_requested(
-        #[case] arrival: Arrival,
-        #[case] group_hashes: u64,
-    ) {
-        let (_dir, peer_list, handler) = test_handler();
-        let header = well_formed_header();
-        assert!(
-            header.is_signature_and_poa_chunk_valid(&handler.config.consensus),
-            "the control list passes admission"
-        );
-
-        let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
-
-        assert_eq!(
-            ingress_proof_group_hash_count(),
-            group_hashes,
-            "admission hashed a different number of groups: {result:?}"
-        );
-        assert!(
-            body_requests > 0,
-            "a well-formed list must request the body, got {result:?}"
-        );
     }
 
     /// `fetch_header_with_retries` does not check the header again. The client
@@ -4333,36 +4287,19 @@ mod proof_list_admission_order_tests {
 
 #[cfg(test)]
 mod execution_payload_tests {
+    use super::test_fixtures::{TestHandler, test_handler as base_test_handler};
     use super::*;
-    use crate::tests::util::{FakeGossipServer, data_handler_stub, peer_list_item};
+    use crate::tests::util::{FakeGossipServer, peer_list_item};
     use crate::types::GossipResponse;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::PeerList;
-    use irys_domain::chain_sync_state::ChainSyncState;
-    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::PeerScore;
     use irys_types::v2::GossipDataV2;
-    use irys_types::{NodeConfig, PeerScore};
     use reth::primitives::proofs::calculate_ommers_root;
     use reth::primitives::{Header, SignedTransaction as _};
     use reth::revm::primitives::B256;
     use reth_ethereum_primitives::{BlockBody as EvmBlockBody, TransactionSigned};
 
-    type TestHandler =
-        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
-
     fn test_handler() -> (irys_testing_utils::tempfile::TempDir, Arc<TestHandler>) {
-        let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let (dir, _peer_list, handler) = base_test_handler();
         (dir, handler)
     }
 
@@ -4691,17 +4628,12 @@ mod execution_payload_tests {
 
 #[cfg(test)]
 mod ingress_tests {
+    use super::test_fixtures::test_handler;
     use super::{announced_chunk_key, body_matches_claim};
-    use crate::tests::util::data_handler_stub;
     use irys_actors::ChunkIngressMessage;
-    use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
-    use irys_domain::PeerList;
-    use irys_domain::chain_sync_state::ChainSyncState;
-    use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::ingress::{IngressProof, IngressProofV2};
     use irys_types::{
-        Config, DataRoot, GossipRequestV2, H256, IrysAddress, IrysPeerId, IrysSignature,
-        NodeConfig, Signature,
+        DataRoot, GossipRequestV2, H256, IrysAddress, IrysPeerId, IrysSignature, Signature,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4738,18 +4670,7 @@ mod ingress_tests {
 
     #[tokio::test]
     async fn over_limit_rejection_is_not_marked_seen() {
-        let temp_dir = TempDirBuilder::new().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = temp_dir.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test database");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let mut handler =
-            data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let (_temp_dir, _peer_list, mut handler) = test_handler();
         let (service_senders, mut service_receivers) =
             irys_actors::test_helpers::build_test_service_senders();
         Arc::get_mut(&mut handler)
@@ -4785,10 +4706,10 @@ mod ingress_tests {
             chunk_start: 0,
             chunk_end: 1,
             ingress_root: irys_types::IngressRoot(H256::random()),
-            chain_id: config.consensus.chain_id,
+            chain_id: handler.config.consensus.chain_id,
             anchor: H256::random(),
         });
-        let proof_id = proof.id(&config.data_tree_geometry());
+        let proof_id = proof.id(&handler.config.data_tree_geometry());
         let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(7));
         let request = || GossipRequestV2 {
             peer_id,
@@ -4822,18 +4743,7 @@ mod ingress_tests {
 
     #[tokio::test]
     async fn unstaked_rejection_is_retried_after_signer_becomes_staked() {
-        let temp_dir = TempDirBuilder::new().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = temp_dir.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test database");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let mut handler =
-            data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let (_temp_dir, _peer_list, mut handler) = test_handler();
         let (service_senders, mut service_receivers) =
             irys_actors::test_helpers::build_test_service_senders();
         Arc::get_mut(&mut handler)
@@ -4874,10 +4784,10 @@ mod ingress_tests {
             chunk_start: 0,
             chunk_end: 1,
             ingress_root: irys_types::IngressRoot(H256::random()),
-            chain_id: config.consensus.chain_id,
+            chain_id: handler.config.consensus.chain_id,
             anchor: H256::random(),
         });
-        let proof_id = proof.id(&config.data_tree_geometry());
+        let proof_id = proof.id(&handler.config.data_tree_geometry());
         let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(9));
         let request = || GossipRequestV2 {
             peer_id,

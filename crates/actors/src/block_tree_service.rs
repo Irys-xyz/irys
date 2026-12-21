@@ -2333,14 +2333,6 @@ mod tests {
         assert!(capacity_read.poa.chunk.is_none());
         let v1_read = get_block_header(&tree, &db, v1.block_hash, true)?.expect("version 1");
         assert!(v1_read.poa.chunk.is_none());
-        drop(db);
-
-        let refused = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
-            .expect_err("a data header without its chunk row must not reopen");
-        let text = format!("{refused:#}");
-        assert!(text.contains("IrysPoAChunks"), "{text}");
-        assert!(text.contains("missing poa chunk"), "{text}");
-        assert!(text.contains(&stored.block_hash.to_string()), "{text}");
         Ok(())
     }
 

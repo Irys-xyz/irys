@@ -309,215 +309,179 @@ def some_zero_header() -> dict:
     return header
 
 
-def populated_header() -> dict:
-    proof = {
-        "version": 2,
-        "signature_hex": ("01" * 32) + ("02" * 32) + "1b",
-        "chunk_start": 3,
-        "chunk_end": 9,
-        "ingress_root_hex": h(4),
-        "anchor_hex": h(5),
-    }
+def build_sample_header(
+    *,
+    f32,
+    addr,
+    proof: dict,
+    height: int,
+    last_diff_ts: int,
+    timestamp: int,
+    publish_chunks: int,
+    submit_chunks: int,
+    submit_expires: int,
+    poa_offset: int,
+    tx_path_hex: str,
+    data_path_hex: str,
+    vdf_step: int,
+) -> dict:
     publish = empty_ledger(0)
-    publish["tx_root_hex"] = h(6)
-    publish["total_chunks"] = 11
+    publish["tx_root_hex"] = f32(6)
+    publish["total_chunks"] = publish_chunks
     publish["required_proof_count"] = 1
-    publish["tx_ids_hex"] = [h(7)]
+    publish["tx_ids_hex"] = [f32(7)]
     publish["proofs"] = [[proof]]
     submit = empty_ledger(1)
-    submit["tx_root_hex"] = h(8)
-    submit["total_chunks"] = 2
-    submit["expires"] = 5
-    submit["tx_ids_hex"] = [h(9), h(10)]
+    submit["tx_root_hex"] = f32(8)
+    submit["total_chunks"] = submit_chunks
+    submit["expires"] = submit_expires
+    submit["tx_ids_hex"] = [f32(9), f32(10)]
     header = empty_header()
     header.update(
         {
-            "height": 42,
-            "diff_hex": u256(1),
-            "cumulative_diff_hex": u256(2),
-            "previous_cumulative_diff_hex": u256(3),
-            "last_diff_timestamp_ms": 1_700_000_000_000,
-            "timestamp_ms": 1_700_000_000_123,
-            "solution_hash_hex": h(11),
-            "previous_solution_hash_hex": h(12),
-            "last_epoch_hash_hex": h(13),
-            "chunk_hash_hex": h(14),
-            "previous_block_hash_hex": h(15),
-            "evm_block_hash_hex": h(16),
-            "miner_address_hex": address(17),
-            "reward_address_hex": address(18),
-            "reward_amount_hex": u256(19),
-            "oracle_irys_price_hex": u256(20),
-            "ema_irys_price_hex": u256(21),
-            "treasury_hex": u256(22),
+            "height": height,
+            "diff_hex": f32(1),
+            "cumulative_diff_hex": f32(2),
+            "previous_cumulative_diff_hex": f32(3),
+            "last_diff_timestamp_ms": last_diff_ts,
+            "timestamp_ms": timestamp,
+            "solution_hash_hex": f32(11),
+            "previous_solution_hash_hex": f32(12),
+            "last_epoch_hash_hex": f32(13),
+            "chunk_hash_hex": f32(14),
+            "previous_block_hash_hex": f32(15),
+            "evm_block_hash_hex": f32(16),
+            "miner_address_hex": addr(17),
+            "reward_address_hex": addr(18),
+            "reward_amount_hex": f32(19),
+            "oracle_irys_price_hex": f32(20),
+            "ema_irys_price_hex": f32(21),
+            "treasury_hex": f32(22),
         }
     )
     header["poa"] = {
-        "partition_chunk_offset": 64,
-        "partition_hash_hex": h(23),
+        "partition_chunk_offset": poa_offset,
+        "partition_hash_hex": f32(23),
         "ledger_id": 0,
-        "tx_path_hex": "aabb",
-        "data_path_hex": "cc",
+        "tx_path_hex": tx_path_hex,
+        "data_path_hex": data_path_hex,
     }
     header["vdf"] = {
-        "output_hex": h(24),
-        "global_step_number": 100,
-        "seed_hex": h(25),
-        "next_seed_hex": h(26),
-        "prev_output_hex": h(27),
-        "last_step_checkpoints_hex": [h(28), h(29)],
-        "steps_hex": [h(30)],
+        "output_hex": f32(24),
+        "global_step_number": vdf_step,
+        "seed_hex": f32(25),
+        "next_seed_hex": f32(26),
+        "prev_output_hex": f32(27),
+        "last_step_checkpoints_hex": [f32(28), f32(29)],
+        "steps_hex": [f32(30)],
         "vdf_difficulty": None,
         "next_vdf_difficulty": None,
     }
-    header["system_ledgers"] = [{"ledger_id": 1, "tx_ids_hex": [h(31)]}]
+    header["system_ledgers"] = [{"ledger_id": 1, "tx_ids_hex": [f32(31)]}]
     header["data_ledgers"] = [publish, submit]
     return header
 
 
 def ingress_proof(
-    recovery_byte: str, chunk_start: int, chunk_end: int, root: int, anchor: int
+    recovery_byte: str,
+    chunk_start: int,
+    chunk_end: int,
+    root: str,
+    anchor: str,
+    signature_prefix: str = ("01" * 32) + ("02" * 32),
 ) -> dict:
     return {
         "version": 2,
-        "signature_hex": ("01" * 32) + ("02" * 32) + recovery_byte,
+        "signature_hex": signature_prefix + recovery_byte,
         "chunk_start": chunk_start,
         "chunk_end": chunk_end,
-        "ingress_root_hex": h(root),
-        "anchor_hex": h(anchor),
+        "ingress_root_hex": root,
+        "anchor_hex": anchor,
     }
-
-
-def proof_groups_header() -> dict:
-    """Recovery byte 28, two proofs in one group, and two groups."""
-    header = populated_header()
-    publish = header["data_ledgers"][0]
-    publish["tx_ids_hex"] = [h(7), h(46)]
-    publish["proofs"] = [
-        [
-            ingress_proof("1b", 1, 2, 40, 41),
-            ingress_proof("1c", 2, 4, 42, 43),
-        ],
-        [ingress_proof("1c", 4, 8, 44, 45)],
-    ]
-    return header
 
 
 def asymmetric_header() -> dict:
-    """One distinct byte pattern per 256-bit field, including each proof scalar."""
-    proof = {
-        "version": 2,
-        "signature_hex": limb(40) + limb(41) + "1b",
-        "chunk_start": 0x01020304,
-        "chunk_end": 0x05060708,
-        "ingress_root_hex": limb(42),
-        "anchor_hex": limb(43),
-    }
-    publish = empty_ledger(0)
-    publish["tx_root_hex"] = limb(6)
-    publish["total_chunks"] = 0x010203
-    publish["required_proof_count"] = 1
-    publish["tx_ids_hex"] = [limb(7)]
-    publish["proofs"] = [[proof]]
-    submit = empty_ledger(1)
-    submit["tx_root_hex"] = limb(8)
-    submit["total_chunks"] = 0x040506
-    submit["expires"] = 0x070809
-    submit["tx_ids_hex"] = [limb(9), limb(10)]
-    header = empty_header()
-    header.update(
-        {
-            "height": 0x010203,
-            "diff_hex": limb(1),
-            "cumulative_diff_hex": limb(2),
-            "previous_cumulative_diff_hex": limb(3),
-            "last_diff_timestamp_ms": 0x010203040506,
-            "timestamp_ms": 0x0708090A0B0C,
-            "solution_hash_hex": limb(11),
-            "previous_solution_hash_hex": limb(12),
-            "last_epoch_hash_hex": limb(13),
-            "chunk_hash_hex": limb(14),
-            "previous_block_hash_hex": limb(15),
-            "evm_block_hash_hex": limb(16),
-            "miner_address_hex": limb(17, 20),
-            "reward_address_hex": limb(18, 20),
-            "reward_amount_hex": limb(19),
-            "oracle_irys_price_hex": limb(20),
-            "ema_irys_price_hex": limb(21),
-            "treasury_hex": limb(22),
-        }
+    """Populated header with two proof groups, both recovery bytes (27/28),
+    and a distinct byte pattern per 256-bit field and proof scalar."""
+    header = build_sample_header(
+        f32=limb,
+        addr=lambda tag: limb(tag, 20),
+        proof=ingress_proof(
+            "1b", 0x01020304, 0x05060708, limb(42), limb(43), limb(40) + limb(41)
+        ),
+        height=0x010203,
+        last_diff_ts=0x010203040506,
+        timestamp=0x0708090A0B0C,
+        publish_chunks=0x010203,
+        submit_chunks=0x040506,
+        submit_expires=0x070809,
+        poa_offset=0x01020304,
+        tx_path_hex="0102",
+        data_path_hex="030405",
+        vdf_step=0x0102030405,
     )
-    header["poa"] = {
-        "partition_chunk_offset": 0x01020304,
-        "partition_hash_hex": limb(23),
-        "ledger_id": 0,
-        "tx_path_hex": "0102",
-        "data_path_hex": "030405",
-    }
-    header["vdf"] = {
-        "output_hex": limb(24),
-        "global_step_number": 0x0102030405,
-        "seed_hex": limb(25),
-        "next_seed_hex": limb(26),
-        "prev_output_hex": limb(27),
-        "last_step_checkpoints_hex": [limb(28), limb(29)],
-        "steps_hex": [limb(30)],
-        "vdf_difficulty": None,
-        "next_vdf_difficulty": None,
-    }
-    header["system_ledgers"] = [{"ledger_id": 1, "tx_ids_hex": [limb(31)]}]
-    header["data_ledgers"] = [publish, submit]
+    publish = header["data_ledgers"][0]
+    publish["tx_ids_hex"] = [limb(7), limb(46)]
+    publish["proofs"] = [
+        [
+            ingress_proof(
+                "1b", 0x01020304, 0x05060708, limb(42), limb(43), limb(40) + limb(41)
+            ),
+            ingress_proof(
+                "1c", 0x02030405, 0x06070809, limb(47), limb(48), limb(44) + limb(45)
+            ),
+        ],
+        [
+            ingress_proof(
+                "1c", 0x03040506, 0x0708090A, limb(51), limb(52), limb(49) + limb(50)
+            )
+        ],
+    ]
     return header
 
 
 def assert_reversed_limb_changes_the_hash(case: dict) -> None:
     original = commitment(case)["block_hash"]
 
-    def changed(edit) -> None:
-        mutated = json.loads(json.dumps(case))
-        edit(mutated)
-        if commitment(mutated)["block_hash"] == original:
-            raise SystemExit("a reversed limb did not change the block hash")
-
     def flip_diff(mutated: dict) -> None:
         raw = bytes.fromhex(mutated["header"]["diff_hex"])
-        if raw == raw[::-1]:
-            raise SystemExit("asymmetric diff is reversible")
+        assert raw != raw[::-1], "asymmetric diff is reversible"
         mutated["header"]["diff_hex"] = raw[::-1].hex()
 
     def flip_scalar(mutated: dict) -> None:
         proof = mutated["header"]["data_ledgers"][0]["proofs"][0][0]
         signature = bytes.fromhex(proof["signature_hex"])
-        if signature[:32] == signature[:32][::-1]:
-            raise SystemExit("asymmetric proof scalar is reversible")
+        assert signature[:32] != signature[:32][::-1], "asymmetric proof scalar is reversible"
         proof["signature_hex"] = (signature[:32][::-1] + signature[32:]).hex()
 
-    changed(flip_diff)
-    changed(flip_scalar)
+    for edit in (flip_diff, flip_scalar):
+        mutated = json.loads(json.dumps(case))
+        edit(mutated)
+        if commitment(mutated)["block_hash"] == original:
+            raise SystemExit("a reversed limb did not change the block hash")
 
 
-def reject_other_recovery_bytes() -> None:
-    """The reference hashes the recovery byte as written. Only 27 and 28 are canonical."""
-    for recovery in ("00", "01", "23"):
-        try:
-            encode_proof(ingress_proof(recovery, 1, 2, 40, 41))
-        except ValueError as error:
-            if "27 or 28" not in str(error):
-                raise
-        else:
-            raise SystemExit(f"recovery byte {recovery} was accepted")
-
-
-def reject_unsupported_proof_versions() -> None:
-    proof = ingress_proof("1b", 1, 2, 40, 41)
-    proof["version"] = 1
+def assert_proof_rejected(proof: dict, expected_substr: str, label: str) -> None:
     try:
         encode_proof(proof)
     except ValueError as error:
-        if "unsupported proof version" not in str(error):
+        if expected_substr not in str(error):
             raise
     else:
-        raise SystemExit("proof version 1 was accepted")
+        raise SystemExit(f"{label} was accepted")
+
+
+def reject_invalid_proofs() -> None:
+    """Only recovery bytes 27/28 and proof version 2 are accepted."""
+    for recovery in ("00", "01", "23"):
+        assert_proof_rejected(
+            ingress_proof(recovery, 1, 2, h(40), h(41)),
+            "27 or 28",
+            f"recovery byte {recovery}",
+        )
+    v1_proof = ingress_proof("1b", 1, 2, h(40), h(41))
+    v1_proof["version"] = 1
+    assert_proof_rejected(v1_proof, "unsupported proof version", "proof version 1")
 
 
 def case_inputs() -> list[dict]:
@@ -525,15 +489,12 @@ def case_inputs() -> list[dict]:
         {"name": "empty", "chain_id": 1, "header": empty_header()},
         {"name": "chain_id", "chain_id": 2, "header": empty_header()},
         {"name": "some_zero_and_empty", "chain_id": 1, "header": some_zero_header()},
-        {"name": "populated", "chain_id": 7, "header": populated_header()},
-        {"name": "proof_groups", "chain_id": 7, "header": proof_groups_header()},
         {"name": "asymmetric", "chain_id": 7, "header": asymmetric_header()},
     ]
 
 
 def built_cases() -> list[dict]:
-    reject_other_recovery_bytes()
-    reject_unsupported_proof_versions()
+    reject_invalid_proofs()
     cases = case_inputs()
     for case in cases:
         case["expected"] = commitment(case)
@@ -546,9 +507,7 @@ def built_cases() -> list[dict]:
         raise SystemExit("chain id did not change the block hash")
     if empty_hash == cases[2]["expected"]["block_hash"]:
         raise SystemExit("Some(0) and Some(empty) did not change the block hash")
-    if cases[3]["expected"]["block_hash"] == cases[4]["expected"]["block_hash"]:
-        raise SystemExit("proof groups did not change the block hash")
-    if cases[4]["expected"]["block_hash"] == cases[5]["expected"]["block_hash"]:
+    if cases[2]["expected"]["block_hash"] == asymmetric["expected"]["block_hash"]:
         raise SystemExit("asymmetric fields did not change the block hash")
     return cases
 

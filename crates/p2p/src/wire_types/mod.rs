@@ -64,29 +64,16 @@ pub(crate) use crate::types::{
 /// These types must only be used with JSON serialization — other formats
 /// (bincode, msgpack, etc.) will produce incorrect output.
 macro_rules! impl_json_version_tagged_serde {
-    ($enum_name:ident { $($version:literal => $variant:ident($inner:ty) $(check($check:path))? $(encode($encode:path))? $(decode($decode:path))?),+ $(,)? }) => {
+    ($enum_name:ident { $($version:literal => $variant:ident($inner:ty)),+ $(,)? }) => {
         impl serde::Serialize for $enum_name {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 use serde::ser::SerializeMap as _;
-                macro_rules! apply_encode {
-                    ($value:expr, $hook:path) => {{
-                        let mut value = $value;
-                        $hook(&mut value);
-                        value
-                    }};
-                    ($value:expr,) => {
-                        $value
-                    };
-                }
                 let (version, inner_value) = match self {
                     $(
-                        Self::$variant(inner) => {
-                            let inner_value = apply_encode!(
-                                serde_json::to_value(inner).map_err(serde::ser::Error::custom)?,
-                                $($encode)?
-                            );
-                            ($version as u8, inner_value)
-                        }
+                        Self::$variant(inner) => (
+                            $version as u8,
+                            serde_json::to_value(inner).map_err(serde::ser::Error::custom)?,
+                        ),
                     )+
                 };
                 if let serde_json::Value::Object(inner_map) = inner_value {
@@ -141,12 +128,6 @@ macro_rules! impl_json_version_tagged_serde {
                         match version {
                             $(
                                 Some($version) => {
-                                    $(
-                                        $check(&fields).map_err(serde::de::Error::custom)?;
-                                    )?
-                                    $(
-                                        $decode(&mut fields);
-                                    )?
                                     let inner: $inner = serde_json::from_value(
                                         serde_json::Value::Object(fields),
                                     )

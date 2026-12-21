@@ -105,15 +105,28 @@ fn test_block_header_roundtrip() {
     assert_eq!(canonical, roundtrip);
 }
 
-#[test]
-fn test_signed_version_2_block_header_roundtrip() {
-    let inner = match canonical_block_header() {
+fn canonical_block_header_v1_inner() -> irys_types::IrysBlockHeaderV1 {
+    match canonical_block_header() {
         irys_types::IrysBlockHeader::V1(inner) => inner,
         irys_types::IrysBlockHeader::V2(_) => unreachable!("the version 1 fixture changed"),
-    };
+    }
+}
+
+fn signed_v2_block_header(
+    edit: impl FnOnce(&mut irys_types::IrysBlockHeaderV1),
+) -> irys_types::IrysBlockHeader {
+    let mut inner = canonical_block_header_v1_inner();
+    edit(&mut inner);
     let mut canonical = irys_types::IrysBlockHeader::V2(inner);
-    let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
-    signer.sign_block_header(&mut canonical).unwrap();
+    IrysSigner::random_signer(&ConsensusConfig::testing())
+        .sign_block_header(&mut canonical)
+        .unwrap();
+    canonical
+}
+
+#[test]
+fn test_signed_version_2_block_header_roundtrip() {
+    let canonical = signed_v2_block_header(|_| {});
 
     let wire_type: wire::IrysBlockHeader = canonical.clone().into();
     let wire_json = serde_json::to_string(&wire_type).unwrap();
@@ -125,75 +138,6 @@ fn test_signed_version_2_block_header_roundtrip() {
     assert_eq!(roundtrip, canonical);
 }
 
-/// A version 2 ledger may arrive as a positional array. Proofs are index 5.
-/// Recovery bytes 0, 1 and 35 are refused. Bytes 27 and 28 decode.
-/// Version 1 keeps the same array.
-#[test]
-fn version_2_positional_ledger_checks_proof_recovery_bytes() {
-    use irys_types::ToBase58 as _;
-
-    let inner = match canonical_block_header() {
-        irys_types::IrysBlockHeader::V1(inner) => inner,
-        irys_types::IrysBlockHeader::V2(_) => unreachable!("the version 1 fixture changed"),
-    };
-    let mut canonical = irys_types::IrysBlockHeader::V2(inner);
-    IrysSigner::random_signer(&ConsensusConfig::testing())
-        .sign_block_header(&mut canonical)
-        .unwrap();
-    let proof_signature = canonical.data_ledgers[0].proofs.as_ref().unwrap().0[0][0]
-        .signature
-        .as_bytes();
-    let wire_type: wire::IrysBlockHeader = canonical.clone().into();
-    let json = serde_json::to_value(&wire_type).unwrap();
-    let keys = [
-        "ledgerId",
-        "txRoot",
-        "txIds",
-        "totalChunks",
-        "expires",
-        "proofs",
-        "requiredProofCount",
-    ];
-
-    let positional = |recovery: u8| {
-        let mut value = json.clone();
-        let ledger = value["dataLedgers"][0].take();
-        let mut fields: Vec<serde_json::Value> = keys
-            .iter()
-            .map(|key| ledger.get(*key).cloned().unwrap_or(serde_json::Value::Null))
-            .collect();
-        let mut bytes = proof_signature;
-        bytes[64] = recovery;
-        fields[5][0][0]["signature"] = serde_json::Value::String(bytes.as_slice().to_base58());
-        value["dataLedgers"][0] = serde_json::Value::Array(fields);
-        value
-    };
-
-    for recovery in [27_u8, 28] {
-        serde_json::from_value::<wire::IrysBlockHeader>(positional(recovery))
-            .unwrap_or_else(|err| panic!("positional recovery {recovery} must decode: {err}"));
-    }
-    for recovery in [0_u8, 1, 35] {
-        let err = serde_json::from_value::<wire::IrysBlockHeader>(positional(recovery))
-            .expect_err("a positional version 2 proof must refuse this recovery byte");
-        assert!(
-            err.to_string().contains("27 or 28"),
-            "positional recovery {recovery}: {err}"
-        );
-    }
-
-    let version_1: wire::IrysBlockHeader = canonical_block_header().into();
-    let mut version_1_json = serde_json::to_value(&version_1).unwrap();
-    let ledger = version_1_json["dataLedgers"][0].take();
-    version_1_json["dataLedgers"][0] = serde_json::Value::Array(
-        keys.iter()
-            .map(|key| ledger.get(*key).cloned().unwrap_or(serde_json::Value::Null))
-            .collect(),
-    );
-    serde_json::from_value::<wire::IrysBlockHeader>(version_1_json)
-        .expect("version 1 still accepts a positional ledger");
-}
-
 /// The version 2 block hash tells `None`, `Some(0)` and `Some(empty)` apart, so
 /// the gossip JSON must keep them apart: a lost form changes the hash.
 #[rstest::rstest]
@@ -201,37 +145,22 @@ fn version_2_positional_ledger_checks_proof_recovery_bytes() {
 #[case::zero(Some(0))]
 fn version_2_gossip_json_keeps_optional_field_forms(#[case] zero: Option<u8>) {
     let chain_id = ConsensusConfig::testing().chain_id;
-    let mut inner = match canonical_block_header() {
-        irys_types::IrysBlockHeader::V1(inner) => inner,
-        irys_types::IrysBlockHeader::V2(_) => unreachable!("the version 1 fixture changed"),
-    };
-    inner.poa.ledger_id = zero.map(u32::from);
-    inner.poa.tx_path = zero.map(|_| irys_types::Base64(vec![]));
-    inner.poa.data_path = zero.map(|_| irys_types::Base64(vec![]));
-    inner.poa.chunk = zero.map(|_| irys_types::Base64(vec![]));
-    inner.vdf_limiter_info.vdf_difficulty = zero.map(u64::from);
-    inner.vdf_limiter_info.next_vdf_difficulty = zero.map(u64::from);
-    for ledger in &mut inner.data_ledgers {
-        ledger.expires = zero.map(u64::from);
-        ledger.required_proof_count = zero;
-        ledger.proofs = zero.map(|_| irys_types::IngressProofsList(vec![]));
-    }
-    let mut canonical = irys_types::IrysBlockHeader::V2(inner);
-    IrysSigner::random_signer(&ConsensusConfig::testing())
-        .sign_block_header(&mut canonical)
-        .unwrap();
+    let canonical = signed_v2_block_header(|inner| {
+        inner.poa.ledger_id = zero.map(u32::from);
+        inner.poa.tx_path = zero.map(|_| irys_types::Base64(vec![]));
+        inner.poa.data_path = zero.map(|_| irys_types::Base64(vec![]));
+        inner.poa.chunk = zero.map(|_| irys_types::Base64(vec![]));
+        inner.vdf_limiter_info.vdf_difficulty = zero.map(u64::from);
+        inner.vdf_limiter_info.next_vdf_difficulty = zero.map(u64::from);
+        for ledger in &mut inner.data_ledgers {
+            ledger.expires = zero.map(u64::from);
+            ledger.required_proof_count = zero;
+            ledger.proofs = zero.map(|_| irys_types::IngressProofsList(vec![]));
+        }
+    });
 
     let wire_type: wire::IrysBlockHeader = canonical.clone().into();
     let wire_json = serde_json::to_string(&wire_type).unwrap();
-    let wire_value: serde_json::Value = serde_json::from_str(&wire_json).unwrap();
-    if zero.is_none() {
-        assert!(
-            wire_value.pointer("/poa/chunk").is_none(),
-            "capacity JSON omits chunk: {wire_json}"
-        );
-    } else {
-        assert!(wire_value.pointer("/poa/chunk").is_some());
-    }
     let deserialized: wire::IrysBlockHeader = serde_json::from_str(&wire_json).unwrap();
     let roundtrip: irys_types::IrysBlockHeader = deserialized.into();
 

@@ -43,59 +43,35 @@ fn open_ro(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
         .wrap_err_with(|| format!("open read-only database at {}", path.display()))
 }
 
-fn open_debug_consensus(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
+fn check_read_only_stamp(label: &str, version: Option<u32>) -> eyre::Result<()> {
+    let current = u32::from(irys_types::DatabaseVersion::CURRENT);
+    match version {
+        Some(v) if v == current || v == u32::from(irys_types::DatabaseVersion::V7) => Ok(()),
+        Some(v) if v > current => eyre::bail!(
+            "{label} database schema version {v} is newer than this binary supports (version {current})."
+        ),
+        Some(v) => eyre::bail!(
+            "{label} database schema version {v} needs migration before read-only inspection."
+        ),
+        None => eyre::bail!("{label} database has no schema stamp."),
+    }
+}
+
+/// Opens a consensus MDBX environment read-only after an O(1) schema-stamp
+/// check. Does not scan tables, so post-mortem inspection still works on
+/// corrupt databases.
+pub fn open_debug_consensus(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
     let env = open_ro(path)?;
-    require_debug_consensus(&env)?;
+    let version = env.view(irys_database::database_schema_version)??;
+    check_read_only_stamp("Consensus", version)?;
     Ok(env)
 }
 
 fn open_debug_cache(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
-    use irys_database::reth_db::Database as _;
-    use irys_types::DatabaseVersion;
-
     let env = open_ro(path)?;
-    let current = u32::from(DatabaseVersion::CURRENT);
     let version = env.view(irys_database::cache_database_schema_version)??;
-    match version {
-        Some(version) if version == current => {}
-        Some(version) if version == u32::from(DatabaseVersion::V7) => {
-            irys_database::migration::scan_v7_cache_rows(&env)?;
-        }
-        Some(version) if version > current => {
-            eyre::bail!(
-                "Cache database schema version {version} is newer than this binary supports (version {current}). Use the newer binary or restore from backup."
-            );
-        }
-        Some(version) => {
-            eyre::bail!(
-                "Cache database schema version {version} needs migration. Open the database read-write before this command."
-            );
-        }
-        None => {
-            eyre::bail!(
-                "Cache database has no schema stamp. Open the database read-write before this command."
-            );
-        }
-    }
+    check_read_only_stamp("Cache", version)?;
     Ok(env)
-}
-
-fn require_debug_consensus(env: &DatabaseEnv) -> eyre::Result<()> {
-    use irys_database::reth_db::Database as _;
-    use irys_types::DatabaseVersion;
-
-    irys_database::migration::refuse_unbootable_consensus(env)?;
-    let current = u32::from(DatabaseVersion::CURRENT);
-    let version = env.view(irys_database::database_schema_version)??;
-    match version {
-        Some(version) if version == current || version == u32::from(DatabaseVersion::V7) => Ok(()),
-        Some(version) => eyre::bail!(
-            "Consensus database schema version {version} needs migration. Open the database read-write before this command."
-        ),
-        None => eyre::bail!(
-            "Consensus database has no schema stamp. Open the database read-write before this command."
-        ),
-    }
 }
 
 fn _promotion_debug() -> eyre::Result<()> {
@@ -233,62 +209,35 @@ mod tests {
     }
 
     #[test]
-    fn delayed_v7_cache_scan_under_a_short_timeout_still_opens() {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::reth_db::mdbx::MaxReadTransactionDuration;
-        use irys_database::tables::CacheTables;
-        use irys_types::DatabaseVersion;
-        use std::time::{Duration, Instant};
+    fn corrupt_v7_and_v8_debug_dbs_open_with_stamp_check_only() {
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::tables::IrysBlockHeaders;
+        use irys_types::{DatabaseVersion, H256};
 
-        const TIMEOUT: Duration = Duration::from_millis(200);
-        let root = TempDirBuilder::new().build();
-        let cache_path = root.path().join("cache");
-        let cache = open_or_create_db(
-            &cache_path,
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("create cache");
-        cache
-            .update_eyre(|tx| {
-                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+        for version in [DatabaseVersion::V7, DatabaseVersion::CURRENT] {
+            let root = TempDirBuilder::new().build();
+            let db_path = root.path().join("consensus");
+            let db = open_or_create_db(
+                &db_path,
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing().expect("testing args"),
+            )
+            .expect("create db");
+            db.update(|tx| -> eyre::Result<()> {
+                irys_database::set_database_schema_version(tx, version)?;
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(H256::repeat_byte(0xAA)),
+                    RawValue::from_vec(vec![0xFF, 0x00]),
+                )?;
                 Ok(())
             })
-            .expect("stamp V7");
-        drop(cache);
+            .expect("seed outer")
+            .expect("seed inner");
+            drop(db);
 
-        let limited = open_or_create_db(
-            &cache_path,
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing()
-                .expect("testing args")
-                .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Set(TIMEOUT))),
-        )
-        .expect("reopen with a short read limit");
-        let limited_scan = limited.view_eyre(|tx| {
-            std::thread::sleep(TIMEOUT + Duration::from_millis(300));
-            irys_database::migration::validate_v7_cache_rows(tx)
-        });
-        assert!(
-            limited_scan.is_err(),
-            "a short read limit must stop a delayed cache scan"
-        );
-
-        irys_database::migration::set_full_scan_delay_for_test(
-            TIMEOUT + Duration::from_millis(300),
-        );
-        let started = Instant::now();
-        irys_database::migration::scan_v7_cache_rows(&limited)
-            .expect("the production scan disables the short read limit");
-        assert!(
-            started.elapsed() >= TIMEOUT,
-            "the production scan must run the delayed read on the limited env"
-        );
-
-        assert!(
-            format!("{:?}", super::debug_open_arguments()).contains("Unbounded"),
-            "the debug open must not set a read duration"
-        );
+            let _env = open_debug_consensus(&db_path)
+                .expect("debug open must not refuse a corrupt row on a readable stamp");
+        }
     }
 
     #[test]

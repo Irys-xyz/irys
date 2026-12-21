@@ -127,10 +127,10 @@ A group is those proofs in order and has no length before each proof. A later
 version must select its length from the version byte.
 
 A signature is `be256(r) || be256(s) || u8(v)`. The hash stores `v` as 27 or
-28. JSON carries the 65 bytes as base58. A version 2 header, and each ingress
-proof inside that header, accepts only 27 or 28. Any other last byte is
-rejected. The compact encoding stores the same parity as 0 or 1, and a version
-2 header rejects any other compact parity byte.
+28. JSON carries the 65 bytes as base58; decoding canonicalizes parity to 27
+or 28 (mapping `0`/`27` and even EIP-155 values to 27, `1`/`28` and odd
+EIP-155 values to 28, and rejecting invalid parity bytes such as 2). Local
+storage encodes the same parity as 0 or 1 and rejects any other parity byte.
 
 An external verifier must apply that same rule before it hashes. A block proof
 omits the transaction ID, the data root, the data size and the chain ID.
@@ -177,8 +177,8 @@ Validation rejects a version 2 header that has one of these values:
 - `poa.ledger_id` without PoA paths. A capacity PoA names no ledger, also when
   its partition is in a data ledger.
 - A `poa.chunk` on a capacity PoA. A capacity PoA has no ledger id, no paths,
-  and no chunk. JSON omits the `chunk` key. Validation rebuilds the entropy
-  chunk and checks `chunk_hash` and `solution_hash` against those bytes.
+  and no chunk. Validation rebuilds the entropy chunk and checks `chunk_hash`
+  and `solution_hash` against those bytes.
   A data PoA carries both paths, the ledger id, and the packed chunk.
 - PoA paths without `poa.ledger_id`.
 - A system ledger entry with no transaction IDs. The header omits the entry.
