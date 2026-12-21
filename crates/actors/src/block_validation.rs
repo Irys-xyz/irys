@@ -4130,6 +4130,28 @@ mod poa_assignment_packing_tests {
     use irys_types::partition_resize::PartitionResizeState;
     use std::sync::{Arc, RwLock};
 
+    pub(super) fn fission_resize(
+        partition_chunks: u64,
+        active_iterations: u32,
+    ) -> PartitionResizeState {
+        PartitionResizeState {
+            params: Fission {
+                activation_timestamp: UnixTimestamp::from_secs(0),
+                partition_chunks,
+                recall_chunks: 2,
+                target_ingress_bytes_per_second: 32,
+                minimum_partition_ids: 0,
+                entropy_packing_iterations: active_iterations,
+                activation_difficulty: None,
+            },
+            activation_height: 4,
+            activation_hash: H256::repeat_byte(0xA1),
+            sampling_origin: 0,
+            preserved_id_floor: 0,
+            reference_partition_chunks: partition_chunks,
+        }
+    }
+
     fn guards(
         config: &ConsensusConfig,
     ) -> (
@@ -4225,22 +4247,7 @@ mod poa_assignment_packing_tests {
         let partition_chunks = epoch_snapshot.partition_chunks();
         // `partition_resize` is set, so `active_partition_packing` returns ACTIVE,
         // not the global legacy count.
-        epoch_snapshot.partition_resize = Some(PartitionResizeState {
-            params: Fission {
-                activation_timestamp: UnixTimestamp::from_secs(0),
-                partition_chunks,
-                recall_chunks: 2,
-                target_ingress_bytes_per_second: 32,
-                minimum_partition_ids: 0,
-                entropy_packing_iterations: ACTIVE,
-                activation_difficulty: None,
-            },
-            activation_height: 4,
-            activation_hash: H256::repeat_byte(0xA1),
-            sampling_origin: 0,
-            preserved_id_floor: 0,
-            reference_partition_chunks: partition_chunks,
-        });
+        epoch_snapshot.partition_resize = Some(fission_resize(partition_chunks, ACTIVE));
         let stamp = PartitionPacking::Sha256Matrix { iterations: STAMP };
         epoch_snapshot
             .partition_assignments
@@ -9474,19 +9481,24 @@ mod tests {
             .expect("fee for num_partitions_per_slot replicas is sufficient");
     }
 
-    /// A term fee priced on the epochs left in the height cycle is enough before Delta.
-    /// From Delta it must cover the full `epoch_length`, which is how long a slot is kept.
-    #[rstest::rstest]
-    #[case::one_year(DataLedger::OneYear)]
-    #[case::thirty_day(DataLedger::ThirtyDay)]
-    fn term_only_price_requires_full_term_from_delta(#[case] ledger: DataLedger) {
+    /// Delta active at the mock header's timestamp. `before_delta` is one second earlier.
+    /// The returned EMA is for the header before a test changes its height.
+    fn config_priced_at(
+        replicas: Option<ReplicaCount>,
+        ingress_proofs: Option<u8>,
+    ) -> (Config, IrysBlockHeader, Arc<EmaSnapshot>, UnixTimestamp) {
         use irys_types::hardfork_config::Delta;
 
-        let mut header = IrysBlockHeader::new_mock_header();
+        let header = IrysBlockHeader::new_mock_header();
         let activation = header.timestamp_secs();
-        let before_delta = UnixTimestamp::from_secs(activation.as_secs() - 1);
         let mut node_config = NodeConfig::testing();
         let consensus = node_config.consensus.get_mut();
+        if let Some(replicas) = replicas {
+            consensus.num_partitions_per_slot = replicas;
+        }
+        if let Some(ingress_proofs) = ingress_proofs {
+            consensus.hardforks.frontier.number_of_ingress_proofs_total = ingress_proofs;
+        }
         consensus.hardforks.delta = Some(Delta {
             activation_timestamp: activation,
             initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
@@ -9496,6 +9508,19 @@ mod tests {
             ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
         });
         let config = Config::new_with_random_peer_id(node_config);
+        let before_delta = UnixTimestamp::from_secs(activation.as_secs() - 1);
+        let ema = EmaSnapshot::genesis(&header);
+        (config, header, ema, before_delta)
+    }
+
+    /// A term fee priced on the epochs left in the height cycle is enough before Delta.
+    /// From Delta it must cover the full `epoch_length`, which is how long a slot is kept.
+    #[rstest::rstest]
+    #[case::one_year(DataLedger::OneYear)]
+    #[case::thirty_day(DataLedger::ThirtyDay)]
+    fn term_only_price_requires_full_term_from_delta(#[case] ledger: DataLedger) {
+        let (config, mut header, _, before_delta) = config_priced_at(None, None);
+        let activation = header.timestamp_secs();
         let cascade = config.consensus.hardforks.cascade.as_ref().unwrap();
         let epoch_length = match ledger {
             DataLedger::OneYear => cascade.one_year_epoch_length,
@@ -9549,25 +9574,9 @@ mod tests {
     /// `num_partitions_per_slot` replicas from Delta.
     #[test]
     fn publish_price_requires_fee_for_slot_replica_count_from_delta() {
-        use irys_types::hardfork_config::Delta;
-
-        let header = IrysBlockHeader::new_mock_header();
+        let (config, header, ema, before_delta) =
+            config_priced_at(Some(ReplicaCount::new(2)), Some(1));
         let activation = header.timestamp_secs();
-        let before_delta = UnixTimestamp::from_secs(activation.as_secs() - 1);
-        let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
-        consensus.num_partitions_per_slot = ReplicaCount::new(2);
-        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-        consensus.hardforks.delta = Some(Delta {
-            activation_timestamp: activation,
-            initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
-            capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
-            ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
-            token_price_safe_range: Delta::default_token_price_safe_range(),
-            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
-        });
-        let config = Config::new_with_random_peer_id(node_config);
-        let ema = EmaSnapshot::genesis(&header);
         // Large enough that both fees are above the minimum term fee and scale with replicas.
         let data_size = 1 << 50;
         let tx_priced_for = |replicas, timestamp| {
@@ -9630,23 +9639,8 @@ mod tests {
     /// rewards on the tx's own term fee.
     #[test]
     fn publish_price_requires_rewards_on_actual_term_fee_from_delta() {
-        use irys_types::hardfork_config::Delta;
-
-        let header = IrysBlockHeader::new_mock_header();
+        let (config, header, ema, before_delta) = config_priced_at(None, None);
         let activation = header.timestamp_secs();
-        let before_delta = UnixTimestamp::from_secs(activation.as_secs() - 1);
-        let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
-        consensus.hardforks.delta = Some(Delta {
-            activation_timestamp: activation,
-            initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
-            capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
-            ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
-            token_price_safe_range: Delta::default_token_price_safe_range(),
-            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
-        });
-        let config = Config::new_with_random_peer_id(node_config);
-        let ema = EmaSnapshot::genesis(&header);
         let data_size = 1 << 50;
         let perm_fee_for_term_fee = |term_fee, timestamp| {
             calculate_perm_storage_total_fee(data_size, term_fee, &ema, &config, timestamp)
@@ -9709,27 +9703,10 @@ mod tests {
     /// must add one inclusion reward for each required ingress proof.
     #[test]
     fn publish_price_requires_one_proof_reward_pool_from_delta() {
-        use irys_types::hardfork_config::Delta;
-
-        let header = IrysBlockHeader::new_mock_header();
-        let activation = header.timestamp_secs();
-        let before_delta = UnixTimestamp::from_secs(activation.as_secs() - 1);
-        let replicas = ReplicaCount::new(3);
-        let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
         // Same replica count on both sides of Delta, so only the proof reward pool changes.
-        consensus.num_partitions_per_slot = replicas;
-        consensus.hardforks.frontier.number_of_ingress_proofs_total = 3;
-        consensus.hardforks.delta = Some(Delta {
-            activation_timestamp: activation,
-            initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
-            capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
-            ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
-            token_price_safe_range: Delta::default_token_price_safe_range(),
-            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
-        });
-        let config = Config::new_with_random_peer_id(node_config);
-        let ema = EmaSnapshot::genesis(&header);
+        let replicas = ReplicaCount::new(3);
+        let (config, header, ema, before_delta) = config_priced_at(Some(replicas), Some(3));
+        let activation = header.timestamp_secs();
         let data_size = 1 << 50;
         // Perm fee = base storage cost + one inclusion reward on the tx's term fee.
         let tx_with_one_reward_share = |timestamp| {
@@ -9778,22 +9755,8 @@ mod tests {
     /// that arithmetic is a peer fault, never a node fault.
     #[test]
     fn publish_price_rejects_unpriceable_term_fee_as_peer_fault() {
-        use irys_types::hardfork_config::Delta;
-
-        let header = IrysBlockHeader::new_mock_header();
+        let (config, header, ema, before_delta) = config_priced_at(None, None);
         let activation = header.timestamp_secs();
-        let before_delta = UnixTimestamp::from_secs(activation.as_secs() - 1);
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().hardforks.delta = Some(Delta {
-            activation_timestamp: activation,
-            initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
-            capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
-            ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
-            token_price_safe_range: Delta::default_token_price_safe_range(),
-            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
-        });
-        let config = Config::new_with_random_peer_id(node_config);
-        let ema = EmaSnapshot::genesis(&header);
         let tx_with_term_fee = |term_fee| {
             let mut tx = DataTransactionHeader::new(&config.consensus);
             tx.ledger_id = DataLedger::Publish as u32;
@@ -9906,6 +9869,22 @@ mod tests {
                 proof_count
             ]])),
             required_proof_count,
+        }
+    }
+
+    fn publish_ledger(
+        tx_ids: Vec<H256>,
+        groups: &[Vec<IngressProof>],
+        required: u8,
+    ) -> DataTransactionLedger {
+        DataTransactionLedger {
+            ledger_id: DataLedger::Publish.into(),
+            tx_root: H256::zero(),
+            tx_ids: H256List(tx_ids),
+            total_chunks: 0,
+            expires: None,
+            proofs: Some(irys_types::IngressProofsList::from_full_proofs(groups)),
+            required_proof_count: Some(required),
         }
     }
 
@@ -10047,6 +10026,30 @@ mod tests {
         assert!(!error.is_node_fault());
     }
 
+    pub(super) async fn prevalidate(
+        block: SealedBlock,
+        previous: &IrysBlockHeader,
+        snapshot: EpochSnapshot,
+    ) -> Result<(), PreValidationError> {
+        let parent_ema_snapshot = EmaSnapshot::genesis(previous);
+        let config = snapshot.config.clone();
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+        prevalidate_block(
+            &block,
+            previous,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .map(|_| ())
+    }
+
     #[tokio::test]
     async fn prevalidation_checks_poa_before_ingress_proof_signers() {
         let (mut block, mut snapshot, tx) = foreign_chain_ingress_proof_block(false);
@@ -10071,22 +10074,7 @@ mod tests {
         };
         let sealed_block = SealedBlock::new_unchecked(Arc::new(block), transactions);
         let previous_block = IrysBlockHeader::new_mock_header();
-        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
-        let config = snapshot.config.clone();
-        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
-        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
-            &config.consensus,
-        ));
-        let result = prevalidate_block(
-            &sealed_block,
-            &previous_block,
-            Arc::new(snapshot),
-            config,
-            pool,
-            reward_curve,
-            &parent_ema_snapshot,
-        )
-        .await;
+        let result = prevalidate(sealed_block, &previous_block, snapshot).await;
 
         let error = result.expect_err("bad PoA must be rejected");
         assert!(
@@ -10151,23 +10139,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
-        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
-        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
-            &config.consensus,
-        ));
-
-        let error = prevalidate_block(
-            &sealed_block,
-            &previous_block,
-            Arc::new(snapshot),
-            config,
-            pool,
-            reward_curve,
-            &parent_ema_snapshot,
-        )
-        .await
-        .expect_err("an invalid block signature must be rejected before proof recovery");
+        let error = prevalidate(sealed_block, &previous_block, snapshot)
+            .await
+            .expect_err("an invalid block signature must be rejected before proof recovery");
 
         assert_eq!(error, PreValidationError::BlockSignatureInvalid);
         assert!(!error.is_node_fault());
@@ -10387,18 +10361,14 @@ mod tests {
         let root = DataRoot(H256::repeat_byte(37));
         let data_size = consensus.chunk_size * 10;
         let tx = publish_tx_header(tx_id, root, data_size);
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(vec![tx_id]),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
+        let ledger = publish_ledger(
+            vec![tx_id],
+            &[vec![
                 signed_range_proof(&a, tx_id, root, data_size, 5, 10),
                 signed_range_proof(&b, tx_id, root, data_size, 0, 5),
-            ]])),
-            required_proof_count: Some(1),
-        };
+            ]],
+            1,
+        );
         let groups = decode_test_groups(&ledger, std::slice::from_ref(&tx), 80).unwrap();
 
         assert!(matches!(
@@ -10455,6 +10425,21 @@ mod tests {
         ));
     }
 
+    /// Coverage tests share one partition geometry and one required ingress proof.
+    /// `assignees` is `number_of_ingress_proofs_from_assignees`.
+    fn assignee_coverage_config(assignees: u8) -> Config {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.chunk_size = 4;
+        consensus.num_chunks_in_partition = 10;
+        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        consensus
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_from_assignees = assignees;
+        Config::new_with_random_peer_id(node_config)
+    }
+
     /// A 10-chunk tx crosses two Submit slots.
     /// Offset 5 maps chunks `[0, 5)` to slot 0 and `[5, 10)` to slot 1.
     /// Offset 8 maps chunks `[0, 2)` to slot 0 and `[2, 10)` to slot 1.
@@ -10467,16 +10452,7 @@ mod tests {
         #[case] submit_start_offset: u64,
         #[case] promotable: bool,
     ) {
-        let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
-        consensus.chunk_size = 4;
-        consensus.num_chunks_in_partition = 10;
-        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-        consensus
-            .hardforks
-            .frontier
-            .number_of_ingress_proofs_from_assignees = 1;
-        let config = Config::new_with_random_peer_id(node_config);
+        let config = assignee_coverage_config(1);
         let slot_zero = IrysSigner::random_signer(&config.consensus);
         let slot_one = IrysSigner::random_signer(&config.consensus);
         let snapshot = snapshot_with_submit_assignees(
@@ -10553,16 +10529,7 @@ mod tests {
 
     #[tokio::test]
     async fn validator_uses_the_candidates_branch_offset() -> eyre::Result<()> {
-        let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
-        consensus.chunk_size = 4;
-        consensus.num_chunks_in_partition = 10;
-        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-        consensus
-            .hardforks
-            .frontier
-            .number_of_ingress_proofs_from_assignees = 1;
-        let config = Config::new_with_random_peer_id(node_config);
+        let config = assignee_coverage_config(1);
         let candidate_assignee = IrysSigner::random_signer(&config.consensus);
         let canonical_assignee = IrysSigner::random_signer(&config.consensus);
         let snapshot = snapshot_with_submit_assignees(
@@ -10615,15 +10582,18 @@ mod tests {
         let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
         let tmp = TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))?;
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_ids: H256List(vec![target_tx]),
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
-                signed_range_proof(&candidate_assignee, target_tx, root, 20, 0, 5),
-            ]])),
-            required_proof_count: Some(1),
-            ..Default::default()
-        };
+        let ledger = publish_ledger(
+            vec![target_tx],
+            &[vec![signed_range_proof(
+                &candidate_assignee,
+                target_tx,
+                root,
+                20,
+                0,
+                5,
+            )]],
+            1,
+        );
 
         validate_test_publish_groups_on_branch(
             &config,
@@ -10658,16 +10628,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_block_promotion_with_assignees_uses_candidate_offset() -> eyre::Result<()> {
-        let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
-        consensus.chunk_size = 4;
-        consensus.num_chunks_in_partition = 10;
-        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-        consensus
-            .hardforks
-            .frontier
-            .number_of_ingress_proofs_from_assignees = 1;
-        let config = Config::new_with_random_peer_id(node_config);
+        let config = assignee_coverage_config(1);
         let candidate_assignee = IrysSigner::random_signer(&config.consensus);
         let parent_slot_assignee = IrysSigner::random_signer(&config.consensus);
         let snapshot = snapshot_with_submit_assignees(
@@ -10699,15 +10660,18 @@ mod tests {
             &config,
         )?;
         assert_eq!(offsets[&promoted_tx], 30);
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_ids: H256List(vec![promoted_tx]),
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
-                signed_range_proof(&candidate_assignee, promoted_tx, root, 20, 0, 5),
-            ]])),
-            required_proof_count: Some(1),
-            ..Default::default()
-        };
+        let ledger = publish_ledger(
+            vec![promoted_tx],
+            &[vec![signed_range_proof(
+                &candidate_assignee,
+                promoted_tx,
+                root,
+                20,
+                0,
+                5,
+            )]],
+            1,
+        );
 
         validate_test_publish_groups_on_branch(
             &config,
@@ -10742,16 +10706,7 @@ mod tests {
 
     #[tokio::test]
     async fn interleaved_commitments_validate() -> eyre::Result<()> {
-        let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
-        consensus.chunk_size = 4;
-        consensus.num_chunks_in_partition = 10;
-        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-        consensus
-            .hardforks
-            .frontier
-            .number_of_ingress_proofs_from_assignees = 0;
-        let config = Config::new_with_random_peer_id(node_config);
+        let config = assignee_coverage_config(0);
         let signer = IrysSigner::random_signer(&config.consensus);
         let snapshot = snapshot_with_submit_assignees(&config, &[&signer], &[]);
         let roots = [41_u8, 42, 41, 43].map(|byte| DataRoot(H256::repeat_byte(byte)));
@@ -10760,24 +10715,11 @@ mod tests {
             .enumerate()
             .map(|(index, &root)| publish_tx_header(H256::repeat_byte(index as u8 + 1), root, 40))
             .collect::<Vec<_>>();
-        let proofs = txs
+        let proof_groups = txs
             .iter()
-            .map(|tx| signed_range_proof(&signer, tx.id, tx.data_root, 40, 0, 10))
+            .map(|tx| vec![signed_range_proof(&signer, tx.id, tx.data_root, 40, 0, 10)])
             .collect::<Vec<_>>();
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(
-                &proofs
-                    .into_iter()
-                    .map(|proof| vec![proof])
-                    .collect::<Vec<_>>(),
-            )),
-            required_proof_count: Some(1),
-        };
+        let ledger = publish_ledger(txs.iter().map(|tx| tx.id).collect(), &proof_groups, 1);
 
         let groups = decode_test_groups(&ledger, &txs, 80).unwrap();
         assert_eq!(groups.len(), 4);
@@ -10811,15 +10753,16 @@ mod tests {
         )
         .await?;
 
-        let misplaced = DataTransactionLedger {
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[
+        let misplaced = publish_ledger(
+            txs.iter().map(|tx| tx.id).collect(),
+            &[
                 vec![signed_range_proof(&signer, txs[0].id, roots[1], 40, 0, 10)],
                 vec![signed_range_proof(&signer, txs[1].id, roots[0], 40, 0, 10)],
                 vec![signed_range_proof(&signer, txs[2].id, roots[3], 40, 0, 10)],
                 vec![signed_range_proof(&signer, txs[3].id, roots[3], 40, 0, 10)],
-            ])),
-            ..ledger
-        };
+            ],
+            1,
+        );
         assert!(matches!(
             decode_and_validate_test_signers(&misplaced, &txs, &snapshot, 80, 80),
             Err(PreValidationError::UnstakedIngressProofSigner { .. })
@@ -10996,14 +10939,8 @@ mod tests {
         let tx_a = publish_tx_header(H256::repeat_byte(47), root_a, data_size);
         let tx_b = publish_tx_header(H256::repeat_byte(48), root_b, data_size);
         let txs = vec![tx_a, tx_b.clone()];
-        let ledger = |proofs: Vec<Vec<IngressProof>>| DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&proofs)),
-            required_proof_count: Some(1),
+        let ledger = |proofs: Vec<Vec<IngressProof>>| {
+            publish_ledger(txs.iter().map(|tx| tx.id).collect(), &proofs, 1)
         };
 
         let proof_a = signed_range_proof(lower, txs[0].id, root_a, data_size, 0, 10);
@@ -11198,17 +11135,7 @@ mod tests {
         let tx_id = H256::repeat_byte(1);
         let data_root = DataRoot(H256::repeat_byte(2));
         let tx = publish_tx_header(tx_id, data_root, 32);
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(vec![tx_id]),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[
-                Vec::new(),
-            ])),
-            required_proof_count: Some(1),
-        };
+        let ledger = publish_ledger(vec![tx_id], &[Vec::new()], 1);
 
         let error = decode_test_groups(&ledger, std::slice::from_ref(&tx), 80).unwrap_err();
         assert!(matches!(
@@ -11228,18 +11155,14 @@ mod tests {
         let trailing_tx_id = H256::repeat_byte(52);
         let root = DataRoot(H256::repeat_byte(53));
         let tx = publish_tx_header(tx_id, root, 32);
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(vec![tx_id]),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[
+        let ledger = publish_ledger(
+            vec![tx_id],
+            &[
                 vec![signed_range_proof(&signer, tx_id, root, 32, 0, 1)],
                 vec![signed_range_proof(&signer, trailing_tx_id, root, 32, 0, 1)],
-            ])),
-            required_proof_count: Some(1),
-        };
+            ],
+            1,
+        );
         assert!(matches!(
             decode_test_groups(&ledger, std::slice::from_ref(&tx), 80),
             Err(PreValidationError::IngressProofCoverageRule {
@@ -11258,17 +11181,18 @@ mod tests {
         let shared_root = DataRoot(H256::repeat_byte(56));
         let txs = vec![publish_tx_header(second_id, shared_root, 32)];
         let snapshot = snapshot_with_active_signers(&[&signer]);
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(vec![second_id]),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
-                signed_range_proof(&signer, first_id, shared_root, 32, 0, 1),
-            ]])),
-            required_proof_count: Some(1),
-        };
+        let ledger = publish_ledger(
+            vec![second_id],
+            &[vec![signed_range_proof(
+                &signer,
+                first_id,
+                shared_root,
+                32,
+                0,
+                1,
+            )]],
+            1,
+        );
         assert!(matches!(
             decode_and_validate_test_signers(&ledger, &txs, &snapshot, 80, 8),
             Err(PreValidationError::UnstakedIngressProofSigner {
@@ -11286,18 +11210,14 @@ mod tests {
         let tx_id = H256::repeat_byte(3);
         let data_root = DataRoot(H256::repeat_byte(4));
         let tx = publish_tx_header(tx_id, data_root, 96);
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(vec![tx_id]),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
+        let ledger = publish_ledger(
+            vec![tx_id],
+            &[vec![
                 signed_range_proof(&signer, tx_id, data_root, 96, 0, 2),
                 signed_range_proof(&signer, tx_id, data_root, 96, 1, 3),
-            ]])),
-            required_proof_count: Some(1),
-        };
+            ]],
+            1,
+        );
 
         assert!(matches!(
             decode_and_validate_test_signers(&ledger, std::slice::from_ref(&tx), &snapshot, 80, 8,),
@@ -11335,15 +11255,7 @@ mod tests {
                 )
             })
             .collect();
-        let publish_ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(vec![tx_id]),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[proofs])),
-            required_proof_count: Some(1),
-        };
+        let publish_ledger = publish_ledger(vec![tx_id], &[proofs], 1);
 
         let result = decode_and_validate_test_signers(
             &publish_ledger,
@@ -11398,15 +11310,7 @@ mod tests {
                 signer.address(),
             ),
         ]);
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(vec![tx_id]),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[proofs])),
-            required_proof_count: Some(2),
-        };
+        let ledger = publish_ledger(vec![tx_id], &[proofs], 2);
 
         assert!(
             decode_and_validate_test_signers(&ledger, std::slice::from_ref(&tx), &snapshot, 80, 8,)
@@ -11451,17 +11355,13 @@ mod tests {
         let tx_id = H256::repeat_byte(7);
         let data_root = DataRoot(H256::repeat_byte(8));
         let tx = publish_tx_header(tx_id, data_root, 32);
-        let ledger = DataTransactionLedger {
-            ledger_id: DataLedger::Publish.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List(vec![tx_id]),
-            total_chunks: 0,
-            expires: None,
-            proofs: Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
-                signed_range_proof(&signer, tx_id, data_root, 32, 0, 1),
-            ]])),
-            required_proof_count: Some(1),
-        };
+        let ledger = publish_ledger(
+            vec![tx_id],
+            &[vec![signed_range_proof(
+                &signer, tx_id, data_root, 32, 0, 1,
+            )]],
+            1,
+        );
         let (groups, signers) = decode_and_validate_test_signers(
             &ledger,
             std::slice::from_ref(&tx),
@@ -11634,51 +11534,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn empty_publish_ledger_is_not_pinned_before_fission() {
+    /// Before fission, `Some(N)` and `None` are both ok for an empty ledger.
+    /// From fission, `Some(N)` is ok and `Some(N-1)` or `None` is a count mismatch.
+    /// With N = 0, `Some(0)` is the one valid form; `None` must not pass.
+    #[rstest::rstest]
+    #[case::some_count_before_fission(Some(2), 3, false, true)]
+    #[case::absent_before_fission(None, 3, false, true)]
+    #[case::matching_count_from_fission(Some(3), 3, true, true)]
+    #[case::short_count_from_fission(Some(2), 3, true, false)]
+    #[case::absent_from_fission(None, 3, true, false)]
+    #[case::zero_count_when_none_required(Some(0), 0, true, true)]
+    #[case::absent_when_none_required(None, 0, true, false)]
+    fn empty_publish_ledger_pin(
+        #[case] required: Option<u8>,
+        #[case] expected_count: u8,
+        #[case] fission_active: bool,
+        #[case] accepted: bool,
+    ) {
         let mut ledger = ledger_with_tx(DataLedger::Publish, H256::zero());
         ledger.tx_ids = H256List::new();
-        ledger.required_proof_count = Some(2);
-        assert!(publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, false).is_ok());
-
-        ledger.required_proof_count = None;
-        assert!(publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, false).is_ok());
-    }
-
-    #[test]
-    fn empty_publish_ledger_is_pinned_from_fission() {
-        let mut ledger = ledger_with_tx(DataLedger::Publish, H256::zero());
-        ledger.tx_ids = H256List::new();
-        ledger.required_proof_count = Some(3);
-        assert!(publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, true).is_ok());
-
-        ledger.required_proof_count = Some(2);
-        assert_eq!(
-            publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, true),
-            Err(PreValidationError::IngressProofCountMismatch {
-                expected: 3,
-                actual: 2,
-            })
+        ledger.required_proof_count = required;
+        let result = publish_ingress_proof_count_is_valid_for_test(
+            &ledger,
+            0,
+            expected_count,
+            fission_active,
         );
-
-        ledger.required_proof_count = None;
+        if accepted {
+            assert!(result.is_ok());
+            return;
+        }
+        let actual = required.map_or(0, usize::from);
         assert_eq!(
-            publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, true),
+            result,
             Err(PreValidationError::IngressProofCountMismatch {
-                expected: 3,
-                actual: 0,
-            })
-        );
-
-        // With N = 0, `Some(0)` is the one valid form; `None` must not pass.
-        ledger.required_proof_count = Some(0);
-        assert!(publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 0, true).is_ok());
-        ledger.required_proof_count = None;
-        assert_eq!(
-            publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 0, true),
-            Err(PreValidationError::IngressProofCountMismatch {
-                expected: 0,
-                actual: 0,
+                expected: usize::from(expected_count),
+                actual,
             })
         );
     }
@@ -12015,93 +11906,6 @@ mod tests {
                 consensus_config,
             },
         )
-    }
-
-    #[tokio::test]
-    async fn poa_test_3_complete_txs() {
-        let (_tmp, _cache_tmp, mut context) = init().await;
-        // Create a bunch of TX chunks
-        let data_chunks = vec![
-            vec![[0; 32], [1; 32], [2; 32]], // tx0
-            vec![[3; 32], [4; 32], [5; 32]], // tx1
-            vec![[6; 32], [7; 32], [8; 32]], // tx2
-        ];
-
-        // Create a bunch of signed TX from the chunks
-        // Loop though all the data_chunks and create wrapper tx for them
-        let signer = IrysSigner::random_signer(&context.consensus_config);
-        let mut txs: Vec<DataTransaction> = Vec::new();
-
-        for chunks in &data_chunks {
-            let mut data: Vec<u8> = Vec::new();
-            for chunk in chunks {
-                data.extend_from_slice(chunk);
-            }
-            let tx = signer
-                .create_transaction(data, H256::zero())
-                .expect("Expected to create a transaction");
-            let tx = signer
-                .sign_transaction(tx)
-                .expect("Expected to sign the transaction");
-            txs.push(tx);
-        }
-
-        let chunk_size = context.consensus_config.chunk_size as usize;
-        for poa_tx_num in 0..3 {
-            for poa_chunk_num in 0..3 {
-                let mut poa_chunk: Vec<u8> = data_chunks[poa_tx_num][poa_chunk_num].into();
-                let poa_valid = poa_test(
-                    &mut context,
-                    &txs,
-                    &mut poa_chunk,
-                    poa_tx_num,
-                    poa_chunk_num,
-                    poa_tx_num * 3 + poa_chunk_num,
-                    9,
-                    chunk_size,
-                );
-                assert!(poa_valid.is_ok(), "PoA should be valid: {poa_valid:?}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn poa_not_complete_last_chunk_test() {
-        let (_tmp, _cache_tmp, mut context) = init().await;
-
-        // Create a signed TX from the chunks
-        let signer = IrysSigner::random_signer(&context.consensus_config);
-        let mut txs: Vec<DataTransaction> = Vec::new();
-
-        let data = vec![3; 40]; //32 + 8 last incomplete chunk
-        let tx = signer
-            .create_transaction(data.clone(), H256::zero())
-            .expect("Expected to create a transaction");
-        let tx = signer
-            .sign_transaction(tx)
-            .expect("Expected to sign the transaction");
-        txs.push(tx);
-
-        let poa_tx_num = 0;
-        let chunk_size = context.consensus_config.chunk_size as usize;
-        for poa_chunk_num in 0..2 {
-            let mut poa_chunk: Vec<u8> = data[poa_chunk_num * (chunk_size)
-                ..std::cmp::min((poa_chunk_num + 1) * chunk_size, data.len())]
-                .to_vec();
-            // Honest packing zero-pads the 8-byte tail to a whole chunk.
-            poa_chunk.resize(chunk_size, 0);
-            let poa_valid = poa_test(
-                &mut context,
-                &txs,
-                &mut poa_chunk,
-                poa_tx_num,
-                poa_chunk_num,
-                poa_chunk_num,
-                2,
-                chunk_size,
-            );
-            assert!(poa_valid.is_ok(), "PoA should be valid: {poa_valid:?}");
-        }
     }
 
     /// The honest PoA for a 40-byte tx's 8-byte tail, at ledger offset 1.
@@ -12638,79 +12442,33 @@ mod tests {
             ),
             "{wrong_start_poa}"
         );
-        assert!(matches!(
-            validate_poa_tx_path(
-                root,
-                proof,
-                1,
-                3,
-                block_chunk_start,
-                3,
-                DataLedger::Publish.get_id(),
-                &headers[1],
-                chunk_size,
-            ),
-            Err(PreValidationError::MerkleProofInvalid(_))
-        ));
-        assert!(matches!(
-            validate_poa_tx_path(
-                root,
-                proof,
-                1,
-                3,
-                block_chunk_start,
-                3,
-                ledger_id,
-                &headers[2],
-                chunk_size,
-            ),
-            Err(PreValidationError::MerkleProofInvalid(_))
-        ));
 
         let mut wrong_size = headers[1].clone();
         wrong_size.data_size -= 1;
-        assert!(matches!(
-            validate_poa_tx_path(
+        let publish_id = DataLedger::Publish.get_id();
+        for (label, leaf_index, leaf_count, ledger, header) in [
+            ("publish ledger", 1, 3, publish_id, &headers[1]),
+            ("other tx header", 1, 3, ledger_id, &headers[2]),
+            ("short data size", 1, 3, ledger_id, &wrong_size),
+            ("opened range starts at zero", 0, 3, ledger_id, &headers[1]),
+            ("opened range ends early", 1, 2, ledger_id, &headers[1]),
+        ] {
+            let result = validate_poa_tx_path(
                 root,
                 proof,
-                1,
-                3,
+                leaf_index,
+                leaf_count,
                 block_chunk_start,
                 3,
-                ledger_id,
-                &wrong_size,
+                ledger,
+                header,
                 chunk_size,
-            ),
-            Err(PreValidationError::MerkleProofInvalid(_))
-        ));
-        assert!(matches!(
-            validate_poa_tx_path(
-                root,
-                proof,
-                0,
-                3,
-                block_chunk_start,
-                3,
-                ledger_id,
-                &headers[1],
-                chunk_size,
-            ),
-            Err(PreValidationError::MerkleProofInvalid(_))
-        ));
-        assert!(matches!(
-            validate_poa_tx_path(
-                root,
-                proof,
-                1,
-                2,
-                block_chunk_start,
-                3,
-                ledger_id,
-                &headers[1],
-                chunk_size,
-            ),
-            Err(PreValidationError::MerkleProofInvalid(_))
-        ));
+            );
+            assert!(
+                matches!(result, Err(PreValidationError::MerkleProofInvalid(_))),
+                "{label} must be MerkleProofInvalid, got {result:?}"
+            );
+        }
     }
 
     /// The DB walk stops at the owning tx. A later missing header does not fail
@@ -13198,9 +12956,7 @@ mod tests {
     /// values. A chunk packed at either of them must not validate.
     #[tokio::test]
     async fn data_poa_uses_assignment_packing() {
-        use irys_types::hardfork_config::Fission;
         use irys_types::partition_packing::PartitionPacking;
-        use irys_types::partition_resize::PartitionResizeState;
 
         // Three counts in one snapshot. The stamp is the only one that validates.
         const STAMP: u32 = 3;
@@ -13226,22 +12982,9 @@ mod tests {
         let partition_chunks = context.epoch_snapshot.partition_chunks();
         // `partition_resize` is set, so `active_partition_packing` returns ACTIVE,
         // not the global legacy count.
-        context.epoch_snapshot.partition_resize = Some(PartitionResizeState {
-            params: Fission {
-                activation_timestamp: UnixTimestamp::from_secs(0),
-                partition_chunks,
-                recall_chunks: 2,
-                target_ingress_bytes_per_second: 32,
-                minimum_partition_ids: 0,
-                entropy_packing_iterations: ACTIVE,
-                activation_difficulty: None,
-            },
-            activation_height: 4,
-            activation_hash: H256::repeat_byte(0xA1),
-            sampling_origin: 0,
-            preserved_id_floor: 0,
-            reference_partition_chunks: partition_chunks,
-        });
+        context.epoch_snapshot.partition_resize = Some(
+            super::poa_assignment_packing_tests::fission_resize(partition_chunks, ACTIVE),
+        );
         let active = context.epoch_snapshot.active_partition_packing();
         assert_eq!(
             active,
@@ -13397,250 +13140,69 @@ mod tests {
         )
     }
 
-    fn poa_test(
-        context: &mut TestContext,
-        txs: &[DataTransaction],
-        #[expect(
-            clippy::ptr_arg,
-            reason = "we need to clone this so it needs to be a Vec"
-        )]
-        poa_chunk: &mut Vec<u8>,
-        poa_tx_num: usize,
-        poa_chunk_num: usize,
-        poa_offset: usize,
-        total_chunks_in_tx: usize,
-        chunk_size: usize,
-    ) -> Result<(), PreValidationError> {
-        // Initialize genesis block at height 0
-        let height = context.block_index.num_blocks();
-
-        let mut entropy_chunk = Vec::<u8>::with_capacity(chunk_size);
-        compute_entropy_chunk(
-            context.miner_address,
-            poa_offset as u64,
-            context.partition_hash.into(),
-            context.consensus_config.entropy_packing_iterations,
-            chunk_size,
-            &mut entropy_chunk,
-            context.consensus_config.chain_id,
-        );
-
-        xor_vec_u8_arrays_in_place(poa_chunk, &entropy_chunk);
-
-        // Create vectors of tx headers and txids
-        let tx_headers: Vec<DataTransactionHeader> =
-            txs.iter().map(|tx| tx.header.clone()).collect();
-
-        let data_tx_ids = tx_headers.iter().map(|h| h.id).collect::<Vec<H256>>();
-
-        let (tx_root, tx_path) = DataTransactionLedger::merklize_tx_root(
-            DataLedger::Submit.get_id(),
-            &tx_headers,
-            context.consensus_config.chunk_size,
-        )
-        .unwrap();
-
-        let poa = PoaData {
-            tx_path: Some(Base64(tx_path[poa_tx_num].proof.clone())),
-            data_path: Some(
-                txs[poa_tx_num]
-                    .chunk_proof(TxChunkOffset::from(u32::try_from(poa_chunk_num).unwrap()))
-                    .unwrap(),
-            ),
-            chunk: Some(Base64(poa_chunk.clone())),
-            ledger_id: Some(DataLedger::Submit.into()),
-            partition_chunk_offset: poa_offset.try_into().expect("Value exceeds u32::MAX"),
-
-            partition_hash: context.partition_hash,
+    /// Inside the future window is ok. A timestamp far in the past is ok.
+    /// Past the future window is `TimestampTooFarInFuture`.
+    /// `current <= parent` is `TimestampOlderThanParent`.
+    #[rstest::rstest]
+    #[case::inside_future_window(DriftCase::InsideFuture)]
+    #[case::far_past(DriftCase::FarPast)]
+    #[case::past_future_window(DriftCase::PastFutureWindow)]
+    #[case::older_than_parent(DriftCase::OlderThanParent)]
+    fn timestamp_drift(#[case] case: DriftCase) {
+        let consensus_config = ConsensusConfig::testing();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let drift = consensus_config.max_future_timestamp_drift_millis;
+        // Wall-clock block timestamps. The drift bound is measured from this `now`.
+        let (block_ts, parent_ts) = match case {
+            // One second inside the future window. Parent is 10s earlier.
+            DriftCase::InsideFuture => (now_ms + drift - 1_000, now_ms - 10_000),
+            // More than the future window in the past. Parent is 60s earlier.
+            DriftCase::FarPast => (now_ms - drift - 1_000, now_ms - 60_000),
+            // One second past the future window.
+            DriftCase::PastFutureWindow => (now_ms + drift + 1_000, now_ms - 10_000),
+            DriftCase::OlderThanParent => (now_ms.saturating_sub(1), now_ms),
         };
-
-        // Create a block from the tx
-        let irys_block = IrysBlockHeader::V1(IrysBlockHeaderV1 {
-            height,
-            reward_address: context.miner_address,
-            poa: poa.clone(),
-            block_hash: H256::zero(),
-            previous_block_hash: H256::zero(),
-            previous_cumulative_diff: U256::from(4000),
-            miner_address: context.miner_address,
-            signature: Signature::test_signature().into(),
-            timestamp: UnixTimestampMs::from_millis(1000),
-            data_ledgers: vec![
-                // Permanent Publish Ledger
-                DataTransactionLedger {
-                    ledger_id: DataLedger::Publish.into(),
-                    tx_root: H256::zero(),
-                    tx_ids: H256List(Vec::new()),
-                    total_chunks: 0,
-                    expires: None,
-                    proofs: None,
-                    required_proof_count: Some(1),
-                },
-                // Term Submit Ledger
-                DataTransactionLedger {
-                    ledger_id: DataLedger::Submit.into(),
-                    tx_root,
-                    tx_ids: H256List(data_tx_ids),
-                    total_chunks: total_chunks_in_tx as u64,
-                    expires: Some(1622543200),
-                    proofs: None,
-                    required_proof_count: None,
-                },
-            ],
-            ..IrysBlockHeaderV1::default()
-        });
-
-        // Migrate block into the block index
-        let block_txs = BlockTransactions {
-            data_txs: HashMap::from([(DataLedger::Submit, tx_headers)]),
-            ..Default::default()
-        };
-        let sealed = SealedBlock::new_unchecked(Arc::new(irys_block.clone()), block_txs);
-        context
-            .block_index
-            .db()
-            .update_eyre(|tx| {
-                BlockIndex::push_block(tx, &sealed, context.consensus_config.chunk_size)
-            })
-            .expect("Failed to index second block");
-
-        // The data-ledger PoA branch recovers the recall chunk's owning tx (and its
-        // data_root) by fetching the owning block header + tx headers from the DB.
-        // `push_block` only writes the block index, so persist the header and tx
-        // headers here too.
-        context
-            .block_index
-            .db()
-            .update_eyre(|tx| {
-                irys_database::insert_block_header(tx, &irys_block)?;
-                for th in txs.iter().map(|t| &t.header) {
-                    irys_database::insert_tx_header(tx, th)?;
-                }
-                Ok(())
-            })
-            .expect("Failed to persist owning block header + tx headers for PoA lookup");
-
-        let block_index_guard = BlockIndexReadGuard::new(context.block_index.clone());
-
-        let ledger_chunk_offset = context
-            .partition_assignment
-            .slot_index
-            .expect("Expected to have a slot index in the assignment")
-            as u64
-            * context.consensus_config.num_chunks_in_partition
-            + poa_offset as u64;
-
-        assert_eq!(
-            ledger_chunk_offset, poa_offset as u64,
-            "ledger_chunk_offset mismatch"
-        );
-
-        // ledger data -> block
-        let bb = block_index_guard
-            .read()
-            .get_block_bounds(
-                DataLedger::Submit,
-                LedgerChunkOffset::from(ledger_chunk_offset),
-            )
-            .expect("expected valid block bounds");
-        info!("block bounds: {:?}", bb);
-
-        assert_eq!(bb.start_chunk_offset, 0, "start_chunk_offset should be 0");
-        assert_eq!(
-            bb.end_chunk_offset, total_chunks_in_tx as u64,
-            "end_chunk_offset should be 9, tx has 9 chunks"
-        );
-
-        // Parent-anchored pre-check: the indexed block sits at `height`
-        // (just pushed above), so anchoring on its height lets the
-        // pre-check use the same view of total_chunks the rest of the
-        // test exercises (the chunks the PoA references were committed
-        // by this block). The block_tree fallback in `poa_is_valid` is
-        // unreachable here because `height` is in `block_index`; the dummy
-        // guard exists only to satisfy the signature.
-        let block_tree_guard = dummy_block_tree_guard(&context.consensus_config);
-        poa_is_valid(
-            &poa,
-            &block_index_guard,
-            &block_tree_guard,
-            context.block_index.db(),
-            H256::zero(),
-            height,
-            &context.epoch_snapshot,
-            &context.consensus_config,
-            &context.miner_address,
-            0,
-        )
-    }
-
-    #[test]
-    /// unit test for acceptable block clock drift into future
-    fn test_timestamp_is_valid_future() {
-        let consensus_config = ConsensusConfig::testing();
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let future_ts = now_ms + consensus_config.max_future_timestamp_drift_millis - 1_000; // MAX DRIFT - 1 seconds in the future
-        let previous_ts = now_ms - 10_000;
-        let result = timestamp_is_valid(
-            future_ts,
-            previous_ts,
-            consensus_config.max_future_timestamp_drift_millis,
-        );
-        // Expect an error due to block timestamp being too far in the future
-        assert!(
-            result.is_ok(),
-            "Expected acceptable for future timestamp drift"
-        );
-    }
-
-    #[test]
-    /// unit test for block clock drift into past
-    fn test_timestamp_is_valid_past() {
-        let consensus_config = ConsensusConfig::testing();
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let block_ts = now_ms - consensus_config.max_future_timestamp_drift_millis - 1_000; // MAX DRIFT + 1 seconds in the past
-        let previous_ts = now_ms - 60_000;
-        let result = timestamp_is_valid(
-            block_ts,
-            previous_ts,
-            consensus_config.max_future_timestamp_drift_millis,
-        );
-        // Expect an no error when block timestamp being too far in the past
-        assert!(
-            result.is_ok(),
-            "Expected no error due to past timestamp drift"
-        );
-    }
-
-    #[test]
-    /// unit test for unacceptable block clock drift into future
-    fn test_timestamp_is_invalid_future() {
-        let consensus_config = ConsensusConfig::testing();
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let block_ts = now_ms + consensus_config.max_future_timestamp_drift_millis + 1_000; // MAX DRIFT + 1 seconds in the future
-        let previous_ts = now_ms - 10_000;
-        let result = timestamp_is_valid(
-            block_ts,
-            previous_ts,
-            consensus_config.max_future_timestamp_drift_millis,
-        );
-        match result {
-            Err(super::PreValidationError::TimestampTooFarInFuture { current, now }) => {
+        let result = timestamp_is_valid(block_ts, parent_ts, drift);
+        match case {
+            DriftCase::InsideFuture => {
                 assert!(
-                    current > now,
-                    "current should be greater than now for future drift"
+                    result.is_ok(),
+                    "Expected acceptable for future timestamp drift"
                 );
             }
-            other => panic!("expected TimestampTooFarInFuture, got {:?}", other),
+            DriftCase::FarPast => {
+                assert!(
+                    result.is_ok(),
+                    "Expected no error due to past timestamp drift"
+                );
+            }
+            DriftCase::PastFutureWindow => match result {
+                Err(PreValidationError::TimestampTooFarInFuture { current, now }) => {
+                    assert!(
+                        current > now,
+                        "current should be greater than now for future drift"
+                    );
+                }
+                other => panic!("expected TimestampTooFarInFuture, got {other:?}"),
+            },
+            DriftCase::OlderThanParent => match result {
+                Err(PreValidationError::TimestampOlderThanParent { current, parent }) => {
+                    assert_eq!(current, block_ts);
+                    assert_eq!(parent, parent_ts);
+                }
+                other => panic!("expected TimestampOlderThanParent, got {other:?}"),
+            },
         }
+    }
+
+    enum DriftCase {
+        InsideFuture,
+        FarPast,
+        PastFutureWindow,
+        OlderThanParent,
     }
 
     #[test]
@@ -13686,89 +13248,35 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn timestamp_older_than_parent_is_invalid() {
-        let consensus_config = ConsensusConfig::testing();
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let parent_ts = now_ms;
-        let current_ts = parent_ts.saturating_sub(1);
-        let result = timestamp_is_valid(
-            current_ts,
-            parent_ts,
-            consensus_config.max_future_timestamp_drift_millis,
-        );
-        match result {
-            Err(super::PreValidationError::TimestampOlderThanParent { current, parent }) => {
-                assert_eq!(current, current_ts);
-                assert_eq!(parent, parent_ts);
-            }
-            other => panic!("expected TimestampOlderThanParent, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn last_diff_timestamp_no_adjustment_ok() {
+    /// Adjustment fires on the interval boundary. A stale `last_diff_timestamp` does not match.
+    #[rstest::rstest]
+    #[case::no_adjustment(1, 2, 1500, 1000, true)]
+    #[case::on_interval(9, 10, 2000, 2000, true)]
+    #[case::stale(1, 2, 1500, 999, false)]
+    fn last_diff_timestamp_follows_the_interval(
+        #[case] prev_height: u64,
+        #[case] block_height: u64,
+        #[case] block_timestamp_ms: u128,
+        #[case] last_diff_ms: u128,
+        #[case] expect_match: bool,
+    ) {
         let mut prev = IrysBlockHeader::new_mock_header();
-        prev.height = 1;
+        prev.height = prev_height;
         prev.last_diff_timestamp = UnixTimestampMs::from_millis(1000);
 
         let mut block = IrysBlockHeader::new_mock_header();
-        block.height = 2;
-        block.timestamp = UnixTimestampMs::from_millis(1500);
-        block.last_diff_timestamp = prev.last_diff_timestamp;
+        block.height = block_height;
+        block.timestamp = UnixTimestampMs::from_millis(block_timestamp_ms);
+        block.last_diff_timestamp = UnixTimestampMs::from_millis(last_diff_ms);
 
         let mut config = ConsensusConfig::testing();
         config.difficulty_adjustment.difficulty_adjustment_interval = 10;
 
         let context = EpochConsensusContext::new(&config, None);
         assert_eq!(
-            context.child_last_diff_timestamp(block.height, block.timestamp, &prev),
-            block.last_diff_timestamp
-        );
-    }
-
-    #[test]
-    fn last_diff_timestamp_adjustment_ok() {
-        let mut prev = IrysBlockHeader::new_mock_header();
-        prev.height = 9;
-        prev.last_diff_timestamp = UnixTimestampMs::from_millis(1000);
-
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.height = 10;
-        block.timestamp = UnixTimestampMs::from_millis(2000);
-        block.last_diff_timestamp = block.timestamp;
-
-        let mut config = ConsensusConfig::testing();
-        config.difficulty_adjustment.difficulty_adjustment_interval = 10;
-
-        let context = EpochConsensusContext::new(&config, None);
-        assert_eq!(
-            context.child_last_diff_timestamp(block.height, block.timestamp, &prev),
-            block.last_diff_timestamp
-        );
-    }
-
-    #[test]
-    fn last_diff_timestamp_incorrect_fails() {
-        let mut prev = IrysBlockHeader::new_mock_header();
-        prev.height = 1;
-        prev.last_diff_timestamp = UnixTimestampMs::from_millis(1000);
-
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.height = 2;
-        block.timestamp = UnixTimestampMs::from_millis(1500);
-        block.last_diff_timestamp = UnixTimestampMs::from_millis(999);
-
-        let mut config = ConsensusConfig::testing();
-        config.difficulty_adjustment.difficulty_adjustment_interval = 10;
-
-        let context = EpochConsensusContext::new(&config, None);
-        assert_ne!(
-            context.child_last_diff_timestamp(block.height, block.timestamp, &prev),
-            block.last_diff_timestamp
+            context.child_last_diff_timestamp(block.height, block.timestamp, &prev)
+                == block.last_diff_timestamp,
+            expect_match
         );
     }
 
@@ -14100,6 +13608,22 @@ mod ingress_proof_local_bytes_tests {
         StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new())))
     }
 
+    fn cached_chunk(
+        prefix: &str,
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        Config,
+        DatabaseProvider,
+        DataTransaction,
+        Vec<u8>,
+    ) {
+        let tmp = TempDirBuilder::new().prefix(prefix).with_tracing().build();
+        let config = testing_config(tmp.path().to_path_buf());
+        let db = open_db(&tmp.path().join("db"));
+        let (tx, data) = one_chunk(&config);
+        (tmp, config, db, tx, data)
+    }
+
     async fn local_bytes(
         db: &DatabaseProvider,
         modules: &StorageModulesReadGuard,
@@ -14121,13 +13645,7 @@ mod ingress_proof_local_bytes_tests {
 
     #[tokio::test]
     async fn cache_body_is_used_when_no_storage_module_is_assigned() {
-        let tmp = TempDirBuilder::new()
-            .prefix("ingress-cache-body")
-            .with_tracing()
-            .build();
-        let config = testing_config(tmp.path().to_path_buf());
-        let db = open_db(&tmp.path().join("db"));
-        let (tx, data) = one_chunk(&config);
+        let (_tmp, config, db, tx, data) = cached_chunk("ingress-cache-body");
         cache_body(&db, &tx, &data);
         let modules = empty_modules();
         assert_eq!(
@@ -14138,13 +13656,7 @@ mod ingress_proof_local_bytes_tests {
 
     #[tokio::test]
     async fn index_only_row_with_no_local_body_is_a_miss() {
-        let tmp = TempDirBuilder::new()
-            .prefix("ingress-index-only-miss")
-            .with_tracing()
-            .build();
-        let config = testing_config(tmp.path().to_path_buf());
-        let db = open_db(&tmp.path().join("db"));
-        let (tx, data) = one_chunk(&config);
+        let (_tmp, config, db, tx, data) = cached_chunk("ingress-index-only-miss");
         cache_body(&db, &tx, &data);
         strip_body(&db, &tx);
         let modules = empty_modules();
@@ -14153,72 +13665,13 @@ mod ingress_proof_local_bytes_tests {
 
     #[tokio::test]
     async fn index_only_row_uses_the_storage_module_body() {
-        let tmp = TempDirBuilder::new()
-            .prefix("ingress-index-only-sm")
-            .with_tracing()
-            .build();
-        let config = testing_config(tmp.path().to_path_buf());
-        let (tx, data) = one_chunk(&config);
-        let assignment = PartitionAssignment {
-            partition_hash: H256::repeat_byte(1),
-            miner_address: config.node_config.miner_address(),
-            ..PartitionAssignment::default()
-        };
-        let sm = StorageModule::new(
-            &StorageModuleInfo {
-                id: 0,
-                partition_assignment: Some(assignment),
-                submodules: vec![(partition_chunk_offset_ie!(0, 4), "hdd0".into())],
-            },
-            &config,
-        )
-        .unwrap();
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
-            config.consensus.chunk_size,
-        )
-        .unwrap();
-        sm.index_transaction_data(
-            &tx.header,
-            &proofs[0].proof,
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
-            0,
-            DataLedger::Publish,
-        )
-        .unwrap();
-
-        let chunk_size = config.consensus.chunk_size as usize;
-        let mut entropy = Vec::with_capacity(chunk_size);
-        irys_packing::capacity_single::compute_entropy_chunk(
-            config.node_config.miner_address(),
-            0,
-            sm.partition_hash().unwrap().0,
-            config.consensus.entropy_packing_iterations,
-            chunk_size,
-            &mut entropy,
-            config.consensus.chain_id,
-        );
-        assert!(sm.write_chunk(
-            PartitionChunkOffset::from(0_u32),
-            entropy,
-            ChunkType::Entropy,
-        ));
-        sm.sync_pending_chunks().unwrap();
-        sm.write_data_chunk(&UnpackedChunk {
-            data_root: tx.header.data_root,
-            data_size: tx.header.data_size,
-            data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
-            bytes: Base64(data.clone()),
-            tx_offset: TxChunkOffset::from(0_u32),
-        })
-        .unwrap();
-        sm.sync_pending_chunks().unwrap();
-
-        let db = open_db(&tmp.path().join("db"));
+        let (_tmp, config, db, tx, data) = cached_chunk("ingress-index-only-sm");
+        // `testing_config` sets entropy iterations to 1, which is
+        // `PartitionAssignment::default`'s packing and `store_indexed_body`'s legacy packing.
+        let sm = store_indexed_body(&config, &tx, &data, 0);
         cache_body(&db, &tx, &data);
         strip_body(&db, &tx);
-        let modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![Arc::new(sm)])));
+        let modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![sm])));
         assert_eq!(
             local_bytes(&db, &modules, &config, &tx).await.as_deref(),
             Some(data.as_slice())
@@ -14293,18 +13746,12 @@ mod ingress_proof_local_bytes_tests {
 
     #[tokio::test]
     async fn corrupt_storage_module_body_falls_through_to_the_next_module() {
-        let tmp = TempDirBuilder::new()
-            .prefix("ingress-corrupt-sm")
-            .with_tracing()
-            .build();
-        let config = testing_config(tmp.path().to_path_buf());
-        let (tx, data) = one_chunk(&config);
+        let (_tmp, config, db, tx, data) = cached_chunk("ingress-corrupt-sm");
         let mut corrupt = data.clone();
         corrupt[0] ^= 0xff;
         let bad = store_indexed_body(&config, &tx, &corrupt, 0);
         let good = store_indexed_body(&config, &tx, &data, 1);
 
-        let db = open_db(&tmp.path().join("db"));
         cache_body(&db, &tx, &data);
         strip_body(&db, &tx);
 
@@ -15376,60 +14823,37 @@ mod canonical_header_field_tests {
         assert!(block_header_fields_are_canonical(&entropy).is_ok());
     }
 
-    #[test]
-    fn submit_ledger_with_proofs_is_rejected() {
+    /// Submit mutates the existing slot. Term ledgers are pushed onto the header.
+    #[rstest::rstest]
+    #[case::submit_proofs(DataLedger::Submit, false, true)]
+    #[case::submit_required_count(DataLedger::Submit, false, false)]
+    #[case::one_year_proofs(DataLedger::OneYear, true, true)]
+    #[case::thirty_day_required_count(DataLedger::ThirtyDay, true, false)]
+    fn non_publish_ledger_ingress_fields_are_rejected(
+        #[case] ledger: DataLedger,
+        #[case] push_term: bool,
+        #[case] set_proofs: bool,
+    ) {
         let mut header = IrysBlockHeader::new_mock_header();
-        header.data_ledgers[DataLedger::Submit].proofs = Some(IngressProofsList(vec![]));
+        if push_term {
+            let mut term_ledger = header.data_ledgers[DataLedger::Submit].clone();
+            term_ledger.ledger_id = ledger.into();
+            if set_proofs {
+                term_ledger.proofs = Some(IngressProofsList(vec![]));
+            } else {
+                term_ledger.required_proof_count = Some(1);
+            }
+            header.data_ledgers.push(term_ledger);
+        } else if set_proofs {
+            header.data_ledgers[ledger].proofs = Some(IngressProofsList(vec![]));
+        } else {
+            header.data_ledgers[ledger].required_proof_count = Some(1);
+        }
 
         assert_eq!(
             block_header_fields_are_canonical(&header),
             Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
-                ledger_id: DataLedger::Submit.into(),
-            })
-        );
-    }
-
-    #[test]
-    fn submit_ledger_with_required_proof_count_is_rejected() {
-        let mut header = IrysBlockHeader::new_mock_header();
-        header.data_ledgers[DataLedger::Submit].required_proof_count = Some(1);
-
-        assert_eq!(
-            block_header_fields_are_canonical(&header),
-            Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
-                ledger_id: DataLedger::Submit.into(),
-            })
-        );
-    }
-
-    #[test]
-    fn term_ledger_with_proofs_is_rejected() {
-        let mut header = IrysBlockHeader::new_mock_header();
-        let mut term_ledger = header.data_ledgers[DataLedger::Submit].clone();
-        term_ledger.ledger_id = DataLedger::OneYear.into();
-        term_ledger.proofs = Some(IngressProofsList(vec![]));
-        header.data_ledgers.push(term_ledger);
-
-        assert_eq!(
-            block_header_fields_are_canonical(&header),
-            Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
-                ledger_id: DataLedger::OneYear.into(),
-            })
-        );
-    }
-
-    #[test]
-    fn term_ledger_with_required_proof_count_is_rejected() {
-        let mut header = IrysBlockHeader::new_mock_header();
-        let mut term_ledger = header.data_ledgers[DataLedger::Submit].clone();
-        term_ledger.ledger_id = DataLedger::ThirtyDay.into();
-        term_ledger.required_proof_count = Some(1);
-        header.data_ledgers.push(term_ledger);
-
-        assert_eq!(
-            block_header_fields_are_canonical(&header),
-            Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
-                ledger_id: DataLedger::ThirtyDay.into(),
+                ledger_id: ledger.into(),
             })
         );
     }
@@ -15518,40 +14942,22 @@ mod canonical_header_field_tests {
     }
 
     /// The rule runs first in `prevalidate_block`, before any signature or PoA work.
-    #[rstest::rstest]
-    #[case::only_data_path(None, Some(vec![4, 5, 6]))]
-    #[case::empty_tx_path(Some(vec![]), Some(vec![4, 5, 6]))]
+    /// The other path shapes stay on `poa_paths_must_be_both_non_empty_or_both_absent`.
     #[tokio::test]
-    async fn prevalidate_block_rejects_non_canonical_poa_paths(
-        #[case] tx_path: Option<Vec<u8>>,
-        #[case] data_path: Option<Vec<u8>>,
-    ) {
-        let block = header_with_paths(tx_path, data_path);
+    async fn prevalidate_block_rejects_non_canonical_poa_paths() {
+        let block = header_with_paths(None, Some(vec![4, 5, 6]));
         let sealed_block =
             SealedBlock::new_unchecked(Arc::new(block), BlockTransactions::default());
         let previous_block = IrysBlockHeader::new_mock_header();
-        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
         let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
         let snapshot = EpochSnapshot {
-            config: config.clone(),
+            config,
             ..Default::default()
         };
-        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
-        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
-            &config.consensus,
-        ));
 
-        let error = prevalidate_block(
-            &sealed_block,
-            &previous_block,
-            Arc::new(snapshot),
-            config,
-            pool,
-            reward_curve,
-            &parent_ema_snapshot,
-        )
-        .await
-        .expect_err("a non-canonical PoA must be rejected");
+        let error = super::tests::prevalidate(sealed_block, &previous_block, snapshot)
+            .await
+            .expect_err("a non-canonical PoA must be rejected");
         assert_eq!(error, PreValidationError::PoAPathsNotCanonical);
         assert_eq!(error.classify(), ErrorClass::Consensus);
         assert_eq!(error.metric_reason(), "poa_paths_not_canonical");
@@ -15690,6 +15096,21 @@ mod pending_resize_tests {
         );
     }
 
+    fn activated_resize(
+        config: &ConsensusConfig,
+        fission: Fission,
+        activation_height: u64,
+    ) -> PartitionResizeState {
+        PartitionResizeState {
+            params: fission,
+            activation_height,
+            activation_hash: H256::repeat_byte(7),
+            sampling_origin: 2,
+            preserved_id_floor: 0,
+            reference_partition_chunks: config.num_chunks_in_partition,
+        }
+    }
+
     fn block_with_submit_chunks(total_chunks: u64) -> IrysBlockHeader {
         let mut block = IrysBlockHeader::default();
         block.data_ledgers = vec![DataTransactionLedger {
@@ -15722,14 +15143,11 @@ mod pending_resize_tests {
 
         let activated = EpochConsensusContext::new(
             &config,
-            Some(PartitionResizeState {
-                params: fission,
-                activation_height: config.epoch.num_blocks_in_epoch,
-                activation_hash: H256::repeat_byte(7),
-                sampling_origin: 2,
-                preserved_id_floor: 0,
-                reference_partition_chunks: config.num_chunks_in_partition,
-            }),
+            Some(activated_resize(
+                &config,
+                fission,
+                config.epoch.num_blocks_in_epoch,
+            )),
         );
         assert!(
             data_ledgers_empty_while_pending_resize(&block_with_submit_chunks(1), &activated)
@@ -15780,17 +15198,8 @@ mod pending_resize_tests {
             })
         );
 
-        let active = EpochConsensusContext::new(
-            &config,
-            Some(PartitionResizeState {
-                params: fission,
-                activation_height: 4,
-                activation_hash: H256::repeat_byte(7),
-                sampling_origin: 2,
-                preserved_id_floor: 0,
-                reference_partition_chunks: config.num_chunks_in_partition,
-            }),
-        );
+        let active =
+            EpochConsensusContext::new(&config, Some(activated_resize(&config, fission, 4)));
         let child = IrysBlockHeader::V2(IrysBlockHeaderV1 {
             height: 5,
             ..Default::default()

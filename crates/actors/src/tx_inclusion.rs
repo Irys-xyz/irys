@@ -577,6 +577,7 @@ mod tests {
         IrysBlockHeader, NodeConfig, SealedBlock, U256,
     };
     use reth_db::transaction::DbTxMut as _;
+    use rstest::rstest;
     use std::sync::{Arc, RwLock};
 
     fn open_db() -> eyre::Result<(DatabaseProvider, tempfile::TempDir)> {
@@ -646,32 +647,56 @@ mod tests {
         Ok(data_commitment)
     }
 
+    /// Seal `header` with `txs` and add it. `SealedBlock::new_unchecked` so a
+    /// test can omit tx bodies that the header's tx ids would otherwise require.
+    fn add_sealed(
+        tree: &mut BlockTree,
+        header: &IrysBlockHeader,
+        txs: BlockTransactions,
+    ) -> eyre::Result<()> {
+        let sealed = Arc::new(SealedBlock::new_unchecked(Arc::new(header.clone()), txs));
+        tree.add_common(
+            header.block_hash,
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(EpochSnapshot::default()),
+            dummy_ema_snapshot(),
+            ChainState::Onchain,
+        )?;
+        Ok(())
+    }
+
     /// Build a BlockTree with `genesis` seeded as Onchain, then add `extra` blocks
-    /// via `add_common` using `SealedBlock::new_unchecked` (so we don't have to
-    /// populate matching tx bodies). The last extra block becomes the tip.
+    /// with empty tx bodies. The last extra block becomes the tip.
     fn build_tree(genesis: IrysBlockHeader, extras: Vec<IrysBlockHeader>) -> BlockTreeReadGuard {
         // Genesis must seal successfully — it has no tx_ids in either ledger.
         let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
         let tip = extras.last().map(|header| header.block_hash);
         for header in extras {
-            let sealed = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header.clone()),
-                BlockTransactions::default(),
-            ));
-            tree.add_common(
-                header.block_hash,
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                dummy_ema_snapshot(),
-                ChainState::Onchain,
-            )
-            .expect("add_common succeeds");
+            add_sealed(&mut tree, &header, BlockTransactions::default())
+                .expect("add_common succeeds");
         }
         if let Some(tip) = tip {
             tree.mark_tip(&tip).expect("mark_tip succeeds");
         }
         BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
+    }
+
+    fn canonical_range(
+        db: &DatabaseProvider,
+        guard: &BlockTreeReadGuard,
+        tx_id: &H256,
+        max_height: u64,
+    ) -> eyre::Result<Option<LedgerChunkRange>> {
+        let consensus = ConsensusConfig::testing();
+        find_canonical_ledger_range(
+            tx_id,
+            max_height,
+            consensus.block_migration_depth,
+            consensus.chunk_size,
+            guard,
+            db,
+        )
     }
 
     fn empty_block_tree_guard() -> BlockTreeReadGuard {
@@ -700,15 +725,8 @@ mod tests {
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
         let guard = empty_block_tree_guard();
-        let range = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 5,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?
-        .ok_or_else(|| eyre::eyre!("expected Some(range)"))?;
+        let range = canonical_range(&db, &guard, &tx_id, 5)?
+            .ok_or_else(|| eyre::eyre!("expected Some(range)"))?;
 
         // [10, 24] inclusive — the 15 chunks added in h1.
         assert_eq!(range.start(), LedgerChunkOffset::from(10_u64));
@@ -722,14 +740,7 @@ mod tests {
         let guard = empty_block_tree_guard();
 
         let tx_id = H256::random();
-        let result = find_canonical_ledger_range(
-            &tx_id,
-            10,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?;
+        let result = canonical_range(&db, &guard, &tx_id, 10)?;
         assert!(result.is_none());
         Ok(())
     }
@@ -751,15 +762,8 @@ mod tests {
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
         let guard = empty_block_tree_guard();
-        let err = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 5,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )
-        .expect_err("missing canonical header must surface as Err");
+        let err = canonical_range(&db, &guard, &tx_id, 5)
+            .expect_err("missing canonical header must surface as Err");
         let msg = err.to_string();
         assert!(
             msg.contains("canonical metadata inconsistent"),
@@ -788,15 +792,8 @@ mod tests {
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
         let guard = empty_block_tree_guard();
-        let err = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 5,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )
-        .expect_err("missing prev header must surface as Err");
+        let err = canonical_range(&db, &guard, &tx_id, 5)
+            .expect_err("missing prev header must surface as Err");
         let msg = err.to_string();
         assert!(
             msg.contains("block header storage inconsistent"),
@@ -805,87 +802,56 @@ mod tests {
         Ok(())
     }
 
-    /// Regression: `compute_submit_range` must flag `total < prev_total` as
-    /// corruption even when `total == 0`.  An earlier shape of this function
-    /// short-circuited on `total == 0` before the regression check and would
-    /// have silently returned `Ok(None)` for a `prev_total = 100, total = 0`
-    /// header pair.
-    #[test_log::test(tokio::test)]
-    async fn compute_submit_range_detects_zero_total_regression() {
-        let prev = make_signed_header(
-            /* height */ 0,
-            H256::zero(),
-            /* cumulative_diff */ 0,
-            /* submit_total_chunks */ 100,
-            vec![],
-        );
+    /// `(prev Submit total, this block's Submit total)` for `compute_submit_range`.
+    ///
+    /// `100 → 0` is corruption even though the new total is zero. Both zero is
+    /// a zero delta, not that corruption arm. Genesis (`None`) anchors at 0.
+    /// A positive delta is `[prev, total - 1]`. Equal totals are `None`.
+    #[derive(Clone, Copy)]
+    enum SubmitRangeExpect {
+        Corrupt,
+        Range(u64, u64),
+        Empty,
+    }
+
+    #[rstest]
+    #[case::zero_total_regression(Some(100), 0, SubmitRangeExpect::Corrupt)]
+    #[case::genesis(None, 10, SubmitRangeExpect::Range(0, 9))]
+    #[case::intermediate(Some(100), 250, SubmitRangeExpect::Range(100, 249))]
+    #[case::zero_delta(Some(42), 42, SubmitRangeExpect::Empty)]
+    #[case::zero_zero(Some(0), 0, SubmitRangeExpect::Empty)]
+    fn compute_submit_range_cases(
+        #[case] prev_total: Option<u64>,
+        #[case] total: u64,
+        #[case] expect: SubmitRangeExpect,
+    ) {
+        let prev =
+            prev_total.map(|prev_total| make_signed_header(0, H256::zero(), 0, prev_total, vec![]));
         let block = make_signed_header(
-            /* height */ 1,
-            prev.block_hash,
-            /* cumulative_diff */ 1,
-            /* submit_total_chunks */ 0,
+            u64::from(prev.is_some()),
+            prev.as_ref()
+                .map(|header| header.block_hash)
+                .unwrap_or_else(H256::zero),
+            u64::from(prev.is_some()),
+            total,
             vec![],
         );
-        let err = compute_submit_range(&block, Some(&prev))
-            .expect_err("total=0 with prev_total=100 must error as data corruption");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("data corruption"),
-            "unexpected error message: {msg}"
-        );
-    }
-
-    /// Happy path: genesis-style block (`prev = None`, `prev_total = 0`)
-    /// with non-zero `total`.  Range is `[0, total - 1]`.
-    #[test_log::test(tokio::test)]
-    async fn compute_submit_range_genesis_returns_zero_anchored_range() -> eyre::Result<()> {
-        let block = make_signed_header(
-            /* height */ 0,
-            H256::zero(),
-            /* cumulative_diff */ 0,
-            /* submit_total_chunks */ 10,
-            vec![],
-        );
-        let range = compute_submit_range(&block, None)?
-            .ok_or_else(|| eyre::eyre!("expected Some(range) for non-empty genesis"))?;
-        assert_eq!(u64::from(range.start()), 0);
-        assert_eq!(u64::from(range.end()), 9);
-        Ok(())
-    }
-
-    /// Happy path: intermediate block with `total > prev_total`.  Range is
-    /// `[prev_total, total - 1]`.
-    #[test_log::test(tokio::test)]
-    async fn compute_submit_range_intermediate_returns_delta_range() -> eyre::Result<()> {
-        let prev = make_signed_header(0, H256::zero(), 0, 100, vec![]);
-        let block = make_signed_header(1, prev.block_hash, 1, 250, vec![]);
-        let range = compute_submit_range(&block, Some(&prev))?
-            .ok_or_else(|| eyre::eyre!("expected Some(range) for non-zero delta"))?;
-        assert_eq!(u64::from(range.start()), 100);
-        assert_eq!(u64::from(range.end()), 249);
-        Ok(())
-    }
-
-    /// Zero-delta: `total == prev_total` (no new Submit chunks in this
-    /// block).  Returns `Ok(None)` — caller treats this as "tx not
-    /// contributing here".
-    #[test_log::test(tokio::test)]
-    async fn compute_submit_range_zero_delta_returns_none() -> eyre::Result<()> {
-        let prev = make_signed_header(0, H256::zero(), 0, 42, vec![]);
-        let block = make_signed_header(1, prev.block_hash, 1, 42, vec![]);
-        assert!(compute_submit_range(&block, Some(&prev))?.is_none());
-        Ok(())
-    }
-
-    /// Zero-zero edge: both `total == 0` and `prev_total == 0` — the
-    /// regression check at the top of `compute_submit_range` must let this
-    /// through to the `total == prev_total` arm rather than erroring.
-    #[test_log::test(tokio::test)]
-    async fn compute_submit_range_zero_zero_returns_none() -> eyre::Result<()> {
-        let prev = make_signed_header(0, H256::zero(), 0, 0, vec![]);
-        let block = make_signed_header(1, prev.block_hash, 1, 0, vec![]);
-        assert!(compute_submit_range(&block, Some(&prev))?.is_none());
-        Ok(())
+        let result = compute_submit_range(&block, prev.as_ref());
+        match expect {
+            SubmitRangeExpect::Corrupt => {
+                let err = result.expect_err("total < prev_total is data corruption");
+                assert!(
+                    err.to_string().contains("data corruption"),
+                    "unexpected error message: {err}"
+                );
+            }
+            SubmitRangeExpect::Range(start, end) => {
+                let range = result.expect("range").expect("non-empty submit delta");
+                assert_eq!(u64::from(range.start()), start);
+                assert_eq!(u64::from(range.end()), end);
+            }
+            SubmitRangeExpect::Empty => assert!(result.expect("zero delta").is_none()),
+        }
     }
 
     #[test_log::test(tokio::test)]
@@ -901,15 +867,8 @@ mod tests {
         // Deliberately do NOT write IrysDataTxMetadata or MigratedBlockHashes —
         // the helper must fall back to the block_tree walk.
 
-        let range = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 1,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?
-        .ok_or_else(|| eyre::eyre!("expected Some(range) via block_tree fallback"))?;
+        let range = canonical_range(&db, &guard, &tx_id, 1)?
+            .ok_or_else(|| eyre::eyre!("expected Some(range) via block_tree fallback"))?;
 
         // [5, 11] inclusive.
         assert_eq!(range.start(), LedgerChunkOffset::from(5_u64));
@@ -988,15 +947,7 @@ mod tests {
         // window relative to max_height=3 with depth=6 covers heights -2..=3
         // → 0..=3, which includes h2 where the tx lives.  A tip-anchored
         // window (heights 4..=9) would not.
-        let range = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 3,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?
-        .ok_or_else(|| {
+        let range = canonical_range(&db, &guard, &tx_id, 3)?.ok_or_else(|| {
             eyre::eyre!(
                 "expected Some(range) at max_height=3 — scan must be anchored \
                  to max_height, not the canonical tip"
@@ -1027,14 +978,7 @@ mod tests {
         let h6 = make_signed_header(6, h5.block_hash, 1, 12, vec![tx_id]);
         let guard = build_tree(h5, vec![h6]);
 
-        let result = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 3,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?;
+        let result = canonical_range(&db, &guard, &tx_id, 3)?;
         assert!(result.is_none());
         Ok(())
     }
@@ -1109,15 +1053,8 @@ mod tests {
         mark_migrated(&db, 1, h1_correct.block_hash)?;
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
-        let range = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 1,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?
-        .ok_or_else(|| eyre::eyre!("expected Some(range)"))?;
+        let range = canonical_range(&db, &guard, &tx_id, 1)?
+            .ok_or_else(|| eyre::eyre!("expected Some(range)"))?;
 
         // Tree path gives [10, 24]; corrupt DB path would give [10, 998].
         assert_eq!(
@@ -1160,14 +1097,7 @@ mod tests {
 
         // Empty tree so the migrated path is the only candidate.
         let guard = empty_block_tree_guard();
-        let result = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 5,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?;
+        let result = canonical_range(&db, &guard, &tx_id, 5)?;
         assert!(
             result.is_none(),
             "{ledger:?}-only tx must not produce a Submit range"
@@ -1194,15 +1124,8 @@ mod tests {
 
         // Empty tree: forces the migrated path.
         let guard = empty_block_tree_guard();
-        let range = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 5,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?
-        .ok_or_else(|| eyre::eyre!("expected Some(range) for Submit tx"))?;
+        let range = canonical_range(&db, &guard, &tx_id, 5)?
+            .ok_or_else(|| eyre::eyre!("expected Some(range) for Submit tx"))?;
 
         // [10, 24] — Submit guard must not block a legitimate Submit tx.
         assert_eq!(u64::from(range.start()), 10);
@@ -1266,15 +1189,8 @@ mod tests {
         assert_eq!(corrupt.data_size, u64::MAX);
 
         let guard = empty_block_tree_guard();
-        let range = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 5,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?
-        .ok_or_else(|| eyre::eyre!("expected Some(range) — corrupt CDR must not interfere"))?;
+        let range = canonical_range(&db, &guard, &tx_id, 5)?
+            .ok_or_else(|| eyre::eyre!("expected Some(range) — corrupt CDR must not interfere"))?;
 
         // Identical to the baseline `migrated_tx_returns_canonical_range`.
         assert_eq!(range.start(), LedgerChunkOffset::from(10_u64));
@@ -1317,19 +1233,8 @@ mod tests {
         // each parent at insertion time.
         let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
         for header in [&h_parent, &h_tx] {
-            let sealed = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header.clone()),
-                BlockTransactions::default(),
-            ));
-            tree.add_common(
-                header.block_hash,
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                dummy_ema_snapshot(),
-                ChainState::Onchain,
-            )
-            .expect("add_common succeeds");
+            add_sealed(&mut tree, header, BlockTransactions::default())
+                .expect("add_common succeeds");
         }
         tree.mark_tip(&h_tx.block_hash).expect("mark_tip succeeds");
         // Surgically drop h_parent from the tree.  `delete_block` calls
@@ -1339,14 +1244,7 @@ mod tests {
             .expect("test_delete of intermediate block succeeds");
         let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
 
-        let range = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 2,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?
+        let range = canonical_range(&db, &guard, &tx_id, 2)?
         .ok_or_else(|| {
             eyre::eyre!(
                 "expected Some(range) — tree-resident block must resolve its parent via the DB fallback"
@@ -1391,19 +1289,8 @@ mod tests {
 
         let mut tree = BlockTree::new(&genesis_tree, ConsensusConfig::testing());
         for header in [&h_parent_tree, &h_tx_tree] {
-            let sealed = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header.clone()),
-                BlockTransactions::default(),
-            ));
-            tree.add_common(
-                header.block_hash,
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                dummy_ema_snapshot(),
-                ChainState::Onchain,
-            )
-            .expect("add_common succeeds");
+            add_sealed(&mut tree, header, BlockTransactions::default())
+                .expect("add_common succeeds");
         }
         tree.mark_tip(&h_tx_tree.block_hash)
             .expect("mark_tip succeeds");
@@ -1420,15 +1307,7 @@ mod tests {
         mark_migrated(&db, 1, h_tx_db.block_hash)?;
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
-        let range = find_canonical_ledger_range(
-            &tx_id,
-            /* max_height */ 5,
-            ConsensusConfig::testing().block_migration_depth,
-            ConsensusConfig::testing().chunk_size,
-            &guard,
-            &db,
-        )?
-        .ok_or_else(|| {
+        let range = canonical_range(&db, &guard, &tx_id, 5)?.ok_or_else(|| {
             eyre::eyre!("expected Some(range) via migrated-path fall-through after tree Err")
         })?;
 
@@ -1472,16 +1351,32 @@ mod tests {
         guard: &BlockTreeReadGuard,
         db: &DatabaseProvider,
     ) -> eyre::Result<Option<(u64, u64)>> {
-        let consensus = ConsensusConfig::testing();
-        Ok(find_canonical_ledger_range(
-            tx_id,
-            /* max_height */ 5,
-            consensus.block_migration_depth,
-            consensus.chunk_size,
-            guard,
-            db,
-        )?
-        .map(|range| (u64::from(range.start()), u64::from(range.end()))))
+        Ok(canonical_range(db, guard, tx_id, 5)?
+            .map(|range| (u64::from(range.start()), u64::from(range.end()))))
+    }
+
+    /// Migrated h0/h1 from `two_tx_block`. `b_size = None` stores no header for b.
+    fn migrated_pair(
+        a_size: u64,
+        b_size: Option<u64>,
+    ) -> eyre::Result<(
+        DatabaseProvider,
+        tempfile::TempDir,
+        BlockTreeReadGuard,
+        H256,
+        H256,
+    )> {
+        let (db, tmp) = open_db()?;
+        let (a, b, h0, h1, _) = two_tx_block();
+        put_block_header(&db, &h0)?;
+        put_block_header(&db, &h1)?;
+        mark_migrated(&db, 0, h0.block_hash)?;
+        mark_migrated(&db, 1, h1.block_hash)?;
+        write_sized_submit_tx(&db, &submit_tx_header(a, a_size), 1)?;
+        if let Some(b_size) = b_size {
+            write_sized_submit_tx(&db, &submit_tx_header(b, b_size), 1)?;
+        }
+        Ok((db, tmp, empty_block_tree_guard(), a, b))
     }
 
     /// Two Submit txs in one block: [10, 24] splits into a's 5 chunks and b's
@@ -1497,16 +1392,8 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn migrated_multi_tx_block_returns_each_tx_range() -> eyre::Result<()> {
-        let (db, _tmp) = open_db()?;
-        let (a, b, h0, h1, chunk) = two_tx_block();
-        put_block_header(&db, &h0)?;
-        put_block_header(&db, &h1)?;
-        mark_migrated(&db, 0, h0.block_hash)?;
-        mark_migrated(&db, 1, h1.block_hash)?;
-        write_sized_submit_tx(&db, &submit_tx_header(a, 5 * chunk), 1)?;
-        write_sized_submit_tx(&db, &submit_tx_header(b, 10 * chunk - 1), 1)?;
-
-        let guard = empty_block_tree_guard();
+        let chunk = ConsensusConfig::testing().chunk_size;
+        let (db, _tmp, guard, a, b) = migrated_pair(5 * chunk, Some(10 * chunk - 1))?;
         assert_eq!(range_of(&a, &guard, &db)?, Some((10, 14)));
         assert_eq!(range_of(&b, &guard, &db)?, Some((15, 24)));
         Ok(())
@@ -1527,15 +1414,7 @@ mod tests {
                 submit_tx_header(b, 10 * chunk - 1),
             ],
         );
-        let sealed = Arc::new(SealedBlock::new_unchecked(Arc::new(h1.clone()), txs));
-        tree.add_common(
-            h1.block_hash,
-            &sealed,
-            Arc::new(CommitmentSnapshot::default()),
-            Arc::new(EpochSnapshot::default()),
-            dummy_ema_snapshot(),
-            ChainState::Onchain,
-        )?;
+        add_sealed(&mut tree, &h1, txs)?;
         tree.mark_tip(&h1.block_hash)?;
         let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
 
@@ -1562,15 +1441,8 @@ mod tests {
     /// A multi-tx block with a missing Submit tx header is local corruption.
     #[test_log::test(tokio::test)]
     async fn migrated_multi_tx_block_missing_header_is_err() -> eyre::Result<()> {
-        let (db, _tmp) = open_db()?;
-        let (a, _b, h0, h1, chunk) = two_tx_block();
-        put_block_header(&db, &h0)?;
-        put_block_header(&db, &h1)?;
-        mark_migrated(&db, 0, h0.block_hash)?;
-        mark_migrated(&db, 1, h1.block_hash)?;
-        write_sized_submit_tx(&db, &submit_tx_header(a, 5 * chunk), 1)?;
-
-        let guard = empty_block_tree_guard();
+        let chunk = ConsensusConfig::testing().chunk_size;
+        let (db, _tmp, guard, a, _b) = migrated_pair(5 * chunk, None)?;
         let err = range_of(&a, &guard, &db).expect_err("b's header is missing");
         assert!(err.to_string().contains("is missing"), "{err}");
         Ok(())
@@ -1579,16 +1451,8 @@ mod tests {
     /// A layout that runs past the block's chunk total is local corruption.
     #[test_log::test(tokio::test)]
     async fn migrated_multi_tx_block_overrun_is_err() -> eyre::Result<()> {
-        let (db, _tmp) = open_db()?;
-        let (a, b, h0, h1, chunk) = two_tx_block();
-        put_block_header(&db, &h0)?;
-        put_block_header(&db, &h1)?;
-        mark_migrated(&db, 0, h0.block_hash)?;
-        mark_migrated(&db, 1, h1.block_hash)?;
-        write_sized_submit_tx(&db, &submit_tx_header(a, 5 * chunk), 1)?;
-        write_sized_submit_tx(&db, &submit_tx_header(b, 11 * chunk), 1)?;
-
-        let guard = empty_block_tree_guard();
+        let chunk = ConsensusConfig::testing().chunk_size;
+        let (db, _tmp, guard, a, b) = migrated_pair(5 * chunk, Some(11 * chunk))?;
         assert_eq!(range_of(&a, &guard, &db)?, Some((10, 14)));
         let err = range_of(&b, &guard, &db).expect_err("b ends past the block");
         assert!(err.to_string().contains("runs past"), "{err}");
@@ -1628,18 +1492,7 @@ mod tests {
             (&submit_block, submit_transactions),
             (&parent, BlockTransactions::default()),
         ] {
-            let sealed = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header.clone()),
-                transactions,
-            ));
-            tree.add_common(
-                header.block_hash,
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                dummy_ema_snapshot(),
-                ChainState::Onchain,
-            )?;
+            add_sealed(&mut tree, header, transactions)?;
         }
         tree.mark_tip(&parent.block_hash)?;
         let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
@@ -1724,18 +1577,7 @@ mod tests {
             &canonical_parent,
             &candidate_parent,
         ] {
-            let sealed = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header.clone()),
-                BlockTransactions::default(),
-            ));
-            tree.add_common(
-                header.block_hash,
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                dummy_ema_snapshot(),
-                ChainState::Onchain,
-            )?;
+            add_sealed(&mut tree, header, BlockTransactions::default())?;
         }
         tree.mark_tip(&canonical_parent.block_hash)?;
         let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
