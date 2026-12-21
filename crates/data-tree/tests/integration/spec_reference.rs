@@ -675,83 +675,6 @@ fn reference_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<(Hash, u64)> {
         .collect()
 }
 
-#[test]
-fn reference_matches_tx_root_domain_entries() {
-    use irys_data_tree::{NotedTree, TxRootDomain, TxRootEntry};
-
-    let chunk_size = 32_u64;
-    let entries = [
-        TxRootEntry {
-            ledger_id: 0,
-            tx_id: [0x11; 32],
-            data_root: [0x22; 32],
-            data_size: 64,
-            prefix_size: 0,
-            metadata_format: 1,
-            chunk_size,
-        },
-        TxRootEntry {
-            ledger_id: 0,
-            tx_id: [0x33; 32],
-            data_root: [0x44; 32],
-            data_size: 33, // partial final chunk -> width 2
-            prefix_size: 16,
-            metadata_format: 2,
-            chunk_size,
-        },
-        TxRootEntry {
-            ledger_id: 0,
-            tx_id: [0x55; 32],
-            data_root: [0x66; 32],
-            data_size: 1, // partial final chunk -> width 1
-            prefix_size: 7,
-            metadata_format: 1,
-            chunk_size,
-        },
-    ];
-
-    let ref_leaves: Vec<(Hash, u64)> = entries
-        .iter()
-        .map(|entry| {
-            let mut msg = Vec::with_capacity(85);
-            msg.extend_from_slice(&entry.ledger_id.to_be_bytes());
-            msg.extend_from_slice(&entry.tx_id);
-            msg.extend_from_slice(&entry.data_root);
-            msg.extend_from_slice(&entry.data_size.to_be_bytes());
-            msg.extend_from_slice(&entry.prefix_size.to_be_bytes());
-            msg.push(entry.metadata_format);
-            assert_eq!(msg.len(), 85);
-            let value = reference::tagged_hash("irys/l1/tx-root/v2/tx-entry", &msg);
-            let width = entry.data_size.div_ceil(entry.chunk_size);
-            (value, width)
-        })
-        .collect();
-
-    let tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("noted tx_root tree");
-    let ref_root = reference::noted_root(&reference::TEST_NOTED_DOMAIN, &ref_leaves);
-    assert_eq!(tree.root().as_bytes(), &ref_root);
-
-    let mut expected_start = 0_u64;
-    for (index, (ref_value, width)) in ref_leaves.iter().enumerate() {
-        let proof = tree.proof(index).expect("proof");
-        let ref_proof = reference::noted_proof(&reference::TEST_NOTED_DOMAIN, &ref_leaves, index);
-        assert_eq!(proof.as_bytes(), ref_proof.as_slice(), "leaf {index}");
-        let expected_end = expected_start + width;
-        assert_eq!(
-            reference::validate_noted(
-                &reference::TEST_NOTED_DOMAIN,
-                &ref_root,
-                index,
-                ref_leaves.len(),
-                proof.as_bytes(),
-            ),
-            Ok((*ref_value, expected_start, expected_end)),
-            "leaf {index}"
-        );
-        expected_start = expected_end;
-    }
-}
-
 fn check_root_file(file_name: &str) {
     let file = read_vector_file::<RootCase>(file_name);
     let geometry = file.geometry.expect("root file geometry");
@@ -1409,9 +1332,85 @@ mod differential {
     use super::pattern_bytes;
     use super::{BTreeSet, Geometry, Hash, MOD251, Rejection, reference};
     use irys_data_tree::{
-        DataCommitment, DataTree, Geometry as CrateGeometry, MAX_SUBTREE_HEIGHT, SubtreeHeight,
-        VerifyError, depth, empty,
+        DataCommitment, DataTree, Geometry as CrateGeometry, MAX_SUBTREE_HEIGHT, NotedTree,
+        SubtreeHeight, TxRootDomain, TxRootEntry, VerifyError, depth, empty,
     };
+
+    #[test]
+    fn reference_matches_tx_root_domain_entries() {
+        let chunk_size = 32_u64;
+        let entries = [
+            TxRootEntry {
+                ledger_id: 0,
+                tx_id: [0x11; 32],
+                data_root: [0x22; 32],
+                data_size: 64,
+                prefix_size: 0,
+                metadata_format: 1,
+                chunk_size,
+            },
+            TxRootEntry {
+                ledger_id: 0,
+                tx_id: [0x33; 32],
+                data_root: [0x44; 32],
+                data_size: 33, // partial final chunk -> width 2
+                prefix_size: 16,
+                metadata_format: 2,
+                chunk_size,
+            },
+            TxRootEntry {
+                ledger_id: 0,
+                tx_id: [0x55; 32],
+                data_root: [0x66; 32],
+                data_size: 1, // partial final chunk -> width 1
+                prefix_size: 7,
+                metadata_format: 1,
+                chunk_size,
+            },
+        ];
+
+        let ref_leaves: Vec<(Hash, u64)> = entries
+            .iter()
+            .map(|entry| {
+                let mut msg = Vec::with_capacity(85);
+                msg.extend_from_slice(&entry.ledger_id.to_be_bytes());
+                msg.extend_from_slice(&entry.tx_id);
+                msg.extend_from_slice(&entry.data_root);
+                msg.extend_from_slice(&entry.data_size.to_be_bytes());
+                msg.extend_from_slice(&entry.prefix_size.to_be_bytes());
+                msg.push(entry.metadata_format);
+                assert_eq!(msg.len(), 85);
+                let value = reference::tagged_hash("irys/l1/tx-root/v2/tx-entry", &msg);
+                let width = entry.data_size.div_ceil(entry.chunk_size);
+                (value, width)
+            })
+            .collect();
+
+        let tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("noted tx_root tree");
+        let ref_root = reference::noted_root(&reference::TEST_NOTED_DOMAIN, &ref_leaves);
+        assert_eq!(tree.root().as_bytes(), &ref_root);
+
+        let mut expected_start = 0_u64;
+        for (index, (ref_value, width)) in ref_leaves.iter().enumerate() {
+            let proof = tree.proof(index).expect("proof");
+            let ref_proof =
+                reference::noted_proof(&reference::TEST_NOTED_DOMAIN, &ref_leaves, index);
+            assert_eq!(proof.as_bytes(), ref_proof.as_slice(), "leaf {index}");
+            let expected_end = expected_start + width;
+            assert_eq!(
+                reference::validate_noted(
+                    &reference::TEST_NOTED_DOMAIN,
+                    &ref_root,
+                    index,
+                    ref_leaves.len(),
+                    proof.as_bytes(),
+                ),
+                Ok((*ref_value, expected_start, expected_end)),
+                "leaf {index}"
+            );
+            expected_start = expected_end;
+        }
+    }
 
     /// spec §2 mainnet geometry.
     const MAINNET_CHUNK_SIZE: u64 = 262_144;
