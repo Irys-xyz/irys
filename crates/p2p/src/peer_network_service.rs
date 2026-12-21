@@ -269,36 +269,38 @@ impl PeerNetworkServiceInner {
     }
 
     async fn flush(&self) -> Result<(), PeerListServiceError> {
-        // `flush` is the sole peer-DB writer: it both persists the current peer
-        // set and applies removals staged by `evict_peer_on_network_mismatch`.
-        // Doing the delete here (rather than in a standalone transaction) keeps
-        // it from racing with the snapshot insert below and resurrecting a peer.
+        // `flush` is the only writer of the peer DB. It stores the current
+        // persistent peers and applies the staged deletes in one transaction.
         //
-        // Snapshot the peers and drain the staged removals under the *same* state
-        // lock so the two are mutually consistent. Evictions also serialize on
-        // this lock (see the handshake-rejection path), so flush never observes a
-        // half-applied eviction — a peer removed from the cache but whose delete
-        // is not yet staged, or vice versa. The lock is released before the
-        // lock-free DB write; an eviction landing during that write can still
-        // re-persist a peer for one flush cycle, which is benign: the in-memory
-        // eviction is already in effect and the next flush deletes it.
+        // Take the snapshot and the removals under one state lock. Gossip
+        // scoring does not take this lock, so the peer-list copy and its
+        // deletes share one peer-list write lock. Eviction removes the peer
+        // from the cache and then stages the delete, both under this lock.
+        // An evicted peer is therefore never in the snapshot.
+        //
+        // Drop every removal whose id is in the snapshot. A failed flush
+        // puts those ids back into the service set. A later promotion clears
+        // only the peer-list set, so the id can name a live peer. Deleting
+        // that id would drop the row while the peer stays in memory.
+        //
+        // Release the lock before the DB write. An eviction during that write
+        // can store the peer for one more flush. The cache eviction already
+        // applies, and the next flush deletes the row.
         let (db, persistable_peers, removals) = {
             let mut state = self.state.lock().await;
             let db = state.db.clone();
-            let persistable_peers = self.peer_list.persistable_peers_with_mining_addr();
+            let (persistable_peers, peer_list_removals) =
+                self.peer_list.snapshot_persistable_and_take_removals();
             let mut removals = std::mem::take(&mut state.pending_db_removals);
-            removals.extend(self.peer_list.take_pending_db_removals());
+            removals.extend(peer_list_removals);
+            // `persistable_peers` is a `Vec`. Removals are few, so scan it.
+            removals.retain(|peer_id| !persistable_peers.iter().any(|(id, _)| id == peer_id));
             (db, persistable_peers, removals)
         };
 
         let result = db
             .update_scoped(|tx| {
                 for (peer_id, peer) in persistable_peers.iter() {
-                    // A peer staged for removal must not be re-persisted from a
-                    // snapshot that predated its eviction.
-                    if removals.contains(peer_id) {
-                        continue;
-                    }
                     insert_peer_list_item(tx, peer_id, peer).map_err(PeerListServiceError::from)?;
                 }
                 for peer_id in &removals {
@@ -1626,14 +1628,18 @@ mod tests {
             None,
         );
         let peer_id = peer.peer_id;
-        // The peer is still in the cache (so the flush snapshot includes it) and
-        // also staged for removal — exactly the race where an eviction lands
-        // after the snapshot is taken but before the write. Flush must delete it,
-        // not resurrect it from the snapshot.
+        let api = peer.address.api;
+        // Evict first, then stage the delete on the service set. The peer is
+        // not in the snapshot, so flush must delete the row.
         peer_list.add_or_update_peer(peer.clone(), true);
         db.update_scoped(|tx| insert_peer_list_item(tx, &peer_id, &peer))
             .expect("db tx")
             .expect("insert peer");
+        assert!(peer_list.remove_peer_by_api_address(&api).is_some());
+        assert!(
+            !peer_list.persistable_peers().contains_key(&peer_id),
+            "an evicted peer is not in the snapshot"
+        );
         harness
             .inner
             .state
@@ -1647,7 +1653,529 @@ mod tests {
         assert!(
             db.view_eyre(|tx| Ok(tx.get::<PeerListItems>(peer_id)?.is_none()))
                 .unwrap(),
-            "a peer staged for removal must be deleted by flush and not re-inserted from the snapshot"
+            "an evicted peer staged for removal must be deleted by flush"
+        );
+    }
+
+    /// A failed flush puts the id back into the service removal set. Promotion
+    /// clears only the peer-list set, so the peer can be live in the snapshot
+    /// while that id is still staged. Flush must keep the row.
+    #[test]
+    async fn restaged_removal_keeps_the_row_of_a_peer_still_in_the_snapshot() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let db = harness.inner.state.lock().await.db.clone();
+
+        let (_mining, peer) = create_test_peer(
+            "0x4444444444444444444444444444444444444444",
+            8080,
+            true,
+            None,
+        );
+        let peer_id = peer.peer_id;
+        let gossip = peer.address.gossip;
+        peer_list.add_or_update_peer(peer.clone(), true);
+        db.update_scoped(|tx| insert_peer_list_item(tx, &peer_id, &peer))
+            .expect("db tx")
+            .expect("insert peer");
+        assert!(
+            peer_list.persistable_peers().contains_key(&peer_id),
+            "the peer is in the persistable snapshot"
+        );
+        // Same set a failed flush writes. Insert it directly.
+        harness
+            .inner
+            .state
+            .lock()
+            .await
+            .pending_db_removals
+            .insert(peer_id);
+
+        harness.inner.flush().await.expect("flush");
+
+        let stored_gossip = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.address.gossip
+                }))
+            })
+            .expect("read peer row");
+        assert_eq!(
+            stored_gossip,
+            Some(gossip),
+            "flush must keep the row of a live peer whose delete was only re-staged"
+        );
+    }
+
+    /// A mining-key change drops the persistent row. Flush deletes it. Staking
+    /// the new key writes that key back.
+    #[test]
+    async fn flush_replaces_a_persistent_row_when_the_mining_key_changes() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (old_mining, mut peer) = create_test_peer(
+            "0x1111111111111111111111111111111111111111",
+            8080,
+            true,
+            None,
+        );
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), true);
+        harness.inner.flush().await.expect("flush");
+
+        let db = harness.inner.state.lock().await.db.clone();
+        let stored_mining = || {
+            db.view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row")
+        };
+        assert_eq!(stored_mining(), Some(Some(old_mining)));
+
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        peer.mining_address = new_mining;
+        peer_list.add_or_update_peer(peer.clone(), false);
+        harness
+            .inner
+            .flush()
+            .await
+            .expect("flush after the key change");
+        assert_eq!(
+            stored_mining(),
+            None,
+            "flush deletes the persistent row while the new key is unstaked"
+        );
+
+        peer_list.add_or_update_peer(peer, true);
+        harness.inner.flush().await.expect("flush after the stake");
+        assert_eq!(
+            stored_mining(),
+            Some(Some(new_mining)),
+            "flush stores the staked key"
+        );
+    }
+
+    /// A demoted row stays out of the persistent cache until the new key is
+    /// staked. Score bumps and a same-key refresh do not put it back.
+    /// An ordinary unstaked peer still promotes; that path is
+    /// `test_staked_unstaked_peer_flush_behavior`.
+    #[test]
+    async fn score_does_not_restore_a_demoted_row() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (_old_mining, mut peer) = create_test_peer(
+            "0x1111111111111111111111111111111111111111",
+            8080,
+            true,
+            None,
+        );
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), true);
+        harness.inner.flush().await.expect("flush");
+
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        peer.mining_address = new_mining;
+        peer_list.add_or_update_peer(peer.clone(), false);
+        harness
+            .inner
+            .flush()
+            .await
+            .expect("flush deletes the old persistent row");
+
+        peer_list.add_or_update_peer(peer.clone(), false);
+        for _ in 0..30 {
+            peer_list.increase_peer_score(&new_mining, ScoreIncreaseReason::Online);
+        }
+
+        assert!(
+            peer_list.temporary_peers().contains(&peer_id),
+            "score must not move a demoted row back to the persistent cache"
+        );
+        assert!(
+            !peer_list.persistable_peers().contains_key(&peer_id),
+            "a demoted row is stored again only when the new key is staked"
+        );
+
+        harness
+            .inner
+            .flush()
+            .await
+            .expect("flush after the score threshold");
+        let db = harness.inner.state.lock().await.db.clone();
+        let stored_mining = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row");
+        assert_eq!(
+            stored_mining, None,
+            "flush must not store the unstaked key after the score threshold"
+        );
+
+        let reloaded = build_peer_list(&harness.config, &db);
+        assert!(
+            reloaded.peer_by_id(&peer_id).is_none(),
+            "restart must not load the demoted row as a peer"
+        );
+
+        peer_list.add_or_update_peer(peer, true);
+        harness.inner.flush().await.expect("flush after the stake");
+        let stored_after_stake = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row after stake");
+        assert_eq!(stored_after_stake, Some(Some(new_mining)));
+    }
+
+    /// A demoted row is staged for deletion. Moving that gossip socket to
+    /// another peer id and back must leave the delete staged. Flush removes
+    /// the old persistent key, and a restart must not load it.
+    #[test]
+    async fn peer_id_round_trip_keeps_a_demoted_row_deleted() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (_old_mining, mut peer) = create_test_peer(
+            "0x1111111111111111111111111111111111111111",
+            8080,
+            true,
+            None,
+        );
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), true);
+        harness.inner.flush().await.expect("flush");
+
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        peer.mining_address = new_mining;
+        peer_list.add_or_update_peer(peer.clone(), false);
+
+        let mut other = peer.clone();
+        other.peer_id = IrysPeerId::random();
+        peer_list.add_or_update_peer(other, false);
+        peer_list.add_or_update_peer(peer, false);
+
+        harness
+            .inner
+            .flush()
+            .await
+            .expect("flush after the peer id round trip");
+        let db = harness.inner.state.lock().await.db.clone();
+        let stored_mining = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row");
+        assert_eq!(
+            stored_mining, None,
+            "flush must delete the old persistent key after a peer id round trip"
+        );
+
+        let reloaded = build_peer_list(&harness.config, &db);
+        assert!(
+            reloaded.peer_by_id(&peer_id).is_none(),
+            "restart must not load the old persistent key"
+        );
+    }
+
+    /// An ordinary unstaked peer changes id and changes back on one socket
+    /// before flush. The returned id stays staged for deletion. Score
+    /// promotion must cancel that delete, or flush removes the row it just
+    /// earned and a restart loses it.
+    #[test]
+    async fn score_promotion_keeps_a_peer_id_that_round_tripped_before_flush() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (mining, peer) = create_test_peer(
+            "0x2222222222222222222222222222222222222222",
+            8080,
+            true,
+            None,
+        );
+        let returned_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), false);
+
+        let mut away = peer.clone();
+        away.peer_id = IrysPeerId::random();
+        peer_list.add_or_update_peer(away, false);
+        peer_list.add_or_update_peer(peer, false);
+
+        assert!(
+            peer_list.temporary_peers().contains(&returned_id),
+            "the round trip leaves the peer in purgatory"
+        );
+        assert!(
+            !peer_list.persistable_peers().contains_key(&returned_id),
+            "the peer is not persistent before the score threshold"
+        );
+        assert!(
+            peer_list.test_has_pending_db_removal(&returned_id),
+            "the round trip stages the returned id for deletion"
+        );
+
+        for _ in 0..40 {
+            if peer_list.persistable_peers().contains_key(&returned_id) {
+                break;
+            }
+            peer_list.increase_peer_score(&mining, ScoreIncreaseReason::Online);
+        }
+        assert!(
+            peer_list.persistable_peers().contains_key(&returned_id),
+            "score promotion moves the peer into the persistent cache"
+        );
+        assert!(
+            !peer_list.test_has_pending_db_removal(&returned_id),
+            "score promotion clears the staged delete before flush"
+        );
+
+        harness.inner.flush().await.expect("flush after promotion");
+        let db = harness.inner.state.lock().await.db.clone();
+        let stored_mining = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(returned_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row");
+        assert_eq!(
+            stored_mining,
+            Some(Some(mining)),
+            "flush must store the promoted peer"
+        );
+
+        let reloaded = build_peer_list(&harness.config, &db);
+        assert_eq!(
+            reloaded
+                .peer_by_id(&returned_id)
+                .map(|peer| peer.mining_address),
+            Some(mining),
+            "a restart must load the promoted peer"
+        );
+    }
+
+    /// P is on disk. Its socket moves to Q, which stages a delete of P. P
+    /// rejoins on another socket and stays in purgatory. Promotion before the
+    /// snapshot stores P's new socket. Promotion between the row copy and the
+    /// delete take must not cancel the delete: the disk keeps Q's socket and
+    /// drops the old P row.
+    #[test]
+    async fn promotion_on_either_side_of_the_flush_snapshot_keeps_one_socket_row() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        fn promote(peer_list: &PeerList, peer_id: IrysPeerId) {
+            for _ in 0..40 {
+                if peer_list.persistable_peers().contains_key(&peer_id) {
+                    return;
+                }
+                peer_list.increase_peer_score_by_peer_id(&peer_id, ScoreIncreaseReason::Online);
+            }
+        }
+
+        fn stored_gossip(db: &DatabaseProvider, peer_id: IrysPeerId) -> Option<SocketAddr> {
+            db.view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.address.gossip
+                }))
+            })
+            .expect("read peer row")
+        }
+
+        async fn stage() -> (
+            TestHarness,
+            irys_testing_utils::tempfile::TempDir,
+            IrysPeerId,
+            IrysPeerId,
+            SocketAddr,
+            SocketAddr,
+        ) {
+            let temp_dir = TempDirBuilder::new().build();
+            let config = Config::new_with_random_peer_id(NodeConfig::testing());
+            let harness = TestHarness::new(temp_dir.path(), config);
+            let peer_list = harness.peer_list();
+            let (_mining, peer) = create_test_peer(
+                "0x3333333333333333333333333333333333333333",
+                8080,
+                true,
+                None,
+            );
+            let old_id = peer.peer_id;
+            let old_gossip = peer.address.gossip;
+            peer_list.add_or_update_peer(peer.clone(), true);
+            harness.inner.flush().await.expect("flush the original row");
+
+            let mut moved = peer.clone();
+            moved.peer_id = IrysPeerId::random();
+            let new_id = moved.peer_id;
+            peer_list.add_or_update_peer(moved, false);
+
+            let mut rejoined = peer;
+            rejoined.address.gossip.set_port(9090);
+            rejoined.address.api.set_port(9091);
+            let new_gossip = rejoined.address.gossip;
+            peer_list.add_or_update_peer(rejoined, false);
+
+            assert!(
+                peer_list.temporary_peers().contains(&old_id),
+                "the returning id stays in purgatory"
+            );
+            assert!(
+                peer_list.persistable_peers().contains_key(&new_id),
+                "the socket's new id is persistent"
+            );
+            assert!(
+                !peer_list.persistable_peers().contains_key(&old_id),
+                "the returning id is not in the snapshot yet"
+            );
+            (harness, temp_dir, old_id, new_id, old_gossip, new_gossip)
+        }
+
+        let (before, db_dir, old_id, new_id, old_gossip, new_gossip) = stage().await;
+        promote(&before.peer_list(), old_id);
+        before.inner.flush().await.expect("flush after promotion");
+        // The harness still owns this environment. Drop it and keep the
+        // directory, then open a new provider on the same path.
+        drop(before);
+        {
+            let (db, _reopen_cache) = open_db(db_dir.path());
+            assert_eq!(
+                stored_gossip(&db, old_id),
+                Some(new_gossip),
+                "promotion before the snapshot stores the new socket"
+            );
+            assert_eq!(
+                stored_gossip(&db, new_id),
+                Some(old_gossip),
+                "the id that took the socket stays on that socket"
+            );
+        }
+
+        let (after, db_dir, old_id, new_id, old_gossip, _new_gossip) = stage().await;
+        let config = after.config.clone();
+        let peer_list = after.peer_list();
+        let lock_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = std::sync::Arc::clone(&lock_held);
+        let probe = peer_list.clone();
+        peer_list.test_set_between_snapshot_reads(move || {
+            // A free lock means this is not between the two snapshot reads.
+            // Finish the promotion so a gap there cancels the staged delete.
+            let blocked = probe.test_try_write_would_block();
+            observed.store(blocked, std::sync::atomic::Ordering::SeqCst);
+            if !blocked {
+                promote(&probe, old_id);
+            }
+        });
+        after
+            .inner
+            .flush()
+            .await
+            .expect("flush with a promotion between the snapshot reads");
+        assert!(
+            lock_held.load(std::sync::atomic::Ordering::SeqCst),
+            "the snapshot write lock must block the promotion"
+        );
+        // Same as the first half: the live environment must be gone before
+        // a second provider opens this path.
+        drop(after);
+        let (db, _reopen_cache) = open_db(db_dir.path());
+        assert_eq!(
+            stored_gossip(&db, old_id),
+            None,
+            "promotion after the snapshot must not keep the old socket row"
+        );
+        assert_eq!(
+            stored_gossip(&db, new_id),
+            Some(old_gossip),
+            "the id that took the socket is still stored"
+        );
+        let reloaded = build_peer_list(&config, &db);
+        assert!(
+            reloaded.peer_by_id(&old_id).is_none(),
+            "a restart must not load the old socket beside the new id"
+        );
+        assert_eq!(
+            reloaded.peer_by_id(&new_id).map(|peer| peer.address.gossip),
+            Some(old_gossip),
+            "a restart loads one row for that socket"
+        );
+    }
+
+    /// A demotion follows the row onto the new peer id. Raising that id's
+    /// score must not put it back into the persistent cache.
+    #[test]
+    async fn stake_guard_follows_a_demoted_row_onto_its_new_peer_id() {
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (_old_mining, mut peer) = create_test_peer(
+            "0x1111111111111111111111111111111111111111",
+            8080,
+            true,
+            None,
+        );
+        peer_list.add_or_update_peer(peer.clone(), true);
+        harness.inner.flush().await.expect("flush");
+
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        peer.mining_address = new_mining;
+        peer_list.add_or_update_peer(peer.clone(), false);
+
+        let mut moved = peer;
+        moved.peer_id = IrysPeerId::random();
+        let moved_id = moved.peer_id;
+        peer_list.add_or_update_peer(moved, false);
+
+        for _ in 0..40 {
+            peer_list.increase_peer_score(&new_mining, ScoreIncreaseReason::Online);
+        }
+
+        assert!(
+            peer_list.temporary_peers().contains(&moved_id),
+            "the stake guard must keep the demoted row in purgatory after the id change"
+        );
+        assert!(
+            !peer_list.persistable_peers().contains_key(&moved_id),
+            "score must not restore a demoted row on its new peer id"
         );
     }
 

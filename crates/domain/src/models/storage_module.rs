@@ -672,7 +672,14 @@ enum SyncFailurePoint {
 /// Test barrier. `AfterPresenceCopy` runs inside a durable point that holds
 /// `sync_in_progress`. `AfterIntervalSnapshot` does not: the writer has
 /// copied the interval map and has not taken the file lock.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the occupy pause is constructed when tests are not compiled"
+    )
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[expect(
     clippy::enum_variant_names,
@@ -745,6 +752,9 @@ pub enum RegistrationPausePoint {
     AfterRowsComputed,
     /// The assignment read lock is held. The index transaction has not started.
     DuringCommit,
+    /// Index rows are published, and the assignment read lock is released,
+    /// before the registration exit guard drops.
+    AfterCommitBeforeFinish,
 }
 
 /// One armed pause. `wait_if` clears the point before it waits, so a second
@@ -809,6 +819,9 @@ impl<T: Copy + PartialEq> PauseGate<T> {
         while !*release {
             release = self.release_cv.wait(release).unwrap();
         }
+        // Consume the release signal so a second pause armed before this
+        // release cannot be immediately bypassed.
+        *release = false;
     }
 }
 
@@ -1039,19 +1052,90 @@ impl ModuleAssignmentState {
     }
 }
 
-/// Assignment, assignment generation, and partition widths at one moment.
+/// Placement registration epoch and active-writer count, guarded by a leaf
+/// mutex so a snapshot sees both atomically.
+#[derive(Debug, Default, Clone, Copy)]
+struct PlacementGenerationState {
+    generation: u64,
+    active_registrations: usize,
+}
+
+/// Assignment, assignment generation, partition widths, and the placement
+/// generation at one moment.
 ///
 /// A caller keeps this across a read and passes it to
-/// [`StorageModule::assignment_unchanged`]. The generation moves when the
-/// offsets no longer hold what this assignment described. The widths are
-/// private: a resize changes which ledger offsets those partition offsets
-/// are, and a reader must use the widths it captured.
+/// [`StorageModule::assignment_unchanged`]. The assignment generation moves
+/// when the offsets no longer hold what this assignment described. The
+/// placement generation moves when a registration starts or finishes, including
+/// a registration that leaves the assignment in place, and
+/// [`Self::registration_in_progress`] is `true` while any registration is
+/// active. The widths are private: a resize changes which ledger offsets those
+/// partition offsets are, and a reader must use the widths it captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssignmentSnapshot {
     pub assignment: Option<PartitionAssignment>,
     pub assignment_generation: u64,
     partition_chunks: u64,
     canonical_partition_chunks: u64,
+    placement_generation: u64,
+    registration_in_progress: bool,
+}
+
+/// A captured slot's ledger range, or why it has none.
+///
+/// A missing slot and a width change are not failed reads. An end that does
+/// not fit still names the offsets at and above `start`.
+#[derive(Debug)]
+pub(crate) enum LedgerRangeRead {
+    Ready(LedgerChunkRange),
+    NoPartition,
+    NoSlot,
+    WidthChanged {
+        retained: u64,
+        canonical: u64,
+    },
+    EndOverflow {
+        start: u64,
+        chunks: u64,
+    },
+    /// No offset of this slot fits in `u64`.
+    NotRepresentable(eyre::Report),
+}
+
+impl LedgerRangeRead {
+    pub(crate) fn into_range(self) -> eyre::Result<LedgerChunkRange> {
+        match self {
+            Self::Ready(range) => Ok(range),
+            Self::NoPartition => Err(eyre::eyre!("Partition not assigned!")),
+            Self::NoSlot => Err(eyre::eyre!("Ledger slot not assigned!")),
+            Self::WidthChanged {
+                retained,
+                canonical,
+            } => Err(eyre::eyre!(
+                "ledger mapping refused: retained width {retained} differs from canonical width {canonical}"
+            )),
+            Self::EndOverflow { .. } => Err(eyre::eyre!("ledger slot end overflow")),
+            Self::NotRepresentable(error) => Err(error),
+        }
+    }
+
+    /// `true` when this read covers any offset of `requested`.
+    pub(crate) fn overlaps(&self, requested: &LedgerChunkRange) -> bool {
+        match self {
+            Self::Ready(range) => range.overlaps(requested),
+            Self::EndOverflow { start, .. } => *requested.end() >= *start,
+            _ => false,
+        }
+    }
+
+    /// `true` when `offset` is inside this read.
+    pub(crate) fn contains_point(&self, offset: LedgerChunkOffset) -> bool {
+        match self {
+            Self::Ready(range) => range.contains_point(offset),
+            Self::EndOverflow { start, .. } => *offset >= *start,
+            _ => false,
+        }
+    }
 }
 
 impl AssignmentSnapshot {
@@ -1059,28 +1143,32 @@ impl AssignmentSnapshot {
     ///
     /// Does not read the live assignment. A resize or a slot move after
     /// this snapshot was taken stays out of the translation.
-    pub(crate) fn ledger_range(&self) -> eyre::Result<LedgerChunkRange> {
+    pub(crate) fn ledger_range(&self) -> LedgerRangeRead {
         let Some(assignment) = self.assignment else {
-            return Err(eyre::eyre!("Partition not assigned!"));
+            return LedgerRangeRead::NoPartition;
         };
         let Some(slot_index) = assignment.slot_index else {
-            return Err(eyre::eyre!("Ledger slot not assigned!"));
+            return LedgerRangeRead::NoSlot;
         };
-        eyre::ensure!(
-            self.partition_chunks == self.canonical_partition_chunks,
-            "ledger mapping refused: retained width {} differs from canonical width {}",
-            self.partition_chunks,
-            self.canonical_partition_chunks
-        );
+        if self.partition_chunks != self.canonical_partition_chunks {
+            return LedgerRangeRead::WidthChanged {
+                retained: self.partition_chunks,
+                canonical: self.canonical_partition_chunks,
+            };
+        }
         let chunks = self.partition_chunks;
-        let start = u64::try_from(slot_index)
-            .wrap_err("ledger slot index does not fit in u64")?
-            .checked_mul(chunks)
-            .ok_or_else(|| eyre!("ledger slot base overflow"))?;
-        let end = start
-            .checked_add(chunks)
-            .ok_or_else(|| eyre!("ledger slot end overflow"))?;
-        Ok(LedgerChunkRange(ledger_chunk_offset_ie!(start, end)))
+        let Ok(slot) = u64::try_from(slot_index) else {
+            return LedgerRangeRead::NotRepresentable(eyre::eyre!(
+                "ledger slot index does not fit in u64"
+            ));
+        };
+        let Some(start) = slot.checked_mul(chunks) else {
+            return LedgerRangeRead::NotRepresentable(eyre::eyre!("ledger slot base overflow"));
+        };
+        let Some(end) = start.checked_add(chunks) else {
+            return LedgerRangeRead::EndOverflow { start, chunks };
+        };
+        LedgerRangeRead::Ready(LedgerChunkRange(ledger_chunk_offset_ie!(start, end)))
     }
 
     /// `chunk_range` as partition offsets, using the captured ledger range.
@@ -1088,7 +1176,7 @@ impl AssignmentSnapshot {
         &self,
         chunk_range: LedgerChunkRange,
     ) -> eyre::Result<PartitionChunkRange> {
-        let storage_module_range = self.ledger_range()?;
+        let storage_module_range = self.ledger_range().into_range()?;
         eyre::ensure!(
             storage_module_range.contains_interval(&chunk_range),
             "chunk_range {:?} is not contained in the storage module's ledger range {:?}; intersect it with the module range first",
@@ -1111,11 +1199,16 @@ impl AssignmentSnapshot {
         &self,
         ledger_offset: LedgerChunkOffset,
     ) -> eyre::Result<PartitionChunkOffset> {
-        let storage_module_range = self.ledger_range()?;
+        let storage_module_range = self.ledger_range().into_range()?;
         let start = (*ledger_offset)
             .checked_sub(*storage_module_range.start())
             .ok_or_else(|| eyre!("chunk offset not in storage module"))?;
         Ok(PartitionChunkOffset(u32::try_from(start)?))
+    }
+    /// `true` when a placement registration was active at the moment this
+    /// snapshot was taken.
+    pub const fn registration_in_progress(&self) -> bool {
+        self.registration_in_progress
     }
 }
 
@@ -1127,6 +1220,11 @@ pub struct StorageModule {
     /// Assignment, recorded packing params, and [`ModuleAssignmentState::assignment_generation`].
     /// One lock, so a reader cannot observe a new assignment at an old generation.
     assignment_state: RwLock<ModuleAssignmentState>,
+    /// Tracks placement registration epoch and active-writer count under a
+    /// leaf lock (never held across I/O, DB, or lane ops). [`AssignmentSnapshot`]
+    /// captures both so a scan rejects both generation changes and in-progress
+    /// registrations.
+    placement_state: Mutex<PlacementGenerationState>,
     /// Genesis hash stamped into v2 params. Set once after open.
     genesis_hash: RwLock<Option<H256>>,
     /// Shared across one index commit. Exclusive from the start of partition
@@ -1192,7 +1290,7 @@ pub struct StorageModule {
     #[cfg(test)]
     sync_failure: Mutex<Option<(SyncFailurePoint, u64)>>,
     /// Pauses one durable point so a test can call `reset` in the gap.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     sync_pause: PauseGate<SyncPausePoint>,
     /// Pauses one checksum check after the bytes are read and before the
     /// offset row is loaded. The durable point can commit in that gap.
@@ -1890,6 +1988,16 @@ enum CrcConfirm {
     NotConfirmed(ChunkBytes),
     /// The offset is in `pending.chunks` or `pending.written_ahead`.
     Unsettled,
+}
+
+/// Whether [`StorageModule::write_data_chunk_queued`] reserved an offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataChunkWrite {
+    /// The lane reserved at least one offset and the sweep finished.
+    Stored,
+    /// The lane reserved nothing. The offset may already be `Data`, or the
+    /// placement may be gone.
+    Unreserved,
 }
 
 /// Errors from [`StorageModule::write_data_chunk`].
@@ -3184,6 +3292,7 @@ impl StorageModule {
                 assignment_generation: 0,
                 recorded: initial_recorded,
             }),
+            placement_state: Mutex::new(PlacementGenerationState::default()),
             genesis_hash: RwLock::new(None),
             index_recovery: RwLock::new(()),
             pending_writes: RwLock::new(PendingWrites::default()),
@@ -3212,7 +3321,7 @@ impl StorageModule {
             data_writes_paused: AtomicBool::new(false),
             #[cfg(test)]
             sync_failure: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             sync_pause: PauseGate::new(),
             #[cfg(test)]
             crc_check_pause: PauseGate::new(),
@@ -3664,23 +3773,37 @@ impl StorageModule {
         self.assignment_state.read().unwrap().assignment
     }
 
-    /// Assignment, generation, and partition widths, taken under one lock.
+    /// Assignment, generation, partition widths, and placement generation,
+    /// taken under one lock.
     ///
     /// The widths are loaded while the assignment lock is held, so they match
     /// the generation. A logical width change takes that write lock and bumps.
     /// Physical truncation does not take the lock. It runs only after the
     /// widths already equal its target, and it refuses otherwise.
+    /// The placement generation moves when a registration starts or finishes.
+    /// That does not change the assignment. A scan uses it to see the new rows.
     pub fn assignment_snapshot(&self) -> AssignmentSnapshot {
         let state = self.assignment_state.read().unwrap();
+        let placement = *self
+            .placement_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         AssignmentSnapshot {
             assignment: state.assignment,
             assignment_generation: state.assignment_generation,
             partition_chunks: self.partition_chunks.load(Ordering::Acquire),
             canonical_partition_chunks: self.canonical_partition_chunks.load(Ordering::Acquire),
+            placement_generation: placement.generation,
+            registration_in_progress: placement.active_registrations > 0,
         }
     }
 
     /// `true` when `snapshot` is still this module's assignment, generation, and widths.
+    ///
+    /// This does not read the placement generation. A registration leaves the
+    /// bytes and the assignment in place, and a mining solution must not be
+    /// dropped for that. A scan that has to see the new index rows compares
+    /// the whole [`AssignmentSnapshot`], whose equality includes the generation.
     pub fn assignment_unchanged(&self, snapshot: &AssignmentSnapshot) -> bool {
         let state = self.assignment_state.read().unwrap();
         self.assignment_matches(&state, snapshot)
@@ -4107,26 +4230,45 @@ impl StorageModule {
     }
 
     /// The next durable point waits at `point` until [`Self::release_sync_pause`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn pause_next_sync_at(&self, point: SyncPausePoint) {
         self.sync_pause.arm(point);
     }
 
     /// `true` when the armed point was reached before `timeout`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn wait_for_sync_pause(&self, timeout: Duration) -> bool {
         self.sync_pause.wait_arrived(timeout)
     }
 
     /// Let a paused durable point continue.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn release_sync_pause(&self) {
         self.sync_pause.release();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn wait_if_sync_paused(&self, point: SyncPausePoint) {
         self.sync_pause.wait_if(point);
+    }
+
+    /// Stop the next occupy after placements are resolved and before the
+    /// interval map is read. A reset in that gap drops the placement.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn pause_next_occupy_after_resolve_for_test(&self) {
+        self.pause_next_sync_at(SyncPausePoint::AfterOccupyResolved);
+    }
+
+    /// `true` when the occupy pause was reached before `timeout`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn occupy_resolve_pause_arrived_for_test(&self, timeout: Duration) -> bool {
+        self.wait_for_sync_pause(timeout)
+    }
+
+    /// Let an occupy paused after placement resolution continue.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn release_occupy_resolve_pause_for_test(&self) {
+        self.release_sync_pause();
     }
 
     /// The next `generate_full_chunks` waits after the body read.
@@ -9720,6 +9862,31 @@ impl StorageModule {
         ledger: DataLedger,
         tx_index: Option<u32>,
     ) -> eyre::Result<()> {
+        // Start and finish each move the placement generation and track active
+        // registrations. A scan that starts or validates while a registration
+        // is in progress sees `registration_in_progress == true`, and a scan
+        // that spans a completed registration sees a higher generation.
+        struct FinishPlacementGeneration<'a>(&'a Mutex<PlacementGenerationState>);
+        impl Drop for FinishPlacementGeneration<'_> {
+            fn drop(&mut self) {
+                let mut guard = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.active_registrations = guard.active_registrations.saturating_sub(1);
+            }
+        }
+        {
+            let mut guard = self
+                .placement_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.active_registrations += 1;
+        }
+        let _finish_placement = FinishPlacementGeneration(&self.placement_state);
+
         // The caller selected this module, then released the module list.
         // A reassignment can land before this capture. The snapshot then
         // describes the new ledger.
@@ -9741,7 +9908,7 @@ impl StorageModule {
         // Use the captured slot and widths. A later read could see a
         // different slot and back, and the equality check would then commit
         // the wrong rows.
-        let storage_range = snapshot.ledger_range()?;
+        let storage_range = snapshot.ledger_range().into_range()?;
         let (partition_overlap, start_offset) =
             self.partition_overlap_in(chunk_range, storage_range)?;
         let data_commitment = data_tx.data_commitment(&self.config.data_tree_geometry());
@@ -9814,6 +9981,9 @@ impl StorageModule {
                 Ok(())
             })?;
         }
+        drop(state);
+        #[cfg(any(test, feature = "test-utils"))]
+        self.wait_if_registration_paused(RegistrationPausePoint::AfterCommitBeforeFinish);
         Ok(())
     }
 
@@ -10204,11 +10374,28 @@ impl StorageModule {
     /// Waits until the packed bytes are in the pending map as `ChunkType::Data`.
     /// When the disk-lane thread is running, that thread locks `chunks.dat`.
     /// Otherwise this call drives the sweep itself.
+    ///
+    /// [`DataChunkWrite::Unreserved`] is `Ok(())` here. Callers that must tell
+    /// a missing reservation from a stored write use
+    /// [`Self::write_data_chunk_queued`].
     pub fn write_data_chunk(&self, chunk: &UnpackedChunk) -> Result<(), WriteDataChunkError> {
+        self.write_data_chunk_outcome(chunk).map(|_| ())
+    }
+
+    fn write_data_chunk_outcome(
+        &self,
+        chunk: &UnpackedChunk,
+    ) -> Result<DataChunkWrite, WriteDataChunkError> {
         match self.enqueue_unpacked(chunk, disk_lane::WritePriority::Ingress, true)? {
-            Some(group) if self.disk.lane_running() => self.wait_group(group),
-            Some(group) => self.drive_group(group),
-            None => Ok(()),
+            Some(group) if self.disk.lane_running() => {
+                self.wait_group(group)?;
+                Ok(DataChunkWrite::Stored)
+            }
+            Some(group) => {
+                self.drive_group(group)?;
+                Ok(DataChunkWrite::Stored)
+            }
+            None => Ok(DataChunkWrite::Unreserved),
         }
     }
 
@@ -10216,10 +10403,13 @@ impl StorageModule {
     /// running, this task waits on a oneshot and does not take a blocking
     /// thread. Otherwise a multi-thread runtime moves the worker aside for
     /// the wait, and a current-thread runtime drives the wait here.
+    ///
+    /// [`DataChunkWrite::Unreserved`] means the lane reserved no offset.
+    /// That is not a stored write.
     pub async fn write_data_chunk_queued(
         &self,
         chunk: &UnpackedChunk,
-    ) -> Result<(), WriteDataChunkError> {
+    ) -> Result<DataChunkWrite, WriteDataChunkError> {
         if self.disk.lane_running() {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let Some(group) = self.enqueue_unpacked_with(
@@ -10229,13 +10419,14 @@ impl StorageModule {
                 Some(tx),
             )?
             else {
-                return Ok(());
+                return Ok(DataChunkWrite::Unreserved);
             };
-            return self.await_swept_group(group, rx).await;
+            self.await_swept_group(group, rx).await?;
+            return Ok(DataChunkWrite::Stored);
         }
         let Some(group) = self.enqueue_unpacked(chunk, disk_lane::WritePriority::Ingress, true)?
         else {
-            return Ok(());
+            return Ok(DataChunkWrite::Unreserved);
         };
         // Let the runtime poll other tasks once before this thread blocks on
         // the index ACK. The drain itself is a std thread.
@@ -10246,10 +10437,11 @@ impl StorageModule {
                 handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             });
         if multi_thread {
-            tokio::task::block_in_place(|| self.drive_group(group))
+            tokio::task::block_in_place(|| self.drive_group(group))?;
         } else {
-            self.drive_group(group)
+            self.drive_group(group)?;
         }
+        Ok(DataChunkWrite::Stored)
     }
 
     fn injected_entropy_read_error(&self) -> Option<WriteDataChunkError> {
@@ -11579,7 +11771,7 @@ impl StorageModule {
 
     /// Ledger range from the slot and widths in one snapshot.
     pub fn get_storage_module_ledger_offsets(&self) -> eyre::Result<LedgerChunkRange> {
-        self.assignment_snapshot().ledger_range()
+        self.assignment_snapshot().ledger_range().into_range()
     }
 
     /// Ledger range as partition offsets.
@@ -11911,9 +12103,7 @@ pub fn get_overlapped_storage_modules(
                 .assignment
                 .and_then(|assignment| assignment.ledger_id)
                 == Some(ledger as u32)
-                && snapshot
-                    .ledger_range()
-                    .is_ok_and(|range| range.overlaps(tx_chunk_range))
+                && snapshot.ledger_range().overlaps(tx_chunk_range)
         })
         .cloned()
         .collect()
@@ -11935,9 +12125,7 @@ pub fn get_storage_module_at_offset(
                 .assignment
                 .and_then(|assignment| assignment.ledger_id)
                 == Some(ledger as u32)
-                && snapshot
-                    .ledger_range()
-                    .is_ok_and(|range| range.contains_point(chunk_offset))
+                && snapshot.ledger_range().contains_point(chunk_offset)
         })
         .cloned()
 }
@@ -12483,7 +12671,7 @@ mod tests {
         storage.assign_partition(next, 3)?;
         storage.set_partition_chunks(4)?;
 
-        assert_eq!(snapshot.ledger_range()?.0, before);
+        assert_eq!(snapshot.ledger_range().into_range()?.0, before);
         assert_eq!(
             storage.get_storage_module_ledger_offsets()?.0,
             ledger_chunk_offset_ie!(16, 20)
@@ -21123,7 +21311,10 @@ mod tests {
     #[tokio::test]
     async fn write_data_chunk_queued_inserts_pending_after_ack() -> eyre::Result<()> {
         let (_tmp, storage_module, chunk) = packed_submit_fixture("queued_after_ack")?;
-        storage_module.write_data_chunk_queued(&chunk).await?;
+        storage_module
+            .write_data_chunk_queued(&chunk)
+            .await
+            .map(|_| ())?;
         assert!(storage_module.is_data_write_pending_at(PartitionChunkOffset::from(0)));
         Ok(())
     }
@@ -21377,7 +21568,10 @@ mod tests {
     async fn disk_lane_thread_acks_queued_write() -> eyre::Result<()> {
         let (_tmp, storage_module, chunk) = packed_submit_fixture("lane_thread_ack")?;
         let lane = LaneGuard::start(std::sync::Arc::new(storage_module))?;
-        lane.module.write_data_chunk_queued(&chunk).await?;
+        lane.module
+            .write_data_chunk_queued(&chunk)
+            .await
+            .map(|_| ())?;
         let offset = PartitionChunkOffset::from(0);
         let started = Instant::now();
         while !lane.module.is_data_chunk_durable_at(offset) {
@@ -28947,7 +29141,7 @@ mod tests {
         storage.pause_next_sync_at(SyncPausePoint::AfterOccupyResolved);
         let storage_ref = &storage;
         let pending_kind = std::thread::scope(|scope| {
-            let write = scope.spawn(move || storage_ref.write_data_chunk(&unpacked[0]));
+            let write = scope.spawn(move || storage_ref.write_data_chunk_outcome(&unpacked[0]));
             assert!(
                 storage_ref.wait_for_sync_pause(Duration::from_secs(5)),
                 "occupy did not pause after resolving placements"
@@ -28974,6 +29168,10 @@ mod tests {
             );
             storage_ref.release_sync_pause();
             let wrote = write.join().expect("occupy thread");
+            assert!(
+                matches!(wrote, Ok(DataChunkWrite::Unreserved)),
+                "the reset dropped the placement, so the occupy reserved nothing: {wrote:?}"
+            );
             let pending_kind = storage_ref
                 .pending_writes
                 .read()

@@ -151,10 +151,20 @@ pub fn derive_integer_tagged(input: TokenStream) -> TokenStream {
                         let mut __version: Option<u8> = None; // version is a u8
                         let mut __fields = ::serde_json::Map::new();
 
-                        // Collect all fields
+                        // Reject a repeated key before the value is turned into JSON.
+                        // A later copy must not hide an earlier one.
                         while let Some(key) = map.next_key::<String>()? {
                             if key == #tag_name_str {
+                                if __version.is_some() {
+                                    return Err(::serde::de::Error::custom(
+                                        format!("duplicate field `{}`", #tag_name_str),
+                                    ));
+                                }
                                 __version = Some(map.next_value()?);
+                            } else if __fields.contains_key(&key) {
+                                return Err(::serde::de::Error::custom(
+                                    format!("duplicate field `{key}`"),
+                                ));
                             } else {
                                 let value: ::serde_json::Value = map.next_value()?;
                                 __fields.insert(key, value);

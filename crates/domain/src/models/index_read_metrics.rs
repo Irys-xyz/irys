@@ -94,6 +94,18 @@ static SPAN_OFFSETS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    static INDEX_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Submodule index lookups on this thread since the counter started.
+/// One `note` is one lookup. Tests compare a delta around one call.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn index_reads_for_test() -> u64 {
+    INDEX_READS.with(Cell::get)
+}
+
 pub(crate) fn note(kind: &'static str) {
     READS.add(
         1,
@@ -102,6 +114,8 @@ pub(crate) fn note(kind: &'static str) {
             KeyValue::new("kind", kind),
         ],
     );
+    #[cfg(any(test, feature = "test-utils"))]
+    INDEX_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
 }
 
 pub(crate) fn note_view(offsets: u64) {

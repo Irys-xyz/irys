@@ -20,8 +20,7 @@ use tracing::{debug, warn};
 
 use crate::models::index_read_metrics::{self, SERVE_DATA_ROOT, SERVE_LEDGER, SERVE_SPAN};
 use crate::{
-    ChunkMissingOnDisk, StorageModulesReadGuard, checked_add_i32_u64,
-    get_overlapped_storage_modules, get_storage_module_at_offset,
+    ChunkMissingOnDisk, StorageModulesReadGuard, checked_add_i32_u64, get_storage_module_at_offset,
 };
 
 static CHUNK_READS: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -87,6 +86,7 @@ fn warn_omitted_cache_read(
 thread_local! {
     static CACHE_READ_FAULT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static PLACEMENT_READ_FAULT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static MODULE_RANGE_READ_FAULT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static CHUNK_READ_NOTES: std::cell::RefCell<Vec<(&'static str, &'static str, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Remaining `collect_data_root_infos` reads that fail before the database.
@@ -101,6 +101,11 @@ fn set_cache_read_fault(tx_offset: Option<u32>) {
 #[cfg(test)]
 fn set_placement_read_fault(partition_offset: Option<u32>) {
     PLACEMENT_READ_FAULT.with(|cell| cell.set(partition_offset));
+}
+
+#[cfg(test)]
+fn set_module_range_read_fault(module_id: Option<usize>) {
+    MODULE_RANGE_READ_FAULT.with(|cell| cell.set(module_id));
 }
 
 #[cfg(test)]
@@ -143,6 +148,30 @@ fn read_data_root_placements(
         return Err(eyre::eyre!("injected data root index error"));
     }
     Ok(sm.collect_data_root_infos(data_commitment)?.0)
+}
+
+fn read_snapshot_ledger_range(
+    #[cfg_attr(not(test), expect(unused_variables))] module: &crate::StorageModule,
+    snapshot: &crate::AssignmentSnapshot,
+) -> eyre::Result<crate::LedgerRangeRead> {
+    #[cfg(test)]
+    if MODULE_RANGE_READ_FAULT.with(std::cell::Cell::get) == Some(module.id) {
+        return Err(eyre::eyre!("injected storage module range read error"));
+    }
+    Ok(snapshot.ledger_range())
+}
+
+/// The overlap is known, so each of its ledger offsets is a failed read.
+fn count_overlap_failed(
+    failed: &mut BTreeSet<LedgerChunkOffset>,
+    last_error: &mut Option<eyre::Report>,
+    overlap: LedgerChunkRange,
+    error: eyre::Report,
+) {
+    for offset in *overlap.start()..=*overlap.end() {
+        failed.insert(LedgerChunkOffset::from(offset));
+    }
+    *last_error = Some(error);
 }
 
 fn read_placement(
@@ -223,12 +252,31 @@ impl ChunkProvider {
         }
         // The module can move to another slot on this ledger after selection.
         // The captured slot then does not cover the offset: a miss, not an error.
-        if snapshot
-            .ledger_range()
-            .is_ok_and(|range| !range.contains_point(ledger_offset))
-        {
-            note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
-            return Ok(None);
+        // A missing slot or a width change is the same. An end that does not
+        // fit fails this read only when the offset is inside that slot.
+        match snapshot.ledger_range() {
+            crate::LedgerRangeRead::Ready(range) if !range.contains_point(ledger_offset) => {
+                note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
+                return Ok(None);
+            }
+            crate::LedgerRangeRead::Ready(_) => {}
+            read @ crate::LedgerRangeRead::EndOverflow { .. }
+                if !read.contains_point(ledger_offset) =>
+            {
+                note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
+                return Ok(None);
+            }
+            crate::LedgerRangeRead::EndOverflow { .. } => {
+                note_chunk_read(SERVE_LEDGER, "storage_module", "error");
+                return Err(eyre::eyre!("ledger slot end overflow"));
+            }
+            crate::LedgerRangeRead::NoPartition
+            | crate::LedgerRangeRead::NoSlot
+            | crate::LedgerRangeRead::WidthChanged { .. }
+            | crate::LedgerRangeRead::NotRepresentable(_) => {
+                note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
+                return Ok(None);
+            }
         }
         match module.generate_full_chunk_ledger_offset_for_assignment(ledger_offset, &snapshot) {
             Ok(Some(packed)) => {
@@ -259,7 +307,11 @@ impl ChunkProvider {
     /// ledger offset, with one entry per offset. A storage read error is omitted
     /// when another offset is present or absent, and returned when every offset
     /// failed to read. Two modules can cover one offset during slot turnover:
-    /// an offset fails only when no module served it.
+    /// an offset fails only when no module served it. A slot move or a width
+    /// change is not a failed read. A range whose end does not fit, or any
+    /// other failed range read, fails the span when no offset was served.
+    /// A partition-range read fails each offset in the overlap it already
+    /// computed. A later module can still serve those offsets.
     pub fn get_unpacked_chunks_by_ledger_span(
         &self,
         ledger: DataLedger,
@@ -277,11 +329,28 @@ impl ChunkProvider {
     ) -> eyre::Result<Vec<(LedgerChunkOffset, UnpackedChunk)>> {
         let requested_len = (*to).saturating_sub(*from).saturating_add(1);
         let requested = LedgerChunkRange(ii(from, to));
-        let modules =
-            get_overlapped_storage_modules(&self.storage_modules_guard, ledger, &requested);
+        // One range read per module on this ledger. Selection must not drop a
+        // stable overflow before this read: the start is a real offset.
+        let modules = {
+            let guard = self.storage_modules_guard.read();
+            guard
+                .iter()
+                .filter(|module| {
+                    module
+                        .assignment_snapshot()
+                        .assignment
+                        .and_then(|assignment| assignment.ledger_id)
+                        == Some(ledger as u32)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let mut out = Vec::new();
         let mut failed_offsets = BTreeSet::new();
         let mut last_read_error: Option<eyre::Report> = None;
+        // Set when a range read failed for an offset in the request. A slot
+        // move or a width change does not set it.
+        let mut range_read_error: Option<eyre::Report> = None;
         for module in modules {
             // Selected for `ledger`. The snapshot is not captured yet. A ledger
             // change here must not serve the new ledger at this offset.
@@ -297,14 +366,28 @@ impl ChunkProvider {
             if !snapshot_on_requested_ledger(&snapshot, ledger) {
                 continue;
             }
-            let module_range = match snapshot.ledger_range() {
-                Ok(range) => range,
-                Err(error) => {
-                    debug!(
-                        error = %error,
-                        "storage module has no ledger range; skipping it"
-                    );
+            let module_range = match read_snapshot_ledger_range(&module, &snapshot) {
+                Ok(crate::LedgerRangeRead::Ready(range)) => range,
+                Ok(
+                    crate::LedgerRangeRead::NoPartition
+                    | crate::LedgerRangeRead::NoSlot
+                    | crate::LedgerRangeRead::WidthChanged { .. }
+                    | crate::LedgerRangeRead::NotRepresentable(_),
+                ) => continue,
+                Ok(crate::LedgerRangeRead::EndOverflow { start, chunks }) => {
+                    let read = crate::LedgerRangeRead::EndOverflow { start, chunks };
+                    if !read.overlaps(&requested) {
+                        continue;
+                    }
+                    debug!(start, chunks, "storage module ledger range end overflow");
                     note_chunk_read(SERVE_SPAN, "storage_module", "error");
+                    range_read_error = Some(eyre::eyre!("ledger slot end overflow"));
+                    continue;
+                }
+                Err(error) => {
+                    debug!(error = %error, "storage module ledger range read failed");
+                    note_chunk_read(SERVE_SPAN, "storage_module", "error");
+                    range_read_error = Some(error);
                     continue;
                 }
             };
@@ -315,11 +398,9 @@ impl ChunkProvider {
             let partition_range = match snapshot.partition_range(overlap) {
                 Ok(range) => range,
                 Err(error) => {
-                    debug!(
-                        error = %error,
-                        "storage module range is not partition-relative; skipping it"
-                    );
+                    debug!(error = %error, "storage module partition range read failed");
                     note_chunk_read(SERVE_SPAN, "storage_module", "error");
+                    count_overlap_failed(&mut failed_offsets, &mut last_read_error, overlap, error);
                     continue;
                 }
             };
@@ -467,6 +548,14 @@ impl ChunkProvider {
         out.dedup_by(|later, kept| later.0 == kept.0);
         for (offset, _) in &out {
             failed_offsets.remove(offset);
+        }
+        // Nothing was served. A failed range read must not look like absence,
+        // including when another module overlapped and found no bytes.
+        if requested_len > 0
+            && out.is_empty()
+            && let Some(error) = range_read_error
+        {
+            return Err(error);
         }
         if requested_len > 0 && failed_offsets.len() as u64 == requested_len {
             return Err(last_read_error.unwrap_or_else(|| eyre::eyre!("chunk span read failed")));
@@ -1979,6 +2068,307 @@ mod tests {
         assert_eq!(span[0].0, LedgerChunkOffset::from(0));
         assert_eq!(span[0].1.bytes.0, bytes);
         Ok(())
+    }
+
+    /// The only module that covers the span cannot read its ledger range.
+    /// The span returns that error.
+    #[test]
+    fn span_errors_when_only_module_range_read_fails() {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_module_range_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-module-range-read-error", 4);
+        let module = assigned(&config, 0, 0, "hdd0", 4);
+        set_module_range_read_fault(Some(module.id));
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(module)], db);
+
+        let error = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )
+            .expect_err("a span whose only module range read fails returns the error");
+        assert!(
+            error
+                .to_string()
+                .contains("injected storage module range read error"),
+            "{error}"
+        );
+    }
+
+    /// One module cannot read its ledger range. The other module holds the
+    /// offset and the span returns that copy.
+    #[test]
+    fn span_serves_an_offset_when_another_module_range_read_fails() -> eyre::Result<()> {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_module_range_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-module-range-healthy-replica", 4);
+        let serving = assigned(&config, 0, 0, "hdd0", 4);
+        let failing = assigned(&config, 1, 0, "hdd1", 4);
+        let (tx, bytes) = one_chunk(&config, 5);
+        pack_entropy(&serving, &config, 0);
+        index_one(&serving, &tx, 0);
+        write_one(&serving, &tx, &bytes);
+        serving.sync_pending_chunks()?;
+        set_module_range_read_fault(Some(failing.id));
+
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(serving), Arc::new(failing)], db);
+        let span = provider.get_unpacked_chunks_by_ledger_span(
+            DataLedger::Publish,
+            LedgerChunkOffset::from(0),
+            LedgerChunkOffset::from(0),
+        )?;
+
+        assert_eq!(span.len(), 1, "{span:?}");
+        assert_eq!(span[0].1.bytes.0, bytes);
+        Ok(())
+    }
+
+    /// Four chunks at `u64::MAX / 4`: the start fits, the exclusive end does not.
+    /// That offset is a failed read, not an empty span.
+    #[test]
+    fn span_errors_when_the_slot_end_overflows() {
+        let (tmp, config) = opened_span("span-slot-end-overflow", 4);
+        let chunks = 4_u64;
+        let slot = usize::try_from(u64::MAX / chunks).expect("slot index fits");
+        let start = (slot as u64) * chunks;
+        assert!(
+            start.checked_add(chunks).is_none(),
+            "the fixture must overflow the exclusive end"
+        );
+        let module = StorageModule::new(
+            &StorageModuleInfo {
+                id: 0,
+                partition_assignment: Some(PartitionAssignment {
+                    slot_index: Some(slot),
+                    partition_hash: H256::repeat_byte(9),
+                    ..PartitionAssignment::default()
+                }),
+                submodules: vec![(partition_chunk_offset_ie!(0, 4), "hdd0".into())],
+            },
+            &config,
+        )
+        .expect("module with an overflowing slot");
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(module)], db);
+        let _ = take_chunk_read_notes();
+
+        let error = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(start),
+                LedgerChunkOffset::from(start),
+            )
+            .expect_err("a slot whose end overflows is a failed read");
+        assert!(
+            error.to_string().contains("ledger slot end overflow"),
+            "{error}"
+        );
+        let notes = take_chunk_read_notes();
+        assert!(
+            notes.contains(&("serve_span", "storage_module", "error")),
+            "an overflowing slot end was not a read error: {notes:?}"
+        );
+    }
+
+    /// The requested offset sits in the overflowing slot. That read fails.
+    #[test]
+    fn point_read_of_an_offset_inside_an_overflowing_slot_is_an_error() {
+        let (tmp, config) = opened_span("point-slot-end-overflow", 4);
+        let chunks = 4_u64;
+        let slot = usize::try_from(u64::MAX / chunks).expect("slot index fits");
+        let start = (slot as u64) * chunks;
+        assert!(
+            start.checked_add(chunks).is_none(),
+            "the fixture must overflow the exclusive end"
+        );
+        let module = StorageModule::new(
+            &StorageModuleInfo {
+                id: 0,
+                partition_assignment: Some(PartitionAssignment {
+                    slot_index: Some(slot),
+                    partition_hash: H256::repeat_byte(9),
+                    ..PartitionAssignment::default()
+                }),
+                submodules: vec![(partition_chunk_offset_ie!(0, 4), "hdd0".into())],
+            },
+            &config,
+        )
+        .expect("module with an overflowing slot");
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(module)], db);
+
+        let error = provider
+            .get_chunk_by_ledger_offset(DataLedger::Publish, LedgerChunkOffset::from(start))
+            .expect_err("a point read inside an overflowing slot is a failed read");
+        assert!(
+            error.to_string().contains("ledger slot end overflow"),
+            "{error}"
+        );
+    }
+
+    /// Selection sees slot 0. The snapshot then shows a slot whose end does
+    /// not fit and whose start is above the requested offset. That is a miss.
+    #[test]
+    fn point_read_misses_when_the_slot_moves_to_an_overflow_outside_the_offset() -> eyre::Result<()>
+    {
+        let (tmp, config) = opened_span("point-overflow-outside-offset", 4);
+        let sm = Arc::new(assigned(&config, 0, 0, "hdd0", 4));
+        let before = sm.partition_assignment().expect("assigned");
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::clone(&sm)], db);
+        sm.pause_next_sync_at(
+            crate::models::storage_module::SyncPausePoint::AfterServeModuleSelected,
+        );
+        let reading = Arc::clone(&sm);
+        let overflow_slot = usize::try_from(u64::MAX / 4).expect("slot index fits");
+        let result = std::thread::scope(|scope| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let result = provider
+                    .get_chunk_by_ledger_offset(DataLedger::Publish, LedgerChunkOffset::from(0));
+                let _ = done_tx.send(result);
+            });
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_sync_pause();
+                }
+            }
+            let _release = Release(&reading);
+            assert!(
+                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "point read did not pause before the snapshot"
+            );
+            let mut moved = before;
+            moved.slot_index = Some(overflow_slot);
+            reading.set_memory_assignment(Some(moved));
+            reading.release_sync_pause();
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("point read finished")
+        });
+        match result {
+            Ok(None) => Ok(()),
+            other => {
+                eyre::bail!(
+                    "a slot move to an overflowing slot outside the offset must be a miss, got {other:?}"
+                )
+            }
+        }
+    }
+
+    /// The overflowing slot is present. A different slot that holds the chunk
+    /// still serves it.
+    #[test]
+    fn span_serves_a_healthy_copy_when_another_slot_end_overflows() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("span-overflow-healthy-replica", 4);
+        let serving = assigned(&config, 0, 0, "hdd0", 4);
+        let (tx, bytes) = one_chunk(&config, 5);
+        pack_entropy(&serving, &config, 0);
+        index_one(&serving, &tx, 0);
+        write_one(&serving, &tx, &bytes);
+        serving.sync_pending_chunks()?;
+
+        let slot = usize::try_from(u64::MAX / 4).expect("slot index fits");
+        let overflow = StorageModule::new(
+            &StorageModuleInfo {
+                id: 1,
+                partition_assignment: Some(PartitionAssignment {
+                    slot_index: Some(slot),
+                    partition_hash: H256::repeat_byte(9),
+                    ..PartitionAssignment::default()
+                }),
+                submodules: vec![(partition_chunk_offset_ie!(0, 4), "hdd1".into())],
+            },
+            &config,
+        )
+        .expect("module with an overflowing slot");
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(serving), Arc::new(overflow)], db);
+        let span = provider.get_unpacked_chunks_by_ledger_span(
+            DataLedger::Publish,
+            LedgerChunkOffset::from(0),
+            LedgerChunkOffset::from(0),
+        )?;
+        assert_eq!(span.len(), 1, "{span:?}");
+        assert_eq!(span[0].1.bytes.0, bytes);
+        Ok(())
+    }
+
+    /// One slot covers the start of the span and has no bytes. The next slot
+    /// cannot read its range. An empty span would hide that read.
+    #[test]
+    fn span_errors_when_a_range_read_fails_beside_an_empty_slot() {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_module_range_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-range-beside-empty", 4);
+        let empty = assigned(&config, 0, 0, "hdd0", 4);
+        let failing = assigned(&config, 1, 1, "hdd1", 4);
+        set_module_range_read_fault(Some(failing.id));
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(empty), Arc::new(failing)], db);
+
+        let error = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(7),
+            )
+            .expect_err("a range read beside an empty slot is not an empty span");
+        assert!(
+            error
+                .to_string()
+                .contains("injected storage module range read error"),
+            "{error}"
+        );
+    }
+
+    /// A module with no ledger slot is absent. That is not a failed range read.
+    #[test]
+    fn span_does_not_count_a_missing_slot_as_a_read_error() {
+        let (tmp, config) = opened_span("span-no-slot-metric", 4);
+        let module = assigned(&config, 0, 0, "hdd0", 4);
+        let mut assignment = module.partition_assignment().expect("assigned");
+        assignment.slot_index = None;
+        module.set_memory_assignment(Some(assignment));
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(module)], db);
+        let _ = take_chunk_read_notes();
+
+        let span = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )
+            .expect("a missing slot is not a failed span");
+        assert!(span.is_empty(), "{span:?}");
+        let notes = take_chunk_read_notes();
+        assert!(
+            !notes.contains(&("serve_span", "storage_module", "error")),
+            "a missing slot was counted as a read error: {notes:?}"
+        );
     }
 
     /// The tx offset comes from the placement. A stored leaf note of 0, or one
