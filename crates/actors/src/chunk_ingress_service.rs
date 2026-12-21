@@ -10,7 +10,8 @@ pub(crate) mod pending_ingress_proofs;
 pub use chunks::{AdvisoryChunkIngressError, ChunkIngressError, CriticalChunkIngressError};
 pub use http_admission::{HttpChunkEnqueueError, enqueue_http_chunk};
 pub use ingress_proofs::{
-    IngressProofError, IngressProofGenerationError, IngressProofGenerationState,
+    GossipError, GossipOutcome, IngressProofError, IngressProofGenerationError,
+    IngressProofGenerationState, StoreAndGossipOutcome,
 };
 pub use pending_chunks::PriorityPendingChunks;
 
