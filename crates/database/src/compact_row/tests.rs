@@ -868,6 +868,14 @@ mod prop_tests {
         let legacy_decoded = decode_commitment(&legacy).expect("decode legacy commitment");
         assert_eq!(legacy_decoded.stored_id, Some(tx.id()));
         assert_eq!(legacy_decoded.tx, *tx);
+        match &legacy_decoded.tx {
+            CommitmentTransaction::V1(w) => {
+                assert_eq!(w.metadata, CommitmentTransactionMetadata::new());
+            }
+            CommitmentTransaction::V2(w) => {
+                assert_eq!(w.metadata, CommitmentTransactionMetadata::new());
+            }
+        }
         assert_eq!(
             bind_commitment(legacy_decoded, tx.id()).expect("bind legacy"),
             *tx
@@ -1641,12 +1649,18 @@ mod prop_tests {
         let mut cache_expiry_none = 0_usize;
         let mut cache_non_empty_sets = 0_usize;
 
-        let mut seed = vec![0_u8; 4096];
+        let mut seed = vec![0_u8; 8192];
         for i in 0..SAMPLES {
             let alt_key = hash32((i as u8).wrapping_add(1));
 
             rng.fill_bytes(&mut seed);
             if let Ok(header) = IrysBlockHeader::arbitrary(&mut Unstructured::new(&seed)) {
+                let replay = IrysBlockHeader::arbitrary(&mut Unstructured::new(&seed))
+                    .expect("deterministic replay");
+                assert_eq!(
+                    header, replay,
+                    "IrysBlockHeader::arbitrary must be deterministic"
+                );
                 block_ok += 1;
                 match &header {
                     IrysBlockHeader::V1(_) => block_v1 += 1,
@@ -1854,7 +1868,7 @@ mod prop_tests {
 
         #[test]
         fn proptest_arbitrary_block_header_roundtrip(
-            seed in prop::collection::vec(any::<u8>(), 2048..=4096),
+            seed in prop::collection::vec(any::<u8>(), 4096..=8192),
             alt_key in arb_h256(),
         ) {
             let header = IrysBlockHeader::arbitrary(&mut Unstructured::new(&seed));
@@ -1864,7 +1878,7 @@ mod prop_tests {
 
         #[test]
         fn proptest_arbitrary_data_tx_roundtrip(
-            seed in prop::collection::vec(any::<u8>(), 256..=1024),
+            seed in prop::collection::vec(any::<u8>(), 512..=1024),
             alt_key in arb_h256(),
         ) {
             let tx = DataTransactionHeader::arbitrary(&mut Unstructured::new(&seed))
@@ -1874,28 +1888,28 @@ mod prop_tests {
 
         #[test]
         fn proptest_arbitrary_commitment_roundtrip(
-            seed in prop::collection::vec(any::<u8>(), 256..=1024),
+            seed in prop::collection::vec(any::<u8>(), 512..=1024),
             alt_key in arb_h256(),
         ) {
             let tx = CommitmentTransaction::arbitrary(&mut Unstructured::new(&seed))
-                .expect("256+ bytes always yields CommitmentTransaction");
+                .expect("512+ bytes always yields CommitmentTransaction");
             verify_commitment_roundtrip(&tx, alt_key);
         }
 
         #[test]
         fn proptest_arbitrary_cache_roundtrip(
-            seed in prop::collection::vec(any::<u8>(), 256..=1024),
+            seed in prop::collection::vec(any::<u8>(), 512..=1024),
         ) {
             let row = CachedDataRoot::arbitrary(&mut Unstructured::new(&seed))
-                .expect("256+ bytes always yields CachedDataRoot");
+                .expect("512+ bytes always yields CachedDataRoot");
             verify_cache_roundtrip(&row);
         }
 
         #[test]
         fn proptest_arbitrary_compact_wrappers_roundtrip(
-            block_seed in prop::collection::vec(any::<u8>(), 2048..=4096),
-            tx_seed in prop::collection::vec(any::<u8>(), 256..=1024),
-            comm_seed in prop::collection::vec(any::<u8>(), 256..=1024),
+            block_seed in prop::collection::vec(any::<u8>(), 4096..=8192),
+            tx_seed in prop::collection::vec(any::<u8>(), 512..=1024),
+            comm_seed in prop::collection::vec(any::<u8>(), 512..=1024),
             alt_key in arb_h256(),
         ) {
             let block = CompactIrysBlockHeader::arbitrary(&mut Unstructured::new(&block_seed));
@@ -1915,7 +1929,7 @@ mod prop_tests {
             );
 
             let tx = CompactTxHeader::arbitrary(&mut Unstructured::new(&tx_seed))
-                .expect("256+ bytes always yields CompactTxHeader");
+                .expect("512+ bytes always yields CompactTxHeader");
             let tx_bytes: Vec<u8> = tx.compress();
             let tx_out = CompactTxHeader::decompress(&tx_bytes)
                 .expect("decompress tx")
@@ -1930,7 +1944,7 @@ mod prop_tests {
             );
 
             let comm = CompactCommitment::arbitrary(&mut Unstructured::new(&comm_seed))
-                .expect("256+ bytes always yields CompactCommitment");
+                .expect("512+ bytes always yields CompactCommitment");
             let comm_bytes: Vec<u8> = comm.compress();
             let comm_out = CompactCommitment::decompress(&comm_bytes)
                 .expect("decompress commitment")
@@ -2074,6 +2088,285 @@ mod prop_tests {
             assert_cache_bytes_consistent(&bytes);
             assert_proof_list_bytes_consistent(&bytes, Layout::Legacy);
             assert_proof_list_bytes_consistent(&bytes, Layout::New);
+        }
+    }
+
+    fn encode_varint_u64(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7F) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+        out
+    }
+
+    #[test]
+    fn adversarial_count_fields_hit_allocation_guards() {
+        use crate::compact_row::proof::decode_proof_list;
+
+        let max_varint = encode_varint_u64(u64::MAX);
+        let nonminimal_zero = vec![0x80_u8, 0x00];
+        let overflow_varint = vec![
+            0xFF_u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+        ];
+
+        // 1. Cache row: valid V8 prefix through 2-byte flag word (tag=1, data_size_len=0,
+        //    expiry=0, cached_at_len=0) + 32-byte data_root -> next byte is txid_set hash count.
+        let mut cache_prefix = vec![0x00_u8, 0x80];
+        cache_prefix.extend_from_slice(&[0x11_u8; 32]);
+        for (label, count_bytes, payload_tail, expected_reason) in [
+            (
+                "one hash too many",
+                encode_varint_u64(2),
+                vec![0_u8; 32],
+                "hash count",
+            ),
+            (
+                "max usize hashes",
+                max_varint.clone(),
+                vec![0_u8; 32],
+                "hash count",
+            ),
+            (
+                "nonminimal varint",
+                nonminimal_zero.clone(),
+                vec![0_u8; 32],
+                "nonminimal varint",
+            ),
+            (
+                "overflow varint",
+                overflow_varint.clone(),
+                vec![0_u8; 32],
+                "varint overflow",
+            ),
+        ] {
+            let mut buf = cache_prefix.clone();
+            buf.extend_from_slice(&count_bytes);
+            buf.extend_from_slice(&payload_tail);
+            let err = decode_cache(&buf).expect_err(label);
+            assert_eq!(err.reason, expected_reason, "cache {label}");
+        }
+
+        // 2. Proof list outer group count (byte 0) and inner proof count (after group_count=1).
+        for layout in [Layout::Legacy, Layout::New] {
+            let count_reason = match layout {
+                Layout::Legacy => "list count",
+                Layout::New => "proof count",
+            };
+            for (label, count_bytes, payload_tail, expected_reason) in [
+                (
+                    "outer one group too many",
+                    encode_varint_u64(3),
+                    vec![0_u8; 2],
+                    count_reason,
+                ),
+                (
+                    "outer max groups",
+                    max_varint.clone(),
+                    vec![0_u8; 2],
+                    count_reason,
+                ),
+                (
+                    "outer nonminimal",
+                    nonminimal_zero.clone(),
+                    vec![0_u8; 2],
+                    "nonminimal varint",
+                ),
+                (
+                    "outer overflow",
+                    overflow_varint.clone(),
+                    vec![0_u8; 2],
+                    "varint overflow",
+                ),
+            ] {
+                let mut buf = count_bytes;
+                buf.extend_from_slice(&payload_tail);
+                let err = decode_proof_list(&buf, layout).expect_err(label);
+                assert_eq!(
+                    err.reason, expected_reason,
+                    "proof outer {layout:?} {label}"
+                );
+            }
+
+            // Inner proof count: 1 group, then inner count.
+            // Legacy groups are length-framed (`framed(133, ...)`).
+            // New groups store `inner_count` + width byte (0x00 -> stride 130).
+            for (label, count_bytes, expected_reason) in [
+                (
+                    "inner one proof too many",
+                    encode_varint_u64(2),
+                    count_reason,
+                ),
+                ("inner max proofs", max_varint.clone(), count_reason),
+                (
+                    "inner nonminimal",
+                    nonminimal_zero.clone(),
+                    "nonminimal varint",
+                ),
+                ("inner overflow", overflow_varint.clone(), "varint overflow"),
+            ] {
+                let mut buf = vec![0x01_u8];
+                match layout {
+                    Layout::Legacy => {
+                        let mut frame = count_bytes;
+                        frame.extend(std::iter::repeat_n(0_u8, 133));
+                        buf.extend_from_slice(&encode_varint_u64(frame.len() as u64));
+                        buf.extend_from_slice(&frame);
+                    }
+                    Layout::New => {
+                        buf.extend_from_slice(&count_bytes);
+                        buf.push(0x00); // start_width=0, end_width=0 (stride=130)
+                        buf.extend(std::iter::repeat_n(0_u8, 130));
+                    }
+                }
+                let err = decode_proof_list(&buf, layout).expect_err(label);
+                assert_eq!(
+                    err.reason, expected_reason,
+                    "proof inner {layout:?} {label}"
+                );
+            }
+        }
+
+        // 3. Block header PoA chunk blob length: valid V2 header prefix up to PoA chunk length varint.
+        //    Selector 0x82 + 6 zero flag bytes + 65-byte signature + 5*32-byte hashes
+        //    + PoA flag byte (0x08 = chunk_present, offset_len=0) + 32-byte partition_hash.
+        let mut poa_chunk_prefix = vec![0x82_u8];
+        poa_chunk_prefix.extend_from_slice(&[0_u8; 6]); // flags (all scalar lengths 0)
+        poa_chunk_prefix.extend_from_slice(&[0_u8; 65]); // signature (parity 0)
+        poa_chunk_prefix.extend_from_slice(&[0_u8; 5 * 32]); // 5 hashes
+        poa_chunk_prefix.push(0x08); // PoA flags: offset_len=0, chunk_present=1
+        poa_chunk_prefix.extend_from_slice(&[0_u8; 32]); // partition_hash
+        for (label, len_bytes, payload_tail, expected_reason) in [
+            (
+                "blob one byte too long",
+                encode_varint_u64(5),
+                vec![0_u8; 4],
+                "truncated",
+            ),
+            (
+                "blob max usize",
+                max_varint.clone(),
+                vec![0_u8; 4],
+                "truncated",
+            ),
+            (
+                "blob nonminimal",
+                nonminimal_zero.clone(),
+                vec![0_u8; 4],
+                "nonminimal varint",
+            ),
+            (
+                "blob overflow",
+                overflow_varint.clone(),
+                vec![0_u8; 4],
+                "varint overflow",
+            ),
+        ] {
+            let mut buf = poa_chunk_prefix.clone();
+            buf.extend_from_slice(&len_bytes);
+            buf.extend_from_slice(&payload_tail);
+            let err = decode_block(&buf).expect_err(label);
+            assert_eq!(err.reason, expected_reason, "header poa {label}");
+        }
+
+        // 4. Block header system_ledgers count: valid V2 header prefix through miner_address.
+        //    Same header prefix + PoA (flags=0, 32-byte partition_hash) + 20-byte reward_addr
+        //    + 20-byte miner_addr -> next byte is system_ledgers count.
+        let mut sys_ledger_prefix = vec![0x82_u8];
+        sys_ledger_prefix.extend_from_slice(&[0_u8; 6]);
+        sys_ledger_prefix.extend_from_slice(&[0_u8; 65]);
+        sys_ledger_prefix.extend_from_slice(&[0_u8; 5 * 32]);
+        sys_ledger_prefix.push(0x00); // PoA flags: all absent, offset_len=0
+        sys_ledger_prefix.extend_from_slice(&[0_u8; 32]); // partition_hash
+        sys_ledger_prefix.extend_from_slice(&[0_u8; 20]); // reward_address
+        sys_ledger_prefix.extend_from_slice(&[0_u8; 20]); // miner_address
+        for (label, count_bytes, payload_tail, expected_reason) in [
+            (
+                "sys_ledgers one too many",
+                encode_varint_u64(4),
+                vec![0_u8; 3],
+                "list count",
+            ),
+            (
+                "sys_ledgers max usize",
+                max_varint,
+                vec![0_u8; 3],
+                "list count",
+            ),
+            (
+                "sys_ledgers nonminimal",
+                nonminimal_zero,
+                vec![0_u8; 3],
+                "nonminimal varint",
+            ),
+            (
+                "sys_ledgers overflow",
+                overflow_varint,
+                vec![0_u8; 3],
+                "varint overflow",
+            ),
+        ] {
+            let mut buf = sys_ledger_prefix.clone();
+            buf.extend_from_slice(&count_bytes);
+            buf.extend_from_slice(&payload_tail);
+            let err = decode_block(&buf).expect_err(label);
+            assert_eq!(err.reason, expected_reason, "header sys_ledgers {label}");
+        }
+    }
+
+    #[test]
+    fn varint_127_128_boundary_round_trips() {
+        use crate::compact_row::proof::{decode_proof_list, encode_proof_list};
+        use irys_types::ingress::{BlockIngressProof, BlockIngressProofV2};
+        use irys_types::{
+            Base64, DataRoot, IngressProofsList, IngressRoot, IrysBlockHeaderV1, UnixTimestamp,
+        };
+
+        // 1. PoA blob lengths at 127 (1-byte varint) and 128 (2-byte varint).
+        for len in [127_usize, 128_usize] {
+            let mut inner = IrysBlockHeaderV1::default();
+            inner.poa.chunk = Some(Base64(vec![0xAB; len]));
+            inner.poa.tx_path = Some(Base64(vec![0xCD; len]));
+            inner.poa.data_path = Some(Base64(vec![0xEF; len]));
+            verify_block_roundtrip(&IrysBlockHeader::V2(inner), hash32(0x42));
+        }
+
+        // 2. Cache row hash list counts at 127 and 128.
+        for count in [127_usize, 128_usize] {
+            let row = CachedDataRoot {
+                data_size: 1024,
+                data_root: DataRoot(hash32(0x11)),
+                txid_set: (0..count)
+                    .map(|i| H256::from_low_u64_be(i as u64))
+                    .collect(),
+                block_set: (0..count)
+                    .map(|i| H256::from_low_u64_be((i + 1000) as u64))
+                    .collect(),
+                expiry_height: Some(500),
+                cached_at: UnixTimestamp::from_secs(12345),
+            };
+            verify_cache_roundtrip(&row);
+        }
+
+        // 3. Proof list outer group count and inner proof count at 127 and 128.
+        let sample_proof = BlockIngressProof::V2(BlockIngressProofV2 {
+            signature: Default::default(),
+            chunk_start: 0,
+            chunk_end: 1,
+            ingress_root: IngressRoot(hash32(0x33)),
+            anchor: hash32(0x44),
+        });
+        for count in [127_usize, 128_usize] {
+            let outer = IngressProofsList(vec![Vec::new(); count]);
+            let encoded = encode_proof_list(&outer).expect("encode outer");
+            let decoded = decode_proof_list(&encoded, Layout::New).expect("decode outer");
+            assert_eq!(decoded, outer);
+
+            let inner = IngressProofsList(vec![vec![sample_proof.clone(); count]]);
+            let encoded = encode_proof_list(&inner).expect("encode inner");
+            let decoded = decode_proof_list(&encoded, Layout::New).expect("decode inner");
+            assert_eq!(decoded, inner);
         }
     }
 

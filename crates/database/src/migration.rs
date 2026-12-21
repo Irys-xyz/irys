@@ -1686,9 +1686,17 @@ pub fn ensure_db_version_compatible(
                 crate::db::sync_mdbx_env(cache)?;
             }
             Some(DatabaseVersion::V7) => {
-                debug!("Cache DB at V7, keeping rows and stamping V8");
+                debug!("Cache DB at V7, clearing IngressProofs and stamping V8");
                 cache.update_eyre(|tx| {
                     validate_v7_cache_rows(tx)?;
+                    // A V7 cache may contain pre-#1949 ingress proofs signed under the old
+                    // RLP preimage. Clear IngressProofs and its sweep cursor while keeping
+                    // the data cache tables intact.
+                    tx.clear::<crate::tables::IngressProofs>()?;
+                    tx.delete::<crate::tables::CacheMetadata>(
+                        crate::metadata::MetadataKey::IngressProofSweepCursor,
+                        None,
+                    )?;
                     crate::set_cache_database_schema_version(tx, DatabaseVersion::V8)?;
                     Ok(())
                 })?;
@@ -3578,7 +3586,12 @@ mod tests {
         })
     }
 
-    fn assert_kept_cache(cache: &DatabaseEnv, kept: &KeptCache, stamp: DatabaseVersion) {
+    fn assert_kept_cache(
+        cache: &DatabaseEnv,
+        kept: &KeptCache,
+        stamp: DatabaseVersion,
+        proofs_cleared: bool,
+    ) {
         use crate::metadata::MetadataKey;
         use crate::tables::{
             CacheMetadata, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
@@ -3608,19 +3621,29 @@ mod tests {
                 .expect("ingress read"),
             Some(kept.ingress)
         );
+        let expected_proof = if proofs_cleared {
+            None
+        } else {
+            Some(kept.proof.clone())
+        };
         assert_eq!(
             cache
                 .view_eyre(|tx| Ok(tx.get::<IngressProofs>(kept.proof_id)?.map(|row| row.0)))
                 .expect("proof read"),
-            Some(kept.proof.clone())
+            expected_proof
         );
+        let expected_cursor = if proofs_cleared {
+            None
+        } else {
+            Some(kept.cursor.clone())
+        };
         assert_eq!(
             cache
                 .view_eyre(|tx| {
                     Ok(tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?)
                 })
                 .expect("cursor read"),
-            Some(kept.cursor.clone())
+            expected_cursor
         );
         let tx = cache.tx().expect("cache entries");
         assert_eq!(
@@ -3632,9 +3655,10 @@ mod tests {
                 .expect("ingress rows"),
             kept.ingress_rows
         );
+        let expected_proof_rows = if proofs_cleared { 0 } else { kept.proof_rows };
         assert_eq!(
             tx.entries::<IngressProofs>().expect("proof rows"),
-            kept.proof_rows
+            expected_proof_rows
         );
     }
 
@@ -3686,7 +3710,7 @@ mod tests {
                 Some(u32::from(DatabaseVersion::V6)),
                 "{cache_version:?}"
             );
-            assert_kept_cache(&cache, &kept, cache_version);
+            assert_kept_cache(&cache, &kept, cache_version, false);
             drop(consensus);
             drop(cache);
 
@@ -3701,7 +3725,12 @@ mod tests {
                 Some(u32::from(DatabaseVersion::CURRENT)),
                 "{cache_version:?}"
             );
-            assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT);
+            assert_kept_cache(
+                &cache,
+                &kept,
+                DatabaseVersion::CURRENT,
+                cache_version == DatabaseVersion::V7,
+            );
         }
         Ok(())
     }
@@ -3728,7 +3757,7 @@ mod tests {
             crate::database_schema_version(&mut consensus.tx()?)?,
             Some(u32::from(DatabaseVersion::V5))
         );
-        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT);
+        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT, false);
         drop(consensus);
         drop(cache);
 
@@ -3745,7 +3774,7 @@ mod tests {
             crate::database_schema_version(&mut consensus.tx()?)?,
             Some(u32::from(DatabaseVersion::V6))
         );
-        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT);
+        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT, false);
         drop(consensus);
         drop(cache);
 
@@ -3758,7 +3787,7 @@ mod tests {
             crate::database_schema_version(&mut consensus.tx()?)?,
             Some(u32::from(DatabaseVersion::CURRENT))
         );
-        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT);
+        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT, false);
         Ok(())
     }
 
@@ -3789,7 +3818,7 @@ mod tests {
         );
         assert_eq!(consensus.view(|tx| tx.inner().id())??, consensus_txn);
         assert_eq!(cache.view(|tx| tx.inner().id())??, cache_txn);
-        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT);
+        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT, false);
         drop(consensus);
         drop(cache);
 
@@ -3798,7 +3827,7 @@ mod tests {
             crate::database_schema_version(&mut consensus.tx()?)?,
             Some(u32::from(DatabaseVersion::V3))
         );
-        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT);
+        assert_kept_cache(&cache, &kept, DatabaseVersion::CURRENT, false);
         Ok(())
     }
 

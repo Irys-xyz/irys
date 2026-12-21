@@ -237,20 +237,16 @@ impl BlockProdStrategy for UnownedPartitionStrategy {
             .expect("parent epoch snapshot")
             .resolve_reward_address(solution.mining_address);
 
-        let header_version = {
-            let snapshot = self
-                .inner()
-                .block_tree_guard
-                .read()
-                .get_epoch_snapshot(&prev_block_header.block_hash)
-                .expect("parent epoch snapshot");
-            match snapshot.consensus_context().fission() {
-                irys_types::hardfork_config::Activation::Active(_) => 2,
-                irys_types::hardfork_config::Activation::Inactive => 1,
-            }
-        };
+        let fission = self
+            .inner()
+            .block_tree_guard
+            .read()
+            .get_epoch_snapshot(&prev_block_header.block_hash)
+            .expect("parent epoch snapshot")
+            .consensus_context()
+            .fission();
         let Some((poa, _)) = self
-            .create_poa_data(solution, None, header_version)
+            .create_poa_data(solution, None, fission)
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {

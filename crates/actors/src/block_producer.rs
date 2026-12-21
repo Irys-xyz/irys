@@ -152,12 +152,18 @@ fn ensure_payload_starts_with_shadow_txs(
 /// The header version the parent epoch's Fission state selects.
 ///
 /// Activation block E stays version 1. Its children use version 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProducedHeaderVersion {
+    V1,
+    V2,
+}
+
 fn produced_header_version(
     fission: irys_types::hardfork_config::Activation<irys_types::partition_resize::Fission>,
-) -> u8 {
+) -> ProducedHeaderVersion {
     match fission {
-        irys_types::hardfork_config::Activation::Active(_) => 2,
-        irys_types::hardfork_config::Activation::Inactive => 1,
+        irys_types::hardfork_config::Activation::Active(_) => ProducedHeaderVersion::V2,
+        irys_types::hardfork_config::Activation::Inactive => ProducedHeaderVersion::V1,
     }
 }
 
@@ -170,7 +176,7 @@ fn produced_header_version(
 fn assemble_poa(
     solution: &SolutionContext,
     ledger_id: Option<u32>,
-    header_version: u8,
+    header_version: ProducedHeaderVersion,
 ) -> eyre::Result<Option<(PoaData, H256)>> {
     // `wait` can return timeout in the same instant the worker stores the
     // path. One non-blocking read keeps that path.
@@ -196,7 +202,10 @@ fn assemble_poa(
     let poa_chunk = Base64(solution.chunk.clone());
     let poa_chunk_hash = H256(irys_types::hash_sha256(&poa_chunk.0));
     let capacity = tx_path.is_none() && solution.data_path.is_none();
-    let v2_capacity = header_version >= 2 && capacity;
+    let v2_capacity = match header_version {
+        ProducedHeaderVersion::V1 => false,
+        ProducedHeaderVersion::V2 => capacity,
+    };
     let ledger_id = if v2_capacity { None } else { ledger_id };
     // The header hashes still come from the local chunk. A version 2 capacity
     // header does not carry those bytes.
@@ -874,8 +883,9 @@ pub trait BlockProdStrategy {
         &self,
         solution: &SolutionContext,
         ledger_id: Option<u32>,
-        header_version: u8,
+        fission: irys_types::hardfork_config::Activation<irys_types::partition_resize::Fission>,
     ) -> eyre::Result<Option<(PoaData, H256)>> {
+        let header_version = produced_header_version(fission);
         let built = if solution.tx_path.try_get().is_some() {
             assemble_poa(solution, ledger_id, header_version)?
         } else {
@@ -1154,10 +1164,9 @@ pub trait BlockProdStrategy {
 
         // A failed or late derive must not build a Reth payload. The call
         // inside `produce_block_without_broadcasting` then reads the finished job.
-        let header_version =
-            produced_header_version(parent_epoch_snapshot.consensus_context().fission());
+        let fission = parent_epoch_snapshot.consensus_context().fission();
         let Some((poa, _)) = self
-            .create_poa_data(solution, ledger_id, header_version)
+            .create_poa_data(solution, ledger_id, fission)
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {
@@ -1751,9 +1760,8 @@ pub trait BlockProdStrategy {
 
         // Create PoA data using the trait method. A failed derive drops the
         // solution instead of sealing a PoA with an unverified tx path.
-        let header_version = produced_header_version(consensus_context.fission());
         let Some((poa, poa_chunk_hash)) = self
-            .create_poa_data(solution, ledger_id, header_version)
+            .create_poa_data(solution, ledger_id, consensus_context.fission())
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {
@@ -1982,8 +1990,8 @@ pub trait BlockProdStrategy {
             treasury: final_treasury,
         };
         let mut irys_block = match produced_header_version(consensus_context.fission()) {
-            2 => IrysBlockHeader::V2(header),
-            _ => IrysBlockHeader::V1(header),
+            ProducedHeaderVersion::V1 => IrysBlockHeader::V1(header),
+            ProducedHeaderVersion::V2 => IrysBlockHeader::V2(header),
         };
 
         // Validators reject a header whose signed bytes fit more than one value;
@@ -3361,7 +3369,7 @@ mod shadow_tx_presence_tests {
 
 #[cfg(test)]
 mod tx_path_poa_tests {
-    use super::{BlockProdStrategy, BlockProducerInner, assemble_poa};
+    use super::{BlockProdStrategy, BlockProducerInner, ProducedHeaderVersion, assemble_poa};
     use crate::block_validation::{PreValidationError, poa_fields_are_canonical};
     use irys_types::{
         H256,
@@ -3378,7 +3386,8 @@ mod tx_path_poa_tests {
             solution_hash: H256::repeat_byte(0x11),
             ..SolutionContext::default()
         };
-        let built = assemble_poa(&solution, Some(1), 1).expect("a drop is Ok");
+        let built =
+            assemble_poa(&solution, Some(1), ProducedHeaderVersion::V1).expect("a drop is Ok");
         assert!(built.is_none());
     }
 
@@ -3390,8 +3399,12 @@ mod tx_path_poa_tests {
             chunk: vec![9],
             ..SolutionContext::default()
         };
-        let (first, _) = assemble_poa(&solution, None, 1).expect("ok").expect("path");
-        let (second, _) = assemble_poa(&solution, None, 1).expect("ok").expect("path");
+        let (first, _) = assemble_poa(&solution, None, ProducedHeaderVersion::V1)
+            .expect("ok")
+            .expect("path");
+        let (second, _) = assemble_poa(&solution, None, ProducedHeaderVersion::V1)
+            .expect("ok")
+            .expect("path");
         assert_eq!(first.tx_path.expect("first").0, vec![1, 2, 3, 4]);
         assert_eq!(second.tx_path.expect("second").0, vec![1, 2, 3, 4]);
     }
@@ -3406,7 +3419,9 @@ mod tx_path_poa_tests {
             chunk: vec![2],
             ..SolutionContext::default()
         };
-        let (poa, _) = assemble_poa(&solution, None, 1).expect("ok").expect("poa");
+        let (poa, _) = assemble_poa(&solution, None, ProducedHeaderVersion::V1)
+            .expect("ok")
+            .expect("poa");
         assert_eq!(poa.tx_path.expect("tx path").0, bytes);
     }
 
@@ -3421,7 +3436,7 @@ mod tx_path_poa_tests {
             chunk: vec![3],
             ..SolutionContext::default()
         };
-        let (poa, _) = assemble_poa(&solution, ledger_id, 1)
+        let (poa, _) = assemble_poa(&solution, ledger_id, ProducedHeaderVersion::V1)
             .expect("ok")
             .expect("poa");
         poa_fields_are_canonical(&poa)
@@ -3481,7 +3496,11 @@ mod tx_path_poa_tests {
             ..SolutionContext::default()
         };
         let built = PoaOnly
-            .create_poa_data(&solution, ledger_id, 1)
+            .create_poa_data(
+                &solution,
+                ledger_id,
+                irys_types::hardfork_config::Activation::Inactive,
+            )
             .await
             .expect("ok");
         assert_eq!(built.is_some(), kept);
@@ -3498,7 +3517,7 @@ mod tx_path_poa_tests {
             chunk: vec![3],
             ..SolutionContext::default()
         };
-        let (v2_poa, v2_hash) = assemble_poa(&solution, Some(1), 2)
+        let (v2_poa, v2_hash) = assemble_poa(&solution, Some(1), ProducedHeaderVersion::V2)
             .expect("ok")
             .expect("kept");
         assert_eq!(v2_poa.ledger_id, None);
@@ -3506,7 +3525,7 @@ mod tx_path_poa_tests {
         assert_eq!(v2_hash, H256(irys_types::hash_sha256(&solution.chunk)));
         assert!(poa_fields_are_canonical(&v2_poa).is_ok());
 
-        let (v1_poa, v1_hash) = assemble_poa(&solution, Some(1), 1)
+        let (v1_poa, v1_hash) = assemble_poa(&solution, Some(1), ProducedHeaderVersion::V1)
             .expect("ok")
             .expect("kept");
         assert_eq!(v1_poa.ledger_id, Some(1));
