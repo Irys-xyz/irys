@@ -264,8 +264,7 @@ pub(crate) fn assess_submit_ingress_proofs(
     } else {
         configured_assigned
     };
-    let selector_ready =
-        block_range.is_some() && input.select(query.config.consensus.chunk_size).is_some();
+    let selector_ready = block_range.is_some() && input.select(&geometry).is_some();
     Ok(IngressProofAssessment {
         required_total,
         required_assigned,
@@ -711,7 +710,7 @@ mod tests {
         )?
         .expect("valid coverage geometry");
         let selected =
-            block_range.is_some() && input.select(query.config.consensus.chunk_size).is_some();
+            block_range.is_some() && input.select(&query.config.data_tree_geometry()).is_some();
         let assessment = harness.assess(header, proofs, TS)?;
         assert_eq!(assessment.proof_requirements_met(), selected);
         assert_eq!(selected, expected);
@@ -1015,7 +1014,8 @@ mod tests {
         harness.stake(signer.address());
         let first = harness.proof(&signer, data_root, anchor, 1)?;
         let second = harness.proof(&signer, data_root, anchor, 2)?;
-        let first_id = first.proof.id();
+        let geometry = harness.config.data_tree_geometry();
+        let first_id = first.proof.id(&geometry);
 
         let (kept, dropped) = crate::tx_selector::helpers::dedup_ingress_proofs_by_signer(vec![
             first.0.clone(),
@@ -1023,7 +1023,7 @@ mod tests {
         ]);
         assert_eq!(dropped, 1);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].proof.id(), first_id);
+        assert_eq!(kept[0].proof.id(&geometry), first_id);
 
         let got = harness.assess(&header, &[first, second], TS)?;
         assert_eq!(got.observed(), 1);

@@ -24,9 +24,10 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 12] = [
+const VECTOR_FILE_NAMES: [&str; 13] = [
     "chunk_proofs.json",
     "ingress-independent.json",
+    "ingress-proof-signature.json",
     "ingress.json",
     "multi_segment.json",
     "negative.json",
@@ -754,6 +755,53 @@ fn reference_matches_ingress_vectors() {
             &data,
         );
         assert_eq!(hex_of(&root), case.ingress_root);
+    }
+}
+
+#[derive(Deserialize)]
+struct IngressProofSignatureCase {
+    name: String,
+    chunk_size: u64,
+    segments_per_chunk: u32,
+    chain_id: u64,
+    tx_id_hex: String,
+    data_root_hex: String,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    ingress_root_hex: String,
+    anchor_hex: String,
+    commitment_hex: String,
+    digest_hex: String,
+    message_len: usize,
+}
+
+#[test]
+fn reference_matches_ingress_proof_signature_vectors() {
+    let path = vector_directory().join("ingress-proof-signature.json");
+    let text = fs::read_to_string(&path).expect("read ingress-proof-signature.json");
+    let cases: Vec<IngressProofSignatureCase> =
+        serde_json::from_str(&text).expect("parse ingress-proof-signature.json");
+    assert_eq!(cases.len(), 3);
+    for case in &cases {
+        assert_eq!(case.message_len, 144, "{}", case.name);
+        let geometry = reference::Geometry::new(case.chunk_size, case.segments_per_chunk)
+            .expect("vector geometry");
+        let commitment =
+            reference::data_commitment(&geometry, &hash_of(&case.data_root_hex), case.data_size);
+        assert_eq!(hex_of(&commitment), case.commitment_hex, "{}", case.name);
+        let digest = reference::ingress_proof_signing_digest(
+            &geometry,
+            case.chain_id,
+            &hash_of(&case.tx_id_hex),
+            &hash_of(&case.data_root_hex),
+            case.data_size,
+            case.chunk_start,
+            case.chunk_end,
+            &hash_of(&case.ingress_root_hex),
+            &hash_of(&case.anchor_hex),
+        );
+        assert_eq!(hex_of(&digest), case.digest_hex, "{}", case.name);
     }
 }
 

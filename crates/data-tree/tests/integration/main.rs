@@ -4,6 +4,7 @@
 //! its dependencies again. Add new integration tests as modules here instead.
 
 mod ingress_independent;
+mod ingress_proof_signature;
 mod spec_reference;
 mod vectors;
 
