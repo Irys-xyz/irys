@@ -174,6 +174,7 @@ mod tests {
     use irys_types::config::MempoolNodeConfig;
     use irys_types::ingress::IngressProofV2;
     use irys_types::{IrysAddress, IrysSignature, Signature};
+    use rstest::rstest;
 
     fn park(
         cache: &mut PendingIngressProofs,
@@ -335,11 +336,17 @@ mod tests {
         assert_eq!(cache.signer_count(signer), 0);
     }
 
-    #[test]
-    fn staked_only_signer_is_limited_to_default_cap() {
+    #[rstest]
+    #[case::staked_only(8)]
+    #[case::submit_assigned(64)]
+    fn signer_is_limited_to_the_default_cap(#[case] expected: usize) {
         let config = MempoolNodeConfig::default();
-        let cap = config.max_pending_ingress_proofs_per_signer;
-        assert_eq!(cap, 8);
+        let cap = if expected == 8 {
+            config.max_pending_ingress_proofs_per_signer
+        } else {
+            config.max_pending_ingress_proofs_per_submit_assigned_signer
+        };
+        assert_eq!(cap, expected);
         let mut cache = PendingIngressProofs::new(config.max_pending_ingress_proofs);
         let anchor = H256::from([1_u8; 32]);
         let first_signer = IrysAddress::repeat_byte(1);
@@ -361,56 +368,28 @@ mod tests {
             Some(0),
             0,
         ));
-
-        assert!(park(
-            &mut cache,
-            dummy_proof((cap + 1) as u64, anchor),
-            IrysAddress::repeat_byte(2),
-            cap,
-            Some(0),
-            0,
-        ));
-        assert_eq!(cache.len(), cap + 1);
-
-        assert_eq!(cache.take_for_anchor(anchor, 0, 0).len(), cap + 1);
-        assert!(park(
-            &mut cache,
-            dummy_proof((cap + 2) as u64, anchor),
-            first_signer,
-            cap,
-            Some(0),
-            0,
-        ));
-    }
-
-    #[test]
-    fn submit_assigned_signer_is_limited_to_default_cap() {
-        let config = MempoolNodeConfig::default();
-        let cap = config.max_pending_ingress_proofs_per_submit_assigned_signer;
-        assert_eq!(cap, 64);
-        let mut cache = PendingIngressProofs::new(config.max_pending_ingress_proofs);
-        let anchor = H256::from([1_u8; 32]);
-        let signer = IrysAddress::repeat_byte(1);
-
-        for seed in 0..cap {
+        if expected == 8 {
             assert!(park(
                 &mut cache,
-                dummy_proof(seed as u64, anchor),
-                signer,
+                dummy_proof((cap + 1) as u64, anchor),
+                IrysAddress::repeat_byte(2),
                 cap,
                 Some(0),
-                0
+                0,
             ));
+            assert_eq!(cache.len(), cap + 1);
+            assert_eq!(cache.take_for_anchor(anchor, 0, 0).len(), cap + 1);
+            assert!(park(
+                &mut cache,
+                dummy_proof((cap + 2) as u64, anchor),
+                first_signer,
+                cap,
+                Some(0),
+                0,
+            ));
+        } else {
+            assert_eq!(cache.len(), cap);
         }
-        assert!(!park(
-            &mut cache,
-            dummy_proof(cap as u64, anchor),
-            signer,
-            cap,
-            Some(0),
-            0
-        ));
-        assert_eq!(cache.len(), cap);
     }
 
     #[test]

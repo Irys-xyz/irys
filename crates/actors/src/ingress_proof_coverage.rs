@@ -1104,6 +1104,7 @@ mod tests {
         partition_chunk_offset_ie,
     };
     use proptest::prelude::*;
+    use rstest::rstest;
 
     use super::{
         CoverageRequirement, CoverageRuleError, IngressProofGroup, SlotRange, check_group_order,
@@ -1230,82 +1231,91 @@ mod tests {
         touched_slot_ranges(25, 10, 10)
     }
 
-    #[test]
-    fn one_slot_tx() {
-        assert_eq!(
-            touched_slot_ranges(2, 3, 10),
-            vec![SlotRange {
-                slot_index: 0,
-                chunk_start: 0,
-                chunk_end: 3,
-            }]
-        );
+    fn run_credit(
+        tx_id: H256,
+        proofs: &[IngressProof],
+        signers: &[IrysAddress],
+        ranges: &[SlotRange],
+        assignees: &[BTreeSet<IrysAddress>],
+        required_count: usize,
+        required_assignee_counts: &[usize],
+    ) -> Result<Vec<u64>, CoverageRuleError> {
+        credit_tx(
+            tx_id,
+            10,
+            1,
+            &group(proofs),
+            signers,
+            ranges,
+            assignees,
+            &CoverageRequirement {
+                required_count,
+                required_assignee_counts: required_assignee_counts.to_vec(),
+            },
+        )
     }
 
-    #[test]
-    fn tx_starting_on_a_slot_boundary_uses_the_next_slot() {
-        assert_eq!(
-            touched_slot_ranges(10, 4, 10),
-            vec![SlotRange {
-                slot_index: 1,
-                chunk_start: 0,
-                chunk_end: 4,
-            }]
-        );
+    fn rank_pair(a: IrysAddress, b: IrysAddress, tx_id: H256) -> (IrysAddress, IrysAddress) {
+        if ingress_proof_credit_order_key(a, tx_id) < ingress_proof_credit_order_key(b, tx_id) {
+            (a, b)
+        } else {
+            (b, a)
+        }
     }
 
-    #[test]
-    fn two_slot_tx_split_at_the_boundary() {
-        assert_eq!(
-            touched_slot_ranges(8, 4, 10),
-            vec![
-                SlotRange {
-                    slot_index: 0,
-                    chunk_start: 0,
-                    chunk_end: 2,
-                },
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 2,
-                    chunk_end: 4,
-                },
-            ]
-        );
+    #[derive(Clone, Copy)]
+    enum SplitCase {
+        RepeatedTx,
+        ProofNotInBlock,
+        MissingGroup,
+        OtherCommitment,
+        AtLimit,
+        OverLimit,
+        TwoTxsOneRoot,
     }
 
-    #[test]
-    fn three_slot_tx_max_size() {
+    #[rstest]
+    #[case::one_slot(2, 3, 10, vec![SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 3 }])]
+    #[case::start_on_boundary(
+        10,
+        4,
+        10,
+        vec![SlotRange { slot_index: 1, chunk_start: 0, chunk_end: 4 }]
+    )]
+    #[case::two_slot_split(
+        8,
+        4,
+        10,
+        vec![
+            SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 2 },
+            SlotRange { slot_index: 1, chunk_start: 2, chunk_end: 4 },
+        ]
+    )]
+    #[case::three_slot_max(
+        3,
+        8,
+        4,
+        vec![
+            SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 1 },
+            SlotRange { slot_index: 1, chunk_start: 1, chunk_end: 5 },
+            SlotRange { slot_index: 2, chunk_start: 5, chunk_end: 8 },
+        ]
+    )]
+    #[case::end_on_boundary(
+        8,
+        2,
+        10,
+        vec![SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 2 }]
+    )]
+    fn touched_slot_ranges_follow_partition_geometry(
+        #[case] submit_start_offset: u64,
+        #[case] chunk_count: u32,
+        #[case] partition_chunks: u64,
+        #[case] expected: Vec<SlotRange>,
+    ) {
         assert_eq!(
-            touched_slot_ranges(3, 8, 4),
-            vec![
-                SlotRange {
-                    slot_index: 0,
-                    chunk_start: 0,
-                    chunk_end: 1,
-                },
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 1,
-                    chunk_end: 5,
-                },
-                SlotRange {
-                    slot_index: 2,
-                    chunk_start: 5,
-                    chunk_end: 8,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn tx_ending_on_a_slot_boundary_touches_no_empty_slot() {
-        assert_eq!(
-            touched_slot_ranges(8, 2, 10),
-            vec![SlotRange {
-                slot_index: 0,
-                chunk_start: 0,
-                chunk_end: 2,
-            }]
+            touched_slot_ranges(submit_start_offset, chunk_count, partition_chunks),
+            expected
         );
     }
 
@@ -1335,24 +1345,19 @@ mod tests {
 
     #[test]
     fn wider_assignee_proof_meets_the_assignee_rule() {
-        let a = address(1);
-        let m = address(2);
-        let proofs = vec![
+        let (a, m) = (address(1), address(2));
+        let proofs = [
             proof(data_root(1), 10, 0, 5),
             proof(data_root(1), 10, 0, 10),
         ];
-        let credited = credit_tx(
+        let credited = run_credit(
             H256::repeat_byte(1),
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[a, m],
             &two_slot_ranges(),
             &[addresses(&[a]), addresses(&[m])],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1, 1],
-            },
+            1,
+            &[1, 1],
         )
         .unwrap();
         assert_eq!(credited, vec![5, 5]);
@@ -1360,59 +1365,48 @@ mod tests {
 
     #[test]
     fn assignee_priority_applies_only_in_its_own_slot() {
-        let a = address(1);
-        let m = address(3);
-        let x = address(2);
+        let (a, m, x) = (address(1), address(3), address(2));
         let tx_id = H256::repeat_byte(1);
-        let key_a = ingress_proof_credit_order_key(a, tx_id);
-        let key_m = ingress_proof_credit_order_key(m, tx_id);
-        let key_x = ingress_proof_credit_order_key(x, tx_id);
-        assert!(key_x < key_m);
-        assert!(key_m < key_a);
-        let proofs = vec![
+        assert!(
+            ingress_proof_credit_order_key(x, tx_id) < ingress_proof_credit_order_key(m, tx_id)
+        );
+        assert!(
+            ingress_proof_credit_order_key(m, tx_id) < ingress_proof_credit_order_key(a, tx_id)
+        );
+        let proofs = [
             proof(data_root(1), 10, 0, 5),
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 10),
         ];
-        let credited = credit_tx(
+        let credited = run_credit(
             tx_id,
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[a, m, x],
             &two_slot_ranges(),
             &[addresses(&[a]), addresses(&[m])],
-            &CoverageRequirement {
-                required_count: 2,
-                required_assignee_counts: vec![1, 1],
-            },
+            2,
+            &[1, 1],
         )
         .unwrap();
-
         assert_eq!(credited, vec![5, 5, 10]);
     }
 
     #[test]
     fn assignee_proof_not_containing_the_slot_does_not_count() {
-        let m = address(2);
-        let x = address(3);
-        let proofs = vec![
+        let (m, x) = (address(2), address(3));
+        let proofs = [
             proof(data_root(1), 10, 6, 10),
             proof(data_root(1), 10, 0, 10),
         ];
         assert_eq!(
-            credit_tx(
+            run_credit(
                 H256::repeat_byte(1),
-                10,
-                1,
-                &group(&proofs),
+                &proofs,
                 &[m, x],
                 &two_slot_ranges(),
                 &[BTreeSet::new(), addresses(&[m])],
-                &CoverageRequirement {
-                    required_count: 1,
-                    required_assignee_counts: vec![0, 1],
-                },
+                1,
+                &[0, 1],
             ),
             Err(CoverageRuleError::AssigneeRuleNotMet {
                 slot_index: 3,
@@ -1424,22 +1418,17 @@ mod tests {
 
     #[test]
     fn non_assignee_does_not_count() {
-        let m = address(2);
-        let x = address(3);
-        let proofs = vec![proof(data_root(1), 10, 0, 10)];
+        let (m, x) = (address(2), address(3));
+        let proofs = [proof(data_root(1), 10, 0, 10)];
         assert_eq!(
-            credit_tx(
+            run_credit(
                 H256::repeat_byte(1),
-                10,
-                1,
-                &group(&proofs),
+                &proofs,
                 &[x],
                 &two_slot_ranges(),
                 &[BTreeSet::new(), addresses(&[m])],
-                &CoverageRequirement {
-                    required_count: 1,
-                    required_assignee_counts: vec![0, 1],
-                },
+                1,
+                &[0, 1],
             ),
             Err(CoverageRuleError::AssigneeRuleNotMet {
                 slot_index: 3,
@@ -1452,19 +1441,15 @@ mod tests {
     #[test]
     fn one_proof_counts_for_two_slots() {
         let m = address(2);
-        let proofs = vec![proof(data_root(1), 10, 0, 10)];
-        let credited = credit_tx(
+        let proofs = [proof(data_root(1), 10, 0, 10)];
+        let credited = run_credit(
             H256::repeat_byte(1),
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[m],
             &two_slot_ranges(),
             &[addresses(&[m]), addresses(&[m])],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1, 1],
-            },
+            1,
+            &[1, 1],
         )
         .unwrap();
         assert_eq!(credited, vec![10]);
@@ -1472,25 +1457,19 @@ mod tests {
 
     #[test]
     fn chunk_under_covered_reports_first_chunk() {
-        let a = address(1);
-        let b = address(2);
-        let proofs = vec![
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 7),
         ];
         assert_eq!(
-            credit_tx(
+            run_credit(
                 H256::repeat_byte(1),
-                10,
-                1,
-                &group(&proofs),
-                &[a, b],
+                &proofs,
+                &[address(1), address(2)],
                 &touched_slot_ranges(0, 10, 10),
                 &[BTreeSet::new()],
-                &CoverageRequirement {
-                    required_count: 2,
-                    required_assignee_counts: vec![0],
-                },
+                2,
+                &[0],
             ),
             Err(CoverageRuleError::ChunkUnderCovered {
                 chunk_index: 7,
@@ -1502,27 +1481,20 @@ mod tests {
 
     #[test]
     fn credit_takes_assignees_first_then_credit_order() {
-        let m = address(10);
-        let x = address(20);
-        let y = address(21);
-        let tx_id = H256::repeat_byte(6);
-        let proofs = vec![
+        let (m, x, y) = (address(10), address(20), address(21));
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 10),
         ];
-        let credited = credit_tx(
-            tx_id,
-            10,
-            1,
-            &group(&proofs),
+        let credited = run_credit(
+            H256::repeat_byte(6),
+            &proofs,
             &[m, x, y],
             &touched_slot_ranges(30, 10, 10),
             &[addresses(&[m])],
-            &CoverageRequirement {
-                required_count: 2,
-                required_assignee_counts: vec![1],
-            },
+            2,
+            &[1],
         )
         .unwrap();
         assert_eq!(credited, vec![10, 10, 0]);
@@ -1543,31 +1515,19 @@ mod tests {
     #[test]
     fn widest_proof_prevents_an_adjacent_narrow_proof_from_receiving_credit() {
         let tx_id = H256::repeat_byte(7);
-        let first = address(30);
-        let second = address(31);
-        let (high_ranked, low_ranked) = if ingress_proof_credit_order_key(first, tx_id)
-            < ingress_proof_credit_order_key(second, tx_id)
-        {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        let proofs = vec![
+        let (high_ranked, low_ranked) = rank_pair(address(30), address(31), tx_id);
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 1),
         ];
-        let credited = credit_tx(
+        let credited = run_credit(
             tx_id,
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[low_ranked, high_ranked],
             &touched_slot_ranges(0, 10, 10),
             &[BTreeSet::new()],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![0],
-            },
+            1,
+            &[0],
         )
         .unwrap();
 
@@ -1584,61 +1544,42 @@ mod tests {
     #[test]
     fn widest_eligible_assignee_proof_receives_credit_first() {
         let tx_id = H256::repeat_byte(8);
-        let first = address(32);
-        let second = address(33);
-        let (high_ranked, low_ranked) = if ingress_proof_credit_order_key(first, tx_id)
-            < ingress_proof_credit_order_key(second, tx_id)
-        {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        let proofs = vec![
+        let (high_ranked, low_ranked) = rank_pair(address(32), address(33), tx_id);
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 2),
         ];
         let signers = [low_ranked, high_ranked];
-        let ranges = touched_slot_ranges(8, 10, 10);
-        let credited = credit_tx(
+        let credited = run_credit(
             tx_id,
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &signers,
-            &ranges,
+            &touched_slot_ranges(8, 10, 10),
             &[addresses(&signers), BTreeSet::new()],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1, 0],
-            },
+            1,
+            &[1, 0],
         )
         .unwrap();
-
         assert_eq!(credited, vec![10, 0]);
     }
 
     #[test]
     fn narrow_proof_receives_credit_where_wide_coverage_is_below_required() {
-        let proofs = vec![
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 7),
             proof(data_root(1), 10, 7, 10),
         ];
-        let credited = credit_tx(
+        let credited = run_credit(
             H256::repeat_byte(9),
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[address(34), address(35), address(36)],
             &touched_slot_ranges(0, 10, 10),
             &[BTreeSet::new()],
-            &CoverageRequirement {
-                required_count: 2,
-                required_assignee_counts: vec![0],
-            },
+            2,
+            &[0],
         )
         .unwrap();
-
         assert_eq!(credited, vec![10, 7, 3]);
     }
 
@@ -1659,39 +1600,31 @@ mod tests {
 
     #[test]
     fn equal_widths_fall_back_to_credit_key() {
-        let x = address(20);
-        let y = address(21);
+        let (x, y) = (address(20), address(21));
         let (first_tx_id, second_tx_id) = rotating_tx_ids(x, y);
-        let proofs = vec![
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 10),
         ];
-        let group = group(&proofs);
         let ranges = touched_slot_ranges(0, 10, 10);
-        let requirement = CoverageRequirement {
-            required_count: 1,
-            required_assignee_counts: vec![0],
-        };
-        let first = credit_tx(
+        let first = run_credit(
             first_tx_id,
-            10,
-            1,
-            &group,
+            &proofs,
             &[x, y],
             &ranges,
             &[BTreeSet::new()],
-            &requirement,
+            1,
+            &[0],
         )
         .unwrap();
-        let second = credit_tx(
+        let second = run_credit(
             second_tx_id,
-            10,
-            1,
-            &group,
+            &proofs,
             &[x, y],
             &ranges,
             &[BTreeSet::new()],
-            &requirement,
+            1,
+            &[0],
         )
         .unwrap();
         assert_ne!(first, second);
@@ -1719,41 +1652,31 @@ mod tests {
 
     #[test]
     fn proof_credited_only_in_second_tx_is_not_idle() {
-        let x = address(20);
-        let y = address(21);
-        let proofs = vec![
+        let (x, y) = (address(20), address(21));
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 5, 10),
         ];
-        let group = group(&proofs);
         let first_ranges = touched_slot_ranges(30, 10, 10);
         let second_ranges = touched_slot_ranges(25, 10, 10);
-        let first = credit_tx(
+        let first = run_credit(
             H256::repeat_byte(1),
-            10,
-            1,
-            &group,
+            &proofs,
             &[x, y],
             &first_ranges,
             &[addresses(&[x])],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1],
-            },
+            1,
+            &[1],
         )
         .unwrap();
-        let second = credit_tx(
+        let second = run_credit(
             H256::repeat_byte(2),
-            10,
-            1,
-            &group,
+            &proofs,
             &[x, y],
             &second_ranges,
             &[addresses(&[x]), addresses(&[y])],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1, 1],
-            },
+            1,
+            &[1, 1],
         )
         .unwrap();
         assert_eq!(first_ranges.len(), 1);
@@ -1797,114 +1720,65 @@ mod tests {
         assert_eq!(groups[2].tx_index, 2);
     }
 
-    #[test]
-    fn repeated_group_is_rejected() {
-        let first_root = data_root(1);
-        let second_root = data_root(2);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), second_root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
-        ];
-        assert_eq!(
-            split_test_groups(
-                &proofs,
-                &[
-                    (H256::repeat_byte(1), first_root, 10),
-                    (H256::repeat_byte(2), second_root, 10),
-                ],
-                80,
+    #[rstest]
+    #[case::repeated_tx_id(SplitCase::RepeatedTx)]
+    #[case::proof_not_in_block(SplitCase::ProofNotInBlock)]
+    #[case::missing_group(SplitCase::MissingGroup)]
+    #[case::other_commitment(SplitCase::OtherCommitment)]
+    #[case::at_limit(SplitCase::AtLimit)]
+    #[case::over_limit(SplitCase::OverLimit)]
+    #[case::two_txs_one_root(SplitCase::TwoTxsOneRoot)]
+    fn split_into_groups_accepts_or_rejects(#[case] kind: SplitCase) {
+        let (r1, r2) = (data_root(1), data_root(2));
+        let tx = |b: u8, r: DataRoot| (H256::repeat_byte(b), r, 10);
+        let p = |b: u8, r: DataRoot| proof_for_tx(H256::repeat_byte(b), r, 10, 0, 10);
+        match kind {
+            SplitCase::RepeatedTx => assert_eq!(
+                split_test_groups(&[p(1, r1), p(2, r2), p(1, r1)], &[tx(1, r1), tx(2, r2)], 80),
+                Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
             ),
-            Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
-        );
-    }
-
-    #[test]
-    fn missing_group_is_rejected() {
-        let first_root = data_root(1);
-        let second_root = data_root(2);
-        let proofs = vec![proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10)];
-        assert_eq!(
-            split_test_groups(
-                &proofs,
-                &[
-                    (H256::repeat_byte(1), first_root, 10),
-                    (H256::repeat_byte(2), second_root, 10),
-                ],
-                80,
+            SplitCase::ProofNotInBlock => assert_eq!(
+                split_test_groups(&[p(1, r1), p(2, r2)], &[tx(1, r1)], 80),
+                Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
             ),
-            Err(CoverageRuleError::MissingGroup {
-                tx_id: H256::repeat_byte(2),
-            })
-        );
-    }
-
-    #[test]
-    fn proof_of_another_commitment_is_rejected() {
-        let proofs = vec![proof_for_tx(H256::repeat_byte(1), data_root(2), 10, 0, 10)];
-        assert_eq!(
-            split_test_groups(&proofs, &[(H256::repeat_byte(1), data_root(1), 10)], 80,),
-            Err(CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 })
-        );
-    }
-
-    #[test]
-    fn proofs_after_last_group_are_rejected() {
-        let root = data_root(1);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), data_root(2), 10, 0, 10),
-        ];
-        assert_eq!(
-            split_test_groups(&proofs, &[(H256::repeat_byte(1), root, 10)], 80,),
-            Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
-        );
-    }
-
-    #[test]
-    fn group_of_limit_accepted_one_more_rejected() {
-        let root = data_root(1);
-        let at_limit = (0..80)
-            .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            split_test_groups(&at_limit, &[(H256::repeat_byte(1), root, 10)], 80,).unwrap()[0]
-                .proofs
-                .len(),
-            80
-        );
-        let over_limit = (0..81)
-            .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            split_test_groups(&over_limit, &[(H256::repeat_byte(1), root, 10)], 80,),
-            Err(CoverageRuleError::GroupTooLarge {
-                group_index: 0,
-                actual: 81,
-                limit: 80,
-            })
-        );
-    }
-
-    #[test]
-    fn two_txs_with_one_commitment_have_independent_groups() {
-        let root = data_root(1);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), root, 10, 0, 10),
-        ];
-        let groups = split_test_groups(
-            &proofs,
-            &[
-                (H256::repeat_byte(1), root, 10),
-                (H256::repeat_byte(2), root, 10),
-            ],
-            80,
-        )
-        .unwrap();
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].tx_index, 0);
-        assert_eq!(groups[1].tx_index, 1);
+            SplitCase::MissingGroup => assert_eq!(
+                split_test_groups(&[p(1, r1)], &[tx(1, r1), tx(2, r2)], 80),
+                Err(CoverageRuleError::MissingGroup {
+                    tx_id: H256::repeat_byte(2),
+                })
+            ),
+            SplitCase::OtherCommitment => assert_eq!(
+                split_test_groups(&[p(1, r2)], &[tx(1, r1)], 80),
+                Err(CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 })
+            ),
+            SplitCase::AtLimit => {
+                let proofs = (0..80).map(|_| p(1, r1)).collect::<Vec<_>>();
+                assert_eq!(
+                    split_test_groups(&proofs, &[tx(1, r1)], 80).unwrap()[0]
+                        .proofs
+                        .len(),
+                    80
+                );
+            }
+            SplitCase::OverLimit => {
+                let proofs = (0..81).map(|_| p(1, r1)).collect::<Vec<_>>();
+                assert_eq!(
+                    split_test_groups(&proofs, &[tx(1, r1)], 80),
+                    Err(CoverageRuleError::GroupTooLarge {
+                        group_index: 0,
+                        actual: 81,
+                        limit: 80,
+                    })
+                );
+            }
+            SplitCase::TwoTxsOneRoot => {
+                let proofs = [p(1, r1), p(2, r1)];
+                let groups = split_test_groups(&proofs, &[tx(1, r1), tx(2, r1)], 80).unwrap();
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[0].tx_index, 0);
+                assert_eq!(groups[1].tx_index, 1);
+            }
+        }
     }
 
     #[test]
@@ -1947,32 +1821,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn signer_proof_cap_is_enforced_per_group() {
+    #[rstest]
+    #[case::at_limit(8)]
+    #[case::over_limit(9)]
+    fn signer_proof_cap_is_enforced_per_group(#[case] count: u32) {
         let signer = address(1);
-        let proofs = (0..9)
+        let proofs = (0..count)
             .map(|chunk_start| proof(data_root(1), 10, chunk_start, chunk_start + 1))
             .collect::<Vec<_>>();
-
-        assert_eq!(
-            check_group_order(0, &group(&proofs), &[signer; 9], 8),
-            Err(CoverageRuleError::TooManyProofsForSigner {
-                group_index: 0,
-                signer,
-                count: 9,
-                limit: 8,
-            })
-        );
-    }
-
-    #[test]
-    fn signer_proof_cap_accepts_exactly_the_limit() {
-        let signer = address(1);
-        let proofs = (0..8)
-            .map(|chunk_start| proof(data_root(1), 10, chunk_start, chunk_start + 1))
-            .collect::<Vec<_>>();
-
-        check_group_order(0, &group(&proofs), &[signer; 8], 8).unwrap();
+        let signers = vec![signer; count as usize];
+        let result = check_group_order(0, &group(&proofs), &signers, 8);
+        if count == 8 {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result,
+                Err(CoverageRuleError::TooManyProofsForSigner {
+                    group_index: 0,
+                    signer,
+                    count: count as usize,
+                    limit: 8,
+                })
+            );
+        }
     }
 
     #[test]
