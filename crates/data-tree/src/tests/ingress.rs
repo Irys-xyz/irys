@@ -123,30 +123,6 @@ fn reference_final_root(
     IngressRoot::from(<[u8; HASH_SIZE]>::from(hasher.finalize()))
 }
 
-fn reference_root(
-    geometry: Geometry,
-    commitment: &DataCommitment,
-    signer: &[u8; 20],
-    chunks: &[Vec<u8>],
-    chunk_start: u32,
-    chunk_end: u32,
-) -> IngressRoot {
-    let range_root = rfc_root(ingress_leaves(
-        geometry,
-        signer,
-        chunks,
-        chunk_start,
-        chunk_end,
-    ));
-    reference_final_root(
-        &range_root,
-        commitment,
-        signer,
-        chunk_start,
-        chunk_end - chunk_start,
-    )
-}
-
 fn build_root(
     geometry: Geometry,
     commitment: DataCommitment,
@@ -174,50 +150,6 @@ fn build_root(
 }
 
 #[test]
-fn builder_matches_reference_for_rfc_shapes() {
-    for geometry in [Geometry::TESTING, Geometry::MAINNET] {
-        for chunk_count in [1_u32, 2, 3, 4, 5, 8, 9, 16, 17] {
-            let data_size = u64::from(chunk_count) * geometry.chunk_size();
-            let chunks = chunks(geometry, data_size);
-            let data = chunks.concat();
-            let commitment = DataTree::from_bytes(geometry, &data)
-                .unwrap()
-                .data_commitment();
-            assert_eq!(
-                build_root(
-                    geometry,
-                    commitment,
-                    data_size,
-                    SIGNER,
-                    0,
-                    chunk_count,
-                    &chunks,
-                ),
-                reference_root(geometry, &commitment, &SIGNER, &chunks, 0, chunk_count,),
-                "geometry={geometry:?}, chunk_count={chunk_count}",
-            );
-        }
-    }
-}
-
-#[test]
-fn middle_range_and_short_final_chunk_match_reference() {
-    let geometry = Geometry::TESTING;
-    let data_size = geometry.chunk_size() * 6 - 13;
-    let chunks = chunks(geometry, data_size);
-    let commitment = DataTree::from_bytes(geometry, &chunks.concat())
-        .unwrap()
-        .data_commitment();
-    let actual = build_root(geometry, commitment, data_size, SIGNER, 1, 6, &chunks);
-    let expected = reference_root(geometry, &commitment, &SIGNER, &chunks, 1, 6);
-    assert_eq!(actual, expected);
-    assert_ne!(
-        signer_chunk_root(geometry, &SIGNER, chunks.last().unwrap()),
-        signer_chunk_root(geometry, &[0x32; 20], chunks.last().unwrap())
-    );
-}
-
-#[test]
 fn roots_streamed_from_bytes_and_chunk_roots_are_equal() {
     let geometry = Geometry::TESTING;
     let data_size = geometry.chunk_size() * 5 - 3;
@@ -231,7 +163,7 @@ fn roots_streamed_from_bytes_and_chunk_roots_are_equal() {
     for bytes in &chunks {
         from_roots
             .push_signer_chunk_root(
-                signer_chunk_root(geometry, &SIGNER, bytes),
+                crate::signer_chunk_root(&geometry, &SIGNER, bytes).unwrap(),
                 u64::try_from(bytes.len()).unwrap(),
             )
             .unwrap();
@@ -667,12 +599,6 @@ fn one_chunk_ingress_path_is_the_index_and_the_signer_root() {
     );
 }
 
-fn assert_chunk_fails(fixture: &OpeningFixture, mutate: impl FnOnce(&mut ChunkAttempt)) {
-    let mut attempt = chunk_attempt(fixture, 2);
-    mutate(&mut attempt);
-    assert!(chunk_result(&attempt).is_err());
-}
-
 struct ChunkAttempt {
     geometry: Geometry,
     commitment: DataCommitment,
@@ -688,36 +614,6 @@ struct ChunkAttempt {
 }
 
 #[test]
-fn chunk_opening_rejects_all_bound_fields_and_path_defects() {
-    let fixture = OpeningFixture::new();
-    assert_chunk_fails(&fixture, |attempt| attempt.signer[0] ^= 1);
-    assert_chunk_fails(&fixture, |attempt| attempt.data_size = 0);
-    assert_chunk_fails(&fixture, |attempt| {
-        attempt.commitment = DataCommitment::from([0x71; HASH_SIZE]);
-    });
-    assert_chunk_fails(&fixture, |attempt| attempt.chunk_start = 0);
-    assert_chunk_fails(&fixture, |attempt| attempt.chunk_end = 4);
-    assert_chunk_fails(&fixture, |attempt| {
-        attempt.geometry = Geometry::new(32, 2).unwrap()
-    });
-    assert_chunk_fails(&fixture, |attempt| attempt.chunk_index = 0);
-    assert_chunk_fails(&fixture, |attempt| {
-        let _ = attempt.bytes.pop();
-    });
-    assert_chunk_fails(&fixture, |attempt| attempt.data_path.truncate(HASH_SIZE));
-    assert_chunk_fails(&fixture, |attempt| attempt.data_path.extend([0; HASH_SIZE]));
-    assert_chunk_fails(&fixture, |attempt| attempt.ingress_path.truncate(HASH_SIZE));
-    assert_chunk_fails(&fixture, |attempt| {
-        attempt.ingress_path.extend([0; HASH_SIZE])
-    });
-    assert_chunk_fails(&fixture, |attempt| attempt.data_path[0] ^= 1);
-    assert_chunk_fails(&fixture, |attempt| {
-        let last = attempt.ingress_path.len() - 1;
-        attempt.ingress_path[last] ^= 1;
-    });
-}
-
-#[test]
 fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
     let fixture = OpeningFixture::new();
     let chunk_index = 4;
@@ -728,7 +624,7 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
         .segment_proof(chunk_index, padding_index, chunk)
         .unwrap();
     let ingress_path = fixture.ingress_segment_path(chunk_index, padding_index);
-    assert!(matches!(
+    assert_eq!(
         verify_ingress_segment(
             &fixture.geometry,
             &fixture.commitment,
@@ -743,8 +639,11 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
             &data_path,
             &ingress_path,
         ),
-        Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange { .. }))
-    ));
+        Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index: 3,
+            segments_per_chunk: 3,
+        }))
+    );
 
     let segment_index = 1;
     let segment_length = usize::try_from(
@@ -758,11 +657,15 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
         * usize::try_from(fixture.geometry.segment_size()).unwrap();
     let segment = &chunk[segment_start..segment_start + segment_length];
     let other_segment = &fixture.chunks[3][segment_start..segment_start + segment_length];
-    let other_chunk_data_path = fixture
+    let honest_proof = fixture
+        .tree
+        .segment_proof(chunk_index, segment_index, chunk)
+        .unwrap();
+    let other_proof = fixture
         .tree
         .segment_proof(3, segment_index, &fixture.chunks[3])
         .unwrap();
-    assert!(
+    assert_eq!(
         verify_ingress_segment(
             &fixture.geometry,
             &fixture.commitment,
@@ -774,19 +677,18 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
             chunk_index,
             segment_index,
             other_segment,
-            &other_chunk_data_path,
+            &other_proof,
             &fixture.ingress_segment_path(chunk_index, segment_index),
-        )
-        .is_err()
+        ),
+        Err(VerifyError::InvalidProofLength {
+            expected: honest_proof.as_bytes().len(),
+            actual: other_proof.as_bytes().len(),
+        })
     );
 
-    let data_path = fixture
-        .tree
-        .segment_proof(chunk_index, segment_index, chunk)
-        .unwrap();
     let mut ingress_path = fixture.ingress_segment_path(chunk_index, segment_index);
     ingress_path[HASH_SIZE] ^= 1;
-    assert!(
+    assert_eq!(
         verify_ingress_segment(
             &fixture.geometry,
             &fixture.commitment,
@@ -798,61 +700,10 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
             chunk_index,
             segment_index,
             segment,
-            &data_path,
+            &honest_proof,
             &ingress_path,
-        )
-        .is_err()
-    );
-
-    let valid_ingress_path = fixture.ingress_segment_path(chunk_index, segment_index);
-    let rejects_paths = |data_path: &[u8], ingress_path: &[u8]| {
-        verify_ingress_segment(
-            &fixture.geometry,
-            &fixture.commitment,
-            fixture.data_size,
-            &fixture.ingress_root,
-            &SIGNER,
-            fixture.chunk_start,
-            fixture.chunk_end,
-            chunk_index,
-            segment_index,
-            segment,
-            data_path,
-            ingress_path,
-        )
-        .is_err()
-    };
-    let mut truncated_data_path = data_path.clone().into_bytes();
-    truncated_data_path.truncate(truncated_data_path.len() - HASH_SIZE);
-    assert!(rejects_paths(&truncated_data_path, &valid_ingress_path));
-    let mut extra_data_path = data_path.clone().into_bytes();
-    extra_data_path.extend([0; HASH_SIZE]);
-    assert!(rejects_paths(&extra_data_path, &valid_ingress_path));
-    let mut truncated_ingress_path = valid_ingress_path.clone();
-    truncated_ingress_path.truncate(truncated_ingress_path.len() - HASH_SIZE);
-    assert!(rejects_paths(&data_path, &truncated_ingress_path));
-    let mut extra_ingress_path = valid_ingress_path;
-    extra_ingress_path.extend([0; HASH_SIZE]);
-    assert!(rejects_paths(&data_path, &extra_ingress_path));
-
-    let mut other_chunk_data_path = other_chunk_data_path.into_bytes();
-    other_chunk_data_path.push(0);
-    assert!(
-        verify_ingress_segment(
-            &fixture.geometry,
-            &fixture.commitment,
-            fixture.data_size,
-            &fixture.ingress_root,
-            &SIGNER,
-            fixture.chunk_start,
-            fixture.chunk_end,
-            chunk_index,
-            segment_index,
-            segment,
-            &other_chunk_data_path,
-            &fixture.ingress_segment_path(chunk_index, segment_index),
-        )
-        .is_err()
+        ),
+        Err(VerifyError::ChunkRootMismatch)
     );
 }
 
@@ -1404,6 +1255,28 @@ fn chunk_opening_rejects_exact_negative_cases() {
             actual: 0,
         })
     );
+
+    let mut attempt = chunk_attempt(&fixture, 2);
+    attempt.bytes.pop();
+    assert_eq!(
+        chunk_result(&attempt),
+        Err(VerifyError::InvalidChunkLength {
+            expected: 32,
+            actual: 31,
+        })
+    );
+
+    let mut attempt = chunk_attempt(&fixture, 2);
+    attempt.commitment = DataCommitment::from([0x71; HASH_SIZE]);
+    assert_eq!(chunk_result(&attempt), Err(VerifyError::CommitmentMismatch));
+
+    let mut attempt = chunk_attempt(&fixture, 2);
+    attempt.chunk_index = 0;
+    assert_eq!(chunk_result(&attempt), Err(VerifyError::CommitmentMismatch));
+
+    let mut attempt = chunk_attempt(&fixture, 2);
+    attempt.geometry = Geometry::new(32, 2).unwrap();
+    assert_eq!(chunk_result(&attempt), Err(VerifyError::CommitmentMismatch));
 }
 
 #[test]

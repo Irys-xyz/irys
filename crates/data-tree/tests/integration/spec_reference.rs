@@ -13,8 +13,12 @@ mod reference;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
 
+use super::vectors_schema::{
+    Check, ChunkProofCase, GeometryJson, IngressCase, MultiSegmentCase, Mutation, NegativeCase,
+    NotedLeafVector, NotedTreeCase, PrimitiveCase, RootCase, SegmentProofCase,
+    SegmentRangeMutation, SegmentRangeNegativeCase, SegmentRangeProofCase, VectorFile,
+};
 use reference::{Geometry, Hash, Rejection};
 use serde::Deserialize;
 
@@ -22,23 +26,6 @@ use serde::Deserialize;
 const MOD251_MODULUS: u64 = 251;
 const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
-
-/// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 13] = [
-    "chunk_proofs.json",
-    "ingress-independent.json",
-    "ingress-proof-signature.json",
-    "ingress.json",
-    "multi_segment.json",
-    "negative.json",
-    "noted_tree.json",
-    "primitives.json",
-    "roots_mainnet.json",
-    "roots_testing.json",
-    "segment_proofs.json",
-    "segment_range_negative.json",
-    "segment_range_proofs.json",
-];
 
 /// Bytes of `pattern` from byte offset `start`, `length` bytes (spec §10).
 fn pattern_bytes(pattern: &str, start: u64, length: usize) -> Vec<u8> {
@@ -76,246 +63,19 @@ fn sha256_matches_fips_known_answers() {
 // B. The reference against the committed vector files
 // ---------------------------------------------------------------------------
 
-fn vector_directory() -> PathBuf {
-    Path::new(
-        &std::env::var_os("CARGO_MANIFEST_DIR")
-            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest"),
-    )
-    .join("vectors")
-}
-
 fn read_vector_file<T: for<'de> Deserialize<'de>>(file_name: &str) -> VectorFile<T> {
-    let path = vector_directory().join(file_name);
-    let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {file_name}: {err}"));
-    serde_json::from_str(&text).unwrap_or_else(|err| panic!("parse {file_name}: {err}"))
+    super::vectors_schema::read_json(file_name)
 }
 
-#[derive(Deserialize)]
-struct VectorFile<T> {
-    #[serde(default)]
-    geometry: Option<GeometryJson>,
-    cases: Vec<T>,
+trait ToReferenceGeometry {
+    fn to_reference(self) -> Geometry;
 }
 
-#[derive(Deserialize, Clone, Copy)]
-struct GeometryJson {
-    chunk_size: u64,
-    segments_per_chunk: u32,
-}
-
-#[derive(Deserialize)]
-struct NotedLeafVector {
-    value: String,
-    size: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum NotedTreeCase {
-    Positive {
-        name: String,
-        leaves: Vec<NotedLeafVector>,
-        root: String,
-        proofs: Vec<NotedProofVector>,
-    },
-    Negative {
-        name: String,
-        leaves: Vec<NotedLeafVector>,
-        root: String,
-        leaf_index: usize,
-        leaf_count: usize,
-        proof: String,
-        expected_error: String,
-    },
-}
-
-#[derive(Deserialize)]
-struct NotedProofVector {
-    leaf_index: usize,
-    value: String,
-    start: u64,
-    end: u64,
-    proof: String,
-}
-
-impl GeometryJson {
+impl ToReferenceGeometry for GeometryJson {
     fn to_reference(self) -> Geometry {
         Geometry::new(self.chunk_size, self.segments_per_chunk)
             .unwrap_or_else(|err| panic!("vector geometry: {err}"))
     }
-}
-
-#[derive(Deserialize)]
-struct LeafInput {
-    pattern: String,
-    data_size: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum PrimitiveCase {
-    Leaf {
-        pattern: String,
-        data_size: u64,
-        hash: String,
-    },
-    Node {
-        left: LeafInput,
-        right: LeafInput,
-        hash: String,
-    },
-    DataCommitment {
-        data_root: String,
-        data_size: u64,
-        geometry: GeometryJson,
-        hash: String,
-    },
-    Empty {
-        empty_height: u32,
-        hash: String,
-    },
-    ChunkKey {
-        pattern: String,
-        data_size: u64,
-        geometry: GeometryJson,
-        chunk_index: u32,
-        commitment: String,
-        hash: String,
-    },
-    ChunkLeaf {
-        chunk_index: u32,
-        chunk_root: String,
-        hash: String,
-    },
-}
-
-#[derive(Deserialize)]
-struct RootCase {
-    pattern: String,
-    data_size: u64,
-    chunk_count: u32,
-    chunk_roots: Vec<String>,
-    chunk_leaves: Vec<String>,
-    data_root: String,
-    data_commitment: String,
-}
-
-#[derive(Deserialize)]
-struct IngressCase {
-    geometry: GeometryJson,
-    pattern: String,
-    data_size: u64,
-    signer: String,
-    chunk_start: u32,
-    chunk_end: u32,
-    data_commitment: String,
-    signer_chunk_roots: Vec<String>,
-    range_root: String,
-    ingress_root: String,
-}
-
-#[derive(Deserialize)]
-struct ChunkProofCase {
-    geometry: GeometryJson,
-    pattern: String,
-    data_size: u64,
-    chunk_index: u32,
-    chunk_count: u32,
-    depth: u32,
-    data_commitment: String,
-    proof: String,
-    size_proof: bool,
-}
-
-#[derive(Deserialize)]
-struct SegmentProofCase {
-    geometry: GeometryJson,
-    pattern: String,
-    data_size: u64,
-    chunk_index: u32,
-    segment_index: u32,
-    segment_length: u64,
-    chunk_count: u32,
-    data_commitment: String,
-    proof: String,
-    size_proof: bool,
-    /// Set when one empty leaf is replaced by a stand-in hash (spec §5).
-    #[serde(default)]
-    replaced_leaf: Option<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
-struct SegmentRangeProofCase {
-    pattern: String,
-    data_size: u64,
-    first_segment: u64,
-    segment_count: u64,
-    byte_length: u64,
-    data_commitment: String,
-    proof: String,
-}
-
-#[derive(Deserialize)]
-struct SegmentRangeNegativeCase {
-    name: String,
-    pattern: String,
-    data_size: u64,
-    first_segment: u64,
-    proof_first_segment: u64,
-    proof_segment_count: u64,
-    byte_segment_count: u64,
-    mutation: String,
-    #[serde(default)]
-    sibling_index: Option<u32>,
-    data_commitment: String,
-    proof: String,
-    expected_error: String,
-}
-
-#[derive(Deserialize)]
-struct MultiSegmentCase {
-    pattern: String,
-    data_size: u64,
-    data_commitment: String,
-    chunks: Vec<MultiSegmentChunk>,
-}
-
-#[derive(Deserialize)]
-struct MultiSegmentChunk {
-    chunk_index: u32,
-    chunk_proof: String,
-    segments: Vec<MultiSegmentSegment>,
-}
-
-#[derive(Deserialize)]
-struct MultiSegmentSegment {
-    segment_index: u32,
-    in_chunk_siblings: String,
-}
-
-#[derive(Deserialize)]
-struct NegativeCase {
-    name: String,
-    check: String,
-    #[serde(default)]
-    geometry: Option<GeometryJson>,
-    #[serde(default)]
-    pattern: Option<String>,
-    source_data_size: u64,
-    data_size: u64,
-    chunk_index: u32,
-    #[serde(default)]
-    segment_index: Option<u32>,
-    mutation: String,
-    #[serde(default)]
-    proof_chunk_index: Option<u32>,
-    #[serde(default)]
-    left: Option<String>,
-    #[serde(default)]
-    right: Option<String>,
-    commitment: String,
-    proof: String,
-    expected_error: String,
 }
 
 /// Chunk root of an upload made from a pattern, with one memo per distinct chunk.
@@ -497,23 +257,6 @@ fn rejection_of_name(name: &str) -> Rejection {
         "CommitmentMismatch" => Rejection::Commitment,
         _ => panic!("unknown expected error {name}"),
     }
-}
-
-#[test]
-fn vector_directory_holds_exactly_the_checked_files() {
-    let mut names: Vec<String> = fs::read_dir(vector_directory())
-        .expect("vectors directory")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .into_string()
-                .expect("utf-8 name")
-        })
-        .filter(|name| name.ends_with(".json"))
-        .collect();
-    names.sort();
-    assert_eq!(names, VECTOR_FILE_NAMES);
 }
 
 #[test]
@@ -778,7 +521,7 @@ struct IngressProofSignatureCase {
 
 #[test]
 fn reference_matches_ingress_proof_signature_vectors() {
-    let path = vector_directory().join("ingress-proof-signature.json");
+    let path = super::vectors_schema::vector_dir().join("ingress-proof-signature.json");
     let text = fs::read_to_string(&path).expect("read ingress-proof-signature.json");
     let cases: Vec<IngressProofSignatureCase> =
         serde_json::from_str(&text).expect("parse ingress-proof-signature.json");
@@ -1031,8 +774,8 @@ fn reference_rejects_segment_range_negative_vectors() {
         );
         let mut proof =
             upload.segment_range_proof(case.proof_first_segment, case.proof_segment_count);
-        match case.mutation.as_str() {
-            "flip_boundary_bit0" => {
+        match case.mutation {
+            SegmentRangeMutation::FlipBoundaryBit0 => {
                 let sibling_index = usize::try_from(case.sibling_index.expect("sibling index"))
                     .expect("sibling index fits");
                 // Three in-chunk siblings, two chunk root items, two chunk-level siblings.
@@ -1044,17 +787,22 @@ fn reference_rejects_segment_range_negative_vectors() {
                 proof[offset] ^= 1;
             }
             // The first chunk root item follows three in-chunk siblings.
-            "flip_first_chunk_index_bit0" => proof[3 * reference::HASH_SIZE + 3] ^= 1,
-            "flip_first_chunk_root_bit0" => proof[3 * reference::HASH_SIZE + 4] ^= 1,
-            "append_one_zero_hash" => {
+            SegmentRangeMutation::FlipFirstChunkIndexBit0 => {
+                proof[3 * reference::HASH_SIZE + 3] ^= 1
+            }
+            SegmentRangeMutation::FlipFirstChunkRootBit0 => {
+                proof[3 * reference::HASH_SIZE + 4] ^= 1
+            }
+            SegmentRangeMutation::AppendOneZeroHash => {
                 proof.extend_from_slice(&[0_u8; reference::HASH_SIZE]);
             }
-            "drop_one_boundary_hash" => {
+            SegmentRangeMutation::DropOneBoundaryHash => {
                 assert!(proof.len() >= 2 * reference::HASH_SIZE);
                 proof.drain(..reference::HASH_SIZE);
             }
-            "wrong_first_segment" | "bytes_one_segment_longer" | "bytes_one_segment_shorter" => {}
-            mutation => panic!("unknown range mutation {mutation}"),
+            SegmentRangeMutation::WrongFirstSegment
+            | SegmentRangeMutation::BytesOneSegmentLonger
+            | SegmentRangeMutation::BytesOneSegmentShorter => {}
         }
         assert_eq!(hex_of(&proof), case.proof, "{}", case.name);
         let byte_start = case.proof_first_segment * upload.geometry.segment_size();
@@ -1134,18 +882,18 @@ fn reference_matches_multi_segment_vectors() {
 }
 
 /// Mutations whose commitment in the file is the honest commitment of the source upload.
-fn commitment_is_honest(mutation: &str) -> bool {
+fn commitment_is_honest(mutation: Mutation) -> bool {
     !matches!(
         mutation,
-        "segment_equals_left_and_right"
-            | "pinned_sibling_not_empty"
-            | "bad_empty_leaf"
-            | "index_out_of_range"
-            | "data_size_zero"
-            | "chunk_proof_at_moved_index"
-            | "rightmost_proof_of_claimed_size"
-            | "commitment_over_chunk_root"
-            | "padding_slot_as_rightmost_segment"
+        Mutation::SegmentEqualsLeftAndRight
+            | Mutation::PinnedSiblingNotEmpty
+            | Mutation::BadEmptyLeaf
+            | Mutation::IndexOutOfRange
+            | Mutation::DataSizeZero
+            | Mutation::ChunkProofAtMovedIndex
+            | Mutation::RightmostProofOfClaimedSize
+            | Mutation::CommitmentOverChunkRoot
+            | Mutation::PaddingSlotAsRightmostSegment
     )
 }
 
@@ -1159,8 +907,8 @@ fn claimed_inputs(
 ) -> Option<Vec<u8>> {
     let name = case.name.as_str();
     let pattern = case.pattern.as_deref().unwrap_or(MOD251);
-    let (bytes, proof, commitment) = match case.mutation.as_str() {
-        "chunk_proof_at_moved_index" => {
+    let (bytes, proof, commitment) = match case.mutation {
+        Mutation::ChunkProofAtMovedIndex => {
             // The honest bytes, root and siblings of another chunk, with the claimed index.
             let source = uploads.get(geometry, pattern, case.source_data_size);
             let proof_chunk_index = case.proof_chunk_index.expect("proof chunk index");
@@ -1170,7 +918,7 @@ fn claimed_inputs(
                 reference::data_commitment(&source.geometry, &source.data_root(), case.data_size);
             (source.chunk_bytes(proof_chunk_index), proof, commitment)
         }
-        "rightmost_proof_of_claimed_size" => {
+        Mutation::RightmostProofOfClaimedSize => {
             // The claimed upload's own rightmost proof against the source root.
             let source_root = uploads
                 .get(geometry, pattern, case.source_data_size)
@@ -1199,7 +947,7 @@ fn claimed_inputs(
                 reference::data_commitment(&claimed.geometry, &source_root, case.data_size);
             (bytes, proof, commitment)
         }
-        "commitment_over_chunk_root" => {
+        Mutation::CommitmentOverChunkRoot => {
             // A commitment whose root is the chunk root, not the chunk leaf.
             let source = uploads.get(geometry, pattern, case.source_data_size);
             assert_eq!(source.chunk_count(), 1, "{name}: one chunk");
@@ -1211,7 +959,7 @@ fn claimed_inputs(
             );
             (bytes, source.chunk_proof(case.chunk_index), commitment)
         }
-        "padding_slot_as_rightmost_segment" => {
+        Mutation::PaddingSlotAsRightmostSegment => {
             // The source siblings of a padding slot, the claimed upload's bytes there.
             let segment_index = case.segment_index.expect("segment index");
             let source = uploads.get(geometry, pattern, case.source_data_size);
@@ -1226,6 +974,49 @@ fn claimed_inputs(
             );
             (
                 claimed.segment_bytes(case.chunk_index, segment_index),
+                proof,
+                commitment,
+            )
+        }
+        Mutation::PinnedSiblingNotEmpty => {
+            // The honest sibling is replaced by the stand-in, then the chunk root
+            // is the root of the climb with no empty pin (spec §5).
+            let level = case.sibling_index.expect("pinned level");
+            let segment_index = case.segment_index.expect("segment index");
+            let source = uploads.get(geometry, pattern, case.source_data_size);
+            let segment = source.segment_bytes(case.chunk_index, segment_index);
+            let mut proof = source.segment_proof(case.chunk_index, segment_index);
+            let offset = reference::SEGMENT_INDEX_LEN
+                + usize::try_from(level).expect("level fits") * reference::HASH_SIZE;
+            proof[offset..offset + reference::HASH_SIZE]
+                .copy_from_slice(&reference::stand_in_hash());
+            let (commitment, proof) = reference::proof_opened_without_empty_pin(
+                &source.geometry,
+                case.data_size,
+                case.chunk_index,
+                segment_index,
+                &segment,
+                &proof,
+            );
+            (segment, proof, commitment)
+        }
+        Mutation::BadEmptyLeaf => {
+            // Leaf `segments_per_chunk - 1` is the stand-in. The bytes stay honest.
+            let segment_index = case.segment_index.expect("segment index");
+            let source = uploads.get(geometry, pattern, case.data_size);
+            let data = pattern_bytes(
+                pattern,
+                0,
+                usize::try_from(case.data_size).expect("data size fits"),
+            );
+            let (commitment, proof) = reference::bad_empty_leaf_opening(
+                &source.geometry,
+                case.data_size,
+                segment_index,
+                &data,
+            );
+            (
+                source.segment_bytes(case.chunk_index, segment_index),
                 proof,
                 commitment,
             )
@@ -1249,24 +1040,32 @@ fn reference_matches_negative_vectors() {
         let expected = Err(rejection_of_name(&case.expected_error));
         let commitment = hash_of(&case.commitment);
         let proof = hex::decode(&case.proof).expect("hex");
-        let is_segment_check = case.check == "verify_segment";
+        let is_segment_check = case.check == Check::VerifySegment;
         let segment_index = case.segment_index.unwrap_or(0);
 
         // Range cases hand the verifier bytes that cannot matter: the range
         // check runs first (spec §5). The two-digest case carries its own bytes.
         let mut bytes = Vec::new();
-        if case.mutation == "segment_equals_left_and_right" {
-            bytes.extend_from_slice(&hash_of(case.left.as_deref().expect("left")));
-            bytes.extend_from_slice(&hash_of(case.right.as_deref().expect("right")));
+        if case.mutation == Mutation::SegmentEqualsLeftAndRight {
+            let left = hash_of(case.left.as_deref().expect("left"));
+            let right = hash_of(case.right.as_deref().expect("right"));
+            bytes.extend_from_slice(&left);
+            bytes.extend_from_slice(&right);
+            // spec §3: the segment is a leaf. It is not the node of the two digests.
+            assert_ne!(
+                reference::leaf(&bytes),
+                reference::node(&left, &right),
+                "{name}"
+            );
         } else if let Some(claimed_bytes) = claimed_inputs(&mut uploads, geometry_json, case) {
             bytes = claimed_bytes;
         } else if !matches!(
-            case.mutation.as_str(),
-            "index_out_of_range" | "data_size_zero"
+            case.mutation,
+            Mutation::IndexOutOfRange | Mutation::DataSizeZero
         ) {
             let pattern = case.pattern.as_deref().expect("pattern");
             let upload = uploads.get(geometry_json, pattern, case.source_data_size);
-            if commitment_is_honest(&case.mutation) {
+            if commitment_is_honest(case.mutation) {
                 assert_eq!(hex_of(&upload.commitment()), case.commitment, "{name}");
             }
             bytes = if is_segment_check {
@@ -1274,25 +1073,27 @@ fn reference_matches_negative_vectors() {
             } else {
                 upload.chunk_bytes(case.chunk_index)
             };
-            match case.mutation.as_str() {
-                "drop_last_chunk_byte" => {
+            match case.mutation {
+                Mutation::DropLastChunkByte => {
                     bytes.pop();
                 }
-                "append_zero_chunk_byte" => bytes.push(0),
-                "zero_pad_segment" => {
+                Mutation::AppendZeroChunkByte => bytes.push(0),
+                Mutation::ZeroPadSegment => {
                     bytes.resize(usize::try_from(geometry.segment_size()).unwrap(), 0);
                 }
                 _ => {}
             }
             // Where the file proof is an honest proof, the reference builds the same bytes.
-            let honest_proof = match case.mutation.as_str() {
-                "honest_chunk" | "drop_last_chunk_byte" | "append_zero_chunk_byte" => {
-                    Some(upload.chunk_proof(case.chunk_index))
-                }
-                "proof_from_other_chunk" => {
+            let honest_proof = match case.mutation {
+                Mutation::HonestChunk
+                | Mutation::DropLastChunkByte
+                | Mutation::AppendZeroChunkByte => Some(upload.chunk_proof(case.chunk_index)),
+                Mutation::ProofFromOtherChunk => {
                     Some(upload.chunk_proof(case.proof_chunk_index.expect("proof chunk index")))
                 }
-                "zero_pad_segment" => Some(upload.segment_proof(case.chunk_index, segment_index)),
+                Mutation::ZeroPadSegment => {
+                    Some(upload.segment_proof(case.chunk_index, segment_index))
+                }
                 _ => None,
             };
             if let Some(honest_proof) = honest_proof {
@@ -1332,9 +1133,11 @@ mod differential {
     use super::pattern_bytes;
     use super::{BTreeSet, Geometry, Hash, MOD251, Rejection, reference};
     use irys_data_tree::{
-        DataCommitment, DataTree, Geometry as CrateGeometry, MAX_SUBTREE_HEIGHT, NotedTree,
-        SubtreeHeight, TxRootDomain, TxRootEntry, VerifyError, depth, empty,
+        DataCommitment, DataTree, Geometry as CrateGeometry, IngressTreeBuilder,
+        MAX_SUBTREE_HEIGHT, NotedTree, SubtreeHeight, TxRootDomain, TxRootEntry, VerifyError,
+        depth, empty,
     };
+    use rstest::rstest;
 
     #[test]
     fn reference_matches_tx_root_domain_entries() {
@@ -2167,98 +1970,181 @@ mod differential {
         sizes
     }
 
-    #[test]
-    fn reference_matches_crate_at_testing_geometry() {
-        run(&Plan {
-            chunk_size: TESTING_CHUNK_SIZE,
-            segments_per_chunk: TESTING_SEGMENTS_PER_CHUNK,
-            sizes: all_sizes(TESTING_CHUNK_SIZE, SMALL_GEOMETRY_CHUNK_LIMIT),
-            mutated_sizes: dense_then_boundary_sizes(TESTING_CHUNK_SIZE, 1),
-            every_segment: true,
-        });
+    #[derive(Clone, Copy)]
+    enum DifferentialGeometry {
+        Testing,
+        OneSegment,
+        TwoSegments,
+        EightSegments,
+        MaxSegments,
+        Mainnet,
     }
 
-    #[test]
-    fn reference_matches_crate_at_one_segment_per_chunk() {
-        let (chunk_size, segments_per_chunk) = (8, 1);
-        run(&Plan {
-            chunk_size,
-            segments_per_chunk,
-            sizes: all_sizes(chunk_size, SMALL_GEOMETRY_CHUNK_LIMIT),
-            mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
-            every_segment: true,
-        });
+    fn differential_plan(geometry: DifferentialGeometry) -> Plan {
+        match geometry {
+            DifferentialGeometry::Testing => Plan {
+                chunk_size: TESTING_CHUNK_SIZE,
+                segments_per_chunk: TESTING_SEGMENTS_PER_CHUNK,
+                sizes: all_sizes(TESTING_CHUNK_SIZE, SMALL_GEOMETRY_CHUNK_LIMIT),
+                mutated_sizes: dense_then_boundary_sizes(TESTING_CHUNK_SIZE, 1),
+                every_segment: true,
+            },
+            DifferentialGeometry::OneSegment => {
+                let (chunk_size, segments_per_chunk) = (8, 1);
+                Plan {
+                    chunk_size,
+                    segments_per_chunk,
+                    sizes: all_sizes(chunk_size, SMALL_GEOMETRY_CHUNK_LIMIT),
+                    mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
+                    every_segment: true,
+                }
+            }
+            DifferentialGeometry::TwoSegments => {
+                let (chunk_size, segments_per_chunk) = (64, 2);
+                Plan {
+                    chunk_size,
+                    segments_per_chunk,
+                    sizes: dense_then_boundary_sizes(chunk_size, DENSE_CHUNK_LIMIT)
+                        .into_iter()
+                        .collect(),
+                    mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
+                    every_segment: true,
+                }
+            }
+            DifferentialGeometry::EightSegments => {
+                // A chunk size that is not a power of two: 8 segments of 3 bytes.
+                let (chunk_size, segments_per_chunk) = (24, 8);
+                Plan {
+                    chunk_size,
+                    segments_per_chunk,
+                    sizes: dense_then_boundary_sizes(chunk_size, DENSE_CHUNK_LIMIT)
+                        .into_iter()
+                        .collect(),
+                    mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
+                    every_segment: true,
+                }
+            }
+            DifferentialGeometry::MaxSegments => {
+                // 256 segments of 1 byte. Segment edges near both ends and the middle of the
+                // first two chunks, and every chunk boundary up to 12 chunks.
+                let (chunk_size, segments_per_chunk) = (256, 256);
+                let mut sizes = chunk_boundary_sizes(chunk_size, MAX_SEGMENT_GEOMETRY_CHUNK_LIMIT);
+                sizes.extend(segment_edge_sizes(
+                    chunk_size,
+                    segments_per_chunk,
+                    &[1, 2, 127, 128, 129, 254, 255],
+                ));
+                Plan {
+                    chunk_size,
+                    segments_per_chunk,
+                    mutated_sizes: sizes.iter().copied().step_by(5).collect(),
+                    sizes: sizes.into_iter().collect(),
+                    every_segment: false,
+                }
+            }
+            DifferentialGeometry::Mainnet => {
+                // 1 byte; one segment; one full chunk; 3.5 chunks (spec §4); and 3 full
+                // chunks plus a short last chunk that holds one segment and one byte.
+                let sizes = vec![
+                    1,
+                    4_096,
+                    MAINNET_CHUNK_SIZE,
+                    917_504,
+                    3 * MAINNET_CHUNK_SIZE + 4_097,
+                ];
+                Plan {
+                    chunk_size: MAINNET_CHUNK_SIZE,
+                    segments_per_chunk: MAINNET_SEGMENTS_PER_CHUNK,
+                    mutated_sizes: sizes.iter().copied().collect(),
+                    sizes,
+                    every_segment: false,
+                }
+            }
+        }
     }
 
-    #[test]
-    fn reference_matches_crate_at_two_segments_per_chunk() {
-        let (chunk_size, segments_per_chunk) = (64, 2);
-        run(&Plan {
-            chunk_size,
-            segments_per_chunk,
-            sizes: dense_then_boundary_sizes(chunk_size, DENSE_CHUNK_LIMIT)
-                .into_iter()
-                .collect(),
-            mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
-            every_segment: true,
-        });
+    #[rstest]
+    #[case::testing(DifferentialGeometry::Testing)]
+    #[case::one_segment(DifferentialGeometry::OneSegment)]
+    #[case::two_segments(DifferentialGeometry::TwoSegments)]
+    #[case::eight_segments(DifferentialGeometry::EightSegments)]
+    #[case::max_segments(DifferentialGeometry::MaxSegments)]
+    #[case::mainnet(DifferentialGeometry::Mainnet)]
+    fn reference_matches_crate(#[case] geometry: DifferentialGeometry) {
+        let plan = differential_plan(geometry);
+        run(&plan);
+        if matches!(geometry, DifferentialGeometry::Mainnet) {
+            let pair = Pair::new(plan.chunk_size, plan.segments_per_chunk);
+            assert_eq!(pair.crate_geometry, CrateGeometry::MAINNET);
+        }
     }
 
+    /// Full uploads of the chunk counts the old unit fold covered, plus one
+    /// partial range that includes a short last chunk.
     #[test]
-    fn reference_matches_crate_at_eight_segments_per_chunk() {
-        // A chunk size that is not a power of two: 8 segments of 3 bytes.
-        let (chunk_size, segments_per_chunk) = (24, 8);
-        run(&Plan {
-            chunk_size,
-            segments_per_chunk,
-            sizes: dense_then_boundary_sizes(chunk_size, DENSE_CHUNK_LIMIT)
-                .into_iter()
-                .collect(),
-            mutated_sizes: dense_then_boundary_sizes(chunk_size, 1),
-            every_segment: true,
-        });
+    fn reference_matches_crate_on_ingress_shapes() {
+        let signer = [0x31_u8; 20];
+        for crate_geometry in [CrateGeometry::TESTING, CrateGeometry::MAINNET] {
+            for chunk_count in [1, 2, 3, 4, 5, 8, 9, 16, 17] {
+                let data_size = crate_geometry.chunk_size() * u64::from(chunk_count);
+                compare_ingress(crate_geometry, data_size, 0, chunk_count, &signer);
+            }
+        }
+        let testing = CrateGeometry::TESTING;
+        compare_ingress(testing, testing.chunk_size() * 6 - 13, 1, 6, &signer);
     }
 
-    #[test]
-    fn reference_matches_crate_at_the_maximum_segments_per_chunk() {
-        // 256 segments of 1 byte. Segment edges near both ends and the middle of the
-        // first two chunks, and every chunk boundary up to 40 chunks.
-        let (chunk_size, segments_per_chunk) = (256, 256);
-        let mut sizes = chunk_boundary_sizes(chunk_size, MAX_SEGMENT_GEOMETRY_CHUNK_LIMIT);
-        sizes.extend(segment_edge_sizes(
-            chunk_size,
-            segments_per_chunk,
-            &[1, 2, 127, 128, 129, 254, 255],
-        ));
-        run(&Plan {
-            chunk_size,
-            segments_per_chunk,
-            mutated_sizes: sizes.iter().copied().step_by(5).collect(),
-            sizes: sizes.into_iter().collect(),
-            every_segment: false,
-        });
-    }
-
-    #[test]
-    fn reference_matches_crate_at_mainnet_geometry() {
-        // 1 byte; one segment; one full chunk; 3.5 chunks (spec §4); and 3 full
-        // chunks plus a short last chunk that holds one segment and one byte.
-        let sizes = vec![
-            1,
-            4_096,
-            MAINNET_CHUNK_SIZE,
-            917_504,
-            3 * MAINNET_CHUNK_SIZE + 4_097,
-        ];
-        run(&Plan {
-            chunk_size: MAINNET_CHUNK_SIZE,
-            segments_per_chunk: MAINNET_SEGMENTS_PER_CHUNK,
-            mutated_sizes: sizes.iter().copied().collect(),
-            sizes,
-            every_segment: false,
-        });
-        let pair = Pair::new(MAINNET_CHUNK_SIZE, MAINNET_SEGMENTS_PER_CHUNK);
-        assert_eq!(pair.crate_geometry, CrateGeometry::MAINNET);
+    fn compare_ingress(
+        crate_geometry: CrateGeometry,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+        signer: &[u8; 20],
+    ) {
+        let data = pattern_bytes(
+            MOD251,
+            0,
+            usize::try_from(data_size).expect("data size fits"),
+        );
+        let reference_geometry = Geometry::new(
+            crate_geometry.chunk_size(),
+            crate_geometry.segments_per_chunk(),
+        )
+        .expect("geometry");
+        let tree = DataTree::from_bytes(crate_geometry, &data).expect("upload");
+        let mut builder = IngressTreeBuilder::new(
+            crate_geometry,
+            tree.data_commitment(),
+            data_size,
+            *signer,
+            chunk_start,
+            chunk_end,
+        )
+        .expect("range");
+        for chunk_index in chunk_start..chunk_end {
+            let start = usize::try_from(u64::from(chunk_index) * crate_geometry.chunk_size())
+                .expect("chunk start fits");
+            let length = usize::try_from(
+                crate_geometry
+                    .chunk_len(data_size, chunk_index)
+                    .expect("chunk in range"),
+            )
+            .expect("chunk length fits");
+            builder
+                .push_chunk(&data[start..start + length])
+                .expect("chunk");
+        }
+        let crate_root = builder.finish().expect("ingress root");
+        let reference_root = reference::ingress_root(
+            &reference_geometry,
+            tree.data_commitment().as_bytes(),
+            data_size,
+            signer,
+            chunk_start,
+            chunk_end,
+            &data,
+        );
+        assert_eq!(crate_root.as_bytes(), &reference_root);
     }
 
     #[test]

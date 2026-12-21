@@ -760,6 +760,154 @@ pub(crate) fn segment_proof(
     proof
 }
 
+/// Stand-in digest: 32 bytes of `0xAB` (spec §5).
+const STAND_IN_BYTE: u8 = 0xAB;
+
+pub(crate) fn stand_in_hash() -> Hash {
+    [STAND_IN_BYTE; HASH_SIZE]
+}
+
+/// `start = ((j >> ℓ) ^ 1) << ℓ` (spec §5).
+fn stand_in_sibling_start(segment_index: u32, level: u32) -> u32 {
+    ((segment_index >> level) ^ 1) << level
+}
+
+/// Segment proof climbed with no empty-sibling pin (spec §5).
+///
+/// Writes the climbed in-chunk root into the chunk-root item. The commitment
+/// is the data commitment of the climbed chunk-level root.
+pub(crate) fn proof_opened_without_empty_pin(
+    geometry: &Geometry,
+    data_size: u64,
+    chunk_index: u32,
+    segment_index: u32,
+    segment: &[u8],
+    proof: &[u8],
+) -> (Hash, Vec<u8>) {
+    let chunk_count = geometry.chunk_count(data_size);
+    let item = SEGMENT_INDEX_LEN
+        + usize::try_from(geometry.subtree_height()).expect("height fits") * HASH_SIZE;
+    let mut root = leaf(segment);
+    let mut walked = segment_index;
+    for sibling in proof[SEGMENT_INDEX_LEN..item].chunks_exact(HASH_SIZE) {
+        let sibling = Hash::try_from(sibling).expect("one hash");
+        root = if walked & 1 == 0 {
+            node(&root, &sibling)
+        } else {
+            node(&sibling, &root)
+        };
+        walked >>= 1;
+    }
+    let climbed = climb_without_pin(
+        chunk_leaf(chunk_index, &root),
+        chunk_index,
+        chunk_count,
+        &proof[item + CHUNK_ROOT_ITEM_SIZE..],
+    );
+    let mut opened = proof.to_vec();
+    opened[item + 4..item + CHUNK_ROOT_ITEM_SIZE].copy_from_slice(&root);
+    (data_commitment(geometry, &climbed, data_size), opened)
+}
+
+/// `climb` with no empty-sibling pin (spec §5).
+fn climb_without_pin(mut root: Hash, chunk_index: u32, chunk_count: u32, siblings: &[u8]) -> Hash {
+    let mut node_index = chunk_index;
+    let mut last_index = chunk_count - 1;
+    for sibling in siblings.chunks_exact(HASH_SIZE) {
+        assert_ne!(last_index, 0, "the chunk-level sibling count is depth");
+        let sibling = Hash::try_from(sibling).expect("one hash");
+        if node_index & 1 == 1 || node_index == last_index {
+            root = node(&sibling, &root);
+            while node_index & 1 == 0 && node_index != 0 {
+                node_index >>= 1;
+                last_index >>= 1;
+            }
+        } else {
+            root = node(&root, &sibling);
+        }
+        node_index >>= 1;
+        last_index >>= 1;
+    }
+    assert_eq!(last_index, 0, "the chunk-level sibling count is depth");
+    root
+}
+
+/// Spec §4 subtree. Leaf `stand_in_leaf` is the stand-in hash instead of `empty(0)`.
+fn subtree_with_stand_in(
+    geometry: &Geometry,
+    data: &[u8],
+    chunk_length: u64,
+    start_leaf: u32,
+    subtree_height: u32,
+    stand_in_leaf: u32,
+) -> Hash {
+    let width = 1_u32 << subtree_height;
+    let end_leaf = start_leaf.checked_add(width).expect("subtree end fits");
+    let contains = stand_in_leaf >= start_leaf && stand_in_leaf < end_leaf;
+    let range_start = u64::from(start_leaf) * geometry.segment_size();
+    if !contains && range_start >= chunk_length {
+        return empty(subtree_height);
+    }
+    if subtree_height == 0 {
+        if contains {
+            return stand_in_hash();
+        }
+        let end = (range_start + geometry.segment_size()).min(chunk_length);
+        let start = usize::try_from(range_start).expect("range start fits");
+        let end = usize::try_from(end).expect("range end fits");
+        return leaf(&data[start..end]);
+    }
+    let left_width = width / 2;
+    let left = subtree_with_stand_in(
+        geometry,
+        data,
+        chunk_length,
+        start_leaf,
+        subtree_height - 1,
+        stand_in_leaf,
+    );
+    let right = subtree_with_stand_in(
+        geometry,
+        data,
+        chunk_length,
+        start_leaf + left_width,
+        subtree_height - 1,
+        stand_in_leaf,
+    );
+    node(&left, &right)
+}
+
+/// Mixed-leaf opening: leaf `segments_per_chunk - 1` is the stand-in (spec §5).
+pub(crate) fn bad_empty_leaf_opening(
+    geometry: &Geometry,
+    data_size: u64,
+    segment_index: u32,
+    data: &[u8],
+) -> (Hash, Vec<u8>) {
+    let chunk_length = geometry.chunk_len(data_size, 0);
+    let stand_in_leaf = geometry.segments_per_chunk - 1;
+    let bad_root = subtree_with_stand_in(
+        geometry,
+        data,
+        chunk_length,
+        0,
+        geometry.subtree_height(),
+        stand_in_leaf,
+    );
+    let commitment = data_commitment(geometry, &chunk_leaf(0, &bad_root), data_size);
+    let embedded = u16::try_from(segment_index).expect("segment index fits u16");
+    let mut proof = embedded.to_be_bytes().to_vec();
+    for level in 0..geometry.subtree_height() {
+        let start = stand_in_sibling_start(segment_index, level);
+        let sibling =
+            subtree_with_stand_in(geometry, data, chunk_length, start, level, stand_in_leaf);
+        proof.extend_from_slice(&sibling);
+    }
+    proof.extend_from_slice(&0_u32.to_be_bytes());
+    proof.extend_from_slice(&bad_root);
+    (commitment, proof)
+}
+
 /// Segment range proof: in-chunk boundary hashes, `be32(k) ‖ R_k` for each
 /// covered chunk, then the chunk-level boundary hashes (spec §5).
 pub(crate) fn segment_range_proof(

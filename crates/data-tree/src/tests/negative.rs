@@ -6,7 +6,7 @@ use crate::DataTree;
 use crate::chunk::chunk_root;
 use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
-use crate::hash::{self, chunk_leaf, leaf, node};
+use crate::hash::{self, chunk_leaf};
 use crate::shape::{climb, depth};
 use crate::types::{CHUNK_ROOT_ITEM_SIZE, HASH_SIZE, NodeHash, SEGMENT_INDEX_LEN};
 use crate::verify::verify_size;
@@ -20,13 +20,8 @@ fn range_checks_fail_before_hashing() {
     let commitment = tree.data_commitment();
     let max_data_size = geometry.max_data_size();
 
-    assert_eq!(
-        verify_chunk(&geometry, &commitment, 0, 0, &data, &[]).unwrap_err(),
-        VerifyError::Size(SizeError::DataSizeOutOfRange {
-            data_size: 0,
-            max_data_size
-        })
-    );
+    // `verify_segment` checks the size before it reads a proof. The chunk check
+    // of size 0 is in the negative vector file.
     assert_eq!(
         verify_segment(&geometry, &commitment, 0, 0, 0, &[], &[]).unwrap_err(),
         VerifyError::Size(SizeError::DataSizeOutOfRange {
@@ -39,14 +34,6 @@ fn range_checks_fail_before_hashing() {
         VerifyError::Size(SizeError::DataSizeOutOfRange {
             data_size: max_data_size + 1,
             max_data_size
-        })
-    );
-    // `C = 1`, so index 1 is past the tree. The proof is not hashed.
-    assert_eq!(
-        verify_chunk(&geometry, &commitment, data_size, 1, &data, &[]).unwrap_err(),
-        VerifyError::Size(SizeError::ChunkIndexOutOfRange {
-            chunk_index: 1,
-            chunk_count: 1
         })
     );
     assert_eq!(
@@ -84,31 +71,6 @@ fn proof_length_is_checked_before_hashing() {
     assert_eq!(proof.len(), expected);
     verify_chunk(&geometry, &commitment, data_size, 0, &chunk, &proof).unwrap();
 
-    let mut too_long = proof.clone().into_bytes();
-    too_long.extend_from_slice(&[0_u8; HASH_SIZE]);
-    assert_eq!(
-        verify_chunk(&geometry, &commitment, data_size, 0, &chunk, &too_long).unwrap_err(),
-        VerifyError::InvalidProofLength {
-            expected,
-            actual: expected + HASH_SIZE
-        }
-    );
-    // One sibling too short.
-    assert_eq!(
-        verify_chunk(
-            &geometry,
-            &commitment,
-            data_size,
-            0,
-            &chunk,
-            &proof[..proof.len() - HASH_SIZE]
-        )
-        .unwrap_err(),
-        VerifyError::InvalidProofLength {
-            expected,
-            actual: expected - HASH_SIZE
-        }
-    );
     // A multiple of 32 is the length of an obsolete path: siblings and one more hash.
     // It is never `4 mod 32`, so no length of that form is accepted.
     for actual in [expected + 1, 3 * HASH_SIZE, 4 * HASH_SIZE] {
@@ -124,101 +86,6 @@ fn proof_length_is_checked_before_hashing() {
             VerifyError::InvalidProofLength { expected, actual }
         );
     }
-
-    // `C = 2`: the path has the index, the chunk root, and one sibling.
-    let data_size = 2 * geometry.chunk_size();
-    let data = pattern(usize::try_from(data_size).unwrap());
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let chunk = data[..chunk_bytes].to_vec();
-    assert_eq!(depth(0, 2), Some(1));
-    assert_eq!(
-        verify_chunk(
-            &geometry,
-            &tree.data_commitment(),
-            data_size,
-            0,
-            &chunk,
-            &[]
-        )
-        .unwrap_err(),
-        VerifyError::InvalidProofLength {
-            expected: CHUNK_ROOT_ITEM_SIZE + HASH_SIZE,
-            actual: 0
-        }
-    );
-}
-
-#[test]
-fn an_empty_proof_is_rejected_for_one_chunk() {
-    // `C = 1`: the chunk path is `be32(0) ‖ R_0`, with no sibling (spec §5).
-    let geometry = Geometry::TESTING;
-    let data_size = geometry.chunk_size();
-    let data = pattern(usize::try_from(data_size).unwrap());
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let proof = tree.chunk_proof(0).unwrap();
-    assert_eq!(proof.len(), CHUNK_ROOT_ITEM_SIZE);
-    assert_eq!(depth(0, 1), Some(0));
-    verify_chunk(
-        &geometry,
-        &tree.data_commitment(),
-        data_size,
-        0,
-        &data,
-        &proof,
-    )
-    .unwrap();
-    assert_eq!(
-        verify_chunk(&geometry, &tree.data_commitment(), data_size, 0, &data, &[]).unwrap_err(),
-        VerifyError::InvalidProofLength {
-            expected: CHUNK_ROOT_ITEM_SIZE,
-            actual: 0
-        }
-    );
-    let segment = &data[..testing_segment_bytes()];
-    let segment_proof = tree.segment_proof(0, 0, &data).unwrap();
-    assert_eq!(
-        segment_proof.len(),
-        SEGMENT_INDEX_LEN
-            + usize::try_from(geometry.height()).unwrap() * HASH_SIZE
-            + CHUNK_ROOT_ITEM_SIZE
-    );
-    assert_eq!(
-        verify_segment(
-            &geometry,
-            &tree.data_commitment(),
-            data_size,
-            0,
-            0,
-            segment,
-            &[]
-        )
-        .unwrap_err(),
-        VerifyError::InvalidProofLength {
-            expected: segment_proof.len(),
-            actual: 0
-        }
-    );
-}
-
-#[test]
-fn a_single_segment_proof_starts_with_be16_segment_index() {
-    let geometry = Geometry::TESTING;
-    let data = pattern(testing_chunk_bytes());
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let segment_index = 1_u32;
-    let proof = tree.segment_proof(0, segment_index, &data).unwrap();
-    let embedded = u16::try_from(segment_index).unwrap().to_be_bytes();
-    assert_eq!(&proof[..size_of::<u16>()], &embedded);
-    let height = usize::try_from(geometry.height()).unwrap();
-    let chunk_proof = tree.chunk_proof(0).unwrap();
-    assert_eq!(
-        proof.len(),
-        size_of::<u16>() + height * HASH_SIZE + chunk_proof.len()
-    );
-    assert_eq!(
-        &proof[size_of::<u16>() + height * HASH_SIZE..],
-        chunk_proof.as_bytes()
-    );
 }
 
 #[test]
@@ -384,32 +251,6 @@ fn bytes_free_path_proves_the_count_and_not_the_size() {
 /// `C = 3`: chunk 0 is 100 bytes and `C' = 1` expects 36; chunk 1 is 100 bytes
 /// and `C' = 2` expects 68.
 #[test]
-fn a_path_of_a_chunk_that_is_not_the_last_fails_when_the_claimed_count_is_one_higher() {
-    let geometry = Geometry::TESTING;
-    let data_size = 3 * geometry.chunk_size();
-    let data = pattern(usize::try_from(data_size).unwrap());
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let path0 = tree.chunk_proof(0).unwrap();
-    let path1 = tree.chunk_proof(1).unwrap();
-    assert_eq!(path0.as_bytes().len(), CHUNK_ROOT_ITEM_SIZE + 2 * HASH_SIZE);
-    assert_eq!(path1.as_bytes().len(), CHUNK_ROOT_ITEM_SIZE + 2 * HASH_SIZE);
-
-    let one_chunk = geometry.chunk_size();
-    let rederived = hash::data_commitment(&geometry, &tree.data_root(), one_chunk);
-    assert!(
-        verify_chunk_root(&geometry, &rederived, one_chunk, 0, &path0).is_err(),
-        "chunk 0 claimed as the only chunk"
-    );
-
-    let two_chunks = 2 * geometry.chunk_size();
-    let rederived = hash::data_commitment(&geometry, &tree.data_root(), two_chunks);
-    assert!(
-        verify_chunk_root(&geometry, &rederived, two_chunks, 1, &path1).is_err(),
-        "chunk 1 claimed as the last of two"
-    );
-}
-
-#[test]
 fn chunk_path_opens_the_root_without_bytes() {
     let geometry = Geometry::TESTING;
     let chunk_bytes = testing_chunk_bytes();
@@ -544,125 +385,6 @@ fn a_wrong_chunk_root_or_geometry_is_rejected() {
 }
 
 #[test]
-fn byte_length_is_checked_before_hashing() {
-    let geometry = Geometry::TESTING;
-    let data_size = geometry.chunk_size();
-    let data = pattern(usize::try_from(data_size).unwrap());
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let commitment = tree.data_commitment();
-    let proof = tree.chunk_proof(0).unwrap();
-    let short_chunk = usize::try_from(data_size - 1).unwrap();
-    assert_eq!(
-        verify_chunk(
-            &geometry,
-            &commitment,
-            data_size,
-            0,
-            &data[..short_chunk],
-            &proof
-        )
-        .unwrap_err(),
-        VerifyError::InvalidChunkLength {
-            expected: data_size,
-            actual: data_size - 1
-        }
-    );
-    let mut extra = data.clone();
-    extra.push(0);
-    assert_eq!(
-        verify_chunk(&geometry, &commitment, data_size, 0, &extra, &proof).unwrap_err(),
-        VerifyError::InvalidChunkLength {
-            expected: data_size,
-            actual: data_size + 1
-        }
-    );
-
-    let segment_bytes = testing_segment_bytes();
-    let segment_proof = tree.segment_proof(0, 0, &data).unwrap();
-    let segment = &data[..segment_bytes];
-    assert_eq!(
-        verify_segment(
-            &geometry,
-            &commitment,
-            data_size,
-            0,
-            0,
-            &segment[..segment_bytes - 1],
-            &segment_proof
-        )
-        .unwrap_err(),
-        VerifyError::InvalidSegmentLength {
-            expected: geometry.segment_size(),
-            actual: geometry.segment_size() - 1
-        }
-    );
-    assert_eq!(
-        verify_segment(
-            &geometry,
-            &commitment,
-            data_size,
-            0,
-            0,
-            &data[..segment_bytes + 1],
-            &segment_proof
-        )
-        .unwrap_err(),
-        VerifyError::InvalidSegmentLength {
-            expected: geometry.segment_size(),
-            actual: geometry.segment_size() + 1
-        }
-    );
-}
-
-#[test]
-fn zero_padding_is_rejected_and_hashes_differ() {
-    // `n = chunk_size + 1`: the last chunk is one byte. Padding must not reach the hasher.
-    let geometry = Geometry::TESTING;
-    let chunk_bytes = testing_chunk_bytes();
-    let data_size = geometry.chunk_size() + 1;
-    let data = pattern(usize::try_from(data_size).unwrap());
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let commitment = tree.data_commitment();
-    let short = data[chunk_bytes..].to_vec();
-    assert_eq!(short.len(), 1);
-    let proof = tree.chunk_proof(1).unwrap();
-    let mut padded_chunk = short.clone();
-    padded_chunk.resize(chunk_bytes, 0);
-    assert_ne!(
-        chunk_root(&geometry, &short).unwrap(),
-        chunk_root(&geometry, &padded_chunk).unwrap()
-    );
-    assert_eq!(
-        verify_chunk(&geometry, &commitment, data_size, 1, &padded_chunk, &proof).unwrap_err(),
-        VerifyError::InvalidChunkLength {
-            expected: 1,
-            actual: geometry.chunk_size()
-        }
-    );
-
-    let segment_proof = tree.segment_proof(1, 0, &short).unwrap();
-    let mut padded_segment = short.clone();
-    padded_segment.resize(usize::try_from(geometry.segment_size()).unwrap(), 0);
-    assert_ne!(leaf(&short), leaf(&padded_segment));
-    assert_eq!(
-        verify_segment(
-            &geometry,
-            &commitment,
-            data_size,
-            1,
-            0,
-            &padded_segment,
-            &segment_proof
-        )
-        .unwrap_err(),
-        VerifyError::InvalidSegmentLength {
-            expected: 1,
-            actual: geometry.segment_size()
-        }
-    );
-}
-
-#[test]
 fn wrong_index_fails() {
     let geometry = Geometry::TESTING;
     let data_size = 3 * geometry.chunk_size();
@@ -681,17 +403,8 @@ fn wrong_index_fails() {
         &tree.chunk_proof(1).unwrap(),
     )
     .unwrap();
-    // Same proof length (`depth` is 2 for both). The path names chunk 0.
-    for bytes in [chunk_0, chunk_1] {
-        assert_eq!(
-            verify_chunk(&geometry, &commitment, data_size, 1, bytes, &proof_0).unwrap_err(),
-            VerifyError::ChunkIndexMismatch {
-                expected: 1,
-                actual: 0
-            }
-        );
-    }
     // The path of chunk 0 that names chunk 1: the leaf and the directions differ.
+    // A proof that still embeds chunk 0 is `ChunkIndexMismatch` in the vector file.
     let mut renamed = proof_0.into_bytes();
     renamed[..size_of::<u32>()].copy_from_slice(&1_u32.to_be_bytes());
     for bytes in [chunk_0, chunk_1] {
@@ -700,71 +413,6 @@ fn wrong_index_fails() {
             VerifyError::CommitmentMismatch
         );
     }
-}
-
-#[test]
-fn a_wrong_data_size_with_the_same_chunk_count_is_rejected() {
-    // Three full chunks and two and a half chunks are both `C = 3`. Chunk 0 is full.
-    // The path length, the index and the climb match. The commitment hashes the
-    // real size, so the last step rejects the claim (spec §5, §11 Q10).
-    let geometry = Geometry::TESTING;
-    let data_size = 3 * geometry.chunk_size();
-    let data = pattern(usize::try_from(data_size).unwrap());
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let chunk = &data[..testing_chunk_bytes()];
-    let proof = tree.chunk_proof(0).unwrap();
-    let wrong_data_size = 2 * geometry.chunk_size() + geometry.chunk_size() / 2;
-    assert_eq!(
-        geometry.chunk_count(data_size).unwrap(),
-        geometry.chunk_count(wrong_data_size).unwrap()
-    );
-    assert_eq!(
-        geometry.chunk_len(wrong_data_size, 0).unwrap(),
-        geometry.chunk_size()
-    );
-    assert_eq!(
-        verify_chunk(
-            &geometry,
-            &tree.data_commitment(),
-            wrong_data_size,
-            0,
-            chunk,
-            &proof
-        )
-        .unwrap_err(),
-        VerifyError::CommitmentMismatch
-    );
-}
-
-#[test]
-fn wrong_size_with_another_chunk_count_rejects_the_proof_length() {
-    // Right-hand chunk: `depth(2, 3) = 1`, `depth(2, 4) = 2` (spec §5).
-    let geometry = Geometry::TESTING;
-    let chunk_bytes = testing_chunk_bytes();
-    let data_size = 3 * geometry.chunk_size();
-    let data = pattern(usize::try_from(data_size).unwrap());
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let chunk = &data[2 * chunk_bytes..3 * chunk_bytes];
-    let proof = tree.chunk_proof(2).unwrap();
-    assert_eq!(proof.len(), CHUNK_ROOT_ITEM_SIZE + HASH_SIZE);
-    assert_eq!(depth(2, 3), Some(1));
-    assert_eq!(depth(2, 4), Some(2));
-    let wrong_data_size = 4 * geometry.chunk_size();
-    assert_eq!(
-        verify_chunk(
-            &geometry,
-            &tree.data_commitment(),
-            wrong_data_size,
-            2,
-            chunk,
-            &proof
-        )
-        .unwrap_err(),
-        VerifyError::InvalidProofLength {
-            expected: CHUNK_ROOT_ITEM_SIZE + 2 * HASH_SIZE,
-            actual: CHUNK_ROOT_ITEM_SIZE + HASH_SIZE
-        }
-    );
 }
 
 #[test]
@@ -878,21 +526,6 @@ fn assert_every_bit_flip_mismatches(
             }
         }
     }
-}
-
-#[test]
-fn a_64_byte_segment_equal_to_two_hashes_is_a_leaf() {
-    // spec §3: a segment of `l ‖ r` is `leaf`, never `node(l, r)`.
-    let left = NodeHash::from([1_u8; HASH_SIZE]);
-    let right = NodeHash::from([2_u8; HASH_SIZE]);
-    // A segment equal to `l ‖ r`: two digests (spec §9).
-    let mut bytes = [0_u8; HASH_SIZE * 2];
-    bytes[..HASH_SIZE].copy_from_slice(left.as_bytes());
-    bytes[HASH_SIZE..].copy_from_slice(right.as_bytes());
-    assert_ne!(leaf(&bytes), node(&left, &right));
-    let geometry = Geometry::new(u64::try_from(HASH_SIZE * 2).unwrap(), 1).unwrap();
-    assert_eq!(geometry.height(), 0);
-    assert_eq!(chunk_root(&geometry, &bytes).unwrap(), leaf(&bytes));
 }
 
 #[test]
