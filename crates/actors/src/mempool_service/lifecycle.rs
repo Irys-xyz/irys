@@ -12,20 +12,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, error, info, instrument, warn};
 
-/// The number of proofs `txid` carries, or every proof in the ledger when the
-/// groups do not match the transactions.
+/// The number of proofs `txid` carries. `None` when the proof groups do not match the
+/// transactions, or `txid` is not one of them. Validation rejects such a block, so `None`
+/// means a bug.
 fn best_effort_reorg_tx_proof_count(
     ledger: &DataTransactionLedger,
     txs: &[DataTransactionHeader],
     txid: H256,
-) -> usize {
+) -> Option<usize> {
     let Some(proofs) = &ledger.proofs else {
-        return 0;
+        return Some(0);
     };
     txs.iter()
         .position(|tx| tx.id == txid)
         .filter(|_| proofs.len() == txs.len())
-        .map_or_else(|| proofs.total_proof_count(), |index| proofs[index].len())
+        .map(|index| proofs[index].len())
 }
 
 fn wake_confirmed_submit_pending_proofs(
@@ -819,10 +820,17 @@ impl Inner {
                     );
                     return Ok(());
                 }
-                debug!(
-                    "Reorged dual-published tx with {} proofs for {}",
-                    tx_proof_count, txid
-                );
+                match tx_proof_count {
+                    Some(count) => debug!(
+                        "Reorged dual-published tx with {} proofs for {}",
+                        count, txid
+                    ),
+                    None => warn!(
+                        tx.id = %txid,
+                        block.hash = %header.block_hash,
+                        "Proof groups of a canonical block do not match its Publish txs"
+                    ),
+                }
             } else {
                 eyre::bail!(
                     "Unable to get dual-published tx {:?} from sealed blocks",
@@ -845,12 +853,11 @@ mod tests {
     use super::best_effort_reorg_tx_proof_count;
 
     #[test]
-    fn malformed_groups_fall_back_to_the_flat_proof_count() {
+    fn malformed_groups_give_no_proof_count() {
         let txid = H256::repeat_byte(3);
         let mut tx = DataTransactionHeader::default();
         tx.id = txid;
-        // Two proof groups for one Publish tx: the groups do not match the txs,
-        // so the count falls back to every proof in the ledger.
+        // Two proof groups for one Publish tx: the groups do not match the txs.
         let block_proof = IngressProof::default().to_block_proof();
         let ledger = DataTransactionLedger {
             proofs: Some(IngressProofsList(vec![
@@ -860,7 +867,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(best_effort_reorg_tx_proof_count(&ledger, &[tx], txid), 3);
+        assert_eq!(best_effort_reorg_tx_proof_count(&ledger, &[tx], txid), None);
     }
 
     #[test]
@@ -908,11 +915,11 @@ mod tests {
 
         assert_eq!(
             best_effort_reorg_tx_proof_count(&ledger, &tx_headers, first_txid),
-            2
+            Some(2)
         );
         assert_eq!(
             best_effort_reorg_tx_proof_count(&ledger, &tx_headers, second_txid),
-            1
+            Some(1)
         );
     }
 }
