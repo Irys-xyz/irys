@@ -217,3 +217,104 @@ pub enum VerifyError {
     #[error("commitment does not match")]
     CommitmentMismatch,
 }
+
+/// A noted-tree build, proof request, or proof check failed (spec §13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum NotedError {
+    /// The chain chunk size must be positive.
+    #[error("chunk_size must be greater than 0")]
+    ChunkSizeZero,
+    /// A transaction with no data has no positive chunk range.
+    #[error("data_size must be greater than 0")]
+    DataSizeZero,
+    /// A chunk-count sum does not fit in `u64`.
+    #[error("transaction range start {start} plus width {width} overflows u64")]
+    ChunkRangeOverflow {
+        /// Accumulated start.
+        start: u64,
+        /// Width that does not fit.
+        width: u64,
+    },
+    /// A leaf size must be positive.
+    #[error("noted leaf {leaf_index} has size 0")]
+    ZeroSizeLeaf {
+        /// Index of the rejected leaf.
+        leaf_index: usize,
+    },
+    /// The cumulative exclusive end does not fit in `u64`.
+    #[error("noted leaf {leaf_index} end overflows u64")]
+    OffsetOverflow {
+        /// Index of the leaf whose end overflowed.
+        leaf_index: usize,
+    },
+    /// The leaf count does not fit in the count root's `u32` field.
+    #[error("noted leaf count {leaf_count} does not fit in u32")]
+    LeafCountOutOfRange {
+        /// Supplied leaf count.
+        leaf_count: usize,
+    },
+    /// The leaf index and count do not identify a leaf.
+    #[error("noted leaf index {leaf_index} is outside 0..{leaf_count}")]
+    LeafIndexOutOfRange {
+        /// Rejected leaf index.
+        leaf_index: usize,
+        /// Supplied leaf count.
+        leaf_count: usize,
+    },
+    /// The proof is not exactly one 40-byte leaf step and one 40-byte step per level.
+    #[error("noted proof length {actual} does not match {expected}")]
+    InvalidProofLength {
+        /// Byte length required by `(leaf_index, leaf_count)`.
+        expected: usize,
+        /// Supplied byte length.
+        actual: usize,
+    },
+    /// The leaf end is 0, or its derived start is not below its end.
+    #[error("noted leaf range is not positive")]
+    InvalidLeafNote,
+    /// A pivot for a current right child is not positive and strictly decreasing.
+    #[error("noted right-child pivot is not valid")]
+    InvalidRightPivot,
+    /// A pivot for a current left child does not start at the leaf end and increase.
+    #[error("noted left-child pivot is not valid")]
+    InvalidLeftPivot,
+    /// The proof does not open the supplied root.
+    #[error("noted root does not match")]
+    RootMismatch,
+}
+
+/// A typed noted proof did not open the expected entry and range width.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum NotedVerifyError {
+    /// The noted tree rejected the proof structure or entry size.
+    #[error(transparent)]
+    Noted(#[from] NotedError),
+    /// The proof opened another entry value.
+    #[error("noted proof opened entry {actual:?} instead of {expected:?}")]
+    EntryMismatch {
+        /// Value derived from the expected entry.
+        expected: [u8; 32],
+        /// Value opened by the proof.
+        actual: [u8; 32],
+    },
+    /// The opened range width differs from the entry size.
+    #[error("noted proof range width {actual} does not match entry size {expected}")]
+    RangeWidthMismatch {
+        /// Size derived from the expected entry.
+        expected: u64,
+        /// Width opened by the proof.
+        actual: u64,
+        /// Opened range start.
+        actual_start: u64,
+        /// Opened range end.
+        actual_end: u64,
+    },
+    /// The opened range does not start at the trusted offset.
+    #[error("transaction starts at {actual}, expected trusted offset {expected}")]
+    StartMismatch {
+        /// Trusted block-relative offset.
+        expected: u64,
+        /// Opened block-relative offset.
+        actual: u64,
+    },
+}

@@ -14,13 +14,15 @@
 //! proof is those siblings and then the size witness, never the height of the
 //! stack (spec §4, §5).
 
-use crate::chunk::{chunk_boundary_hash, chunk_root, segment_siblings};
+use crate::chunk::{chunk_root, segment_siblings};
 use crate::error::{BuildError, ChunkLengthError, ProofError, SizeError};
 use crate::geometry::Geometry;
 use crate::hash::{self, chunk_leaf, node};
-use crate::range::{range_proof_hash_count, validate_segment_range};
+use crate::range::{append_in_chunk_boundaries, range_proof_hash_count, validate_segment_range};
 use crate::shape::depth;
-use crate::types::{ChunkKey, DataCommitment, DataRoot, HASH_SIZE, NodeHash, SizeWitness};
+use crate::types::{
+    ChunkKey, DataCommitment, DataPath, DataRoot, HASH_SIZE, NodeHash, SizeWitness,
+};
 
 /// Accumulates chunk roots, as chunk leaves, into a data tree.
 #[derive(Debug, Clone)]
@@ -362,7 +364,7 @@ impl DataTree {
         hash::size_witness(&self.geometry, self.data_size)
     }
 
-    /// `node(data_root, size_witness(G, n))` (spec §4).
+    /// Data-commitment tagged hash of `data_root ‖ size_witness(G, n)` (spec §4).
     pub fn data_commitment(&self) -> DataCommitment {
         hash::data_commitment(&self.geometry, &self.data_root(), self.data_size)
     }
@@ -381,7 +383,7 @@ impl DataTree {
     /// the witness alone.
     ///
     /// `c` is `chunk_index`.
-    pub fn chunk_proof(&self, chunk_index: u32) -> Result<Vec<u8>, ProofError> {
+    pub fn chunk_proof(&self, chunk_index: u32) -> Result<DataPath, ProofError> {
         let chunk_count = self.ensure_chunk(chunk_index)?;
         let mut proof = Vec::new();
         for (level, layer) in self.layers.iter().enumerate() {
@@ -400,7 +402,7 @@ impl DataTree {
             .expect("depth fits usize")
                 * HASH_SIZE
         );
-        Ok(proof)
+        Ok(DataPath::from_generated(proof))
     }
 
     /// Segment proof: `h` in-chunk siblings, then the chunk proof (spec §4, §5).
@@ -419,7 +421,7 @@ impl DataTree {
         chunk_index: u32,
         segment_index: u32,
         chunk_bytes: &[u8],
-    ) -> Result<Vec<u8>, ProofError> {
+    ) -> Result<DataPath, ProofError> {
         let chunk_count = self.ensure_chunk(chunk_index)?;
         if segment_index >= self.geometry.segments_per_chunk() {
             return Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
@@ -443,7 +445,7 @@ impl DataTree {
         for sibling in segment_siblings(&self.geometry, chunk_bytes, segment_index) {
             proof.extend_from_slice(sibling.as_bytes());
         }
-        proof.extend(self.chunk_proof(chunk_index)?);
+        proof.extend(self.chunk_proof(chunk_index)?.into_bytes());
         debug_assert_eq!(
             proof.len() / HASH_SIZE,
             // `h + depth(c, C) + 1` fits `u32`: `h` is at most `MAX_SUBTREE_HEIGHT`.
@@ -455,7 +457,7 @@ impl DataTree {
             )
             .expect("proof hash count fits usize")
         );
-        Ok(proof)
+        Ok(DataPath::from_generated(proof))
     }
 
     /// Proof for a non-empty run of global segment indexes (spec §5).
@@ -484,7 +486,7 @@ impl DataTree {
         segment_count: u64,
         first_chunk_bytes: &[u8],
         last_chunk_bytes: &[u8],
-    ) -> Result<Vec<u8>, ProofError> {
+    ) -> Result<DataPath, ProofError> {
         let range =
             validate_segment_range(&self.geometry, self.data_size, first_segment, segment_count)?;
         let first_chunk = range.first_chunk(&self.geometry);
@@ -533,7 +535,7 @@ impl DataTree {
         );
         proof.extend_from_slice(self.size_witness().as_bytes());
         debug_assert_eq!(proof.len(), hash_count * HASH_SIZE);
-        Ok(proof)
+        Ok(DataPath::from_generated(proof))
     }
 
     fn validate_chunk_length(
@@ -634,33 +636,6 @@ fn hash_chunk_pieces(
             chunk_root(geometry, &bytes[start..end]).map_err(BuildError::from)
         })
         .collect()
-}
-
-fn append_in_chunk_boundaries(
-    geometry: &Geometry,
-    chunk_bytes: &[u8],
-    mut start: u32,
-    mut end: u32,
-    proof: &mut Vec<u8>,
-) {
-    let mut width = geometry.segments_per_chunk();
-    let mut level = 0_u32;
-    while width > 1 {
-        if start & 1 == 1 {
-            proof.extend_from_slice(
-                chunk_boundary_hash(geometry, chunk_bytes, level, start - 1).as_bytes(),
-            );
-        }
-        if end & 1 == 1 && end < width {
-            proof.extend_from_slice(
-                chunk_boundary_hash(geometry, chunk_bytes, level, end).as_bytes(),
-            );
-        }
-        start >>= 1;
-        end = end.div_ceil(2);
-        width /= 2;
-        level += 1;
-    }
 }
 
 fn append_chunk_boundaries(

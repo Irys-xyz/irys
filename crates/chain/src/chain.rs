@@ -49,7 +49,7 @@ use irys_domain::{
 use irys_p2p::{
     BlockPool, BlockStatusProvider, ChainSyncService, ChainSyncServiceInner, GossipDataHandler,
     GossipServer, P2PService, ServiceHandleWithShutdownSignal, SyncChainServiceFacade,
-    SyncChainServiceMessage, spawn_peer_network_service_with_circuit_breaker,
+    SyncChainServiceMessage, spawn_peer_network_service_with_circuit_breaker, wait_for_peer_tip,
 };
 use irys_price_oracle::IrysPriceOracle;
 use irys_price_oracle::SingleOracle;
@@ -64,10 +64,10 @@ use irys_types::BlockHash;
 use irys_types::ToBase58 as _;
 use irys_types::chainspec::irys_chain_spec;
 use irys_types::{
-    BlockBody, CommitmentTransaction, Config, ConsensusOptions, CorePinning, H256, IrysBlockHeader,
-    IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender, PeerNetworkServiceMessage,
-    RethPeerInfo, SealedBlock, SendTraced as _, ServiceSet, SystemLedger, TokioServiceHandle,
-    Traced, U256, VdfFreeRun,
+    BlockBody, CommitmentTransaction, CommitmentTypeV2, Config, ConsensusOptions, CorePinning,
+    H256, IrysBlockHeader, IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender,
+    PeerNetworkServiceMessage, RethPeerInfo, SealedBlock, SendTraced as _, ServiceSet,
+    SystemLedger, TokioServiceHandle, Traced, U256, VdfFreeRun,
 };
 use irys_types::{NetworkConfigWithDefaults as _, ShutdownReason};
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
@@ -158,6 +158,7 @@ pub struct IrysNodeCtx {
     pub http_chunk_waiters: Arc<Semaphore>,
     pub tx_ingress_admission: Arc<Semaphore>,
     pub persisted_query_admission: Arc<Semaphore>,
+    pub receipt_query_admission: Arc<Semaphore>,
     /// Atomic timestamps tracking the last canonical advance / last reorg
     /// observed by [`BlockTreeService`]; same `Arc` is shared with the
     /// service worker and with [`ApiState`] so `/v1/tip` does not have to
@@ -188,6 +189,7 @@ impl IrysNodeCtx {
             http_chunk_waiters: Arc::clone(&self.http_chunk_waiters),
             tx_ingress_admission: Arc::clone(&self.tx_ingress_admission),
             persisted_query_admission: Arc::clone(&self.persisted_query_admission),
+            receipt_query_admission: Arc::clone(&self.receipt_query_admission),
             started_at: self.started_at,
             mining_address: self.config.node_config.miner_address(),
             block_tree_lifecycle: self.block_tree_lifecycle.clone(),
@@ -575,8 +577,9 @@ impl IrysNode {
         http_listener: TcpListener,
         gossip_listener: TcpListener,
     ) -> eyre::Result<Self> {
-        let peer_id = get_or_create_peer_id(&node_config)?;
+        // Refuse an unbootable store before writing a peer key.
         let irys_db = init_irys_db(&node_config)?;
+        let peer_id = get_or_create_peer_id(&node_config)?;
         let config = Config::new(node_config, peer_id);
         config.validate()?;
 
@@ -761,9 +764,9 @@ impl IrysNode {
         .expect("Must be able to read genesis commitment tx from trusted peer");
 
         // Validate the fetched genesis block
-        if !genesis_block.is_signature_valid() {
+        if !genesis_block.is_signature_and_poa_chunk_valid() {
             panic!(
-                "FATAL: Invalid genesis block signature from trusted peer. Block hash: {} miner: {}",
+                "FATAL: Invalid genesis block signature or PoA chunk from trusted peer. Block hash: {} miner: {}",
                 genesis_block.block_hash, genesis_block.miner_address
             );
         }
@@ -1132,15 +1135,6 @@ impl IrysNode {
             &node_config.reth.network.bind_port,
         );
 
-        // Subscribe before initial_sync so the receiver captures all block
-        // events produced during (and after) sync — prevents a race where
-        // events fire before we start listening.
-        let block_state_rx = ctx
-            .config
-            .node_config
-            .stake_pledge_drives
-            .then(|| ctx.service_senders.subscribe_block_state_updates());
-
         // This is going to resolve instantly for a genesis node with 0 blocks,
         //  going to wait for sync otherwise.
         if let Err(err) = ctx.sync_service_facade.initial_sync().await {
@@ -1171,21 +1165,38 @@ impl IrysNode {
             let storage_modules = ctx.storage_modules_guard.clone();
             let mempool_pledge_provider = ctx.mempool_pledge_provider.clone();
             let sync_state = ctx.sync_state.clone();
+            let gossip_client = ctx.gossip_data_handler.gossip_client.clone();
+            let peer_list = ctx.peer_list.clone();
+            let shutdown_token = ctx.shutdown_token.clone();
             // this is a task as we don't want to block startup, & it lets us gossip blocks to the peer in the auto_stake_pledge test so it syncs to the network tip
             runtime_handle.spawn(async move {
                 // wait for sync to complete so gossiped blocks are pre-validated
                 let _ = sync_state.wait_for_sync().await;
-                // Wait until block events quiesce (no events for 500 ms, max 10 s).
-                // The receiver was subscribed before initial_sync so no events
-                // were missed.
-                if let Some(mut rx) = block_state_rx {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                    irys_actors::services::wait_until_broadcast_idle(
-                        &mut rx,
-                        Duration::from_millis(500),
-                        deadline,
-                    )
-                    .await;
+                // The anchor and the pledge count come from the canonical chain. If
+                // blocks are still missing, the anchor can be too old and the count
+                // too low, and the network rejects the commitments.
+                // Operators can share one list of trusted peers, so it can contain this
+                // node. Its own tip proves nothing.
+                let own_address = config.node_config.peer_address();
+                let mut trusted_peers = config.node_config.trusted_peers.clone();
+                trusted_peers.retain(|peer| {
+ peer.gossip != own_address.gossip && peer.api != own_address.api });
+                let caught_up = wait_for_peer_tip(
+                    &trusted_peers,
+                    &peer_list,
+                    &gossip_client,
+                    config.consensus.chain_id,
+                    || {
+                        block_tree_guard
+                            .read()
+                            .get_latest_canonical_entry()
+                            .header()
+                            .cumulative_diff
+                    },
+                );
+                tokio::select! {
+                    () = shutdown_token.cancelled() => return,
+                    () = caught_up => {}
                 }
                 let mut validation_tracker =
                     BlockValidationTracker::new(block_tree_guard.clone(), service_senders);
@@ -2415,6 +2426,9 @@ impl IrysNode {
             persisted_query_admission: Arc::new(Semaphore::new(
                 irys_api_server::routes::storage::MAX_IN_FLIGHT_PERSISTED_QUERIES,
             )),
+            receipt_query_admission: Arc::new(Semaphore::new(
+                irys_api_server::routes::tx::MAX_IN_FLIGHT_RECEIPT_QUERIES,
+            )),
             block_tree_lifecycle: block_tree_lifecycle.clone(),
             backfill_complete,
         };
@@ -2503,6 +2517,7 @@ impl IrysNode {
                 http_chunk_waiters: Arc::clone(&irys_node_ctx.http_chunk_waiters),
                 tx_ingress_admission: Arc::clone(&irys_node_ctx.tx_ingress_admission),
                 persisted_query_admission: Arc::clone(&irys_node_ctx.persisted_query_admission),
+                receipt_query_admission: Arc::clone(&irys_node_ctx.receipt_query_admission),
                 started_at: irys_node_ctx.started_at,
                 mining_address: irys_node_ctx.config.node_config.miner_address(),
                 block_tree_lifecycle: irys_node_ctx.block_tree_lifecycle.clone(),
@@ -3092,14 +3107,17 @@ pub fn get_or_create_peer_id(node_config: &NodeConfig) -> eyre::Result<irys_type
     Ok(peer_id)
 }
 
-/// This function is used by the node to automatically stake & pledge on startup, if the `node_config.stake_pledge_drives` option is `true`
-/// method:
-/// 1) check if we have an existing stake - historic (already in an epoch) or pending (ready to be rolled up at the end of the current epoch)
-/// 2) if we have no existing stake, submit a stake to the local mempool
-/// 3) check all local storage modules for partition assignments against all known partition pledges - historic or pending
-/// 4) post enough pledges so that there are enough pledges for all local storage modules
+/// Posts one stake for this address, when the canonical chain has none, and one pledge per local
+/// storage module that is not already counted.
+///
+/// The pledge count is the count stored on the transaction just built. A pledge whose count is
+/// at or above the number of storage modules is not posted.
+///
+/// Nothing is posted while an unstake or an unpledge for this address is pending.
+///
+/// `latest_block_hash` must be an anchor from a caught-up chain. An old anchor is rejected.
 #[instrument(skip_all)]
-async fn stake_and_pledge(
+pub async fn stake_and_pledge(
     config: &Config,
     block_tree_guard: BlockTreeReadGuard,
     storage_modules_guard: StorageModulesReadGuard,
@@ -3147,22 +3165,36 @@ async fn stake_and_pledge(
         Ok(())
     };
 
+    // The operator is removing the stake or a pledge: do not pay for it again.
+    if mempool_pledge_provider
+        .has_pending_unstake_or_unpledge(&address)
+        .await
+        .context("checking for a pending unstake or unpledge")?
+    {
+        warn!(
+            ?address,
+            "Unstake or unpledge is pending, not posting a stake or pledges"
+        );
+        return Ok(());
+    }
+
     // now check the canonical state
 
-    let (is_historically_staked, epoch_snapshot, commitment_snapshot) = {
+    let (is_historically_staked, commitment_snapshot) = {
         let block_tree_guard = block_tree_guard.read();
-        let epoch_snapshot = block_tree_guard.canonical_epoch_snapshot();
-        let is_historically_staked = epoch_snapshot.is_staked(address);
+        let is_historically_staked = block_tree_guard
+            .canonical_epoch_snapshot()
+            .is_staked(address);
         let commitment_snapshot = (*block_tree_guard.canonical_commitment_snapshot()).clone();
-        (is_historically_staked, epoch_snapshot, commitment_snapshot)
+        (is_historically_staked, commitment_snapshot)
     };
 
     // check the commitment snapshot (pending commitment txs for the next epoch rollup)
     // to see if we have pending stakes/commitments already
-    // if we do, don't submit any more than we need to (i.e if we have added some extra drives etc)
-    let pending_commitments = commitment_snapshot.commitments.get(&address);
-    let has_pending_stake =
-        pending_commitments.is_some_and(|commitments| commitments.stake.is_some());
+    let has_pending_stake = commitment_snapshot
+        .commitments
+        .get(&address)
+        .is_some_and(|commitments| commitments.stake.is_some());
 
     let mut total_cost = U256::zero();
 
@@ -3189,31 +3221,16 @@ async fn stake_and_pledge(
             &stake_tx.value(),
             &stake_tx.fee()
         );
-        stake_tx.id()
     } else {
         debug!("Local mining address {:?} is staked", &address);
-        // latest_block.previous_block_hash
-        latest_block_hash
-    };
+    }
 
-    // Determine how many NEW pledges are needed by comparing total storage
-    // module capacity against pledges that already exist (historic + pending).
-    // NOTE: we intentionally use the epoch snapshot and pending commitments as
-    // the source of truth rather than the in-memory StorageModule partition
-    // assignments, because the async StorageModuleService may not have processed
-    // the latest PartitionAssignmentsUpdated message yet.
-    let pending_pledge_count = pending_commitments.map(|pc| pc.pledges.len()).unwrap_or(0);
-    let historic_pledge_count = epoch_snapshot.get_partition_assignments(address).len();
-    let already_pledged = historic_pledge_count + pending_pledge_count;
-    let to_pledge_count = total_module_count.saturating_sub(already_pledged);
-
-    debug!(
-        "Pledge status: {} total SMs, {} historic pledges, {} pending pledges, {} new pledges needed",
-        total_module_count, historic_pledge_count, pending_pledge_count, to_pledge_count
-    );
-
-    for idx in 0..to_pledge_count {
-        // post a pledge tx
+    // Consensus accepts a pledge only if the count it carries is the miner's real pledge
+    // count. So a pledge posted here cannot raise the real count above the current number of
+    // storage modules, even if this node counted on an old chain. Read the count
+    // from the built transaction: a second query can give a different one.
+    let drive_count = total_module_count as u64;
+    for _ in 0..total_module_count {
         let mut pledge_tx = CommitmentTransaction::new_pledge(
             &config.consensus,
             latest_block_hash,
@@ -3222,21 +3239,34 @@ async fn stake_and_pledge(
         )
         .await;
 
+        let CommitmentTypeV2::Pledge {
+            pledge_count_before_executing,
+        } = pledge_tx.commitment_type()
+        else {
+            unreachable!("new_pledge builds a pledge");
+        };
+        if pledge_count_before_executing >= drive_count {
+            debug!(
+                pledge_count = pledge_count_before_executing,
+                total_module_count, "Pledge count covers the local storage modules"
+            );
+            break;
+        }
+
         signer.sign_commitment(&mut pledge_tx)?;
 
-        post_commitment_tx(&pledge_tx)
-            .await
-            .with_context(|| format!("posting pledge tx {}/{}", idx + 1, to_pledge_count))?;
+        post_commitment_tx(&pledge_tx).await.with_context(|| {
+            format!("posting pledge tx with count {pledge_count_before_executing}")
+        })?;
         total_cost += pledge_tx.total_cost();
         metrics::record_pledge_tx_posted();
 
         debug!(
-            "Posted pledge tx {}/{} {:?} (value: {}, fee {})",
-            idx + 1,
-            to_pledge_count,
-            &pledge_tx.id(),
-            &pledge_tx.value(),
-            &pledge_tx.fee()
+            pledge_count = pledge_count_before_executing,
+            tx.id = ?pledge_tx.id(),
+            value = %pledge_tx.value(),
+            fee = %pledge_tx.fee(),
+            "Posted pledge tx"
         );
     }
     debug!(
@@ -3251,6 +3281,170 @@ async fn stake_and_pledge(
 mod tests {
     use super::*;
     use tokio::runtime::Handle;
+
+    fn v6_config_with_a_data_transaction()
+    -> (NodeConfig, irys_testing_utils::utils::tempfile::TempDir) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::tables::ConsensusTables;
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
+
+        let dir = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.path().to_path_buf();
+        let db = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        db.update_eyre(|tx| {
+            set_database_schema_version(tx, DatabaseVersion::V6)?;
+            insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+            Ok(())
+        })
+        .expect("seed V6 data transaction");
+        drop(db);
+        (config, dir)
+    }
+
+    #[test]
+    fn refusing_a_populated_v6_store_does_not_write_a_peer_key() {
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let key_path = config.peer_info_dir().join("peer_key.bin");
+        assert!(!key_path.exists());
+        let http = std::net::TcpListener::bind("127.0.0.1:0").expect("http listener");
+        let gossip = std::net::TcpListener::bind("127.0.0.1:0").expect("gossip listener");
+        let err = match IrysNode::new_with_listeners(config, http, gossip) {
+            Ok(_) => panic!("populated V6 must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+        assert!(
+            !key_path.exists(),
+            "a refused startup must not write peer_key.bin"
+        );
+    }
+
+    #[test]
+    fn populated_v6_without_a_cache_dir_is_refused_before_the_cache_is_created() {
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!cache_dir.exists());
+        let err = super::init_irys_db(&config).expect_err("populated V6 must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+        assert!(
+            !cache_dir.exists(),
+            "refusing a populated V6 store must not create the cache dir"
+        );
+    }
+
+    #[test]
+    fn newer_cache_stamp_still_reports_populated_v6_data_transactions() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::metadata::MetadataKey;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheMetadata, CacheTables};
+        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
+        use irys_types::DatabaseVersion;
+
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                tx.put::<CacheMetadata>(
+                    MetadataKey::DBSchemaVersion,
+                    (u32::from(DatabaseVersion::CURRENT) + 1)
+                        .to_le_bytes()
+                        .to_vec(),
+                )?;
+                Ok(())
+            })
+            .expect("stamp a newer cache");
+        drop(cache);
+
+        let err = super::init_irys_db(&config).expect_err("populated V6 must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+    }
+
+    #[test]
+    fn v5_with_a_legacy_proof_after_a_clean_block_does_not_create_the_cache_dir() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_block_header, open_or_create_db,
+            set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
+
+        let dir = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.path().to_path_buf();
+        let db = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.block_hash = H256::zero();
+        db.update_eyre(|tx| {
+            insert_block_header(tx, &block)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(H256::repeat_byte(0x22)),
+                RawValue::from_vec(
+                    include_bytes!("../../database/fixtures/v5_publish_v1_proof_header.bin")
+                        .to_vec(),
+                ),
+            )?;
+            set_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })
+        .expect("seed V5 header with a later legacy proof");
+        drop(db);
+
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!cache_dir.exists());
+        let err = super::init_irys_db(&config)
+            .expect_err("a V5 store with a legacy proof must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+        );
+        assert!(
+            !cache_dir.exists(),
+            "refusing a V5 store with a legacy proof must not create the cache dir"
+        );
+    }
 
     mod vdf_free_run {
         use super::*;

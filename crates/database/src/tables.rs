@@ -2,6 +2,7 @@ use crate::db_cache::{GlobalChunkOffset, PartitionHashes};
 use crate::metadata::MetadataKey;
 use crate::submodule::tables::{
     DataRootInfo, DataRootInfoFlags, DataRootInfos, PendingBodyMigration, TxLeafBinding,
+    TxLeafBindingFlags,
 };
 use crate::{
     db_cache::{
@@ -22,7 +23,8 @@ use irys_types::{
 use irys_types::{
     CommitmentTransaction, CommitmentTransactionMetadata, CommitmentTransactionV1,
     CommitmentTransactionV2, DataTransactionHeader, DataTransactionHeaderV1,
-    DataTransactionMetadata, IrysBlockHeader, IrysBlockHeaderV1, Versioned as _,
+    DataTransactionMetadata, IrysBlockHeader, IrysBlockHeaderV1, PoaData, VDFLimiterInfo,
+    Versioned as _,
 };
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
@@ -205,10 +207,44 @@ impl_compression_for_compact!(
     CompactDataTxMetadata
 );
 
+/// Shortest well-formed compact row of either block-header version.
+///
+/// `from_compact` reads the version byte, the flag header, and then the fixed
+/// fields of a zero header before any list element. `U256` always occupies 32
+/// bytes. The signature always occupies 65. A shorter buffer panics. Both
+/// versions use this length: version 2 stores the same body.
+fn block_header_min_compact_len() -> usize {
+    const HASH: usize = 32;
+    const SIGNATURE: usize = 65;
+    const ADDRESS: usize = 20;
+    const WORD: usize = 32;
+    // An empty list is a single zero varint.
+    const EMPTY_LIST: usize = 1;
+    1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
+        + HASH
+        + SIGNATURE
+        + WORD
+        + WORD
+        + HASH * 5
+        + WORD
+        + PoaData::bitflag_encoded_bytes()
+        + HASH
+        + ADDRESS
+        + WORD
+        + ADDRESS
+        + EMPTY_LIST * 2
+        + HASH
+        + VDFLimiterInfo::bitflag_encoded_bytes()
+        + HASH * 4
+        + EMPTY_LIST * 2
+        + WORD * 2
+        + WORD
+}
+
 impl CompactRowCheck for CompactIrysBlockHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        check_versioned_compact_row(buf, &[IrysBlockHeaderV1::VERSION], |_| {
-            1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
+        check_versioned_compact_row(buf, &[IrysBlockHeaderV1::VERSION, 2], |_| {
+            block_header_min_compact_len()
         })
     }
 }
@@ -333,8 +369,6 @@ impl_compact_row_check_for_min_len!(
     CompactDataTxMetadata => DataTransactionMetadata::bitflag_encoded_bytes(),
     // `end` (its own flag header) and `tx_path_hash`
     TxPathInterval => PartitionChunkOffset::bitflag_encoded_bytes() + size_of::<H256>(),
-    // `data_root`, `prefix_hash` and `data_commitment`
-    TxLeafBinding => 2 * size_of::<H256>() + size_of::<DataCommitment>(),
     // flag header, `data_commitment` and `tx_offset` (fixed 4 bytes, read unconditionally)
     CachedChunk => CachedChunk::bitflag_encoded_bytes() + size_of::<DataCommitment>() + size_of::<TxChunkOffset>(),
 );
@@ -355,6 +389,52 @@ impl CompactRowCheck for PartitionHashes {
 impl CompactRowCheck for DataRootInfos {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
         check_compact_vec_row(buf, DataRootInfo::check_compact_row)
+    }
+}
+
+/// Layout: flag header, `ledger_id`, two 32-byte hashes, `data_size`, `prefix_size`,
+/// `metadata_format`. Each integer length lives in the flag header. A length above the
+/// integer width makes `from_compact` subtract through zero.
+impl CompactRowCheck for TxLeafBinding {
+    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
+        const LEDGER_ID_MAX_LEN: usize = size_of::<u32>();
+        const DATA_SIZE_MAX_LEN: usize = size_of::<u64>();
+        const PREFIX_SIZE_MAX_LEN: usize = size_of::<u64>();
+        const METADATA_FORMAT_MAX_LEN: usize = size_of::<u8>();
+        require_min_compact_row_len(buf, Self::bitflag_encoded_bytes())?;
+        let (flags, rest) = TxLeafBindingFlags::from(buf);
+        let ledger_id_len = usize::from(flags.ledger_id_len());
+        if ledger_id_len > LEDGER_ID_MAX_LEN {
+            return Err(format!(
+                "ledger_id length {ledger_id_len} exceeds {LEDGER_ID_MAX_LEN}"
+            ));
+        }
+        let data_size_len = usize::from(flags.data_size_len());
+        if data_size_len > DATA_SIZE_MAX_LEN {
+            return Err(format!(
+                "data_size length {data_size_len} exceeds {DATA_SIZE_MAX_LEN}"
+            ));
+        }
+        let prefix_size_len = usize::from(flags.prefix_size_len());
+        if prefix_size_len > PREFIX_SIZE_MAX_LEN {
+            return Err(format!(
+                "prefix_size length {prefix_size_len} exceeds {PREFIX_SIZE_MAX_LEN}"
+            ));
+        }
+        let metadata_format_len = usize::from(flags.metadata_format_len());
+        if metadata_format_len > METADATA_FORMAT_MAX_LEN {
+            return Err(format!(
+                "metadata_format length {metadata_format_len} exceeds {METADATA_FORMAT_MAX_LEN}"
+            ));
+        }
+        require_min_compact_row_len(
+            rest,
+            ledger_id_len
+                + 2 * size_of::<H256>()
+                + data_size_len
+                + prefix_size_len
+                + metadata_format_len,
+        )
     }
 }
 
@@ -739,7 +819,11 @@ mod compact_row_check_tests {
     }
 
     #[rstest]
-    #[case::block_header(row_case(CompactIrysBlockHeader::default(), 7, Some(0)))]
+    #[case::block_header(row_case(
+        CompactIrysBlockHeader::default(),
+        block_header_min_compact_len(),
+        Some(0)
+    ))]
     #[case::data_tx_header(row_case(CompactTxHeader::default(), 4, Some(0)))]
     #[case::commitment_v2(row_case(CompactCommitment::default(), 3, Some(0)))]
     #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 27, Some(24)))]
@@ -756,7 +840,7 @@ mod compact_row_check_tests {
     #[case::commitment_metadata(row_case(CompactCommitmentTxMetadata::default(), 1, None))]
     #[case::data_metadata(row_case(CompactDataTxMetadata::default(), 1, None))]
     #[case::tx_path_interval(row_case(TxPathInterval::default(), 33, None))]
-    #[case::tx_leaf_binding(row_case(TxLeafBinding::default(), 96, None))]
+    #[case::tx_leaf_binding(row_case(TxLeafBinding::default(), 66, None))]
     #[case::data_root_infos(row_case(DataRootInfos::default(), 1, None))]
     #[case::partition_hashes(row_case(PartitionHashes::default(), 1, None))]
     #[case::h256(row_case(H256::repeat_byte(1), 32, None))]
@@ -774,10 +858,12 @@ mod compact_row_check_tests {
                 (case.decompress_fails)(&[]),
                 "empty buffer must be rejected"
             );
-            assert!(
-                (case.decompress_fails)(&case.valid[..case.min_len - 1]),
-                "truncated buffer must be rejected"
-            );
+            for len in case.min_len.saturating_sub(2)..case.min_len {
+                assert!(
+                    (case.decompress_fails)(&case.valid[..len]),
+                    "{len}-byte truncated buffer must be rejected"
+                );
+            }
         }
         if let Some(offset) = case.version_offset {
             let mut unknown = case.valid.clone();
@@ -886,6 +972,76 @@ mod compact_row_check_tests {
         assert!(PartitionHashes::decompress(&one[..one.len() - 1]).is_err());
     }
 
+    /// A flag length above the integer width panics inside `from_compact`.
+    /// The row check must turn that into a decode error.
+    #[test]
+    fn tx_leaf_binding_overwide_flag_is_a_decode_error() {
+        use crate::submodule::tables::TxLeafBindingFlags;
+
+        let mut overwide_ledger = TxLeafBindingFlags::default();
+        overwide_ledger.set_ledger_id_len(7);
+        let mut row = overwide_ledger.into_bytes().to_vec();
+        // Seven ledger bytes plus two hashes is 71. A shorter payload fails the
+        // length check and hides a missing width check.
+        row.extend_from_slice(&[0_u8; 80]);
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("ledger_id length 7 is above u32");
+        assert!(error.contains("ledger_id length 7 exceeds 4"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
+
+        let mut overwide_size = TxLeafBindingFlags::default();
+        overwide_size.set_data_size_len(9);
+        let mut row = overwide_size.into_bytes().to_vec();
+        row.extend_from_slice(&[0_u8; 80]);
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("data_size length 9 is above u64");
+        assert!(error.contains("data_size length 9 exceeds 8"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
+
+        let mut overwide_prefix = TxLeafBindingFlags::default();
+        overwide_prefix.set_prefix_size_len(9);
+        let mut row = overwide_prefix.into_bytes().to_vec();
+        row.extend_from_slice(&[0_u8; 80]);
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("prefix_size length 9 is above u64");
+        assert!(error.contains("prefix_size length 9 exceeds 8"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
+
+        // `metadata_format` length is one flag bit. A stored row cannot carry a length above 1.
+
+        // Length 4 fits a u32, but these bytes are taken from the hash region.
+        let mut wide_ledger = TxLeafBindingFlags::default();
+        wide_ledger.set_ledger_id_len(4);
+        let mut short = wide_ledger.into_bytes().to_vec();
+        short.extend_from_slice(&[0_u8; 64]);
+        assert!(
+            TxLeafBinding::decompress(&short).is_err(),
+            "a u32 length still needs its own bytes plus both hashes"
+        );
+    }
+
+    /// A version 2 row shorter than the fixed fields is a decode error.
+    /// The flag header alone used to pass the length check and panic in the signature read.
+    #[test]
+    fn version_two_header_shorter_than_the_fixed_fields_is_a_decode_error() {
+        let row =
+            CompactIrysBlockHeader(IrysBlockHeader::V2(IrysBlockHeaderV1::default())).compress();
+        let min_len = block_header_min_compact_len();
+        assert_eq!(row.len(), min_len, "the minimum is a well-formed header");
+        assert!(CompactIrysBlockHeader::decompress(&row).is_ok());
+
+        let flag_min = 1 + IrysBlockHeaderV1::bitflag_encoded_bytes();
+        assert!(flag_min < min_len);
+        assert!(
+            CompactIrysBlockHeader::decompress(&row[..flag_min]).is_err(),
+            "the flag header is not a header"
+        );
+        assert!(
+            CompactIrysBlockHeader::decompress(&row[..min_len - 1]).is_err(),
+            "one byte under the fixed fields is a decode error"
+        );
+    }
+
     #[test]
     fn data_root_infos_malformed_rows_are_decode_errors() {
         let one = DataRootInfos(vec![data_root_info(70_000, u64::MAX)]).compress();
@@ -986,5 +1142,290 @@ mod compact_row_check_tests {
             encoded[CACHED_INGRESS_PROOF_VARIANT_OFFSET],
             INGRESS_PROOF_V2_COMPACT_VARIANT
         );
+    }
+}
+
+#[cfg(test)]
+mod compact_golden_vectors {
+    use super::*;
+    use alloy_primitives::hex;
+    use irys_types::{
+        BoundedFee, CommitmentTypeV1, CommitmentTypeV2, CommitmentV1WithMetadata,
+        CommitmentV2WithMetadata, DataTransactionHeaderV1WithMetadata, IrysBlockHeaderV1,
+        IrysSignature, Signature, U256, UnixTimestampMs,
+    };
+
+    fn assert_compact_golden<T>(value: &T, expected_hex: &str)
+    where
+        T: Compact + Compress<Compressed = Vec<u8>> + Decompress + Clone + fmt::Debug,
+    {
+        let mut buf = Vec::new();
+        let written = value.to_compact(&mut buf);
+        assert_eq!(written, buf.len());
+        assert_eq!(hex::encode(&buf), expected_hex);
+
+        let (decoded, remaining) = T::from_compact(&buf, buf.len());
+        assert!(remaining.is_empty());
+        let mut re_encoded = Vec::new();
+        decoded.to_compact(&mut re_encoded);
+        assert_eq!(re_encoded, buf);
+        assert_eq!(format!("{decoded:?}"), format!("{value:?}"));
+
+        // Also verify Compress / Decompress wrapper consistency
+        let compressed = value.clone().compress();
+        assert_eq!(compressed, buf);
+        let decompressed = T::decompress(&compressed).expect("golden vector must decompress");
+        assert_eq!(decompressed.clone().compress(), buf);
+        assert_eq!(format!("{decompressed:?}"), format!("{value:?}"));
+    }
+
+    /// Pin exact `reth_codecs::Compact` byte layouts for core consensus MDBX table value types.
+    /// Any upstream `reth_codecs` encoding or bitflag layout drift will fail these vectors.
+    #[test]
+    fn pinned_compact_golden_block_header() {
+        let sig = IrysSignature::new(Signature::test_signature());
+        let header_v1 = IrysBlockHeaderV1 {
+            block_hash: H256::repeat_byte(0x01),
+            signature: sig,
+            height: 42,
+            diff: U256::from(1000_u64),
+            cumulative_diff: U256::from(5000_u64),
+            solution_hash: H256::repeat_byte(0x02),
+            last_diff_timestamp: UnixTimestampMs::from(1_700_000_000_000_u128),
+            previous_solution_hash: H256::repeat_byte(0x03),
+            last_epoch_hash: H256::repeat_byte(0x04),
+            chunk_hash: H256::repeat_byte(0x05),
+            previous_block_hash: H256::repeat_byte(0x06),
+            previous_cumulative_diff: U256::from(4000_u64),
+            reward_address: IrysAddress::from([0x11_u8; 20]),
+            reward_amount: U256::from(100_000_u64),
+            miner_address: IrysAddress::from([0x22_u8; 20]),
+            timestamp: UnixTimestampMs::from(1_700_000_001_000_u128),
+            evm_block_hash: alloy_primitives::B256::repeat_byte(0x07),
+            treasury: U256::from(999_999_u64),
+            ..Default::default()
+        };
+        let block_header = CompactIrysBlockHeader(IrysBlockHeader::V1(header_v1));
+        assert_compact_golden(
+            &block_header,
+            "01018206040d08010101010101010101010101010101010101010101010101010101010101010165850590ca7fbeb19d0ba1b2494bad8c5282a5c28429706e78f5452857fc0c84d1b6c5e0ee942b497d8733f262050e1385b6f6bb189bb0958d1698eb9c10e725002a00000000000000000000000000000000000000000000000000000000000003e800000000000000000000000000000000000000000000000000000000000013880202020202020202020202020202020202020202020202020202020202020202018bcfe5680003030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404050505050505050505050505050505050505050505050505050505050505050506060606060606060606060606060606060606060606060606060606060606060000000000000000000000000000000000000000000000000000000000000fa0000000000000000000000000000000000000000000000000000000000000000000111111111111111111111111111111111111111100000000000000000000000000000000000000000000000000000000000186a02222222222222222222222222222222222222222018bcfe56be80000070707070707070707070707070707070707070707070707070707070707070700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f423f",
+        );
+    }
+
+    #[test]
+    fn pinned_compact_golden_data_tx_header() {
+        let sig = IrysSignature::new(Signature::test_signature());
+        let tx_v1 = DataTransactionHeaderV1 {
+            id: H256::repeat_byte(0x10),
+            anchor: H256::repeat_byte(0x11),
+            signer: IrysAddress::from([0x12_u8; 20]),
+            data_root: DataRoot(H256::repeat_byte(0x13)),
+            data_size: 262_144,
+            prefix_size: 64,
+            term_fee: BoundedFee::from(12_345_u64),
+            ledger_id: 1,
+            chain_id: 1270,
+            signature: sig,
+            ..Default::default()
+        };
+        let tx_header = CompactTxHeader(DataTransactionHeader::V1(
+            DataTransactionHeaderV1WithMetadata {
+                tx: tx_v1,
+                metadata: DataTransactionMetadata::default(),
+            },
+        ));
+        assert_compact_golden(
+            &tx_header,
+            "011311001010101010101010101010101010101010101010101010101010101010101010111111111111111111111111111111111111111111111111111111111111111112121212121212121212121212121212121212121313131313131313131313131313131313131313131313131313131313131313040000402000000000000000000000000000000000000000000000000000000000000030390104f665850590ca7fbeb19d0ba1b2494bad8c5282a5c28429706e78f5452857fc0c84d1b6c5e0ee942b497d8733f262050e1385b6f6bb189bb0958d1698eb9c10e72500",
+        );
+    }
+
+    #[test]
+    fn pinned_compact_golden_commitment_v1() {
+        let sig = IrysSignature::new(Signature::test_signature());
+        let commitment_v1 =
+            CompactCommitment(CommitmentTransaction::V1(CommitmentV1WithMetadata {
+                tx: CommitmentTransactionV1 {
+                    id: H256::repeat_byte(0x20),
+                    anchor: H256::repeat_byte(0x21),
+                    signer: IrysAddress::from([0x22_u8; 20]),
+                    commitment_type: CommitmentTypeV1::Stake,
+                    chain_id: 1270,
+                    fee: 500,
+                    value: U256::from(20_000_u64),
+                    signature: sig,
+                },
+                metadata: CommitmentTransactionMetadata::default(),
+            }));
+        assert_compact_golden(
+            &commitment_v1,
+            "0122202020202020202020202020202020202020202020202020202020202020202020212121212121212121212121212121212121212121212121212121212121212122222222222222222222222222222222222222220104f601f40000000000000000000000000000000000000000000000000000000000004e2065850590ca7fbeb19d0ba1b2494bad8c5282a5c28429706e78f5452857fc0c84d1b6c5e0ee942b497d8733f262050e1385b6f6bb189bb0958d1698eb9c10e72500",
+        );
+    }
+
+    #[test]
+    fn pinned_compact_golden_commitment_v2() {
+        let sig = IrysSignature::new(Signature::test_signature());
+        let commitment_v2 =
+            CompactCommitment(CommitmentTransaction::V2(CommitmentV2WithMetadata {
+                tx: CommitmentTransactionV2 {
+                    id: H256::repeat_byte(0x30),
+                    anchor: H256::repeat_byte(0x31),
+                    signer: IrysAddress::from([0x32_u8; 20]),
+                    commitment_type: CommitmentTypeV2::Pledge {
+                        pledge_count_before_executing: 3,
+                    },
+                    chain_id: 1270,
+                    fee: 750,
+                    value: U256::from(950_u64),
+                    signature: sig,
+                },
+                metadata: CommitmentTransactionMetadata::default(),
+            }));
+        assert_compact_golden(
+            &commitment_v2,
+            "02222030303030303030303030303030303030303030303030303030303030303030303131313131313131313131313131313131313131313131313131313131313131323232323232323232323232323232323232323202030000000000000004f602ee00000000000000000000000000000000000000000000000000000000000003b665850590ca7fbeb19d0ba1b2494bad8c5282a5c28429706e78f5452857fc0c84d1b6c5e0ee942b497d8733f262050e1385b6f6bb189bb0958d1698eb9c10e72500",
+        );
+    }
+
+    #[test]
+    fn pinned_compact_golden_ledger_index_item() {
+        let ledger_item = CompactLedgerIndexItem(LedgerIndexItem {
+            total_chunks: 1_024,
+            tx_root: H256::repeat_byte(0x40),
+            ledger: DataLedger::Publish,
+        });
+        assert_compact_golden(
+            &ledger_item,
+            "020400404040404040404040404040404040404040404040404040404040404040404000",
+        );
+    }
+
+    /// `DataLedger::OneYear` has enum index 2 vs protocol ID 10, pinning
+    /// `reth_codecs`'s declaration-order discriminant encoding.
+    #[test]
+    fn pinned_compact_golden_ledger_index_item_one_year() {
+        let ledger_item = CompactLedgerIndexItem(LedgerIndexItem {
+            total_chunks: 2_048,
+            tx_root: H256::repeat_byte(0x41),
+            ledger: DataLedger::OneYear,
+        });
+        assert_compact_golden(
+            &ledger_item,
+            "020800414141414141414141414141414141414141414141414141414141414141414102",
+        );
+    }
+
+    #[test]
+    fn pinned_compact_golden_data_tx_header_publish_with_perm_fee() {
+        let sig = IrysSignature::new(Signature::test_signature());
+        let tx_v1 = DataTransactionHeaderV1 {
+            id: H256::repeat_byte(0x15),
+            anchor: H256::repeat_byte(0x16),
+            signer: IrysAddress::from([0x17_u8; 20]),
+            data_root: DataRoot(H256::repeat_byte(0x18)),
+            data_size: 524_288,
+            prefix_size: 128,
+            term_fee: BoundedFee::from(12_345_u64),
+            perm_fee: Some(BoundedFee::from(54_321_u64)),
+            ledger_id: 0,
+            chain_id: 1270,
+            signature: sig,
+            ..Default::default()
+        };
+        let tx_header = CompactTxHeader(DataTransactionHeader::V1(
+            DataTransactionHeaderV1WithMetadata {
+                tx: tx_v1,
+                metadata: DataTransactionMetadata::default(),
+            },
+        ));
+        assert_compact_golden(
+            &tx_header,
+            "0113100115151515151515151515151515151515151515151515151515151515151515151616161616161616161616161616161616161616161616161616161616161616171717171717171717171717171717171717171718181818181818181818181818181818181818181818181818181818181818180800008020000000000000000000000000000000000000000000000000000000000000303904f665850590ca7fbeb19d0ba1b2494bad8c5282a5c28429706e78f5452857fc0c84d1b6c5e0ee942b497d8733f262050e1385b6f6bb189bb0958d1698eb9c10e725002120000000000000000000000000000000000000000000000000000000000000d431",
+        );
+    }
+
+    #[test]
+    fn pinned_compact_golden_block_header_populated() {
+        use irys_types::{
+            Base64, DataTransactionLedger, H256List, PoaData, SystemTransactionLedger,
+            VDFLimiterInfo,
+        };
+
+        let sig = IrysSignature::new(Signature::test_signature());
+        let header_v1 = IrysBlockHeaderV1 {
+            block_hash: H256::repeat_byte(0x01),
+            signature: sig,
+            height: 42,
+            diff: U256::from(1000_u64),
+            cumulative_diff: U256::from(5000_u64),
+            solution_hash: H256::repeat_byte(0x02),
+            last_diff_timestamp: UnixTimestampMs::from(1_700_000_000_000_u128),
+            previous_solution_hash: H256::repeat_byte(0x03),
+            last_epoch_hash: H256::repeat_byte(0x04),
+            chunk_hash: H256::repeat_byte(0x05),
+            previous_block_hash: H256::repeat_byte(0x06),
+            previous_cumulative_diff: U256::from(4000_u64),
+            reward_address: IrysAddress::from([0x11_u8; 20]),
+            reward_amount: U256::from(100_000_u64),
+            miner_address: IrysAddress::from([0x22_u8; 20]),
+            timestamp: UnixTimestampMs::from(1_700_000_001_000_u128),
+            evm_block_hash: alloy_primitives::B256::repeat_byte(0x07),
+            treasury: U256::from(999_999_u64),
+            poa: PoaData {
+                partition_chunk_offset: 3,
+                partition_hash: H256::repeat_byte(0x08),
+                chunk: None,
+                ledger_id: Some(1),
+                tx_path: Some(Base64(vec![0xaa; 8])),
+                data_path: Some(Base64(vec![0xbb; 8])),
+            },
+            vdf_limiter_info: VDFLimiterInfo {
+                output: H256::repeat_byte(0x09),
+                global_step_number: 100,
+                seed: H256::repeat_byte(0x0a),
+                next_seed: H256::repeat_byte(0x0b),
+                prev_output: H256::repeat_byte(0x0c),
+                last_step_checkpoints: H256List(vec![H256::repeat_byte(0x0d)]),
+                steps: H256List(vec![H256::repeat_byte(0x0e), H256::repeat_byte(0x0f)]),
+                vdf_difficulty: Some(50_000),
+                next_vdf_difficulty: Some(50_000),
+            },
+            data_ledgers: vec![DataTransactionLedger {
+                ledger_id: 1,
+                tx_root: H256::repeat_byte(0x50),
+                tx_ids: H256List(vec![H256::repeat_byte(0x51)]),
+                total_chunks: 12,
+                expires: None,
+                proofs: None,
+                required_proof_count: None,
+            }],
+            system_ledgers: vec![SystemTransactionLedger {
+                ledger_id: 0,
+                tx_ids: H256List(vec![H256::repeat_byte(0x60)]),
+            }],
+            ..Default::default()
+        };
+        let block_header = CompactIrysBlockHeader(IrysBlockHeader::V1(header_v1));
+        assert_compact_golden(
+            &block_header,
+            "01018206040d08010101010101010101010101010101010101010101010101010101010101010165850590ca7fbeb19d0ba1b2494bad8c5282a5c28429706e78f5452857fc0c84d1b6c5e0ee942b497d8733f262050e1385b6f6bb189bb0958d1698eb9c10e725002a00000000000000000000000000000000000000000000000000000000000003e800000000000000000000000000000000000000000000000000000000000013880202020202020202020202020202020202020202020202020202020202020202018bcfe5680003030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404050505050505050505050505050505050505050505050505050505050505050506060606060606060606060606060606060606060606060606060606060606060000000000000000000000000000000000000000000000000000000000000fa071030808080808080808080808080808080808080808080808080808080808080808010108aaaaaaaaaaaaaaaa08bbbbbbbbbbbbbbbb111111111111111111111111111111111111111100000000000000000000000000000000000000000000000000000000000186a02222222222222222222222222222222222222222018bcfe56be80123000120606060606060606060606060606060606060606060606060606060606060606001460900015050505050505050505050505050505050505050505050505050505050505050012051515151515151515151515151515151515151515151515151515151515151510c0707070707070707070707070707070707070707070707070707070707070707310909090909090909090909090909090909090909090909090909090909090909640a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c01200d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d02200e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e200f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f02c35002c3500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f423f",
+        );
+    }
+
+    #[test]
+    fn pinned_compact_golden_commitment_tx_metadata() {
+        let commitment_meta =
+            CompactCommitmentTxMetadata(CommitmentTransactionMetadata::with_included_height(123));
+        assert_compact_golden(&commitment_meta, "01017b");
+    }
+
+    #[test]
+    fn pinned_compact_golden_data_tx_metadata() {
+        let data_meta = CompactDataTxMetadata(DataTransactionMetadata {
+            included_height: Some(100),
+            promoted_height: Some(105),
+        });
+        assert_compact_golden(&data_meta, "0301640169");
     }
 }

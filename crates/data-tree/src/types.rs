@@ -3,12 +3,112 @@
 //! bytes, which is a decode, not a proof.
 
 use core::fmt;
+use core::ops::Deref;
 
 /// SHA-256 digest width in bytes (spec §3, §5). Proofs are a sequence of these.
 pub const HASH_SIZE: usize = 32;
 
 /// Characters in the lowercase hex form of one digest.
 const HEX_LENGTH: usize = HASH_SIZE * 2;
+
+macro_rules! proof_bytes {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name(Vec<u8>);
+
+        impl $name {
+            /// Decode proof bytes supplied by a test, vector, or generic trust boundary.
+            pub fn from_untrusted_bytes(bytes: Vec<u8>) -> Self {
+                Self(bytes)
+            }
+
+            /// Borrow the encoded proof bytes.
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+
+            /// Return the unchanged encoded proof bytes.
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.0
+            }
+
+            /// Borrow the encoded proof as a slice.
+            pub fn as_slice(&self) -> &[u8] {
+                self.as_bytes()
+            }
+
+        }
+
+        impl AsRef<[u8]> for $name {
+            fn as_ref(&self) -> &[u8] {
+                self.as_bytes()
+            }
+        }
+
+        impl Deref for $name {
+            type Target = [u8];
+
+            fn deref(&self) -> &Self::Target {
+                self.as_bytes()
+            }
+        }
+
+        impl From<$name> for Vec<u8> {
+            fn from(path: $name) -> Self {
+                path.into_bytes()
+            }
+        }
+
+        impl PartialEq<$name> for Vec<u8> {
+            fn eq(&self, other: &$name) -> bool {
+                self.as_slice() == other.as_bytes()
+            }
+        }
+
+        impl PartialEq<Vec<u8>> for $name {
+            fn eq(&self, other: &Vec<u8>) -> bool {
+                self.as_bytes() == other.as_slice()
+            }
+        }
+
+        impl IntoIterator for $name {
+            type Item = u8;
+            type IntoIter = std::vec::IntoIter<u8>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.into_iter()
+            }
+        }
+    };
+}
+
+proof_bytes!(
+    /// A proof in the data tree. It cannot be used as an ingress-tree proof.
+    DataPath
+);
+
+proof_bytes!(
+    /// A proof in the signer-bound ingress tree.
+    IngressPath
+);
+
+impl DataPath {
+    /// Wrap proof bytes produced inside this crate.
+    pub(crate) fn from_generated(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Decode data-path bytes read from a database row.
+    pub fn from_database(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Decode data-path bytes carried by a transaction receipt.
+    pub fn from_receipt(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
 
 fn write_lower_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8; HASH_SIZE]) -> fmt::Result {
     const HEX_ALPHABET: &[u8] = b"0123456789abcdef";
@@ -91,12 +191,12 @@ impl DataRoot {
 hash_id!(
     /// Size and geometry witness (spec §3).
     ///
-    /// `H(0x02 ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))`.
+    /// Tagged hash of `be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)`.
     SizeWitness
 );
 
 hash_id!(
-    /// Identity of a v2 upload: `node(data_root, size_witness)` (spec §4).
+    /// Identity of a v2 upload: the data-commitment tagged hash (spec §4).
     ///
     /// Verify a chunk or a segment only against an anchored commitment (spec §6).
     /// An anchored commitment is one taken from a source the verifier already
@@ -130,13 +230,13 @@ hash_id!(
     /// segment indexes computed from the claimed size, a proof of the rightmost
     /// data segment passes for no other size (spec §6, §9).
     ///
-    /// `node(data_root, size_witness(G, claimed n))` equals the re-derived
+    /// The data-commitment tagged hash for the claimed size equals the re-derived
     /// commitment, so the proof passes against it and fails against the anchored
     /// commitment. A proof that still carries the true witness fails earlier,
     /// before the climb: the last hash is not `size_witness(G, claimed n)`.
     ///
     /// Across geometries the commitment differs. `size_witness` binds `chunk_size`
-    /// and `segments_per_chunk`, so `node(data_root, size_witness(G', n'))`
+    /// and `segments_per_chunk`, so the data-commitment tagged hash under `G'`
     /// is not the commitment under `G`. Equal steps and an equal `chunk_len` are
     /// not the accept rule under `G'`.
     ///

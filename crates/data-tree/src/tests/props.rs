@@ -2,11 +2,11 @@
 
 use proptest::prelude::*;
 
+use super::{verify_chunk, verify_segment};
 use crate::DataTree;
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
 use crate::types::HASH_SIZE;
-use crate::verify::{verify_chunk, verify_segment};
 
 proptest! {
     #[test]
@@ -53,7 +53,7 @@ fn check_chunk(
     )
     .unwrap_err();
     prop_assert_eq!(err, VerifyError::CommitmentMismatch);
-    check_proof_mutation(proof, |flipped_proof| {
+    check_proof_mutation(proof.into_bytes(), |flipped_proof| {
         verify_chunk(
             geometry,
             commitment,
@@ -140,7 +140,7 @@ fn check_segment(
         .unwrap_err();
         prop_assert_eq!(err, VerifyError::CommitmentMismatch);
     }
-    check_proof_mutation(proof, |flipped_proof| {
+    check_proof_mutation(proof.into_bytes(), |flipped_proof| {
         verify_segment(
             geometry,
             commitment,

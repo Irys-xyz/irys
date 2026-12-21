@@ -24,12 +24,13 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 11] = [
+const VECTOR_FILE_NAMES: [&str; 12] = [
     "chunk_proofs.json",
     "ingress-independent.json",
     "ingress.json",
     "multi_segment.json",
     "negative.json",
+    "noted_tree.json",
     "primitives.json",
     "roots_mainnet.json",
     "roots_testing.json",
@@ -99,6 +100,41 @@ struct VectorFile<T> {
 struct GeometryJson {
     chunk_size: u64,
     segments_per_chunk: u32,
+}
+
+#[derive(Deserialize)]
+struct NotedLeafVector {
+    value: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum NotedTreeCase {
+    Positive {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        proofs: Vec<NotedProofVector>,
+    },
+    Negative {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        leaf_index: usize,
+        leaf_count: usize,
+        proof: String,
+        expected_error: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct NotedProofVector {
+    leaf_index: usize,
+    value: String,
+    start: u64,
+    end: u64,
+    proof: String,
 }
 
 impl GeometryJson {
@@ -554,6 +590,92 @@ fn reference_matches_primitive_vectors() {
     }
 }
 
+#[test]
+fn reference_matches_noted_tree_vectors() {
+    let file = read_vector_file::<NotedTreeCase>("noted_tree.json");
+    for case in file.cases {
+        match case {
+            NotedTreeCase::Positive {
+                name,
+                leaves,
+                root,
+                proofs,
+            } => {
+                let leaves = reference_noted_leaves(&leaves);
+                let expected_root = reference::noted_root(&reference::TEST_NOTED_DOMAIN, &leaves);
+                assert_eq!(hex_of(&expected_root), root, "{name}");
+                for vector in proofs {
+                    let proof = reference::noted_proof(
+                        &reference::TEST_NOTED_DOMAIN,
+                        &leaves,
+                        vector.leaf_index,
+                    );
+                    assert_eq!(hex_of(&proof), vector.proof, "{name}");
+                    assert_eq!(
+                        reference::validate_noted(
+                            &reference::TEST_NOTED_DOMAIN,
+                            &expected_root,
+                            vector.leaf_index,
+                            leaves.len(),
+                            &proof,
+                        ),
+                        Ok((hash_of(&vector.value), vector.start, vector.end)),
+                        "{name}"
+                    );
+                }
+            }
+            NotedTreeCase::Negative {
+                name,
+                leaves,
+                root,
+                leaf_index,
+                leaf_count,
+                proof,
+                expected_error,
+            } => {
+                let leaves = reference_noted_leaves(&leaves);
+                let proof = hex::decode(proof).expect("proof hex");
+                let honest = reference::noted_root(&reference::TEST_NOTED_DOMAIN, &leaves);
+                if matches!(
+                    name.as_str(),
+                    "rule_a_leaf_note" | "rule_b_right_pivot" | "rule_c_left_pivot"
+                ) {
+                    let forged = reference::forged_noted_root(
+                        &reference::TEST_NOTED_DOMAIN,
+                        leaf_index,
+                        leaf_count,
+                        &proof,
+                    );
+                    assert_eq!(hex_of(&forged), root, "{name}");
+                    assert_ne!(hex_of(&honest), root, "{name}");
+                } else if name == "nonzero_root_at_zero_count" {
+                    assert_ne!(hex_of(&honest), root, "{name}");
+                } else {
+                    assert_eq!(hex_of(&honest), root, "{name}");
+                }
+                assert_eq!(
+                    reference::validate_noted(
+                        &reference::TEST_NOTED_DOMAIN,
+                        &hash_of(&root),
+                        leaf_index,
+                        leaf_count,
+                        &proof,
+                    ),
+                    Err(expected_error.as_str()),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+fn reference_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<(Hash, u64)> {
+    leaves
+        .iter()
+        .map(|leaf| (hash_of(&leaf.value), leaf.size))
+        .collect()
+}
+
 fn check_root_file(file_name: &str) {
     let file = read_vector_file::<RootCase>(file_name);
     let geometry = file.geometry.expect("root file geometry");
@@ -632,27 +754,27 @@ fn reference_rederives_every_printed_ingress_value() {
     let signer = [0x31; 20];
     assert_eq!(
         hex_of(&reference::ingress_segment_leaf(&signer, b"segment")),
-        "fcf16a1cd50e0eb8d33bcfaa4d529ac8a3993b51cfa0ab28514bb85cfb9e3fca"
+        "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002"
     );
     assert_eq!(
         hex_of(&reference::ingress_empty(&signer, 0)),
-        "0b61b49d1022b3768ea85ae73f92d2995b189eb012228eca13e889fe565cdef3"
+        "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d"
     );
 
     let cases = [
         (
             Geometry::new(32, 4).unwrap(),
-            "4b904bdf79780c1e567865174b000f4f44ab0df700ab89300784058635317bc3",
-            "79edcae98d1bd3ef9ebe4ca9a4c5f001a3537a6066e65c3d441ba947a6e3da19",
-            "633d830868991d9b86ef79df2e928c616ada8ad1abd913917eccb0e79b111a99",
-            "6c90b455c5d71bac420b0eb78c41203660f7aaaaf9b79fc3b3696ca0e9478695",
+            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
+            "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
+            "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
+            "240e58826a0a67a9eb327072d01ba3b803eacf93b749de4e78f492a4cbb13b80",
         ),
         (
             Geometry::new(262_144, 64).unwrap(),
-            "b967f765443088decff43bcb6f19d3236444250ba75226770d969811721d1c3c",
-            "925c26cd6607ae2f94a8b22eb4cdc4a62ab0ebb128fbe2b8976a61f78810bdb1",
-            "dc676f02c212c9df1568c924bcb121c48ba04591f5bb929475da23654e2b067c",
-            "f9b0ff08aa24e0918f696be7f8cdf898d64b6e611d4c9642ef04d7b0573fb85e",
+            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
+            "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
+            "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
+            "3a0d7aed1da23b1129fbaf0ff9b6024782bd64bdf97d2d5c04bb70eb635e0fa1",
         ),
     ];
     for (geometry, expected_empty, expected_chunk, expected_witness, expected_root) in cases {
@@ -1022,9 +1144,10 @@ fn claimed_inputs(
             let source = uploads.get(geometry, pattern, case.source_data_size);
             assert_eq!(source.chunk_count(), 1, "{name}: one chunk");
             let bytes = source.chunk_bytes(case.chunk_index);
-            let commitment = reference::node(
+            let commitment = reference::data_commitment(
+                &source.geometry,
                 &reference::chunk_root(&source.geometry, &bytes),
-                &source.size_witness(),
+                case.data_size,
             );
             (bytes, source.chunk_proof(case.chunk_index), commitment)
         }
@@ -1153,9 +1276,85 @@ mod differential {
     use super::pattern_bytes;
     use super::{BTreeSet, Geometry, Hash, MOD251, Rejection, reference};
     use irys_data_tree::{
-        DataCommitment, DataTree, Geometry as CrateGeometry, MAX_SUBTREE_HEIGHT, SubtreeHeight,
-        VerifyError, depth, empty,
+        DataCommitment, DataTree, Geometry as CrateGeometry, MAX_SUBTREE_HEIGHT, NotedTree,
+        SubtreeHeight, TxRootDomain, TxRootEntry, VerifyError, depth, empty,
     };
+
+    #[test]
+    fn reference_matches_tx_root_domain_entries() {
+        let chunk_size = 32_u64;
+        let entries = [
+            TxRootEntry {
+                ledger_id: 0,
+                tx_id: [0x11; 32],
+                data_root: [0x22; 32],
+                data_size: 64,
+                prefix_size: 0,
+                metadata_format: 1,
+                chunk_size,
+            },
+            TxRootEntry {
+                ledger_id: 0,
+                tx_id: [0x33; 32],
+                data_root: [0x44; 32],
+                data_size: 33, // partial final chunk -> width 2
+                prefix_size: 16,
+                metadata_format: 2,
+                chunk_size,
+            },
+            TxRootEntry {
+                ledger_id: 0,
+                tx_id: [0x55; 32],
+                data_root: [0x66; 32],
+                data_size: 1, // partial final chunk -> width 1
+                prefix_size: 7,
+                metadata_format: 1,
+                chunk_size,
+            },
+        ];
+
+        let ref_leaves: Vec<(Hash, u64)> = entries
+            .iter()
+            .map(|entry| {
+                let mut msg = Vec::with_capacity(85);
+                msg.extend_from_slice(&entry.ledger_id.to_be_bytes());
+                msg.extend_from_slice(&entry.tx_id);
+                msg.extend_from_slice(&entry.data_root);
+                msg.extend_from_slice(&entry.data_size.to_be_bytes());
+                msg.extend_from_slice(&entry.prefix_size.to_be_bytes());
+                msg.push(entry.metadata_format);
+                assert_eq!(msg.len(), 85);
+                let value = reference::tagged_hash("irys/l1/tx-root/v2/tx-entry", &msg);
+                let width = entry.data_size.div_ceil(entry.chunk_size);
+                (value, width)
+            })
+            .collect();
+
+        let tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("noted tx_root tree");
+        let ref_root = reference::noted_root(&reference::TEST_NOTED_DOMAIN, &ref_leaves);
+        assert_eq!(tree.root().as_bytes(), &ref_root);
+
+        let mut expected_start = 0_u64;
+        for (index, (ref_value, width)) in ref_leaves.iter().enumerate() {
+            let proof = tree.proof(index).expect("proof");
+            let ref_proof =
+                reference::noted_proof(&reference::TEST_NOTED_DOMAIN, &ref_leaves, index);
+            assert_eq!(proof.as_bytes(), ref_proof.as_slice(), "leaf {index}");
+            let expected_end = expected_start + width;
+            assert_eq!(
+                reference::validate_noted(
+                    &reference::TEST_NOTED_DOMAIN,
+                    &ref_root,
+                    index,
+                    ref_leaves.len(),
+                    proof.as_bytes(),
+                ),
+                Ok((*ref_value, expected_start, expected_end)),
+                "leaf {index}"
+            );
+            expected_start = expected_end;
+        }
+    }
 
     /// spec §2 mainnet geometry.
     const MAINNET_CHUNK_SIZE: u64 = 262_144;
@@ -1324,7 +1523,7 @@ mod differential {
                     &input.bytes,
                     &input.proof,
                 ),
-                irys_data_tree::verify_chunk(
+                crate::verify_chunk(
                     &pair.crate_geometry,
                     &anchored,
                     input.data_size,
@@ -1343,7 +1542,7 @@ mod differential {
                     &input.bytes,
                     &input.proof,
                 ),
-                irys_data_tree::verify_segment(
+                crate::verify_segment(
                     &pair.crate_geometry,
                     &anchored,
                     input.data_size,

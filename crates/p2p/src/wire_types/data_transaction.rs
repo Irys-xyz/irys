@@ -15,13 +15,11 @@ pub struct DataTransactionHeaderV1Inner {
     pub data_size: u64,
     #[serde(with = "irys_types::string_u64")]
     pub prefix_size: u64,
-    pub prefix_hash: H256,
     pub term_fee: BoundedFee,
     pub ledger_id: u32,
     #[serde(with = "irys_types::string_u64")]
     pub chain_id: u64,
     pub signature: IrysSignature,
-    #[serde(default)]
     pub metadata_format: u8,
     #[serde(default)]
     pub perm_fee: Option<BoundedFee>,
@@ -44,7 +42,7 @@ impl_versioned_tx_from!(
             meta: irys_types::DataTransactionHeaderV1WithMetadata,
             tx: irys_types::DataTransactionHeaderV1,
             fields {
-                id, anchor, signer, data_root, data_size, prefix_size, prefix_hash,
+                id, anchor, signer, data_root, data_size, prefix_size,
                 term_fee, ledger_id, chain_id, signature, metadata_format, perm_fee,
             }
         },

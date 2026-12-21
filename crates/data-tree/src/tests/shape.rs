@@ -221,7 +221,8 @@ fn assert_chunk_proof(
     let mut expect_proof = concatenated_path(expect_path);
     expect_proof.extend_from_slice(size_witness(&Geometry::TESTING, tree.data_size()).as_bytes());
     assert_eq!(
-        proof, expect_proof,
+        proof.as_bytes(),
+        expect_proof,
         "path ‖ size_witness C={chunk_count} c={chunk_index}"
     );
     let hash_count = depth(chunk_index, chunk_count).expect("chunk_index is below chunk_count") + 1;

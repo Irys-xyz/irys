@@ -1595,7 +1595,7 @@ impl StorageModule {
             }
             Err(error) => return Err(OccupyFailure::Write(error.into())),
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_sync_paused(super::SyncPausePoint::AfterOccupyResolved);
 
         let data_path = Arc::new(chunk.data_path.0.clone());
@@ -5092,6 +5092,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            irys_types::DataLedger::Publish,
         )?;
         Ok(UnpackedChunk {
             data_root: DataRoot(data_root),
@@ -6454,6 +6455,7 @@ mod tests {
             &path,
             LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
             0,
+            irys_types::DataLedger::Publish,
         )?;
         Ok(UnpackedChunk {
             data_root: DataRoot(data_root),

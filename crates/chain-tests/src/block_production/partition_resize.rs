@@ -8,7 +8,7 @@ use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
 use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
     ConsensusConfig, H256, NodeConfig, PartitionChunkOffset, U256, UnixTimestamp,
-    hardfork_config::Fission,
+    VersionDiscriminant as _, hardfork_config::Fission,
 };
 use rstest::rstest;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -100,7 +100,9 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     assert!(parent.partition_resize.is_none());
     assert_eq!(parent.partition_chunks(), 20);
     let previous = node.get_block_by_height(3).await?;
+    assert_eq!(previous.version(), 1);
     let activation = node.mine_block().await?;
+    assert_eq!(activation.version(), 1);
     let epoch = node
         .node_ctx
         .block_tree_guard
@@ -161,6 +163,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     )
     .await?;
     let child = node.mine_block().await?;
+    assert_eq!(child.version(), 2);
     assert!(u64::from(child.poa.partition_chunk_offset) < 8);
     assert_eq!(child.diff, activation.diff);
     assert_eq!(
@@ -235,7 +238,12 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
         initial_floor
     );
     let after_restart = restarted.mine_block().await?;
+    assert_eq!(after_restart.version(), 2);
     assert!(u64::from(after_restart.poa.partition_chunk_offset) < 8);
+    let stored_pre_fission = restarted.get_block_by_height_from_index(3, true)?;
+    assert_eq!(stored_pre_fission.version(), 1);
+    assert!(stored_pre_fission.poa.chunk.is_some());
+    assert!(stored_pre_fission.is_signature_valid());
     // A historical entropy proof above the new bound remains reproducible
     // after its original disk suffix is gone. The same offset is invalid for children.
     let mut historical_poa = previous.poa.clone();
