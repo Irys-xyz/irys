@@ -8,6 +8,8 @@ pub mod execution_payload_cache;
 pub mod forkchoice_markers;
 mod index_read_metrics;
 
+#[cfg(any(test, feature = "test-utils"))]
+pub use index_read_metrics::index_reads_for_test;
 pub use index_read_metrics::{
     CACHE_RECLAIM, DATA_SYNC, INDEX_HEAL, MIGRATION, PLACEMENT, trace_index_read, with_index_caller,
 };

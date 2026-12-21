@@ -3080,16 +3080,14 @@ async fn cleared_assignment_requeues_a_ledger_fetch() {
     );
 }
 
-#[test_log::test(tokio::test)]
-async fn dispatch_rejects_a_proof_signer_outside_its_range() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let config = test_config(tmp.path().to_path_buf(), 4);
-    let storage_module = packed_sm(&config, 4);
-    let db = open_test_db(&config);
-    let (data_transaction, _) = signed_tx(&config, 2);
-    index_and_settle(&storage_module, &data_transaction, 1);
-
-    let signer = IrysAddress::from([44_u8; 20]);
+/// Cache the data root and one ingress proof by `signer` for `chunk_range`.
+fn store_proof_range(
+    db: &DatabaseProvider,
+    config: &Config,
+    data_transaction: &DataTransaction,
+    signer: IrysAddress,
+    chunk_range: std::ops::Range<u32>,
+) {
     db.update_cache_eyre(|tx| {
         cache_data_root(
             tx,
@@ -3102,8 +3100,8 @@ async fn dispatch_rejects_a_proof_signer_outside_its_range() {
             tx_id: data_transaction.header.id,
             data_root: data_transaction.header.data_root,
             data_size: data_transaction.header.data_size,
-            chunk_start: 0,
-            chunk_end: 1,
+            chunk_start: chunk_range.start,
+            chunk_end: chunk_range.end,
             ingress_root: irys_types::IngressRoot(H256::random()),
             chain_id: config.consensus.chain_id,
             anchor: H256::zero(),
@@ -3121,6 +3119,19 @@ async fn dispatch_rejects_a_proof_signer_outside_its_range() {
         Ok(())
     })
     .expect("store proof range");
+}
+
+#[test_log::test(tokio::test)]
+async fn dispatch_rejects_a_proof_signer_outside_its_range() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let storage_module = packed_sm(&config, 4);
+    let db = open_test_db(&config);
+    let (data_transaction, _) = signed_tx(&config, 2);
+    index_and_settle(&storage_module, &data_transaction, 1);
+
+    let signer = IrysAddress::from([44_u8; 20]);
+    store_proof_range(&db, &config, &data_transaction, signer, 0..1);
 
     let (mut orchestrator, fetcher) =
         make_orchestrator_with_db(Arc::clone(&storage_module), &config, db);
@@ -3201,6 +3212,156 @@ async fn dispatch_does_not_spin_when_ledger_offsets_are_gone() {
     assert!(
         orch.ready_offsets.contains(&offset),
         "the offset is back on the ready queue"
+    );
+}
+
+fn assert_placement_read_failure_yields_to_next_offset(use_assignee: bool) {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let sm = packed_sm(&config, 4);
+    let (tx, _) = signed_tx(&config, 2);
+    index_and_settle(&sm, &tx, 1);
+    let db = open_test_db(&config);
+    // A peer with no assignment for this slot serves only the chunks its proof covers.
+    store_proof_range(&db, &config, &tx, IrysAddress::from([45_u8; 20]), 0..2);
+    let (mut orch, _fetcher) = make_orchestrator_with_db(Arc::clone(&sm), &config, db);
+    let peer = if use_assignee {
+        add_assigned_peer(&mut orch, &config, 44, 9044)
+    } else {
+        let other_slot = PartitionAssignment {
+            ledger_id: Some(DataLedger::Publish.into()),
+            slot_index: Some(9),
+            miner_address: IrysAddress::from([45_u8; 20]),
+            partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+        };
+        add_peer_with_assignment(&mut orch, &config, 45, 9045, other_slot)
+    };
+    let failing = PartitionChunkOffset::from(0);
+    let next = PartitionChunkOffset::from(1);
+    insert_request(&mut orch, failing, ChunkRequestState::Pending, true);
+    insert_request(&mut orch, next, ChunkRequestState::Pending, true);
+    orch.fail_dispatch_placement_read = Some(failing);
+    let before = Instant::now();
+
+    assert!(
+        orch.dispatch_next(),
+        "a placement read failure must not stop the dispatch round"
+    );
+    let request = &orch.chunk_requests[&failing];
+    assert!(
+        matches!(
+            request.request_state,
+            ChunkRequestState::Delayed { retry_at } if retry_at > before
+        ),
+        "the failed offset must wait for the retry backoff"
+    );
+    assert!(
+        request.excluded.is_empty(),
+        "the local error blames no peer"
+    );
+    assert!(!orch.ready_offsets.contains(&failing));
+    assert!(matches!(
+        orch.chunk_requests[&next].request_state,
+        ChunkRequestState::Requested(requested_peer, _) if requested_peer == peer
+    ));
+}
+
+#[test_log::test(tokio::test)]
+async fn placement_read_failure_delays_offset_and_continues_round() {
+    assert_placement_read_failure_yields_to_next_offset(true);
+    assert_placement_read_failure_yields_to_next_offset(false);
+}
+
+/// A placement-read delay is a local fault, so the exhaustion counter stays
+/// put. The counter moves when every current peer is already excluded, or
+/// when every current peer is absent for this offset. It breaks if the
+/// record moves into `delay_request`: the placement path would count too.
+#[test_log::test(tokio::test)]
+async fn peers_exhausted_count_skips_a_placement_delay() {
+    let count = Arc::new(AtomicU64::new(0));
+    metrics::PEERS_EXHAUSTED_OBSERVER
+        .scope(Arc::clone(&count), async {
+            let before_placement = count.load(Ordering::Relaxed);
+            assert_placement_read_failure_yields_to_next_offset(true);
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                before_placement,
+                "a placement-read delay is not peer exhaustion"
+            );
+
+            let before_excluded = count.load(Ordering::Relaxed);
+            dispatch_with_every_peer_excluded();
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                before_excluded + 1,
+                "every current peer excluded counts once"
+            );
+
+            let before_absent = count.load(Ordering::Relaxed);
+            dispatch_with_every_peer_absent();
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                before_absent + 1,
+                "every current peer absent counts once"
+            );
+        })
+        .await;
+}
+
+fn dispatch_with_every_peer_excluded() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let sm = packed_sm(&config, 4);
+    let mut orch = make_orchestrator(sm, &config);
+    let peer = add_assigned_peer(&mut orch, &config, 70, 9070);
+    let offset = PartitionChunkOffset::from(0);
+    insert_request(&mut orch, offset, ChunkRequestState::Pending, true);
+    orch.chunk_requests
+        .get_mut(&offset)
+        .expect("request")
+        .excluded
+        .insert(peer);
+
+    assert!(
+        !orch.dispatch_next(),
+        "no peer remains, so the round does not start a fetch"
+    );
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset].request_state,
+            ChunkRequestState::Delayed { .. }
+        ),
+        "the offset waits instead of being fetched"
+    );
+}
+
+fn dispatch_with_every_peer_absent() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let sm = packed_sm(&config, 4);
+    let mut orch = make_orchestrator(sm, &config);
+    let peer = add_assigned_peer(&mut orch, &config, 71, 9071);
+    let offset = PartitionChunkOffset::from(0);
+    insert_request(&mut orch, offset, ChunkRequestState::Pending, true);
+    orch.assignee_intervals = AssigneeIntervals::new(0);
+    orch.assignee_intervals
+        .insert_known(peer, (0, 3), Vec::new(), Instant::now());
+    assert!(
+        orch.chunk_requests[&offset].excluded.is_empty(),
+        "absence is not an exclusion entry"
+    );
+
+    assert!(
+        !orch.dispatch_next(),
+        "an absent peer set does not start a fetch"
+    );
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset].request_state,
+            ChunkRequestState::Delayed { .. }
+        ),
+        "the offset waits instead of being fetched"
     );
 }
 
@@ -3594,19 +3755,55 @@ async fn body_in_ingress_survives_peer_removal_and_slot_sweep() {
     start_slot(&orch, peer);
     assert_eq!(peer_active(&orch, peer), 2);
 
-    orch.release_in_flight_peer_slots();
+    orch.remove_peer(peer);
     assert_eq!(
         peer_active(&orch, peer),
         1,
         "only the fetch still on the network is released"
     );
-
-    orch.remove_peer(peer);
     assert!(orch.body_awaiting_ingress(delivered, peer, attempt));
     assert!(matches!(
         orch.chunk_requests[&in_flight].request_state,
         ChunkRequestState::Pending
     ));
+
+    orch.release_in_flight_peer_slots();
+    assert_eq!(
+        peer_active(&orch, peer),
+        1,
+        "a requeued fetch is not released a second time"
+    );
+}
+
+/// The miner can rejoin before its manager is dropped, so the manager stays.
+/// Removal must give back the slots of the fetches it requeues, and a late
+/// result from such a fetch must not take a slot back.
+#[test_log::test(tokio::test)]
+async fn peer_removal_releases_requeued_slots_on_a_kept_manager() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let sm = packed_sm(&config, 4);
+    let mut orch = make_orchestrator(sm, &config);
+    let peer = add_assigned_peer(&mut orch, &config, 65, 9165);
+    let offsets = [PartitionChunkOffset::from(0), PartitionChunkOffset::from(1)];
+    for offset in offsets {
+        insert_requested(&mut orch, offset, peer);
+        start_slot(&orch, peer);
+    }
+    assert_eq!(peer_active(&orch, peer), 2);
+
+    orch.remove_peer(peer);
+    orch.add_peer(peer);
+    assert_eq!(peer_active(&orch, peer), 0, "requeued fetches hold no slot");
+
+    for offset in offsets {
+        assert!(orch.on_chunk_fetched(offset, peer).is_err());
+    }
+    assert_eq!(
+        peer_active(&orch, peer),
+        0,
+        "a late result releases nothing"
+    );
 }
 
 // === Assignee interval hints ===

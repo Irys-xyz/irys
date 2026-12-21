@@ -227,6 +227,12 @@ impl DataRequestTracker {
         self.request_history.get(peer_id).map(|entry| entry.clone())
     }
 
+    /// Drops recorded peers so the next check shows which id arrived.
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        self.request_history.clear();
+    }
+
     /// Cleanup expired entries to prevent memory growth
     #[cfg(test)]
     fn cleanup_expired_entries(&self) {

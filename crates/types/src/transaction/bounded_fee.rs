@@ -128,7 +128,12 @@ impl<'de> Deserialize<'de> for BoundedFee {
     where
         D: Deserializer<'de>,
     {
-        let amount = U256::deserialize(deserializer)?;
+        // `U256::from_dec_str("")` returns zero. An empty fee is not zero.
+        let text = String::deserialize(deserializer)?;
+        if text.is_empty() {
+            return Err(serde::de::Error::custom("empty fee string"));
+        }
+        let amount = U256::from_dec_str(&text).map_err(serde::de::Error::custom)?;
         Ok(Self::new(amount))
     }
 }
