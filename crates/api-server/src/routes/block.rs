@@ -7,8 +7,11 @@ use actix_web::{
 use irys_actors::block_tree_service;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_types::ToBase58 as _;
-use irys_types::{CombinedBlockHeader, ExecutionHeader, H256};
-use reth::{providers::BlockReader as _, revm::primitives::alloy_primitives::TxHash};
+use irys_types::{CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader};
+use reth::{
+    providers::BlockReader as _,
+    revm::primitives::alloy_primitives::{B256, TxHash},
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, str::FromStr};
 
@@ -93,6 +96,59 @@ fn hash_from_migrated_index(
     })
 }
 
+/// Resolves a Reth block lookup for an Irys block.
+/// `Ok(None)` means Reth has no execution block for that hash and maps to 404.
+/// A provider error (`Err`) maps to 500.
+fn resolve_reth_block_by_hash<B, E: Display>(
+    block_hash: H256,
+    evm_block_hash: B256,
+    lookup: Result<Option<B>, E>,
+) -> Result<B, ApiError> {
+    lookup
+        .map_err(|err| {
+            tracing::error!(
+                block.hash = %block_hash,
+                block.evm_block_hash = %evm_block_hash,
+                custom.error = %err,
+                "Error looking up execution block in Reth"
+            );
+            ApiError::Internal {
+                err: "DB error".to_string(),
+            }
+        })?
+        .ok_or_else(|| {
+            tracing::warn!(
+                block.hash = %block_hash,
+                block.evm_block_hash = %evm_block_hash,
+                "Execution block not found in Reth"
+            );
+            ApiError::ErrNoId {
+                id: block_hash.to_string(),
+                err: "execution block not found".to_string(),
+            }
+        })
+}
+
+fn combine_block_headers(
+    irys_header: IrysBlockHeader,
+    reth_block: <irys_reth_node_bridge::node::NodeProvider as reth::providers::BlockReader>::Block,
+) -> CombinedBlockHeader {
+    let exec_txs = reth_block
+        .body
+        .transactions
+        .iter()
+        .map(|tx| *tx.hash())
+        .collect::<Vec<TxHash>>();
+
+    CombinedBlockHeader {
+        irys: irys_header,
+        execution: ExecutionHeader {
+            header: reth_block.header,
+            transactions: exec_txs,
+        },
+    }
+}
+
 fn get_block_by_hash(
     state: &web::Data<ApiState>,
     block_hash: H256,
@@ -114,37 +170,16 @@ fn get_block_by_hash(
                 }
             })?;
 
-    let reth_block = match state
-        .reth_provider
-        .provider
-        .block_by_hash(irys_header.evm_block_hash)
-        .ok()
-        .flatten()
-    {
-        Some(r) => r,
-        None => {
-            return Err(ApiError::Internal {
-                err: String::from("db error"),
-            });
-        }
-    };
+    let reth_block = resolve_reth_block_by_hash(
+        block_hash,
+        irys_header.evm_block_hash,
+        state
+            .reth_provider
+            .provider
+            .block_by_hash(irys_header.evm_block_hash),
+    )?;
 
-    let exec_txs = reth_block
-        .body
-        .transactions
-        .iter()
-        .map(|tx| *tx.hash())
-        .collect::<Vec<TxHash>>();
-
-    let cbh = CombinedBlockHeader {
-        irys: irys_header,
-        execution: ExecutionHeader {
-            header: reth_block.header,
-            transactions: exec_txs,
-        },
-    };
-
-    Ok(web::Json(cbh))
+    Ok(web::Json(combine_block_headers(irys_header, reth_block)))
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -215,6 +250,28 @@ mod tests {
             hash_from_migrated_index(9, Ok(Some(present)), "9").expect("present row"),
             present
         );
+    }
+
+    #[test]
+    fn reth_block_by_hash_maps_provider_error_to_500_and_not_found_to_404() {
+        let block_hash = H256::repeat_byte(0x11);
+        let evm_hash = B256::repeat_byte(0x22);
+
+        let provider_err = resolve_reth_block_by_hash::<u32, _>(
+            block_hash,
+            evm_hash,
+            Err("synthetic reth provider error"),
+        )
+        .expect_err("provider error must fail");
+        assert_eq!(provider_err.status_code().as_u16(), 500);
+
+        let missing = resolve_reth_block_by_hash::<u32, &str>(block_hash, evm_hash, Ok(None))
+            .expect_err("missing execution block must map to 404");
+        assert_eq!(missing.status_code().as_u16(), 404);
+
+        let present = resolve_reth_block_by_hash::<u32, &str>(block_hash, evm_hash, Ok(Some(7)))
+            .expect("present execution block");
+        assert_eq!(present, 7);
     }
 
     proptest! {

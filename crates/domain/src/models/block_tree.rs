@@ -797,6 +797,28 @@ impl BlockTree {
         self.longest_chain_cache.clone()
     }
 
+    /// Collects the canonical chain ending at `tip_hash` (oldest → newest),
+    /// walking parent pointers up to `block_tree_depth` blocks — the same chain
+    /// `update_longest_chain_cache` builds once `self.tip = *tip_hash`.
+    #[must_use]
+    pub fn canonical_chain_from_tip(&self, tip_hash: &BlockHash) -> Vec<BlockTreeEntry> {
+        let mut chain = Vec::new();
+        let mut current = *tip_hash;
+        let mut blocks_to_collect = self.consensus_config.block_tree_depth;
+
+        while let Some(entry) = self.blocks.get(&current) {
+            chain.push(make_block_tree_entry(Arc::clone(&entry.block)));
+            if blocks_to_collect == 0 || entry.block.header().height == 0 {
+                break;
+            }
+            blocks_to_collect -= 1;
+            current = entry.block.header().previous_block_hash;
+        }
+
+        chain.reverse();
+        chain
+    }
+
     #[must_use]
     pub fn get_latest_canonical_entry(&self) -> &BlockTreeEntry {
         self.longest_chain_cache

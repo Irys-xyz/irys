@@ -207,12 +207,26 @@ enum DiscardKind {
     Invalid,
 }
 
-/// A tip move made by `BlockTreeServiceInner::try_move_tip_to` under the block tree
-/// write lock. `publish_tip_move` sends it to the other services after the lock is
-/// released, because those sends wait on the other services.
+/// A tip move prepared by `BlockTreeServiceInner::prepare_tip_move` before the
+/// fork-choice update is sent to Reth. `commit_and_publish_tip_move` applies the
+/// FCU in Reth first, then commits `cache.mark_tip` and `cache.prune` so readers
+/// never see `block_tree.tip` ahead of Reth's canonical head, and finally fans
+/// out downstream events and migration.
 struct TipMove {
     /// The new tip.
     new_tip: Arc<IrysBlockHeader>,
+    /// The previous tip hash, for transition logging.
+    old_tip_hash: BlockHash,
+    /// The previous tip height, for transition logging.
+    old_tip_height: u64,
+    /// Retention depth to pass to `cache.prune` after `cache.mark_tip`.
+    prune_depth: u64,
+    /// True when `prepare_tip_move` already committed `recover_from_network_partition`,
+    /// `cache.mark_tip`, and `cache.prune` before `emit_fcu` (index-rolling reorgs,
+    /// where `block_index` must be truncated before Reth can overwrite old-fork disk
+    /// blocks). False on normal extensions and shallow reorgs, where `mark_tip` and
+    /// `prune` are deferred until after `emit_fcu` succeeds.
+    tip_already_committed: bool,
     /// Fork-choice markers of the new canonical chain.
     fcu_markers: ForkChoiceMarkers,
     /// Set when the move abandons blocks of the old canonical chain.
@@ -915,7 +929,7 @@ impl BlockTreeServiceInner {
                 );
                 return Ok(());
             };
-            let tip_move = self.try_move_tip_to(&mut cache, block_hash)?;
+            let tip_move = self.prepare_tip_move(&mut cache, block_hash)?;
 
             let state = cache
                 .get_block_and_status(&block_hash)
@@ -925,8 +939,20 @@ impl BlockTreeServiceInner {
             (tip_move, state)
         }; // RwLockWriteGuard is dropped here, before the await
 
-        match tip_move {
-            Some(tip_move) => self.publish_tip_move(tip_move).await?,
+        let state = match tip_move {
+            Some(tip_move) => {
+                self.commit_and_publish_tip_move(tip_move).await?;
+                self.cache
+                    .read()
+                    .map_err(|_| {
+                        eyre::eyre!(
+                            "block tree cache read lock poisoned in on_block_validation_finished"
+                        )
+                    })?
+                    .get_block_and_status(&block_hash)
+                    .map(|(_, state)| *state)
+                    .unwrap_or(ChainState::NotOnchain(BlockState::Unknown))
+            }
             None => {
                 // Metadata is persisted for every validated block, also when the tip
                 // does not move: then there is no block to clear or confirm.
@@ -938,8 +964,9 @@ impl BlockTreeServiceInner {
                 };
                 self.block_migration_service
                     .persist_metadata(&[], &[], stream)?;
+                state
             }
-        }
+        };
 
         // Confirmed-success boundary 2 of 2: mark_block_as_valid succeeded
         // and the second cache check passed — this is a confirmed valid arrival
@@ -1012,13 +1039,13 @@ impl BlockTreeServiceInner {
             if cache.get_max_chain_validated_head() != Some(max_hash) {
                 return Ok(());
             }
-            self.try_move_tip_to(&mut cache, max_hash)?
+            self.prepare_tip_move(&mut cache, max_hash)?
         }; // RwLockWriteGuard is dropped here, before the await
 
         if let Some(tip_move) = tip_move {
             let (new_tip_hash, new_tip_height) =
                 (tip_move.new_tip.block_hash, tip_move.new_tip.height);
-            self.publish_tip_move(tip_move).await?;
+            self.commit_and_publish_tip_move(tip_move).await?;
 
             // The discard event went out before the tip moved. Services that wait for a
             // block they can build on read the tree when an event arrives, so send one
@@ -1033,12 +1060,20 @@ impl BlockTreeServiceInner {
         Ok(())
     }
 
-    /// Move the tip to `candidate`, a validated block, when it is heavier than the tip.
-    /// The caller holds the block tree write lock across this call, so the tip change,
-    /// the reorg classification and the prune see one tree state. Returns `None` when the
-    /// tip does not move. `publish_tip_move` sends a returned move to the other services
-    /// after the caller releases the lock.
-    fn try_move_tip_to(
+    /// Prepare a tip move to `candidate`, a validated block, when it is heavier than
+    /// the tip.
+    ///
+    /// - For normal extensions and shallow reorgs (`!needs_index_rollback`), this does
+    ///   not mutate `cache.tip` or prune `cache`; `commit_and_publish_tip_move` awaits
+    ///   `emit_fcu` in Reth first and then commits `mark_tip` + `prune` so
+    ///   `block_tree.tip` never advances ahead of Reth's canonical head.
+    /// - For index-rolling reorgs (`needs_index_rollback`), this keeps the crash-safe
+    ///   ordering of running `recover_from_network_partition`, `cache.mark_tip`, and
+    ///   `cache.prune` together under `cache.write()` before `emit_fcu`, so `block_index`
+    ///   is already truncated to `fork_height` before Reth can overwrite old-fork blocks
+    ///   on disk (avoiding an unrecoverable startup mismatch until journaled recovery
+    ///   lands).
+    fn prepare_tip_move(
         &self,
         cache: &mut BlockTree,
         candidate: BlockHash,
@@ -1185,10 +1220,15 @@ impl BlockTreeServiceInner {
         // index tip is `migration_depth` below the old tip only in steady state, and is
         // at the old tip after a restart.
         //
-        // Roll the index back before `mark_tip`, so a refusal (a fork point below the
-        // finalized block) leaves the tree as it was, and the fork-choice markers and
-        // migration below read the rolled-back index.
-        if let Some(indexed_height) = indexed_height
+        // For index-rolling reorgs, roll back the block index, supply state, and
+        // storage modules together with `cache.mark_tip` and `cache.prune` BEFORE
+        // `emit_fcu`. Truncating `block_index` first guarantees that a crash while
+        // Reth switches forks and writes new-fork blocks to disk never leaves
+        // `block_index` pointing to an orphaned EVM block hash that Reth already
+        // deleted (which would fail startup `unwind_to`). Keeping `mark_tip` in the
+        // same write-lock critical section also prevents readers from seeing the
+        // rolled-back index split from an old `block_tree.tip`.
+        let (fcu_markers, tip_already_committed) = if let Some(indexed_height) = indexed_height
             && needs_index_rollback
         {
             let rollback_count = indexed_height - fork_height;
@@ -1224,33 +1264,42 @@ impl BlockTreeServiceInner {
             }
             self.block_migration_service
                 .recover_from_network_partition(fork_height)?;
-        }
 
-        let changed = cache.mark_tip(&candidate)?;
-        debug!(
-            block.hash = %candidate,
-            block.height = new_tip.height,
-            old_tip.hash = %old_tip_hash,
-            old_tip.height = old_tip_height,
-            tip_changed = changed,
-            "block_tree.transition: mark_tip"
-        );
-        if !changed {
-            return Ok(None);
-        }
+            let changed = cache.mark_tip(&candidate)?;
+            debug!(
+                block.hash = %candidate,
+                block.height = new_tip.height,
+                old_tip.hash = %old_tip_hash,
+                old_tip.height = old_tip_height,
+                tip_changed = changed,
+                "block_tree.transition: mark_tip"
+            );
+            if !changed {
+                return Ok(None);
+            }
 
-        let block_index_read = self.block_index_guard.read();
-        let fcu_markers = ForkChoiceMarkers::from_block_tree(
-            cache,
-            block_index_read,
-            &self.db,
-            self.config.consensus.block_migration_depth as usize,
-            self.config.consensus.block_tree_depth as usize,
-        )?;
-
-        // Prune the cache after the LCA is captured, using the retention depth
-        // checked in preflight above.
-        cache.prune(prune_depth);
+            let block_index_read = self.block_index_guard.read();
+            let fcu_markers = ForkChoiceMarkers::from_block_tree(
+                cache,
+                block_index_read,
+                &self.db,
+                self.config.consensus.block_migration_depth as usize,
+                self.config.consensus.block_tree_depth as usize,
+            )?;
+            cache.prune(prune_depth);
+            (fcu_markers, true)
+        } else {
+            let block_index_read = self.block_index_guard.read();
+            let fcu_markers = ForkChoiceMarkers::from_block_tree_at_tip(
+                cache,
+                &candidate,
+                block_index_read,
+                &self.db,
+                self.config.consensus.block_migration_depth as usize,
+                self.config.consensus.block_tree_depth as usize,
+            )?;
+            (fcu_markers, false)
+        };
 
         let (epoch_blocks, orphaned_epoch_height, reorg_event, blocks_to_confirm) = if is_reorg {
             // Handle blockchain reorganization
@@ -1270,10 +1319,6 @@ impl BlockTreeServiceInner {
                 old_fork_blocks.len(),
                 new_fork_blocks.len()
             );
-
-            metrics::record_reorg();
-            metrics::record_reorg_depth(u64::try_from(old_fork_blocks.len()).unwrap_or(0));
-            self.lifecycle_timestamps.note_reorg();
 
             // Create reorg event with all necessary data for downstream processing
             let event = ReorgEvent {
@@ -1325,6 +1370,10 @@ impl BlockTreeServiceInner {
 
         Ok(Some(TipMove {
             new_tip,
+            old_tip_hash,
+            old_tip_height,
+            prune_depth,
+            tip_already_committed,
             fcu_markers,
             reorg_event,
             epoch_blocks,
@@ -1335,13 +1384,20 @@ impl BlockTreeServiceInner {
         }))
     }
 
-    /// Send a tip move made by `try_move_tip_to` to the other services, after the block
-    /// tree write lock is released: epoch events, metadata, the reorg event, the
-    /// fork-choice update, mempool confirmations, block migration and the difficulty
-    /// update.
-    async fn publish_tip_move(&mut self, tip_move: TipMove) -> eyre::Result<()> {
+    /// Apply a prepared tip move:
+    /// 1. Persist the finalized block and apply the fork-choice update in Reth.
+    /// 2. If not already committed (normal extensions and shallow reorgs), commit
+    ///    `cache.mark_tip` and `cache.prune` under the block-tree write lock so
+    ///    `block_tree.tip` never advances ahead of Reth's canonical head.
+    /// 3. Fan out epoch events, metadata persistence, reorg events, durable stream
+    ///    frames, mempool confirmations, block migration, and difficulty updates.
+    async fn commit_and_publish_tip_move(&mut self, tip_move: TipMove) -> eyre::Result<()> {
         let TipMove {
             new_tip,
+            old_tip_hash,
+            old_tip_height,
+            prune_depth,
+            tip_already_committed,
             fcu_markers,
             reorg_event,
             epoch_blocks,
@@ -1350,6 +1406,52 @@ impl BlockTreeServiceInner {
             old_tip_diff,
             new_tip_epoch_snapshot,
         } = tip_move;
+
+        // For index-rolling reorgs (`tip_already_committed == true`), the block index
+        // was already truncated in `prepare_tip_move`. Persist the metadata cleanup
+        // (clearing orphaned tx metadata and appending the durable `reorged` stream
+        // frame) BEFORE awaiting `emit_fcu`, matching `master`, so a failed FCU ack
+        // does not leave orphaned tx inclusion records stranded in Consensus MDBX.
+        let mut stream_frames = if tip_already_committed {
+            Some(self.persist_tip_move_metadata(reorg_event.as_ref(), &blocks_to_confirm)?)
+        } else {
+            None
+        };
+
+        // Store the finalized block before Reth hears of it. Migration below has not
+        // run yet, so a stop before it leaves the block index tip lower than this
+        // update assumes.
+        fcu_markers.store_finalized_block(&self.db)?;
+
+        // Update Reth before advancing `block_tree.tip` on non-rollback tip moves so
+        // CL and EL stay in lockstep: once `block_tree.tip` moves, readers (including
+        // `/v1/block/latest`) are guaranteed that Reth already holds the tip's
+        // execution block.
+        self.emit_fcu(&fcu_markers).await?;
+
+        if !tip_already_committed {
+            let candidate = new_tip.block_hash;
+            let mut cache = self.cache.write().map_err(|_| {
+                eyre::eyre!("block tree cache write lock poisoned in commit_and_publish_tip_move")
+            })?;
+            let changed = cache.mark_tip(&candidate)?;
+            debug!(
+                block.hash = %candidate,
+                block.height = new_tip.height,
+                old_tip.hash = %old_tip_hash,
+                old_tip.height = old_tip_height,
+                tip_changed = changed,
+                "block_tree.transition: mark_tip"
+            );
+            eyre::ensure!(
+                changed,
+                "block_tree.mark_tip({candidate}) returned false after Reth already adopted \
+                 the new head; halting to avoid CL/EL divergence"
+            );
+            // Prune the cache after `mark_tip`, using the retention depth
+            // checked in preflight.
+            cache.prune(prune_depth);
+        }
 
         // Send epoch events which require a Read lock
         if !epoch_blocks.is_empty() {
@@ -1369,27 +1471,11 @@ impl BlockTreeServiceInner {
             self.send_partition_assignments(&new_tip_epoch_snapshot)?;
         }
 
-        // Persist metadata atomically (same code path for both normal blocks and reorgs);
-        // durable observed/reorged stream frames land in this same RW txn.
-        let stream_frames = {
-            use crate::block_migration_service::{StreamEmission, StreamReorgAppend};
-            let old_fork: &[Arc<SealedBlock>] = reorg_event
-                .as_ref()
-                .map_or(&[] as &[_], |e| e.old_fork.as_ref());
-            let stream_reorg = reorg_event.as_ref().map(|e| StreamReorgAppend {
-                fork_parent: Arc::clone(&e.fork_parent),
-                old_fork: Arc::clone(&e.old_fork),
-                new_fork: Arc::clone(&e.new_fork),
-            });
-            let stream = if !self.block_stream_enabled() {
-                StreamEmission::Disabled
-            } else if let Some(reorg) = stream_reorg.as_ref() {
-                StreamEmission::Reorged(reorg)
-            } else {
-                StreamEmission::Observed
-            };
-            self.block_migration_service
-                .persist_metadata(old_fork, &blocks_to_confirm, stream)?
+        // Persist metadata atomically for non-rollback tip moves (index-rolling reorgs
+        // already persisted metadata before `emit_fcu` above).
+        let stream_frames = match stream_frames.take() {
+            Some(frames) => frames,
+            None => self.persist_tip_move_metadata(reorg_event.as_ref(), &blocks_to_confirm)?,
         };
 
         // The storage-module bound follows the validated tip, the same block the
@@ -1401,6 +1487,10 @@ impl BlockTreeServiceInner {
         // Broadcast reorg event if applicable
         let reorg_occurred = reorg_event.is_some();
         if let Some(reorg_event) = reorg_event {
+            metrics::record_reorg();
+            metrics::record_reorg_depth(u64::try_from(reorg_event.old_fork.len()).unwrap_or(0));
+            self.lifecycle_timestamps.note_reorg();
+
             // Cross-boundary reorg may poison VDF seeds; re-anchor before reorg fans out.
             self.maybe_reanchor_vdf_after_reorg(&new_tip, &reorg_event);
 
@@ -1437,17 +1527,7 @@ impl BlockTreeServiceInner {
             self.publish_reanchor_for_tip(&new_tip, generation, live_step);
         }
 
-        // Store the finalized block before Reth hears of it. Migration below has not
-        // run yet, so a stop before it leaves the block index tip lower than this
-        // update assumes.
-        fcu_markers.store_finalized_block(&self.db)?;
-
-        // Emit consensus events
-        self.emit_fcu(&fcu_markers).await?;
-
-        // Live stream fan-out only after FCU succeeds, so a follower reacting to `observed`
-        // never races the execution-layer head update (the pre-change ordering). The frames
-        // are already durable; on an FCU error the follower recovers them via replay.
+        // Live stream fan-out runs after FCU succeeded and frames were durably persisted.
         self.fanout_durable_stream_frames(stream_frames);
 
         // Mempool confirmations. The mempool may already be shutting down (its receiver
@@ -1482,6 +1562,32 @@ impl BlockTreeServiceInner {
         }
 
         Ok(())
+    }
+
+    /// Persist metadata atomically (same code path for both normal blocks and reorgs);
+    /// durable observed/reorged stream frames land in this same RW txn.
+    fn persist_tip_move_metadata(
+        &self,
+        reorg_event: Option<&ReorgEvent>,
+        blocks_to_confirm: &[Arc<SealedBlock>],
+    ) -> eyre::Result<Vec<irys_types::block_stream::StreamFrame>> {
+        use crate::block_migration_service::{StreamEmission, StreamReorgAppend};
+        let old_fork: &[Arc<SealedBlock>] =
+            reorg_event.map_or(&[] as &[_], |e| e.old_fork.as_ref());
+        let stream_reorg = reorg_event.map(|e| StreamReorgAppend {
+            fork_parent: Arc::clone(&e.fork_parent),
+            old_fork: Arc::clone(&e.old_fork),
+            new_fork: Arc::clone(&e.new_fork),
+        });
+        let stream = if !self.block_stream_enabled() {
+            StreamEmission::Disabled
+        } else if let Some(reorg) = stream_reorg.as_ref() {
+            StreamEmission::Reorged(reorg)
+        } else {
+            StreamEmission::Observed
+        };
+        self.block_migration_service
+            .persist_metadata(old_fork, blocks_to_confirm, stream)
     }
 
     /// Queue a VDF seed-buffer re-anchor after any reorg that may have crossed a
@@ -2129,7 +2235,7 @@ mod tests {
         forkchoice_markers::{restore_cache_floor, stored_finalized_height},
     };
     use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
-    use irys_types::{BlockTransactions, ConsensusConfig, H256List, NodeConfig, U256};
+    use irys_types::{BlockTransactions, H256List, NodeConfig, U256};
     use rstest::rstest;
     use std::{
         collections::HashSet,
@@ -2418,6 +2524,9 @@ mod tests {
         reth_service_rx: Option<UnboundedReceiver<Traced<RethServiceMessage>>>,
         mempool_rx: UnboundedReceiver<Traced<MempoolServiceMessage>>,
         storage_modules_rx: UnboundedReceiver<Traced<StorageModuleServiceMessage>>,
+        /// Real supply state wired into `BlockMigrationService` so rollback tests can
+        /// observe reward checkpoint updates alongside the block index and tip.
+        supply_state: Arc<irys_domain::SupplyState>,
         genesis_hash: H256,
         _tempdir: irys_testing_utils::tempfile::TempDir,
     }
@@ -2441,29 +2550,33 @@ mod tests {
             let block_index_guard =
                 BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
 
+            let mut node_config = NodeConfig::testing();
+            node_config.base_directory = tmp.path().to_path_buf();
+            configure(&mut node_config);
+            let miner_address = node_config.miner_address();
+            let supply_state = Arc::new(
+                irys_domain::SupplyState::new(&node_config).expect("init test supply state"),
+            );
+            let config = Config::new_with_random_peer_id(node_config);
+
             let mut genesis = IrysBlockHeader::new_mock_header();
             genesis.height = 0;
             genesis.test_sign();
             let genesis_hash = genesis.block_hash;
             let cache = Arc::new(RwLock::new(BlockTree::new(
                 &genesis,
-                ConsensusConfig::testing(),
+                config.consensus.clone(),
             )));
 
             let (service_senders, service_rx) = crate::test_helpers::build_test_service_senders();
             let block_state_rx = service_senders.subscribe_block_state_updates();
             let reorg_rx = service_senders.subscribe_reorgs();
-
-            let mut node_config = NodeConfig::testing();
-            configure(&mut node_config);
-            let miner_address = node_config.miner_address();
-            let config = Config::new_with_random_peer_id(node_config);
             let chain_sync_state = ChainSyncState::new(false, false);
 
             let block_migration_service = BlockMigrationService::new(
                 db.clone(),
                 block_index_guard.clone(),
-                None,
+                Some(supply_state.clone()),
                 Arc::new(crate::block_reward::reward_curve_from_config(
                     &config.consensus,
                 )),
@@ -2507,6 +2620,7 @@ mod tests {
                 reth_service_rx: Some(service_rx.reth_service),
                 mempool_rx: service_rx.mempool,
                 storage_modules_rx: service_rx.storage_modules,
+                supply_state,
                 genesis_hash,
                 _tempdir: tmp,
             }
@@ -3585,7 +3699,11 @@ mod tests {
                     .await
                     .expect_err("no ack");
                 assert!(err.to_string().contains("FCU ack"), "{err}");
-                assert_eq!(h.tip(), new_tip.block_hash);
+                assert_eq!(
+                    h.tip(),
+                    old_tip.block_hash,
+                    "the tip must not advance before the fork-choice ack"
+                );
                 assert_eq!(h.inner.block_index_guard.read().latest_height(), 6);
                 let accepted_fin = accepted_updates
                     .lock()
@@ -3802,7 +3920,11 @@ mod tests {
             .await
             .expect_err("no ack");
         assert!(err.to_string().contains("FCU ack"), "{err}");
-        assert_eq!(h.tip(), new_tip.block_hash);
+        assert_eq!(
+            h.tip(),
+            old_chain.last().expect("old tip").block_hash,
+            "the tip must not advance before the fork-choice ack"
+        );
         assert_eq!(
             h.inner.block_index_guard.read().latest_height(),
             indexed_before_stop
@@ -3885,6 +4007,277 @@ mod tests {
             .as_millis() as i64;
         assert!(ts.last_block_at_ms() > 0 && (now - ts.last_block_at_ms()).abs() < 5_000);
         assert!(ts.last_reorg_at_ms() > 0);
+    }
+
+    /// Lockstep invariant: while Reth's fork-choice update is still in flight
+    /// (received by RethService but not yet acknowledged), `block_tree.tip` must
+    /// remain on the previous tip so concurrent readers (such as
+    /// `GET /v1/block/latest`) never observe a tip whose execution block Reth
+    /// has not yet made canonical. Once Reth acknowledges the FCU, `tip` moves
+    /// to the new block.
+    #[tokio::test]
+    async fn tip_does_not_advance_until_reth_fcu_is_acknowledged() {
+        let mut h = DiscardHarness::new();
+        let mut reth_service_rx = h
+            .reth_service_rx
+            .take()
+            .expect("DiscardHarness retains reth_service_rx");
+        h.index_genesis();
+        let genesis = h.genesis();
+        let next_block = h.add_child_block(&genesis, 5_100, true);
+        let next_block_hash = next_block.block_hash;
+        let cache = h.inner.cache.clone();
+
+        let (fcu_received_tx, fcu_received_rx) = oneshot::channel();
+        let (ack_fcu_tx, ack_fcu_rx) = oneshot::channel();
+
+        let reth_task = tokio::spawn(async move {
+            let traced = reth_service_rx
+                .recv()
+                .await
+                .expect("expected ForkChoice message");
+            let (msg, _) = traced.into_parts();
+            let RethServiceMessage::ForkChoice { update, response } = msg else {
+                panic!("expected ForkChoice message, got {msg:?}");
+            };
+            let tip_while_fcu_in_flight = cache.read().expect("cache read lock").tip;
+            fcu_received_tx
+                .send((update.head_hash, tip_while_fcu_in_flight))
+                .expect("send fcu observation");
+            ack_fcu_rx.await.expect("wait for test release");
+            response.send(()).expect("ack FCU");
+        });
+
+        let validation_task = tokio::spawn(async move {
+            h.inner
+                .on_block_validation_finished(next_block_hash, ValidationResult::Valid)
+                .await
+                .expect("validation result handled");
+            h.tip()
+        });
+
+        let (fcu_head_hash, tip_while_fcu_in_flight) =
+            fcu_received_rx.await.expect("receive fcu observation");
+        assert_eq!(fcu_head_hash, next_block_hash);
+        assert_eq!(
+            tip_while_fcu_in_flight, genesis.block_hash,
+            "block_tree.tip must stay on the previous tip while Reth FCU is in flight"
+        );
+
+        ack_fcu_tx.send(()).expect("release FCU ack");
+        reth_task.await.expect("reth task");
+        let final_tip = validation_task.await.expect("validation task");
+        assert_eq!(
+            final_tip, next_block_hash,
+            "block_tree.tip must advance once Reth acknowledges the FCU"
+        );
+    }
+
+    /// Crash-safety invariant on an index-rolling reorg: `recover_from_network_partition`
+    /// and `cache.mark_tip` must run together BEFORE Reth receives the fork-choice update,
+    /// so `block_index` is already truncated to `fork_height` before Reth can overwrite
+    /// old-fork blocks on disk (and `tip`, `block_index`, and `supply_state` stay consistent
+    /// with each other during the FCU ack).
+    #[tokio::test]
+    async fn index_rolling_reorg_truncates_index_before_reth_fcu_for_crash_safety() {
+        const MIGRATION_DEPTH: u64 = 1;
+        const BLOCK_TREE_DEPTH: u64 = 5;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+        h.inner
+            .block_migration_service
+            .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![]))));
+        h.supply_state
+            .add_historical_sum_and_mark_ready(irys_types::U256::zero())
+            .expect("seed supply state");
+        let mut reth_service_rx = h
+            .reth_service_rx
+            .take()
+            .expect("DiscardHarness retains reth_service_rx");
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // Helper flag so the test can freeze ONLY the reorg FCU ack.
+        let freeze_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let freeze_next_task = freeze_next.clone();
+        let (reorg_fcu_arrived_tx, reorg_fcu_arrived_rx) = oneshot::channel();
+        let (release_reorg_fcu_tx, release_reorg_fcu_rx) = oneshot::channel();
+        let reth_task = tokio::spawn(async move {
+            let mut arrived_tx = Some(reorg_fcu_arrived_tx);
+            let mut release_rx = Some(release_reorg_fcu_rx);
+            while let Some(traced) = reth_service_rx.recv().await {
+                let (msg, _) = traced.into_parts();
+                if let RethServiceMessage::ForkChoice { update, response } = msg {
+                    if freeze_next_task.load(std::sync::atomic::Ordering::SeqCst) {
+                        if let Some(tx) = arrived_tx.take() {
+                            let _ = tx.send(update);
+                        }
+                        if let Some(rx) = release_rx.take() {
+                            let _ = rx.await;
+                        }
+                    }
+                    let _ = response.send(());
+                }
+            }
+        });
+
+        // Build old fork: genesis -> 1 -> 2 -> 3 -> 4 (canonical tip).
+        // With migration_depth = 1, the block index holds 0..=3 (heights 1, 2, 3 migrated).
+        let old_chain = h
+            .add_validated_chain(&genesis, &[5_100, 5_200, 5_300, 5_400])
+            .await;
+        let fork_parent = &old_chain[0]; // height 1
+        assert_eq!(h.inner.block_index_guard.read().latest_height(), 3);
+        let supply_before_reorg = h.supply_state.cumulative_emitted();
+        assert_eq!(h.supply_state.height(), 3);
+        assert!(
+            supply_before_reorg > irys_types::U256::zero(),
+            "migrated blocks must have accrued supply rewards"
+        );
+
+        // Build heavier fork branching from height 1: 1 -> f2 -> f3 -> f4 (tip),
+        // which requires rolling the block index back from 3 to 1 (fork_height < index tip).
+        let f2 = h.add_child_block(fork_parent, 5_150, true);
+        h.inner
+            .on_block_validation_finished(f2.block_hash, ValidationResult::Valid)
+            .await
+            .expect("f2 validated");
+        let f3 = h.add_child_block(&f2, 5_250, true);
+        h.inner
+            .on_block_validation_finished(f3.block_hash, ValidationResult::Valid)
+            .await
+            .expect("f3 validated");
+        let f4 = h.add_child_block(&f3, 5_500, true);
+        let f4_hash = f4.block_hash;
+
+        // Freeze the FCU ack for the index-rolling reorg to f4.
+        freeze_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cache = h.inner.cache.clone();
+        let block_index_guard = h.inner.block_index_guard.clone();
+        let supply_state = h.supply_state.clone();
+
+        let reorg_task = tokio::spawn(async move {
+            h.inner
+                .on_block_validation_finished(f4_hash, ValidationResult::Valid)
+                .await
+                .expect("reorg handled");
+            h
+        });
+
+        let reorg_fcu = reorg_fcu_arrived_rx.await.expect("reorg FCU sent");
+        assert_eq!(reorg_fcu.head_hash, f4_hash);
+        // Before Reth processes the FCU, block_index, supply_state, and tip have
+        // already transitioned together so a crash during FCU restarts cleanly at height 1.
+        assert_eq!(
+            cache.read().expect("cache read").tip,
+            f4_hash,
+            "tip must move together with rollback before FCU"
+        );
+        assert_eq!(
+            block_index_guard.read().latest_height(),
+            1,
+            "block index must be truncated to fork_height before FCU"
+        );
+        assert_eq!(
+            supply_state.height(),
+            1,
+            "supply state height must be rewound to fork_height before FCU"
+        );
+        assert!(
+            supply_state.cumulative_emitted() < supply_before_reorg,
+            "supply state emissions must be rewound before FCU"
+        );
+
+        // Release the FCU ack: migration completes for new fork heights 2 and 3.
+        release_reorg_fcu_tx.send(()).expect("release FCU ack");
+        let h = reorg_task.await.expect("reorg task");
+        drop(h.inner.service_senders);
+        reth_task.await.expect("reth task");
+
+        assert_eq!(
+            block_index_guard.read().latest_height(),
+            3,
+            "new fork heights 2 and 3 migrated after FCU ack"
+        );
+        assert_eq!(
+            block_index_guard
+                .read()
+                .get_item(3)
+                .expect("height 3 item")
+                .block_hash,
+            f3.block_hash,
+            "block index height 3 must point to the new fork"
+        );
+    }
+
+    /// Pin that `ForkChoiceMarkers::from_block_tree_at_tip` (computed before
+    /// `mark_tip`) produces the exact same markers as `ForkChoiceMarkers::from_block_tree`
+    /// (computed after `mark_tip`), including across the configured `block_tree_depth`
+    /// retention boundary.
+    #[tokio::test]
+    async fn from_block_tree_at_tip_matches_from_block_tree_after_mark_tip() {
+        const MIGRATION_DEPTH: usize = 2;
+        const BLOCK_TREE_DEPTH: usize = 5;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH as u64;
+        });
+        h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // Advance past `BLOCK_TREE_DEPTH` (5) so `canonical_chain_from_tip` exercises
+        // the depth-truncation boundary and falls back to `block_index` for older heights.
+        let chain = h
+            .add_validated_chain(&genesis, &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600])
+            .await;
+        let candidate = h.add_child_block(chain.last().expect("tip"), 5_700, true);
+
+        let (before_markers, after_markers) = {
+            let mut cache = h.inner.cache.write().expect("cache write");
+            let block_index = h.inner.block_index_guard.read();
+            let before = ForkChoiceMarkers::from_block_tree_at_tip(
+                &cache,
+                &candidate.block_hash,
+                block_index,
+                &h.inner.db,
+                MIGRATION_DEPTH,
+                BLOCK_TREE_DEPTH,
+            )
+            .expect("prospective markers before mark_tip");
+
+            assert!(
+                cache.mark_tip(&candidate.block_hash).expect("mark_tip"),
+                "mark_tip should advance to candidate"
+            );
+
+            let after = ForkChoiceMarkers::from_block_tree(
+                &cache,
+                block_index,
+                &h.inner.db,
+                MIGRATION_DEPTH,
+                BLOCK_TREE_DEPTH,
+            )
+            .expect("markers after mark_tip");
+            (before, after)
+        };
+
+        assert_eq!(
+            before_markers.head.block_hash,
+            after_markers.head.block_hash
+        );
+        assert_eq!(
+            before_markers.migration_block.block_hash,
+            after_markers.migration_block.block_hash
+        );
+        assert_eq!(
+            before_markers.prune_block.block_hash,
+            after_markers.prune_block.block_hash
+        );
     }
 
     /// Regression coverage for the warn/error split in `emit_discard_log`.

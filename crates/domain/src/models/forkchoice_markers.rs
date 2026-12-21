@@ -57,12 +57,53 @@ impl ForkChoiceMarkers {
         prune_depth: usize,
     ) -> Result<Self> {
         let (canonical_chain, _) = block_tree.get_canonical_chain();
+        Self::from_canonical_chain(
+            &canonical_chain,
+            block_tree,
+            block_index,
+            database,
+            migration_depth,
+            prune_depth,
+        )
+    }
+
+    /// Computes canonical fork-choice markers for a prospective `tip_hash` before
+    /// `block_tree.mark_tip` advances `block_tree.tip`. Used on non-rollback tip
+    /// moves so the fork-choice update can be applied in Reth before the in-memory
+    /// tip advances.
+    pub fn from_block_tree_at_tip(
+        block_tree: &block_tree::BlockTree,
+        tip_hash: &BlockHash,
+        block_index: &block_index::BlockIndex,
+        database: &DatabaseProvider,
+        migration_depth: usize,
+        prune_depth: usize,
+    ) -> Result<Self> {
+        let canonical_chain = block_tree.canonical_chain_from_tip(tip_hash);
+        Self::from_canonical_chain(
+            &canonical_chain,
+            block_tree,
+            block_index,
+            database,
+            migration_depth,
+            prune_depth,
+        )
+    }
+
+    fn from_canonical_chain(
+        canonical_chain: &[block_tree::BlockTreeEntry],
+        block_tree: &block_tree::BlockTree,
+        block_index: &block_index::BlockIndex,
+        database: &DatabaseProvider,
+        migration_depth: usize,
+        prune_depth: usize,
+    ) -> Result<Self> {
         if canonical_chain.is_empty() {
             bail!("canonical chain is empty while computing fork-choice markers");
         }
 
-        let head_height = tree_head_height(&canonical_chain)?;
-        let tree_safe_height = tree_safe_height(&canonical_chain, migration_depth)?;
+        let head_height = tree_head_height(canonical_chain)?;
+        let tree_safe_height = tree_safe_height(canonical_chain, migration_depth)?;
         let index_safe_height = block_index.try_latest_height()?.unwrap_or(0);
         let migration_height =
             compute_migration_height(head_height, tree_safe_height, index_safe_height);
@@ -79,7 +120,7 @@ impl ForkChoiceMarkers {
 
         let head_block = block_at_height(
             head_height,
-            &canonical_chain,
+            canonical_chain,
             block_tree,
             block_index,
             database,
@@ -87,7 +128,7 @@ impl ForkChoiceMarkers {
 
         let migration_block = block_at_height(
             migration_height,
-            &canonical_chain,
+            canonical_chain,
             block_tree,
             block_index,
             database,
@@ -95,7 +136,7 @@ impl ForkChoiceMarkers {
 
         let prune_block = block_at_height(
             prune_height,
-            &canonical_chain,
+            canonical_chain,
             block_tree,
             block_index,
             database,
