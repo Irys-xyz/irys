@@ -512,6 +512,18 @@ pub(crate) fn record_data_sync_unique_offset_attempted(ledger_id: u32) {
 
 pub(crate) fn record_data_sync_peers_exhausted(ledger_id: u32) {
     DATA_SYNC_PEERS_EXHAUSTED.add(1, &[KeyValue::new("ledger", i64::from(ledger_id))]);
+    // A process-wide count moves when another test runs in this process.
+    // This counter belongs to the task that set it.
+    #[cfg(test)]
+    let _ = PEERS_EXHAUSTED_OBSERVER.try_with(|counter| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+// Exhaustion count for the task that installed it. Other tests do not move it.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static PEERS_EXHAUSTED_OBSERVER: std::sync::Arc<std::sync::atomic::AtomicU64>;
 }
 
 pub(crate) fn record_data_sync_delivery_route(route: &'static str) {
