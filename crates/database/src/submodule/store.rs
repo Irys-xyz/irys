@@ -1431,14 +1431,14 @@ pub(super) fn data_root_rows_read_count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-fn mdbx_page_cursor(after: Option<&[u8]>) -> eyre::Result<Option<u32>> {
+fn mdbx_page_cursor(after: Option<&[u8]>) -> eyre::Result<Option<i32>> {
     let Some(bytes) = after else {
         return Ok(None);
     };
     let bytes: [u8; 4] = bytes
         .try_into()
         .map_err(|_| eyre::eyre!("data-root page cursor is {} bytes, expected 4", bytes.len()))?;
-    Ok(Some(u32::from_be_bytes(bytes)))
+    Ok(Some(i32::from_be_bytes(bytes)))
 }
 
 fn mdbx_data_root_info_page(
@@ -1454,26 +1454,9 @@ fn mdbx_data_root_info_page(
     // The blob is insert order. The page cursor assumes start order.
     rows.sort_by_key(|info| info.start_offset.0);
     if let Some(start) = after {
-        let start = i32::try_from(start).unwrap_or(i32::MAX);
         rows.retain(|info| info.start_offset.0 > start);
     }
     if rows.len() <= limit {
-        let last_start = rows
-            .last()
-            .and_then(|info| u32::try_from(info.start_offset.0).ok());
-        return Ok(DataRootInfoPage {
-            data_root_rows_read: data_root_rows_read_count(rows.len()),
-            rows,
-            resume_key: last_start.map(|start| start.to_be_bytes().to_vec()),
-            more: false,
-            error: None,
-        });
-    }
-    // A negative tx start has no u32 cursor. Return the rest of the blob.
-    let cursor = rows[..limit]
-        .last()
-        .and_then(|info| u32::try_from(info.start_offset.0).ok());
-    let Some(cursor) = cursor else {
         return Ok(DataRootInfoPage {
             data_root_rows_read: data_root_rows_read_count(rows.len()),
             rows,
@@ -1481,7 +1464,8 @@ fn mdbx_data_root_info_page(
             more: false,
             error: None,
         });
-    };
+    }
+    let cursor = rows[limit - 1].start_offset.0;
     rows.truncate(limit);
     Ok(DataRootInfoPage {
         data_root_rows_read: data_root_rows_read_count(rows.len()),
@@ -1607,8 +1591,7 @@ impl SubmoduleIndex {
     /// previous page's resume key: the first unread key. `more` is true when
     /// another row remains, and that look-ahead key is not included in
     /// `data_root_rows_read`. MDBX stores one blob: this slices that list.
-    /// Its resume key is the last returned start, big-endian. A blob whose
-    /// cursor cannot advance is returned whole.
+    /// Its resume key is the last returned start, big-endian `i32`.
     pub fn data_root_info_page(
         &self,
         commitment: irys_types::DataCommitment,

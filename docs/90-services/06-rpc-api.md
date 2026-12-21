@@ -242,25 +242,14 @@ stored chunk paths. It does not read `chunks.dat` and it does not unpack. A
 cache row may include a chunk body. That body is decoded with the row and is
 not used.
 
-If more than 16 chunks in the range would be read from the chunk cache, the
-node does not read it. A chunk a storage module failed to read counts. When
-the storage-module search finished, the request is refused with 400 and the
-message
-`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`.
-If 1 to 16 paths are missing, the node checks the cache. It can serve the
-range only if it finds and verifies every path.
-A range whose paths are in storage modules can still be 256 chunks.
-A shorter request can still fail.
-
-The scan reads at most 64 placement rows. It reads the next key and defers
-its value. A malformed row counts toward the 64-row cap. When the scan stops
-before every placement is examined and at least one requested path is still
-missing, the node returns 503 and
-`the placement search stopped before it finished; this node cannot serve this range now, try another node`.
-When more than 16 paths are still missing, the node returns 503 and does not
-read the cache. After the cache read, one missing path is enough for the
-same 503. A finished search with more than 16 missing paths returns 400 and
-the cache-limit message above.
+The placement scan reads at most 64 rows (malformed rows count; the deferred
+look-ahead key does not). If the scan stops early and more than 16 paths are
+still missing, or if any path remains missing after checking the cache, the
+node returns `503`. If the scan finishes with more than 16 missing paths
+(including chunks a storage module failed to read), the node skips the cache
+and returns `400`. If 1 to 16 paths are missing, the node checks the cache.
+It can serve the range only if it finds and verifies every path. A range whose
+paths are in storage modules can still be 256 chunks.
 
 When both bounds are set, the response adds `chunkRange`:
 
@@ -308,11 +297,9 @@ separate read and check them against `dataRoot` with their data paths.
   set (`chunk_start and chunk_end must both be set`). The range is empty or
   inverted (`chunk range is empty`). The range is longer than 256 chunks
   (`chunk range is longer than 256 chunks`). More than 16 chunks would be read
-  from the chunk cache
+  from the chunk cache after a finished storage-module search
   (`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`).
-  The node checks the range length before it builds the transaction part. The
-  cache limit is checked after a finished storage-module search. A stopped
-  search that still has more than 16 chunks without a path is 503, not this 400.
+  Range length is checked before building the transaction part.
 - `404`: The transaction is unknown, is not in the requested ledger, or its
   canonical inclusion block is unavailable. A chunk range past the end of the
   transaction returns `chunk range is past the end of the transaction`. A range

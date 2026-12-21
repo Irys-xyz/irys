@@ -1038,14 +1038,6 @@ pub fn check_rocks_index_opens(path: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
-/// One step of a data-root prefix page. The value is read only for `Read`.
-enum PageStep {
-    Stop,
-    Malformed,
-    Full,
-    Read,
-}
-
 impl RocksSubmoduleStore {
     pub fn open(path: impl AsRef<Path>) -> eyre::Result<Self> {
         Self::open_inner(path, RocksTuning::baseline(), true, false, None, true, None)
@@ -1359,59 +1351,48 @@ impl RocksSubmoduleStore {
             }
             // Key shape and the budget are decided before `value()`, so a
             // look-ahead key and a malformed key do not read a value.
-            let step = if let Some(key) = iter.key() {
-                if key.len() < 32 || key[..32] != prefix {
-                    PageStep::Stop
-                } else {
-                    match records::decode_data_root_key(key) {
-                        Err(_) => PageStep::Malformed,
-                        Ok((found, _)) if found != *commitment => PageStep::Stop,
-                        Ok((_, _)) if data_root_rows_read == limit => PageStep::Full,
-                        Ok((_, _)) => PageStep::Read,
-                    }
-                }
-            } else {
-                PageStep::Stop
+            let Some(key) = iter.key() else {
+                break;
             };
-            match step {
-                PageStep::Stop => break,
-                PageStep::Malformed => {
-                    if data_root_rows_read == limit {
-                        let resume_key = iter.key().map(<[u8]>::to_vec);
-                        return Ok(finish(rows, resume_key, true, None, data_root_rows_read));
-                    }
-                    data_root_rows_read += 1;
-                    iter.next();
-                }
-                PageStep::Full => {
-                    let resume_key = iter.key().map(<[u8]>::to_vec);
-                    return Ok(finish(rows, resume_key, true, None, data_root_rows_read));
-                }
-                PageStep::Read => {
-                    let decoded = {
-                        let Some(value) = iter.value() else {
-                            let error = match iter.status() {
-                                Err(error) => eyre::eyre!("scan data-root placements: {error}"),
-                                Ok(()) => eyre::eyre!("scan data-root placements: missing value"),
-                            };
-                            return Ok(finish(rows, None, false, Some(error), data_root_rows_read));
-                        };
-                        // Count the read, not the decode. A bad value still costs a read.
-                        #[cfg(any(test, feature = "test-utils"))]
-                        note_data_root_row_read();
-                        records::decode_data_root(value).ok()
-                    };
-                    data_root_rows_read += 1;
-                    if let Some(point) = decoded {
-                        rows.push(DataRootInfo {
-                            start_offset: irys_types::RelativeChunkOffset(point.tx_start),
-                            data_size: point.data_size,
-                            data_root: DataRoot(H256(point.data_root)),
-                        });
-                    }
-                    iter.next();
-                }
+            if key.len() < 32 || key[..32] != prefix {
+                break;
             }
+            if data_root_rows_read == limit {
+                return Ok(finish(
+                    rows,
+                    Some(key.to_vec()),
+                    true,
+                    None,
+                    data_root_rows_read,
+                ));
+            }
+            if records::decode_data_root_key(key).is_err() {
+                data_root_rows_read += 1;
+                iter.next();
+                continue;
+            }
+            let decoded = {
+                let Some(value) = iter.value() else {
+                    let error = match iter.status() {
+                        Err(error) => eyre::eyre!("scan data-root placements: {error}"),
+                        Ok(()) => eyre::eyre!("scan data-root placements: missing value"),
+                    };
+                    return Ok(finish(rows, None, false, Some(error), data_root_rows_read));
+                };
+                // Count the read, not the decode. A bad value still costs a read.
+                #[cfg(any(test, feature = "test-utils"))]
+                note_data_root_row_read();
+                records::decode_data_root(value).ok()
+            };
+            data_root_rows_read += 1;
+            if let Some(point) = decoded {
+                rows.push(DataRootInfo {
+                    start_offset: irys_types::RelativeChunkOffset(point.tx_start),
+                    data_size: point.data_size,
+                    data_root: DataRoot(H256(point.data_root)),
+                });
+            }
+            iter.next();
         }
         if let Err(error) = iter.status() {
             return Ok(finish(

@@ -2,18 +2,15 @@
 //! The node has chunk paths and no bytes. The holder has only the two end chunks.
 
 use irys_data_tree::{
-    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, NotedError, NotedProof,
-    NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry, VerifyError,
-    chunk_root_range_proof, data_commitment, segment_range_proof_from_chunk_range_part,
-    verify_noted_path,
+    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, NotedProof, NotedRoot,
+    NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry, VerifyError, chunk_root_range_proof,
+    data_commitment, segment_range_proof_from_chunk_range_part, verify_noted_path,
 };
 
 use super::{verify_segment, verify_segment_range};
 
 const LEDGER: u32 = 0;
 const TARGET: usize = 1;
-const ROOT_MISMATCH: Reject = Reject::TxPath(NotedVerifyError::Noted(NotedError::RootMismatch));
-const CHUNK_MISMATCH: Reject = Reject::Segment(VerifyError::ChunkRootMismatch);
 
 struct Produced {
     tx_root: NotedRoot<TxRootDomain>,
@@ -69,12 +66,6 @@ fn tx_id(index: usize) -> [u8; HASH_SIZE] {
     let mut id = [0; HASH_SIZE];
     id[31] = u8::try_from(index + 1).expect("index");
     id
-}
-
-fn flipped(bytes: &[u8], index: usize) -> Vec<u8> {
-    let mut out = bytes.to_vec();
-    out[index] ^= 1;
-    out
 }
 
 /// Tail of 3 bytes: shorter than a segment, so the last chunk and segment are partial.
@@ -273,10 +264,6 @@ fn view<'a>(answer: &'a NodeAnswer, bytes: &'a [u8], proof: &'a [u8]) -> Untrust
     }
 }
 
-fn must_reject(trusted: Trusted<'_>, got: Untrusted<'_>, expect: Reject) {
-    assert_eq!(reader(&trusted, &got), Err(expect));
-}
-
 fn ranges(per_chunk: u64) -> [(&'static str, u64, u64); 6] {
     [
         ("one segment", per_chunk, 1),
@@ -354,14 +341,17 @@ fn check(geometry: Geometry) {
             );
         }
         if first == per_chunk && count == 1 {
-            reject(
+            check_cross_layer_binding(
                 &geometry, &produced, &bodies, &trusted, &answer, bytes, &proof,
             );
         }
     }
 }
 
-fn reject(
+/// Cross-layer binding checks (single-layer bit-flips live in unit tests):
+/// a valid proof from another transaction in the same block cannot be spliced
+/// onto this transaction, and verifying under the other geometry fails.
+fn check_cross_layer_binding(
     geometry: &Geometry,
     produced: &Produced,
     bodies: &[Vec<u8>; 3],
@@ -370,64 +360,6 @@ fn reject(
     bytes: &[u8],
     proof: &DataPath,
 ) {
-    let honest = view(answer, bytes, proof);
-    let bad_bytes = flipped(bytes, 0);
-    must_reject(*trusted, view(answer, &bad_bytes, proof), CHUNK_MISMATCH);
-    let bad_proof = flipped(proof, 0);
-    must_reject(*trusted, view(answer, bytes, &bad_proof), CHUNK_MISMATCH);
-    let bad_path = flipped(&answer.tx_path, answer.tx_path.len() - 9);
-    must_reject(
-        *trusted,
-        Untrusted {
-            tx_path: &bad_path,
-            ..honest
-        },
-        ROOT_MISMATCH,
-    );
-    must_reject(
-        Trusted {
-            first: trusted.first + 1,
-            ..*trusted
-        },
-        honest,
-        CHUNK_MISMATCH,
-    );
-
-    let mut entry = answer.entry;
-    entry.data_size += 1;
-    assert!(matches!(
-        reader(
-            trusted,
-            &Untrusted {
-                entry: &entry,
-                ..honest
-            },
-        ),
-        Err(Reject::TxPath(NotedVerifyError::EntryMismatch { .. }))
-    ));
-    entry = answer.entry;
-    entry.data_root[0] ^= 1;
-    assert!(matches!(
-        reader(
-            trusted,
-            &Untrusted {
-                entry: &entry,
-                ..honest
-            },
-        ),
-        Err(Reject::TxPath(NotedVerifyError::EntryMismatch { .. }))
-    ));
-    entry = answer.entry;
-    entry.tx_id[0] ^= 1;
-    must_reject(
-        *trusted,
-        Untrusted {
-            entry: &entry,
-            ..honest
-        },
-        Reject::TxId,
-    );
-
     let (start, last) = span(geometry, trusted.first, trusted.count);
     let other_paths = chunk_paths(*geometry, &bodies[2]);
     let other = node(
@@ -447,22 +379,9 @@ fn reject(
         one_chunk(geometry, &bodies[2], last),
     )
     .expect("other");
-    must_reject(
-        *trusted,
-        view(answer, bytes, &other_proof),
-        Reject::Segment(VerifyError::CommitmentMismatch),
-    );
-
-    let mut root = *produced.tx_root.as_bytes();
-    root[0] ^= 1;
-    let bad_root = NotedRoot::<TxRootDomain>::from_header(root);
-    must_reject(
-        Trusted {
-            tx_root: &bad_root,
-            ..*trusted
-        },
-        honest,
-        ROOT_MISMATCH,
+    assert_eq!(
+        reader(trusted, &view(answer, bytes, &other_proof)),
+        Err(Reject::Segment(VerifyError::CommitmentMismatch))
     );
 
     // Chunk size is not in the entry hash. The reader takes the width from the
@@ -481,7 +400,7 @@ fn reject(
                 geometry: &other_geometry,
                 ..*trusted
             },
-            &honest,
+            &view(answer, bytes, proof),
         ),
         Err(Reject::TxPath(NotedVerifyError::RangeWidthMismatch {
             expected: expected_width,

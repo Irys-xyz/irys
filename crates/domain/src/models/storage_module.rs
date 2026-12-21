@@ -10801,24 +10801,38 @@ impl StorageModule {
                     self.index_views.fetch_add(1, Ordering::SeqCst);
                     out.paths.extend(paths);
                 }
-                // One bad row fails the whole range. Read each offset alone so
-                // the failure stays on that offset.
+                // One bad row fails the whole range. Read each offset alone inside
+                // a single view so the failure stays on that offset without opening
+                // a snapshot per offset.
                 Err(_) => {
-                    for offset in group {
-                        let one = submodule.db.view(|tx| tx.get_offset_meta(*offset));
-                        match one {
-                            Ok(Some(meta)) => {
-                                #[cfg(any(test, feature = "test-utils"))]
-                                self.index_views.fetch_add(1, Ordering::SeqCst);
-                                if let Some(proof) = meta.proof {
-                                    out.paths.insert(*offset, proof);
+                    let fallback = submodule.db.view(|tx| {
+                        let mut paths = BTreeMap::new();
+                        let mut errors = Vec::new();
+                        for offset in group {
+                            match tx.get_offset_meta(*offset) {
+                                Ok(Some(meta)) => {
+                                    if let Some(proof) = meta.proof {
+                                        paths.insert(*offset, proof);
+                                    }
                                 }
+                                Ok(None) => {}
+                                Err(error) => errors.push((*offset, error.to_string())),
                             }
-                            Ok(None) => {
-                                #[cfg(any(test, feature = "test-utils"))]
-                                self.index_views.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok((paths, errors))
+                    });
+                    match fallback {
+                        Ok((paths, errors)) => {
+                            #[cfg(any(test, feature = "test-utils"))]
+                            self.index_views.fetch_add(1, Ordering::SeqCst);
+                            out.paths.extend(paths);
+                            out.errors.extend(errors);
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            for offset in group {
+                                out.errors.push((*offset, message.clone()));
                             }
-                            Err(error) => out.errors.push((*offset, error.to_string())),
                         }
                     }
                 }

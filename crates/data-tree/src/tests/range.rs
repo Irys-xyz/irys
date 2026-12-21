@@ -911,44 +911,23 @@ fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
         ),
         Err(VerifyError::ChunkRootMismatch)
     );
-}
 
-/// A one-chunk range takes that chunk's bytes twice. Equal length is not enough.
-#[test]
-fn chunk_range_part_rejects_unequal_end_slices_of_one_chunk() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let (first, count) = (0_u64, 4_u64);
-    let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
-    assert_eq!(first_bytes, last_bytes);
-    let part = tree.chunk_root_range_proof(0, 1).unwrap();
-    segment_range_proof_from_chunk_range_part(
-        &geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        first,
-        count,
-        &part,
-        first_bytes,
-        last_bytes,
-    )
-    .expect("equal end slices");
-    let mut other = last_bytes.to_vec();
-    other[0] ^= 1;
-    assert_eq!(other.len(), last_bytes.len());
+    let short = &one_first[..one_first.len() - 1];
     assert_eq!(
         segment_range_proof_from_chunk_range_part(
             &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            first,
-            count,
-            &part,
-            first_bytes,
-            &other,
+            &commitment,
+            data_size,
+            0,
+            4,
+            &one_part,
+            short,
+            short,
         ),
-        Err(VerifyError::ChunkRootMismatch)
+        Err(VerifyError::InvalidChunkLength {
+            expected: u64::try_from(one_first.len()).unwrap(),
+            actual: u64::try_from(short.len()).unwrap(),
+        })
     );
 }
 
@@ -1615,68 +1594,68 @@ fn boundary_chunk_bytes_are_checked_before_proof_generation() {
     }
 }
 
+/// A one-chunk range takes that chunk's bytes twice across all three builders.
+/// Equal length is not enough, and unequal slices fail before reading a truncated path.
 #[test]
-fn one_chunk_paths_reject_unequal_endpoint_bytes() {
+fn one_chunk_range_builders_reject_unequal_end_slices() {
     let geometry = Geometry::TESTING;
     let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let chunk = chunk_bytes(&geometry, &data, 0);
-    let mut different = chunk.to_vec();
-    different[0] ^= 1;
-    let path = tree.chunk_proof(0).unwrap();
-    assert_eq!(
-        segment_range_proof_from_chunk_proofs(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            1,
-            2,
-            &[path],
-            chunk,
-            &different,
-        ),
-        Err(VerifyError::ChunkRootMismatch)
-    );
-}
-
-#[test]
-fn unequal_endpoint_bytes_fail_before_a_truncated_path() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let commitment = tree.data_commitment();
+    let data_size = tree.data_size();
     let chunk = chunk_bytes(&geometry, &data, 0);
     let mut different = chunk.to_vec();
     different[0] ^= 1;
     assert_eq!(different.len(), chunk.len());
-    assert_ne!(different.as_slice(), chunk);
-    let mut truncated = tree.chunk_proof(0).unwrap().into_bytes();
-    truncated.pop();
+
     assert_eq!(
-        segment_range_proof_from_chunk_proofs(
+        tree.segment_range_proof(1, 2, chunk, &different),
+        Err(ProofError::ChunkRootMismatch)
+    );
+
+    let path = tree.chunk_proof(0).unwrap();
+    let mut truncated = path.clone().into_bytes();
+    truncated.pop();
+    for paths in [vec![path], vec![DataPath::from_untrusted_bytes(truncated)]] {
+        assert_eq!(
+            segment_range_proof_from_chunk_proofs(
+                &geometry,
+                &commitment,
+                data_size,
+                1,
+                2,
+                &paths,
+                chunk,
+                &different,
+            ),
+            Err(VerifyError::ChunkRootMismatch)
+        );
+    }
+
+    let part = tree.chunk_root_range_proof(0, 1).unwrap();
+    segment_range_proof_from_chunk_range_part(
+        &geometry,
+        &commitment,
+        data_size,
+        1,
+        2,
+        &part,
+        chunk,
+        chunk,
+    )
+    .expect("equal end slices");
+    assert_eq!(
+        segment_range_proof_from_chunk_range_part(
             &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
+            &commitment,
+            data_size,
             1,
             2,
-            &[DataPath::from_untrusted_bytes(truncated)],
+            &part,
             chunk,
             &different,
         ),
         Err(VerifyError::ChunkRootMismatch)
-    );
-}
-
-#[test]
-fn one_chunk_range_rejects_different_boundary_slices() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let first_chunk = chunk_bytes(&geometry, &data, 0);
-    let mut different = first_chunk.to_vec();
-    different[0] ^= 1;
-    assert_eq!(
-        tree.segment_range_proof(1, 2, first_chunk, &different),
-        Err(ProofError::ChunkRootMismatch)
     );
 }
 

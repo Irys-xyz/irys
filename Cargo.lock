@@ -5237,7 +5237,6 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "proptest",
- "rand 0.8.5",
  "rayon",
  "rstest",
  "serde",

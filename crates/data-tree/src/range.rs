@@ -308,40 +308,27 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
             actual: chunk_paths.len(),
         });
     }
-    require_end_chunk_lengths(
+    validate_end_chunks(
         geometry,
         data_size,
         chunks,
         first_chunk_bytes,
         last_chunk_bytes,
     )?;
-    // One chunk is supplied twice. The slices must match, and that chunk is
-    // hashed once. This runs before any path is read, so a bad path cannot
-    // hide unequal bytes. Spec §5.
-    let one_chunk = chunks.start + 1 == chunks.end;
-    if one_chunk && first_chunk_bytes != last_chunk_bytes {
-        return Err(VerifyError::ChunkRootMismatch);
-    }
     let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
     // The part was verified, so each `R_k` in it is the committed root.
     // Compare the endpoint slices with that copy. Do not borrow the paths again.
-    // A one-chunk range passes no last root, so that chunk is hashed once.
     let part_bytes = part.as_bytes();
     let last_index = usize::try_from(covered - 1).expect("a covered chunk index fits usize");
-    require_end_chunk_roots(
-        geometry,
-        first_chunk_bytes,
-        last_chunk_bytes,
-        verified_chunk_root(part_bytes, 0),
-        (!one_chunk).then(|| verified_chunk_root(part_bytes, last_index)),
-    )?;
-    Ok(assemble_segment_range_proof(
+    finish_segment_range_proof(
         geometry,
         range,
         first_chunk_bytes,
         last_chunk_bytes,
-        &part,
-    ))
+        verified_chunk_root(part_bytes, 0),
+        (covered > 1).then(|| verified_chunk_root(part_bytes, last_index)),
+        part_bytes,
+    )
 }
 
 /// Build a segment range proof from a chunk-range part (spec §5).
@@ -367,37 +354,27 @@ pub fn segment_range_proof_from_chunk_range_part(
 ) -> Result<DataPath, VerifyError> {
     let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
     let chunks = range.chunks(geometry);
-    require_end_chunk_lengths(
+    validate_end_chunks(
         geometry,
         data_size,
         chunks,
         first_chunk_bytes,
         last_chunk_bytes,
     )?;
-    // Same rule as the path builder: unequal end slices of one chunk fail
-    // before the part is read, so a bad part cannot hide them.
-    if chunks.start + 1 == chunks.end && first_chunk_bytes != last_chunk_bytes {
-        return Err(VerifyError::ChunkRootMismatch);
-    }
     let part = part.as_ref();
     let roots = open_chunk_root_range(geometry, commitment, data_size, chunks, part)?;
-    require_end_chunk_roots(
-        geometry,
-        first_chunk_bytes,
-        last_chunk_bytes,
-        roots[0].as_bytes(),
-        (roots.len() > 1).then(|| roots[roots.len() - 1].as_bytes().as_slice()),
-    )?;
-    Ok(assemble_segment_range_proof(
+    finish_segment_range_proof(
         geometry,
         range,
         first_chunk_bytes,
         last_chunk_bytes,
+        roots[0].as_bytes(),
+        (roots.len() > 1).then(|| roots[roots.len() - 1].as_bytes().as_slice()),
         part,
-    ))
+    )
 }
 
-fn require_end_chunk_lengths(
+fn validate_end_chunks(
     geometry: &Geometry,
     data_size: u64,
     chunks: ChunkRange,
@@ -414,18 +391,25 @@ fn require_end_chunk_lengths(
             return Err(VerifyError::InvalidChunkLength { expected, actual });
         }
     }
+    // One chunk is supplied twice. Check equality before any path or part is
+    // read so a bad proof cannot hide unequal slices, and hash it once. Spec §5.
+    if chunks.start + 1 == chunks.end && first_chunk_bytes != last_chunk_bytes {
+        return Err(VerifyError::ChunkRootMismatch);
+    }
     Ok(())
 }
 
-fn require_end_chunk_roots(
+fn finish_segment_range_proof(
     geometry: &Geometry,
+    range: SegmentRange,
     first_chunk_bytes: &[u8],
     last_chunk_bytes: &[u8],
     first_root: &[u8],
     // `None` for a one-chunk range: its two slices are already equal, so the
     // chunk is hashed once.
     last_root: Option<&[u8]>,
-) -> Result<(), VerifyError> {
+    part: &[u8],
+) -> Result<DataPath, VerifyError> {
     let last = last_root.map(|root| (last_chunk_bytes, root));
     for (bytes, root) in std::iter::once((first_chunk_bytes, first_root)).chain(last) {
         let hashed = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
@@ -433,7 +417,13 @@ fn require_end_chunk_roots(
             return Err(VerifyError::ChunkRootMismatch);
         }
     }
-    Ok(())
+    Ok(assemble_segment_range_proof(
+        geometry,
+        range,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        part,
+    ))
 }
 
 /// `R_k` of covered chunk `index` in a verified chunk-range part.

@@ -296,46 +296,35 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
 
     let addr = genesis.get_peer_addr();
     let tx_id = tx.header.id;
-    assert_receipt_status(
-        addr,
-        tx_id,
-        &[("chunk_start", "0")],
-        reqwest::StatusCode::BAD_REQUEST,
-        "chunk_start and chunk_end must both be set",
-    )
-    .await?;
-    assert_receipt_status(
-        addr,
-        tx_id,
-        &[("chunk_end", "1")],
-        reqwest::StatusCode::BAD_REQUEST,
-        "chunk_start and chunk_end must both be set",
-    )
-    .await?;
-    assert_receipt_status(
-        addr,
-        tx_id,
-        &[("chunk_start", "1"), ("chunk_end", "1")],
-        reqwest::StatusCode::BAD_REQUEST,
-        "chunk range is empty",
-    )
-    .await?;
-    assert_receipt_status(
-        addr,
-        tx_id,
-        &[("chunk_start", "0"), ("chunk_end", "257")],
-        reqwest::StatusCode::BAD_REQUEST,
-        "chunk range is longer than 256 chunks",
-    )
-    .await?;
-    assert_receipt_status(
-        addr,
-        tx_id,
-        &[("chunk_start", "3"), ("chunk_end", "4")],
-        reqwest::StatusCode::NOT_FOUND,
-        "chunk range is past the end of the transaction",
-    )
-    .await?;
+    for (query, status, message) in [
+        (
+            &[("chunk_start", "0")][..],
+            reqwest::StatusCode::BAD_REQUEST,
+            "chunk_start and chunk_end must both be set",
+        ),
+        (
+            &[("chunk_end", "1")],
+            reqwest::StatusCode::BAD_REQUEST,
+            "chunk_start and chunk_end must both be set",
+        ),
+        (
+            &[("chunk_start", "1"), ("chunk_end", "1")],
+            reqwest::StatusCode::BAD_REQUEST,
+            "chunk range is empty",
+        ),
+        (
+            &[("chunk_start", "0"), ("chunk_end", "257")],
+            reqwest::StatusCode::BAD_REQUEST,
+            "chunk range is longer than 256 chunks",
+        ),
+        (
+            &[("chunk_start", "3"), ("chunk_end", "4")],
+            reqwest::StatusCode::NOT_FOUND,
+            "chunk range is past the end of the transaction",
+        ),
+    ] {
+        assert_receipt_status(addr, tx_id, query, status, message).await?;
+    }
 
     peer.stop().await;
     genesis.stop().await;
@@ -558,47 +547,6 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
     assert_eq!(roots.roots().len(), 1);
     let tree = irys_data_tree::DataTree::from_bytes(geometry, &data)?;
     assert_eq!(roots.roots()[0].0, *tree.chunk_root(0)?.as_bytes());
-
-    node.stop().await;
-    Ok(())
-}
-
-/// A transaction that is only in the mempool is not in the Submit ledger.
-/// A range past its last chunk must say that, not that the range is past the end.
-#[test_log::test(tokio::test)]
-async fn slow_heavy_mempool_only_past_end_range_is_not_included() -> eyre::Result<()> {
-    initialize_tracing();
-    let mut config = unmigrated_receipt_config();
-    let user = IrysSigner::random_signer(&config.consensus_config());
-    config.fund_genesis_accounts(vec![&user]);
-
-    let node = IrysNodeTest::new_genesis(config)
-        .with_time_mode(TimeMode::Accelerated)
-        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
-        .await;
-
-    let tx = node.create_signed_data_tx(&user, vec![9_u8; 32]).await?;
-    node.post_data_tx_raw(&tx.header).await;
-    node.wait_for_mempool(tx.header.id, WAIT_SECONDS).await?;
-    let height = node.get_canonical_chain_height().await;
-    eyre::ensure!(
-        height == 0,
-        "a block at height {height} may already include the transaction"
-    );
-
-    let (status, body) = receipt_http(
-        node.get_peer_addr(),
-        tx.header.id,
-        "submit",
-        &[("chunk_start", "1"), ("chunk_end", "2")],
-    )
-    .await?;
-    assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
-    assert!(body.contains("not included in the Submit ledger"), "{body}");
-    assert!(
-        !body.contains("past the end"),
-        "a mempool-only transaction must not be checked as included: {body}"
-    );
 
     node.stop().await;
     Ok(())

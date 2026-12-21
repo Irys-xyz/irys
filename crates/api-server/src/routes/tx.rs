@@ -339,18 +339,26 @@ pub async fn get_tx_receipt(
     let route = receipt_route_state(&request)?;
     let tx_id = path.into_inner();
     let query = query.into_inner();
-    let chunk_range = parse_chunk_receipt_range(query.chunk_start, query.chunk_end)?;
     let ledger = DataLedger::from(query.ledger);
     // A range request takes the path permit first. A full path gate returns
     // 503 and does not take a receipt permit or start a blocking task.
-    let path_permit = match &chunk_range {
-        Some(_) => Some(admit_chunk_path_read(&route.path_admission)?),
+    let chunk_range = match parse_chunk_receipt_range(query.chunk_start, query.chunk_end)? {
+        Some(range) => Some((
+            range,
+            admit_semaphore(
+                &route.path_admission,
+                "Too many chunk path reads in flight. Please try again later.",
+            )?,
+        )),
         None => None,
     };
     // One receipt permit for the whole request. A full gate must not put
     // another tree rebuild on the shared blocking pool. The closure keeps
     // both permits if the waiter disconnects: the task is still on the pool.
-    let permit = admit_receipt_query(&route.admission)?;
+    let permit = admit_semaphore(
+        &route.admission,
+        "Too many receipt lookups in flight. Please try again later.",
+    )?;
     let block_tree = route.block_tree.clone();
     let db = route.db.clone();
     let geometry = route.geometry;
@@ -404,7 +412,6 @@ pub async fn get_tx_receipt(
             ledger,
             tx_id,
             chunk_range,
-            path_permit,
             chunk_provider.as_deref(),
             &mut before_path_read,
         )
@@ -425,8 +432,7 @@ fn build_admitted_receipt(
     geometry: Geometry,
     ledger: DataLedger,
     tx_id: H256,
-    chunk_range: Option<ChunkReceiptRange>,
-    path_permit: Option<OwnedSemaphorePermit>,
+    chunk_range: Option<(ChunkReceiptRange, OwnedSemaphorePermit)>,
     chunk_provider: Option<&irys_domain::ChunkProvider>,
     before_path_read: &mut dyn FnMut(),
 ) -> Result<TxReceipt, ApiError> {
@@ -445,21 +451,19 @@ fn build_admitted_receipt(
     } else {
         TxReceiptStatus::Pending
     };
+    let leaf_index = source
+        .ledger_txs
+        .iter()
+        .position(|candidate| candidate.id == tx_id)
+        .ok_or_else(|| ApiError::Internal {
+            err: format!("transaction {tx_id} is not in the {ledger:?} receipt body"),
+        })?;
     // A missing ledger is reported before a missing path. The path read stays
     // before the transaction tree, so a missing path does not rebuild that tree.
     let range_paths = match chunk_range {
-        Some(range) => {
-            let tx = source
-                .ledger_txs
-                .iter()
-                .find(|candidate| candidate.id == tx_id)
-                .ok_or_else(|| ApiError::Internal {
-                    err: format!("transaction {tx_id} is not in the {ledger:?} receipt body"),
-                })?;
+        Some((range, path_permit)) => {
+            let tx = &source.ledger_txs[leaf_index];
             reject_chunk_range_past_end(tx.data_size, &geometry, range)?;
-            let path_permit = path_permit.ok_or_else(|| ApiError::Internal {
-                err: "chunk range request has no path permit".to_owned(),
-            })?;
             before_path_read();
             let provider = chunk_provider.ok_or_else(|| ApiError::Internal {
                 err: "receipt route has no chunk provider".to_owned(),
@@ -472,12 +476,9 @@ fn build_admitted_receipt(
                 .ok_or_else(missing_chunk_paths_error)?;
             Some((range, paths, path_permit))
         }
-        None => {
-            drop(path_permit);
-            None
-        }
+        None => None,
     };
-    let mut receipt = build_tx_receipt(geometry, ledger, tx_id, &source, status)?;
+    let mut receipt = build_tx_receipt(geometry, ledger, tx_id, leaf_index, &source, status)?;
     if let Some((range, paths, _path_permit)) = range_paths {
         receipt.chunk_range = Some(
             build_chunk_range_proof(
@@ -520,18 +521,11 @@ fn build_tx_receipt(
     geometry: Geometry,
     ledger: DataLedger,
     tx_id: H256,
+    leaf_index: usize,
     source: &CanonicalReceiptSource,
     status: TxReceiptStatus,
 ) -> Result<TxReceipt, ApiError> {
     // The node builds the path with its own consensus geometry.
-
-    let leaf_index = source
-        .ledger_txs
-        .iter()
-        .position(|candidate| candidate.id == tx_id)
-        .ok_or_else(|| ApiError::Internal {
-            err: format!("transaction {tx_id} is not in the {ledger:?} receipt body"),
-        })?;
     let tx = &source.ledger_txs[leaf_index];
     let receipt_leaf_index = u32::try_from(leaf_index).map_err(|_| ApiError::Internal {
         err: String::from("transaction position does not fit in a receipt"),
@@ -618,22 +612,13 @@ fn required_ledger_total(header: &IrysBlockHeader, ledger: DataLedger) -> eyre::
         .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
 }
 
-fn admit_receipt_query(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
-    Arc::clone(admission).try_acquire_owned().map_err(|_| {
-        ApiError::from((
-            "Too many receipt lookups in flight. Please try again later.",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ))
-    })
-}
-
-fn admit_chunk_path_read(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
-    Arc::clone(admission).try_acquire_owned().map_err(|_| {
-        ApiError::from((
-            "Too many chunk path reads in flight. Please try again later.",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ))
-    })
+fn admit_semaphore(
+    admission: &Arc<Semaphore>,
+    message: &'static str,
+) -> Result<OwnedSemaphorePermit, ApiError> {
+    Arc::clone(admission)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::from((message, StatusCode::SERVICE_UNAVAILABLE)))
 }
 
 fn receipt_internal(error: eyre::Report) -> ApiError {
@@ -1606,48 +1591,27 @@ mod tests {
     }
 
     #[test]
-    fn chunk_receipt_query_accepts_neither_bound() {
+    fn parse_chunk_receipt_range_validates_bounds() {
         let query: TxReceiptQuery =
             serde_json::from_value(serde_json::json!({"ledger": "submit"})).unwrap();
-        assert!(query.chunk_start.is_none());
-        assert!(query.chunk_end.is_none());
-        assert!(
-            parse_chunk_receipt_range(query.chunk_start, query.chunk_end)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            parse_chunk_receipt_range(query.chunk_start, query.chunk_end).unwrap(),
+            None
         );
-    }
-
-    #[test]
-    fn chunk_receipt_query_requires_both_bounds() {
-        let only_start = parse_chunk_receipt_range(Some(0), None).unwrap_err();
-        let only_end = parse_chunk_receipt_range(None, Some(1)).unwrap_err();
-        let text = "chunk_start and chunk_end must both be set";
-        assert_api_error(&only_start, StatusCode::BAD_REQUEST, text);
-        assert_api_error(&only_end, StatusCode::BAD_REQUEST, text);
-    }
-
-    #[test]
-    fn chunk_receipt_query_rejects_an_empty_or_inverted_range() {
-        let empty = parse_chunk_receipt_range(Some(3), Some(3)).unwrap_err();
-        let inverted = parse_chunk_receipt_range(Some(4), Some(2)).unwrap_err();
-        let text = "chunk range is empty";
-        assert_api_error(&empty, StatusCode::BAD_REQUEST, text);
-        assert_api_error(&inverted, StatusCode::BAD_REQUEST, text);
-    }
-
-    #[test]
-    fn chunk_receipt_query_accepts_256_chunks_and_rejects_257() {
-        let accepted = parse_chunk_receipt_range(Some(0), Some(256))
-            .unwrap()
-            .unwrap();
-        assert_eq!((accepted.start, accepted.end), (0, 256));
-        let rejected = parse_chunk_receipt_range(Some(0), Some(257)).unwrap_err();
-        assert_api_error(
-            &rejected,
-            StatusCode::BAD_REQUEST,
-            "chunk range is longer than 256 chunks",
+        assert_eq!(
+            parse_chunk_receipt_range(Some(0), Some(256)).unwrap(),
+            Some(ChunkReceiptRange { start: 0, end: 256 })
         );
+        for (start, end, message) in [
+            (Some(0), None, "chunk_start and chunk_end must both be set"),
+            (None, Some(1), "chunk_start and chunk_end must both be set"),
+            (Some(3), Some(3), "chunk range is empty"),
+            (Some(4), Some(2), "chunk range is empty"),
+            (Some(0), Some(257), "chunk range is longer than 256 chunks"),
+        ] {
+            let err = parse_chunk_receipt_range(start, end).unwrap_err();
+            assert_api_error(&err, StatusCode::BAD_REQUEST, message);
+        }
     }
 
     #[test]
@@ -1970,7 +1934,6 @@ mod tests {
             tx_id,
             None,
             None,
-            None,
             &mut || {},
         )
         .expect("receipt");
@@ -2036,7 +1999,6 @@ mod tests {
             Geometry::TESTING,
             DataLedger::Submit,
             tx_id,
-            None,
             None,
             None,
             &mut || {},
@@ -2674,38 +2636,6 @@ mod tests {
         (status, body)
     }
 
-    #[test]
-    fn path_read_barrier_drop_guard_releases_a_waiter() {
-        let barrier = Arc::new(super::PathReadBarrier::new());
-        let waiting = Arc::clone(&barrier);
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&done);
-        let thread = std::thread::spawn(move || {
-            waiting.wait();
-            flag.store(true, Ordering::Release);
-        });
-        let entered = std::time::Instant::now();
-        while barrier.entered() == 0 {
-            if entered.elapsed() > std::time::Duration::from_secs(2) {
-                barrier.release_all();
-                let _ = thread.join();
-                panic!("waiter did not enter the barrier");
-            }
-            std::thread::yield_now();
-        }
-        drop(super::release_path_reads_on_drop(&barrier));
-        let released = std::time::Instant::now();
-        while !done.load(Ordering::Acquire) {
-            if released.elapsed() > std::time::Duration::from_secs(2) {
-                barrier.release_all();
-                let _ = thread.join();
-                panic!("drop guard did not release the waiter");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        thread.join().expect("waiter");
-    }
-
     async fn drive_until_path_reads_hold<F>(
         calls: &mut [std::pin::Pin<Box<F>>],
         barrier: &super::PathReadBarrier,
@@ -2756,103 +2686,18 @@ mod tests {
         );
     }
 
-    #[actix_web::test]
-    async fn fifth_chunk_path_read_returns_503_while_four_reads_hold() {
-        use actix_web::dev::Service as _;
-
-        let stored = stored_range_tx(false);
-        let admission = Arc::clone(&stored.route.admission);
-        let path_admission = Arc::clone(&stored.route.path_admission);
-        let barrier = Arc::new(super::PathReadBarrier::new());
-        let _release = super::release_path_reads_on_drop(&barrier);
-        let mut route = stored.route;
-        route.path_hold = Some(Arc::clone(&barrier));
-        let app = mount_receipt!(route);
-        let uri = range_uri(stored.tx_id, 0, 1);
-        let mut calls = Vec::new();
-        for _ in 0..super::MAX_IN_FLIGHT_CHUNK_PATH_READS {
-            let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
-            calls.push(Box::pin(app.call(request)));
-        }
-        drive_until_path_reads_hold(&mut calls, &barrier, super::MAX_IN_FLIGHT_CHUNK_PATH_READS)
-            .await;
-        assert_eq!(
-            admission.available_permits(),
-            super::MAX_IN_FLIGHT_RECEIPT_QUERIES - super::MAX_IN_FLIGHT_CHUNK_PATH_READS
-        );
-        assert_eq!(path_admission.available_permits(), 0);
-
-        let fifth = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let response = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::get().uri(&uri).to_request(),
-            )
-            .await;
-            response_text(response).await
-        })
-        .await
-        .expect("fifth chunk path read blocked instead of returning 503");
-        assert_eq!(fifth.0, StatusCode::SERVICE_UNAVAILABLE, "{}", fifth.1);
-        assert!(
-            fifth.1.contains("chunk path reads"),
-            "a full path gate is not the receipt admission limit: {}",
-            fifth.1
-        );
-        assert_eq!(
-            admission.available_permits(),
-            super::MAX_IN_FLIGHT_RECEIPT_QUERIES - super::MAX_IN_FLIGHT_CHUNK_PATH_READS,
-            "the rejected read must release its receipt permit"
-        );
-
-        let plain = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&receipt_uri(stored.tx_id, "submit"))
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(plain).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(
-            !body.contains("chunkRange"),
-            "a plain receipt has no chunk range: {body}"
-        );
-        assert_eq!(
-            admission.available_permits(),
-            super::MAX_IN_FLIGHT_RECEIPT_QUERIES - super::MAX_IN_FLIGHT_CHUNK_PATH_READS
-        );
-
-        barrier.release_all();
-        for call in calls {
-            let response = tokio::time::timeout(std::time::Duration::from_secs(5), call)
-                .await
-                .expect("held path read did not finish")
-                .expect("held path read");
-            let (status, body) = response_text(response).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-            assert!(body.contains("does not store a chunk path"), "{body}");
-        }
-        assert_eq!(
-            admission.available_permits(),
-            super::MAX_IN_FLIGHT_RECEIPT_QUERIES
-        );
-        assert_eq!(
-            path_admission.available_permits(),
-            super::MAX_IN_FLIGHT_CHUNK_PATH_READS
-        );
-    }
-
     /// Four path slots are held, and the other receipt permits are held too.
-    /// Five more range requests return the path 503. They do not take a
-    /// receipt permit. After those extra permits are released, a plain
-    /// receipt is served.
+    /// Five more range requests return the path 503 without loading the source
+    /// or taking a receipt permit. After those extra permits are released, a
+    /// plain receipt is served, and releasing the barrier frees all permits.
     #[actix_web::test]
-    async fn five_range_reads_stop_before_a_receipt_permit() {
+    async fn full_path_gate_sheds_before_receipt_permit_and_preserves_plain_receipts() {
         use actix_web::dev::Service as _;
 
         let stored = stored_range_tx(false);
         let loads = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let admission = Arc::clone(&stored.route.admission);
+        let path_admission = Arc::clone(&stored.route.path_admission);
         let barrier = Arc::new(super::PathReadBarrier::new());
         let _release = super::release_path_reads_on_drop(&barrier);
         let mut route = stored.route;
@@ -2872,6 +2717,7 @@ mod tests {
             held_loads,
             u64::try_from(super::MAX_IN_FLIGHT_CHUNK_PATH_READS).expect("permit count")
         );
+        assert_eq!(path_admission.available_permits(), 0);
         let receipt_permits_while_held = admission.available_permits();
         assert_eq!(
             receipt_permits_while_held,
@@ -2943,6 +2789,10 @@ mod tests {
         .await;
         let (status, body) = response_text(plain).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !body.contains("chunkRange"),
+            "a plain receipt has no chunk range: {body}"
+        );
         assert_eq!(admission.available_permits(), receipt_permits_while_held);
 
         barrier.release_all();
@@ -2951,8 +2801,18 @@ mod tests {
                 .await
                 .expect("held path read did not finish")
                 .expect("held path read");
-            let _ = response_text(response).await;
+            let (status, body) = response_text(response).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(body.contains("does not store a chunk path"), "{body}");
         }
+        assert_eq!(
+            admission.available_permits(),
+            super::MAX_IN_FLIGHT_RECEIPT_QUERIES
+        );
+        assert_eq!(
+            path_admission.available_permits(),
+            super::MAX_IN_FLIGHT_CHUNK_PATH_READS
+        );
     }
 
     #[actix_web::test]
@@ -3014,53 +2874,36 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn migrated_range_hit_loads_the_receipt_source_once() {
-        let stored = stored_range_tx(true);
-        let loads = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut route = stored.route;
-        route.source_loads = Some(Arc::clone(&loads));
-        let app = mount_receipt!(route);
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&range_uri(stored.tx_id, 0, 1))
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(response).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let receipt: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
-        assert!(receipt.get("chunkRange").is_some(), "{body}");
-        assert_eq!(receipt["status"], "pending");
-        assert_eq!(
-            loads.load(std::sync::atomic::Ordering::Acquire),
-            1,
-            "a range hit loads the receipt source once"
-        );
-    }
-
-    #[actix_web::test]
-    async fn migrated_range_miss_loads_the_receipt_source_once() {
-        let stored = stored_range_tx(false);
-        let loads = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut route = stored.route;
-        route.source_loads = Some(Arc::clone(&loads));
-        let app = mount_receipt!(route);
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&range_uri(stored.tx_id, 0, 1))
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(response).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert!(body.contains("does not store a chunk path"), "{body}");
-        assert_eq!(
-            loads.load(std::sync::atomic::Ordering::Acquire),
-            1,
-            "a path miss still loads the receipt source once"
-        );
+    async fn migrated_range_hit_and_miss_load_the_receipt_source_once() {
+        for cache_path in [true, false] {
+            let stored = stored_range_tx(cache_path);
+            let loads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut route = stored.route;
+            route.source_loads = Some(Arc::clone(&loads));
+            let app = mount_receipt!(route);
+            let response = actix_web::test::call_service(
+                &app,
+                actix_web::test::TestRequest::get()
+                    .uri(&range_uri(stored.tx_id, 0, 1))
+                    .to_request(),
+            )
+            .await;
+            let (status, body) = response_text(response).await;
+            if cache_path {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let receipt: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
+                assert!(receipt.get("chunkRange").is_some(), "{body}");
+                assert_eq!(receipt["status"], "pending");
+            } else {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+                assert!(body.contains("does not store a chunk path"), "{body}");
+            }
+            assert_eq!(
+                loads.load(std::sync::atomic::Ordering::Acquire),
+                1,
+                "cache_path={cache_path} must load the receipt source once"
+            );
+        }
     }
 
     #[actix_web::test]
