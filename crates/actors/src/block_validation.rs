@@ -51,7 +51,7 @@ use irys_types::{
     DataTransactionLedger, H256, IrysAddress, IrysBlockHeader, PoaData, SealedBlock,
     SendTraced as _, SystemLedger, TxChunkOffset, U256, UnixTimestamp, checked_tx_chunk_count,
     consensus_context::EpochConsensusContext,
-    data_tree::verify_data_chunk,
+    data_tree::{verify_data_chunk, verify_data_chunk_path},
     hardfork_config::{Activation, Cascade, ForEpoch, IrysHardforkConfig},
     partition_packing::PartitionPacking,
     partition_resize::PartitionGeometry,
@@ -5570,25 +5570,21 @@ fn poa_chunk_within_configured_len(
     reject_poa_chunk_longer_than(chunk, chunk_size, limit)
 }
 
-/// Rejects a data path that is not a v2 chunk proof for any upload, without
-/// the owning header. A chunk proof is a non-zero multiple of 32 bytes: the
-/// siblings, then the size witness (spec §5). Chunk 0 at `MAX_CHUNK_COUNT` has
+/// Rejects a data path that is not a chunk path for any upload, without the
+/// owning header. A chunk path is the chunk index and chunk root, then the
+/// siblings of 32 bytes (spec §5). Chunk 0 at `MAX_CHUNK_COUNT` has
 /// the longest proof: `depth(0, C)` grows with `C` (spec §5).
 fn reject_malformed_data_path(data_path: &[u8]) -> Result<(), PreValidationError> {
-    let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT)
-        .expect("MAX_CHUNK_COUNT is non-zero");
-    let max_length = (max_depth as usize + 1) * irys_data_tree::HASH_SIZE;
-    if data_path.is_empty()
-        || !data_path.len().is_multiple_of(irys_data_tree::HASH_SIZE)
-        || data_path.len() > max_length
-    {
-        return Err(PreValidationError::MerkleProofInvalid(format!(
-            "data path is {} bytes, not a non-zero multiple of {} up to {max_length}",
-            data_path.len(),
-            irys_data_tree::HASH_SIZE
-        )));
+    if irys_data_tree::is_chunk_path_length(data_path.len()) {
+        return Ok(());
     }
-    Ok(())
+    let min_length = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
+    let max_length = irys_data_tree::max_chunk_path_len();
+    Err(PreValidationError::MerkleProofInvalid(format!(
+        "data path is {} bytes, not {min_length} plus a multiple of {} up to {max_length}",
+        data_path.len(),
+        irys_data_tree::HASH_SIZE
+    )))
 }
 
 /// Returns Ok if the provided `PoA` is valid, Err otherwise
@@ -5761,6 +5757,17 @@ pub fn poa_is_valid(
             .chunk_len(owning_tx.data_size, chunk_index)
             .map_err(out_of_chunk)?;
 
+        // A wrong path costs a few small hashes to reject. Check it before the
+        // entropy work. The bytes are checked against the path below.
+        verify_data_chunk_path(
+            &data_tree_geometry,
+            owning_tx.data_commitment(&data_tree_geometry),
+            owning_tx.data_size,
+            TxChunkOffset(chunk_index),
+            &data_path.0,
+        )
+        .map_err(|error| PreValidationError::MerkleProofInvalid(error.to_string()))?;
+
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
         let packing = partition_assignment.packing;
         tracing::Span::current().record("packing", tracing::field::debug(&packing));
@@ -5824,10 +5831,6 @@ pub fn poa_is_valid(
             config.chain_id,
         );
         if entropy_chunk != poa_chunk {
-            if poa_chunk.len() <= 32 {
-                debug!("Chunk PoA:{:?}", poa_chunk);
-                debug!("Entropy  :{:?}", entropy_chunk);
-            }
             return Err(PreValidationError::PoACapacityChunkMismatch {
                 entropy_first: entropy_chunk.first().copied(),
                 poa_first: poa_chunk.first().copied(),
@@ -7682,6 +7685,25 @@ enum PackedUnpackError {
     BadBody(String),
 }
 
+/// The packed body must name this transaction and open its path.
+///
+/// Call it before unpack. A miss means the next peer.
+fn packed_chunk_opens_under_tx(
+    geometry: &irys_types::data_tree::Geometry,
+    packed: &irys_types::PackedChunk,
+    data_root: irys_types::DataRoot,
+    data_size: u64,
+    tx_offset: TxChunkOffset,
+) -> bool {
+    let header = irys_types::data_tree::data_commitment(geometry, data_root, data_size);
+    let claimed =
+        irys_types::data_tree::data_commitment(geometry, packed.data_root, packed.data_size);
+    claimed == header
+        && packed.tx_offset == tx_offset
+        && verify_data_chunk_path(geometry, header, data_size, tx_offset, &packed.data_path.0)
+            .is_ok()
+}
+
 /// Entropy unpack is sequential hashing. It runs off the async worker.
 /// A body longer than the entropy buffer is [`PackedUnpackError::BadBody`].
 async fn unpack_packed_chunk(
@@ -7747,6 +7769,46 @@ mod peer_chunk_length_tests {
             ..Default::default()
         });
         assert!(peer_chunk_fits(&fitting, chunk_size));
+    }
+
+    /// Commitment, offset, and path are checked against the transaction
+    /// before any unpack. Each miss is a rejection.
+    #[test]
+    fn packed_peer_chunk_must_open_under_the_transaction() {
+        let geometry = irys_types::data_tree::Geometry::TESTING;
+        let data = vec![9_u8; 32];
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).expect("one chunk");
+        let root = irys_types::DataRoot(irys_types::H256(*tree.data_root().as_bytes()));
+        let path = tree.chunk_proof(0).expect("chunk 0").into_bytes();
+        let packed = irys_types::PackedChunk {
+            data_root: root,
+            data_size: 32,
+            data_path: irys_types::Base64(path),
+            tx_offset: irys_types::TxChunkOffset::from(0),
+            bytes: irys_types::Base64(vec![1_u8; 32]),
+            ..irys_types::PackedChunk::for_test(
+                irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 1 },
+            )
+        };
+        let opens = |packed: &irys_types::PackedChunk, size: u64, offset: u32| {
+            super::packed_chunk_opens_under_tx(
+                &geometry,
+                packed,
+                root,
+                size,
+                irys_types::TxChunkOffset::from(offset),
+            )
+        };
+        assert!(opens(&packed, 32, 0));
+
+        assert!(!opens(&packed, 32, 1), "another offset");
+        assert!(!opens(&packed, 64, 0), "another size");
+        let mut other_root = packed.clone();
+        other_root.data_root = irys_types::DataRoot(irys_types::H256::repeat_byte(1));
+        assert!(!opens(&other_root, 32, 0), "another data root");
+        let mut bad_path = packed;
+        bad_path.data_path.0[4] ^= 1;
+        assert!(!opens(&bad_path, 32, 0), "a changed chunk root");
     }
 }
 
@@ -8453,6 +8515,20 @@ pub async fn data_txs_are_valid(
                                     // depend on the canonical tip, which can be another fork.
                                     if check_peer_chunk_packing(&p, parent_epoch_snapshot).is_err()
                                     {
+                                        continue;
+                                    }
+                                    // The header is the trusted triple. A packed
+                                    // body that names another chunk, or whose
+                                    // path does not open under the header, is
+                                    // the next peer. Unpack runs only after this.
+                                    let geometry = config.data_tree_geometry();
+                                    if !packed_chunk_opens_under_tx(
+                                        &geometry,
+                                        &p,
+                                        tx_header.data_root,
+                                        tx_header.data_size,
+                                        tx_chunk_offset,
+                                    ) {
                                         continue;
                                     }
                                     match unpack_packed_chunk(
@@ -12183,29 +12259,64 @@ mod tests {
         );
     }
 
-    /// Flip one bit in each hash of an honest v2 data path in turn: each
-    /// sibling and the size witness. Every tampered path is rejected.
+    /// The padding is known only after the entropy work. With wrong padding and
+    /// a wrong path together, the path error shows that the path check ran first.
+    #[tokio::test]
+    async fn data_poa_checks_the_path_before_the_entropy_work() {
+        let (_tmp, _cache_tmp, context, built, tail) = tail_chunk_poa().await;
+
+        let mut both_changed = tail;
+        both_changed.poa.chunk.as_mut().expect("packed chunk").0[31] ^= 1;
+        both_changed.poa.data_path.as_mut().expect("data path").0[4] ^= 1;
+        assert_data_leaf_rejected(
+            validate_indexed_poa(&context, &built, &both_changed),
+            "changed chunk root and padding",
+        );
+    }
+
+    /// Flip one bit in each part of an honest data path in turn: the chunk
+    /// index, the chunk root and each sibling. Every tampered path is rejected,
+    /// and so is the honest path of another chunk.
     #[tokio::test]
     async fn tampered_v2_data_path_is_rejected() {
         let (_tmp, _cache_tmp, mut context) = init().await;
         let chunk_size = context.consensus_config.chunk_size as usize;
-        // Five chunks: chunk 0 has three siblings and the size witness.
+        // Five chunks: chunk 0 has three siblings.
         let data: Vec<u8> = (0..chunk_size * 5).map(|byte| byte as u8).collect();
         let built = index_submit_poas(&mut context, &[data]);
         let honest = &built.poas[0];
         assert!(validate_indexed_poa(&context, &built, honest).is_ok());
         let data_path = honest.poa.data_path.clone().expect("data path").0;
-        assert_eq!(data_path.len(), 4 * irys_data_tree::HASH_SIZE);
+        let siblings_start = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
+        assert_eq!(
+            data_path.len(),
+            siblings_start + 3 * irys_data_tree::HASH_SIZE
+        );
 
-        for hash_index in 0..data_path.len() / irys_data_tree::HASH_SIZE {
+        for byte_index in [
+            3,
+            4,
+            siblings_start,
+            siblings_start + 32,
+            siblings_start + 64,
+        ] {
             let mut tampered = honest.clone();
-            tampered.poa.data_path.as_mut().expect("data path").0
-                [hash_index * irys_data_tree::HASH_SIZE] ^= 1;
+            tampered.poa.data_path.as_mut().expect("data path").0[byte_index] ^= 1;
             assert_data_leaf_rejected(
                 validate_indexed_poa(&context, &built, &tampered),
-                &format!("bit flip in hash {hash_index}"),
+                &format!("bit flip in byte {byte_index}"),
             );
         }
+
+        let mut other_chunk = honest.clone();
+        other_chunk
+            .poa
+            .data_path
+            .clone_from(&built.poas[1].poa.data_path);
+        assert_data_leaf_rejected(
+            validate_indexed_poa(&context, &built, &other_chunk),
+            "path of another chunk",
+        );
     }
 
     #[test]
@@ -12629,9 +12740,9 @@ mod tests {
         }
     }
 
-    /// A data path that is not a v2 chunk proof for any upload under the
-    /// geometry is rejected before the owning tx headers are read: empty, not
-    /// a multiple of 32 bytes, or longer than the proof of chunk 0 of the
+    /// A data path that is not a chunk path for any upload is rejected before
+    /// the owning tx headers are read: too short, a multiple of 32 bytes as in
+    /// the old layout, or longer than the proof of chunk 0 of the
     /// largest upload. A missing owning header cannot turn it into a node fault.
     #[tokio::test]
     async fn poa_rejects_a_malformed_data_path_before_the_header_fetch() {
@@ -12650,8 +12761,16 @@ mod tests {
             .expect("delete the owning header");
         let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).unwrap() as usize;
         let hash_size = irys_data_tree::HASH_SIZE;
+        let min_length = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
 
-        for length in [0, hash_size - 1, hash_size + 1, (max_depth + 2) * hash_size] {
+        for length in [
+            0,
+            4,
+            min_length - 1,
+            min_length + 1,
+            2 * hash_size,
+            min_length + (max_depth + 1) * hash_size,
+        ] {
             let mut malformed = built.poas[0].clone();
             malformed.poa.data_path = Some(Base64(vec![0_u8; length]));
             match validate_indexed_poa(&context, &built, &malformed) {
@@ -12664,18 +12783,19 @@ mod tests {
         }
     }
 
-    /// The early bound is exact. A data path of `(max_depth + 1)` hashes
-    /// passes it and fails later, in the chunk seam. One more hash fails the
-    /// early check.
+    /// The early bound is exact. A data path with `max_depth` siblings passes
+    /// it and fails later, in the chunk seam. One more hash fails the early
+    /// check.
     #[tokio::test]
     async fn poa_data_path_length_bound_is_exact() {
         let (_tmp, _cache_tmp, mut context) = init().await;
         let built = index_submit_poas(&mut context, &[vec![3_u8; 32]]);
         let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).unwrap() as usize;
         let hash_size = irys_data_tree::HASH_SIZE;
+        let max_length = irys_data_tree::CHUNK_ROOT_ITEM_SIZE + max_depth * hash_size;
 
         let mut longest = built.poas[0].clone();
-        longest.poa.data_path = Some(Base64(vec![0_u8; (max_depth + 1) * hash_size]));
+        longest.poa.data_path = Some(Base64(vec![0_u8; max_length]));
         match validate_indexed_poa(&context, &built, &longest) {
             Err(err @ PreValidationError::MerkleProofInvalid(_)) => {
                 assert!(!err.to_string().contains("data path is"), "{err}");
@@ -12685,7 +12805,7 @@ mod tests {
         }
 
         let mut too_long = built.poas[0].clone();
-        too_long.poa.data_path = Some(Base64(vec![0_u8; (max_depth + 2) * hash_size]));
+        too_long.poa.data_path = Some(Base64(vec![0_u8; max_length + hash_size]));
         match validate_indexed_poa(&context, &built, &too_long) {
             Err(err @ PreValidationError::MerkleProofInvalid(_)) => {
                 assert!(err.to_string().contains("data path is"), "{err}");

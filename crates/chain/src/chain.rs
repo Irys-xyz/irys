@@ -764,7 +764,7 @@ impl IrysNode {
         .expect("Must be able to read genesis commitment tx from trusted peer");
 
         // Validate the fetched genesis block
-        if !genesis_block.is_signature_and_poa_chunk_valid() {
+        if !genesis_block.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size) {
             panic!(
                 "FATAL: Invalid genesis block signature or PoA chunk from trusted peer. Block hash: {} miner: {}",
                 genesis_block.block_hash, genesis_block.miner_address
@@ -1816,6 +1816,7 @@ impl IrysNode {
             receivers.gossip_broadcast,
             runtime_handle.clone(),
             config.node_config.max_peer_response_bytes,
+            config.consensus.chunk_size,
             gossip_circuit_breaker.clone(),
         );
         let sync_state = p2p_service.sync_state.clone();

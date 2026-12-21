@@ -15,7 +15,7 @@ use irys_types::{
     BlockHash, ChunkDataPath, Config, DataLedger, H256List, PartitionChunkOffset, SendTraced as _,
     TokioServiceHandle, U256,
     block_production::{Seed, SolutionContext, TxPathJob, TxPathSource},
-    data_tree::verify_data_chunk,
+    data_tree::{verify_data_chunk, verify_data_chunk_path},
     partition_chunk_offset_ie, u256_from_le_bytes,
 };
 use irys_vdf::state::VdfStateReadonly;
@@ -852,6 +852,16 @@ impl PartitionMiningServiceInner {
         let geometry = self.config.data_tree_geometry();
         let chunk_length = geometry.chunk_len(data_size, chunk_index.0).ok()?;
         let chunk_length = usize::try_from(chunk_length).ok()?;
+        // The path opens the chunk before entropy. A bad path does not pay
+        // for packing. The placement gives the index. The path must match it.
+        verify_data_chunk_path(
+            &geometry,
+            data_commitment,
+            data_size,
+            chunk_index,
+            data_path,
+        )
+        .ok()?;
         // Hash and packing are one assignment. Two reads can pair a new
         // hash with the packing of the assignment that was just replaced.
         let assignment = self.storage_module.partition_assignment()?;

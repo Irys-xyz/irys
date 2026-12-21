@@ -172,6 +172,22 @@ fn covering_placement<'a>(
         .filter(|placement| placement.start <= offset && placement.end >= offset)
 }
 
+fn refuse_old_placement(index: &SubmoduleIndex, geometry: &Geometry) -> eyre::Result<()> {
+    // One row keeps startup independent of the store size. An old path with no
+    // placement is not detected. A path is verified before its chunk is used.
+    let Some((data_root, data_size, stored)) = index.view(|tx| tx.first_placement_identity())?
+    else {
+        return Ok(());
+    };
+    let recomputed = irys_types::data_tree::data_commitment(geometry, data_root, data_size);
+    if recomputed != stored {
+        eyre::bail!(
+            "commitment does not match this geometry; check the geometry config; if it is right, the store is in the old format; reset the data"
+        );
+    }
+    Ok(())
+}
+
 /// Index rows for `[start, end]` resolved inside the caller's read transaction.
 ///
 /// A tx path, a data-commitment placement list, and a data path that several offsets
@@ -264,7 +280,8 @@ fn metas_in_tx(
         let Some(path_buff) = path_buff else {
             continue;
         };
-        // The placement gives the chunk index. The proof bytes never do.
+        // The placement gives the chunk index. The path's leading index must
+        // be that index. A mismatch is a bad row, not a row to serve.
         let tx_offset =
             match chunk_index_in_placement(tx_start_offset, data_size, offset, chunk_size) {
                 Ok(Some(tx_offset)) => tx_offset,
@@ -278,6 +295,19 @@ fn metas_in_tx(
                     continue;
                 }
             };
+        let embedded = path_buff.0.get(..4).and_then(|bytes| {
+            let array: [u8; 4] = bytes.try_into().ok()?;
+            Some(u32::from_be_bytes(array))
+        });
+        if embedded != Some(tx_offset.0) {
+            warn!(
+                partition.offset = offset.0,
+                embedded,
+                placement_index = tx_offset.0,
+                "skipping stored data path whose index is not the placement index"
+            );
+            continue;
+        }
         out.insert(
             offset,
             (data_root, data_size, path_buff, tx_offset, checksum),
@@ -3067,6 +3097,9 @@ impl StorageModule {
                 #[cfg(feature = "bench")]
                 index,
             )?;
+            // Before interval repair. That repair can drop the placement, and
+            // an old store must refuse to start.
+            refuse_old_placement(&submodule_db, &config.data_tree_geometry())?;
             let opened = Self::open_submodule_file(
                 &sub_base_path,
                 full_len,
@@ -12354,6 +12387,12 @@ mod tests {
             Ok((offset == PartitionChunkOffset::from(0)).then(|| vec![1]))
         }
 
+        fn first_placement_identity(
+            &self,
+        ) -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>> {
+            Ok(None)
+        }
+
         fn get_tx_path_by_offset(
             &self,
             _offset: PartitionChunkOffset,
@@ -13719,6 +13758,296 @@ mod tests {
         let (_rocks_tmp, rocks) = open("rocks_group_commit")?;
         let (_, rocks_sub) = rocks.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         assert!(rocks_sub.db.group_commit_enabled());
+        Ok(())
+    }
+
+    /// Open reads one placement. A stored commitment that is not the commitment
+    /// of that row's root and size is an old store. Both index engines.
+    #[test]
+    fn open_checks_the_first_placement_on_both_engines() -> eyre::Result<()> {
+        #[derive(Clone, Copy)]
+        enum IndexEngine {
+            Rocks,
+            #[cfg(feature = "bench")]
+            Mdbx,
+        }
+
+        fn engines() -> Vec<IndexEngine> {
+            let mut engines = vec![IndexEngine::Rocks];
+            // MDBX-SUBMODULE-INDEX: delete this open. The RocksDB case stays.
+            #[cfg(feature = "bench")]
+            engines.push(IndexEngine::Mdbx);
+            engines
+        }
+
+        fn open_engine(engine: IndexEngine, tmp: &Path) -> eyre::Result<StorageModule> {
+            match engine {
+                IndexEngine::Rocks => {
+                    let config = testing_config(tmp, 32, 5);
+                    StorageModule::new(&one_span(4, "hdd0", None), &config)
+                }
+                #[cfg(feature = "bench")]
+                IndexEngine::Mdbx => try_open_split_mdbx(tmp),
+            }
+        }
+
+        fn prefix(engine: IndexEngine, name: &str) -> String {
+            match engine {
+                IndexEngine::Rocks => format!("{name}_rocks"),
+                #[cfg(feature = "bench")]
+                IndexEngine::Mdbx => format!("{name}_mdbx"),
+            }
+        }
+
+        /// `info_size` is what the placement row stores. The commitment is the
+        /// binding's. They differ when the store is old.
+        fn seed_placement(
+            storage: &StorageModule,
+            binding_size: u64,
+            info_size: u64,
+            path: Option<Vec<u8>>,
+        ) -> eyre::Result<DataCommitment> {
+            let offset = PartitionChunkOffset::from(0);
+            let root = H256::repeat_byte(1);
+            let geometry = storage.config.data_tree_geometry();
+            let binding = test_binding(root, root, binding_size);
+            let commitment = binding.data_commitment(&geometry);
+            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+            submodule.db.update(|tx| {
+                tx.add_tx_leaf_binding(root, &binding, &geometry)?;
+                tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
+                tx.add_data_root_info(
+                    commitment,
+                    &DataRootInfo {
+                        start_offset: RelativeChunkOffset(0),
+                        data_size: info_size,
+                        data_root: DataRoot(root),
+                    },
+                )?;
+                if let Some(path) = path {
+                    // The hash row is what the MDBX walk lists. Rocks hashes the proof.
+                    tx.write_data_path_updates(vec![(offset, H256::repeat_byte(9), path)])?;
+                }
+                Ok(())
+            })?;
+            Ok(commitment)
+        }
+
+        fn clear_placement(
+            storage: &StorageModule,
+            commitment: DataCommitment,
+        ) -> eyre::Result<()> {
+            let offset = PartitionChunkOffset::from(0);
+            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+            submodule.db.update(|tx| {
+                tx.add_tx_path_hash_to_offset_range(offset, offset, None)?;
+                tx.set_data_root_infos_for_commitment(commitment, DataRootInfos(Vec::new()))?;
+                Ok(())
+            })?;
+            Ok(())
+        }
+
+        fn seed_and_reopen(
+            engine: IndexEngine,
+            name: &str,
+            seed: impl FnOnce(&StorageModule) -> eyre::Result<()>,
+        ) -> eyre::Result<(
+            irys_testing_utils::utils::tempfile::TempDir,
+            Result<StorageModule, String>,
+        )> {
+            let label = prefix(engine, name);
+            let tmp = TempDirBuilder::new().prefix(&label).build();
+            {
+                let storage = open_engine(engine, tmp.path())?;
+                seed(&storage)?;
+            }
+            let reopened = match open_engine(engine, tmp.path()) {
+                Ok(module) => Ok(module),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            Ok((tmp, reopened))
+        }
+
+        fn expect_reset(result: Result<StorageModule, String>, case: &str) {
+            let message = result.unwrap_err();
+            assert!(
+                message.contains("check the geometry config; if it is right, the store is in the old format; reset the data"),
+                "{case}: {message}"
+            );
+        }
+
+        let offset = PartitionChunkOffset::from(0);
+        for engine in engines() {
+            let (_tmp, reopened) = seed_and_reopen(engine, "old_placement", |storage| {
+                seed_placement(storage, 32, 64, None)?;
+                Ok(())
+            })?;
+            expect_reset(reopened, "old placement with no path");
+            // 36 bytes is not a multiple of 32. Refusal is the placement.
+            let (_tmp, reopened) = seed_and_reopen(engine, "old_placement_path", |storage| {
+                seed_placement(storage, 32, 64, Some(vec![1_u8; 36]))?;
+                Ok(())
+            })?;
+            expect_reset(reopened, "old placement with a path");
+            let (_tmp, reopened) = seed_and_reopen(engine, "correct_placement", |storage| {
+                seed_placement(storage, 32, 32, Some(vec![1_u8; 36]))?;
+                Ok(())
+            })?;
+            reopened.expect("correct placements open");
+            let (_tmp, reopened) = seed_and_reopen(engine, "empty_store", |_| Ok(()))?;
+            reopened.expect("an empty store opens");
+            let (_tmp, reopened) = seed_and_reopen(engine, "capacity_rows", |storage| {
+                assert!(storage.write_chunk(offset, vec![0x22; 32], ChunkType::Entropy));
+                storage.force_sync_pending_chunks()?;
+                let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+                if submodule.db.stores_offset_crc() {
+                    let meta = submodule
+                        .db
+                        .view(|tx| tx.get_offset_meta(offset))?
+                        .expect("one capacity row");
+                    assert!(meta.proof.is_none(), "a capacity row has no proof");
+                    assert!(meta.crc.is_some(), "a capacity row keeps its checksum");
+                }
+                Ok(())
+            })?;
+            reopened.expect("capacity rows open");
+
+            let label = prefix(engine, "old_path_no_placement");
+            let tmp = TempDirBuilder::new().prefix(&label).build();
+            let path = vec![2_u8; 32];
+            {
+                let storage = open_engine(engine, tmp.path())?;
+                // A Data label keeps the proof across the next open.
+                assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Data));
+                storage.force_sync_pending_chunks()?;
+                let commitment = seed_placement(&storage, 32, 32, Some(path.clone()))?;
+                clear_placement(&storage, commitment)?;
+                let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+                let stored = submodule.db.view(|tx| tx.get_data_path_by_offset(offset))?;
+                assert_eq!(
+                    stored.as_deref(),
+                    Some(path.as_slice()),
+                    "clearing the placement leaves the path"
+                );
+            }
+            let storage =
+                open_engine(engine, tmp.path()).expect("an old path with no placement opens");
+            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+            let stored = submodule.db.view(|tx| tx.get_data_path_by_offset(offset))?;
+            assert_eq!(
+                stored.as_deref(),
+                Some(path.as_slice()),
+                "open keeps the unplaced path"
+            );
+            let geometry = storage.config.data_tree_geometry();
+            let metas = submodule.db.view(|tx| {
+                metas_in_tx(
+                    tx,
+                    offset,
+                    offset,
+                    storage.config.consensus.chunk_size,
+                    &geometry,
+                )
+            })?;
+            assert!(
+                !metas.contains_key(&offset),
+                "the index walk does not return an unplaced path"
+            );
+        }
+        Ok(())
+    }
+
+    /// The path index has to equal the placement index. A short path and a
+    /// path that names another chunk are omitted. Both index engines.
+    fn assert_metas_skip_a_disagreeing_index(index: &SubmoduleIndex) -> eyre::Result<()> {
+        let root = H256::repeat_byte(2);
+        let data_size = 96_u64;
+        let chunk_size = 32_u64;
+        // MDBX recovers the placement from the stored tx path. Rocks stores
+        // the same facts on the interval and does not read the path bytes.
+        let (binding, tx_path) = stored_binding(root, root, data_size);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(), &tx_path);
+        index.update(|tx| {
+            tx.add_full_tx_path(path_hash, tx_path.clone())?;
+            tx.add_tx_leaf_binding(path_hash, &binding, &Geometry::TESTING)?;
+            tx.add_tx_path_hash_to_offset_range(
+                PartitionChunkOffset::from(0),
+                PartitionChunkOffset::from(2),
+                Some(path_hash),
+            )?;
+            tx.add_data_root_info(
+                test_commitment(root, data_size),
+                &DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size,
+                    data_root: DataRoot(root),
+                },
+            )?;
+            let mut mismatch = vec![0_u8; 36];
+            mismatch[..4].copy_from_slice(&0_u32.to_be_bytes());
+            let mut matched = vec![0_u8; 36];
+            matched[..4].copy_from_slice(&2_u32.to_be_bytes());
+            // The hash row is what MDBX lists. RocksDB hashes the stored proof.
+            tx.write_data_path_updates(vec![
+                (
+                    PartitionChunkOffset::from(0),
+                    H256::repeat_byte(0x11),
+                    vec![1, 2, 3],
+                ),
+                (
+                    PartitionChunkOffset::from(1),
+                    H256::repeat_byte(0x22),
+                    mismatch,
+                ),
+                (
+                    PartitionChunkOffset::from(2),
+                    H256::repeat_byte(0x33),
+                    matched,
+                ),
+            ])?;
+            Ok(())
+        })?;
+        let metas = index.view(|tx| {
+            metas_in_tx(
+                tx,
+                PartitionChunkOffset::from(0),
+                PartitionChunkOffset::from(2),
+                chunk_size,
+                &Geometry::TESTING,
+            )
+        })?;
+        assert!(
+            !metas.contains_key(&PartitionChunkOffset::from(0)),
+            "a path shorter than 4 bytes has no index"
+        );
+        assert!(
+            !metas.contains_key(&PartitionChunkOffset::from(1)),
+            "index 0 is not the placement index 1"
+        );
+        let kept = metas
+            .get(&PartitionChunkOffset::from(2))
+            .expect("index 2 matches the placement");
+        assert_eq!(kept.3, TxChunkOffset::from(2));
+        Ok(())
+    }
+
+    #[test]
+    fn metas_in_tx_skips_a_path_whose_index_disagrees() -> eyre::Result<()> {
+        let (_tmp, module_dir) = fresh_module_dir("metas_embedded_index")?;
+        let rocks = open_submodule_index(&module_dir, &index_database())?;
+        assert_metas_skip_a_disagreeing_index(&rocks)?;
+
+        let mdbx_tmp = TempDirBuilder::new()
+            .prefix("metas_embedded_index_mdbx")
+            .build();
+        let mdbx = {
+            use irys_database::IrysDatabaseArgs as _;
+            SubmoduleIndex::open_mdbx(
+                mdbx_tmp.path().join("db"),
+                reth_db::mdbx::DatabaseArguments::irys_testing()?,
+            )?
+        };
+        assert_metas_skip_a_disagreeing_index(&mdbx)?;
         Ok(())
     }
 

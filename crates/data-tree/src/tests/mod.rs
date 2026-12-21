@@ -19,10 +19,51 @@ mod strategies;
 mod tags;
 mod vectors;
 
-use crate::types::{DataCommitment, DataPath, IngressPath, IngressRoot, NodeHash};
+use crate::types::{DataCommitment, DataPath, DataRoot, IngressPath, IngressRoot, NodeHash};
 use crate::{
     Geometry, NotedError, NotedTreeDomain, SubtreeHeight, TaggedHashDomain, VerifyError, empty,
 };
+
+/// `be32(c) ‖ R_c`, the start of a chunk path (spec §5).
+fn chunk_root_item(chunk_index: u32, chunk_root: &NodeHash) -> Vec<u8> {
+    let mut item = chunk_index.to_be_bytes().to_vec();
+    item.extend_from_slice(chunk_root.as_bytes());
+    item
+}
+
+fn verify_chunk_root(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    chunk_index: u32,
+    path: &[u8],
+) -> Result<NodeHash, VerifyError> {
+    crate::verify_chunk_root(
+        geometry,
+        commitment,
+        data_size,
+        chunk_index,
+        &DataPath::from_untrusted_bytes(path.to_vec()),
+    )
+}
+
+fn verify_chunk_root_range(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    first_chunk: u32,
+    chunk_count: u32,
+    part: &[u8],
+) -> Result<Vec<NodeHash>, VerifyError> {
+    crate::verify_chunk_root_range(
+        geometry,
+        commitment,
+        data_size,
+        first_chunk,
+        chunk_count,
+        &DataPath::from_untrusted_bytes(part.to_vec()),
+    )
+}
 
 fn verify_chunk(
     geometry: &Geometry,
@@ -77,6 +118,34 @@ fn verify_segment_range(
         first_segment,
         bytes,
         &DataPath::from_untrusted_bytes(proof.to_vec()),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test boundary mirrors the public verifier"
+)]
+fn verify_ingress_chunk_root(
+    geometry: &Geometry,
+    data_root: &DataRoot,
+    data_size: u64,
+    ingress_root: &IngressRoot,
+    signer: &[u8; 20],
+    chunk_start: u32,
+    chunk_end: u32,
+    chunk_index: u32,
+    ingress_path: &[u8],
+) -> Result<NodeHash, VerifyError> {
+    crate::verify_ingress_chunk_root(
+        geometry,
+        data_root,
+        data_size,
+        ingress_root,
+        signer,
+        chunk_start,
+        chunk_end,
+        chunk_index,
+        &IngressPath::from_untrusted_bytes(ingress_path.to_vec()),
     )
 }
 

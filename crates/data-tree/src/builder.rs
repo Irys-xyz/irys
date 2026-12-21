@@ -1,30 +1,46 @@
 //! Streaming chunk tree (spec §4).
 //!
-//! Layer 0 holds chunk leaves: each pushed chunk root `R_c` is stored as
-//! `chunk_leaf(c, R_c)`, with `c` the push index. Layer `l + 1` holds pairs of
-//! layer `l`, left to right. An unpaired last node is carried up unchanged:
-//! the same `NodeHash`, not a new hash. After each push, a layer whose length
-//! just became even appends `node(left, right)` to the next layer. `finish`
-//! carries odd tails until one root remains.
+//! Layer 0 holds the chunk roots `R_c`, because a chunk path carries `R_c`.
+//! A tree node at level 0 is the chunk leaf `chunk_leaf(c, R_c)`. [`tree_node`]
+//! computes it. Every read of a layer as tree nodes goes through that function:
+//! a raw layer-0 read would put `R_c` where the tree has a leaf and change the
+//! data root. Layer `l + 1` holds pairs of level-`l` nodes, left to right. An
+//! unpaired last node is carried up unchanged: the same hash, not a new one.
+//! After each push, a layer whose length just became even appends
+//! `node(left, right)` to the next layer. `finish` carries odd tails until one
+//! root remains.
 //!
 //! The stack is `build_layer` kept between pushes, not a fresh recursive `path`
 //! (spec §4). A `path` recomputes each sibling subtree; this cache stores those
-//! subtrees, so `layers[l][i ^ 1]` is the sibling `path` would append. A missing
-//! slot is a node that was carried up. The sibling count is `depth(c, C)`. The
-//! proof is those siblings and then the size witness, never the height of the
-//! stack (spec §4, §5).
+//! subtrees, so node `i ^ 1` of level `l` is the sibling `path` would append. A
+//! missing slot is a node that was carried up. The sibling count is
+//! `depth(c, C)`, never the height of the stack (spec §4, §5).
 
-use crate::chunk::{chunk_root, segment_siblings};
+use crate::chunk::{chunk_root, segment_in_chunk_siblings};
 use crate::error::{BuildError, ChunkLengthError, ProofError, SizeError};
 use crate::geometry::Geometry;
 use crate::hash::{self, chunk_leaf, node};
-use crate::range::{append_in_chunk_boundaries, range_proof_hash_count, validate_segment_range};
+use crate::range::{
+    ChunkRange, assemble_segment_range_proof, chunk_range_part_len, validate_segment_range,
+};
 use crate::shape::depth;
 use crate::types::{
-    ChunkKey, DataCommitment, DataPath, DataRoot, HASH_SIZE, NodeHash, SizeWitness,
+    CHUNK_ROOT_ITEM_SIZE, ChunkKey, DataCommitment, DataPath, DataRoot, HASH_SIZE, NodeHash,
 };
 
-/// Accumulates chunk roots, as chunk leaves, into a data tree.
+/// Node `index` at `level` of the chunk tree (spec §4).
+///
+/// Layer 0 stores chunk roots, so a level-0 node is wrapped with its index here.
+fn tree_node(layers: &[Vec<NodeHash>], level: usize, index: usize) -> Option<NodeHash> {
+    let stored = layers.get(level)?.get(index)?;
+    Some(if level == 0 {
+        chunk_leaf(u32::try_from(index).expect("chunk count fits u32"), stored)
+    } else {
+        *stored
+    })
+}
+
+/// Accumulates chunk roots into a data tree.
 #[derive(Debug, Clone)]
 pub struct DataTreeBuilder {
     geometry: Geometry,
@@ -55,7 +71,7 @@ impl DataTreeBuilder {
     /// with [`Self::new`]. A `data_size` of 0, or one above the geometry
     /// maximum, is the same [`crate::SizeError`] as [`Geometry::chunk_count`].
     ///
-    /// Layer 0 holds the chunk leaves. Each next layer holds `ceil(len / 2)`
+    /// Layer 0 holds the chunk roots. Each next layer holds `ceil(len / 2)`
     /// nodes, the `build_layer` shape with the carried node included (spec §4),
     /// until one node remains. The reservation runs when that layer is created.
     /// A failed reservation is ignored, and the layer then grows on demand, the
@@ -75,7 +91,7 @@ impl DataTreeBuilder {
         })
     }
 
-    /// Hash `bytes` with `chunk_root` and append its chunk leaf.
+    /// Hash `bytes` with `chunk_root` and append the root.
     ///
     /// The length is checked before hashing (spec §9).
     pub fn push_chunk(&mut self, bytes: &[u8]) -> Result<(), BuildError> {
@@ -89,8 +105,8 @@ impl DataTreeBuilder {
 
     /// Append a chunk root hashed by the caller, with the chunk's byte length.
     ///
-    /// The builder wraps the root with its push index: layer 0 holds
-    /// `chunk_leaf(c, R_c)`, and the caller never passes an index (spec §4).
+    /// The push index is the chunk index `c` of the chunk leaf. The caller never
+    /// passes an index (spec §4).
     /// Callers that hash chunks in parallel use this. `chunk_length` is 0 or
     /// above `chunk_size`, a push after a short chunk, and a chunk count above
     /// [`crate::MAX_CHUNK_COUNT`] are errors.
@@ -212,9 +228,7 @@ impl DataTreeBuilder {
     }
 
     fn commit_push(&mut self, root: NodeHash, chunk_length: u64) {
-        // The push index is `c`: the number of chunks already pushed (spec §4).
-        let chunk_index = self.pushed_chunk_count();
-        self.push_node_at(0, chunk_leaf(chunk_index, &root));
+        self.push_node_at(0, root);
         // `MAX_CHUNK_COUNT * chunk_size` fits `u64`, and each push is at most
         // one chunk, so the running total fits.
         self.data_size = self
@@ -230,6 +244,12 @@ impl DataTreeBuilder {
         u32::try_from(layer_length).expect("chunk count fits u32")
     }
 
+    /// A node the caller knows is present.
+    fn node_at(&self, level: usize, index: usize) -> NodeHash {
+        tree_node(&self.layers, level, index).expect("the node was pushed")
+    }
+
+    /// `hash` is a chunk root at level 0 and a tree node at every other level.
     fn push_node_at(&mut self, level: usize, hash: NodeHash) {
         if self.layers.len() == level {
             // Apply the hint when the layer is created, not before. Empty higher
@@ -250,8 +270,8 @@ impl DataTreeBuilder {
         self.layers[level].push(hash);
         if self.layers[level].len().is_multiple_of(2) {
             let layer_length = self.layers[level].len();
-            let left = self.layers[level][layer_length - 2];
-            let right = self.layers[level][layer_length - 1];
+            let left = self.node_at(level, layer_length - 2);
+            let right = self.node_at(level, layer_length - 1);
             let parent = node(&left, &right);
             self.push_node_at(level + 1, parent);
         }
@@ -267,7 +287,7 @@ impl DataTreeBuilder {
                 if layer_length == 1 && level + 1 == self.layers.len() {
                     break;
                 }
-                let tail = self.layers[level][layer_length - 1];
+                let tail = self.node_at(level, layer_length - 1);
                 self.push_node_at(level + 1, tail);
             }
             level += 1;
@@ -275,7 +295,7 @@ impl DataTreeBuilder {
     }
 }
 
-/// A finished data tree: chunk leaves, internal nodes, and `data_size`.
+/// A finished data tree: chunk roots, internal nodes, and `data_size`.
 #[derive(Debug, Clone)]
 pub struct DataTree {
     geometry: Geometry,
@@ -329,29 +349,19 @@ impl DataTree {
         })
     }
 
-    /// Chunk leaf `chunk_leaf(c, R_c)` stored at index `c` (spec §4).
+    /// Chunk root `R_c` stored at index `c` (spec §4).
+    ///
+    /// `c` is `chunk_index`.
+    pub fn chunk_root(&self, chunk_index: u32) -> Result<NodeHash, SizeError> {
+        self.ensure_chunk(chunk_index)?;
+        Ok(self.layers[0][usize::try_from(chunk_index).expect("chunk index fits usize")])
+    }
+
+    /// Chunk leaf `chunk_leaf(c, R_c)` (spec §4).
     ///
     /// `c` is `chunk_index`.
     pub fn chunk_leaf(&self, chunk_index: u32) -> Result<NodeHash, SizeError> {
-        let layer = self.layers.first();
-        let layer_length = layer.map_or(0, Vec::len);
-        let chunk_count = u32::try_from(layer_length).expect("chunk count fits u32");
-        let Some(layer) = layer else {
-            return Err(SizeError::ChunkIndexOutOfRange {
-                chunk_index,
-                chunk_count,
-            });
-        };
-        let Some(index) = usize::try_from(chunk_index)
-            .ok()
-            .filter(|index| *index < layer.len())
-        else {
-            return Err(SizeError::ChunkIndexOutOfRange {
-                chunk_index,
-                chunk_count,
-            });
-        };
-        Ok(layer[index])
+        Ok(chunk_leaf(chunk_index, &self.chunk_root(chunk_index)?))
     }
 
     /// Root over the data only (spec §4).
@@ -359,12 +369,7 @@ impl DataTree {
         DataRoot::from_hash(self.root_hash())
     }
 
-    /// Size and geometry witness for this tree (spec §3).
-    pub fn size_witness(&self) -> SizeWitness {
-        hash::size_witness(&self.geometry, self.data_size)
-    }
-
-    /// Data-commitment tagged hash of `data_root ‖ size_witness(G, n)` (spec §4).
+    /// Data commitment over `data_root`, the size, and the geometry (spec §4).
     pub fn data_commitment(&self) -> DataCommitment {
         hash::data_commitment(&self.geometry, &self.data_root(), self.data_size)
     }
@@ -377,43 +382,64 @@ impl DataTree {
         Ok(hash::chunk_key(&self.data_commitment(), chunk_index))
     }
 
-    /// Chunk proof for index `c`: siblings, then `size_witness` (spec §5).
+    /// Chunk path for index `c`: `be32(c) ‖ R_c`, then the siblings (spec §5).
     ///
-    /// `32 * (depth(c, C) + 1)` bytes, leaf to root. For one chunk the proof is
-    /// the witness alone.
+    /// `36 + 32 * depth(c, C)` bytes. The siblings are leaf to root.
     ///
     /// `c` is `chunk_index`.
     pub fn chunk_proof(&self, chunk_index: u32) -> Result<DataPath, ProofError> {
         let chunk_count = self.ensure_chunk(chunk_index)?;
         let mut proof = Vec::new();
-        for (level, layer) in self.layers.iter().enumerate() {
-            if let Some(sibling) = sibling_at(layer, chunk_index, level) {
+        proof.extend_from_slice(&chunk_index.to_be_bytes());
+        proof.extend_from_slice(self.chunk_root(chunk_index)?.as_bytes());
+        for level in 0..self.layers.len() {
+            if let Some(sibling) = sibling_at(&self.layers, chunk_index, level) {
                 proof.extend_from_slice(sibling.as_bytes());
             }
         }
-        proof.extend_from_slice(self.size_witness().as_bytes());
         debug_assert_eq!(
             proof.len(),
-            usize::try_from(
-                depth(chunk_index, chunk_count)
-                    .expect("ensure_chunk requires chunk_index < chunk_count")
-                    + 1
-            )
-            .expect("depth fits usize")
-                * HASH_SIZE
+            CHUNK_ROOT_ITEM_SIZE
+                + usize::try_from(
+                    depth(chunk_index, chunk_count)
+                        .expect("ensure_chunk requires chunk_index < chunk_count")
+                )
+                .expect("depth fits usize")
+                    * HASH_SIZE
         );
         Ok(DataPath::from_generated(proof))
     }
 
-    /// Segment proof: `h` in-chunk siblings, then the chunk proof (spec §4, §5).
+    /// Chunk-range part of `chunk_count` consecutive chunks (spec §5).
     ///
-    /// The chunk proof ends with `size_witness`, so this concatenation is the
-    /// whole segment proof. That includes a one-chunk upload, whose chunk proof
-    /// is only the witness.
+    /// It opens their chunk roots with no chunk bytes
+    /// ([`crate::verify_chunk_root_range`]). For one chunk it equals
+    /// [`Self::chunk_proof`].
+    pub fn chunk_root_range_proof(
+        &self,
+        first_chunk: u32,
+        chunk_count: u32,
+    ) -> Result<DataPath, ProofError> {
+        let range = ChunkRange::new(&self.geometry, self.data_size, first_chunk, chunk_count)?;
+        let part_length = chunk_range_part_len(self.chunk_count(), range)
+            .expect("a proof for a materialized tree fits usize");
+        let mut part = Vec::with_capacity(part_length);
+        for chunk_index in range.start..range.end {
+            part.extend_from_slice(&chunk_index.to_be_bytes());
+            part.extend_from_slice(self.chunk_root(chunk_index)?.as_bytes());
+        }
+        append_chunk_boundaries(&self.layers, range.start, range.end, &mut part);
+        debug_assert_eq!(part.len(), part_length);
+        Ok(DataPath::from_generated(part))
+    }
+
+    /// Single-segment proof: `be16(s)`, then `h` in-chunk siblings, then the
+    /// chunk path (spec §4, §5).
     ///
-    /// `chunk_bytes` must be exactly `chunk_len`, and its chunk root with index
-    /// `c` must give the stored chunk leaf. Those checks run before the sibling
-    /// hashes are built.
+    /// `chunk_bytes` must be exactly `chunk_len`, and its chunk root must be the
+    /// stored one. Those checks run before the sibling hashes are built.
+    /// The leading index is the checked `segment_index`. The climb does not
+    /// read it.
     ///
     /// `c` is `chunk_index`. `j` is `segment_index`.
     pub fn segment_proof(
@@ -422,55 +448,44 @@ impl DataTree {
         segment_index: u32,
         chunk_bytes: &[u8],
     ) -> Result<DataPath, ProofError> {
-        let chunk_count = self.ensure_chunk(chunk_index)?;
+        self.ensure_chunk(chunk_index)?;
         if segment_index >= self.geometry.segments_per_chunk() {
             return Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
                 segment_index,
                 segments_per_chunk: self.geometry.segments_per_chunk(),
             }));
         }
-        let expected = self.geometry.chunk_len(self.data_size, chunk_index)?;
-        let actual = u64::try_from(chunk_bytes.len()).expect("byte length fits u64");
-        if actual != expected {
-            return Err(ProofError::InvalidChunkLength { expected, actual });
-        }
-        // The length check above is the untrusted-input gate. `chunk_len` for
-        // `c < C` is in `1..=chunk_size`, which is `chunk_root`'s precondition.
-        let computed =
-            chunk_root(&self.geometry, chunk_bytes).expect("chunk length is in 1..=chunk_size");
-        if chunk_leaf(chunk_index, &computed) != self.chunk_leaf(chunk_index)? {
-            return Err(ProofError::ChunkRootMismatch);
-        }
-        let mut proof = Vec::new();
-        for sibling in segment_siblings(&self.geometry, chunk_bytes, segment_index) {
-            proof.extend_from_slice(sibling.as_bytes());
-        }
-        proof.extend(self.chunk_proof(chunk_index)?.into_bytes());
-        debug_assert_eq!(
-            proof.len() / HASH_SIZE,
-            // `h + depth(c, C) + 1` fits `u32`: `h` is at most `MAX_SUBTREE_HEIGHT`.
-            usize::try_from(
-                self.geometry.height()
-                    + depth(chunk_index, chunk_count)
-                        .expect("ensure_chunk requires chunk_index < chunk_count")
-                    + 1
-            )
-            .expect("proof hash count fits usize")
+        self.validate_chunk_length(chunk_index, chunk_bytes)?;
+        self.validate_chunk_root(chunk_index, chunk_bytes)?;
+        // `segment_index < segments_per_chunk <= 256`, so it fits `u16`.
+        let embedded = u16::try_from(segment_index)
+            .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+        let mut proof = embedded.to_be_bytes().to_vec();
+        proof.extend(
+            segment_in_chunk_siblings(
+                &self.geometry,
+                self.data_size,
+                chunk_index,
+                segment_index,
+                chunk_bytes,
+            )?
+            .into_bytes(),
         );
+        proof.extend(self.chunk_proof(chunk_index)?.into_bytes());
         Ok(DataPath::from_generated(proof))
     }
 
     /// Proof for a non-empty run of global segment indexes (spec §5).
     ///
-    /// The proof holds only boundary siblings. For each covered chunk it lists
-    /// the in-chunk boundary siblings in level order, left before right. It then
-    /// lists the chunk-tree boundary siblings in the same order and appends the
-    /// size witness. A one-segment range is byte-for-byte equal to
-    /// [`Self::segment_proof`].
+    /// The proof holds the in-chunk boundary hashes of the first covered chunk,
+    /// then those of the last covered chunk, then
+    /// [`Self::chunk_root_range_proof`]. Boundary hashes are in level order, left
+    /// before right. A one-segment range proof is [`Self::segment_proof`]
+    /// without the leading `be16(s)`.
     ///
     /// The caller supplies the complete first and last covered chunks. Each
     /// slice must have the exact length for its chunk and must match the stored
-    /// chunk leaf. When the range is in one chunk, both slices must be equal.
+    /// chunk root. When the range is in one chunk, both slices must be equal.
     /// These checks finish before any boundary sibling is built.
     ///
     /// `first_segment` and `segment_count` select the half-open range.
@@ -496,46 +511,20 @@ impl DataTree {
         if first_chunk == last_chunk && first_chunk_bytes != last_chunk_bytes {
             return Err(ProofError::ChunkRootMismatch);
         }
+        // The slices of one chunk are equal, so that chunk is hashed once.
         self.validate_chunk_root(first_chunk, first_chunk_bytes)?;
-        self.validate_chunk_root(last_chunk, last_chunk_bytes)?;
-        let chunk_count = self.chunk_count();
-        let hash_count = range_proof_hash_count(&self.geometry, chunk_count, range)
-            .expect("a proof for a materialized tree fits usize");
-        let mut proof = Vec::with_capacity(
-            hash_count
-                .checked_mul(HASH_SIZE)
-                .expect("a proof for a materialized tree fits usize"),
-        );
-        let (first_start, first_end) = range.in_chunk(&self.geometry, first_chunk);
-        append_in_chunk_boundaries(
-            &self.geometry,
-            first_chunk_bytes,
-            first_start,
-            first_end,
-            &mut proof,
-        );
         if last_chunk != first_chunk {
-            let (last_start, last_end) = range.in_chunk(&self.geometry, last_chunk);
-            append_in_chunk_boundaries(
-                &self.geometry,
-                last_chunk_bytes,
-                last_start,
-                last_end,
-                &mut proof,
-            );
+            self.validate_chunk_root(last_chunk, last_chunk_bytes)?;
         }
-        append_chunk_boundaries(
-            &self.layers,
-            range.first_chunk(&self.geometry),
-            range
-                .last_chunk(&self.geometry)
-                .checked_add(1)
-                .expect("last covered chunk is below chunk_count"),
-            &mut proof,
-        );
-        proof.extend_from_slice(self.size_witness().as_bytes());
-        debug_assert_eq!(proof.len(), hash_count * HASH_SIZE);
-        Ok(DataPath::from_generated(proof))
+        let chunks = range.chunks(&self.geometry);
+        let part = self.chunk_root_range_proof(chunks.start, chunks.end - chunks.start)?;
+        Ok(assemble_segment_range_proof(
+            &self.geometry,
+            range,
+            first_chunk_bytes,
+            last_chunk_bytes,
+            &part,
+        ))
     }
 
     fn validate_chunk_length(
@@ -554,7 +543,7 @@ impl DataTree {
     fn validate_chunk_root(&self, chunk_index: u32, chunk_bytes: &[u8]) -> Result<(), ProofError> {
         let root =
             chunk_root(&self.geometry, chunk_bytes).expect("chunk length is in 1..=chunk_size");
-        if chunk_leaf(chunk_index, &root) != self.chunk_leaf(chunk_index)? {
+        if root != self.chunk_root(chunk_index)? {
             return Err(ProofError::ChunkRootMismatch);
         }
         Ok(())
@@ -574,14 +563,15 @@ impl DataTree {
     }
 
     fn root_hash(&self) -> NodeHash {
-        // `finish` carries tails until one node remains.
-        let layer = self
+        // `finish` carries tails until one node remains. With one chunk that node
+        // is the chunk leaf.
+        let top = self
             .layers
-            .last()
-            .filter(|layer| !layer.is_empty())
+            .len()
+            .checked_sub(1)
             .expect("finish leaves a root");
-        debug_assert_eq!(layer.len(), 1, "finish leaves one root");
-        layer[layer.len() - 1]
+        debug_assert_eq!(self.layers[top].len(), 1, "finish leaves one root");
+        tree_node(&self.layers, top, 0).expect("finish leaves a root")
     }
 
     #[cfg(test)]
@@ -592,7 +582,7 @@ impl DataTree {
 
 /// Final length of each cache layer for `chunk_count` chunks.
 ///
-/// Layer 0 is the chunk leaves. Each next layer is `ceil(previous / 2)`: one
+/// Layer 0 is the chunk roots. Each next layer is `ceil(previous / 2)`: one
 /// slot per pair, plus the carried unpaired node (spec §4 `build_layer`). Stop
 /// when one node remains. The loop is that rule; it is not a closed form.
 fn layer_capacities(chunk_count: u32) -> Vec<usize> {
@@ -644,25 +634,27 @@ fn append_chunk_boundaries(
     mut end: u32,
     proof: &mut Vec<u8>,
 ) {
-    for layer in layers {
+    for (level, layer) in layers.iter().enumerate() {
         let width = u32::try_from(layer.len()).expect("chunk layer width fits u32");
         if width <= 1 {
             break;
         }
         if start & 1 == 1 {
             let index = usize::try_from(start - 1).expect("chunk node index fits usize");
-            proof.extend_from_slice(layer[index].as_bytes());
+            let boundary = tree_node(layers, level, index).expect("start is at most the width");
+            proof.extend_from_slice(boundary.as_bytes());
         }
         if end & 1 == 1 && end < width {
             let index = usize::try_from(end).expect("chunk node index fits usize");
-            proof.extend_from_slice(layer[index].as_bytes());
+            let boundary = tree_node(layers, level, index).expect("end is below the width");
+            proof.extend_from_slice(boundary.as_bytes());
         }
         start >>= 1;
         end = end.div_ceil(2);
     }
 }
 
-fn sibling_at(layer: &[NodeHash], chunk_index: u32, level: usize) -> Option<NodeHash> {
+fn sibling_at(layers: &[Vec<NodeHash>], chunk_index: u32, level: usize) -> Option<NodeHash> {
     // At level `l`, the node index is `c >> l` and the sibling flips that bit
     // (`i ^ 1`). A missing slot is a carried unpaired node (spec §4).
     //
@@ -674,7 +666,7 @@ fn sibling_at(layer: &[NodeHash], chunk_index: u32, level: usize) -> Option<Node
     let index = chunk_index >> shift;
     let sibling_index = index ^ 1;
     let sibling_index = usize::try_from(sibling_index).expect("sibling index fits usize");
-    layer.get(sibling_index).copied()
+    tree_node(layers, level, sibling_index)
 }
 
 #[cfg(test)]
@@ -686,6 +678,13 @@ mod tests {
         NodeHash::from([byte; HASH_SIZE])
     }
 
+    /// Empty layers below `level`, then `layer` at `level`.
+    fn layers_with(level: usize, layer: &[NodeHash]) -> Vec<Vec<NodeHash>> {
+        let mut layers = vec![Vec::new(); level];
+        layers.push(layer.to_vec());
+        layers
+    }
+
     /// A level at or above `u32::BITS` has no sibling. The one-node layer is that
     /// root and builds no tree. A second node sits at index 1 so a rewrite of the
     /// index to 0 would return that node.
@@ -694,22 +693,14 @@ mod tests {
         let root_level = usize::try_from(u32::BITS).expect("bit width fits usize");
         let level_above_the_root = root_level + 1;
         let chunk_index = u32::MAX;
-        let one_node_layer = [node_hash(1)];
-        assert_eq!(sibling_at(&one_node_layer, chunk_index, root_level), None);
-        assert_eq!(
-            sibling_at(&one_node_layer, chunk_index, level_above_the_root),
-            None
-        );
-
-        let layer_with_index_one = [node_hash(1), node_hash(2)];
-        assert_eq!(
-            sibling_at(&layer_with_index_one, chunk_index, root_level),
-            None
-        );
-        assert_eq!(
-            sibling_at(&layer_with_index_one, chunk_index, level_above_the_root),
-            None
-        );
+        for layer in [vec![node_hash(1)], vec![node_hash(1), node_hash(2)]] {
+            for level in [root_level, level_above_the_root] {
+                assert_eq!(
+                    sibling_at(&layers_with(level, &layer), chunk_index, level),
+                    None
+                );
+            }
+        }
     }
 
     /// Level `u32::BITS - 1` is still a valid shift. A sibling that is present is returned.
@@ -717,14 +708,14 @@ mod tests {
     fn sibling_at_the_highest_valid_shift_is_still_found() {
         let left = node_hash(1);
         let right = node_hash(2);
-        let layer = [left, right];
         let highest_valid_level = usize::try_from(u32::BITS - 1).expect("bit width fits usize");
+        let layers = layers_with(highest_valid_level, &[left, right]);
         // The high bit is clear: the node index is 0, so the sibling is index 1.
-        assert_eq!(sibling_at(&layer, 0, highest_valid_level), Some(right));
+        assert_eq!(sibling_at(&layers, 0, highest_valid_level), Some(right));
         let high_chunk_index = 1_u32 << (u32::BITS - 1);
         // The high bit is set: the node index is 1, so the sibling is index 0.
         assert_eq!(
-            sibling_at(&layer, high_chunk_index, highest_valid_level),
+            sibling_at(&layers, high_chunk_index, highest_valid_level),
             Some(left)
         );
     }

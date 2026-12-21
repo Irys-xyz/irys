@@ -462,6 +462,7 @@ fn test_client(fixture: &GossipServiceTestFixture) -> crate::GossipClient {
         fixture.config.peer_id(),
         tokio::runtime::Handle::current(),
         fixture.config.node_config.max_peer_response_bytes,
+        fixture.config.consensus.chunk_size,
     )
 }
 

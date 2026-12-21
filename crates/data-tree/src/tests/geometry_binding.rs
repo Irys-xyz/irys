@@ -1,4 +1,4 @@
-//! The size witness binds `data_size` and the geometry (spec §3, §9).
+//! The data commitment binds `data_size` and the geometry (spec §3, §9).
 //!
 //! A commitment and a `chunk_key` are specific to one `(data_size, chunk_size,
 //! segments_per_chunk)`.
@@ -7,17 +7,17 @@ use sha2::{Digest as _, Sha256};
 
 use crate::geometry::Geometry;
 use crate::hash::TreeDomainTag;
-use crate::types::{HASH_SIZE, SizeWitness};
-use crate::{DataTree, chunk_root, verify_chunk, verify_segment, verify_size};
+use crate::types::{DataCommitment, DataRoot, HASH_SIZE};
+use crate::{DataTree, chunk_root, data_commitment, verify_chunk, verify_segment, verify_size};
 
 /// `be64` width (spec §3).
 const BE64_LEN: usize = 8;
 /// `be16` width (spec §3).
 const BE16_LEN: usize = 2;
-/// `be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (spec §3).
-const SIZE_WITNESS_MESSAGE_LEN: usize = BE64_LEN + BE64_LEN + BE16_LEN;
+/// `T ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (spec §3).
+const COMMITMENT_MESSAGE_LEN: usize = HASH_SIZE + BE64_LEN + BE64_LEN + BE16_LEN;
 
-/// Break: `size_witness` omits `chunk_size` or `segments_per_chunk`.
+/// Break: `data_commitment` omits `chunk_size` or `segments_per_chunk`.
 ///
 /// Then one commitment is valid under two geometries that split the same bytes
 /// differently, `chunk_key` aliases, and proofs under one geometry verify under
@@ -26,7 +26,7 @@ const SIZE_WITNESS_MESSAGE_LEN: usize = BE64_LEN + BE64_LEN + BE16_LEN;
 /// The first pair splits the bytes into one chunk of two segments and into two
 /// chunks of one segment. The chunk leaf hashes the index at the chunk level
 /// only, so those roots differ too (spec §4). The second pair has one equal
-/// root, and only the witness separates it.
+/// root, and only the commitment separates it.
 #[test]
 fn commitment_and_chunk_key_bind_geometry() {
     let wide = Geometry::new(8, 2).unwrap();
@@ -47,18 +47,9 @@ fn commitment_and_chunk_key_bind_geometry() {
 
     let segment_proof = wide_tree.segment_proof(0, 1, data).unwrap();
     let chunk_proof = narrow_tree.chunk_proof(1).unwrap();
-    assert_eq!(segment_proof.len(), chunk_proof.len());
-    // `leaf("AAAA")` against `chunk_leaf(0, leaf("AAAA"))`.
-    assert_ne!(
-        &segment_proof[..segment_proof.len() - HASH_SIZE],
-        &chunk_proof[..chunk_proof.len() - HASH_SIZE],
-        "an in-chunk sibling is not a chunk leaf"
-    );
-    assert_ne!(
-        &segment_proof[segment_proof.len() - HASH_SIZE..],
-        &chunk_proof[chunk_proof.len() - HASH_SIZE..],
-        "the last hash is the geometry-specific witness"
-    );
+    // The segment proof is the same sibling and chunk-path width, plus `be16(s)`.
+    assert_eq!(segment_proof.len(), chunk_proof.len() + size_of::<u16>());
+    assert_ne!(segment_proof, chunk_proof);
 
     verify_segment(
         &wide,
@@ -143,12 +134,12 @@ fn commitment_and_chunk_key_bind_geometry() {
     let wider_tree = DataTree::from_bytes(wider_chunk, short).unwrap();
     assert_eq!(coarse_tree.data_root(), wider_tree.data_root());
     assert_ne!(coarse_tree.data_commitment(), wider_tree.data_commitment());
-    // The trees match. The witness does not, so each proof fails as the other.
+    // The trees match, so the proofs match. Only the commitment separates them.
     assert_ne!(
         coarse_tree.chunk_key(0).unwrap(),
         wider_tree.chunk_key(0).unwrap()
     );
-    assert_short_chunk_proofs_fail_across_geometries(
+    assert_equal_proofs_need_their_own_geometry(
         coarse,
         &coarse_tree,
         wider_chunk,
@@ -175,13 +166,11 @@ fn commitment_and_chunk_key_bind_geometry() {
     );
 }
 
-/// Same data tree, two geometries. Each honest proof fails under the other.
+/// Same data tree, two geometries. The proof bytes are equal, and each
+/// commitment accepts them only under its own geometry.
 ///
-/// `bytes` is shorter than both segment sizes, so every segment length matches
-/// and the sibling lists match. The last hash is `size_witness` (spec §3, §5).
-/// Checking the proof under the other geometry uses the other witness and the
-/// other commitment.
-fn assert_short_chunk_proofs_fail_across_geometries(
+/// `bytes` is shorter than both segment sizes, so every segment length matches.
+fn assert_equal_proofs_need_their_own_geometry(
     coarse: Geometry,
     coarse_tree: &DataTree,
     wider: Geometry,
@@ -194,52 +183,19 @@ fn assert_short_chunk_proofs_fail_across_geometries(
         data_size < coarse.segment_size() && data_size < wider.segment_size(),
         "the chunk is shorter than both segment sizes"
     );
+    let cases = [
+        (coarse, coarse_tree.data_commitment(), true),
+        (wider, wider_tree.data_commitment(), true),
+        (coarse, wider_tree.data_commitment(), false),
+        (wider, coarse_tree.data_commitment(), false),
+    ];
 
-    let coarse_chunk_proof = coarse_tree.chunk_proof(0).unwrap();
-    let wider_chunk_proof = wider_tree.chunk_proof(0).unwrap();
-    assert_sibling_prefix_matches(&coarse_chunk_proof, &wider_chunk_proof);
-    verify_chunk(
-        &coarse,
-        &coarse_tree.data_commitment(),
-        data_size,
-        0,
-        bytes,
-        &coarse_chunk_proof,
-    )
-    .unwrap();
-    verify_chunk(
-        &wider,
-        &wider_tree.data_commitment(),
-        data_size,
-        0,
-        bytes,
-        &wider_chunk_proof,
-    )
-    .unwrap();
-    assert!(
-        verify_chunk(
-            &wider,
-            &wider_tree.data_commitment(),
-            data_size,
-            0,
-            bytes,
-            &coarse_chunk_proof,
-        )
-        .is_err(),
-        "the coarse chunk proof must fail under the wider geometry and commitment"
-    );
-    assert!(
-        verify_chunk(
-            &coarse,
-            &coarse_tree.data_commitment(),
-            data_size,
-            0,
-            bytes,
-            &wider_chunk_proof,
-        )
-        .is_err(),
-        "the wider chunk proof must fail under the coarse geometry and commitment"
-    );
+    let chunk_proof = coarse_tree.chunk_proof(0).unwrap();
+    assert_eq!(chunk_proof, wider_tree.chunk_proof(0).unwrap());
+    for (geometry, commitment, accepted) in &cases {
+        let result = verify_chunk(geometry, commitment, data_size, 0, bytes, &chunk_proof);
+        assert_eq!(result.is_ok(), *accepted, "{geometry:?}: {result:?}");
+    }
 
     for segment_index in 0..coarse.segments_per_chunk() {
         let segment_length = coarse
@@ -254,68 +210,28 @@ fn assert_short_chunk_proofs_fail_across_geometries(
         );
         let segment_length = usize::try_from(segment_length).expect("segment length fits");
         let segment = &bytes[..segment_length];
-        let coarse_segment_proof = coarse_tree.segment_proof(0, segment_index, bytes).unwrap();
-        let wider_segment_proof = wider_tree.segment_proof(0, segment_index, bytes).unwrap();
-        assert_sibling_prefix_matches(&coarse_segment_proof, &wider_segment_proof);
-        verify_segment(
-            &coarse,
-            &coarse_tree.data_commitment(),
-            data_size,
-            0,
-            segment_index,
-            segment,
-            &coarse_segment_proof,
-        )
-        .unwrap();
-        verify_segment(
-            &wider,
-            &wider_tree.data_commitment(),
-            data_size,
-            0,
-            segment_index,
-            segment,
-            &wider_segment_proof,
-        )
-        .unwrap();
-        assert!(
-            verify_segment(
-                &wider,
-                &wider_tree.data_commitment(),
+        let segment_proof = coarse_tree.segment_proof(0, segment_index, bytes).unwrap();
+        assert_eq!(
+            segment_proof,
+            wider_tree.segment_proof(0, segment_index, bytes).unwrap()
+        );
+        for (geometry, commitment, accepted) in &cases {
+            let result = verify_segment(
+                geometry,
+                commitment,
                 data_size,
                 0,
                 segment_index,
                 segment,
-                &coarse_segment_proof,
-            )
-            .is_err(),
-            "the coarse segment proof must fail under the wider geometry and commitment"
-        );
-        assert!(
-            verify_segment(
-                &coarse,
-                &coarse_tree.data_commitment(),
-                data_size,
-                0,
-                segment_index,
-                segment,
-                &wider_segment_proof,
-            )
-            .is_err(),
-            "the wider segment proof must fail under the coarse geometry and commitment"
-        );
+                &segment_proof,
+            );
+            assert_eq!(
+                result.is_ok(),
+                *accepted,
+                "{geometry:?} segment {segment_index}: {result:?}"
+            );
+        }
     }
-}
-
-/// The sibling hashes match. The last hash, the size witness, does not.
-fn assert_sibling_prefix_matches(left: &[u8], right: &[u8]) {
-    assert_eq!(left.len(), right.len());
-    assert!(
-        left.len() >= HASH_SIZE,
-        "a proof ends with the size witness"
-    );
-    let sibling_len = left.len() - HASH_SIZE;
-    assert_eq!(&left[..sibling_len], &right[..sibling_len]);
-    assert_ne!(&left[sibling_len..], &right[sibling_len..]);
 }
 
 /// Break: two of `(data_size, chunk_size, segments_per_chunk)` share one encoding.
@@ -323,7 +239,7 @@ fn assert_sibling_prefix_matches(left: &[u8], right: &[u8]) {
 /// Each triple below is a valid geometry. Dropping a field, or writing two
 /// fields without a fixed width, makes at least one pair equal.
 #[test]
-fn size_witness_differs_for_each_size_and_geometry() {
+fn commitment_differs_for_each_size_and_geometry() {
     let triples = [
         (1_u64, 8_u64, 1_u32),
         (1, 8, 2),
@@ -340,32 +256,34 @@ fn size_witness_differs_for_each_size_and_geometry() {
         (256, 256, 1),
         (256, 256, 256),
     ];
-    let witnesses: Vec<SizeWitness> = triples
+    let root = DataRoot::from([0x41; HASH_SIZE]);
+    let commitments: Vec<DataCommitment> = triples
         .iter()
         .map(|(data_size, chunk_size, segments_per_chunk)| {
-            witness_of(*data_size, *chunk_size, *segments_per_chunk)
+            let geometry = Geometry::new(*chunk_size, *segments_per_chunk).unwrap();
+            data_commitment(&geometry, &root, *data_size)
         })
         .collect();
-    for left in 0..witnesses.len() {
-        for right in (left + 1)..witnesses.len() {
+    for left in 0..commitments.len() {
+        for right in (left + 1)..commitments.len() {
             assert_ne!(
-                witnesses[left], witnesses[right],
-                "{:?} and {:?} share a size witness",
+                commitments[left], commitments[right],
+                "{:?} and {:?} share a commitment",
                 triples[left], triples[right]
             );
         }
     }
 }
 
-/// Break: the preimage drops a field, changes a width, or uses little-endian.
 #[test]
-fn size_witness_message_is_eighteen_big_endian_bytes() {
+fn commitment_message_is_fifty_big_endian_bytes() {
     let geometry = Geometry::new(256, 256).unwrap();
     let data_size = 1_u64;
     let tree = DataTree::from_bytes(geometry, &[0x11]).unwrap();
-    let message = size_witness_message(&geometry, data_size);
+    let message = commitment_message(&geometry, &tree.data_root(), data_size);
+    assert_eq!(COMMITMENT_MESSAGE_LEN, 50);
     assert_eq!(
-        message,
+        message[HASH_SIZE..],
         [
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // data_size = 1
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // chunk_size = 256
@@ -373,8 +291,8 @@ fn size_witness_message_is_eighteen_big_endian_bytes() {
         ]
     );
     assert_eq!(
-        tree.size_witness().as_bytes(),
-        tagged_hash(TreeDomainTag::DataSizeWitness.name(), &message).as_slice()
+        tree.data_commitment().as_bytes(),
+        tagged_hash(TreeDomainTag::DataCommitment.name(), &message).as_slice()
     );
 
     // Neither integer is a single-byte value, so a swapped endianness fails.
@@ -382,40 +300,28 @@ fn size_witness_message_is_eighteen_big_endian_bytes() {
     let data_size = 0x0201_u64;
     let data = vec![0_u8; usize::try_from(data_size).unwrap()];
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let message = size_witness_message(&geometry, data_size);
-    assert_eq!(message.len(), SIZE_WITNESS_MESSAGE_LEN);
-    assert_eq!(&message[0..8], &data_size.to_be_bytes());
-    assert_eq!(&message[8..16], &geometry.chunk_size().to_be_bytes());
-    assert_eq!(&message[16..18], &1_u16.to_be_bytes());
+    let message = commitment_message(&geometry, &tree.data_root(), data_size);
     assert_eq!(
-        tree.size_witness().as_bytes(),
-        tagged_hash(TreeDomainTag::DataSizeWitness.name(), &message).as_slice()
+        tree.data_commitment().as_bytes(),
+        tagged_hash(TreeDomainTag::DataCommitment.name(), &message).as_slice()
     );
 }
 
-fn witness_of(data_size: u64, chunk_size: u64, segments_per_chunk: u32) -> SizeWitness {
-    let geometry = Geometry::new(chunk_size, segments_per_chunk)
-        .unwrap_or_else(|err| panic!("({data_size}, {chunk_size}, {segments_per_chunk}): {err}"));
-    let data = vec![b'A'; usize::try_from(data_size).unwrap()];
-    DataTree::from_bytes(geometry, &data)
-        .unwrap_or_else(|err| {
-            panic!("tree ({data_size}, {chunk_size}, {segments_per_chunk}): {err}")
-        })
-        .size_witness()
-}
-
-/// Independent tagged-hash message with three fixed-width big-endian integers (spec §3).
-fn size_witness_message(geometry: &Geometry, data_size: u64) -> [u8; SIZE_WITNESS_MESSAGE_LEN] {
-    let mut message = [0_u8; SIZE_WITNESS_MESSAGE_LEN];
-    message[..BE64_LEN].copy_from_slice(&data_size.to_be_bytes());
-    let chunk_size_at = BE64_LEN;
-    message[chunk_size_at..chunk_size_at + BE64_LEN]
-        .copy_from_slice(&geometry.chunk_size().to_be_bytes());
+/// Independent tagged-hash message: the root and three fixed-width big-endian
+/// integers (spec §3).
+fn commitment_message(
+    geometry: &Geometry,
+    root: &DataRoot,
+    data_size: u64,
+) -> [u8; COMMITMENT_MESSAGE_LEN] {
     let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
         .expect("segments_per_chunk fits be16: Geometry::new caps it at 256");
-    let segments_at = chunk_size_at + BE64_LEN;
-    message[segments_at..segments_at + BE16_LEN].copy_from_slice(&segments_per_chunk.to_be_bytes());
-    message
+    let mut message = Vec::with_capacity(COMMITMENT_MESSAGE_LEN);
+    message.extend_from_slice(root.as_bytes());
+    message.extend_from_slice(&data_size.to_be_bytes());
+    message.extend_from_slice(&geometry.chunk_size().to_be_bytes());
+    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
+    message.try_into().expect("every field has a fixed width")
 }
 
 fn tagged_hash(name: &str, message: &[u8]) -> [u8; HASH_SIZE] {

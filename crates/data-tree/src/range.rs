@@ -1,10 +1,40 @@
-//! Checked arithmetic for consecutive segment ranges (spec §2, §5).
+//! Checked arithmetic for consecutive chunk and segment ranges (spec §2, §5).
 
-use crate::chunk::chunk_boundary_hash;
+use crate::chunk::{append_in_chunk_boundaries, chunk_root};
 use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
-use crate::types::{DataCommitment, DataPath, HASH_SIZE};
-use crate::verify::verify_chunk;
+use crate::shape::depth;
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, HASH_SIZE};
+use crate::verify::verify_chunk_root_range;
+
+/// A validated non-empty half-open range of chunk indexes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChunkRange {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+impl ChunkRange {
+    pub(crate) fn new(
+        geometry: &Geometry,
+        data_size: u64,
+        first_chunk: u32,
+        chunk_count: u32,
+    ) -> Result<Self, SizeError> {
+        let tree_chunk_count = geometry.chunk_count(data_size)?;
+        match first_chunk.checked_add(chunk_count) {
+            Some(end) if chunk_count > 0 && end <= tree_chunk_count => Ok(Self {
+                start: first_chunk,
+                end,
+            }),
+            _ => Err(SizeError::ChunkRangeOutOfRange {
+                chunk_start: first_chunk,
+                chunk_end: first_chunk.saturating_add(chunk_count),
+                chunk_count: tree_chunk_count,
+            }),
+        }
+    }
+}
 
 /// A validated non-empty range of global segment indexes.
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +52,16 @@ impl SegmentRange {
     pub(crate) fn last_chunk(self, geometry: &Geometry) -> u32 {
         let chunk = (self.end - 1) / u64::from(geometry.segments_per_chunk());
         u32::try_from(chunk).expect("a legal global segment index has a u32 chunk index")
+    }
+
+    pub(crate) fn chunks(self, geometry: &Geometry) -> ChunkRange {
+        ChunkRange {
+            start: self.first_chunk(geometry),
+            end: self
+                .last_chunk(geometry)
+                .checked_add(1)
+                .expect("a covered chunk index is below a u32 chunk count"),
+        }
     }
 
     /// Local half-open segment interval for one covered chunk.
@@ -105,147 +145,223 @@ pub(crate) fn boundary_hash_count(mut start: u32, mut end: u32, mut width: u32) 
     count
 }
 
-pub(crate) fn range_proof_hash_count(
-    geometry: &Geometry,
-    chunk_count: u32,
-    range: SegmentRange,
-) -> Option<usize> {
-    // A full interior chunk is `[0, segments_per_chunk)` and contributes no
-    // boundary sibling. Only the two endpoints do, plus the chunk-tree boundary.
-    let mut count = 1_usize; // size witness
-    let first_chunk = range.first_chunk(geometry);
-    let last_chunk = range.last_chunk(geometry);
-    let width = geometry.segments_per_chunk();
-    let (first_start, first_end) = range.in_chunk(geometry, first_chunk);
-    count = count.checked_add(boundary_hash_count(first_start, first_end, width))?;
-    if last_chunk != first_chunk {
-        let (last_start, last_end) = range.in_chunk(geometry, last_chunk);
-        count = count.checked_add(boundary_hash_count(last_start, last_end, width))?;
-    }
-    let chunk_end = last_chunk.checked_add(1)?;
-    count.checked_add(boundary_hash_count(first_chunk, chunk_end, chunk_count))
+/// Exact byte length of a chunk-range part (spec §5). `None` above `usize::MAX`.
+pub(crate) fn chunk_range_part_len(tree_chunk_count: u32, range: ChunkRange) -> Option<usize> {
+    let items = usize::try_from(range.end - range.start)
+        .ok()?
+        .checked_mul(CHUNK_ROOT_ITEM_SIZE)?;
+    let boundary =
+        boundary_hash_count(range.start, range.end, tree_chunk_count).checked_mul(HASH_SIZE)?;
+    items.checked_add(boundary)
 }
 
-/// Build a segment range proof from the chunk proofs at the two range edges.
+/// Byte length of the in-chunk boundary hashes in a segment range proof.
 ///
-/// The caller supplies the complete bytes and the chunk proof for the first and
-/// last covered chunks. The function checks both chunk proofs against
-/// `commitment` before it uses a sibling. It does not need the complete data
-/// tree. The output has the same bytes as
+/// Only the two end chunks can be partly covered (spec §5), so the work does not
+/// grow with the range.
+pub(crate) fn in_chunk_boundary_len(geometry: &Geometry, range: SegmentRange) -> usize {
+    let first_chunk = range.first_chunk(geometry);
+    let last_chunk = range.last_chunk(geometry);
+    let count = |chunk_index| {
+        let (start, end) = range.in_chunk(geometry, chunk_index);
+        boundary_hash_count(start, end, geometry.segments_per_chunk())
+    };
+    let hashes = if first_chunk == last_chunk {
+        count(first_chunk)
+    } else {
+        count(first_chunk) + count(last_chunk)
+    };
+    hashes * HASH_SIZE
+}
+
+/// In-chunk boundary hashes of the end chunks, then the chunk-range part (spec §5).
+///
+/// The caller checked that the bytes hash to the chunk roots in `part`.
+pub(crate) fn assemble_segment_range_proof(
+    geometry: &Geometry,
+    range: SegmentRange,
+    first_chunk_bytes: &[u8],
+    last_chunk_bytes: &[u8],
+    part: &[u8],
+) -> DataPath {
+    let first_chunk = range.first_chunk(geometry);
+    let last_chunk = range.last_chunk(geometry);
+    let in_chunk_bytes = in_chunk_boundary_len(geometry, range);
+    let mut proof = Vec::with_capacity(in_chunk_bytes.saturating_add(part.len()));
+    let (start, end) = range.in_chunk(geometry, first_chunk);
+    append_in_chunk_boundaries(geometry, first_chunk_bytes, start, end, &mut proof);
+    if last_chunk != first_chunk {
+        let (start, end) = range.in_chunk(geometry, last_chunk);
+        append_in_chunk_boundaries(geometry, last_chunk_bytes, start, end, &mut proof);
+    }
+    debug_assert_eq!(proof.len(), in_chunk_bytes);
+    proof.extend_from_slice(part);
+    DataPath::from_generated(proof)
+}
+
+/// Build a chunk-range part from stored chunk paths, with no chunk bytes (spec §5).
+///
+/// `chunk_paths` holds exactly one path per covered chunk, in order from
+/// `first_chunk`. The count and the range are checked before any path is
+/// borrowed. Each path is borrowed once. The result is verified once against
+/// `commitment`. Each path contributes `be32(k) ‖ R_k`, and only the outer
+/// boundary siblings of the first and last path are read. Siblings that the
+/// part does not use are not checked. The bytes equal
+/// [`crate::DataTree::chunk_root_range_proof`].
+pub fn chunk_root_range_proof<P: AsRef<[u8]>>(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    first_chunk: u32,
+    chunk_paths: &[P],
+) -> Result<DataPath, VerifyError> {
+    let path_count =
+        u32::try_from(chunk_paths.len()).map_err(|_| VerifyError::ChunkPathCountMismatch {
+            expected: geometry.chunk_count(data_size).unwrap_or(0),
+            actual: chunk_paths.len(),
+        })?;
+    let range = ChunkRange::new(geometry, data_size, first_chunk, path_count)?;
+    let tree_chunk_count = geometry.chunk_count(data_size)?;
+    let mut part = Vec::with_capacity(chunk_range_part_len(tree_chunk_count, range).unwrap_or(0));
+    // The range is non-empty, so both endpoints exist. Hold those two slices
+    // and borrow every other path only inside the loop.
+    let first_path = chunk_paths[0].as_ref();
+    let last_path = if chunk_paths.len() == 1 {
+        first_path
+    } else {
+        chunk_paths[chunk_paths.len() - 1].as_ref()
+    };
+    for (offset, chunk_index) in (range.start..range.end).enumerate() {
+        let path = if offset == 0 {
+            first_path
+        } else if offset + 1 == chunk_paths.len() {
+            last_path
+        } else {
+            chunk_paths[offset].as_ref()
+        };
+        let expected = CHUNK_ROOT_ITEM_SIZE
+            + usize::try_from(
+                depth(chunk_index, tree_chunk_count)
+                    .expect("the range was checked against the chunk count"),
+            )
+            .expect("depth fits usize")
+                * HASH_SIZE;
+        if path.len() != expected {
+            return Err(VerifyError::InvalidProofLength {
+                expected,
+                actual: path.len(),
+            });
+        }
+        part.extend_from_slice(&path[..CHUNK_ROOT_ITEM_SIZE]);
+    }
+    append_chunk_boundaries_from_paths(
+        range,
+        tree_chunk_count,
+        &first_path[CHUNK_ROOT_ITEM_SIZE..],
+        &last_path[CHUNK_ROOT_ITEM_SIZE..],
+        &mut part,
+    )?;
+    let part = DataPath::from_generated(part);
+    verify_chunk_root_range(
+        geometry,
+        commitment,
+        data_size,
+        first_chunk,
+        path_count,
+        &part,
+    )?;
+    Ok(part)
+}
+
+/// Build a segment range proof from stored chunk paths (spec §5).
+///
+/// `chunk_paths` holds exactly one path per covered chunk, in order: each path
+/// carries the chunk root that the proof needs. The caller also supplies the
+/// complete bytes of the first and last covered chunks. Because storage nodes
+/// index chunk-level paths rather than per-segment subtrees, building a
+/// sub-chunk proof can require fetching and unpacking those 1–2 boundary chunks
+/// to derive the missing in-chunk segment sibling hashes (chunk-aligned range
+/// proofs via [`chunk_root_range_proof`] need no chunk bytes). It does not need
+/// the complete data tree. The output has the same bytes as
 /// [`crate::DataTree::segment_range_proof`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "the helper needs both endpoint bytes and endpoint proofs"
+    reason = "the helper needs both endpoint bytes and every covered path"
 )]
-pub fn segment_range_proof_from_chunk_proofs(
+pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
     geometry: &Geometry,
     commitment: &DataCommitment,
     data_size: u64,
     first_segment: u64,
     segment_count: u64,
+    chunk_paths: &[P],
     first_chunk_bytes: &[u8],
-    first_chunk_proof: &DataPath,
     last_chunk_bytes: &[u8],
-    last_chunk_proof: &DataPath,
 ) -> Result<DataPath, VerifyError> {
     let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
-    let first_chunk = range.first_chunk(geometry);
-    let last_chunk = range.last_chunk(geometry);
-
-    verify_chunk(
-        geometry,
-        commitment,
-        data_size,
-        first_chunk,
-        first_chunk_bytes,
-        first_chunk_proof,
-    )?;
-    verify_chunk(
-        geometry,
-        commitment,
-        data_size,
-        last_chunk,
-        last_chunk_bytes,
-        last_chunk_proof,
-    )?;
-
-    let chunk_count = geometry.chunk_count(data_size)?;
-    let hash_count = range_proof_hash_count(geometry, chunk_count, range)
-        .ok_or(VerifyError::CommitmentMismatch)?;
-    let capacity = hash_count
-        .checked_mul(HASH_SIZE)
-        .ok_or(VerifyError::CommitmentMismatch)?;
-    let mut proof = Vec::with_capacity(capacity);
-
-    let (first_start, first_end) = range.in_chunk(geometry, first_chunk);
-    append_in_chunk_boundaries(
-        geometry,
-        first_chunk_bytes,
-        first_start,
-        first_end,
-        &mut proof,
-    );
-    if last_chunk != first_chunk {
-        let (last_start, last_end) = range.in_chunk(geometry, last_chunk);
-        append_in_chunk_boundaries(geometry, last_chunk_bytes, last_start, last_end, &mut proof);
+    let chunks = range.chunks(geometry);
+    let covered = chunks.end - chunks.start;
+    if u32::try_from(chunk_paths.len()) != Ok(covered) {
+        return Err(VerifyError::ChunkPathCountMismatch {
+            expected: covered,
+            actual: chunk_paths.len(),
+        });
     }
-
-    append_chunk_boundaries_from_paths(
-        first_chunk,
-        last_chunk,
-        chunk_count,
-        first_chunk_proof,
-        last_chunk_proof,
-        &mut proof,
-    )?;
-    // Both verified paths have the required witness. Use one copy as the last
-    // hash, as §5 requires.
-    proof.extend_from_slice(&first_chunk_proof[first_chunk_proof.len() - HASH_SIZE..]);
-    debug_assert_eq!(proof.len(), capacity);
-    Ok(DataPath::from_generated(proof))
+    for (chunk_index, bytes) in [
+        (chunks.start, first_chunk_bytes),
+        (chunks.end - 1, last_chunk_bytes),
+    ] {
+        let expected = geometry.chunk_len(data_size, chunk_index)?;
+        let actual = u64::try_from(bytes.len()).expect("byte length fits u64");
+        if actual != expected {
+            return Err(VerifyError::InvalidChunkLength { expected, actual });
+        }
+    }
+    // One chunk is supplied twice. The slices must match, and that chunk is
+    // hashed once. This runs before any path is read, so a bad path cannot
+    // hide unequal bytes. Spec §5.
+    let one_chunk = chunks.start + 1 == chunks.end;
+    if one_chunk && first_chunk_bytes != last_chunk_bytes {
+        return Err(VerifyError::ChunkRootMismatch);
+    }
+    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
+    // The part was verified, so each `R_k` in it is the committed root.
+    // Compare the endpoint slices with that copy. Do not borrow the paths again.
+    let last_index = usize::try_from(covered - 1).expect("a covered chunk index fits usize");
+    let both = [(0, first_chunk_bytes), (last_index, last_chunk_bytes)];
+    let endpoints = if one_chunk { &both[..1] } else { &both[..] };
+    for (index, bytes) in endpoints {
+        let root = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
+        if root.as_bytes() != verified_chunk_root(part.as_bytes(), *index) {
+            return Err(VerifyError::ChunkRootMismatch);
+        }
+    }
+    Ok(assemble_segment_range_proof(
+        geometry,
+        range,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        &part,
+    ))
 }
 
-pub(crate) fn append_in_chunk_boundaries(
-    geometry: &Geometry,
-    chunk_bytes: &[u8],
-    mut start: u32,
-    mut end: u32,
-    proof: &mut Vec<u8>,
-) {
-    let mut width = geometry.segments_per_chunk();
-    let mut level = 0_u32;
-    while width > 1 {
-        if start & 1 == 1 {
-            proof.extend_from_slice(
-                chunk_boundary_hash(geometry, chunk_bytes, level, start - 1).as_bytes(),
-            );
-        }
-        if end & 1 == 1 && end < width {
-            proof.extend_from_slice(
-                chunk_boundary_hash(geometry, chunk_bytes, level, end).as_bytes(),
-            );
-        }
-        start >>= 1;
-        end = end.div_ceil(2);
-        width /= 2;
-        level += 1;
-    }
+/// `R_k` of covered chunk `index` in a verified chunk-range part.
+fn verified_chunk_root(part: &[u8], index: usize) -> &[u8] {
+    let start = index * CHUNK_ROOT_ITEM_SIZE + size_of::<u32>();
+    &part[start..start + HASH_SIZE]
 }
 
 fn append_chunk_boundaries_from_paths(
-    first_chunk: u32,
-    last_chunk: u32,
+    range: ChunkRange,
     chunk_count: u32,
-    first_proof: &[u8],
-    last_proof: &[u8],
+    first_siblings: &[u8],
+    last_siblings: &[u8],
     output: &mut Vec<u8>,
 ) -> Result<(), VerifyError> {
-    let first_by_level = proof_siblings_by_level(first_chunk, chunk_count, first_proof)?;
-    let last_by_level = proof_siblings_by_level(last_chunk, chunk_count, last_proof)?;
-    let mut start = first_chunk;
-    let mut end = last_chunk
-        .checked_add(1)
-        .ok_or(VerifyError::CommitmentMismatch)?;
+    let first_by_level = siblings_by_level(range.start, chunk_count, first_siblings)?;
+    let last_by_level = siblings_by_level(range.end - 1, chunk_count, last_siblings)?;
+    let mut start = range.start;
+    let mut end = range.end;
     let mut width = chunk_count;
     let mut level = 0_usize;
     while width > 1 {
@@ -273,15 +389,12 @@ fn append_chunk_boundaries_from_paths(
     Ok(())
 }
 
-fn proof_siblings_by_level(
+fn siblings_by_level(
     chunk_index: u32,
     chunk_count: u32,
-    proof: &[u8],
+    siblings: &[u8],
 ) -> Result<Vec<Option<&[u8]>>, VerifyError> {
-    let sibling_bytes = proof
-        .get(..proof.len().saturating_sub(HASH_SIZE))
-        .ok_or(VerifyError::CommitmentMismatch)?;
-    let mut siblings = sibling_bytes.chunks_exact(HASH_SIZE);
+    let mut siblings = siblings.chunks_exact(HASH_SIZE);
     if !siblings.remainder().is_empty() {
         return Err(VerifyError::CommitmentMismatch);
     }

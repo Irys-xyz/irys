@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use irys_types::{
-    ChunkDataPath, ChunkPathHash, DataCommitment, H256, PartitionChunkOffset, TxPath, TxPathHash,
-    data_tree::Geometry,
+    ChunkDataPath, ChunkPathHash, DataCommitment, DataRoot, H256, PartitionChunkOffset, TxPath,
+    TxPathHash, data_tree::Geometry,
 };
 use reth_db::mdbx::ffi;
 use reth_db::{Database as _, DatabaseEnv, mdbx::DatabaseArguments};
@@ -37,8 +37,8 @@ use super::{
     add_pending_body_migration, add_tx_leaf_binding, add_tx_path_hash_to_offset_index,
     add_tx_path_hash_to_offset_range, clear_paths_in_inclusive_range, clear_submodule_database,
     del_path_hashes_by_offset, del_pending_body_migration, first_missing_path_hash_offset_in_tx,
-    get_data_path_by_offset, get_data_root_infos_for_commitment, get_full_tx_path,
-    get_path_hashes_by_offset, get_pending_body_migration, get_tx_leaf_binding,
+    first_placement_identity, get_data_path_by_offset, get_data_root_infos_for_commitment,
+    get_full_tx_path, get_path_hashes_by_offset, get_pending_body_migration, get_tx_leaf_binding,
     get_tx_path_by_offset, missing_path_hash_ranges_in_tx, path_hashes_in_inclusive_range,
     pending_body_migrations_from, set_data_root_infos_for_commitment, set_path_hashes_by_offset,
     tables::{
@@ -56,6 +56,11 @@ pub trait SubmoduleRead {
         &self,
         offset: PartitionChunkOffset,
     ) -> eyre::Result<Option<ChunkDataPath>>;
+
+    /// First placement in key order: data root, data size, stored commitment.
+    ///
+    /// Reads one row. `None` means the store has no placement with a size.
+    fn first_placement_identity(&self) -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>>;
 
     fn get_tx_path_by_offset(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<TxPath>>;
 
@@ -988,6 +993,7 @@ macro_rules! mdbx_read_forwards {
         impl_mdbx_read! {
             $ty;
             get_data_path_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<ChunkDataPath>> = get_data_path_by_offset;
+            first_placement_identity() -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>> = first_placement_identity;
             get_tx_path_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<TxPath>> = get_tx_path_by_offset;
             get_path_hashes_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<ChunkPathHashes>> = get_path_hashes_by_offset;
             path_hashes_in_inclusive_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<(PartitionChunkOffset, ChunkPathHashes)>> = path_hashes_in_inclusive_range;
@@ -1889,7 +1895,7 @@ mod tests {
     }
 
     /// Every v2 chunk proof length is stored and read back as given: the
-    /// 32-byte size witness of a one-chunk upload, and longer proofs.
+    /// 36-byte path of a one-chunk upload, and longer proofs.
     #[test]
     fn every_v2_chunk_proof_length_round_trips() -> eyre::Result<()> {
         each_engine("v2_proof_lengths", |store| {
@@ -1904,8 +1910,9 @@ mod tests {
                     11 * 32,
                 )
             })?;
-            for (offset, hash_count) in [(1_u32, 1_usize), (2, 2), (3, 26)] {
-                let proof = vec![u8::try_from(hash_count)?; hash_count * 32];
+            for (offset, hash_count) in [(1_u32, 0_usize), (2, 1), (3, 26)] {
+                let proof_len = irys_data_tree::CHUNK_ROOT_ITEM_SIZE + hash_count * 32;
+                let proof = vec![0xA5_u8; proof_len];
                 store.update(|tx| {
                     tx.add_full_data_path(PartitionChunkOffset::from(offset), proof.clone())
                 })?;
@@ -1916,6 +1923,24 @@ mod tests {
                     "{hash_count} hashes"
                 );
             }
+            Ok(())
+        })
+    }
+
+    /// Startup reads one placement. An empty store has none.
+    #[test]
+    fn first_placement_identity_reads_the_first_row() -> eyre::Result<()> {
+        each_engine("first_placement", |store| {
+            assert_eq!(store.view(|tx| tx.first_placement_identity())?, None);
+            let root = H256::repeat_byte(4);
+            let data_size = 3 * 32;
+            store.update(|tx| {
+                install_placement(tx, 0, 2, root, H256::repeat_byte(5), 0, data_size)
+            })?;
+            assert_eq!(
+                store.view(|tx| tx.first_placement_identity())?,
+                Some((DataRoot(root), data_size, test_commitment(root, data_size))),
+            );
             Ok(())
         })
     }

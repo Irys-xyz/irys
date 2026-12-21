@@ -554,6 +554,67 @@ mod tests {
     }
 
     #[test]
+    fn receipt_binds_the_geometry_of_the_caller() {
+        let testing = Geometry::TESTING;
+        let txs = [{
+            let mut tx = DataTransactionHeader::default();
+            tx.data_root = DataRoot(H256::repeat_byte(7));
+            tx.data_size = testing.chunk_size() * 3;
+            tx
+        }];
+        let mut fixture = fixture_with_tx_count(32, 1);
+        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            fixture.receipt.ledger_id,
+            &txs,
+            testing.chunk_size(),
+        )
+        .unwrap();
+        fixture.receipt = TxReceipt {
+            tx_id: txs[0].id,
+            data_root: txs[0].data_root,
+            data_size: txs[0].data_size,
+            prefix_size: txs[0].prefix_size,
+            metadata_format: txs[0].metadata_format,
+            tx_path: Base64(proofs[0].proof.clone()),
+            ..fixture.receipt
+        };
+        let ledger = &mut fixture.header.data_ledgers[0];
+        ledger.tx_root = tx_root;
+        ledger.tx_ids = H256List(vec![txs[0].id]);
+        ledger.total_chunks = TRUSTED_PREVIOUS_TOTAL_CHUNKS + 3;
+        fixture
+            .signer
+            .sign_block_header(&mut fixture.header)
+            .unwrap();
+        fixture.receipt.block_hash = fixture.header.block_hash();
+
+        for (geometry, accepted) in [(testing, true), (Geometry::MAINNET, false)] {
+            assert_eq!(
+                super::verify_tx_receipt(
+                    fixture.receipt.tx_id,
+                    DataLedger::Submit,
+                    &fixture.receipt,
+                    &fixture.header,
+                    TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+                    &geometry,
+                )
+                .is_ok(),
+                accepted
+            );
+            assert_eq!(
+                super::verify_tx_receipt_against_anchor(
+                    fixture.receipt.tx_id,
+                    &fixture.receipt,
+                    &anchor(&fixture),
+                    &geometry,
+                )
+                .is_ok(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
     fn sibling_receipt_fails_with_tx_id_mismatch() {
         let fixture = fixture(32);
         let sibling = receipt_for_index(&fixture, 1);

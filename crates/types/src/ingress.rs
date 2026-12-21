@@ -7,7 +7,7 @@ use crate::{
 use alloy_primitives::{ChainId, keccak256};
 use alloy_rlp::Encodable as _;
 use bytes::BufMut;
-use irys_data_tree::{Geometry, IngressTreeBuilder};
+use irys_data_tree::{DataPath, DataTreeBuilder, Geometry, IngressPath, IngressTreeBuilder};
 use irys_macros_integer_tagged::IntegerTagged;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
@@ -182,6 +182,18 @@ impl VersionDiscriminant for IngressProof {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static INGRESS_COMMITMENT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls of [`IngressProof::data_commitment`] since the last take.
+/// Each test thread has its own count.
+#[cfg(test)]
+fn take_ingress_commitment_calls() -> u64 {
+    INGRESS_COMMITMENT_CALLS.with(|cell| cell.replace(0))
+}
+
 impl IngressProof {
     pub fn to_block_proof(&self) -> BlockIngressProof {
         match self {
@@ -201,6 +213,8 @@ impl IngressProof {
     }
 
     pub fn data_commitment(&self, geometry: &Geometry) -> eyre::Result<DataCommitment> {
+        #[cfg(test)]
+        INGRESS_COMMITMENT_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
         geometry.chunk_count(self.data_size)?;
         Ok(crate::data_tree::data_commitment(
             geometry,
@@ -487,6 +501,22 @@ pub fn verify_ingress_proof_range<C: AsRef<[u8]>>(
         "Ingress proof chunk count does not match its range"
     );
     let commitment = proof.data_commitment(geometry)?;
+    check_ingress_root(proof, chunks_in_range, geometry, signer, commitment)?;
+    Ok(signer)
+}
+
+/// Build the ingress root from chunk bytes that the caller already accepted.
+///
+/// `commitment` is the value [`IngressProof::data_commitment`] returned for
+/// this proof. This function does not check the chain, the count, or the
+/// commitment again.
+fn check_ingress_root<C: AsRef<[u8]>>(
+    proof: &IngressProof,
+    chunks_in_range: &[C],
+    geometry: &Geometry,
+    signer: IrysAddress,
+    commitment: DataCommitment,
+) -> eyre::Result<()> {
     let mut builder = IngressTreeBuilder::new(
         *geometry,
         commitment.into(),
@@ -502,6 +532,115 @@ pub fn verify_ingress_proof_range<C: AsRef<[u8]>>(
         IngressRoot::from(builder.finish()?) == proof.ingress_root,
         "Ingress proof root mismatch"
     );
+    Ok(())
+}
+
+/// Opens what the signer of `proof` committed for chunk `chunk_index`, with no
+/// chunk bytes. Returns the signer and its signer-bound root of that chunk.
+///
+/// This does not prove that the signer holds the data. The caller checks the
+/// signer and the transaction: anyone can sign for any root with a new key.
+pub fn verify_ingress_chunk_root(
+    proof: &IngressProof,
+    chunk_index: u32,
+    ingress_path: &IngressPath,
+    chain_id: ChainId,
+    geometry: &Geometry,
+) -> eyre::Result<(IrysAddress, H256)> {
+    eyre::ensure!(
+        chain_id == proof.chain_id,
+        "Ingress proof chain ID mismatch"
+    );
+    let signer = proof.recover_signer()?;
+    let signer_chunk_root = irys_data_tree::verify_ingress_chunk_root(
+        geometry,
+        &proof.data_root.into(),
+        proof.data_size,
+        &proof.ingress_root.into(),
+        &signer.0.0,
+        proof.chunk_start,
+        proof.chunk_end,
+        chunk_index,
+        ingress_path,
+    )?;
+    Ok((signer, H256::from(*signer_chunk_root.as_bytes())))
+}
+
+/// Checks a signed ingress proof from all bytes of its range, and that these
+/// bytes are the named data. Returns the recovered signer.
+///
+/// The bytes of a partial range cannot give the data root, so a partial range
+/// needs `chunk_range_part`, the path that opens the chunk roots of the range.
+/// The caller checks the signer and the transaction.
+pub fn verify_ingress_proof<C: AsRef<[u8]>>(
+    proof: &IngressProof,
+    chunks_in_range: &[C],
+    chunk_range_part: Option<&DataPath>,
+    chain_id: ChainId,
+    geometry: &Geometry,
+) -> eyre::Result<IrysAddress> {
+    eyre::ensure!(
+        chain_id == proof.chain_id,
+        "Ingress proof chain ID mismatch"
+    );
+    let signer = proof.recover_signer()?;
+    let commitment = proof.data_commitment(geometry)?;
+
+    let opened_chunk_roots = if let Some(part) = chunk_range_part {
+        let chunk_count = proof
+            .chunk_end
+            .checked_sub(proof.chunk_start)
+            .ok_or_else(|| eyre::eyre!("Ingress proof range end is before its start"))?;
+        // The part costs a few small hashes, so check it before the range bytes.
+        Some(irys_data_tree::verify_chunk_root_range(
+            geometry,
+            &commitment.into(),
+            proof.data_size,
+            proof.chunk_start,
+            chunk_count,
+            part,
+        )?)
+    } else {
+        eyre::ensure!(
+            proof.chunk_start == 0 && proof.chunk_end == geometry.chunk_count(proof.data_size)?,
+            "A partial ingress proof range needs the chunk-range part of the data"
+        );
+        None
+    };
+
+    // Reject a wrong count before taking a view of every chunk. The part
+    // check above still wins when both are wrong.
+    let expected_chunk_count: usize = proof
+        .chunk_end
+        .checked_sub(proof.chunk_start)
+        .ok_or_else(|| eyre::eyre!("Ingress proof range end is before its start"))?
+        .try_into()?;
+    eyre::ensure!(
+        expected_chunk_count > 0 && chunks_in_range.len() == expected_chunk_count,
+        "Ingress proof chunk count does not match its range"
+    );
+
+    // One view of each chunk. A later `as_ref` could return different bytes.
+    let chunks: Vec<&[u8]> = chunks_in_range.iter().map(AsRef::as_ref).collect();
+    check_ingress_root(proof, &chunks, geometry, signer, commitment)?;
+
+    if let Some(chunk_roots) = opened_chunk_roots {
+        for (chunk, chunk_root) in chunks.iter().zip(&chunk_roots) {
+            eyre::ensure!(
+                irys_data_tree::chunk_root(geometry, chunk)? == *chunk_root,
+                "Ingress proof range bytes are not the named data"
+            );
+        }
+    } else {
+        let mut builder = DataTreeBuilder::new(*geometry);
+        for chunk in &chunks {
+            builder.push_chunk(chunk)?;
+        }
+        eyre::ensure!(
+            DataRoot::from(builder.finish()?.data_root()) == proof.data_root,
+            "Ingress proof range bytes are not the named data"
+        );
+    }
     Ok(signer)
 }
 
@@ -517,6 +656,7 @@ mod tests {
     };
 
     use super::{generate_ingress_proof, generate_ingress_proof_from_root};
+    use irys_data_tree::{DataPath, DataTree, VerifyError};
 
     fn proof_for_range(
         signer: &IrysSigner,
@@ -790,6 +930,283 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(changed_error.to_string(), "Ingress proof root mismatch");
+        Ok(())
+    }
+
+    /// Two full chunks, then a short one, with their tree.
+    fn uploaded_chunks(config: &ConsensusConfig) -> eyre::Result<(Vec<Vec<u8>>, DataTree)> {
+        let geometry = config.data_tree_geometry()?;
+        let data: Vec<u8> = (0..geometry.chunk_size() * 2 + 11)
+            .map(|byte| (byte % 251) as u8)
+            .collect();
+        let chunks = data
+            .chunks(config.chunk_size as usize)
+            .map(<[u8]>::to_vec)
+            .collect();
+        Ok((chunks, DataTree::from_bytes(geometry, &data)?))
+    }
+
+    #[test]
+    fn standalone_check_accepts_full_and_partial_ranges() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let (chunks, tree) = uploaded_chunks(&config)?;
+        let data_root = tree.data_root().into();
+
+        let full = proof_for_range(&signer, data_root, tree.data_size(), 0, 3, &chunks)?;
+        assert_eq!(
+            super::verify_ingress_proof(&full, &chunks, None, 17, &geometry)?,
+            signer.address()
+        );
+
+        for (start, end) in [(0_u32, 3_u32), (0, 1), (1, 2), (1, 3), (2, 3)] {
+            let range = &chunks[start as usize..end as usize];
+            let proof = proof_for_range(&signer, data_root, tree.data_size(), start, end, range)?;
+            let part = tree.chunk_root_range_proof(start, end - start)?;
+            assert_eq!(
+                super::verify_ingress_proof(&proof, range, Some(&part), 17, &geometry)?,
+                signer.address(),
+                "range {start}..{end}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns `first` on the first call and `second` on every later call.
+    struct AlternatingBytes {
+        first: Vec<u8>,
+        second: Vec<u8>,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl AsRef<[u8]> for AlternatingBytes {
+        fn as_ref(&self) -> &[u8] {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call == 0 { &self.first } else { &self.second }
+        }
+    }
+
+    #[test]
+    fn one_read_of_each_chunk_fixes_the_ingress_proof() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let (chunks, tree) = uploaded_chunks(&config)?;
+        let data_root = tree.data_root().into();
+        let full = proof_for_range(&signer, data_root, tree.data_size(), 0, 3, &chunks)?;
+        let adapters: Vec<AlternatingBytes> = chunks
+            .iter()
+            .map(|chunk| {
+                let mut second = chunk.clone();
+                second[0] ^= 1;
+                AlternatingBytes {
+                    first: chunk.clone(),
+                    second,
+                    calls: std::cell::Cell::new(0),
+                }
+            })
+            .collect();
+        assert_eq!(
+            super::verify_ingress_proof(&full, &adapters, None, 17, &geometry)?,
+            signer.address()
+        );
+        assert!(
+            adapters.iter().all(|adapter| adapter.calls.get() == 1),
+            "one read of each chunk"
+        );
+        for adapter in &adapters {
+            adapter.calls.set(0);
+        }
+        let part = tree.chunk_root_range_proof(0, 3)?;
+        assert_eq!(
+            super::verify_ingress_proof(&full, &adapters, Some(&part), 17, &geometry)?,
+            signer.address()
+        );
+        assert!(
+            adapters.iter().all(|adapter| adapter.calls.get() == 1),
+            "one read of each chunk when the part is present"
+        );
+
+        for adapter in &adapters {
+            adapter.calls.set(0);
+        }
+        let error = super::verify_ingress_proof(&full, &adapters[..2], None, 17, &geometry)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "Ingress proof chunk count does not match its range");
+        assert!(
+            adapters.iter().all(|adapter| adapter.calls.get() == 0),
+            "a wrong count reads no chunk"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_ingress_proof_hashes_the_commitment_once() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let (chunks, tree) = uploaded_chunks(&config)?;
+        let data_root = tree.data_root().into();
+        let full = proof_for_range(&signer, data_root, tree.data_size(), 0, 3, &chunks)?;
+
+        let _ = super::take_ingress_commitment_calls();
+        super::verify_ingress_proof(&full, &chunks, None, 17, &geometry)?;
+        assert_eq!(super::take_ingress_commitment_calls(), 1);
+
+        let range = &chunks[1..];
+        let proof = proof_for_range(&signer, data_root, tree.data_size(), 1, 3, range)?;
+        let part = tree.chunk_root_range_proof(1, 2)?;
+        let _ = super::take_ingress_commitment_calls();
+        super::verify_ingress_proof(&proof, range, Some(&part), 17, &geometry)?;
+        assert_eq!(super::take_ingress_commitment_calls(), 1);
+
+        let _ = super::take_ingress_commitment_calls();
+        super::verify_ingress_proof_range(&full, &chunks, 17, &geometry, signer.address())?;
+        assert_eq!(super::take_ingress_commitment_calls(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_check_rejects_every_wrong_input() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let (chunks, tree) = uploaded_chunks(&config)?;
+        let data_root = tree.data_root().into();
+        let range = &chunks[1..];
+        let proof = proof_for_range(&signer, data_root, tree.data_size(), 1, 3, range)?;
+        let part = tree.chunk_root_range_proof(1, 2)?;
+        let error = |proof: &IngressProof, chunks: &[Vec<u8>], part: Option<&DataPath>, chain| {
+            super::verify_ingress_proof(proof, chunks, part, chain, &geometry)
+                .unwrap_err()
+                .to_string()
+        };
+
+        assert_eq!(
+            error(&proof, range, Some(&part), 18),
+            "Ingress proof chain ID mismatch"
+        );
+        assert_eq!(
+            error(&proof, range, None, 17),
+            "A partial ingress proof range needs the chunk-range part of the data"
+        );
+        // Wrong range bytes would fail too. The part error must come first.
+        let wrong_part = tree.chunk_root_range_proof(0, 2)?;
+        assert_eq!(
+            error(&proof, &[], Some(&wrong_part), 17),
+            VerifyError::ChunkIndexMismatch {
+                expected: 1,
+                actual: 0
+            }
+            .to_string()
+        );
+        let mut changed_bytes = range.to_vec();
+        changed_bytes[0][0] ^= 1;
+        assert_eq!(
+            error(&proof, &changed_bytes, Some(&part), 17),
+            "Ingress proof root mismatch"
+        );
+
+        // A valid signature over bytes that are not the named data.
+        let other = [vec![9_u8; chunks[1].len()], vec![9_u8; chunks[2].len()]];
+        let other_proof = proof_for_range(&signer, data_root, tree.data_size(), 1, 3, &other)?;
+        assert_eq!(
+            error(&other_proof, &other, Some(&part), 17),
+            "Ingress proof range bytes are not the named data"
+        );
+        let other_full = [chunks[0].clone(), other[0].clone(), other[1].clone()];
+        let other_proof = proof_for_range(&signer, data_root, tree.data_size(), 0, 3, &other_full)?;
+        assert_eq!(
+            error(&other_proof, &other_full, None, 17),
+            "Ingress proof range bytes are not the named data"
+        );
+
+        // A different signer over the same fields. The root was bound to the first signer.
+        let full = proof_for_range(&signer, data_root, tree.data_size(), 0, 3, &chunks)?;
+        let full_part = tree.chunk_root_range_proof(0, 3)?;
+        let mut signed_by_another = full.clone();
+        signed_by_another.signature = Default::default();
+        IrysSigner::random_signer(&config).sign_ingress_proof(&mut signed_by_another)?;
+        assert_eq!(
+            error(&signed_by_another, &chunks, Some(&full_part), 17),
+            "Ingress proof root mismatch"
+        );
+
+        // The middle chunk root of the part, not its index prefix.
+        let mut middle = full_part.into_bytes();
+        let middle_root = irys_data_tree::CHUNK_ROOT_ITEM_SIZE + 4;
+        middle[middle_root] ^= 1;
+        let middle = DataPath::from_untrusted_bytes(middle);
+        let middle_error = error(&full, &chunks, Some(&middle), 17);
+        assert_ne!(
+            middle_error, "Ingress proof range bytes are not the named data",
+            "the part must fail before the chunk bytes"
+        );
+        assert!(
+            middle_error.contains("Chunk root mismatch")
+                || middle_error.contains("Commitment mismatch")
+                || middle_error.contains("commitment"),
+            "{middle_error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ingress_chunk_root_opens_from_the_signed_proof() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let (chunks, tree) = uploaded_chunks(&config)?;
+        let data_root = tree.data_root().into();
+        let range = &chunks[1..];
+        let proof = proof_for_range(&signer, data_root, tree.data_size(), 1, 3, range)?;
+        let roots: Vec<_> = range
+            .iter()
+            .map(|chunk| {
+                irys_data_tree::signer_chunk_root(&geometry, &signer.address().0.0, chunk)
+                    .expect("uploaded chunk fits one chunk")
+            })
+            .collect();
+        let path = irys_data_tree::ingress_path_from_chunk_roots(1, &roots, 2)?;
+
+        assert_eq!(
+            super::verify_ingress_chunk_root(&proof, 2, &path, 17, &geometry)?,
+            (signer.address(), H256::from(*roots[1].as_bytes()))
+        );
+        // Another index, a chunk outside the range, and another chain.
+        assert!(super::verify_ingress_chunk_root(&proof, 1, &path, 17, &geometry).is_err());
+        assert!(super::verify_ingress_chunk_root(&proof, 0, &path, 17, &geometry).is_err());
+        assert!(super::verify_ingress_chunk_root(&proof, 2, &path, 18, &geometry).is_err());
+
+        // The root is bound to the signer and to the range.
+        let mut signed_by_another = proof.clone();
+        signed_by_another.signature = Default::default();
+        IrysSigner::random_signer(&config).sign_ingress_proof(&mut signed_by_another)?;
+        assert!(
+            super::verify_ingress_chunk_root(&signed_by_another, 2, &path, 17, &geometry).is_err()
+        );
+        // Same chunk size, another segment count. The path length stays.
+        let other_geometry = irys_data_tree::Geometry::new(32, 2).expect("valid geometry");
+        assert!(super::verify_ingress_chunk_root(&proof, 2, &path, 17, &other_geometry).is_err());
+        let mut another_range = proof;
+        another_range.chunk_start = 0;
+        another_range.signature = Default::default();
+        signer.sign_ingress_proof(&mut another_range)?;
+        let path_in_another_range =
+            irys_data_tree::ingress_path_from_chunk_roots(0, &[roots[0], roots[0], roots[1]], 2)?;
+        assert!(
+            super::verify_ingress_chunk_root(
+                &another_range,
+                2,
+                &path_in_another_range,
+                17,
+                &geometry
+            )
+            .is_err()
+        );
         Ok(())
     }
 

@@ -40,7 +40,7 @@ use proptest::prelude::*;
 
 use crate::geometry::{Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK};
 use crate::shape::depth;
-use crate::types::{DataCommitment, DataRoot, HASH_SIZE};
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE, SEGMENT_INDEX_LEN};
 
 /// How often to draw `0`, `1`, `2`, `MAX - 1`, or `MAX` against the other arms.
 const EXTREME_VALUE_WEIGHT: u32 = 4;
@@ -244,7 +244,7 @@ fn noted_count_edge() -> impl Strategy<Value = usize> {
 /// `chunk_index < chunk_count`. That is `depth`'s precondition (spec §5).
 pub(super) fn chunk_index_below_count() -> impl Strategy<Value = (u32, u32)> {
     // `edge_biased_u32` draws 0 often. Map it to 1 so `C = 1` (a proof that is
-    // only the size witness, spec §5) stays an edge instead of being dropped.
+    // only the index and the chunk root, spec §5) stays an edge instead of being dropped.
     edge_biased_u32()
         .prop_map(|chunk_count| if chunk_count == 0 { 1 } else { chunk_count })
         .prop_flat_map(|chunk_count| {
@@ -307,21 +307,58 @@ pub(super) fn untrusted_verifier_input() -> impl Strategy<Value = UntrustedVerif
                                         prop::collection::vec(any::<u8>(), proof_length),
                                     )
                                 })
-                                .prop_map(move |(bytes, proof)| UntrustedVerifierInput {
-                                    geometry,
-                                    commitment: DataCommitment::from(commitment),
-                                    data_root: DataRoot::from(root),
-                                    data_size,
-                                    chunk_index,
-                                    segment_index,
-                                    bytes,
-                                    proof,
+                                .prop_map(move |(bytes, mut proof)| {
+                                    // A random index stops almost every path at the index
+                                    // check. Half of the paths name the asked chunk/segment.
+                                    if commitment[0] & 1 == 0 {
+                                        write_proof_indexes(
+                                            geometry,
+                                            &mut proof,
+                                            chunk_index,
+                                            segment_index,
+                                        );
+                                    }
+                                    UntrustedVerifierInput {
+                                        geometry,
+                                        commitment: DataCommitment::from(commitment),
+                                        data_root: DataRoot::from(root),
+                                        data_size,
+                                        chunk_index,
+                                        segment_index,
+                                        bytes,
+                                        proof,
+                                    }
                                 })
                         },
                     )
             })
             .boxed()
     })
+}
+
+/// Write `be16(s)` / `be32(c)` where a chunk path or segment proof carries them (spec §5).
+///
+/// A chunk path has length `4 mod 32` and starts with `be32(c)` at byte 0. A
+/// single-segment proof has length `6 mod 32` and starts with `be16(s)`, then
+/// the in-chunk siblings, then `be32(c)`.
+fn write_proof_indexes(geometry: Geometry, proof: &mut [u8], chunk_index: u32, segment_index: u32) {
+    let in_chunk_bytes = usize::try_from(geometry.height()).expect("height fits usize") * HASH_SIZE;
+    if proof.len() % HASH_SIZE == SEGMENT_INDEX_LEN + size_of::<u32>() {
+        if let (Ok(seg), Some(prefix)) = (
+            u16::try_from(segment_index),
+            proof.first_chunk_mut::<SEGMENT_INDEX_LEN>(),
+        ) {
+            *prefix = seg.to_be_bytes();
+        }
+        if let Some(index) = proof
+            .get_mut(SEGMENT_INDEX_LEN + in_chunk_bytes..)
+            .and_then(|path| path.first_chunk_mut::<{ size_of::<u32>() }>())
+        {
+            *index = chunk_index.to_be_bytes();
+        }
+    } else if let Some(index) = proof.first_chunk_mut::<{ size_of::<u32>() }>() {
+        *index = chunk_index.to_be_bytes();
+    }
 }
 
 /// Small geometry and a non-empty upload of at most [`HONEST_TREE_MAX_BYTES`].
@@ -608,7 +645,8 @@ fn byte_length_choices(
 }
 
 fn proof_length_choices(geometry: Geometry, data_size: u64, chunk_index: u32) -> Vec<usize> {
-    // One byte off a single hash, and the hash width itself (spec §5: `32 × k`).
+    // One byte off a single hash, and the hash width itself. An obsolete path is
+    // `32 × k` bytes. A chunk path is `36 + 32 × k` bytes (spec §5).
     let mut lengths = vec![0, HASH_SIZE - 1, HASH_SIZE, HASH_SIZE + 1];
     // `depth` is `None` when `chunk_index >= chunk_count` (spec §5).
     if let Ok(chunk_count) = geometry.chunk_count(data_size)
@@ -617,11 +655,22 @@ fn proof_length_choices(geometry: Geometry, data_size: u64, chunk_index: u32) ->
         let chunk_depth =
             usize::try_from(depth(chunk_index, chunk_count).expect("chunk_index < chunk_count"))
                 .expect("depth fits usize");
-        // The proof is the siblings plus the size witness (spec §5).
-        push_hash_count_near(&mut lengths, chunk_depth + 1);
+        push_path_length_near(&mut lengths, chunk_depth);
         let segment_hashes =
-            usize::try_from(geometry.height()).expect("height fits usize") + chunk_depth + 1;
-        push_hash_count_near(&mut lengths, segment_hashes);
+            usize::try_from(geometry.height()).expect("height fits usize") + chunk_depth;
+        // The old layout, kept as a near miss, and the single-segment proof
+        // `2 + 32 × h + 36 + 32 × depth`.
+        push_path_length_near(&mut lengths, segment_hashes);
+        if let Some(segment_proof_len) = segment_hashes
+            .checked_mul(HASH_SIZE)
+            .and_then(|siblings| siblings.checked_add(CHUNK_ROOT_ITEM_SIZE))
+            .and_then(|path| path.checked_add(SEGMENT_INDEX_LEN))
+        {
+            push_length_near(
+                &mut lengths,
+                u64::try_from(segment_proof_len).expect("proof length fits u64"),
+            );
+        }
     }
     lengths.retain(|length| *length <= UNTRUSTED_INPUT_BYTE_CAP);
     lengths
@@ -635,14 +684,17 @@ fn push_length_near(lengths: &mut Vec<usize>, length: u64) {
     }
 }
 
-fn push_hash_count_near(lengths: &mut Vec<usize>, hash_count: usize) {
-    // `HASH_SIZE × (k - 1)`, `HASH_SIZE × k`, and `HASH_SIZE × (k + 1)`.
+/// `36 + HASH_SIZE × k` for `k` one below, at, and one above `hash_count`.
+fn push_path_length_near(lengths: &mut Vec<usize>, hash_count: usize) {
     for count in [
         hash_count.saturating_sub(1),
         hash_count,
         hash_count.saturating_add(1),
     ] {
-        if let Some(length) = count.checked_mul(HASH_SIZE) {
+        if let Some(length) = count
+            .checked_mul(HASH_SIZE)
+            .and_then(|siblings| siblings.checked_add(CHUNK_ROOT_ITEM_SIZE))
+        {
             lengths.push(length);
         }
     }

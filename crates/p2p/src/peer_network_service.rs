@@ -247,6 +247,7 @@ impl PeerNetworkServiceInner {
                 config.peer_id(),
                 runtime_handle.clone(),
                 config.node_config.max_peer_response_bytes,
+                config.consensus.chunk_size,
                 circuit_breaker,
             ),
             chain_id: config.consensus.chain_id,
@@ -2876,6 +2877,7 @@ mod tests {
             config.peer_id(),
             tokio::runtime::Handle::current(),
             config.node_config.max_peer_response_bytes,
+            config.consensus.chunk_size,
             breaker.clone(),
         );
         let harness = TestHarness::with_circuit_breaker(temp_dir.path(), config, breaker);

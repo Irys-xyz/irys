@@ -10,14 +10,16 @@
 use proptest::prelude::*;
 use rstest::rstest;
 
-use super::empty_at_height;
 use super::strategies;
+use super::{chunk_root_item, empty_at_height};
 use super::{verify_chunk, verify_segment};
 use crate::error::VerifyError;
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT};
 use crate::shape::climb;
-use crate::types::{DataCommitment, DataRoot, HASH_SIZE, NodeHash};
-use crate::{DataTree, chunk_leaf, chunk_root, data_commitment, leaf, node, size_witness};
+use crate::types::{
+    CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE, NodeHash, SEGMENT_INDEX_LEN,
+};
+use crate::{DataTree, chunk_leaf, chunk_root, data_commitment, leaf, node};
 
 /// Byte repeated through the garbage hash in the published attack.
 const GARBAGE_BYTE: u8 = 0xAB;
@@ -30,7 +32,7 @@ const MAX_SUBTREE_HEIGHT_SEGMENTS: u32 = 1 << MAX_SUBTREE_HEIGHT;
 
 /// Test geometry, `n = 40`: chunk 1 holds segment 0 only. The bad chunk root is
 /// `R1 = node(node(leaf(seg0), empty(0)), G)` with `G = 0xAB × 32`. The segment
-/// proof is `[empty(0), G, L0, size_witness(G, 40)]`, `L0 = chunk_leaf(0, R0)`.
+/// proof is `be16(0) ‖ empty(0) ‖ G ‖ be32(1) ‖ R1 ‖ L0`, `L0 = chunk_leaf(0, R0)`.
 /// The root is `node(L0, chunk_leaf(1, R1))`.
 #[test]
 fn malformed_last_chunk_of_the_published_attack_is_rejected() {
@@ -46,10 +48,11 @@ fn malformed_last_chunk_of_the_published_attack_is_rejected() {
     let bad_chunk_root = node(&left, &garbage);
     let chunk_zero = tree.chunk_leaf(0).unwrap();
     let mut proof = Vec::new();
+    proof.extend_from_slice(&0_u16.to_be_bytes());
     proof.extend_from_slice(empty_at_height(0).as_bytes());
     proof.extend_from_slice(garbage.as_bytes());
+    proof.extend(chunk_root_item(1, &bad_chunk_root));
     proof.extend_from_slice(chunk_zero.as_bytes());
-    proof.extend_from_slice(size_witness(&geometry, data_size).as_bytes());
     let root = node(&chunk_zero, &chunk_leaf(1, &bad_chunk_root));
     let commitment = data_commitment(&geometry, &DataRoot::from_hash(root), data_size);
     assert_eq!(
@@ -208,7 +211,7 @@ fn reject_malformed_right_half(geometry: &Geometry, data_size: u64, data_segment
             "n={data_size} j={segment_index}: the right half is empty({level})"
         );
         let bad = replace_sibling(&honest, level, &garbage);
-        let climbed = commitment_from_segment_proof(
+        let (climbed, bad) = open_malformed_segment_proof(
             geometry,
             data_size,
             chunk_index,
@@ -271,7 +274,7 @@ fn reject_substitute(
         .unwrap();
     assert_eq!(sibling_at(&honest, level), empty_at_height(level));
     let bad = replace_sibling(&honest, level, &substitute);
-    let commitment = commitment_from_segment_proof(
+    let (commitment, bad) = open_malformed_segment_proof(
         geometry,
         data_size,
         chunk_index,
@@ -331,7 +334,7 @@ fn reject_one_replaced_sibling(geometry: &Geometry, bytes: &[u8], probe: u64) {
     );
     let substitute = hash_other_than(empty_at_height(level), level, &segment, probe);
     let bad = replace_sibling(&honest, level, &substitute);
-    let commitment = commitment_from_segment_proof(
+    let (commitment, bad) = open_malformed_segment_proof(
         geometry,
         data_size,
         chunk_index,
@@ -391,20 +394,22 @@ fn pinned_data_segment_siblings(
 
 /// Climb the segment proof the way spec §5 does, with no empty-sibling pin.
 ///
-/// The result is the commitment a proof of this shape opens. The pin must
-/// reject it when a past-data sibling is not `empty(ℓ)`.
-fn commitment_from_segment_proof(
+/// Returns the commitment that a proof of this shape opens, and the proof with
+/// the rebuilt chunk root in its path. The pin must reject it when a past-data
+/// sibling is not `empty(ℓ)`.
+fn open_malformed_segment_proof(
     geometry: &Geometry,
     data_size: u64,
     chunk_index: u32,
     segment_index: u32,
     segment: &[u8],
     proof: &[u8],
-) -> DataCommitment {
+) -> (DataCommitment, Vec<u8>) {
     let chunk_count = geometry.chunk_count(data_size).unwrap();
     let in_chunk_bytes = usize::try_from(geometry.height()).unwrap() * HASH_SIZE;
-    let siblings = &proof[..proof.len() - HASH_SIZE];
-    let (in_chunk, chunk_siblings) = siblings.split_at(in_chunk_bytes);
+    let (index, rest) = proof.split_at(SEGMENT_INDEX_LEN);
+    let (in_chunk, chunk_path) = rest.split_at(in_chunk_bytes);
+    let chunk_siblings = &chunk_path[CHUNK_ROOT_ITEM_SIZE..];
     let mut root = leaf(segment);
     let mut walked_index = segment_index;
     for sibling in in_chunk.chunks_exact(HASH_SIZE) {
@@ -425,7 +430,14 @@ fn commitment_from_segment_proof(
         chunk_siblings,
     )
     .expect("the modified proof is one hash per level");
-    data_commitment(geometry, &DataRoot::from_hash(climbed), data_size)
+    let mut malformed = index.to_vec();
+    malformed.extend_from_slice(in_chunk);
+    malformed.extend(chunk_root_item(chunk_index, &root));
+    malformed.extend_from_slice(chunk_siblings);
+    (
+        data_commitment(geometry, &DataRoot::from_hash(climbed), data_size),
+        malformed,
+    )
 }
 
 fn hash_other_than(required: NodeHash, level: u32, segment: &[u8], probe: u64) -> NodeHash {
@@ -445,14 +457,14 @@ fn hash_other_than(required: NodeHash, level: u32, segment: &[u8], probe: u64) -
 }
 
 fn sibling_at(proof: &[u8], level: u32) -> NodeHash {
-    let offset = usize::try_from(level).unwrap() * HASH_SIZE;
+    let offset = SEGMENT_INDEX_LEN + usize::try_from(level).unwrap() * HASH_SIZE;
     let bytes = <[u8; HASH_SIZE]>::try_from(&proof[offset..offset + HASH_SIZE]).unwrap();
     NodeHash::from(bytes)
 }
 
 fn replace_sibling(proof: &[u8], level: u32, sibling: &NodeHash) -> Vec<u8> {
     let mut proof = proof.to_vec();
-    let offset = usize::try_from(level).unwrap() * HASH_SIZE;
+    let offset = SEGMENT_INDEX_LEN + usize::try_from(level).unwrap() * HASH_SIZE;
     proof[offset..offset + HASH_SIZE].copy_from_slice(sibling.as_bytes());
     proof
 }
@@ -512,7 +524,7 @@ fn chunk_bytes(geometry: &Geometry, data: &[u8], data_size: u64, chunk_index: u3
 /// One chunk. Leaf `segments_per_chunk - 1` is `G` instead of `empty(0)`.
 ///
 /// `segment_verifies[j]` is the spec §5 result for that segment: `true` is
-/// `Ok(())`, `false` is `CommitmentMismatch`. The bad leaf shares a subtree
+/// `Ok(())`, `false` is an error. The bad leaf shares a subtree
 /// with a data segment, so the segments that verify meet it only through a
 /// mixed sibling. The rightmost data segment meets it through a sibling that
 /// lies entirely past the data.
@@ -590,14 +602,8 @@ fn assert_mixed_empty_leaf(geometry: &Geometry, data_size: u64, segment_verifies
     for (segment_index, verifies) in segment_verifies.iter().copied().enumerate() {
         let segment_index = u32::try_from(segment_index).unwrap();
         let segment = segment_bytes(geometry, &data, data_size, chunk_index, segment_index);
-        let proof = segment_proof_with_bad_leaf(
-            geometry,
-            &data,
-            data_size,
-            chunk_length,
-            segment_index,
-            bad_leaf,
-        );
+        let proof =
+            segment_proof_with_bad_leaf(geometry, &data, chunk_length, segment_index, bad_leaf);
         let result = verify_segment(
             geometry,
             &commitment,
@@ -619,11 +625,20 @@ fn assert_mixed_empty_leaf(geometry: &Geometry, data_size: u64, segment_verifies
                 "segment {segment_index} meets the bad leaf only through a mixed sibling"
             );
         } else {
-            assert_eq!(
-                result,
-                Err(VerifyError::CommitmentMismatch),
-                "segment {segment_index} fails"
+            // The pin rejects an entirely empty sibling. The replaced leaf itself
+            // has no such sibling: its empty slice does not hash to `G`.
+            let pinned = meets_bad_leaf_through_pinned_sibling(
+                geometry,
+                data_segments,
+                segment_index,
+                bad_leaf,
             );
+            let expected = if pinned {
+                VerifyError::CommitmentMismatch
+            } else {
+                VerifyError::ChunkRootMismatch
+            };
+            assert_eq!(result, Err(expected), "segment {segment_index} fails");
         }
     }
 
@@ -645,6 +660,19 @@ fn assert_mixed_empty_leaf(geometry: &Geometry, data_size: u64, segment_verifies
             ),
             Err(VerifyError::CommitmentMismatch),
             "verify_chunk fails for a string of length chunk_len"
+        );
+        // The path that opens the malformed chunk root fails at the bytes.
+        assert_eq!(
+            verify_chunk(
+                geometry,
+                &commitment,
+                data_size,
+                chunk_index,
+                &bytes,
+                &chunk_root_item(chunk_index, &bad_root)
+            ),
+            Err(VerifyError::ChunkRootMismatch),
+            "no bytes of length chunk_len have the malformed chunk root"
         );
     }
 }
@@ -743,12 +771,14 @@ fn subtree_with_bad_leaf(
 fn segment_proof_with_bad_leaf(
     geometry: &Geometry,
     data: &[u8],
-    data_size: u64,
     chunk_length: u64,
     segment_index: u32,
     bad_leaf: u32,
 ) -> Vec<u8> {
-    let mut proof = Vec::new();
+    let mut proof = u16::try_from(segment_index)
+        .expect("segment_index < segments_per_chunk <= 256, so it fits u16")
+        .to_be_bytes()
+        .to_vec();
     let mut walked_index = segment_index;
     for level in 0..geometry.height() {
         let start = (walked_index ^ 1) << level;
@@ -757,7 +787,15 @@ fn segment_proof_with_bad_leaf(
         proof.extend_from_slice(sibling.as_bytes());
         walked_index >>= 1;
     }
-    proof.extend_from_slice(size_witness(geometry, data_size).as_bytes());
+    let bad_root = subtree_with_bad_leaf(
+        geometry,
+        data,
+        chunk_length,
+        0,
+        geometry.height(),
+        Some(bad_leaf),
+    );
+    proof.extend(chunk_root_item(0, &bad_root));
     proof
 }
 
