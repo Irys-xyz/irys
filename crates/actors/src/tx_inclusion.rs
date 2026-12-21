@@ -709,6 +709,35 @@ mod tests {
         BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
     }
 
+    fn put_migrated(db: &DatabaseProvider, headers: &[&IrysBlockHeader]) -> eyre::Result<()> {
+        for h in headers {
+            put_block_header(db, h)?;
+            mark_migrated(db, h.height, h.block_hash)?;
+        }
+        Ok(())
+    }
+
+    fn tree_with_deleted_parent(
+        tx_id: H256,
+        tx_total_chunks: u64,
+    ) -> (IrysBlockHeader, BlockTreeReadGuard) {
+        let genesis = make_signed_header(0, H256::zero(), 0, 0, vec![]);
+        let h_parent = make_signed_header(1, genesis.block_hash, 1, 5, vec![]);
+        let h_tx = make_signed_header(2, h_parent.block_hash, 2, tx_total_chunks, vec![tx_id]);
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
+        for header in [&h_parent, &h_tx] {
+            add_sealed(&mut tree, header, BlockTransactions::default())
+                .expect("add_common succeeds");
+        }
+        tree.mark_tip(&h_tx.block_hash).expect("mark_tip succeeds");
+        tree.test_delete(&h_parent.block_hash)
+            .expect("test_delete of intermediate block succeeds");
+        (
+            h_parent,
+            BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))),
+        )
+    }
+
     #[test_log::test(tokio::test)]
     async fn migrated_tx_returns_canonical_range() -> eyre::Result<()> {
         let (db, _tmp) = open_db()?;
@@ -717,10 +746,7 @@ mod tests {
         let h0 = make_signed_header(0, H256::zero(), 0, 10, vec![]);
         let h1 = make_signed_header(1, h0.block_hash, 1, 25, vec![tx_id]);
 
-        put_block_header(&db, &h0)?;
-        put_block_header(&db, &h1)?;
-        mark_migrated(&db, 0, h0.block_hash)?;
-        mark_migrated(&db, 1, h1.block_hash)?;
+        put_migrated(&db, &[&h0, &h1])?;
 
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
@@ -932,16 +958,16 @@ mod tests {
         // (chunks [5, 11]).  Heights 3..=9 carry no Submit txs but advance
         // the chain past block_migration_depth = 6 from height 2.
         let h0 = make_signed_header(0, H256::zero(), 0, 5, vec![]);
-        let h1 = make_signed_header(1, h0.block_hash, 1, 5, vec![]);
-        let h2 = make_signed_header(2, h1.block_hash, 2, 12, vec![tx_id]);
-        let h3 = make_signed_header(3, h2.block_hash, 3, 12, vec![]);
-        let h4 = make_signed_header(4, h3.block_hash, 4, 12, vec![]);
-        let h5 = make_signed_header(5, h4.block_hash, 5, 12, vec![]);
-        let h6 = make_signed_header(6, h5.block_hash, 6, 12, vec![]);
-        let h7 = make_signed_header(7, h6.block_hash, 7, 12, vec![]);
-        let h8 = make_signed_header(8, h7.block_hash, 8, 12, vec![]);
-        let h9 = make_signed_header(9, h8.block_hash, 9, 12, vec![]);
-        let guard = build_tree(h0, vec![h1, h2, h3, h4, h5, h6, h7, h8, h9]);
+        let mut prev_hash = h0.block_hash;
+        let mut rest = Vec::with_capacity(9);
+        for height in 1..=9_u64 {
+            let total = if height < 2 { 5 } else { 12 };
+            let tx_ids = if height == 2 { vec![tx_id] } else { vec![] };
+            let h = make_signed_header(height, prev_hash, height, total, tx_ids);
+            prev_hash = h.block_hash;
+            rest.push(h);
+        }
+        let guard = build_tree(h0, rest);
 
         // Query a historical height (3) far below the tip (9).  Migration
         // window relative to max_height=3 with depth=6 covers heights -2..=3
@@ -1047,10 +1073,7 @@ mod tests {
         h1_corrupt.data_ledgers[DataLedger::Submit as usize].total_chunks = 999;
         // The block hash changes if we re-sign, so deliberately keep same hash
         // to simulate a silent DB corruption (no hash change).
-        put_block_header(&db, &h0_correct)?;
-        put_block_header(&db, &h1_corrupt)?;
-        mark_migrated(&db, 0, h0_correct.block_hash)?;
-        mark_migrated(&db, 1, h1_correct.block_hash)?;
+        put_migrated(&db, &[&h0_correct, &h1_corrupt])?;
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
         let range = canonical_range(&db, &guard, &tx_id, 1)?
@@ -1089,10 +1112,7 @@ mod tests {
         // h1 has the tx in the term ledger only, NOT in Submit.
         let h1 = make_signed_header_with_term_tx(1, h0.block_hash, 1, 10, ledger, tx_id);
 
-        put_block_header(&db, &h0)?;
-        put_block_header(&db, &h1)?;
-        mark_migrated(&db, 0, h0.block_hash)?;
-        mark_migrated(&db, 1, h1.block_hash)?;
+        put_migrated(&db, &[&h0, &h1])?;
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
         // Empty tree so the migrated path is the only candidate.
@@ -1102,34 +1122,6 @@ mod tests {
             result.is_none(),
             "{ledger:?}-only tx must not produce a Submit range"
         );
-        Ok(())
-    }
-
-    /// Happy path: a Submit tx (Publish-promoted, tx in Submit ledger) must
-    /// still return the correct range — the Submit-membership guard must not
-    /// block a legitimate Submit inclusion.
-    #[test_log::test(tokio::test)]
-    async fn migrated_submit_tx_returns_correct_range_after_guard() -> eyre::Result<()> {
-        let (db, _tmp) = open_db()?;
-
-        let tx_id = H256::random();
-        let h0 = make_signed_header(0, H256::zero(), 0, 10, vec![]);
-        let h1 = make_signed_header(1, h0.block_hash, 1, 25, vec![tx_id]);
-
-        put_block_header(&db, &h0)?;
-        put_block_header(&db, &h1)?;
-        mark_migrated(&db, 0, h0.block_hash)?;
-        mark_migrated(&db, 1, h1.block_hash)?;
-        write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
-
-        // Empty tree: forces the migrated path.
-        let guard = empty_block_tree_guard();
-        let range = canonical_range(&db, &guard, &tx_id, 5)?
-            .ok_or_else(|| eyre::eyre!("expected Some(range) for Submit tx"))?;
-
-        // [10, 24] — Submit guard must not block a legitimate Submit tx.
-        assert_eq!(u64::from(range.start()), 10);
-        assert_eq!(u64::from(range.end()), 24);
         Ok(())
     }
 
@@ -1159,10 +1151,7 @@ mod tests {
         // a canonical range of [10, 24].
         let h0 = make_signed_header(0, H256::zero(), 0, 10, vec![]);
         let h1 = make_signed_header(1, h0.block_hash, 1, 25, vec![tx_id]);
-        put_block_header(&db, &h0)?;
-        put_block_header(&db, &h1)?;
-        mark_migrated(&db, 0, h0.block_hash)?;
-        mark_migrated(&db, 1, h1.block_hash)?;
+        put_migrated(&db, &[&h0, &h1])?;
         let data_commitment = write_tx_with_included_height(&db, tx_id, data_root, 1)?;
 
         // Inject a deliberately-corrupt CachedDataRoot for the same
@@ -1217,32 +1206,9 @@ mod tests {
         let (db, _tmp) = open_db()?;
 
         let tx_id = H256::random();
-        // Empty genesis required by `BlockTree::new`'s seal check.
-        let genesis = make_signed_header(0, H256::zero(), 0, 0, vec![]);
-        // h_parent: built into the tree so `add_common` can verify the
-        // parent link, then surgically removed below.
-        let h_parent = make_signed_header(1, genesis.block_hash, 1, 5, vec![]);
-        // h_tx: tip block, contains tx_id, Submit grows 5 → 12 → range
-        // [5, 11].
-        let h_tx = make_signed_header(2, h_parent.block_hash, 2, 12, vec![tx_id]);
-
+        let (h_parent, guard) = tree_with_deleted_parent(tx_id, 12);
         // The DB needs h_parent so the fallback finds it.
         put_block_header(&db, &h_parent)?;
-
-        // Build the tree with the full chain so `add_common` can resolve
-        // each parent at insertion time.
-        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
-        for header in [&h_parent, &h_tx] {
-            add_sealed(&mut tree, header, BlockTransactions::default())
-                .expect("add_common succeeds");
-        }
-        tree.mark_tip(&h_tx.block_hash).expect("mark_tip succeeds");
-        // Surgically drop h_parent from the tree.  `delete_block` calls
-        // `update_longest_chain_cache`, which walks back from the tip and
-        // stops where the parent chain breaks — leaving canonical = [h_tx].
-        tree.test_delete(&h_parent.block_hash)
-            .expect("test_delete of intermediate block succeeds");
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
 
         let range = canonical_range(&db, &guard, &tx_id, 2)?
         .ok_or_else(|| {
@@ -1280,31 +1246,13 @@ mod tests {
         let tx_id = H256::random();
 
         // ---- Tree side: tree-path Err setup ----
-        // Note: tree-side block hashes are unrelated to DB-side block hashes —
-        // they live in different stores.  The tree's parent lookup fails
-        // because h_parent_tree never enters the DB.
-        let genesis_tree = make_signed_header(0, H256::zero(), 0, 0, vec![]);
-        let h_parent_tree = make_signed_header(1, genesis_tree.block_hash, 1, 5, vec![]);
-        let h_tx_tree = make_signed_header(2, h_parent_tree.block_hash, 2, 8, vec![tx_id]);
-
-        let mut tree = BlockTree::new(&genesis_tree, ConsensusConfig::testing());
-        for header in [&h_parent_tree, &h_tx_tree] {
-            add_sealed(&mut tree, header, BlockTransactions::default())
-                .expect("add_common succeeds");
-        }
-        tree.mark_tip(&h_tx_tree.block_hash)
-            .expect("mark_tip succeeds");
-        tree.test_delete(&h_parent_tree.block_hash)
-            .expect("test_delete of intermediate block succeeds");
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        // h_parent_tree never enters the DB, so the tree's parent lookup fails.
+        let (_h_parent_tree, guard) = tree_with_deleted_parent(tx_id, 8);
 
         // ---- DB side: migrated-path success setup ----
         let genesis_db = make_signed_header(0, H256::zero(), 0, 10, vec![]);
         let h_tx_db = make_signed_header(1, genesis_db.block_hash, 1, 25, vec![tx_id]);
-        put_block_header(&db, &genesis_db)?;
-        put_block_header(&db, &h_tx_db)?;
-        mark_migrated(&db, 0, genesis_db.block_hash)?;
-        mark_migrated(&db, 1, h_tx_db.block_hash)?;
+        put_migrated(&db, &[&genesis_db, &h_tx_db])?;
         write_tx_with_included_height(&db, tx_id, H256::random(), 1)?;
 
         let range = canonical_range(&db, &guard, &tx_id, 5)?.ok_or_else(|| {
@@ -1368,10 +1316,7 @@ mod tests {
     )> {
         let (db, tmp) = open_db()?;
         let (a, b, h0, h1, _) = two_tx_block();
-        put_block_header(&db, &h0)?;
-        put_block_header(&db, &h1)?;
-        mark_migrated(&db, 0, h0.block_hash)?;
-        mark_migrated(&db, 1, h1.block_hash)?;
+        put_migrated(&db, &[&h0, &h1])?;
         write_sized_submit_tx(&db, &submit_tx_header(a, a_size), 1)?;
         if let Some(b_size) = b_size {
             write_sized_submit_tx(&db, &submit_tx_header(b, b_size), 1)?;
@@ -1615,9 +1560,7 @@ mod tests {
         let (db, _tmp) = open_db()?;
         let config = config_with_short_inclusion_walk();
         let (first_tx, target_tx, before_submit, submit_block, chunk_size) = two_tx_block();
-        put_block_header(&db, &before_submit)?;
-        put_block_header(&db, &submit_block)?;
-        mark_migrated(&db, submit_block.height, submit_block.block_hash)?;
+        put_migrated(&db, &[&before_submit, &submit_block])?;
         write_sized_submit_tx(
             &db,
             &submit_tx_header(first_tx, 5 * chunk_size),
@@ -1658,8 +1601,7 @@ mod tests {
 
         let branch_genesis = make_signed_header(0, H256::zero(), 0, 10, vec![]);
         let canonical_genesis = make_signed_header(0, H256::zero(), 1, 5, vec![target_tx]);
-        put_block_header(&db, &canonical_genesis)?;
-        mark_migrated(&db, 0, canonical_genesis.block_hash)?;
+        put_migrated(&db, &[&canonical_genesis])?;
         write_sized_submit_tx(&db, &submit_tx_header(target_tx, chunk_size), 0)?;
         let guard = build_tree(branch_genesis.clone(), vec![]);
 
@@ -1676,19 +1618,43 @@ mod tests {
         Ok(())
     }
 
-    #[test_log::test(tokio::test)]
-    async fn listed_submit_tx_in_zero_delta_block_is_an_error() -> eyre::Result<()> {
+    #[rstest]
+    #[case::zero_delta_block(true)]
+    #[case::zero_size_tx(false)]
+    #[tokio::test]
+    async fn malformed_listed_submit_tx_without_chunk_span_is_an_error(
+        #[case] zero_delta: bool,
+    ) -> eyre::Result<()> {
         let (db, _tmp) = open_db()?;
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let target_tx = H256::random();
+        let chunk_size = config.consensus.chunk_size;
         let genesis = make_signed_header(0, H256::zero(), 0, 10, vec![]);
-        let malformed_submit = make_signed_header(1, genesis.block_hash, 1, 10, vec![target_tx]);
-        let parent = make_signed_header(2, malformed_submit.block_hash, 2, 10, vec![]);
+        let (total_chunks, tx_ids, target_size, extra_tx) = if zero_delta {
+            (10, vec![target_tx], chunk_size, None)
+        } else {
+            let contributing_tx = H256::random();
+            (
+                15,
+                vec![target_tx, contributing_tx],
+                0,
+                Some(contributing_tx),
+            )
+        };
+        let malformed_submit = make_signed_header(1, genesis.block_hash, 1, total_chunks, tx_ids);
+        let parent = make_signed_header(2, malformed_submit.block_hash, 2, total_chunks, vec![]);
         write_sized_submit_tx(
             &db,
-            &submit_tx_header(target_tx, config.consensus.chunk_size),
+            &submit_tx_header(target_tx, target_size),
             malformed_submit.height,
         )?;
+        if let Some(contributing_tx) = extra_tx {
+            write_sized_submit_tx(
+                &db,
+                &submit_tx_header(contributing_tx, 5 * chunk_size),
+                malformed_submit.height,
+            )?;
+        }
         let guard = build_tree(genesis, vec![malformed_submit, parent.clone()]);
 
         let error = submit_start_offsets_on_branch(
@@ -1700,48 +1666,6 @@ mod tests {
             &config,
         )
         .expect_err("a listed Submit tx without a chunk span must be malformed");
-
-        assert!(error.to_string().contains("has no chunk span"), "{error}");
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    async fn zero_size_listed_submit_tx_is_an_error() -> eyre::Result<()> {
-        let (db, _tmp) = open_db()?;
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let target_tx = H256::random();
-        let contributing_tx = H256::random();
-        let chunk_size = config.consensus.chunk_size;
-        let genesis = make_signed_header(0, H256::zero(), 0, 10, vec![]);
-        let malformed_submit = make_signed_header(
-            1,
-            genesis.block_hash,
-            1,
-            15,
-            vec![target_tx, contributing_tx],
-        );
-        let parent = make_signed_header(2, malformed_submit.block_hash, 2, 15, vec![]);
-        write_sized_submit_tx(
-            &db,
-            &submit_tx_header(target_tx, 0),
-            malformed_submit.height,
-        )?;
-        write_sized_submit_tx(
-            &db,
-            &submit_tx_header(contributing_tx, 5 * chunk_size),
-            malformed_submit.height,
-        )?;
-        let guard = build_tree(genesis, vec![malformed_submit, parent.clone()]);
-
-        let error = submit_start_offsets_on_branch(
-            &[target_tx],
-            parent.block_hash,
-            &[],
-            &guard,
-            &db,
-            &config,
-        )
-        .expect_err("a zero-size listed Submit tx must be malformed");
 
         assert!(error.to_string().contains("has no chunk span"), "{error}");
         Ok(())

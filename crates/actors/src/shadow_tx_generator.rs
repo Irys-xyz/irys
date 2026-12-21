@@ -1258,41 +1258,24 @@ mod tests {
         proof
     }
 
-    fn default_height() -> &'static u64 {
-        static HEIGHT: u64 = 101;
-        &HEIGHT
+    struct GeneratorDefaults {
+        height: u64,
+        reward_address: IrysAddress,
+        reward_amount: U256,
+        solution_hash: H256,
+        publish: PublishLedgerWithTxs,
+        expiry: LedgerExpiryBalanceDelta,
     }
 
-    fn default_reward_address() -> &'static IrysAddress {
-        use std::sync::LazyLock;
-        static ADDRESS: LazyLock<IrysAddress> = LazyLock::new(|| IrysAddress::from([20_u8; 20]));
-        &ADDRESS
-    }
-
-    fn default_reward_amount() -> &'static U256 {
-        use std::sync::LazyLock;
-        static AMOUNT: LazyLock<U256> = LazyLock::new(|| U256::from(5000));
-        &AMOUNT
-    }
-
-    fn default_solution_hash() -> &'static H256 {
-        static HASH: std::sync::LazyLock<H256> = std::sync::LazyLock::new(H256::zero);
-        &HASH
-    }
-
-    fn empty_publish_ledger() -> &'static PublishLedgerWithTxs {
-        use std::sync::LazyLock;
-        static LEDGER: LazyLock<PublishLedgerWithTxs> =
-            LazyLock::new(PublishLedgerWithTxs::default);
-        &LEDGER
-    }
-
-    fn empty_expiry() -> &'static LedgerExpiryBalanceDelta {
-        use std::sync::LazyLock;
-        static EXPIRY: LazyLock<LedgerExpiryBalanceDelta> =
-            LazyLock::new(LedgerExpiryBalanceDelta::default);
-        &EXPIRY
-    }
+    static DEFAULTS: std::sync::LazyLock<GeneratorDefaults> =
+        std::sync::LazyLock::new(|| GeneratorDefaults {
+            height: 101,
+            reward_address: IrysAddress::from([20_u8; 20]),
+            reward_amount: U256::from(5000),
+            solution_hash: H256::zero(),
+            publish: PublishLedgerWithTxs::default(),
+            expiry: LedgerExpiryBalanceDelta::default(),
+        });
 
     /// Defaults: height 101, reward address `[20; 20]`, reward 5000, timestamp 0,
     /// zero solution hash, zero treasury share, treasury 2_000_000, empty slices.
@@ -1366,37 +1349,21 @@ mod tests {
         }
 
         fn build(self) -> Result<ShadowTxGenerator<'a>> {
-            let reward_address = match self.reward_address {
-                Some(address) => address,
-                None => default_reward_address(),
-            };
-            let reward_amount = match self.reward_amount {
-                Some(amount) => amount,
-                None => default_reward_amount(),
-            };
-            let publish = match self.publish {
-                Some(ledger) => ledger,
-                None => empty_publish_ledger(),
-            };
-            let expiry = match self.expiry {
-                Some(expiry) => expiry,
-                None => empty_expiry(),
-            };
             ShadowTxGenerator::new(
-                default_height(),
-                reward_address,
-                reward_amount,
+                &DEFAULTS.height,
+                self.reward_address.unwrap_or(&DEFAULTS.reward_address),
+                self.reward_amount.unwrap_or(&DEFAULTS.reward_amount),
                 self.treasury_share,
                 UnixTimestamp::from_secs(0),
-                default_solution_hash(),
+                &DEFAULTS.solution_hash,
                 self.config,
                 self.commitments,
                 self.submit_txs,
                 &[],
                 &[],
-                publish,
+                self.publish.unwrap_or(&DEFAULTS.publish),
                 self.treasury,
-                expiry,
+                self.expiry.unwrap_or(&DEFAULTS.expiry),
                 &[],
                 &[],
                 self.epoch,
@@ -1416,20 +1383,28 @@ mod tests {
         }
     }
 
+    fn assert_shadows(
+        generator: &mut ShadowTxGenerator<'_>,
+        expected: impl IntoIterator<Item = ShadowMetadata>,
+    ) {
+        generator
+            .by_ref()
+            .zip_eq(expected)
+            .for_each(|(a, e)| assert_eq!(a.expect("Should be Ok"), e));
+    }
+
     #[test]
     fn test_header_only() {
         let config = ConsensusConfig::testing();
+        let initial_treasury = U256::from(10_000_000);
         let epoch_snapshot = test_epoch_snapshot();
-        let generator = TestGenerator::new(&config, &epoch_snapshot)
+        let mut generator = TestGenerator::new(&config, &epoch_snapshot)
+            .treasury(initial_treasury)
             .build()
             .expect("Should create generator");
 
-        generator
-            .zip_eq([block_reward(U256::from(5000))])
-            .for_each(|(actual, expected)| {
-                let actual = actual.expect("Should be Ok");
-                assert_eq!(actual, expected);
-            });
+        assert_shadows(&mut generator, [block_reward(U256::from(5000))]);
+        assert_eq!(generator.treasury_balance(), initial_treasury);
     }
 
     /// The treasury share raises the treasury by exactly its amount, and the
@@ -1596,18 +1571,12 @@ mod tests {
         ];
 
         let epoch_snapshot = test_epoch_snapshot();
-        let generator = TestGenerator::new(&config, &epoch_snapshot)
+        let mut generator = TestGenerator::new(&config, &epoch_snapshot)
             .commitments(&commitments)
             .build()
             .expect("Should create generator");
 
-        // Compare actual with expected
-        generator
-            .zip_eq(expected_shadow_txs)
-            .for_each(|(actual, expected)| {
-                let actual = actual.expect("Should be Ok");
-                assert_eq!(actual, expected);
-            });
+        assert_shadows(&mut generator, expected_shadow_txs);
     }
 
     #[test]
@@ -1650,14 +1619,7 @@ mod tests {
             .build()
             .expect("Should create generator");
 
-        // Compare actual with expected
-        generator
-            .by_ref()
-            .zip_eq(expected_shadow_txs)
-            .for_each(|(actual, expected)| {
-                let actual = actual.expect("Should be Ok");
-                assert_eq!(actual, expected);
-            });
+        assert_shadows(&mut generator, expected_shadow_txs);
 
         // Verify treasury increased by the expected amount
         let expected_treasury = initial_treasury + term_charges.term_fee_treasury;
@@ -1878,48 +1840,19 @@ mod tests {
         let proof_signer3 = IrysSigner::random_signer(&config);
 
         // Create 4 proofs - signer2 has 2 proofs to test aggregation
-        let mut signed_proofs = vec![
+        let mut signed_proofs = [
+            (&proof_signer1, 0, 2, 14_u8),
+            (&proof_signer2, 0, 1, 15_u8),
+            (&proof_signer3, 0, 2, 16_u8),
+            (&proof_signer2, 1, 2, 17_u8),
+        ]
+        .map(|(signer, start, end, seed)| {
             (
-                create_test_ingress_proof(
-                    &proof_signer1,
-                    &publish_tx,
-                    0,
-                    2,
-                    H256::from([14_u8; 32]),
-                ),
-                proof_signer1.address(),
-            ),
-            (
-                create_test_ingress_proof(
-                    &proof_signer2,
-                    &publish_tx,
-                    0,
-                    1,
-                    H256::from([15_u8; 32]),
-                ),
-                proof_signer2.address(),
-            ),
-            (
-                create_test_ingress_proof(
-                    &proof_signer3,
-                    &publish_tx,
-                    0,
-                    2,
-                    H256::from([16_u8; 32]),
-                ),
-                proof_signer3.address(),
-            ),
-            (
-                create_test_ingress_proof(
-                    &proof_signer2,
-                    &publish_tx,
-                    1,
-                    2,
-                    H256::from([17_u8; 32]),
-                ),
-                proof_signer2.address(),
-            ),
-        ];
+                create_test_ingress_proof(signer, &publish_tx, start, end, H256::from([seed; 32])),
+                signer.address(),
+            )
+        })
+        .to_vec();
         signed_proofs.sort_by_key(|(proof, signer)| (proof.chunk_start, *signer));
         let (proofs, proof_signers): (Vec<_>, Vec<_>) = signed_proofs.into_iter().unzip();
         check_group_order(
@@ -2018,7 +1951,7 @@ mod tests {
         signer_rewards.sort_by_key(|(address, _)| *address);
 
         // Create expected shadow transactions directly
-        let expected_shadow_txs: Vec<ShadowMetadata> = vec![
+        let mut expected_shadow_txs: Vec<ShadowMetadata> = vec![
             block_reward(U256::from(5000)),
             // Storage fee for the publish transaction (treasury amount + perm_fee)
             ShadowMetadata {
@@ -2035,56 +1968,32 @@ mod tests {
                     .try_into()
                     .expect("Block producer reward should fit in u128"),
             },
-            // Ingress proof rewards (aggregated by reward_address, sorted by address)
-            ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::IngressProofReward(BalanceIncrement {
-                        amount: signer_rewards[0].1.into(),
-                        target: signer_rewards[0].0.into(),
-                        irys_ref: H256::from(publish_tx.id.0).into(),
-                    }),
-                    H256::zero().into(),
-                ),
-                transaction_fee: 0,
-            },
-            ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::IngressProofReward(BalanceIncrement {
-                        amount: signer_rewards[1].1.into(),
-                        target: signer_rewards[1].0.into(),
-                        irys_ref: H256::from(publish_tx.id.0).into(),
-                    }),
-                    H256::zero().into(),
-                ),
-                transaction_fee: 0,
-            },
-            ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::IngressProofReward(BalanceIncrement {
-                        amount: signer_rewards[2].1.into(),
-                        target: signer_rewards[2].0.into(),
-                        irys_ref: H256::from(publish_tx.id.0).into(),
-                    }),
-                    H256::zero().into(),
-                ),
-                transaction_fee: 0,
-            },
         ];
+        // Ingress proof rewards (aggregated by reward_address, sorted by address)
+        expected_shadow_txs.extend(
+            signer_rewards
+                .into_iter()
+                .map(|(addr, amt)| ShadowMetadata {
+                    shadow_tx: ShadowTransaction::new_v1(
+                        TransactionPacket::IngressProofReward(BalanceIncrement {
+                            amount: amt.into(),
+                            target: addr.into(),
+                            irys_ref: H256::from(publish_tx.id.0).into(),
+                        }),
+                        H256::zero().into(),
+                    ),
+                    transaction_fee: 0,
+                }),
+        );
 
-        let generator = TestGenerator::new(&config, &epoch_snapshot)
+        let mut generator = TestGenerator::new(&config, &epoch_snapshot)
             .submit_txs(&submit_txs)
             .publish(&publish_ledger)
             .treasury(initial_treasury)
             .build()
             .expect("Should create generator");
 
-        // Compare actual with expected
-        generator
-            .zip_eq(expected_shadow_txs)
-            .for_each(|(actual, expected)| {
-                let actual = actual.expect("Should be Ok");
-                assert_eq!(actual, expected);
-            });
+        assert_shadows(&mut generator, expected_shadow_txs);
     }
 
     #[test]
@@ -2142,14 +2051,7 @@ mod tests {
             .build()
             .expect("Should create generator");
 
-        // Compare actual with expected
-        generator
-            .by_ref()
-            .zip_eq(expected_shadow_txs)
-            .for_each(|(actual, expected)| {
-                let actual = actual.expect("Should be Ok");
-                assert_eq!(actual, expected);
-            });
+        assert_shadows(&mut generator, expected_shadow_txs);
 
         // Treasury should decrease by total miner rewards
         let expected_treasury = initial_treasury - total_miner_rewards;
@@ -2212,42 +2114,11 @@ mod tests {
             .build()
             .expect("Should create generator");
 
-        // Compare actual with expected
-        generator
-            .by_ref()
-            .zip_eq(expected_shadow_txs)
-            .for_each(|(actual, expected)| {
-                let actual = actual.expect("Should be Ok");
-                assert_eq!(actual, expected);
-            });
+        assert_shadows(&mut generator, expected_shadow_txs);
 
         // Treasury should decrease by total refunds
         let expected_treasury = initial_treasury - total_refunds;
         assert_eq!(generator.treasury_balance(), expected_treasury);
-    }
-
-    #[test]
-    fn test_empty_expired_ledger_fees() {
-        let config = ConsensusConfig::testing();
-        let initial_treasury = U256::from(10_000_000);
-        let epoch_snapshot = test_epoch_snapshot();
-        let mut generator = TestGenerator::new(&config, &epoch_snapshot)
-            .treasury(initial_treasury)
-            .build()
-            .expect("Should create generator");
-        let expected_shadow_txs = vec![block_reward(U256::from(5000))];
-
-        // Compare actual with expected
-        generator
-            .by_ref()
-            .zip_eq(expected_shadow_txs)
-            .for_each(|(actual, expected)| {
-                let actual = actual.expect("Should be Ok");
-                assert_eq!(actual, expected);
-            });
-
-        // Treasury should remain unchanged (no expired fees to pay)
-        assert_eq!(generator.treasury_balance(), initial_treasury);
     }
 
     /// DoS-vector regression: when a prior snapshot-derived expired-ledger
@@ -2361,26 +2232,21 @@ mod tests {
 
     #[test]
     fn range_proofs_are_paid_by_credited_bytes() {
-        let mut config = ConsensusConfig::testing();
+        let mut config = config_for_rewards(1);
         config.chunk_size = 16;
-        config.hardforks.frontier.number_of_ingress_proofs_total = 1;
-        let block_timestamp_secs = UnixTimestamp::from_secs(0);
         let term_fee = U256::from(100_000_u64);
-        let perm_fee = U256::from(10_000_000_u64);
-        let mut publish_tx = create_data_tx_header(
-            &IrysSigner::random_signer(&config),
-            term_fee,
-            Some(perm_fee),
-        );
+        let mut publish_tx = priced_tx(&config, term_fee);
         publish_tx.id = H256::from([1_u8; 32]);
         publish_tx.data_size = 24;
         assert_ne!(publish_tx.id, H256::zero());
 
         let first_signer = IrysSigner::random_signer(&config);
         let second_signer = IrysSigner::random_signer(&config);
-        let publish_ledger = PublishLedgerWithTxs {
-            txs: vec![publish_tx.clone()],
-            proofs: Some(IngressProofsList::from_full_proofs(&[vec![
+        let rewards = accumulate_groups(
+            &config,
+            &test_epoch_snapshot(),
+            vec![publish_tx.clone()],
+            &[vec![
                 create_test_ingress_proof(
                     &first_signer,
                     &publish_tx,
@@ -2395,22 +2261,11 @@ mod tests {
                     2,
                     H256::from([42_u8; 32]),
                 ),
-            ]])),
-            submit_start_offsets: vec![0],
-            recovered_signers: Vec::new(),
-        };
-
-        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
-            &publish_ledger,
-            &config,
-            block_timestamp_secs,
-            &test_epoch_snapshot(),
-            &publish_ledger.recovered_signers,
+            ]],
+            vec![0],
         )
         .expect("range proofs form one complete copy");
-        let pool = config
-            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
-            .expect("reward pool");
+        let pool = reward_pool(&config, term_fee);
         let second_reward = pool * U256::from(8) / U256::from(24);
         assert_eq!(
             rewards
@@ -2443,13 +2298,8 @@ mod tests {
             .number_of_ingress_proofs_from_assignees = 1;
         let snapshot_config = irys_types::Config::new_with_random_peer_id(node_config);
         let config = snapshot_config.consensus.clone();
-        let block_timestamp_secs = UnixTimestamp::from_secs(0);
         let term_fee = U256::from(100_000_u64);
-        let mut first_tx = create_data_tx_header(
-            &IrysSigner::random_signer(&config),
-            term_fee,
-            Some(U256::from(10_000_000_u64)),
-        );
+        let mut first_tx = priced_tx(&config, term_fee);
         first_tx.id = H256::repeat_byte(71);
         first_tx.data_size = 64;
         let mut second_tx = first_tx.clone();
@@ -2503,7 +2353,7 @@ mod tests {
         let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
             &publish_ledger,
             &config,
-            block_timestamp_secs,
+            UnixTimestamp::from_secs(0),
             &epoch_snapshot,
             &publish_ledger.recovered_signers,
         )
@@ -2519,9 +2369,7 @@ mod tests {
             U256::from_be_bytes(first_tx.id.0) ^ U256::from_be_bytes(second_tx.id.0)
         );
         assert_eq!(second.1.0, U256::from_be_bytes(second_tx.id.0));
-        let pool = config
-            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
-            .expect("reward pool");
+        let pool = reward_pool(&config, term_fee);
         assert_eq!(
             first.0.into_inner() + second.0.into_inner(),
             pool * U256::from(2)
@@ -2542,7 +2390,7 @@ mod tests {
         let from_artifact = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
             &invalid_signatures,
             &config,
-            block_timestamp_secs,
+            UnixTimestamp::from_secs(0),
             &epoch_snapshot,
             &invalid_signatures.recovered_signers,
         )
@@ -2984,23 +2832,12 @@ mod tests {
     /// so a missing copy must remain an ordinary consensus error.
     #[test]
     fn publish_ingress_short_proof_list_is_structural_not_panic() {
-        let mut config = ConsensusConfig::testing();
         // N = 3, but the block will carry only 1 proof for its 1 tx.
-        config.hardforks.frontier.number_of_ingress_proofs_total = 3;
-
-        let term_fee = U256::from(100_000_u64);
-        // Ample perm_fee so `PublishFeeCharges::new` succeeds and execution
-        // reaches the ingress-proof slice (the panic site pre-fix).
-        let perm_fee = U256::from(10_000_000_u64);
-
-        let tx_signer = IrysSigner::random_signer(&config);
-        let publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
-
+        let config = config_for_rewards(3);
+        let publish_tx = priced_tx(&config, U256::from(100_000_u64));
         let proof_signer = IrysSigner::random_signer(&config);
         let proof =
             create_test_ingress_proof(&proof_signer, &publish_tx, 0, 1, H256::from([22_u8; 32]));
-
-        // One tx, one proof — needs 3, has 1.
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
             proofs: Some(IngressProofsList::from_full_proofs(&[vec![proof]])),
@@ -3013,12 +2850,11 @@ mod tests {
 
         // `accumulate_ingress_rewards_for_init` runs inside `new`, so coverage
         // validation must return a clean error here.
-        let result = TestGenerator::new(&config, &epoch_snapshot)
+        let err = match TestGenerator::new(&config, &epoch_snapshot)
             .publish(&publish_ledger)
             .treasury(U256::from(100_000_000_u64))
-            .build();
-
-        let err = match result {
+            .build()
+        {
             Ok(_) => panic!("a short ingress-proof list must be a Structural rejection, not Ok"),
             Err(e) => e,
         };
@@ -3040,14 +2876,9 @@ mod tests {
     /// and that proof gets the whole reward pool.
     #[test]
     fn publish_ingress_slice_uses_the_stake_clamped_total() {
-        let mut config = ConsensusConfig::testing();
-        config.hardforks.frontier.number_of_ingress_proofs_total = 3;
-        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let config = config_for_rewards(3);
         let term_fee = U256::from(100_000_u64);
-        let perm_fee = U256::from(10_000_000_u64);
-
-        let tx_signer = IrysSigner::random_signer(&config);
-        let publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
+        let publish_tx = priced_tx(&config, term_fee);
         let proof_signer = IrysSigner::random_signer(&config);
         let proof =
             create_test_ingress_proof(&proof_signer, &publish_tx, 0, 1, H256::from([32_u8; 32]));
@@ -3067,9 +2898,7 @@ mod tests {
             .treasury(U256::from(100_000_000_u64))
             .build()
             .expect("one proof is the full clamped list");
-        let pool = config
-            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
-            .expect("pool");
+        let pool = reward_pool(&config, term_fee);
         let rewarded: Vec<_> = generator
             .filter_map(Result::ok)
             .filter_map(|meta| match meta.shadow_tx {

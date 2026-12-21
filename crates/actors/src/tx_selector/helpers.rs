@@ -1048,10 +1048,9 @@ mod tests {
         let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
 
         assert_eq!(tx_indices, vec![1]);
+        assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
         if let Some(expected_proofs) = expected_proofs {
             assert_eq!(selected, expected_proofs);
-        } else {
-            assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
         }
     }
 

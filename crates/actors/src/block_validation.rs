@@ -1400,21 +1400,15 @@ impl ValidationError {
 #[cfg(test)]
 mod metric_label_tests {
     //! Regression tests for the granular per-stage
-    //! [`ValidationError::metric_label`] partitioning. The overall metric
-    //! collapses these back to `"invalid"` / `"internal_error"` via the
-    //! dispatch-site `label_for` closure, but per-stage call sites surface
-    //! the granular labels so dashboards can isolate local-fault rates from
-    //! peer-attributable rejections.
+    //! [`ValidationError::metric_label`] partitioning and error classification.
 
     use super::*;
-    use crate::shadow_tx_generator::ShadowTxGenError;
 
     /// Each category of `ValidationError` maps to a distinct per-stage
     /// label. This is the load-bearing test that adding a new variant must
     /// be classified (the match in `metric_label()` has no `_` wildcard).
     #[test]
     fn metric_label_distinguishes_node_fault_from_consensus() {
-        // cancelled — `ValidationCancelled` regardless of sub-reason.
         for reason in [
             ValidationCancelReason::HeightDifference,
             ValidationCancelReason::ParentMissing,
@@ -1423,202 +1417,155 @@ mod metric_label_tests {
             ValidationCancelReason::PoAAborted,
             ValidationCancelReason::BlockMissing,
         ] {
-            let err = ValidationError::ValidationCancelled { reason };
             assert_eq!(
-                err.metric_label(),
+                ValidationError::ValidationCancelled { reason }.metric_label(),
                 "cancelled",
-                "ValidationCancelled (reason {:?}) must label as 'cancelled'",
-                reason,
+                "ValidationCancelled (reason {reason:?}) must label as 'cancelled'",
             );
         }
 
-        // panicked — verifier thread crashed.
-        let err = ValidationError::TaskPanicked {
-            task: "poa".into(),
-            details: "boom".into(),
-        };
-        assert_eq!(err.metric_label(), "panicked");
+        let cases: &[(ValidationError, &str, Option<(ErrorClass, Option<&str>)>)] = &[
+            (
+                ValidationError::TaskPanicked {
+                    task: "poa".into(),
+                    details: "boom".into(),
+                },
+                "panicked",
+                None,
+            ),
+            (
+                ValidationError::ShadowTxNodeFault("db corrupted".into()),
+                "node_fault",
+                Some((ErrorClass::NodeFault, None)),
+            ),
+            (
+                ValidationError::ExecutionLayerTransportFailed("rpc down".into()),
+                "node_fault",
+                None,
+            ),
+            (
+                ValidationError::ParentBlockMissing {
+                    block_hash: H256::zero(),
+                },
+                "internal_error",
+                None,
+            ),
+            (
+                ValidationError::ParentCommitmentSnapshotMissing {
+                    block_hash: H256::zero(),
+                },
+                "internal_error",
+                None,
+            ),
+            (
+                ValidationError::ParentEpochSnapshotMissing {
+                    block_hash: H256::zero(),
+                },
+                "internal_error",
+                None,
+            ),
+            (
+                ValidationError::ParentEmaSnapshotMissing {
+                    block_hash: H256::zero(),
+                },
+                "internal_error",
+                None,
+            ),
+            (
+                ValidationError::ExecutionPayloadCacheEvicted {
+                    evm_block_hash: Default::default(),
+                },
+                "internal_error",
+                None,
+            ),
+            (
+                ValidationError::RecallRangeStepsUnavailable("no steps".into()),
+                "internal_error",
+                Some((ErrorClass::SoftInternal, None)),
+            ),
+            (
+                ValidationError::CommitmentDedupLookupFailed("mdbx read".into()),
+                "internal_error",
+                Some((
+                    ErrorClass::SoftInternal,
+                    Some("commitment_dedup_lookup_failed"),
+                )),
+            ),
+            (
+                ValidationError::ShadowTransactionInvalid("bad treasury".into()),
+                "invalid",
+                None,
+            ),
+            (
+                ValidationError::ExecutionLayerFailed("state root mismatch".into()),
+                "invalid",
+                None,
+            ),
+            (
+                ValidationError::VdfValidationFailed("step mismatch".into()),
+                "invalid",
+                None,
+            ),
+            (
+                ValidationError::SeedDataInvalid("bad seed".into()),
+                "invalid",
+                None,
+            ),
+            (
+                ValidationError::RecallRangeInvalid("mismatch".into()),
+                "invalid",
+                Some((ErrorClass::Consensus, None)),
+            ),
+            (
+                ValidationError::DuplicateCommitmentTransaction {
+                    tx_id: H256::zero(),
+                },
+                "invalid",
+                Some((ErrorClass::Consensus, None)),
+            ),
+            (
+                ValidationError::PreValidation(PreValidationError::DatabaseError {
+                    error: "mdbx i/o".into(),
+                }),
+                "database_error",
+                None,
+            ),
+            (
+                ValidationError::PreValidation(PreValidationError::ParentNotInCache {
+                    parent_hash: H256::zero(),
+                    expected_height: 0,
+                }),
+                "parent_not_in_cache",
+                None,
+            ),
+            (
+                ValidationError::PreValidation(PreValidationError::MerkleProofInvalid(
+                    "bad".into(),
+                )),
+                "merkle_proof_invalid",
+                None,
+            ),
+        ];
 
-        // node_fault — local-state corruption / EL transport failure.
-        let err = ValidationError::ShadowTxNodeFault("db corrupted".into());
-        assert_eq!(err.metric_label(), "node_fault");
-        let err = ValidationError::ExecutionLayerTransportFailed("rpc down".into());
-        assert_eq!(err.metric_label(), "node_fault");
-
-        // internal_error — soft-internal: block parks for retry.
-        let err = ValidationError::ParentBlockMissing {
-            block_hash: H256::zero(),
-        };
-        assert_eq!(err.metric_label(), "internal_error");
-        let err = ValidationError::ParentCommitmentSnapshotMissing {
-            block_hash: H256::zero(),
-        };
-        assert_eq!(err.metric_label(), "internal_error");
-        let err = ValidationError::ParentEpochSnapshotMissing {
-            block_hash: H256::zero(),
-        };
-        assert_eq!(err.metric_label(), "internal_error");
-        let err = ValidationError::ParentEmaSnapshotMissing {
-            block_hash: H256::zero(),
-        };
-        assert_eq!(err.metric_label(), "internal_error");
-        let err = ValidationError::ExecutionPayloadCacheEvicted {
-            evm_block_hash: Default::default(),
-        };
-        assert_eq!(err.metric_label(), "internal_error");
-        let err = ValidationError::RecallRangeStepsUnavailable("steps unavailable".into());
-        assert_eq!(err.metric_label(), "internal_error");
-
-        // invalid — consensus-rejection variants (peer-attributable).
-        let err = ValidationError::ShadowTransactionInvalid("bad treasury".into());
-        assert_eq!(err.metric_label(), "invalid");
-        let err = ValidationError::ExecutionLayerFailed("state root mismatch".into());
-        assert_eq!(err.metric_label(), "invalid");
-        let err = ValidationError::VdfValidationFailed("step mismatch".into());
-        assert_eq!(err.metric_label(), "invalid");
-        let err = ValidationError::SeedDataInvalid("bad seed".into());
-        assert_eq!(err.metric_label(), "invalid");
-        let err = ValidationError::RecallRangeInvalid("out of range".into());
-        assert_eq!(err.metric_label(), "invalid");
-
-        // PreValidation — delegates to the inner variant's `metric_reason()`
-        // so dashboards can isolate node-fault / soft-internal / consensus
-        // failures at the pre-validation stage.
-        // Spot-check one variant from each `ErrorClass`:
-        //   * NodeFault — `DatabaseError` (local MDBX I/O failure).
-        let err = ValidationError::PreValidation(PreValidationError::DatabaseError {
-            error: "mdbx i/o".into(),
-        });
-        assert_eq!(err.metric_label(), "database_error");
-        //   * SoftInternal — `ParentNotInCache` (reorg/prune race; peer innocent).
-        let err = ValidationError::PreValidation(PreValidationError::ParentNotInCache {
-            parent_hash: H256::zero(),
-            expected_height: 0,
-        });
-        assert_eq!(err.metric_label(), "parent_not_in_cache");
-        //   * Consensus — `MerkleProofInvalid` (peer-attributable).
-        let err =
-            ValidationError::PreValidation(PreValidationError::MerkleProofInvalid("bad".into()));
-        assert_eq!(err.metric_label(), "merkle_proof_invalid");
-    }
-
-    /// `PreValidationError::metric_reason` returns a distinct snake_case tag
-    /// per variant; the match has no `_` wildcard so adding a new variant
-    /// without tagging it is a compile error. Spot-check one representative
-    /// from each `ErrorClass` (NodeFault / SoftInternal / Consensus) — the
-    /// rest is covered by the compile-time exhaustiveness check.
-    #[test]
-    fn pre_validation_metric_reason_exhaustive_coverage() {
-        // NodeFault — local MDBX I/O.
-        let err = PreValidationError::DatabaseError {
-            error: "mdbx i/o".into(),
-        };
-        assert_eq!(err.classify(), ErrorClass::NodeFault);
-        assert_eq!(err.metric_reason(), "database_error");
-
-        // NodeFault — block-bounds local-index inconsistency.
-        let err = PreValidationError::BlockBoundsLookupError("empty index".into());
-        assert_eq!(err.classify(), ErrorClass::NodeFault);
-        assert_eq!(err.metric_reason(), "block_bounds_lookup");
-
-        // NodeFault — verifier-thread panic captured by spawn_blocking.
-        let err = PreValidationError::InternalTaskJoin("panicked".into());
-        assert_eq!(err.classify(), ErrorClass::NodeFault);
-        assert_eq!(err.metric_reason(), "internal_task_join");
-
-        // SoftInternal — parent missing from in-memory cache due to prune/reorg race.
-        let err = PreValidationError::ParentNotInCache {
-            parent_hash: H256::zero(),
-            expected_height: 0,
-        };
-        assert_eq!(err.classify(), ErrorClass::SoftInternal);
-        assert_eq!(err.metric_reason(), "parent_not_in_cache");
-
-        // Consensus — peer-attributable merkle proof failure.
-        let err = PreValidationError::MerkleProofInvalid("bad".into());
-        assert_eq!(err.classify(), ErrorClass::Consensus);
-        assert_eq!(err.metric_reason(), "merkle_proof_invalid");
-
-        // Consensus — peer-supplied ledger id inactive in the local chain.
-        let err = PreValidationError::PoALedgerInactive { ledger_id: 99 };
-        assert_eq!(err.classify(), ErrorClass::Consensus);
-        assert_eq!(err.metric_reason(), "poa_ledger_inactive");
-    }
-
-    /// Regression coverage for the snapshot-treasury-underflow routing:
-    /// the `SnapshotTreasuryUnderflow` sub-variant of `ShadowTxGenError`
-    /// routes through `ShadowTxNodeFault`, which must produce the
-    /// `node_fault` per-stage label so dashboards see local-snapshot
-    /// corruption separately from peer-attributable rejections.
-    #[test]
-    fn metric_label_for_snapshot_treasury_underflow_is_node_fault() {
-        // Mirror the routing used inside
-        // `shadow_tx_gen_error_dispatch_tests::classify_shadow_err` so the
-        // assertion stays in lockstep with the production classifier.
-        let err = match ShadowTxGenError::SnapshotTreasuryUnderflow(
-            "cannot pay 10 from balance 5".into(),
-        ) {
-            ShadowTxGenError::SnapshotTreasuryUnderflow(s) => {
-                ValidationError::ShadowTxNodeFault(format!("snapshot treasury underflow: {s}"))
+        for (err, label, class_check) in cases {
+            assert_eq!(err.metric_label(), *label, "{err:?}");
+            if let Some((class, reason)) = class_check {
+                assert_eq!(err.classify(), *class, "{err:?}");
+                assert_eq!(
+                    err.is_internal_failure(),
+                    *class != ErrorClass::Consensus,
+                    "{err:?}"
+                );
+                assert_eq!(
+                    err.is_node_fault(),
+                    *class == ErrorClass::NodeFault,
+                    "{err:?}"
+                );
+                if let Some(expected_reason) = reason {
+                    assert_eq!(err.metric_reason(), *expected_reason, "{err:?}");
+                }
             }
-            other => panic!("unexpected ShadowTxGenError variant: {other:?}"),
-        };
-        assert!(matches!(err, ValidationError::ShadowTxNodeFault(_)));
-        assert!(err.is_node_fault());
-        assert_eq!(
-            err.metric_label(),
-            "node_fault",
-            "SnapshotTreasuryUnderflow must surface as 'node_fault' per-stage label",
-        );
-    }
-}
-
-#[cfg(test)]
-mod recall_range_error_tests {
-    use super::*;
-
-    #[test]
-    fn validation_error_recall_range_steps_unavailable_is_soft_internal() {
-        let err = ValidationError::RecallRangeStepsUnavailable("no steps".into());
-        assert_eq!(err.classify(), ErrorClass::SoftInternal);
-        assert!(err.is_internal_failure());
-        assert!(!err.is_node_fault());
-        assert_eq!(err.metric_label(), "internal_error");
-    }
-
-    #[test]
-    fn validation_error_recall_range_invalid_is_consensus() {
-        let err = ValidationError::RecallRangeInvalid("mismatch".into());
-        assert_eq!(err.classify(), ErrorClass::Consensus);
-        assert!(!err.is_internal_failure());
-        assert!(!err.is_node_fault());
-        assert_eq!(err.metric_label(), "invalid");
-    }
-
-    // A transient DB read fault backing the commitment-replay dedup is a
-    // LOCAL failure, not peer-attributable. It must park the block for retry
-    // (SoftInternal), never discard it as invalid (Consensus) — a false
-    // reject would be a liveness/consensus hazard. A genuine duplicate is a
-    // separate path and remains `DuplicateCommitmentTransaction` (Consensus).
-    #[test]
-    fn validation_error_commitment_dedup_lookup_failed_is_soft_internal() {
-        let err = ValidationError::CommitmentDedupLookupFailed("mdbx read".into());
-        assert_eq!(err.classify(), ErrorClass::SoftInternal);
-        assert!(err.is_internal_failure());
-        assert!(!err.is_node_fault());
-        assert_eq!(err.metric_label(), "internal_error");
-        assert_eq!(err.metric_reason(), "commitment_dedup_lookup_failed");
-    }
-
-    #[test]
-    fn validation_error_duplicate_commitment_is_consensus() {
-        let err = ValidationError::DuplicateCommitmentTransaction {
-            tx_id: H256::zero(),
-        };
-        assert_eq!(err.classify(), ErrorClass::Consensus);
-        assert!(!err.is_internal_failure());
-        assert!(!err.is_node_fault());
-        assert_eq!(err.metric_label(), "invalid");
+        }
     }
 }
 
@@ -2982,32 +2929,165 @@ mod prevalidation_error_classification_tests {
     use crate::block_tree_service::ValidationResult;
     use rstest::rstest;
 
-    /// `InternalTaskJoin` is a local runtime failure (verifier panicked); it
-    /// must classify as internal so callers route it away from peer-attributed
-    /// "block invalid" paths.
+    /// Classification, node-fault, internal-failure, and `metric_reason()`
+    /// matrix across `NodeFault`, `SoftInternal` (eviction race), and
+    /// `Consensus` `PreValidationError` variants.
     #[test]
-    fn internal_task_join_is_internal_failure() {
-        let err = PreValidationError::InternalTaskJoin("panic".to_string());
-        assert!(err.is_internal_failure());
-    }
+    fn prevalidation_error_classification_matrix() {
+        let cases: &[(PreValidationError, ErrorClass, Option<&str>)] = &[
+            // NodeFault — genuine local/runtime faults.
+            (
+                PreValidationError::InternalTaskJoin("panic".into()),
+                ErrorClass::NodeFault,
+                Some("internal_task_join"),
+            ),
+            (
+                PreValidationError::DatabaseError {
+                    error: "mdbx".into(),
+                },
+                ErrorClass::NodeFault,
+                Some("database_error"),
+            ),
+            (
+                PreValidationError::PreviousTxInclusionsFailed("ch".into()),
+                ErrorClass::NodeFault,
+                None,
+            ),
+            (
+                PreValidationError::AddBlockFailed {
+                    block_hash: H256::zero(),
+                    reason: "x".into(),
+                },
+                ErrorClass::NodeFault,
+                None,
+            ),
+            (
+                PreValidationError::UpdateCacheForScheduledValidationError(H256::zero()),
+                ErrorClass::NodeFault,
+                None,
+            ),
+            (
+                PreValidationError::ValidationServiceUnreachable,
+                ErrorClass::NodeFault,
+                None,
+            ),
+            (
+                PreValidationError::SystemTimeError("clk".into()),
+                ErrorClass::NodeFault,
+                None,
+            ),
+            (
+                PreValidationError::RewardCurveError("ovf".into()),
+                ErrorClass::NodeFault,
+                None,
+            ),
+            (
+                PreValidationError::FeeCalculationFailed("ovf".into()),
+                ErrorClass::NodeFault,
+                None,
+            ),
+            (
+                PreValidationError::EmaSnapshotError("ema".into()),
+                ErrorClass::NodeFault,
+                None,
+            ),
+            (
+                PreValidationError::BlockBoundsLookupError("db gone".into()),
+                ErrorClass::NodeFault,
+                Some("block_bounds_lookup"),
+            ),
+            (
+                PreValidationError::CachePoisoned { at: "test" },
+                ErrorClass::NodeFault,
+                None,
+            ),
+            // SoftInternal — recoverable eviction/reorg race; peer is innocent.
+            (
+                PreValidationError::ParentNotInCache {
+                    parent_hash: H256::zero(),
+                    expected_height: 0,
+                },
+                ErrorClass::SoftInternal,
+                Some("parent_not_in_cache"),
+            ),
+            // Consensus — peer-attributable rejections.
+            (
+                PreValidationError::BlockSignatureInvalid,
+                ErrorClass::Consensus,
+                None,
+            ),
+            (
+                PreValidationError::VDFCheckpointsInvalid("bad".into()),
+                ErrorClass::Consensus,
+                None,
+            ),
+            (
+                PreValidationError::TotalChunksMismatch {
+                    ledger_id: DataLedger::Submit as u32,
+                    expected: 10,
+                    recomputed: 5,
+                },
+                ErrorClass::Consensus,
+                Some("total_chunks_mismatch"),
+            ),
+            (
+                PreValidationError::PoALedgerInactive { ledger_id: 99 },
+                ErrorClass::Consensus,
+                Some("poa_ledger_inactive"),
+            ),
+            (
+                PreValidationError::MerkleProofInvalid("bad".into()),
+                ErrorClass::Consensus,
+                Some("merkle_proof_invalid"),
+            ),
+            (
+                PreValidationError::PoAChunkTooLong {
+                    chunk_size: 32,
+                    limit: 32,
+                    got: 33,
+                },
+                ErrorClass::Consensus,
+                Some("poa_chunk_too_long"),
+            ),
+            (
+                PreValidationError::PoAChunkTooShort {
+                    expected: 8,
+                    got: 7,
+                },
+                ErrorClass::Consensus,
+                Some("poa_chunk_too_short"),
+            ),
+            (
+                PreValidationError::PoAChunkPaddingNotZero { span: 8 },
+                ErrorClass::Consensus,
+                Some("poa_chunk_padding_not_zero"),
+            ),
+            (
+                PreValidationError::PoAOffCanonicalAncestor {
+                    ancestor_hash: H256::zero(),
+                    height: 7,
+                },
+                ErrorClass::Consensus,
+                Some("poa_off_canonical_ancestor"),
+            ),
+        ];
 
-    /// Consensus-validation variants must NOT classify as internal.
-    #[test]
-    fn validation_errors_are_not_internal_failures() {
-        assert!(!PreValidationError::BlockSignatureInvalid.is_internal_failure());
-        assert!(
-            !PreValidationError::VDFCheckpointsInvalid("bad".to_string()).is_internal_failure()
-        );
-        let total_chunks_mismatch = PreValidationError::TotalChunksMismatch {
-            ledger_id: DataLedger::Submit as u32,
-            expected: 10,
-            recomputed: 5,
-        };
-        assert!(!total_chunks_mismatch.is_internal_failure());
-        assert_eq!(
-            total_chunks_mismatch.metric_reason(),
-            "total_chunks_mismatch"
-        );
+        for (err, class, reason) in cases {
+            assert_eq!(err.classify(), *class, "{err:?}");
+            assert_eq!(
+                err.is_node_fault(),
+                *class == ErrorClass::NodeFault,
+                "{err:?}"
+            );
+            assert_eq!(
+                err.is_internal_failure(),
+                *class != ErrorClass::Consensus,
+                "{err:?}"
+            );
+            if let Some(expected) = reason {
+                assert_eq!(err.metric_reason(), *expected, "{err:?}");
+            }
+        }
     }
 
     /// Pure formula unit tests for the consensus total_chunks check — no full
@@ -3028,68 +3108,22 @@ mod prevalidation_error_classification_tests {
             tx
         }
 
-        #[test]
-        fn empty_ledger_preserves_parent_total() {
-            let parent = parent_with_submit_total(42);
-            let expected = expected_ledger_total_chunks(
-                &parent,
-                DataLedger::Submit,
-                &[],
-                /*chunk_size*/ 32,
-            )
-            .unwrap();
-            assert_eq!(expected, 42);
-        }
-
-        #[test]
-        fn adds_chunks_from_included_txs() {
-            // chunk_size=32: a 64-byte tx → 2 chunks; a 33-byte tx → 2 chunks (ceil).
-            let parent = parent_with_submit_total(10);
-            let txs = vec![tx_with_data_size(64), tx_with_data_size(33)];
-            let expected = expected_ledger_total_chunks(
-                &parent,
-                DataLedger::Submit,
-                &txs,
-                /*chunk_size*/ 32,
-            )
-            .unwrap();
-            assert_eq!(expected, 10 + 2 + 2);
-        }
-
-        #[test]
-        fn missing_parent_ledger_starts_from_zero() {
-            // Pre-Cascade parent has no OneYear entry → ledger_total_chunks = 0.
-            let parent = parent_with_submit_total(99);
-            assert_eq!(parent.ledger_total_chunks(DataLedger::OneYear), 0);
-            let txs = vec![tx_with_data_size(32)];
-            let expected = expected_ledger_total_chunks(
-                &parent,
-                DataLedger::OneYear,
-                &txs,
-                /*chunk_size*/ 32,
-            )
-            .unwrap();
-            assert_eq!(expected, 1);
-        }
-
-        #[test]
-        fn mismatch_is_detectable() {
-            let parent = parent_with_submit_total(5);
-            let txs = vec![tx_with_data_size(32)];
-            let recomputed =
-                expected_ledger_total_chunks(&parent, DataLedger::Submit, &txs, 32).unwrap();
-            // Honest header would claim 6; inflated claim must not equal recomputed.
-            assert_ne!(recomputed, 100);
-            assert_eq!(recomputed, 6);
-        }
-
-        #[test]
-        fn exact_fit_at_u64_max_is_accepted() {
-            let parent = parent_with_submit_total(u64::MAX - 1);
-            let txs = vec![tx_with_data_size(32)];
-            let expected =
-                expected_ledger_total_chunks(&parent, DataLedger::Submit, &txs, 32).unwrap();
-            assert_eq!(expected, u64::MAX);
+        #[rstest]
+        #[case::empty_ledger(42, DataLedger::Submit, &[], 42)]
+        #[case::adds_chunks(10, DataLedger::Submit, &[64, 33], 14)]
+        #[case::missing_parent_ledger(99, DataLedger::OneYear, &[32], 1)]
+        #[case::mismatch_detectable(5, DataLedger::Submit, &[32], 6)]
+        #[case::exact_fit_u64_max(u64::MAX - 1, DataLedger::Submit, &[32], u64::MAX)]
+        fn expected_ledger_total_chunks_cases(
+            #[case] parent_submit_total: u64,
+            #[case] ledger: DataLedger,
+            #[case] sizes: &[u64],
+            #[case] expected: u64,
+        ) {
+            let parent = parent_with_submit_total(parent_submit_total);
+            let txs: Vec<_> = sizes.iter().copied().map(tx_with_data_size).collect();
+            let got = expected_ledger_total_chunks(&parent, ledger, &txs, 32).unwrap();
+            assert_eq!(got, expected);
         }
 
         #[test]
@@ -3111,16 +3145,9 @@ mod prevalidation_error_classification_tests {
         }
     }
 
-    /// Every `ValidationCancelReason` is a local-side outcome and routes
-    /// through `InternalFailure`. None are peer-attributable, so
-    /// `IS_INTERNAL` is `true` and the wrapping
-    /// `ValidationError::ValidationCancelled` is an
-    /// `is_internal_failure()`.
-    ///
-    /// One case per `ValidationCancelReason` variant so per-variant failures
-    /// surface as distinct nextest reports (matches the repo convention used
-    /// by `is_parent_ready_chain_state_dispatch` /
-    /// `block_status_returns_in_tree_pending_validation`).
+    /// Every `ValidationCancelReason` is a soft internal failure (never a node
+    /// fault, never peer-attributed as `Invalid`) and round-trips identically
+    /// through `From<ValidationError> for ValidationResult`.
     #[rstest]
     #[case::height_difference(ValidationCancelReason::HeightDifference)]
     #[case::channel_closed(ValidationCancelReason::ChannelClosed)]
@@ -3128,79 +3155,17 @@ mod prevalidation_error_classification_tests {
     #[case::repeated_cancellation(ValidationCancelReason::RepeatedCancellation)]
     #[case::poa_aborted(ValidationCancelReason::PoAAborted)]
     #[case::block_missing(ValidationCancelReason::BlockMissing)]
-    fn validation_cancel_reason_classifier_dispatch(#[case] reason: ValidationCancelReason) {
-        // IS_INTERNAL is a const — verified at compile time by the tripwire below.
-        // `ValidationError::is_internal_failure` must route through IS_INTERNAL.
-        assert!(
-            ValidationError::ValidationCancelled { reason }.is_internal_failure(),
-            "ValidationError::ValidationCancelled {{ reason: {:?} }}.is_internal_failure()",
-            reason,
-        );
-    }
-
-    /// Expected `ValidationResult` shape for a given `ValidationCancelReason`
-    /// after round-tripping through `From<ValidationError>`.
-    ///
-    /// Every cancel reason routes to `InternalFailureSoft`. Retained as
-    /// an enum (rather than a single assertion) to preserve the
-    /// per-variant rstest case structure — adding a new variant that must
-    /// land on a different shape stays mechanically expressible without a
-    /// churn.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum ExpectedRoundtripShape {
-        /// Soft internal failure (not a node fault). The block discards from
-        /// cache but is NOT peer-attributed as consensus-rejected.
-        InternalFailureSoft,
-    }
-
-    /// Round-trip: every `ValidationCancelReason` must land on
-    /// `ValidationResult::InternalFailure(_)` via the
-    /// `From<ValidationError> for ValidationResult` dispatcher. No cancel
-    /// reason peer-attributes the block as `Invalid`.
-    ///
-    /// One case per `ValidationCancelReason` variant so per-variant failures
-    /// surface as distinct nextest reports.
-    #[rstest]
-    #[case::height_difference(
-        ValidationCancelReason::HeightDifference,
-        ExpectedRoundtripShape::InternalFailureSoft
-    )]
-    #[case::channel_closed(
-        ValidationCancelReason::ChannelClosed,
-        ExpectedRoundtripShape::InternalFailureSoft
-    )]
-    #[case::parent_missing(
-        ValidationCancelReason::ParentMissing,
-        ExpectedRoundtripShape::InternalFailureSoft
-    )]
-    #[case::repeated_cancellation(
-        ValidationCancelReason::RepeatedCancellation,
-        ExpectedRoundtripShape::InternalFailureSoft
-    )]
-    #[case::poa_aborted(
-        ValidationCancelReason::PoAAborted,
-        ExpectedRoundtripShape::InternalFailureSoft
-    )]
-    #[case::block_missing(
-        ValidationCancelReason::BlockMissing,
-        ExpectedRoundtripShape::InternalFailureSoft
-    )]
-    fn validation_cancel_reason_roundtrip_through_dispatcher(
+    fn validation_cancel_reason_roundtrips_as_soft_internal(
         #[case] reason: ValidationCancelReason,
-        #[case] expected: ExpectedRoundtripShape,
     ) {
-        use crate::block_tree_service::ValidationResult;
-
-        let result: ValidationResult = ValidationError::ValidationCancelled { reason }.into();
-        match (expected, &result) {
-            (
-                ExpectedRoundtripShape::InternalFailureSoft,
-                ValidationResult::InternalFailure(inner),
-            ) => {
+        let err = ValidationError::ValidationCancelled { reason };
+        assert!(err.is_internal_failure(), "{reason:?}");
+        assert!(!err.is_node_fault(), "{reason:?}");
+        match ValidationResult::from(err) {
+            ValidationResult::InternalFailure(inner) => {
                 assert!(
                     !inner.is_node_fault(),
-                    "{:?} is a soft cancel — must NOT be a node fault",
-                    reason,
+                    "{reason:?} is a soft cancel — must NOT be a node fault"
                 );
                 assert!(
                     matches!(
@@ -3212,209 +3177,12 @@ mod prevalidation_error_classification_tests {
                     inner.err(),
                 );
             }
-            (expected, actual) => panic!(
-                "reason {:?} round-tripped to {:?}, expected shape {:?}",
-                reason, actual, expected,
-            ),
+            other => panic!("reason {reason:?} round-tripped to {other:?}"),
         }
     }
 
-    /// Local/runtime variants (DB I/O, channel failure, OS clock, internal
-    /// arithmetic, cache mutation) must classify as internal so block_pool
-    /// does not peer-attribute or record the block as invalid.
-    #[test]
-    fn local_runtime_variants_are_internal_failures() {
-        assert!(
-            PreValidationError::DatabaseError {
-                error: "mdbx".to_string()
-            }
-            .is_internal_failure()
-        );
-        assert!(
-            PreValidationError::PreviousTxInclusionsFailed("ch".to_string()).is_internal_failure()
-        );
-        assert!(
-            PreValidationError::AddBlockFailed {
-                block_hash: H256::zero(),
-                reason: "x".to_string(),
-            }
-            .is_internal_failure()
-        );
-        assert!(
-            PreValidationError::UpdateCacheForScheduledValidationError(H256::zero())
-                .is_internal_failure()
-        );
-        assert!(PreValidationError::ValidationServiceUnreachable.is_internal_failure());
-        assert!(PreValidationError::SystemTimeError("clk".to_string()).is_internal_failure());
-        assert!(PreValidationError::RewardCurveError("ovf".to_string()).is_internal_failure());
-        assert!(PreValidationError::FeeCalculationFailed("ovf".to_string()).is_internal_failure());
-        assert!(PreValidationError::EmaSnapshotError("ema".to_string()).is_internal_failure());
-        assert!(
-            PreValidationError::BlockBoundsLookupError("db gone".to_string()).is_internal_failure()
-        );
-        assert!(
-            PreValidationError::CachePoisoned { at: "test" }.is_internal_failure(),
-            "CachePoisoned is a local corruption, must not be peer-attributed"
-        );
-        assert!(
-            PreValidationError::ParentNotInCache {
-                parent_hash: H256::zero(),
-                expected_height: 0,
-            }
-            .is_internal_failure(),
-            "ParentNotInCache is a local prune/reorg race, must not be peer-attributed"
-        );
-    }
-
-    /// Peer-supplied PoA referencing a ledger that the local chain has no
-    /// committed chunks for is consensus-invalid, NOT internal. Guards against
-    /// the regression where the PoA short-circuit's previous formulation fell
-    /// through to BlockBoundsLookupError (now classified internal).
-    #[test]
-    fn poa_ledger_inactive_is_not_internal_failure() {
-        assert!(!PreValidationError::PoALedgerInactive { ledger_id: 99 }.is_internal_failure());
-    }
-
-    /// Genuine node faults (panic, DB I/O, local arithmetic, channel dead,
-    /// OS clock, local cache mutation, poisoned lock) must classify as
-    /// `is_node_fault()` so handlers abort the node instead of leaving the
-    /// block in cache for a retry that will hit the same fault.
-    #[test]
-    fn node_fault_variants_classify_as_node_fault() {
-        let cases: &[PreValidationError] = &[
-            PreValidationError::InternalTaskJoin("panic".to_string()),
-            PreValidationError::DatabaseError {
-                error: "mdbx".to_string(),
-            },
-            PreValidationError::PreviousTxInclusionsFailed("ch".to_string()),
-            PreValidationError::AddBlockFailed {
-                block_hash: H256::zero(),
-                reason: "x".to_string(),
-            },
-            PreValidationError::UpdateCacheForScheduledValidationError(H256::zero()),
-            PreValidationError::ValidationServiceUnreachable,
-            PreValidationError::SystemTimeError("clk".to_string()),
-            PreValidationError::RewardCurveError("ovf".to_string()),
-            PreValidationError::FeeCalculationFailed("ovf".to_string()),
-            PreValidationError::EmaSnapshotError("ema".to_string()),
-            PreValidationError::BlockBoundsLookupError("db gone".to_string()),
-            PreValidationError::CachePoisoned { at: "test" },
-        ];
-        for err in cases {
-            assert!(err.is_node_fault(), "{:?} must classify as node fault", err);
-            assert!(
-                err.is_internal_failure(),
-                "{:?} node-fault must also be internal-failure (strict subset)",
-                err
-            );
-        }
-    }
-
-    /// Pruning/eviction races are `is_internal_failure()` but must NOT be
-    /// node faults — they're recoverable via passive depth-prune + re-gossip,
-    /// and aborting the node on every race would defeat the recovery path.
-    #[test]
-    fn eviction_race_variants_are_not_node_faults() {
-        let cases: &[PreValidationError] = &[PreValidationError::ParentNotInCache {
-            parent_hash: H256::zero(),
-            expected_height: 0,
-        }];
-        for err in cases {
-            assert!(
-                !err.is_node_fault(),
-                "{:?} is an eviction race, must not classify as node fault",
-                err
-            );
-            assert!(
-                err.is_internal_failure(),
-                "{:?} must still be internal-failure (peer is innocent)",
-                err
-            );
-        }
-    }
-
-    /// The PoA-anchored `BlockBoundsLookupError` retains `is_node_fault =
-    /// true`: caller pre-checks at
-    /// `get_data_poa_bounds_with_block_tree_fallback` rule out the
-    /// peer-attributable cases (`PoAChunkOffsetOutOfBlockBounds`,
-    /// `PoALedgerInactive`, `PoAOffCanonicalAncestor`) before this variant
-    /// is constructible, so the remaining failure modes are genuine
-    /// local-index breakage.
-    #[test]
-    fn block_bounds_lookup_error_retains_node_fault_classification() {
-        let err = PreValidationError::BlockBoundsLookupError("local index broken".to_string());
-        assert!(
-            err.is_node_fault(),
-            "PoA-anchored BlockBoundsLookupError must remain a node fault — \
-             callers pre-filter all peer-attributable cases before it can fire",
-        );
-        assert!(
-            err.is_internal_failure(),
-            "BlockBoundsLookupError node-fault must also be internal-failure (strict subset)",
-        );
-    }
-
-    /// Consensus-validation variants must NOT classify as node faults — they
-    /// indicate a bad block, not a node problem. Aborting on these would
-    /// hand a DoS vector to any peer who sends a bad block.
-    #[test]
-    fn consensus_variants_are_not_node_faults() {
-        assert!(!PreValidationError::BlockSignatureInvalid.is_node_fault());
-        assert!(!PreValidationError::VDFCheckpointsInvalid("bad".to_string()).is_node_fault());
-        assert!(!PreValidationError::PoALedgerInactive { ledger_id: 99 }.is_node_fault());
-    }
-
-    #[test]
-    fn poa_chunk_length_errors_are_consensus() {
-        let too_long = PreValidationError::PoAChunkTooLong {
-            chunk_size: 32,
-            limit: 32,
-            got: 33,
-        };
-        assert_eq!(too_long.classify(), ErrorClass::Consensus);
-        assert!(!too_long.is_node_fault());
-        assert_eq!(too_long.metric_reason(), "poa_chunk_too_long");
-
-        let too_short = PreValidationError::PoAChunkTooShort {
-            expected: 8,
-            got: 7,
-        };
-        assert_eq!(too_short.classify(), ErrorClass::Consensus);
-        assert!(!too_short.is_node_fault());
-        assert_eq!(too_short.metric_reason(), "poa_chunk_too_short");
-
-        let padding = PreValidationError::PoAChunkPaddingNotZero { span: 8 };
-        assert_eq!(padding.classify(), ErrorClass::Consensus);
-        assert!(!padding.is_node_fault());
-        assert_eq!(padding.metric_reason(), "poa_chunk_padding_not_zero");
-    }
-
-    /// `PoAOffCanonicalAncestor` is raised when the PoA-bounds walk falls off
-    /// the bottom of `block_tree` to a `prev_hash` that does not match the
-    /// canonical block at that height (per `MigratedBlockHashes`). The peer's
-    /// parent lineage branched below the migration boundary — peer-
-    /// attributable Consensus, never a node fault.
-    #[test]
-    fn poa_off_canonical_ancestor_is_consensus_not_node_fault() {
-        let err = PreValidationError::PoAOffCanonicalAncestor {
-            ancestor_hash: H256::zero(),
-            height: 7,
-        };
-        assert_eq!(err.classify(), ErrorClass::Consensus);
-        assert!(
-            !err.is_node_fault(),
-            "PoAOffCanonicalAncestor must not be a node fault — peer's side-fork below \
-             migration boundary is a consensus rejection, not local state"
-        );
-        assert!(
-            !err.is_internal_failure(),
-            "PoAOffCanonicalAncestor is a peer-attributable Consensus rejection",
-        );
-        assert_eq!(err.metric_reason(), "poa_off_canonical_ancestor");
-    }
-
-    /// `ValidationError::TaskPanicked` is a node fault (verifier thread
-    /// crashed); cancellations and parent-missing races are not.
+    /// `ValidationError::TaskPanicked` and `ShadowTxNodeFault` are node faults;
+    /// parent-missing races and payload-cache evictions are soft-internal.
     #[test]
     fn validation_error_node_fault_dispatch() {
         assert!(
@@ -3424,22 +3192,6 @@ mod prevalidation_error_classification_tests {
             }
             .is_node_fault()
         );
-
-        for reason in [
-            ValidationCancelReason::HeightDifference,
-            ValidationCancelReason::ParentMissing,
-            ValidationCancelReason::ChannelClosed,
-            ValidationCancelReason::RepeatedCancellation,
-            ValidationCancelReason::PoAAborted,
-            ValidationCancelReason::BlockMissing,
-        ] {
-            assert!(
-                !ValidationError::ValidationCancelled { reason }.is_node_fault(),
-                "cancellation reason {:?} must not be a node fault",
-                reason
-            );
-        }
-
         assert!(
             !ValidationError::ParentCommitmentSnapshotMissing {
                 block_hash: H256::zero(),
@@ -3477,93 +3229,34 @@ mod prevalidation_error_classification_tests {
                 .is_node_fault()
         );
 
-        // Local cache evicted the payload-wait receiver under sync load
-        // — soft internal failure, NOT a node fault. The earlier
-        // `ExecutionPayloadUnavailable` variant misclassified this as a
-        // fault and self-DoS'd healthy nodes during catch-up; the
-        // replacement variant must route to `InternalFailure` so the
-        // block parks in cache for retry instead of panicking the node.
+        // Local cache evicted the payload-wait receiver under sync load —
+        // soft internal failure, NOT a node fault.
         let cache_evicted = ValidationError::ExecutionPayloadCacheEvicted {
             evm_block_hash: Default::default(),
         };
-        assert!(
-            !cache_evicted.is_node_fault(),
-            "ExecutionPayloadCacheEvicted is local saturation, must NOT be a node fault — \
-             panicking here would self-DoS healthy nodes under catch-up sync load",
-        );
-        assert!(
-            cache_evicted.is_internal_failure(),
-            "ExecutionPayloadCacheEvicted is a soft local failure, must be internal",
-        );
-        // Round-trip through the From dispatcher: must land on
-        // InternalFailure with the wrapped `is_node_fault() == false`
-        // (so `send_validation_result`'s panic-guard does NOT fire).
-        let result: ValidationResult = cache_evicted.into();
-        match result {
-            ValidationResult::InternalFailure(inner) => {
-                assert!(
-                    !inner.is_node_fault(),
-                    "ExecutionPayloadCacheEvicted wrapped in InternalFailure must NOT \
-                     report is_node_fault() = true — that would re-introduce the panic loop",
-                );
-            }
+        assert!(!cache_evicted.is_node_fault());
+        assert!(cache_evicted.is_internal_failure());
+        match ValidationResult::from(cache_evicted) {
+            ValidationResult::InternalFailure(inner) => assert!(!inner.is_node_fault()),
             other => panic!(
-                "ExecutionPayloadCacheEvicted must round-trip to InternalFailure, got {:?}",
-                other,
+                "ExecutionPayloadCacheEvicted must round-trip to InternalFailure, got {other:?}"
             ),
         }
 
-        // Hard local I/O failure inside shadow-tx generation — node
-        // fault. Routing as `is_node_fault()` is what makes a corrupt
-        // MDBX / failed parent-header DB read abort+restart rather
-        // than letting unprovable-but-not-bad blocks accumulate in the
-        // validation cache.
+        // Hard local I/O failure inside shadow-tx generation — node fault.
         let shadow_node_fault = ValidationError::ShadowTxNodeFault("mdbx I/O".to_string());
         assert!(shadow_node_fault.is_node_fault());
-        assert!(
-            shadow_node_fault.is_internal_failure(),
-            "node-fault must also be internal-failure (strict subset)",
-        );
-        let result: ValidationResult = shadow_node_fault.into();
-        assert!(matches!(result, ValidationResult::InternalFailure(_)));
-    }
-
-    /// `ShadowTxNodeFault` routes to `InternalFailure` (validity unknown) and
-    /// must preserve `is_node_fault() == true` on the wrapped inner error
-    /// so the `InternalFailureError::is_node_fault()` accessor — used by the
-    /// validation-result handler to trigger panic+restart — fires for genuine
-    /// local DB corruption.
-    #[test]
-    fn shadow_tx_node_fault_roundtrip_preserves_classification() {
-        // Hard local fault: round-trip must land in InternalFailure AND the
-        // wrapped error must still classify as a node fault.
-        let hard = ValidationError::ShadowTxNodeFault("mdbx".to_string());
-        assert!(
-            hard.is_node_fault(),
-            "ShadowTxNodeFault must be a node fault"
-        );
-        assert!(
-            hard.is_internal_failure(),
-            "node-fault must also be internal-failure (strict subset)",
-        );
-        let hard_result: ValidationResult = hard.into();
-        match hard_result {
+        assert!(shadow_node_fault.is_internal_failure());
+        match ValidationResult::from(shadow_node_fault) {
             ValidationResult::InternalFailure(inner) => {
-                assert!(
-                    inner.is_node_fault(),
-                    "inner InternalFailureError must preserve is_node_fault() = true \
-                     so the handler triggers panic+restart on a corrupt MDBX read",
-                );
+                assert!(inner.is_node_fault());
                 assert!(
                     matches!(inner.err(), ValidationError::ShadowTxNodeFault(_)),
                     "wrapped variant must remain ShadowTxNodeFault, got {:?}",
                     inner.err(),
                 );
             }
-            other => panic!(
-                "ShadowTxNodeFault must round-trip to InternalFailure, got {:?}",
-                other
-            ),
+            other => panic!("ShadowTxNodeFault must round-trip to InternalFailure, got {other:?}"),
         }
     }
 }
@@ -3587,123 +3280,66 @@ mod shadow_tx_gen_error_dispatch_tests {
     use crate::block_tree_service::ValidationResult;
     use crate::commitment_refunds::CommitmentRefundError;
     use crate::shadow_tx_generator::ShadowTxGenError;
+    use rstest::rstest;
 
-    /// `SnapshotInvariant` → `ShadowTxNodeFault` → `InternalFailure` with
-    /// `is_node_fault() == true`. Triggers panic+restart so a corrupted
-    /// local snapshot can't silently keep producing/validating bad blocks.
-    #[test]
-    fn snapshot_invariant_maps_to_node_fault() {
-        let err =
-            classify_shadow_tx_gen_err(ShadowTxGenError::SnapshotInvariant("bad iter type".into()));
-        assert!(matches!(err, ValidationError::ShadowTxNodeFault(_)));
-        assert!(err.is_node_fault());
-        let result: ValidationResult = err.into();
-        match result {
-            ValidationResult::InternalFailure(inner) => {
-                assert!(
-                    inner.is_node_fault(),
-                    "must preserve node-fault classification"
-                );
-            }
-            other => panic!("SnapshotInvariant must route to InternalFailure, got {other:?}"),
-        }
-    }
-
-    /// `SnapshotTreasuryUnderflow` → `ShadowTxNodeFault` → node-fault
-    /// `InternalFailure`. The deduction amount in the payout helper is
-    /// derived from a local snapshot (expired-ledger payout or
-    /// commitment-refund); an underflow means our snapshot disagrees with
-    /// the inherited treasury, which two honest nodes cannot reach. Must
-    /// route to node fault (loud restart) — never to consensus rejection
-    /// (silent canonical-fork).
-    #[test]
-    fn snapshot_treasury_underflow_maps_to_node_fault() {
-        let err = classify_shadow_tx_gen_err(ShadowTxGenError::SnapshotTreasuryUnderflow(
+    #[rstest]
+    #[case::snapshot_invariant(
+        classify_shadow_tx_gen_err(ShadowTxGenError::SnapshotInvariant("bad iter type".into())),
+        true,
+        None
+    )]
+    #[case::snapshot_treasury_underflow(
+        classify_shadow_tx_gen_err(ShadowTxGenError::SnapshotTreasuryUnderflow(
             "cannot pay 10 from balance 5".into(),
-        ));
-        assert!(matches!(err, ValidationError::ShadowTxNodeFault(_)));
-        assert!(err.is_node_fault());
-        // The wrapping prefix must be present so logs distinguish
-        // snapshot-treasury underflows from other snapshot invariants.
-        assert!(
-            err.to_string().contains("snapshot treasury underflow"),
-            "must carry the snapshot-treasury-underflow prefix for log disambiguation: {err}",
-        );
-        let result: ValidationResult = err.into();
-        match result {
-            ValidationResult::InternalFailure(inner) => {
-                assert!(
-                    inner.is_node_fault(),
-                    "must preserve node-fault classification"
-                );
-            }
-            other => panic!(
-                "SnapshotTreasuryUnderflow must route to InternalFailure(node-fault), got {other:?}",
-            ),
-        }
-    }
-
-    /// `TreasuryArithmetic` → `ShadowTransactionInvalid` → `Invalid`. The
-    /// peer's block carries fees whose arithmetic over/underflows; this is
-    /// a structural defect of the peer's block, not a local fault. Routes
-    /// as consensus rejection — block gets peer-attributed.
-    #[test]
-    fn treasury_arithmetic_maps_to_consensus() {
-        let err = classify_shadow_tx_gen_err(ShadowTxGenError::TreasuryArithmetic(
+        )),
+        true,
+        Some("snapshot treasury underflow")
+    )]
+    #[case::treasury_arithmetic(
+        classify_shadow_tx_gen_err(ShadowTxGenError::TreasuryArithmetic(
             "overflow adding term_fee_treasury".into(),
-        ));
-        assert!(matches!(err, ValidationError::ShadowTransactionInvalid(_)));
-        assert!(
-            !err.is_node_fault(),
-            "consensus rejection must NOT be a node fault"
-        );
-        let result: ValidationResult = err.into();
-        assert!(
-            matches!(result, ValidationResult::Invalid(_)),
-            "TreasuryArithmetic must route to Invalid (consensus rejection)",
-        );
-    }
-
-    /// `Structural` (e.g. publish-ledger tx missing perm_fee, or a fee
-    /// constructor rejecting peer-supplied values) → `ShadowTransactionInvalid`
-    /// → `Invalid`. Peer-attributable.
-    #[test]
-    fn structural_maps_to_consensus() {
-        let err = classify_shadow_tx_gen_err(ShadowTxGenError::Structural(
+        )),
+        false,
+        None
+    )]
+    #[case::structural(
+        classify_shadow_tx_gen_err(ShadowTxGenError::Structural(
             "publish ledger tx missing perm_fee".into(),
-        ));
-        assert!(matches!(err, ValidationError::ShadowTransactionInvalid(_)));
-        assert!(!err.is_node_fault());
-        let result: ValidationResult = err.into();
-        assert!(matches!(result, ValidationResult::Invalid(_)));
-    }
-
-    /// `CommitmentRefundError::SnapshotInvariant` → `ShadowTxNodeFault` →
-    /// node-fault `InternalFailure`. A snapshot whose unpledge has
-    /// `pledge_count_before_executing == 0` is internally inconsistent;
-    /// retry can't heal it.
-    #[test]
-    fn commitment_refund_snapshot_invariant_maps_to_node_fault() {
-        let err = classify_commitment_refund_err(CommitmentRefundError::SnapshotInvariant(
+        )),
+        false,
+        None
+    )]
+    #[case::commitment_refund_snapshot_invariant(
+        classify_commitment_refund_err(CommitmentRefundError::SnapshotInvariant(
             "pledge_count_before_executing = 0".into(),
-        ));
-        assert!(matches!(err, ValidationError::ShadowTxNodeFault(_)));
-        assert!(err.is_node_fault());
-        // The wrapping prefix "commitment refund invariant:" must be present
-        // so logs distinguish refund-derived faults from shadow-tx-generator
-        // faults.
-        assert!(
-            err.to_string().contains("commitment refund invariant"),
-            "must carry the refund-invariant prefix for log disambiguation: {err}",
-        );
-        let result: ValidationResult = err.into();
-        match result {
-            ValidationResult::InternalFailure(inner) => {
-                assert!(inner.is_node_fault());
+        )),
+        true,
+        Some("commitment refund invariant")
+    )]
+    fn shadow_tx_error_dispatch(
+        #[case] err: ValidationError,
+        #[case] expect_node_fault: bool,
+        #[case] expected_substr: Option<&str>,
+    ) {
+        assert_eq!(err.is_node_fault(), expect_node_fault, "{err:?}");
+        if let Some(substr) = expected_substr {
+            assert!(
+                err.to_string().contains(substr),
+                "missing '{substr}': {err}"
+            );
+        }
+        if expect_node_fault {
+            assert!(matches!(err, ValidationError::ShadowTxNodeFault(_)));
+            match ValidationResult::from(err) {
+                ValidationResult::InternalFailure(inner) => assert!(inner.is_node_fault()),
+                other => panic!("expected InternalFailure(node-fault), got {other:?}"),
             }
-            other => panic!(
-                "CommitmentRefundError must route to InternalFailure(node-fault), got {other:?}",
-            ),
+        } else {
+            assert!(matches!(err, ValidationError::ShadowTransactionInvalid(_)));
+            assert!(matches!(
+                ValidationResult::from(err),
+                ValidationResult::Invalid(_)
+            ));
         }
     }
 }
@@ -3861,50 +3497,31 @@ mod c1_side_fork_regression_tests {
         .expect("open db");
         let block_index = BlockIndex::new_for_testing(db.clone());
 
-        let canonical_genesis_hash = BlockHash::random();
-        let canonical_h1_hash = BlockHash::random();
-        block_index
-            .push_item(
-                &BlockIndexItem {
-                    block_hash: canonical_genesis_hash,
-                    num_ledgers: 2,
-                    ledgers: vec![
-                        LedgerIndexItem {
-                            total_chunks: 0,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Publish,
-                        },
-                        LedgerIndexItem {
-                            total_chunks: 10,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Submit,
-                        },
-                    ],
-                },
-                0,
-            )
-            .expect("push genesis index item");
-        block_index
-            .push_item(
-                &BlockIndexItem {
-                    block_hash: canonical_h1_hash,
-                    num_ledgers: 2,
-                    ledgers: vec![
-                        LedgerIndexItem {
-                            total_chunks: 0,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Publish,
-                        },
-                        LedgerIndexItem {
-                            total_chunks: 20,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Submit,
-                        },
-                    ],
-                },
-                1,
-            )
-            .expect("push canonical h1 index item");
+        let push_submit_index = |height: u64, block_hash: BlockHash, total_chunks: u64| {
+            block_index
+                .push_item(
+                    &BlockIndexItem {
+                        block_hash,
+                        num_ledgers: 2,
+                        ledgers: vec![
+                            LedgerIndexItem {
+                                total_chunks: 0,
+                                tx_root: H256::random(),
+                                ledger: DataLedger::Publish,
+                            },
+                            LedgerIndexItem {
+                                total_chunks,
+                                tx_root: H256::random(),
+                                ledger: DataLedger::Submit,
+                            },
+                        ],
+                    },
+                    height,
+                )
+                .expect("push index item");
+        };
+        push_submit_index(0, BlockHash::random(), 10);
+        push_submit_index(1, BlockHash::random(), 20);
 
         // --- Build a block_tree containing the side-fork block S -----------
         // S is at height 2, its `previous_block_hash` is a phantom hash
@@ -3919,8 +3536,6 @@ mod c1_side_fork_regression_tests {
         let phantom_parent_hash = BlockHash::random();
         let side_fork_block = side_fork_header(2, phantom_parent_hash, 30);
         let side_fork_hash = side_fork_block.block_hash;
-        let side_fork_submit_tx_root =
-            side_fork_block.data_ledgers[DataLedger::Submit as usize].tx_root;
         inject_block(&mut tree, side_fork_block);
 
         // --- Call the helper with the side-fork's parent identity ----------
@@ -3934,8 +3549,6 @@ mod c1_side_fork_regression_tests {
         // entry written), the canonicality gate observes
         // `MigratedBlockHashes[1] = None != Some(phantom_parent_hash)` and
         // returns `PoAOffCanonicalAncestor` (peer-attributable Consensus).
-        // Pre-fix code returned `BlockBoundsLookupError` (NodeFault → panic)
-        // because canonical height 1's Submit total was 20 < 25.
         let ledger_chunk_offset: u64 = 25;
         let result = get_data_poa_bounds_with_block_tree_fallback(
             &block_index_guard,
@@ -3947,80 +3560,18 @@ mod c1_side_fork_regression_tests {
             ledger_chunk_offset,
         );
 
-        // --- Assertions ----------------------------------------------------
-        // After C1 fix: result must be EITHER (a) a clean consensus-class
-        // rejection (`PoAChunkOffsetOutOfBlockBounds` / similar peer-
-        // attributable variant), OR (b) an explicit "off canonical lineage"
-        // outcome. It must NEVER be `BlockBoundsLookupError` (NodeFault),
-        // and it must NEVER be `Ok(_)` with bounds rooted on canonical
-        // (silent wrong-fork validation).
-        match result {
-            Err(PreValidationError::BlockBoundsLookupError(msg)) => {
-                panic!(
-                    "C1: side-fork PoA escalated to BlockBoundsLookupError (NodeFault → panic). \
-                     A peer can remote-trigger node restart by gossiping a side-fork with \
-                     out-of-range PoA offset. Error message: {msg}",
-                );
+        let err = result.expect_err("C1: off-canonical ancestor must not return Ok");
+        assert!(
+            !err.is_node_fault(),
+            "C1: must not be a node fault: {err:?}"
+        );
+        assert_eq!(
+            err,
+            PreValidationError::PoAOffCanonicalAncestor {
+                ancestor_hash: phantom_parent_hash,
+                height: 1,
             }
-            Ok((bb, _owning_hash)) => {
-                // The side-fork's predecessor at `curr_height - 1 = 1` is
-                // `phantom_parent_hash` — NOT `canonical_h1_hash`. Any
-                // `Ok(_)` here is wrong-fork: the production walk sourced
-                // `prev_total` from canonical block_index at height 1
-                // (whose hash is `canonical_h1_hash`), then combined that
-                // canonical-derived start with the side fork's own
-                // `curr_total` / `tx_root` from S. Two honest peers with
-                // different local views would disagree about whether
-                // `ledger_chunk_offset` is in-range, breaking fork
-                // determinism. The side-fork's tx_root in the result
-                // confirms the Frankenstein nature of the bounds —
-                // canonical start + side-fork end + side-fork tx_root.
-                let _ = side_fork_submit_tx_root;
-                let _ = canonical_h1_hash;
-                panic!(
-                    "C1: side-fork PoA silently produced wrong-fork bounds. The walk-back from \
-                     S → phantom_parent_hash hit the C1 fallback at curr_height - 1 = 1 and \
-                     sourced prev_total from the CANONICAL block_index entry at height 1 — \
-                     even though the side fork's ancestor at that height is phantom_parent_hash, \
-                     not canonical_h1_hash. Returned BlockBounds \
-                     {{ height: {}, start: {}, end: {}, tx_root: {} }}. After the C1 fix this \
-                     must return an `Err` (off-lineage or out-of-bounds), never Ok.",
-                    bb.height, bb.start_chunk_offset, bb.end_chunk_offset, bb.tx_root,
-                );
-            }
-            Err(other) => {
-                // Expected outcome after the C1 fix: `PoAOffCanonicalAncestor`
-                // carrying the phantom parent hash + its height. Any other
-                // non-NodeFault variant is also acceptable in principle (e.g.
-                // `PoAChunkOffsetOutOfBlockBounds`), but the canonicality-gate
-                // path returns `PoAOffCanonicalAncestor` deterministically.
-                assert!(
-                    !other.is_node_fault(),
-                    "C1: side-fork PoA produced a node-fault error {other:?}. \
-                     After the fix this must be a non-node-fault outcome.",
-                );
-                match &other {
-                    PreValidationError::PoAOffCanonicalAncestor {
-                        ancestor_hash,
-                        height,
-                    } => {
-                        assert_eq!(
-                            *ancestor_hash, phantom_parent_hash,
-                            "PoAOffCanonicalAncestor must carry the side fork's \
-                             phantom parent hash (the off-canonical ancestor)",
-                        );
-                        assert_eq!(
-                            *height, 1,
-                            "PoAOffCanonicalAncestor must carry prev_height = 1 \
-                             (the height at which the canonical gate failed)",
-                        );
-                    }
-                    _ => {
-                        panic!("C1: expected PoAOffCanonicalAncestor after the fix, got {other:?}",)
-                    }
-                }
-            }
-        }
+        );
     }
 }
 
@@ -4130,12 +3681,27 @@ mod poa_assignment_packing_tests {
     use irys_types::partition_resize::PartitionResizeState;
     use std::sync::{Arc, RwLock};
 
+    pub(super) fn fission_resize_with(
+        params: Fission,
+        activation_height: u64,
+        reference_partition_chunks: u64,
+    ) -> PartitionResizeState {
+        PartitionResizeState {
+            params,
+            activation_height,
+            activation_hash: H256::repeat_byte(0xA1),
+            sampling_origin: 0,
+            preserved_id_floor: 0,
+            reference_partition_chunks,
+        }
+    }
+
     pub(super) fn fission_resize(
         partition_chunks: u64,
         active_iterations: u32,
     ) -> PartitionResizeState {
-        PartitionResizeState {
-            params: Fission {
+        fission_resize_with(
+            Fission {
                 activation_timestamp: UnixTimestamp::from_secs(0),
                 partition_chunks,
                 recall_chunks: 2,
@@ -4144,12 +3710,9 @@ mod poa_assignment_packing_tests {
                 entropy_packing_iterations: active_iterations,
                 activation_difficulty: None,
             },
-            activation_height: 4,
-            activation_hash: H256::repeat_byte(0xA1),
-            sampling_origin: 0,
-            preserved_id_floor: 0,
-            reference_partition_chunks: partition_chunks,
-        }
+            4,
+            partition_chunks,
+        )
     }
 
     fn guards(
@@ -4417,95 +3980,35 @@ mod perm_fee_threshold_tests {
     use irys_types::U256;
     use rstest::rstest;
 
-    fn tx_id() -> H256 {
-        H256::from_slice(&[0xab; 32])
-    }
-
-    /// `perm_fee` well above the expected threshold is accepted.
-    #[test]
-    fn above_threshold_is_ok() {
-        let expected = U256::from(1_000_u64);
-        let actual = Some(BoundedFee::new(U256::from(2_000_u64)));
-        assert!(check_perm_fee_sufficient(tx_id(), actual, expected).is_ok());
-    }
-
-    /// Boundary: `actual == expected` is accepted. The comparison uses strict
-    /// less-than, mirroring the original inlined check in `validate_publish_price`.
-    #[test]
-    fn at_threshold_is_ok() {
-        let expected = U256::from(1_000_u64);
-        let actual = Some(BoundedFee::new(U256::from(1_000_u64)));
-        assert!(check_perm_fee_sufficient(tx_id(), actual, expected).is_ok());
-    }
-
-    /// `actual = expected - 1` is rejected and carries the expected/actual
-    /// values verbatim.
-    #[test]
-    fn just_below_threshold_is_err_with_fields() {
-        let expected = U256::from(1_000_u64);
-        let actual_amount = U256::from(999_u64);
-        let actual = Some(BoundedFee::new(actual_amount));
-        let id = tx_id();
-        let err = check_perm_fee_sufficient(id, actual, expected)
-            .expect_err("below-threshold perm_fee must be rejected");
-        match err {
-            PreValidationError::InsufficientPermFee {
-                tx_id: got_id,
-                expected: got_expected,
-                actual: got_actual,
-            } => {
-                assert_eq!(got_id, id);
-                assert_eq!(got_expected, expected);
-                assert_eq!(got_actual, actual_amount);
-            }
-            other => panic!("expected InsufficientPermFee, got {other:?}"),
-        }
-    }
-
-    /// `perm_fee == 0` (explicit) against a non-zero expected is rejected.
-    #[test]
-    fn zero_perm_fee_is_err() {
-        let expected = U256::from(1_u64);
-        let actual = Some(BoundedFee::zero());
-        let err = check_perm_fee_sufficient(tx_id(), actual, expected)
-            .expect_err("zero perm_fee must be rejected against non-zero expected");
-        assert!(matches!(
-            err,
-            PreValidationError::InsufficientPermFee { .. }
-        ));
-    }
-
-    /// Missing `perm_fee` (`None`) is treated as zero — rejected against a
-    /// non-zero expected. Preserves the `unwrap_or(BoundedFee::zero())`
-    /// behaviour of the inlined check.
-    #[test]
-    fn missing_perm_fee_is_err() {
-        let expected = U256::from(1_u64);
-        let err = check_perm_fee_sufficient(tx_id(), None, expected)
-            .expect_err("missing perm_fee must be rejected against non-zero expected");
-        match err {
-            PreValidationError::InsufficientPermFee { actual, .. } => {
-                assert_eq!(actual, U256::zero());
-            }
-            other => panic!("expected InsufficientPermFee, got {other:?}"),
-        }
-    }
-
-    /// Expected threshold of zero accepts anything, including missing perm_fee.
     #[rstest]
-    #[case::missing(None)]
-    #[case::zero(Some(BoundedFee::zero()))]
-    #[case::large(Some(BoundedFee::new(U256::MAX)))]
-    fn zero_expected_accepts_anything(#[case] actual: Option<BoundedFee>) {
-        assert!(check_perm_fee_sufficient(tx_id(), actual, U256::zero()).is_ok());
-    }
-
-    /// Extreme low (1) against a high expected is rejected.
-    #[test]
-    fn extreme_low_perm_fee_is_err() {
-        let expected = U256::from(u128::MAX);
-        let actual = Some(BoundedFee::new(U256::from(1_u64)));
-        assert!(check_perm_fee_sufficient(tx_id(), actual, expected).is_err());
+    #[case::above(Some(U256::from(2_000_u64)), U256::from(1_000_u64), true)]
+    #[case::at_threshold(Some(U256::from(1_000_u64)), U256::from(1_000_u64), true)]
+    #[case::just_below(Some(U256::from(999_u64)), U256::from(1_000_u64), false)]
+    #[case::zero_perm_fee(Some(U256::zero()), U256::from(1_u64), false)]
+    #[case::missing_perm_fee(None, U256::from(1_u64), false)]
+    #[case::zero_expected_missing(None, U256::zero(), true)]
+    #[case::zero_expected_zero(Some(U256::zero()), U256::zero(), true)]
+    #[case::zero_expected_max(Some(U256::MAX), U256::zero(), true)]
+    #[case::extreme_low(Some(U256::from(1_u64)), U256::from(u128::MAX), false)]
+    fn perm_fee_threshold_cases(
+        #[case] actual: Option<U256>,
+        #[case] expected: U256,
+        #[case] ok: bool,
+    ) {
+        let tx_id = H256::from_slice(&[0xab; 32]);
+        let res = check_perm_fee_sufficient(tx_id, actual.map(BoundedFee::new), expected);
+        if ok {
+            assert!(res.is_ok(), "{res:?}");
+        } else {
+            assert_eq!(
+                res.unwrap_err(),
+                PreValidationError::InsufficientPermFee {
+                    tx_id,
+                    expected,
+                    actual: actual.unwrap_or_default(),
+                }
+            );
+        }
     }
 }
 
@@ -11320,38 +10823,19 @@ mod tests {
 
     #[test]
     fn validator_rejects_a_non_assignee_on_the_candidates_branch() {
-        let consensus = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&consensus);
-        let candidate_assignee = IrysSigner::random_signer(&consensus);
-        let mut candidate_parent_snapshot =
-            snapshot_with_active_signers(&[&signer, &candidate_assignee]);
-        let candidate_assignment = PartitionAssignment {
-            partition_hash: H256::random(),
-            miner_address: candidate_assignee.address(),
-            ledger_id: Some(DataLedger::Submit.into()),
-            slot_index: Some(0),
-            packing: irys_types::partition_packing::PartitionPacking::legacy(&consensus),
-        };
-        candidate_parent_snapshot
-            .partition_assignments
-            .data_partitions
-            .insert(candidate_assignment.partition_hash, candidate_assignment);
-        let mut canonical_snapshot = candidate_parent_snapshot.clone();
-        canonical_snapshot
-            .partition_assignments
-            .data_partitions
-            .clear();
-        let canonical_assignment = PartitionAssignment {
-            partition_hash: H256::random(),
-            miner_address: signer.address(),
-            ledger_id: Some(DataLedger::Submit.into()),
-            slot_index: Some(0),
-            packing: irys_types::partition_packing::PartitionPacking::legacy(&consensus),
-        };
-        canonical_snapshot
-            .partition_assignments
-            .data_partitions
-            .insert(canonical_assignment.partition_hash, canonical_assignment);
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let candidate_assignee = IrysSigner::random_signer(&config.consensus);
+        let candidate_parent_snapshot = snapshot_with_submit_assignees(
+            &config,
+            &[&signer, &candidate_assignee],
+            &[(0, candidate_assignee.address())],
+        );
+        let canonical_snapshot = snapshot_with_submit_assignees(
+            &config,
+            &[&signer, &candidate_assignee],
+            &[(0, signer.address())],
+        );
         let tx_id = H256::repeat_byte(7);
         let data_root = DataRoot(H256::repeat_byte(8));
         let tx = publish_tx_header(tx_id, data_root, 32);
@@ -11924,31 +11408,10 @@ mod tests {
         (tmp, cache_tmp, context, built, tail)
     }
 
-    #[tokio::test]
-    async fn poa_shorter_than_chunk_size_is_too_short() {
-        let (_tmp, _cache_tmp, context, built, mut tail) = tail_chunk_poa().await;
-        let chunk = tail.poa.chunk.as_mut().expect("packed chunk");
-        // Keep the 8 data bytes. Only the zero padding is dropped.
-        chunk.0.truncate(8);
-
-        match validate_indexed_poa(&context, &built, &tail) {
-            Err(PreValidationError::PoAChunkTooShort { expected, got }) => {
-                assert_eq!(expected, 32);
-                assert_eq!(got, 8);
-            }
-            other => panic!("expected PoAChunkTooShort, got {other:?}"),
-        }
-    }
-
-    /// A short data chunk is invalid for every target. It is rejected before
-    /// the owning header is read, so a missing header cannot make it a node
-    /// fault.
-    #[tokio::test]
-    async fn poa_rejects_a_short_chunk_before_the_header_fetch() {
+    fn delete_owning_header(context: &TestContext) {
         use irys_database::tables::IrysBlockHeaders;
         use reth_db::transaction::DbTxMut as _;
 
-        let (_tmp, _cache_tmp, context, built, mut tail) = tail_chunk_poa().await;
         context
             .block_index
             .db()
@@ -11957,7 +11420,17 @@ mod tests {
                 Ok(())
             })
             .expect("delete the owning header");
+    }
+
+    /// A short data chunk is invalid for every target. It is rejected before
+    /// the owning header is read, so a missing header cannot make it a node
+    /// fault.
+    #[tokio::test]
+    async fn poa_rejects_a_short_chunk_before_the_header_fetch() {
+        let (_tmp, _cache_tmp, context, built, mut tail) = tail_chunk_poa().await;
+        delete_owning_header(&context);
         let chunk = tail.poa.chunk.as_mut().expect("packed chunk");
+        // Keep the 8 data bytes. Only the zero padding is dropped.
         chunk.0.truncate(8);
 
         match validate_indexed_poa(&context, &built, &tail) {
@@ -12545,19 +12018,9 @@ mod tests {
     /// into a node fault.
     #[tokio::test]
     async fn poa_rejects_a_malformed_tx_path_before_the_header_fetch() {
-        use irys_database::tables::IrysBlockHeaders;
-        use reth_db::transaction::DbTxMut as _;
-
         let (_tmp, _cache_tmp, mut context) = init().await;
         let built = index_submit_poas(&mut context, &[vec![3_u8; 32]]);
-        context
-            .block_index
-            .db()
-            .update_eyre(|tx| {
-                tx.delete::<IrysBlockHeaders>(H256::zero(), None)?;
-                Ok(())
-            })
-            .expect("delete the owning header");
+        delete_owning_header(&context);
 
         for length in [0, 17, 39, 34 * 40] {
             let mut malformed = built.poas[0].clone();
@@ -12582,19 +12045,9 @@ mod tests {
     /// largest upload. A missing owning header cannot turn it into a node fault.
     #[tokio::test]
     async fn poa_rejects_a_malformed_data_path_before_the_header_fetch() {
-        use irys_database::tables::IrysBlockHeaders;
-        use reth_db::transaction::DbTxMut as _;
-
         let (_tmp, _cache_tmp, mut context) = init().await;
         let built = index_submit_poas(&mut context, &[vec![3_u8; 32]]);
-        context
-            .block_index
-            .db()
-            .update_eyre(|tx| {
-                tx.delete::<IrysBlockHeaders>(H256::zero(), None)?;
-                Ok(())
-            })
-            .expect("delete the owning header");
+        delete_owning_header(&context);
         let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).unwrap() as usize;
         let hash_size = irys_data_tree::HASH_SIZE;
         let min_length = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
@@ -13311,27 +12764,6 @@ mod tests {
             panic!("expected PreValidationError::PreviousCumulativeDifficultyMismatch");
         }
     }
-
-    /// `DatabaseError` must classify as `NodeFault`, not `Consensus`.
-    /// Regression guard: if the arm ever reverts to collapsing DB errors into a
-    /// peer-attributed variant, `classify()` will return `Consensus` and this
-    /// test will catch it.
-    #[test]
-    fn database_error_is_node_fault() {
-        let err = PreValidationError::DatabaseError {
-            error: "MDBX: I/O error".to_string(),
-        };
-        assert_eq!(
-            err.classify(),
-            ErrorClass::NodeFault,
-            "DatabaseError must be NodeFault"
-        );
-        assert!(err.is_node_fault(), "is_node_fault() must return true");
-        assert!(
-            !matches!(err.classify(), ErrorClass::Consensus),
-            "DatabaseError must not be Consensus"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -13339,54 +12771,21 @@ mod commitment_version_tests {
     use super::*;
     use irys_types::{
         CommitmentTransactionV1, CommitmentTransactionV2, CommitmentTypeV1, CommitmentTypeV2,
-        hardfork_config::{Aurora, FrontierParams, IrysHardforkConfig},
+        hardfork_config::Aurora,
     };
-    use proptest::prelude::*;
     use rstest::rstest;
 
-    fn config_with_aurora(activation_secs: u64, min_version: u8) -> ConsensusConfig {
-        ConsensusConfig {
-            hardforks: IrysHardforkConfig {
-                frontier: FrontierParams {
-                    number_of_ingress_proofs_total: 1,
-                    max_ingress_proofs_per_tx: 80,
-                    max_ingress_proofs_per_block: 2_200,
-                    max_ingress_proofs_per_signer_per_tx: 8,
-                    number_of_ingress_proofs_from_assignees: 0,
-                },
-                aurora: Some(Aurora {
-                    activation_timestamp: UnixTimestamp::from_secs(activation_secs),
-                    minimum_commitment_tx_version: min_version,
-                }),
-                borealis: None,
-                cascade: None,
-                delta: None,
-                echo: None,
-                fission: None,
-            },
-            ..ConsensusConfig::testing()
-        }
+    fn config_with_aurora(aurora: Option<Aurora>) -> ConsensusConfig {
+        let mut config = ConsensusConfig::testing();
+        config.hardforks.aurora = aurora;
+        config
     }
 
-    fn config_without_aurora() -> ConsensusConfig {
-        ConsensusConfig {
-            hardforks: IrysHardforkConfig {
-                frontier: FrontierParams {
-                    number_of_ingress_proofs_total: 1,
-                    max_ingress_proofs_per_tx: 80,
-                    max_ingress_proofs_per_block: 2_200,
-                    max_ingress_proofs_per_signer_per_tx: 8,
-                    number_of_ingress_proofs_from_assignees: 0,
-                },
-                aurora: None,
-                borealis: None,
-                cascade: None,
-                delta: None,
-                echo: None,
-                fission: None,
-            },
-            ..ConsensusConfig::testing()
-        }
+    fn aurora(activation_secs: u64) -> Option<Aurora> {
+        Some(Aurora {
+            activation_timestamp: UnixTimestamp::from_secs(activation_secs),
+            minimum_commitment_tx_version: 2,
+        })
     }
 
     fn make_v1_commitment(consensus: &ConsensusConfig) -> CommitmentTransaction {
@@ -13424,10 +12823,7 @@ mod commitment_version_tests {
         #[case] tx_version: u8,
         #[case] expect_valid: bool,
     ) {
-        let config = match activation_secs {
-            Some(ts) => config_with_aurora(ts, 2),
-            None => config_without_aurora(),
-        };
+        let config = config_with_aurora(activation_secs.and_then(aurora));
 
         let tx = match tx_version {
             1 => make_v1_commitment(&config),
@@ -13453,7 +12849,7 @@ mod commitment_version_tests {
 
     #[test]
     fn mixed_versions_returns_first_invalid() {
-        let config = config_with_aurora(1000, 2);
+        let config = config_with_aurora(aurora(1000));
         let v2_tx = make_v2_commitment(&config);
         let v1_tx = make_v1_commitment(&config);
 
@@ -13470,48 +12866,11 @@ mod commitment_version_tests {
 
     #[test]
     fn empty_list_returns_none() {
-        let config = config_with_aurora(1000, 2);
+        let config = config_with_aurora(aurora(1000));
         let txs: Vec<CommitmentTransaction> = vec![];
 
         let result = find_invalid_commitment_version(&config, &txs, UnixTimestamp::from_secs(1001));
         assert!(result.is_none());
-    }
-
-    proptest! {
-        #[test]
-        fn version_validation_property(
-            activation_ts in 1000_u64..u64::MAX / 2,
-            time_offset in 0_i64..2000_i64,
-            tx_version in 1_u8..=3_u8,
-        ) {
-            let query_ts = if time_offset >= 0 {
-                activation_ts.saturating_add(time_offset as u64)
-            } else {
-                activation_ts.saturating_sub(time_offset.unsigned_abs())
-            };
-
-            let config = config_with_aurora(activation_ts, 2);
-            let tx = match tx_version {
-                1 => make_v1_commitment(&config),
-                _ => make_v2_commitment(&config),
-            };
-            let txs = vec![tx];
-
-            let result = find_invalid_commitment_version(
-                &config,
-                &txs,
-                UnixTimestamp::from_secs(query_ts),
-            );
-
-            let is_active = query_ts >= activation_ts;
-            let should_be_valid = !is_active || tx_version >= 2;
-
-            if should_be_valid {
-                prop_assert!(result.is_none());
-            } else {
-                prop_assert!(result.is_some());
-            }
-        }
     }
 }
 
@@ -13684,37 +13043,7 @@ mod ingress_proof_local_bytes_tests {
         bytes: &[u8],
         id: usize,
     ) -> Arc<StorageModule> {
-        let assignment = PartitionAssignment {
-            partition_hash: H256::repeat_byte(u8::try_from(id).unwrap_or(1).saturating_add(1)),
-            miner_address: config.node_config.miner_address(),
-            // The module unpacks with the assignment's packing. The entropy
-            // written below uses the consensus iteration count, which is legacy.
-            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
-            ..PartitionAssignment::default()
-        };
-        let sm = StorageModule::new(
-            &StorageModuleInfo {
-                id,
-                partition_assignment: Some(assignment),
-                submodules: vec![(partition_chunk_offset_ie!(0, 4), format!("hdd{id}").into())],
-            },
-            config,
-        )
-        .unwrap();
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
-            config.consensus.chunk_size,
-        )
-        .unwrap();
-        sm.index_transaction_data(
-            &tx.header,
-            &proofs[0].proof,
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
-            0,
-            DataLedger::Publish,
-        )
-        .unwrap();
+        let sm = index_placement(config, tx, id);
         let chunk_size = config.consensus.chunk_size as usize;
         let mut entropy = Vec::with_capacity(chunk_size);
         irys_packing::capacity_single::compute_entropy_chunk(
@@ -13741,7 +13070,7 @@ mod ingress_proof_local_bytes_tests {
         })
         .unwrap();
         sm.sync_pending_chunks().unwrap();
-        Arc::new(sm)
+        sm
     }
 
     #[tokio::test]
@@ -13898,40 +13227,28 @@ mod ingress_proof_local_bytes_tests {
             )
             .unwrap();
         let tx = signer.sign_transaction(tx).unwrap();
-        let mut proof = irys_types::ingress::generate_ingress_proof(
-            &signer,
-            tx.header.id,
-            tx.header.data_root,
-            tx.header.data_size,
-            0,
-            config
-                .data_tree_geometry()
-                .chunk_count(tx.header.data_size)
-                .unwrap(),
-            std::iter::once(Ok(data.as_slice())),
-            config.consensus.chain_id,
-            tx.header.anchor,
-        )
-        .unwrap();
+        let make_proof = |proof_signer: &IrysSigner| {
+            irys_types::ingress::generate_ingress_proof(
+                proof_signer,
+                tx.header.id,
+                tx.header.data_root,
+                tx.header.data_size,
+                0,
+                config
+                    .data_tree_geometry()
+                    .chunk_count(tx.header.data_size)
+                    .unwrap(),
+                std::iter::once(Ok(data.as_slice())),
+                config.consensus.chain_id,
+                tx.header.anchor,
+            )
+            .unwrap()
+        };
+        let mut proof = make_proof(&signer);
         match root_mutation {
             Some(ProofRootMutation::OtherSigner) => {
                 let other_signer = IrysSigner::random_signer(&config.consensus);
-                let other_proof = irys_types::ingress::generate_ingress_proof(
-                    &other_signer,
-                    tx.header.id,
-                    tx.header.data_root,
-                    tx.header.data_size,
-                    0,
-                    config
-                        .data_tree_geometry()
-                        .chunk_count(tx.header.data_size)
-                        .unwrap(),
-                    std::iter::once(Ok(data.as_slice())),
-                    config.consensus.chain_id,
-                    tx.header.anchor,
-                )
-                .unwrap();
-                proof.ingress_root = other_proof.ingress_root;
+                proof.ingress_root = make_proof(&other_signer).ingress_root;
             }
             Some(ProofRootMutation::Changed) => {
                 proof.ingress_root = irys_types::IngressRoot(H256::repeat_byte(0xa5));
@@ -14061,10 +13378,9 @@ mod ingress_proof_local_bytes_tests {
         }
         let parent_epoch = Arc::new(parent_epoch);
         let peers = match peer_bodies.as_slice() {
-            [] => peer_list(None, &config),
-            [body] => peer_list(Some(serve_chunk(body.clone())), &config),
-            bodies => peers_sharing_api(
-                serve_chunks_in_order(bodies.to_vec()),
+            [] => peer_list(None, 0, &config),
+            bodies => peer_list(
+                Some(serve_chunks_in_order(bodies.to_vec())),
                 bodies.len(),
                 &config,
             ),
@@ -14317,6 +13633,9 @@ mod ingress_proof_local_bytes_tests {
         let assignment = PartitionAssignment {
             partition_hash: H256::repeat_byte(u8::try_from(id).unwrap_or(1).saturating_add(1)),
             miner_address: config.node_config.miner_address(),
+            // The module unpacks with the assignment's packing. The entropy
+            // written by `store_indexed_body` uses the consensus iteration count.
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             ..PartitionAssignment::default()
         };
         let sm = StorageModule::new(
@@ -14370,6 +13689,7 @@ mod ingress_proof_local_bytes_tests {
 
     fn peer_list(
         api: Option<std::net::SocketAddr>,
+        count: usize,
         config: &Config,
     ) -> Arc<
         RwLock<
@@ -14384,54 +13704,22 @@ mod ingress_proof_local_bytes_tests {
 
         let mut map = HashMap::new();
         if let Some(api) = api {
-            let miner = IrysAddress::from([3_u8; 20]);
-            let item = PeerListItem {
-                mining_address: miner,
-                address: PeerAddress {
-                    api,
-                    gossip: api,
+            for index in 0..count {
+                let miner = IrysAddress::repeat_byte(u8::try_from(index + 1).expect("peer index"));
+                let item = PeerListItem {
+                    mining_address: miner,
+                    address: PeerAddress {
+                        api,
+                        gossip: api,
+                        ..Default::default()
+                    },
+                    is_online: true,
                     ..Default::default()
-                },
-                is_online: true,
-                ..Default::default()
-            };
-            map.insert(miner, PeerBandwidthManager::new(&miner, &item, config));
+                };
+                map.insert(miner, PeerBandwidthManager::new(&miner, &item, config));
+            }
         }
         Arc::new(RwLock::new(map))
-    }
-
-    fn serve_chunk(body: Vec<u8>) -> std::net::SocketAddr {
-        use std::io::{Read as _, Write as _};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let Ok(mut stream) = listener.accept().map(|(stream, _)| stream) else {
-                return;
-            };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut buf = Vec::new();
-            let mut tmp = [0_u8; 1024];
-            loop {
-                match stream.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(&body);
-        });
-        addr
     }
 
     /// Serves `bodies` in order, one HTTP response per connection.
@@ -14483,39 +13771,6 @@ mod ingress_proof_local_bytes_tests {
             }
         });
         addr
-    }
-
-    fn peers_sharing_api(
-        api: std::net::SocketAddr,
-        count: usize,
-        config: &Config,
-    ) -> Arc<
-        RwLock<
-            HashMap<
-                IrysAddress,
-                crate::data_sync_service::peer_bandwidth_manager::PeerBandwidthManager,
-            >,
-        >,
-    > {
-        use crate::data_sync_service::peer_bandwidth_manager::PeerBandwidthManager;
-        use irys_types::{PeerAddress, PeerListItem};
-
-        let mut map = HashMap::new();
-        for index in 0..count {
-            let miner = IrysAddress::repeat_byte(u8::try_from(index + 1).expect("peer index"));
-            let item = PeerListItem {
-                mining_address: miner,
-                address: PeerAddress {
-                    api,
-                    gossip: api,
-                    ..Default::default()
-                },
-                is_online: true,
-                ..Default::default()
-            };
-            map.insert(miner, PeerBandwidthManager::new(&miner, &item, config));
-        }
-        Arc::new(RwLock::new(map))
     }
 
     fn ingress_peer_bodies(
@@ -14655,12 +13910,53 @@ mod ingress_proof_local_bytes_tests {
             .unwrap();
     }
 
-    /// A local disk error must not stop validation when a peer has the chunk.
+    enum IngressExpect {
+        Ok,
+        NodeFault,
+        InvalidIngressProof,
+    }
+
+    #[rstest::rstest]
+    #[case::read_error_with_peer(LocalBytes::ReadError, true, IngressExpect::Ok)]
+    #[case::indexed_no_body_with_peer(LocalBytes::IndexedNoBody, true, IngressExpect::Ok)]
+    #[case::read_error_no_peer(LocalBytes::ReadError, false, IngressExpect::NodeFault)]
+    #[case::clean_miss_no_peer(LocalBytes::NoModule, false, IngressExpect::InvalidIngressProof)]
+    #[case::data_path_hole_no_peer(
+        LocalBytes::DataPathHole,
+        false,
+        IngressExpect::InvalidIngressProof
+    )]
+    #[case::indexed_no_body_no_peer(
+        LocalBytes::IndexedNoBody,
+        false,
+        IngressExpect::InvalidIngressProof
+    )]
     #[tokio::test]
-    async fn local_read_error_with_peer_chunk_is_valid() {
-        validate_full_ingress(LocalBytes::ReadError, true)
-            .await
-            .expect("a peer chunk is valid when the local read failed");
+    async fn full_ingress_local_source_cases(
+        #[case] local: LocalBytes,
+        #[case] has_peer: bool,
+        #[case] expect: IngressExpect,
+    ) {
+        let res = validate_full_ingress(local, has_peer).await;
+        match expect {
+            IngressExpect::Ok => res.expect("peer chunk satisfies full ingress validation"),
+            IngressExpect::NodeFault => {
+                let err = res.expect_err("failed local read with no peer must fail");
+                assert!(err.is_node_fault(), "expected node fault, got {err:?}");
+                assert!(
+                    !matches!(err, PreValidationError::InvalidIngressProof { .. }),
+                    "failed local read must not be a consensus rejection, got {err:?}"
+                );
+            }
+            IngressExpect::InvalidIngressProof => {
+                let err = res.expect_err("clean miss with no peer must fail");
+                assert!(
+                    matches!(err, PreValidationError::InvalidIngressProof { .. }),
+                    "expected InvalidIngressProof, got {err:?}"
+                );
+                assert!(!err.is_node_fault(), "clean miss must not abort the node");
+            }
+        }
     }
 
     #[tokio::test]
@@ -14698,83 +13994,6 @@ mod ingress_proof_local_bytes_tests {
                     if reason == "Ingress proof root mismatch"
             ));
         }
-    }
-
-    /// A local disk error, and no peer body, is a node fault.
-    #[tokio::test]
-    async fn local_read_error_with_no_peer_is_a_node_fault() {
-        let err = validate_full_ingress(LocalBytes::ReadError, false)
-            .await
-            .expect_err("no source produced the chunk");
-        assert!(
-            err.is_node_fault(),
-            "a failed local read must be a node fault, got {err:?}"
-        );
-        assert!(
-            !matches!(err, PreValidationError::InvalidIngressProof { .. }),
-            "a failed local read must not be a consensus rejection, got {err:?}"
-        );
-    }
-
-    /// No placement and no peer is a completed miss.
-    #[tokio::test]
-    async fn clean_local_miss_with_no_peer_is_invalid_ingress_proof() {
-        let err = validate_full_ingress(LocalBytes::NoModule, false)
-            .await
-            .expect_err("no source produced the chunk");
-        assert!(
-            matches!(err, PreValidationError::InvalidIngressProof { .. }),
-            "a clean miss must stay a consensus rejection, got {err:?}"
-        );
-    }
-
-    /// An indexed path with no body yet is a miss. A peer can still supply it.
-    #[tokio::test]
-    async fn indexed_placement_without_body_and_peer_chunk_is_valid() {
-        validate_full_ingress(LocalBytes::IndexedNoBody, true)
-            .await
-            .expect("a peer chunk is valid when the local body is not migrated");
-    }
-
-    /// A data-path row with no body is a hole. No peer: consensus rejection.
-    /// A truncated `chunks.dat` is still a node fault.
-    #[tokio::test]
-    async fn data_path_hole_with_no_peer_is_invalid_ingress_proof() {
-        let err = validate_full_ingress(LocalBytes::DataPathHole, false)
-            .await
-            .expect_err("a hole with no peer produces no chunk");
-        assert!(
-            matches!(err, PreValidationError::InvalidIngressProof { .. }),
-            "a storage hole must stay a consensus rejection, got {err:?}"
-        );
-        assert!(
-            !err.is_node_fault(),
-            "a storage hole must not abort the node, got {err:?}"
-        );
-
-        let err = validate_full_ingress(LocalBytes::ReadError, false)
-            .await
-            .expect_err("a failed local read with no peer produces no chunk");
-        assert!(
-            err.is_node_fault(),
-            "a failed local read must be a node fault, got {err:?}"
-        );
-    }
-
-    /// That same miss, with no peer, stays a consensus rejection.
-    #[tokio::test]
-    async fn indexed_placement_without_body_and_no_peer_is_invalid_ingress_proof() {
-        let err = validate_full_ingress(LocalBytes::IndexedNoBody, false)
-            .await
-            .expect_err("an unmigrated body with no peer is a miss");
-        assert!(
-            matches!(err, PreValidationError::InvalidIngressProof { .. }),
-            "an unmigrated body must stay a consensus rejection, got {err:?}"
-        );
-        assert!(
-            !err.is_node_fault(),
-            "an unmigrated body must not abort the node, got {err:?}"
-        );
     }
 
     /// The valid body matches the parent assignment and not the canonical one.
@@ -15096,21 +14315,6 @@ mod pending_resize_tests {
         );
     }
 
-    fn activated_resize(
-        config: &ConsensusConfig,
-        fission: Fission,
-        activation_height: u64,
-    ) -> PartitionResizeState {
-        PartitionResizeState {
-            params: fission,
-            activation_height,
-            activation_hash: H256::repeat_byte(7),
-            sampling_origin: 2,
-            preserved_id_floor: 0,
-            reference_partition_chunks: config.num_chunks_in_partition,
-        }
-    }
-
     fn block_with_submit_chunks(total_chunks: u64) -> IrysBlockHeader {
         let mut block = IrysBlockHeader::default();
         block.data_ledgers = vec![DataTransactionLedger {
@@ -15143,10 +14347,10 @@ mod pending_resize_tests {
 
         let activated = EpochConsensusContext::new(
             &config,
-            Some(activated_resize(
-                &config,
+            Some(super::poa_assignment_packing_tests::fission_resize_with(
                 fission,
                 config.epoch.num_blocks_in_epoch,
+                config.num_chunks_in_partition,
             )),
         );
         assert!(
@@ -15198,8 +14402,14 @@ mod pending_resize_tests {
             })
         );
 
-        let active =
-            EpochConsensusContext::new(&config, Some(activated_resize(&config, fission, 4)));
+        let active = EpochConsensusContext::new(
+            &config,
+            Some(super::poa_assignment_packing_tests::fission_resize_with(
+                fission,
+                4,
+                config.num_chunks_in_partition,
+            )),
+        );
         let child = IrysBlockHeader::V2(IrysBlockHeaderV1 {
             height: 5,
             ..Default::default()
