@@ -1,5 +1,5 @@
 use crate::db::IrysDatabaseExt as _;
-use irys_types::{DatabaseVersion, H256};
+use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
 
 use crate::reth_db::{
     DatabaseEnv, DatabaseEnvKind, DatabaseError,
@@ -961,7 +961,6 @@ where
     TX: reth_db::transaction::DbTx + PoaChunkProbe,
 {
     use crate::compact_row::{bind_block, decode_block};
-    use irys_types::VersionDiscriminant as _;
 
     if !allow_new && storage_tag_is_new(bytes) {
         return Err(reject_stored_row(
@@ -977,12 +976,17 @@ where
     // A version 2 data header stores its chunk in a separate row. A
     // version 2 capacity header has no chunk. Version 1 tolerates a
     // missing chunk row.
-    if header.version() >= 2 && header.poa_chunk_required() && !tx.poa_chunk_row_exists(hash)? {
-        return Err(reject_stored_row(
-            "IrysPoAChunks",
-            hash,
-            "missing poa chunk",
-        ));
+    match header {
+        IrysBlockHeader::V1(_) => {}
+        IrysBlockHeader::V2(_) => {
+            if header.poa_chunk_required() && !tx.poa_chunk_row_exists(hash)? {
+                return Err(reject_stored_row(
+                    "IrysPoAChunks",
+                    hash,
+                    "missing poa chunk",
+                ));
+            }
+        }
     }
     Ok(())
 }

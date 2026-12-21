@@ -20,7 +20,6 @@ use irys_domain::{
     create_commitment_snapshot_for_block, create_epoch_snapshot_for_block,
     forkchoice_markers::ForkChoiceMarkers,
 };
-use irys_types::VersionDiscriminant as _;
 use irys_types::{
     BlockHash, Config, H256, IrysAddress, IrysBlockHeader, SealedBlock, SendTraced as _,
     SystemLedger, TokioServiceHandle, Traced, block_production::Seed,
@@ -2223,11 +2222,11 @@ pub fn get_block_header(
     let guard = block_tree.read();
     if let Some(block) = guard.get_block(&block_hash) {
         let mut block = block.clone();
-        if include_chunk
-            && block.version() >= 2
-            && block.poa_chunk_required()
-            && block.poa.chunk.is_none()
-        {
+        let missing_required_chunk = match &block {
+            IrysBlockHeader::V1(_) => false,
+            IrysBlockHeader::V2(_) => block.poa_chunk_required() && block.poa.chunk.is_none(),
+        };
+        if include_chunk && missing_required_chunk {
             eyre::bail!(
                 "poa chunk not present when reading the header {}",
                 block_hash

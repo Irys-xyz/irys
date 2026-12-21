@@ -612,7 +612,10 @@ impl IrysBlockHeader {
 
     /// A version 2 capacity header has no chunk. Every other header carries one.
     pub fn poa_chunk_required(&self) -> bool {
-        self.version() < 2 || self.poa.tx_path.is_some() || self.poa.data_path.is_some()
+        match self {
+            Self::V1(_) => true,
+            Self::V2(header) => header.poa.tx_path.is_some() || header.poa.data_path.is_some(),
+        }
     }
 
     /// Validate the signature and the PoA chunk carried by a full header.

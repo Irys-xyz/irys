@@ -1435,19 +1435,20 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ctx.config.signer().sign_block_header(&mut short_header)?;
         // Version 2 seal refuses a chunk whose hash is not chunk_hash. The
         // short chunk must still reach the prevalidation hash check.
-        let short_block = if short_header.version() >= 2 {
-            SealedBlock::new_unchecked(
+        let short_block = match &short_header {
+            IrysBlockHeader::V1(_) => {
+                let mut short_body = ctx.block.to_block_body();
+                short_body.block_hash = short_header.block_hash;
+                SealedBlock::new(
+                    short_header,
+                    short_body,
+                    irys_types::ConsensusConfig::testing().chain_id,
+                )?
+            }
+            IrysBlockHeader::V2(_) => SealedBlock::new_unchecked(
                 Arc::new(short_header),
                 ctx.block.transactions().as_ref().clone(),
-            )
-        } else {
-            let mut short_body = ctx.block.to_block_body();
-            short_body.block_hash = short_header.block_hash;
-            SealedBlock::new(
-                short_header,
-                short_body,
-                irys_types::ConsensusConfig::testing().chain_id,
-            )?
+            ),
         };
         let short_result = ctx.prevalidate(&short_block).await;
         assert!(

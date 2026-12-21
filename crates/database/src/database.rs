@@ -20,7 +20,6 @@ use crate::db::{IrysDatabaseExt as _, IrysDupCursorExt};
 use crate::metadata::MetadataKey;
 use crate::reth_ext::IrysRethDatabaseEnvMetricsExt as _;
 use crate::scoped_tx::{Cache, ScopedTxMut};
-use irys_types::VersionDiscriminant as _;
 use irys_types::data_tree::{Geometry, chunk_key, verify_data_chunk};
 use irys_types::ingress::CachedIngressProof;
 use irys_types::irys::IrysSigner;
@@ -894,11 +893,16 @@ pub fn block_header_by_hash<T: DbTx>(
         && b.poa_chunk_required()
     {
         b.poa.chunk = tx.get::<IrysPoAChunks>(*block_hash)?.map(Into::into);
-        if b.poa.chunk.is_none() && b.version() >= 2 {
-            eyre::bail!(
-                "poa chunk not present when reading the header {}",
-                block_hash
-            );
+        if b.poa.chunk.is_none() {
+            match b {
+                IrysBlockHeader::V1(_) => {}
+                IrysBlockHeader::V2(_) => {
+                    eyre::bail!(
+                        "poa chunk not present when reading the header {}",
+                        block_hash
+                    );
+                }
+            }
         }
         if b.poa.chunk.is_none() && b.height != 0 {
             tracing::error!(block.hash = ?b.block_hash, height = b.height,  target = "db::block_header", "poa chunk not present when reading the header");

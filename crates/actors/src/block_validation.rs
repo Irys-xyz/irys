@@ -1711,38 +1711,45 @@ pub fn block_header_fields_are_canonical(
     block: &IrysBlockHeader,
 ) -> Result<(), PreValidationError> {
     poa_fields_are_canonical(&block.poa)?;
-    if block.version() >= 2 {
-        // Paths are both absent or both non-empty here. A data PoA reads its
-        // ledger id. A capacity PoA does not, so the id would be free bytes.
-        if block.poa.ledger_id.is_some() && !block.poa.is_data_poa() {
-            return Err(PreValidationError::PoACapacityLedgerId);
-        }
-        // A version 2 capacity PoA carries no chunk. The entropy check uses
-        // `chunk_hash` and `solution_hash`. Version 1 still carries the chunk.
-        if block.poa.chunk.is_some() && block.poa.tx_path.is_none() && block.poa.data_path.is_none()
-        {
-            return Err(PreValidationError::PoACapacityChunkPresent);
-        }
-        if block.vdf_limiter_info.vdf_difficulty.is_some()
-            || block.vdf_limiter_info.next_vdf_difficulty.is_some()
-        {
-            return Err(PreValidationError::VDFCheckpointsInvalid(
-                "v2 header must leave vdf_difficulty and next_vdf_difficulty unset".to_owned(),
-            ));
-        }
-        for ledger in &block.system_ledgers {
-            if ledger.tx_ids.is_empty() {
-                return Err(PreValidationError::SystemLedgerEmpty {
-                    ledger_id: ledger.ledger_id,
-                });
+    match block {
+        IrysBlockHeader::V1(block) => {
+            if block.vdf_limiter_info.vdf_difficulty == Some(0)
+                && block.vdf_limiter_info.next_vdf_difficulty.is_some()
+            {
+                return Err(PreValidationError::VDFCheckpointsInvalid(
+                    "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+                ));
             }
         }
-    } else if block.vdf_limiter_info.vdf_difficulty == Some(0)
-        && block.vdf_limiter_info.next_vdf_difficulty.is_some()
-    {
-        return Err(PreValidationError::VDFCheckpointsInvalid(
-            "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
-        ));
+        IrysBlockHeader::V2(block) => {
+            // Paths are both absent or both non-empty here. A data PoA reads its
+            // ledger id. A capacity PoA does not, so the id would be free bytes.
+            if block.poa.ledger_id.is_some() && !block.poa.is_data_poa() {
+                return Err(PreValidationError::PoACapacityLedgerId);
+            }
+            // A version 2 capacity PoA carries no chunk. The entropy check uses
+            // `chunk_hash` and `solution_hash`. Version 1 still carries the chunk.
+            if block.poa.chunk.is_some()
+                && block.poa.tx_path.is_none()
+                && block.poa.data_path.is_none()
+            {
+                return Err(PreValidationError::PoACapacityChunkPresent);
+            }
+            if block.vdf_limiter_info.vdf_difficulty.is_some()
+                || block.vdf_limiter_info.next_vdf_difficulty.is_some()
+            {
+                return Err(PreValidationError::VDFCheckpointsInvalid(
+                    "v2 header must leave vdf_difficulty and next_vdf_difficulty unset".to_owned(),
+                ));
+            }
+            for ledger in &block.system_ledgers {
+                if ledger.tx_ids.is_empty() {
+                    return Err(PreValidationError::SystemLedgerEmpty {
+                        ledger_id: ledger.ledger_id,
+                    });
+                }
+            }
+        }
     }
     for dl in &block.data_ledgers {
         if dl.ledger_id != DataLedger::Publish as u32
@@ -2147,8 +2154,10 @@ pub async fn prevalidate_block(
 
     // A version 2 capacity header has no chunk. The blocking PoA check
     // rebuilds the entropy once and checks both hashes. This stage does not.
-    let v2_capacity =
-        block.version() >= 2 && block.poa.tx_path.is_none() && block.poa.data_path.is_none();
+    let v2_capacity = match block.as_ref() {
+        IrysBlockHeader::V1(_) => false,
+        IrysBlockHeader::V2(block) => block.poa.tx_path.is_none() && block.poa.data_path.is_none(),
+    };
     let poa_chunk: Option<&[u8]> = if v2_capacity {
         if block.poa.chunk.is_some() {
             return Err(PreValidationError::PoACapacityChunkPresent);
