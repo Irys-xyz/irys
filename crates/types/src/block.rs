@@ -2060,17 +2060,20 @@ mod tests {
             tx_ids: H256List(vec![]),
             total_chunks: 55,
             expires: None,
-            proofs: Some(IngressProofsList(vec![IngressProof::V2(IngressProofV2 {
-                signature: IrysSignature::new(Signature::test_signature()),
-                tx_id: H256::random(),
-                data_root: DataRoot(H256::random()),
-                data_size: 1,
-                chunk_start: 0,
-                chunk_end: 1,
-                ingress_root: crate::IngressRoot(H256::random()),
-                chain_id: 1,
-                anchor: H256::from([10_u8; 32]),
-            })])),
+            proofs: Some(IngressProofsList(vec![vec![
+                IngressProof::V2(IngressProofV2 {
+                    signature: IrysSignature::new(Signature::test_signature()),
+                    tx_id: H256::random(),
+                    data_root: DataRoot(H256::random()),
+                    data_size: 1,
+                    chunk_start: 0,
+                    chunk_end: 1,
+                    ingress_root: crate::IngressRoot(H256::random()),
+                    chain_id: 1,
+                    anchor: H256::from([10_u8; 32]),
+                })
+                .to_block_proof(),
+            ]])),
             required_proof_count: None,
         };
 
@@ -2118,7 +2121,8 @@ mod tests {
         let mut data = mock_header();
         let mut proof = IngressProof::default();
         proof.signature = IrysSignature::new(Signature::test_signature());
-        data.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
+        data.data_ledgers[DataLedger::Publish].proofs =
+            Some(IngressProofsList(vec![vec![proof.to_block_proof()]]));
 
         let mut buffer = vec![];
         alloy_rlp::Encodable::encode(&data, &mut buffer);
@@ -2327,11 +2331,11 @@ mod tests {
         let mut header = mock_header();
         let mut buf = vec![];
 
-        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![
-            IngressProof::default(),
-            IngressProof::default(),
-            IngressProof::default(),
-        ]));
+        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![vec![
+            IngressProof::default().to_block_proof(),
+            IngressProof::default().to_block_proof(),
+            IngressProof::default().to_block_proof(),
+        ]]));
 
         println!("{}", serde_json::to_string_pretty(&header).unwrap());
 
@@ -2471,7 +2475,8 @@ mod tests {
         let mut header = IrysBlockHeader::V1(mock_header());
         let mut proof = IngressProof::default();
         proof.signature = IrysSignature::new(Signature::test_signature());
-        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
+        header.data_ledgers[DataLedger::Publish].proofs =
+            Some(IngressProofsList(vec![vec![proof.to_block_proof()]]));
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         config.irys_signer().sign_block_header(&mut header).unwrap();
         assert!(header.is_signature_valid());
@@ -2480,7 +2485,7 @@ mod tests {
             .proofs
             .as_mut()
             .unwrap()
-            .0[0]
+            .0[0][0]
             .signature = IrysSignature::default();
 
         assert!(!header.is_signature_valid());

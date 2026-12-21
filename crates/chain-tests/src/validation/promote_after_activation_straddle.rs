@@ -296,7 +296,7 @@ async fn slow_heavy_promote_after_activation_straddle_rejected() -> eyre::Result
 
     let evil_strategy = EvilPublishStrategy {
         publish_tx: tx.header.clone(),
-        proofs: IngressProofsList(vec![proof]),
+        proofs: IngressProofsList(vec![vec![proof.to_block_proof()]]),
         prod: ProductionStrategy {
             inner: node.node_ctx.block_producer_inner.clone(),
         },
