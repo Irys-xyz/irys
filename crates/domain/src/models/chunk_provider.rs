@@ -1312,9 +1312,7 @@ mod tests {
     }
 
     fn opened_config(prefix: &str) -> (irys_testing_utils::utils::tempfile::TempDir, Config) {
-        let tmp = TempDirBuilder::new().prefix(prefix).with_tracing().build();
-        let config = bounds_testing_config(tmp.path().to_path_buf());
-        (tmp, config)
+        opened_span(prefix, 100)
     }
 
     fn opened_publish(
@@ -1336,19 +1334,6 @@ mod tests {
         let tmp = TempDirBuilder::new().prefix(prefix).with_tracing().build();
         let config = testing_config(tmp.path().to_path_buf(), chunks);
         (tmp, config)
-    }
-
-    fn bounds_testing_config(base_path: std::path::PathBuf) -> Config {
-        let node_config = NodeConfig {
-            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
-                chunk_size: 32,
-                num_chunks_in_partition: 100,
-                ..ConsensusConfig::testing()
-            }),
-            base_directory: base_path,
-            ..NodeConfig::testing()
-        };
-        Config::new_with_random_peer_id(node_config)
     }
 
     fn testing_publish_module(config: &Config) -> eyre::Result<StorageModule> {
@@ -1400,10 +1385,6 @@ mod tests {
             0,
             DataLedger::Publish,
         )
-    }
-
-    fn unpacked_chunks_for(tx: &irys_types::DataTransaction) -> eyre::Result<Vec<UnpackedChunk>> {
-        tx.data_chunks()
     }
 
     fn write_chunks(storage_module: &StorageModule, chunks: &[UnpackedChunk]) -> eyre::Result<()> {
@@ -1493,14 +1474,58 @@ mod tests {
         Config::new_with_random_peer_id(node_config)
     }
 
+    struct FaultGuard(fn());
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
     fn one_chunk(config: &Config, byte: u8) -> (DataTransaction, Vec<u8>) {
         let data = vec![byte; config.consensus.chunk_size as usize];
-        let signer = IrysSigner::random_signer(&config.consensus);
-        let tx = signer
-            .create_transaction(data.clone(), H256::zero())
-            .unwrap();
-        let tx = signer.sign_transaction(tx).unwrap();
+        let tx = signed_tx(config, data.clone());
         (tx, data)
+    }
+
+    fn seed_one_chunk(
+        sm: &StorageModule,
+        config: &Config,
+        ledger_offset: u64,
+        byte: u8,
+    ) -> eyre::Result<(DataTransaction, Vec<u8>)> {
+        let (tx, bytes) = one_chunk(config, byte);
+        pack_entropy(sm, config, 0);
+        index_one(sm, &tx, ledger_offset);
+        write_one(sm, &tx, &bytes);
+        sm.sync_pending_chunks()?;
+        Ok((tx, bytes))
+    }
+
+    fn overflow_module(config: &Config, id: usize, name: &str) -> (StorageModule, u64) {
+        let chunks = config.consensus.num_chunks_in_partition;
+        let slot = usize::try_from(u64::MAX / chunks).expect("slot index fits");
+        let start = (slot as u64) * chunks;
+        assert!(
+            start.checked_add(chunks).is_none(),
+            "the fixture must overflow the exclusive end"
+        );
+        let module = StorageModule::new(
+            &StorageModuleInfo {
+                id,
+                partition_assignment: Some(PartitionAssignment {
+                    slot_index: Some(slot),
+                    partition_hash: H256::repeat_byte(9),
+                    ..PartitionAssignment::default()
+                }),
+                submodules: vec![(
+                    partition_chunk_offset_ie!(0, u32::try_from(chunks).unwrap()),
+                    name.into(),
+                )],
+            },
+            config,
+        )
+        .expect("module with an overflowing slot");
+        (module, start)
     }
 
     fn index_one(sm: &StorageModule, tx: &DataTransaction, ledger_offset: u64) {
@@ -1738,7 +1763,6 @@ mod tests {
     fn span_skips_a_module_error_and_keeps_the_other_chunk() {
         let (tmp, config) = opened_span("span-skip-module-error", 4);
         let (hole_tx, hole_data) = one_chunk(&config, 3);
-        let (good_tx, good_data) = one_chunk(&config, 9);
 
         let hole = assigned(&config, 0, 0, "hdd0", 4);
         index_one(&hole, &hole_tx, 3);
@@ -1759,10 +1783,7 @@ mod tests {
 
         let good = assigned(&config, 1, 1, "hdd1", 4);
         // Zero-fill packing does not match the entropy `unpack` recomputes.
-        pack_entropy(&good, &config, 0);
-        index_one(&good, &good_tx, 4);
-        write_one(&good, &good_tx, &good_data);
-        good.sync_pending_chunks().expect("sync");
+        let (_good_tx, good_data) = seed_one_chunk(&good, &config, 4, 9).expect("seed good");
 
         let db = create_test_db(&tmp.path().join("db"));
         cache_one(&db, &config, &hole_tx, &hole_data);
@@ -1799,13 +1820,7 @@ mod tests {
     /// caller still receives the error.
     #[test]
     fn span_omits_one_cache_read_error() -> eyre::Result<()> {
-        struct ClearFault;
-        impl Drop for ClearFault {
-            fn drop(&mut self) {
-                set_cache_read_fault(None);
-            }
-        }
-        let _clear = ClearFault;
+        let _clear = FaultGuard(|| set_cache_read_fault(None));
 
         let (tmp, config) = opened_span("span-cache-read-error", 4);
         let chunk_size = config.consensus.chunk_size as usize;
@@ -1892,13 +1907,7 @@ mod tests {
     /// a span with a readable neighboring offset keeps that partial result.
     #[test]
     fn span_propagates_placement_index_errors() -> eyre::Result<()> {
-        struct ClearFault;
-        impl Drop for ClearFault {
-            fn drop(&mut self) {
-                set_placement_read_fault(None);
-            }
-        }
-        let _clear = ClearFault;
+        let _clear = FaultGuard(|| set_placement_read_fault(None));
 
         let (tmp, config) = opened_span("span-placement-read-error", 4);
         let chunk_size = config.consensus.chunk_size as usize;
@@ -1906,7 +1915,7 @@ mod tests {
         let bytes = patterned_bytes(0x6B, chunk_size * 2);
         let tx = signed_tx(&config, bytes);
         index_placement(&sm, &tx, 0)?;
-        let chunks = unpacked_chunks_for(&tx)?;
+        let chunks = tx.data_chunks()?;
 
         let db = create_test_db(&tmp.path().join("db"));
         cache_chunks(&db, &config, &tx, &chunks);
@@ -1941,13 +1950,7 @@ mod tests {
     /// reads of that one offset are one failed offset, so the span errors.
     #[test]
     fn span_errors_when_both_overlapping_modules_fail_one_offset() -> eyre::Result<()> {
-        struct ClearFault;
-        impl Drop for ClearFault {
-            fn drop(&mut self) {
-                set_placement_read_fault(None);
-            }
-        }
-        let _clear = ClearFault;
+        let _clear = FaultGuard(|| set_placement_read_fault(None));
 
         let (tmp, config) = opened_span("span-overlap-both-fail", 4);
         let old = assigned(&config, 0, 0, "hdd0", 4);
@@ -1970,38 +1973,49 @@ mod tests {
         Ok(())
     }
 
-    /// During slot turnover two modules cover one ledger offset. When one
-    /// module serves it, the other module's failed read does not fail the span.
-    #[test]
-    fn span_serves_an_offset_that_one_overlapping_module_reads() -> eyre::Result<()> {
-        struct ClearFault;
-        impl Drop for ClearFault {
-            fn drop(&mut self) {
-                set_placement_read_fault(None);
-            }
-        }
-        let _clear = ClearFault;
+    #[derive(Clone, Copy)]
+    enum SiblingFault {
+        Placement,
+        RangeRead,
+        SlotOverflow,
+    }
 
-        let (tmp, config) = opened_span("span-overlap-one-serves", 4);
+    /// When a healthy module holds the offset, a sibling module's placement
+    /// fault, range-read fault, or overflowing slot does not fail the span.
+    #[rstest::rstest]
+    #[case::placement(SiblingFault::Placement)]
+    #[case::range_read(SiblingFault::RangeRead)]
+    #[case::slot_overflow(SiblingFault::SlotOverflow)]
+    fn span_serves_healthy_copy_when_sibling_fails(
+        #[case] fault: SiblingFault,
+    ) -> eyre::Result<()> {
+        let _clear = FaultGuard(|| {
+            set_placement_read_fault(None);
+            set_module_range_read_fault(None);
+        });
+        let (tmp, config) = opened_span("span-sibling-fault", 4);
         let serving = assigned(&config, 0, 0, "hdd0", 4);
-        let failing = assigned(&config, 1, 0, "hdd1", 4);
-        let (tx, bytes) = one_chunk(&config, 5);
-        pack_entropy(&serving, &config, 0);
-        index_one(&serving, &tx, 0);
-        write_one(&serving, &tx, &bytes);
-        serving.sync_pending_chunks()?;
+        let (_tx, bytes) = seed_one_chunk(&serving, &config, 0, 5)?;
+        let failing = match fault {
+            SiblingFault::Placement => {
+                set_placement_read_fault(Some(0));
+                assigned(&config, 1, 0, "hdd1", 4)
+            }
+            SiblingFault::RangeRead => {
+                let m = assigned(&config, 1, 0, "hdd1", 4);
+                set_module_range_read_fault(Some(m.id));
+                m
+            }
+            SiblingFault::SlotOverflow => overflow_module(&config, 1, "hdd1").0,
+        };
 
         let db = create_test_db(&tmp.path().join("db"));
         let provider = make_provider(config, vec![Arc::new(serving), Arc::new(failing)], db);
-
-        set_placement_read_fault(Some(0));
-        let span = provider
-            .get_unpacked_chunks_by_ledger_span(
-                DataLedger::Publish,
-                LedgerChunkOffset::from(0),
-                LedgerChunkOffset::from(0),
-            )
-            .expect("the serving module's chunk is returned");
+        let span = provider.get_unpacked_chunks_by_ledger_span(
+            DataLedger::Publish,
+            LedgerChunkOffset::from(0),
+            LedgerChunkOffset::from(0),
+        )?;
         assert_eq!(span.len(), 1, "{span:?}");
         assert_eq!(span[0].1.bytes.0, bytes);
         Ok(())
@@ -2037,13 +2051,7 @@ mod tests {
     /// The span returns that error.
     #[test]
     fn span_errors_when_only_module_range_read_fails() {
-        struct ClearFault;
-        impl Drop for ClearFault {
-            fn drop(&mut self) {
-                set_module_range_read_fault(None);
-            }
-        }
-        let _clear = ClearFault;
+        let _clear = FaultGuard(|| set_module_range_read_fault(None));
 
         let (tmp, config) = opened_span("span-module-range-read-error", 4);
         let module = assigned(&config, 0, 0, "hdd0", 4);
@@ -2066,66 +2074,12 @@ mod tests {
         );
     }
 
-    /// One module cannot read its ledger range. The other module holds the
-    /// offset and the span returns that copy.
-    #[test]
-    fn span_serves_an_offset_when_another_module_range_read_fails() -> eyre::Result<()> {
-        struct ClearFault;
-        impl Drop for ClearFault {
-            fn drop(&mut self) {
-                set_module_range_read_fault(None);
-            }
-        }
-        let _clear = ClearFault;
-
-        let (tmp, config) = opened_span("span-module-range-healthy-replica", 4);
-        let serving = assigned(&config, 0, 0, "hdd0", 4);
-        let failing = assigned(&config, 1, 0, "hdd1", 4);
-        let (tx, bytes) = one_chunk(&config, 5);
-        pack_entropy(&serving, &config, 0);
-        index_one(&serving, &tx, 0);
-        write_one(&serving, &tx, &bytes);
-        serving.sync_pending_chunks()?;
-        set_module_range_read_fault(Some(failing.id));
-
-        let db = create_test_db(&tmp.path().join("db"));
-        let provider = make_provider(config, vec![Arc::new(serving), Arc::new(failing)], db);
-        let span = provider.get_unpacked_chunks_by_ledger_span(
-            DataLedger::Publish,
-            LedgerChunkOffset::from(0),
-            LedgerChunkOffset::from(0),
-        )?;
-
-        assert_eq!(span.len(), 1, "{span:?}");
-        assert_eq!(span[0].1.bytes.0, bytes);
-        Ok(())
-    }
-
     /// Four chunks at `u64::MAX / 4`: the start fits, the exclusive end does not.
     /// That offset is a failed read, not an empty span.
     #[test]
     fn span_errors_when_the_slot_end_overflows() {
         let (tmp, config) = opened_span("span-slot-end-overflow", 4);
-        let chunks = 4_u64;
-        let slot = usize::try_from(u64::MAX / chunks).expect("slot index fits");
-        let start = (slot as u64) * chunks;
-        assert!(
-            start.checked_add(chunks).is_none(),
-            "the fixture must overflow the exclusive end"
-        );
-        let module = StorageModule::new(
-            &StorageModuleInfo {
-                id: 0,
-                partition_assignment: Some(PartitionAssignment {
-                    slot_index: Some(slot),
-                    partition_hash: H256::repeat_byte(9),
-                    ..PartitionAssignment::default()
-                }),
-                submodules: vec![(partition_chunk_offset_ie!(0, 4), "hdd0".into())],
-            },
-            &config,
-        )
-        .expect("module with an overflowing slot");
+        let (module, start) = overflow_module(&config, 0, "hdd0");
         let db = create_test_db(&tmp.path().join("db"));
         let provider = make_provider(config, vec![Arc::new(module)], db);
         let _ = take_chunk_read_notes();
@@ -2152,26 +2106,7 @@ mod tests {
     #[test]
     fn point_read_of_an_offset_inside_an_overflowing_slot_is_an_error() {
         let (tmp, config) = opened_span("point-slot-end-overflow", 4);
-        let chunks = 4_u64;
-        let slot = usize::try_from(u64::MAX / chunks).expect("slot index fits");
-        let start = (slot as u64) * chunks;
-        assert!(
-            start.checked_add(chunks).is_none(),
-            "the fixture must overflow the exclusive end"
-        );
-        let module = StorageModule::new(
-            &StorageModuleInfo {
-                id: 0,
-                partition_assignment: Some(PartitionAssignment {
-                    slot_index: Some(slot),
-                    partition_hash: H256::repeat_byte(9),
-                    ..PartitionAssignment::default()
-                }),
-                submodules: vec![(partition_chunk_offset_ie!(0, 4), "hdd0".into())],
-            },
-            &config,
-        )
-        .expect("module with an overflowing slot");
+        let (module, start) = overflow_module(&config, 0, "hdd0");
         let db = create_test_db(&tmp.path().join("db"));
         let provider = make_provider(config, vec![Arc::new(module)], db);
 
@@ -2194,82 +2129,24 @@ mod tests {
         let before = sm.partition_assignment().expect("assigned");
         let db = create_test_db(&tmp.path().join("db"));
         let provider = make_provider(config, vec![Arc::clone(&sm)], db);
-        sm.pause_next_sync_at(
-            crate::models::storage_module::SyncPausePoint::AfterServeModuleSelected,
-        );
-        let reading = Arc::clone(&sm);
         let overflow_slot = usize::try_from(u64::MAX / 4).expect("slot index fits");
-        let result = std::thread::scope(|scope| {
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            scope.spawn(move || {
-                let result = provider
-                    .get_chunk_by_ledger_offset(DataLedger::Publish, LedgerChunkOffset::from(0));
-                let _ = done_tx.send(result);
-            });
-            struct Release<'a>(&'a StorageModule);
-            impl Drop for Release<'_> {
-                fn drop(&mut self) {
-                    self.0.release_sync_pause();
-                }
-            }
-            let _release = Release(&reading);
-            assert!(
-                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
-                "point read did not pause before the snapshot"
-            );
-            let mut moved = before;
-            moved.slot_index = Some(overflow_slot);
-            reading.set_memory_assignment(Some(moved));
-            reading.release_sync_pause();
-            done_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("point read finished")
-        });
-        match result {
-            Ok(None) => Ok(()),
-            other => {
-                eyre::bail!(
-                    "a slot move to an overflowing slot outside the offset must be a miss, got {other:?}"
-                )
-            }
-        }
-    }
-
-    /// The overflowing slot is present. A different slot that holds the chunk
-    /// still serves it.
-    #[test]
-    fn span_serves_a_healthy_copy_when_another_slot_end_overflows() -> eyre::Result<()> {
-        let (tmp, config) = opened_span("span-overflow-healthy-replica", 4);
-        let serving = assigned(&config, 0, 0, "hdd0", 4);
-        let (tx, bytes) = one_chunk(&config, 5);
-        pack_entropy(&serving, &config, 0);
-        index_one(&serving, &tx, 0);
-        write_one(&serving, &tx, &bytes);
-        serving.sync_pending_chunks()?;
-
-        let slot = usize::try_from(u64::MAX / 4).expect("slot index fits");
-        let overflow = StorageModule::new(
-            &StorageModuleInfo {
-                id: 1,
-                partition_assignment: Some(PartitionAssignment {
-                    slot_index: Some(slot),
-                    partition_hash: H256::repeat_byte(9),
-                    ..PartitionAssignment::default()
-                }),
-                submodules: vec![(partition_chunk_offset_ie!(0, 4), "hdd1".into())],
+        let result = read_during_pause(
+            &sm,
+            crate::models::storage_module::SyncPausePoint::AfterServeModuleSelected,
+            move || {
+                provider.get_chunk_by_ledger_offset(DataLedger::Publish, LedgerChunkOffset::from(0))
             },
-            &config,
-        )
-        .expect("module with an overflowing slot");
-        let db = create_test_db(&tmp.path().join("db"));
-        let provider = make_provider(config, vec![Arc::new(serving), Arc::new(overflow)], db);
-        let span = provider.get_unpacked_chunks_by_ledger_span(
-            DataLedger::Publish,
-            LedgerChunkOffset::from(0),
-            LedgerChunkOffset::from(0),
+            || {
+                let mut moved = before;
+                moved.slot_index = Some(overflow_slot);
+                sm.set_memory_assignment(Some(moved));
+                Ok(())
+            },
         )?;
-        assert_eq!(span.len(), 1, "{span:?}");
-        assert_eq!(span[0].1.bytes.0, bytes);
+        eyre::ensure!(
+            result.is_none(),
+            "a slot move to an overflowing slot outside the offset must be a miss, got {result:?}"
+        );
         Ok(())
     }
 
@@ -2277,13 +2154,7 @@ mod tests {
     /// cannot read its range. An empty span would hide that read.
     #[test]
     fn span_errors_when_a_range_read_fails_beside_an_empty_slot() {
-        struct ClearFault;
-        impl Drop for ClearFault {
-            fn drop(&mut self) {
-                set_module_range_read_fault(None);
-            }
-        }
-        let _clear = ClearFault;
+        let _clear = FaultGuard(|| set_module_range_read_fault(None));
 
         let (tmp, config) = opened_span("span-range-beside-empty", 4);
         let empty = assigned(&config, 0, 0, "hdd0", 4);
@@ -2374,24 +2245,19 @@ mod tests {
         Ok(())
     }
 
-    /// Pause the span read at `point`, run `during`, then return the span.
+    /// Pause a read at `point`, run `during`, then return the read's result.
     /// The release runs before the join, including when `during` fails.
-    fn span_during_pause(
+    fn read_during_pause<T: Send>(
         sm: &StorageModule,
-        provider: ChunkProvider,
         point: crate::models::storage_module::SyncPausePoint,
+        call: impl FnOnce() -> eyre::Result<T> + Send,
         during: impl FnOnce() -> eyre::Result<()> + Send,
-    ) -> eyre::Result<Vec<(LedgerChunkOffset, UnpackedChunk)>> {
+    ) -> eyre::Result<T> {
         sm.pause_next_sync_at(point);
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
             scope.spawn(move || {
-                let span = provider.get_unpacked_chunks_by_ledger_span(
-                    DataLedger::Publish,
-                    LedgerChunkOffset::from(0),
-                    LedgerChunkOffset::from(0),
-                );
-                let _ = tx.send(span);
+                let _ = tx.send(call());
             });
             struct Release<'a>(&'a StorageModule);
             impl Drop for Release<'_> {
@@ -2404,15 +2270,15 @@ mod tests {
             let during_result = if paused {
                 during()
             } else {
-                Err(eyre::eyre!("span did not pause at {point:?}"))
+                Err(eyre::eyre!("read did not pause at {point:?}"))
             };
             drop(release);
-            let span = rx
+            let out = rx
                 .recv_timeout(std::time::Duration::from_secs(5))
-                .map_err(|_| eyre::eyre!("span did not finish"))?
-                .map_err(|error| eyre::eyre!("span failed: {error}"))?;
+                .map_err(|_| eyre::eyre!("read did not finish"))?
+                .map_err(|error| eyre::eyre!("read failed: {error}"))?;
             during_result?;
-            Ok(span)
+            Ok(out)
         })
     }
 
@@ -2423,19 +2289,21 @@ mod tests {
     fn a_slot_move_between_span_translation_and_the_read_returns_nothing() -> eyre::Result<()> {
         let (tmp, config) = opened_span("span-slot-move", 8);
         let sm = assigned(&config, 0, 0, "hdd0", 8);
-        let (tx, bytes) = one_chunk(&config, 1);
-        pack_entropy(&sm, &config, 0);
-        index_one(&sm, &tx, 0);
-        write_one(&sm, &tx, &bytes);
-        sm.sync_pending_chunks()?;
+        let _ = seed_one_chunk(&sm, &config, 0, 1)?;
         let sm = Arc::new(sm);
         let before = sm.partition_assignment().expect("assigned");
         let db = create_test_db(&tmp.path().join("db"));
         let provider = make_provider(config, vec![Arc::clone(&sm)], db);
-        let span = span_during_pause(
+        let span = read_during_pause(
             &sm,
-            provider,
             crate::models::storage_module::SyncPausePoint::AfterLedgerTranslation,
+            move || {
+                provider.get_unpacked_chunks_by_ledger_span(
+                    DataLedger::Publish,
+                    LedgerChunkOffset::from(0),
+                    LedgerChunkOffset::from(0),
+                )
+            },
             || {
                 let mut moved = before;
                 moved.slot_index = Some(1);
@@ -2468,10 +2336,16 @@ mod tests {
         cache_one(&db, &config, &tx_b, &bytes_b);
         let chunk_size = config.consensus.chunk_size;
         let provider = make_provider(config, vec![Arc::clone(&sm)], db);
-        let span = span_during_pause(
+        let span = read_during_pause(
             &sm,
-            provider,
             crate::models::storage_module::SyncPausePoint::AfterSpanPreCacheCheck,
+            move || {
+                provider.get_unpacked_chunks_by_ledger_span(
+                    DataLedger::Publish,
+                    LedgerChunkOffset::from(0),
+                    LedgerChunkOffset::from(0),
+                )
+            },
             || {
                 let mut moved = before;
                 moved.slot_index = Some(1);
@@ -2559,11 +2433,7 @@ mod tests {
         let mut submit = sm.partition_assignment().expect("assigned");
         submit.ledger_id = Some(DataLedger::Submit as u32);
         sm.set_memory_assignment(Some(submit));
-        let (tx, bytes) = one_chunk(&config, 0x11);
-        pack_entropy(&sm, &config, 0);
-        index_one(&sm, &tx, *ledger_offset);
-        write_one(&sm, &tx, &bytes);
-        sm.sync_pending_chunks()?;
+        let (_tx, bytes) = seed_one_chunk(&sm, &config, *ledger_offset, 0x11)?;
         let sm = Arc::new(sm);
         let before = sm.partition_assignment().expect("assigned");
         let db = create_test_db(&tmp.path().join("db"));
@@ -2587,14 +2457,11 @@ mod tests {
             );
         }
 
-        sm.pause_next_sync_at(
+        read_during_pause(
+            &sm,
             crate::models::storage_module::SyncPausePoint::AfterServeModuleSelected,
-        );
-        let reading = Arc::clone(&sm);
-        std::thread::scope(|scope| -> eyre::Result<bool> {
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            scope.spawn(move || {
-                let served = if span {
+            move || {
+                if span {
                     provider
                         .get_unpacked_chunks_by_ledger_span(
                             DataLedger::Submit,
@@ -2606,37 +2473,23 @@ mod tests {
                     provider
                         .get_chunk_by_ledger_offset(DataLedger::Submit, ledger_offset)
                         .map(|chunk| chunk.is_some())
-                };
-                let _ = done_tx.send(served);
-            });
-            struct Release<'a>(&'a StorageModule);
-            impl Drop for Release<'_> {
-                fn drop(&mut self) {
-                    self.0.release_sync_pause();
                 }
-            }
-            let _release = Release(&reading);
-            eyre::ensure!(
-                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
-                "serve did not pause before the snapshot capture"
-            );
-            let mut moved = before;
-            if let Some((_, new_slot)) = slot_move {
-                moved.slot_index = Some(new_slot);
-            } else {
-                moved.ledger_id = Some(DataLedger::Publish as u32);
-            }
-            eyre::ensure!(
-                moved.entropy_identity() == before.entropy_identity(),
-                "the assignment change moved the entropy identity"
-            );
-            reading.set_memory_assignment(Some(moved));
-            reading.release_sync_pause();
-            done_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .map_err(|_| eyre::eyre!("serve did not finish"))?
-                .map_err(|error| eyre::eyre!("serve failed: {error}"))
-        })
+            },
+            || {
+                let mut moved = before;
+                if let Some((_, new_slot)) = slot_move {
+                    moved.slot_index = Some(new_slot);
+                } else {
+                    moved.ledger_id = Some(DataLedger::Publish as u32);
+                }
+                eyre::ensure!(
+                    moved.entropy_identity() == before.entropy_identity(),
+                    "the assignment change moved the entropy identity"
+                );
+                sm.set_memory_assignment(Some(moved));
+                Ok(())
+            },
+        )
     }
 
     /// A storage read error is not a hole. A hole stays absent. A span fails
@@ -2645,21 +2498,13 @@ mod tests {
     fn storage_read_error_is_not_a_missing_chunk() -> eyre::Result<()> {
         let (tmp, config) = opened_span("chunk-read-error", 4);
         let broken = assigned(&config, 0, 0, "hdd0", 4);
-        let (tx, data) = one_chunk(&config, 7);
-        pack_entropy(&broken, &config, 0);
-        index_one(&broken, &tx, 0);
-        write_one(&broken, &tx, &data);
-        broken.sync_pending_chunks()?;
+        let (tx, data) = seed_one_chunk(&broken, &config, 0, 7)?;
 
         let (hole_tx, _) = one_chunk(&config, 3);
         index_one(&broken, &hole_tx, 1);
 
         let good = assigned(&config, 1, 1, "hdd1", 4);
-        let (good_tx, good_data) = one_chunk(&config, 9);
-        pack_entropy(&good, &config, 0);
-        index_one(&good, &good_tx, 4);
-        write_one(&good, &good_tx, &good_data);
-        good.sync_pending_chunks()?;
+        let (_good_tx, good_data) = seed_one_chunk(&good, &config, 4, 9)?;
 
         let db = create_test_db(&tmp.path().join("db"));
         let provider = make_provider(config.clone(), vec![Arc::new(broken), Arc::new(good)], db);
@@ -2750,26 +2595,15 @@ mod tests {
         Ok(())
     }
 
-    struct ClearIndexFault;
-    impl Drop for ClearIndexFault {
-        fn drop(&mut self) {
-            set_data_root_index_faults(0);
-        }
-    }
-
     /// The first module's index read fails. The second holds the data commitment, so
     /// the chunk is served. With only the failing module, the error is returned.
     #[test]
     fn placement_scan_serves_a_later_module_after_an_index_error() -> eyre::Result<()> {
-        let _clear = ClearIndexFault;
+        let _clear = FaultGuard(|| set_data_root_index_faults(0));
         let (tmp, config) = opened_span("placement-scan-later-module", 4);
-        let (tx, data) = one_chunk(&config, 7);
         let broken = assigned(&config, 0, 0, "hdd0", 4);
         let good = assigned(&config, 1, 1, "hdd1", 4);
-        pack_entropy(&good, &config, 0);
-        index_one(&good, &tx, 4);
-        write_one(&good, &tx, &data);
-        good.sync_pending_chunks()?;
+        let (tx, data) = seed_one_chunk(&good, &config, 4, 7)?;
         let broken = Arc::new(broken);
         let good = Arc::new(good);
 
@@ -2818,7 +2652,7 @@ mod tests {
     /// An index error is not a hole. The cache is still tried, and a hit is served.
     #[test]
     fn placement_scan_serves_the_cache_after_an_index_error() -> eyre::Result<()> {
-        let _clear = ClearIndexFault;
+        let _clear = FaultGuard(|| set_data_root_index_faults(0));
         let (tmp, config) = opened_span("placement-scan-cache", 4);
         let (tx, data) = one_chunk(&config, 11);
         let broken = Arc::new(assigned(&config, 0, 0, "hdd0", 4));
@@ -2851,7 +2685,7 @@ mod tests {
     /// ledger offsets. With only the failing module, the error is returned.
     #[test]
     fn placement_scan_returns_later_ledger_offsets_after_an_index_error() -> eyre::Result<()> {
-        let _clear = ClearIndexFault;
+        let _clear = FaultGuard(|| set_data_root_index_faults(0));
         let (tmp, config) = opened_span("placement-scan-offsets", 4);
         let (tx, _data) = one_chunk(&config, 9);
         let data_commitment = tx.header.data_commitment(&config.data_tree_geometry());
