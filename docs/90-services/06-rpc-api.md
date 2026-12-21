@@ -244,12 +244,14 @@ not used.
 
 The placement scan reads at most 64 rows (malformed rows count; the deferred
 look-ahead key does not). If the scan stops early and more than 16 paths are
-still missing, or if any path remains missing after checking the cache, the
-node returns `503`. If the scan finishes with more than 16 missing paths
-(including chunks a storage module failed to read), the node skips the cache
-and returns `400`. If 1 to 16 paths are missing, the node checks the cache.
-It can serve the range only if it finds and verifies every path. A range whose
-paths are in storage modules can still be 256 chunks.
+still missing, or if the scan stopped early and any path remains missing after
+checking the cache, the node returns `503`. If the scan finishes with more than
+16 missing paths (including chunks a storage module failed to read), the node
+skips the cache and returns `400`. If 1 to 16 paths are missing, the node
+checks the cache and serves the range only if it finds and verifies every path
+(otherwise a finished scan returns `404` on a clean miss or `500` on an
+unrecovered read error). A range whose paths are in storage modules can still
+be 256 chunks.
 
 When both bounds are set, the response adds `chunkRange`:
 
