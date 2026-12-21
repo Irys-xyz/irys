@@ -476,7 +476,7 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
                                 .map(|proof| {
                                     proof
                                         .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
-                                        .recover_signer()
+                                        .recover_signer(&self.inner().config.data_tree_geometry())
                                         .expect("valid test proof")
                                 })
                                 .collect(),

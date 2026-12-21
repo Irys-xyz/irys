@@ -506,7 +506,7 @@ impl<'a> ShadowTxGenerator<'a> {
                         .iter()
                         .map(|proof| {
                             proof
-                                .recover_signer()
+                                .recover_signer(&geometry)
                                 .map_err(|error| ShadowTxGenError::Structural(error.to_string()))
                         })
                         .collect::<Result<Vec<_>>>()

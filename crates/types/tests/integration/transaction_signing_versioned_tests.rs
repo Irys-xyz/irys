@@ -1,8 +1,8 @@
 use irys_types::irys::IrysSigner;
 use irys_types::versioning::Signable as _;
 use irys_types::{
-    CommitmentTransaction, ConsensusConfig, DataTransaction, DataTransactionHeader, IngressProof,
-    IrysBlockHeader,
+    CommitmentTransaction, ConsensusConfig, DataRoot, DataTransaction, DataTransactionHeader, H256,
+    IngressProof, IngressRoot, IrysBlockHeader, ingress::IngressProofV2,
 };
 
 #[test]
@@ -95,30 +95,36 @@ fn block_header_signing_uses_discriminant() {
 }
 
 #[test]
-fn ingress_proof_signing_uses_discriminant() {
+fn ingress_proof_signature_matches_the_tagged_digest() {
     let config = ConsensusConfig::testing();
     let signer = IrysSigner::random_signer(&config);
-    let mut proof = IngressProof::default();
-
-    // Test that the preimage used for signing starts with the version discriminant
-    let mut buf = Vec::new();
-    proof.encode_for_signing(&mut buf);
-    // needs to be a slice so we can advance past the header
-    let buf = &mut &buf[..];
-    // decode the header
-    let _hdr = alloy_rlp::Header::decode(buf).unwrap();
-    assert_eq!(buf[0], 2);
-
-    // Actually test signing works with the versioned structure
+    let geometry = signer.data_tree_geometry;
+    let mut proof = IngressProof::V2(IngressProofV2 {
+        signature: Default::default(),
+        tx_id: H256::repeat_byte(0x11),
+        data_root: DataRoot(H256::repeat_byte(0x22)),
+        data_size: geometry.chunk_size(),
+        chunk_start: 0,
+        chunk_end: 1,
+        ingress_root: IngressRoot(H256::repeat_byte(0x33)),
+        chain_id: config.chain_id,
+        anchor: H256::repeat_byte(0x44),
+    });
     signer
         .sign_ingress_proof(&mut proof)
         .expect("signing should succeed");
 
-    // Verify the signature is valid
-    let sig_hash = proof.signature_hash();
-    assert!(
-        proof
-            .signature
-            .validate_signature(sig_hash, signer.address())
+    let digest = irys_data_tree::ingress_proof_signing_digest(
+        &geometry,
+        proof.chain_id,
+        &proof.tx_id.0,
+        &proof.data_root.into(),
+        proof.data_size,
+        proof.chunk_start,
+        proof.chunk_end,
+        &proof.ingress_root.into(),
+        &proof.anchor.0,
     );
+    assert_eq!(proof.signing_digest(&geometry), digest);
+    assert!(proof.signature.validate_signature(digest, signer.address()));
 }

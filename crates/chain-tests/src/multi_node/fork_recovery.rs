@@ -1215,7 +1215,7 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
                 &peer_c_b2_submit_tx.header,
                 node_c.node_ctx.config.consensus.chain_id,
             )
-            .recover_signer()?;
+            .recover_signer(&node_c.node_ctx.config.data_tree_geometry())?;
         assert!(
             [b_signer.address(), c_signer.address()].contains(&proof_signer),
             "unexpected proof signer {proof_signer}"

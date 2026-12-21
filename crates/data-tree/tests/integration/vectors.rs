@@ -173,9 +173,10 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 12] = [
+const FILE_NAMES: [&str; 13] = [
     "chunk_proofs.json",
     "ingress-independent.json",
+    "ingress-proof-signature.json",
     "ingress.json",
     "multi_segment.json",
     "negative.json",

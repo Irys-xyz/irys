@@ -191,7 +191,7 @@ impl IrysSigner {
     }
 
     pub fn sign_ingress_proof(&self, proof: &mut IngressProof) -> Result<()> {
-        let prehash = proof.signature_hash();
+        let prehash = proof.signing_digest(&self.data_tree_geometry);
         let signature: Signature = self.signer.sign_prehash_recoverable(&prehash)?.into();
         proof.signature = IrysSignature::new(signature);
 
