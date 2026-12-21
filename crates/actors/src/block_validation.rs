@@ -11147,6 +11147,40 @@ mod tests {
         ));
     }
 
+    /// The decoder is the only consensus check that a proof's range is not empty
+    /// and stays inside its transaction. The transaction here has two chunks.
+    #[rstest::rstest]
+    #[case::full_range(0, 2, true)]
+    #[case::empty_range(1, 1, false)]
+    #[case::reversed_range(2, 1, false)]
+    #[case::end_after_the_last_chunk(0, 3, false)]
+    fn publish_proof_range_must_be_inside_its_transaction(
+        #[case] chunk_start: u32,
+        #[case] chunk_end: u32,
+        #[case] is_valid: bool,
+    ) {
+        let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
+        let root = DataRoot(H256::repeat_byte(46));
+        let tx = publish_tx_header(H256::repeat_byte(47), root, 5);
+        let mut ledger = publish_ledger_with_proofs(vec![tx.id], 1, Some(1));
+        ledger.proofs = Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
+            signed_range_proof(&signer, tx.id, root, 5, chunk_start, chunk_end),
+        ]]));
+
+        let decoded = decode_test_groups(&ledger, std::slice::from_ref(&tx), 80);
+        if is_valid {
+            assert_eq!(decoded.unwrap()[0].proofs[0].chunk_end, chunk_end);
+        } else {
+            assert!(matches!(
+                decoded,
+                Err(PreValidationError::IngressProofCoverageRule {
+                    tx_id,
+                    rule: CoverageRuleError::InvalidProofRange { proof_index: 0 },
+                }) if tx_id == tx.id
+            ));
+        }
+    }
+
     /// Two transactions with the same data: only the group order tells their
     /// proofs apart.
     #[test]
