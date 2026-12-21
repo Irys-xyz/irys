@@ -1194,8 +1194,9 @@ mod tests {
             chain_id: consensus.chain_id,
             anchor: H256::repeat_byte(4),
         });
+        let geometry = consensus.data_tree_geometry().unwrap();
         signer.sign_ingress_proof(&mut proof).unwrap();
-        let expected_signer = proof.recover_signer().unwrap();
+        let expected_signer = proof.recover_signer(&geometry).unwrap();
         assert_eq!(expected_signer, signer.address());
         let expected_hash =
             ingress_proofs_hash(&IngressProofsList(vec![vec![proof.to_block_proof()]]));
@@ -1213,7 +1214,7 @@ mod tests {
             serde_json::from_value(value).unwrap_or_else(|err| panic!("recovery {recovery}: {err}"))
         };
         let signer_and_hash = |decoded: &crate::IngressProof| {
-            let signer = decoded.recover_signer().unwrap();
+            let signer = decoded.recover_signer(&geometry).unwrap();
             let hash =
                 ingress_proofs_hash(&IngressProofsList(vec![vec![decoded.to_block_proof()]]));
             (signer, hash)

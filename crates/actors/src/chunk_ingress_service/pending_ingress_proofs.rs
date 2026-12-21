@@ -10,7 +10,7 @@ pub(crate) struct PendingIngressProof {
 
 /// Ingress proofs parked because their anchor is unknown or not canonical.
 ///
-/// Keyed by [`IngressProof::id`] (signature hash). Indexed by anchor so a
+/// Keyed by [`IngressProof::id`] (signing digest and signature). Indexed by anchor so a
 /// newly imported block can drain only the proofs waiting on it.
 #[derive(Debug)]
 pub(crate) struct PendingIngressProofs {
@@ -53,8 +53,9 @@ impl PendingIngressProofs {
         signer_cap: usize,
         anchor_height: Option<u64>,
         parked_at_height: u64,
+        geometry: &irys_data_tree::Geometry,
     ) -> bool {
-        let id = proof.id();
+        let id = proof.id(geometry);
         let new_anchor = proof.anchor;
         if let Some((_, existing_signer, existing_anchor_height, existing_parked_at_height)) =
             self.by_id.get(&id)
@@ -180,6 +181,24 @@ mod tests {
     use irys_types::ingress::IngressProofV2;
     use irys_types::{IrysAddress, IrysSignature, Signature};
 
+    fn park(
+        cache: &mut PendingIngressProofs,
+        proof: IngressProof,
+        signer: IrysAddress,
+        cap: usize,
+        height: Option<u64>,
+        parked: u64,
+    ) -> bool {
+        cache.put(
+            proof,
+            signer,
+            cap,
+            height,
+            parked,
+            &irys_data_tree::Geometry::TESTING,
+        )
+    }
+
     fn dummy_proof(sig_seed: u64, anchor: H256) -> IngressProof {
         let mut r_s = [0_u8; 64];
         r_s[0] = sig_seed as u8;
@@ -202,9 +221,24 @@ mod tests {
         let mut cache = PendingIngressProofs::new(2);
         let a = H256::from([1_u8; 32]);
         let signer = IrysAddress::repeat_byte(1);
-        assert!(cache.put(dummy_proof(1, a), signer, usize::MAX, Some(0), 0));
-        assert!(cache.put(dummy_proof(2, a), signer, usize::MAX, Some(0), 0));
-        assert!(!cache.put(
+        assert!(park(
+            &mut cache,
+            dummy_proof(1, a),
+            signer,
+            usize::MAX,
+            Some(0),
+            0
+        ));
+        assert!(park(
+            &mut cache,
+            dummy_proof(2, a),
+            signer,
+            usize::MAX,
+            Some(0),
+            0
+        ));
+        assert!(!park(
+            &mut cache,
             dummy_proof(3, a),
             IrysAddress::repeat_byte(2),
             usize::MAX,
@@ -220,11 +254,12 @@ mod tests {
         let a = H256::from([1_u8; 32]);
         let first = dummy_proof(1, a);
         let replacement = first.clone();
-        let id = first.id();
+        let geometry = irys_data_tree::Geometry::TESTING;
+        let id = first.id(&geometry);
         let signer = IrysAddress::repeat_byte(1);
-        assert!(cache.put(first, signer, 1, Some(0), 0));
-        assert_eq!(replacement.id(), id);
-        assert!(cache.put(replacement, signer, 1, Some(0), 0));
+        assert!(park(&mut cache, first, signer, 1, Some(0), 0));
+        assert_eq!(replacement.id(&geometry), id);
+        assert!(park(&mut cache, replacement, signer, 1, Some(0), 0));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.take_for_anchor(a, 0, 0).len(), 1);
     }
@@ -235,9 +270,30 @@ mod tests {
         let a = H256::from([1_u8; 32]);
         let b = H256::from([2_u8; 32]);
         let signer = IrysAddress::repeat_byte(1);
-        assert!(cache.put(dummy_proof(1, a), signer, usize::MAX, Some(0), 0));
-        assert!(cache.put(dummy_proof(2, a), signer, usize::MAX, Some(0), 0));
-        assert!(cache.put(dummy_proof(3, b), signer, usize::MAX, Some(0), 0));
+        assert!(park(
+            &mut cache,
+            dummy_proof(1, a),
+            signer,
+            usize::MAX,
+            Some(0),
+            0
+        ));
+        assert!(park(
+            &mut cache,
+            dummy_proof(2, a),
+            signer,
+            usize::MAX,
+            Some(0),
+            0
+        ));
+        assert!(park(
+            &mut cache,
+            dummy_proof(3, b),
+            signer,
+            usize::MAX,
+            Some(0),
+            0
+        ));
 
         let drained = cache.take_for_anchor(a, 0, 0);
         assert_eq!(drained.len(), 2);
@@ -251,8 +307,22 @@ mod tests {
         let mut cache = PendingIngressProofs::new(8);
         let anchor = H256::from([1_u8; 32]);
         let signer = IrysAddress::repeat_byte(1);
-        assert!(cache.put(dummy_proof(1, anchor), signer, usize::MAX, None, 10));
-        assert!(cache.put(dummy_proof(1, anchor), signer, usize::MAX, None, 14));
+        assert!(park(
+            &mut cache,
+            dummy_proof(1, anchor),
+            signer,
+            usize::MAX,
+            None,
+            10
+        ));
+        assert!(park(
+            &mut cache,
+            dummy_proof(1, anchor),
+            signer,
+            usize::MAX,
+            None,
+            14
+        ));
 
         assert!(
             cache
@@ -280,7 +350,8 @@ mod tests {
         let anchor = H256::from([1_u8; 32]);
         let first_signer = IrysAddress::repeat_byte(1);
         for seed in 0..cap {
-            assert!(cache.put(
+            assert!(park(
+                &mut cache,
                 dummy_proof(seed as u64, anchor),
                 first_signer,
                 cap,
@@ -288,7 +359,8 @@ mod tests {
                 0
             ));
         }
-        assert!(!cache.put(
+        assert!(!park(
+            &mut cache,
             dummy_proof(cap as u64, anchor),
             first_signer,
             cap,
@@ -296,7 +368,8 @@ mod tests {
             0,
         ));
 
-        assert!(cache.put(
+        assert!(park(
+            &mut cache,
             dummy_proof((cap + 1) as u64, anchor),
             IrysAddress::repeat_byte(2),
             cap,
@@ -306,7 +379,8 @@ mod tests {
         assert_eq!(cache.len(), cap + 1);
 
         assert_eq!(cache.take_for_anchor(anchor, 0, 0).len(), cap + 1);
-        assert!(cache.put(
+        assert!(park(
+            &mut cache,
             dummy_proof((cap + 2) as u64, anchor),
             first_signer,
             cap,
@@ -325,9 +399,23 @@ mod tests {
         let signer = IrysAddress::repeat_byte(1);
 
         for seed in 0..cap {
-            assert!(cache.put(dummy_proof(seed as u64, anchor), signer, cap, Some(0), 0));
+            assert!(park(
+                &mut cache,
+                dummy_proof(seed as u64, anchor),
+                signer,
+                cap,
+                Some(0),
+                0
+            ));
         }
-        assert!(!cache.put(dummy_proof(cap as u64, anchor), signer, cap, Some(0), 0));
+        assert!(!park(
+            &mut cache,
+            dummy_proof(cap as u64, anchor),
+            signer,
+            cap,
+            Some(0),
+            0
+        ));
         assert_eq!(cache.len(), cap);
     }
 
@@ -337,9 +425,30 @@ mod tests {
         let anchor = H256::from([1_u8; 32]);
         let signer = IrysAddress::repeat_byte(1);
 
-        assert!(cache.put(dummy_proof(1, anchor), signer, 1, Some(0), 0));
-        assert!(cache.put(dummy_proof(2, anchor), signer, 2, Some(0), 0));
-        assert!(!cache.put(dummy_proof(3, anchor), signer, 1, Some(0), 0));
+        assert!(park(
+            &mut cache,
+            dummy_proof(1, anchor),
+            signer,
+            1,
+            Some(0),
+            0
+        ));
+        assert!(park(
+            &mut cache,
+            dummy_proof(2, anchor),
+            signer,
+            2,
+            Some(0),
+            0
+        ));
+        assert!(!park(
+            &mut cache,
+            dummy_proof(3, anchor),
+            signer,
+            1,
+            Some(0),
+            0
+        ));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.signer_count(signer), 2);
     }

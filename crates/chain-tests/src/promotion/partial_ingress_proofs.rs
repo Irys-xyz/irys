@@ -472,6 +472,7 @@ fn assert_promoted_tx_proofs(
         .get_epoch_snapshot(&promotion_block.previous_block_hash)
         .expect("promotion parent has an epoch snapshot")
         .partition_chunks();
+    let geometry = network.config.consensus_config().data_tree_geometry()?;
     let groups = split_into_groups(
         &proofs,
         &[(
@@ -479,7 +480,7 @@ fn assert_promoted_tx_proofs(
             target.header.data_root,
             target.header.data_size,
         )],
-        &network.config.consensus_config().data_tree_geometry()?,
+        &geometry,
         usize::from(
             network
                 .config
@@ -493,7 +494,7 @@ fn assert_promoted_tx_proofs(
     let signers = group
         .proofs
         .iter()
-        .map(irys_types::IngressProof::recover_signer)
+        .map(|proof| proof.recover_signer(&geometry))
         .collect::<eyre::Result<Vec<_>>>()?;
     check_group_order(
         0,
@@ -729,12 +730,13 @@ fn cached_proof_ids_and_anchors(
     node: &IrysNodeTest<IrysNodeCtx>,
     target: &DataTransaction,
 ) -> eyre::Result<BTreeSet<(H256, H256)>> {
+    let geometry = node.node_ctx.config.data_tree_geometry();
     Ok(node
         .node_ctx
         .db
         .view_cache_eyre(|read_tx| irys_database::ingress_proofs_by_tx(read_tx, target.header.id))?
         .into_iter()
-        .map(|(_, cached)| (cached.proof.id(), cached.proof.anchor))
+        .map(|(_, cached)| (cached.proof.id(&geometry), cached.proof.anchor))
         .collect())
 }
 
@@ -1236,6 +1238,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
             proof.to_ingress_proof(&target.header, network.config.consensus_config().chain_id)
         })
         .collect::<Vec<_>>();
+    let geometry = network.config.consensus_config().data_tree_geometry()?;
     let groups = split_into_groups(
         &proofs,
         &[(
@@ -1243,7 +1246,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
             target.header.data_root,
             target.header.data_size,
         )],
-        &network.config.consensus_config().data_tree_geometry()?,
+        &geometry,
         usize::from(
             network
                 .config
@@ -1256,7 +1259,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
     let signers = group
         .proofs
         .iter()
-        .map(irys_types::IngressProof::recover_signer)
+        .map(|proof| proof.recover_signer(&geometry))
         .collect::<eyre::Result<Vec<_>>>()?;
     let slot_ranges = touched_slot_ranges(
         submit_start_offset,
@@ -1381,6 +1384,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
     let old_slot_ranges = touched_slot_ranges(old_submit_start_offset, 15, partition_chunks);
     let mut common_proofs = BTreeSet::new();
     let mut common_proof_ids_and_anchors = BTreeSet::new();
+    let geometry = network.config.consensus_config().data_tree_geometry()?;
     for proof_signer in [
         network.genesis_node.cfg.signer(),
         network.first_peer_node.cfg.signer(),
@@ -1398,7 +1402,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
             common_parent.block_hash,
         )?;
         common_proofs.insert((proof_signer.address(), proof.chunk_start, proof.chunk_end));
-        common_proof_ids_and_anchors.insert((proof.id(), proof.anchor));
+        common_proof_ids_and_anchors.insert((proof.id(&geometry), proof.anchor));
         assert!(
             network.genesis_node.ingest_ingress_proof(proof).await?,
             "common-ancestor proof must reach a final outcome"
@@ -1651,7 +1655,11 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         .map(|proof| {
             let proof =
                 proof.to_ingress_proof(&target.header, network.config.consensus_config().chain_id);
-            Ok((proof.recover_signer()?, proof.chunk_start, proof.chunk_end))
+            Ok((
+                proof.recover_signer(&geometry)?,
+                proof.chunk_start,
+                proof.chunk_end,
+            ))
         })
         .collect::<eyre::Result<BTreeSet<_>>>()?;
     assert!(

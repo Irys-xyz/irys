@@ -247,18 +247,23 @@ mod tests {
             H256::random(),
         )
         .expect("sign reanchored proof");
-        assert_ne!(first.id(), reanchored.id());
+        let geometry = signer.data_tree_geometry;
+        assert_ne!(first.id(&geometry), reanchored.id(&geometry));
 
         let cache = GossipCache::new();
         let peer = IrysPeerId::from(signer.address());
         cache
-            .record_seen(peer, GossipCacheKey::ingress_proof(&first))
+            .record_seen(peer, GossipCacheKey::ingress_proof(&first, &geometry))
             .expect("record first proof");
 
-        assert!(cache.seen_ingress_proof_from_any_peer(&first.id()).unwrap());
+        assert!(
+            cache
+                .seen_ingress_proof_from_any_peer(&first.id(&geometry))
+                .unwrap()
+        );
         assert!(
             !cache
-                .seen_ingress_proof_from_any_peer(&reanchored.id())
+                .seen_ingress_proof_from_any_peer(&reanchored.id(&geometry))
                 .unwrap()
         );
     }

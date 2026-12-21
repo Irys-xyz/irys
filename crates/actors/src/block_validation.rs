@@ -1931,9 +1931,10 @@ impl ValidatedIngressSigners {
                 .max_ingress_proofs_per_tx_at(block.timestamp_secs()),
         )
         .map(|groups| {
+            let geometry = config.data_tree_geometry();
             groups
                 .iter()
-                .flat_map(|group| group.proofs.iter().map(IngressProof::id))
+                .flat_map(|group| group.proofs.iter().map(|proof| proof.id(&geometry)))
                 .collect()
         })
         .unwrap_or_default()
@@ -1943,10 +1944,11 @@ impl ValidatedIngressSigners {
         &self,
         block: &IrysBlockHeader,
         groups: &[IngressProofGroup<'_>],
+        geometry: &irys_data_tree::Geometry,
     ) -> Result<(), PreValidationError> {
         let proof_ids = groups
             .iter()
-            .flat_map(|group| group.proofs.iter().map(IngressProof::id))
+            .flat_map(|group| group.proofs.iter().map(|proof| proof.id(geometry)))
             .collect::<Vec<_>>();
         if self.block_hash != block.block_hash
             || self.proof_ids != proof_ids
@@ -1982,7 +1984,7 @@ fn validated_ingress_groups(
             .hardforks
             .max_ingress_proofs_per_tx_at(block.timestamp_secs()),
     )?;
-    artifact.validate_for(block, &groups)?;
+    artifact.validate_for(block, &groups, &config.data_tree_geometry())?;
     Ok(groups)
 }
 
@@ -1992,12 +1994,17 @@ pub async fn recover_validated_ingress_signers(
     config: Config,
     pool: Arc<rayon::ThreadPool>,
 ) -> Result<Arc<ValidatedIngressSigners>, PreValidationError> {
+    let geometry = config.data_tree_geometry();
     recover_validated_ingress_signers_with(
         sealed_block,
         parent_epoch_snapshot,
         config,
         pool,
-        |proof| proof.recover_signer().map_err(|error| error.to_string()),
+        move |proof| {
+            proof
+                .recover_signer(&geometry)
+                .map_err(|error| error.to_string())
+        },
     )
     .await
 }
@@ -2066,11 +2073,12 @@ async fn recover_validated_ingress_signers_with(
                 .max_ingress_proofs_per_signer_per_tx_at(block_timestamp),
             recover,
         )?;
+        let geometry = config.data_tree_geometry();
         Ok(Arc::new(ValidatedIngressSigners {
             block_hash,
             proof_ids: groups
                 .iter()
-                .flat_map(|group| group.proofs.iter().map(IngressProof::id))
+                .flat_map(|group| group.proofs.iter().map(|proof| proof.id(&geometry)))
                 .collect(),
             signers,
         }))
@@ -9028,13 +9036,18 @@ fn validate_ingress_proof_signers(
     pool: &rayon::ThreadPool,
     max_proofs_per_signer: u16,
 ) -> Result<Vec<Vec<IrysAddress>>, PreValidationError> {
+    let geometry = parent_epoch_snapshot.config.data_tree_geometry();
     validate_ingress_proof_signers_with(
         groups,
         publish_txs,
         parent_epoch_snapshot,
         pool,
         max_proofs_per_signer,
-        |proof| proof.recover_signer().map_err(|error| error.to_string()),
+        move |proof| {
+            proof
+                .recover_signer(&geometry)
+                .map_err(|error| error.to_string())
+        },
     )
 }
 
@@ -9491,13 +9504,14 @@ mod tests {
     fn signer_artifact(
         block: &IrysBlockHeader,
         txs: &[DataTransactionHeader],
+        geometry: &irys_types::data_tree::Geometry,
     ) -> Arc<ValidatedIngressSigners> {
         let groups = decode_test_groups(&block.data_ledgers[DataLedger::Publish], txs, 80).unwrap();
         Arc::new(ValidatedIngressSigners {
             block_hash: block.block_hash,
             proof_ids: groups
                 .iter()
-                .flat_map(|group| group.proofs.iter().map(IngressProof::id))
+                .flat_map(|group| group.proofs.iter().map(|proof| proof.id(geometry)))
                 .collect(),
             signers: groups
                 .iter()
@@ -9505,7 +9519,7 @@ mod tests {
                     group
                         .proofs
                         .iter()
-                        .map(|proof| proof.recover_signer().unwrap())
+                        .map(|proof| proof.recover_signer(geometry).unwrap())
                         .collect()
                 })
                 .collect(),
@@ -10629,7 +10643,7 @@ mod tests {
             Arc::new(parent_epoch_snapshot.clone()),
             EmaSnapshot::genesis(&parent),
             &StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new()))),
-            signer_artifact(&candidate, publish_txs),
+            signer_artifact(&candidate, publish_txs, &config.data_tree_geometry()),
         )
         .await
     }
@@ -11156,6 +11170,71 @@ mod tests {
         ));
     }
 
+    /// Block recovery must run the production signer callback. The tagged
+    /// signature names the staked signer. The same proof signed over the
+    /// version-2 RLP preimage does not. A helper callback can miss a fallback
+    /// that this path would accept.
+    #[tokio::test]
+    async fn recover_validated_ingress_signers_rejects_an_old_rlp_signature() {
+        let mut snapshot = EpochSnapshot::default();
+        let config = snapshot.config.clone();
+        let signer = IrysSigner::random_signer(&config.consensus);
+        snapshot.commitment_state.stake_commitments.insert(
+            signer.address(),
+            irys_domain::StakeEntry {
+                id: H256::random(),
+                commitment_status: irys_types::CommitmentStatus::Active,
+                signer: signer.address(),
+                amount: U256::from(1),
+                reward_address: signer.address(),
+            },
+        );
+
+        let data_size = config.consensus.chunk_size;
+        let root = DataRoot(H256::repeat_byte(46));
+        let tx = publish_tx_header(H256::repeat_byte(47), root, data_size);
+        let proof = signed_range_proof(&signer, tx.id, root, data_size, 0, 1);
+        let mut old = proof.clone();
+        crate::test_helpers::replace_ingress_signature_with_old_rlp(&signer, &mut old);
+        let snapshot = Arc::new(snapshot);
+        let pool = Arc::new(test_pool());
+        let seal = |proof: IngressProof| {
+            let mut block = IrysBlockHeader::new_mock_header();
+            block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx.id]);
+            block.data_ledgers[DataLedger::Publish].proofs =
+                Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
+                    proof,
+                ]]));
+            block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
+            block.test_sign();
+            SealedBlock::new_unchecked(
+                Arc::new(block),
+                BlockTransactions {
+                    data_txs: HashMap::from([(DataLedger::Publish, vec![tx.clone()])]),
+                    ..Default::default()
+                },
+            )
+        };
+
+        let accepted = recover_validated_ingress_signers(
+            &seal(proof),
+            Arc::clone(&snapshot),
+            config.clone(),
+            Arc::clone(&pool),
+        )
+        .await
+        .expect("the tagged signature recovers the staked signer");
+        assert_eq!(accepted.signers, vec![vec![signer.address()]]);
+
+        let rejected = recover_validated_ingress_signers(&seal(old), snapshot, config, pool)
+            .await
+            .expect_err("the version-2 RLP signature must not recover a staked signer");
+        assert!(matches!(
+            rejected,
+            PreValidationError::UnstakedIngressProofSigner { tx_id, .. } if tx_id == tx.id
+        ));
+    }
+
     /// The decoder is the only consensus check that a proof's range is not empty
     /// and stays inside its transaction. The transaction here has two chunks.
     #[rstest::rstest]
@@ -11189,7 +11268,6 @@ mod tests {
             ));
         }
     }
-
     /// Two transactions with the same data: only the group order tells their
     /// proofs apart.
     #[test]
@@ -14258,7 +14336,6 @@ mod ingress_proof_local_bytes_tests {
     use irys_domain::{BlockTree, ChunkType, StorageModule, StorageModuleInfo};
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::Signable as _;
     use irys_types::{
         Base64, ConsensusConfig, DataTransaction, DataTransactionLedger, LedgerChunkOffset,
         NodeConfig, PartitionChunkOffset, TxChunkOffset, UnpackedChunk, irys::IrysSigner,
@@ -14741,6 +14818,7 @@ mod ingress_proof_local_bytes_tests {
             signer.sign_ingress_proof(&mut proof).unwrap();
         }
         let signed_proof = proof.clone();
+        let geometry = config.data_tree_geometry();
         if check_consumers {
             proof.signature = Default::default();
         }
@@ -15000,10 +15078,13 @@ mod ingress_proof_local_bytes_tests {
                             Arc::clone(&pool),
                             move |proof| {
                                 assert_eq!(attempts.fetch_add(1, Ordering::SeqCst), 0);
-                                assert_eq!(proof.signature_hash(), signed_proof.signature_hash());
+                                assert_eq!(
+                                    proof.signing_digest(&geometry),
+                                    signed_proof.signing_digest(&geometry)
+                                );
                                 // Only this boundary has the usable signature.
                                 signed_proof
-                                    .recover_signer()
+                                    .recover_signer(&geometry)
                                     .map_err(|error| error.to_string())
                             },
                         )
@@ -15062,7 +15143,7 @@ mod ingress_proof_local_bytes_tests {
         }
         let artifact = Arc::new(ValidatedIngressSigners {
             block_hash: header.block_hash,
-            proof_ids: vec![signed_proof.id()],
+            proof_ids: vec![signed_proof.id(&geometry)],
             signers: vec![vec![signer.address()]],
         });
         data_txs_are_valid(

@@ -272,7 +272,7 @@ impl BlockProdStrategy for EvilPublishStrategy {
                         .map(|proof| {
                             proof
                                 .to_ingress_proof(&self.publish_tx, self.publish_tx.chain_id)
-                                .recover_signer()
+                                .recover_signer(&self.inner().config.data_tree_geometry())
                                 .expect("valid test proof")
                         })
                         .collect(),
@@ -955,7 +955,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
                                             &self.publish_tx,
                                             self.publish_tx.chain_id,
                                         )
-                                        .recover_signer()
+                                        .recover_signer(&self.inner().config.data_tree_geometry())
                                         .expect("valid test proof")
                                 })
                                 .collect(),

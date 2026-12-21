@@ -311,7 +311,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
     let signers: Vec<_> = full_proofs
         .iter()
-        .map(|p| p.recover_signer().unwrap())
+        .map(|p| p.recover_signer(&geometry).unwrap())
         .collect();
     let signer_a_count = signers.iter().filter(|&&s| s == signer_a.address()).count();
     let signer_b_count = signers.iter().filter(|&&s| s == signer_b.address()).count();
@@ -393,7 +393,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                                 .map(|proof| {
                                     proof
                                         .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
-                                        .recover_signer()
+                                        .recover_signer(&self.inner().config.data_tree_geometry())
                                         .expect("valid test proof")
                                 })
                                 .collect(),
@@ -414,8 +414,8 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
         assert_eq!(proof_1a1.data_commitment(&geometry)?, data_commitment_1);
         assert_eq!(proof_1a2.data_commitment(&geometry)?, data_commitment_1);
-        assert_eq!(proof_1a1.recover_signer()?, signer_a.address());
-        assert_eq!(proof_1a2.recover_signer()?, signer_a.address());
+        assert_eq!(proof_1a1.recover_signer(&geometry)?, signer_a.address());
+        assert_eq!(proof_1a2.recover_signer(&geometry)?, signer_a.address());
 
         let duplicate_proofs = vec![
             CachedIngressProof {

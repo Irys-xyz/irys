@@ -777,7 +777,7 @@ where
 
         let proof = proof_request.data;
         // The sender keys the proof the same way (`GossipCacheKey::ingress_proof`).
-        let proof_id = proof.id();
+        let proof_id = proof.id(&self.config.data_tree_geometry());
 
         let already_seen = self.cache.seen_ingress_proof_from_any_peer(&proof_id)?;
 
@@ -4788,7 +4788,7 @@ mod ingress_tests {
             chain_id: config.consensus.chain_id,
             anchor: H256::random(),
         });
-        let proof_id = proof.id();
+        let proof_id = proof.id(&config.data_tree_geometry());
         let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(7));
         let request = || GossipRequestV2 {
             peer_id,
@@ -4877,7 +4877,7 @@ mod ingress_tests {
             chain_id: config.consensus.chain_id,
             anchor: H256::random(),
         });
-        let proof_id = proof.id();
+        let proof_id = proof.id(&config.data_tree_geometry());
         let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(9));
         let request = || GossipRequestV2 {
             peer_id,

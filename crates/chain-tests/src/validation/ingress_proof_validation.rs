@@ -100,12 +100,13 @@ async fn block_confirmed_submit_wakes_a_parked_ingress_proof() -> eyre::Result<(
     );
     producer.send_block_to_peer(&peer, sealed).await?;
     peer.wait_for_block_at_height(header.height, 20).await?;
+    let geometry = peer.node_ctx.config.data_tree_geometry();
     let stored = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let stored = peer.node_ctx.db.view_cache_eyre(|tx| {
                 Ok(irys_database::ingress_proofs_by_tx(tx, proof.tx_id)?
                     .into_iter()
-                    .any(|(_, cached)| cached.proof.id() == proof.id()))
+                    .any(|(_, cached)| cached.proof.id(&geometry) == proof.id(&geometry)))
             })?;
             if stored {
                 return Ok::<_, eyre::Report>(());
@@ -158,7 +159,7 @@ impl BlockProdStrategy for ForgedIngressProofStrategy {
                         .map(|proof| {
                             proof
                                 .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
-                                .recover_signer()
+                                .recover_signer(&self.inner().config.data_tree_geometry())
                                 .expect("valid test proof")
                         })
                         .collect(),
@@ -225,7 +226,7 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
                             .map(|proof| {
                                 proof
                                     .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
-                                    .recover_signer()
+                                    .recover_signer(&self.inner().config.data_tree_geometry())
                                     .expect("valid test proof")
                             })
                             .collect(),
@@ -315,7 +316,10 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
         anchor: valid_proof.anchor,
     });
     pending_stake_signer.sign_ingress_proof(&mut evil_proof)?;
-    assert_eq!(evil_proof.recover_signer()?, pending_stake_signer.address());
+    assert_eq!(
+        evil_proof.recover_signer(&genesis_node.node_ctx.config.data_tree_geometry())?,
+        pending_stake_signer.address()
+    );
 
     let block_prod_strategy = EvilBlockProdStrategy {
         data_tx: tx.header.clone(),
@@ -539,7 +543,8 @@ async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
             anchor,
         )?,
     ];
-    proofs.sort_by_key(|proof| (proof.chunk_start, proof.recover_signer().unwrap()));
+    let geometry = producer.node_ctx.config.data_tree_geometry();
+    proofs.sort_by_key(|proof| (proof.chunk_start, proof.recover_signer(&geometry).unwrap()));
     let strategy = ForgedIngressProofStrategy {
         prod: ProductionStrategy {
             inner: producer.node_ctx.block_producer_inner.clone(),
@@ -958,10 +963,11 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
         .as_ref()
         .expect("Block should have ingress proofs for the promoted transaction");
 
+    let geometry = genesis_node.node_ctx.config.data_tree_geometry();
     for proof in block_proofs.0.iter().flatten() {
         let proof =
             proof.to_ingress_proof(&tx.header, genesis_node.node_ctx.config.consensus.chain_id);
-        let signer = proof.recover_signer()?;
+        let signer = proof.recover_signer(&geometry)?;
 
         // Refresh epoch snapshot at the promoted height
         let epoch_snapshot_at_promotion = genesis_node

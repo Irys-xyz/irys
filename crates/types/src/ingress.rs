@@ -1,11 +1,10 @@
 use crate::irys::IrysSigner;
 use crate::{
     DataCommitment, DataRoot, DataTransactionHeader, H256, IngressRoot, IrysAddress, IrysSignature,
-    Signable, VersionDiscriminant, Versioned, VersioningError, compact_with_discriminant,
-    decode_rlp_version, encode_rlp_version, split_discriminant,
+    VersionDiscriminant, Versioned, VersioningError, compact_with_discriminant, decode_rlp_version,
+    encode_rlp_version, split_discriminant,
 };
 use alloy_primitives::{ChainId, keccak256};
-use alloy_rlp::Encodable as _;
 use bytes::BufMut;
 use irys_data_tree::{DataPath, DataTreeBuilder, Geometry, IngressPath, IngressTreeBuilder};
 use irys_macros_integer_tagged::IntegerTagged;
@@ -164,16 +163,6 @@ impl alloy_rlp::Decodable for IngressProof {
     }
 }
 
-impl Signable for IngressProof {
-    fn encode_for_signing(&self, out: &mut dyn BufMut) {
-        let mut buf = Vec::new();
-        match self {
-            Self::V2(inner) => inner.encode_for_signing(&mut buf),
-        }
-        encode_rlp_version(buf, self.version(), out);
-    }
-}
-
 impl VersionDiscriminant for IngressProof {
     fn version(&self) -> u8 {
         match self {
@@ -207,9 +196,37 @@ impl IngressProof {
         }
     }
 
-    pub fn recover_signer(&self) -> eyre::Result<IrysAddress> {
-        let prehash = self.signature_hash();
-        self.signature.recover_signer(prehash)
+    /// Tagged signing digest under trusted `geometry` (spec §12.9).
+    ///
+    /// `D` is derived here. It is not a field of the proof.
+    pub fn signing_digest(&self, geometry: &Geometry) -> [u8; 32] {
+        // Name every field, so a new field cannot stay unsigned by accident.
+        let Self::V2(IngressProofV2 {
+            signature: _,
+            tx_id,
+            data_root,
+            data_size,
+            chunk_start,
+            chunk_end,
+            ingress_root,
+            chain_id,
+            anchor,
+        }) = self;
+        irys_data_tree::ingress_proof_signing_digest(
+            geometry,
+            *chain_id,
+            &tx_id.0,
+            &(*data_root).into(),
+            *data_size,
+            *chunk_start,
+            *chunk_end,
+            &(*ingress_root).into(),
+            &anchor.0,
+        )
+    }
+
+    pub fn recover_signer(&self, geometry: &Geometry) -> eyre::Result<IrysAddress> {
+        self.signature.recover_signer(self.signing_digest(geometry))
     }
 
     pub fn data_commitment(&self, geometry: &Geometry) -> eyre::Result<DataCommitment> {
@@ -254,15 +271,17 @@ impl IngressProof {
         geometry: &Geometry,
     ) -> eyre::Result<IrysAddress> {
         self.pre_validate_fields(expected, geometry)?;
-        self.recover_signer()
+        self.recover_signer(geometry)
     }
 
-    /// Covers the signed fields and signature, so changing a signed field
-    /// cannot preserve the proof ID.
-    pub fn id(&self) -> H256 {
-        let mut bytes = Vec::with_capacity(32 + 65);
-        bytes.extend_from_slice(&self.signature_hash());
-        bytes.extend_from_slice(&self.signature.as_bytes());
+    /// Keccak of the signing digest and the 65 signature bytes.
+    ///
+    /// A changed signed field or a changed signature changes the id. `geometry`
+    /// is the trusted geometry inside the digest.
+    pub fn id(&self, geometry: &Geometry) -> H256 {
+        let mut bytes = [0_u8; 32 + 65];
+        bytes[..32].copy_from_slice(&self.signing_digest(geometry));
+        bytes[32..].copy_from_slice(&self.signature.as_bytes());
         H256::from(keccak256(bytes).0)
     }
 }
@@ -359,34 +378,6 @@ pub struct BlockIngressProofV2 {
     pub chunk_end: u32,
     pub ingress_root: IngressRoot,
     pub anchor: H256,
-}
-
-#[derive(alloy_rlp::RlpEncodable)]
-struct IngressProofV2SigningPayload {
-    tx_id: H256,
-    data_root: DataRoot,
-    data_size: u64,
-    chunk_start: u32,
-    chunk_end: u32,
-    ingress_root: IngressRoot,
-    chain_id: ChainId,
-    anchor: H256,
-}
-
-impl IngressProofV2 {
-    fn encode_for_signing(&self, out: &mut dyn BufMut) {
-        IngressProofV2SigningPayload {
-            tx_id: self.tx_id,
-            data_root: self.data_root,
-            data_size: self.data_size,
-            chunk_start: self.chunk_start,
-            chunk_end: self.chunk_end,
-            ingress_root: self.ingress_root,
-            chain_id: self.chain_id,
-            anchor: self.anchor,
-        }
-        .encode(out);
-    }
 }
 
 impl Versioned for IngressProofV2 {
@@ -551,7 +542,7 @@ pub fn verify_ingress_chunk_root(
         chain_id == proof.chain_id,
         "Ingress proof chain ID mismatch"
     );
-    let signer = proof.recover_signer()?;
+    let signer = proof.recover_signer(geometry)?;
     let signer_chunk_root = irys_data_tree::verify_ingress_chunk_root(
         geometry,
         &proof.data_root.into(),
@@ -583,7 +574,7 @@ pub fn verify_ingress_proof<C: AsRef<[u8]>>(
         chain_id == proof.chain_id,
         "Ingress proof chain ID mismatch"
     );
-    let signer = proof.recover_signer()?;
+    let signer = proof.recover_signer(geometry)?;
     let commitment = proof.data_commitment(geometry)?;
 
     let opened_chunk_roots = if let Some(part) = chunk_range_part {
@@ -647,10 +638,11 @@ pub fn verify_ingress_proof<C: AsRef<[u8]>>(
 #[cfg(test)]
 mod tests {
     use alloy_rlp::{Decodable as _, Encodable as _};
+    use k256::ecdsa::SigningKey;
 
     use crate::{
         Compact as _, ConsensusConfig, DataRoot, DataTransactionHeader, H256, IngressProofsList,
-        IrysSignature, VersionDiscriminant as _,
+        IrysAddress, IrysSignature, VersionDiscriminant as _,
         ingress::{BlockIngressProof, IngressProof, IngressProofV2},
         irys::IrysSigner,
     };
@@ -719,7 +711,8 @@ mod tests {
 
         assert_eq!(first.ingress_root, second.ingress_root);
         assert_ne!(first.signature, second.signature);
-        assert_ne!(first.id(), second.id());
+        let geometry = &signer.data_tree_geometry;
+        assert_ne!(first.id(geometry), second.id(geometry));
         Ok(())
     }
 
@@ -739,7 +732,10 @@ mod tests {
         )?;
 
         proof.chunk_end = 1;
-        assert_ne!(proof.recover_signer()?, signer.address());
+        assert_ne!(
+            proof.recover_signer(&signer.data_tree_geometry)?,
+            signer.address()
+        );
         Ok(())
     }
 
@@ -756,12 +752,268 @@ mod tests {
             1,
             &chunks,
         )?;
+        let geometry = &signer.data_tree_geometry;
         let unchanged = proof.clone();
         let mut changed = proof.clone();
         changed.chain_id += 1;
 
-        assert_eq!(proof.id(), unchanged.id());
-        assert_ne!(proof.id(), changed.id());
+        assert_eq!(proof.id(geometry), unchanged.id(geometry));
+        assert_ne!(proof.id(geometry), changed.id(geometry));
+        Ok(())
+    }
+
+    /// Fixed key for the vector signer. RFC 6979 makes each signature deterministic.
+    const VECTOR_SIGNING_KEY: &str =
+        "db793353b633df950842415065f769699541160845d73db902eadee6bc5042d0";
+    const VECTOR_SIGNER_ADDRESS: &str = "64f1a2829e0e698c18e7792d6e74f67d89aa0a32";
+
+    /// 65-byte signature (`as_bytes`) and proof id for `VECTOR_SIGNING_KEY`.
+    fn pinned_vector_signature(name: &str) -> (&'static str, &'static str) {
+        match name {
+            "testing-one-chunk" => (
+                "29d40e8c54e8518d825cd6d97f141b83dcac28d4b197100a257f4194559503f14ac4e79e25a2e9f2e00e0a07e73f19f8c174c794dd33ece4cc278029a73043c71b",
+                "196bd20f622beff4dab837a45935dad126f05f33e11cbcdf86c64ef3d68c5c23",
+            ),
+            "mainnet-partial" => (
+                "195f02ea58e745471c249a7595c3ef46ac78d6edd83748ad17e0627c99f6575a21cdeac5232c890e21ee99a210cfbb9fddf60fe00f330b1a777109140baa4e501b",
+                "5e83583998069deb50169b2732a0f68bf647722e20ab0472a67ea4f27f4c538b",
+            ),
+            "wide-chain-and-range" => (
+                "fba44c13f3adb5be65e16846edba2eb423caa78ffdc03b2854ff6ad8b8b6383a76825cae38b0591f234697fa689eb2a837521de0ad388d3c4c68ee52f76b30d01c",
+                "27b000a141d93a0abe8ec2795efe29c06c47a093d43d9f6758bfcca8da8bc0f9",
+            ),
+            other => panic!("no pinned signature for {other}"),
+        }
+    }
+
+    /// The vector file comes from the Python reference, not from this code.
+    ///
+    /// Each case is signed by [`IrysSigner::sign_ingress_proof`] under that
+    /// case's geometry. A signer that ignores the geometry still matches a
+    /// testing-geometry case.
+    #[test]
+    fn signing_digest_and_id_match_the_independent_vectors() -> eyre::Result<()> {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../data-tree/vectors/ingress-proof-signature.json"
+        ))?;
+        assert_eq!(cases.len(), 3);
+        let signing_key = SigningKey::from_slice(hex::decode(VECTOR_SIGNING_KEY)?.as_slice())?;
+        let expected_address =
+            IrysAddress::from_slice(hex::decode(VECTOR_SIGNER_ADDRESS)?.as_slice());
+        for case in &cases {
+            let name = case["name"].as_str().expect("vector name");
+            let number = |key: &str| case[key].as_u64().expect("vector number");
+            let hash = |key: &str| {
+                let bytes = hex::decode(case[key].as_str().expect("vector hex")).expect("hex");
+                H256::from_slice(&bytes)
+            };
+            let geometry = irys_data_tree::Geometry::new(
+                number("chunk_size"),
+                u32::try_from(number("segments_per_chunk"))?,
+            )?;
+            let digest = hash("digest_hex");
+            let mut proof = IngressProof::V2(IngressProofV2 {
+                signature: IrysSignature::default(),
+                tx_id: hash("tx_id_hex"),
+                data_root: DataRoot(hash("data_root_hex")),
+                data_size: number("data_size"),
+                chunk_start: u32::try_from(number("chunk_start"))?,
+                chunk_end: u32::try_from(number("chunk_end"))?,
+                ingress_root: crate::IngressRoot(hash("ingress_root_hex")),
+                chain_id: number("chain_id"),
+                anchor: hash("anchor_hex"),
+            });
+            let signer = IrysSigner {
+                signer: signing_key.clone(),
+                chain_id: number("chain_id"),
+                data_tree_geometry: geometry,
+            };
+            assert_eq!(signer.address(), expected_address);
+            signer.sign_ingress_proof(&mut proof)?;
+
+            assert_eq!(proof.signing_digest(&geometry), digest.0, "{name}");
+            assert_eq!(proof.recover_signer(&geometry)?, expected_address, "{name}");
+            let (signature_hex, id_hex) = pinned_vector_signature(name);
+            assert_eq!(
+                hex::encode(proof.signature.as_bytes()),
+                signature_hex,
+                "{name}"
+            );
+            assert_eq!(hex::encode(proof.id(&geometry).0), id_hex, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_geometry_rejects_the_signature() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            config.chunk_size,
+            0,
+            1,
+            &chunks,
+        )?;
+
+        let wrong = irys_data_tree::Geometry::MAINNET;
+        assert_ne!(proof.recover_signer(&wrong)?, signer.address());
+        assert_ne!(proof.id(&wrong), proof.id(&signer.data_tree_geometry));
+        Ok(())
+    }
+
+    #[test]
+    fn a_proof_signed_the_old_way_is_rejected() -> eyre::Result<()> {
+        #[derive(alloy_rlp::RlpEncodable)]
+        struct OldIngressSigningPayload {
+            tx_id: H256,
+            data_root: DataRoot,
+            data_size: u64,
+            chunk_start: u32,
+            chunk_end: u32,
+            ingress_root: crate::IngressRoot,
+            chain_id: u64,
+            anchor: H256,
+        }
+
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let mut proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            config.chunk_size,
+            0,
+            1,
+            &chunks,
+        )?;
+        let IngressProof::V2(inner) = &proof;
+        let mut payload = Vec::new();
+        OldIngressSigningPayload {
+            tx_id: inner.tx_id,
+            data_root: inner.data_root,
+            data_size: inner.data_size,
+            chunk_start: inner.chunk_start,
+            chunk_end: inner.chunk_end,
+            ingress_root: inner.ingress_root,
+            chain_id: inner.chain_id,
+            anchor: inner.anchor,
+        }
+        .encode(&mut payload);
+        let mut wrapped = Vec::new();
+        crate::encode_rlp_version(payload, 2, &mut wrapped);
+        let prehash = alloy_primitives::keccak256(&wrapped).0;
+        let signature: crate::Signature = signer.signer.sign_prehash_recoverable(&prehash)?.into();
+        proof.signature = IrysSignature::new(signature);
+
+        assert_ne!(
+            proof.recover_signer(&signer.data_tree_geometry)?,
+            signer.address()
+        );
+        Ok(())
+    }
+
+    /// The high-s form `(r, n - s, !v)` must not recover. Its id is different.
+    #[test]
+    fn high_s_ingress_proof_is_rejected() -> eyre::Result<()> {
+        use alloy_primitives::U256;
+
+        const SECP256K1N: U256 = alloy_primitives::uint!(
+            0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256
+        );
+
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let geometry = signer.data_tree_geometry;
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            config.chunk_size,
+            0,
+            1,
+            &chunks,
+        )?;
+        assert_eq!(proof.recover_signer(&geometry)?, signer.address());
+
+        let low_s = proof.signature.reth_signature();
+        let high_s = crate::Signature::new(low_s.r(), SECP256K1N - low_s.s(), !low_s.v());
+        let mut twin = proof.clone();
+        twin.signature = IrysSignature::new(high_s);
+
+        assert!(twin.recover_signer(&geometry).is_err());
+        assert_ne!(twin.id(&geometry), proof.id(&geometry));
+        Ok(())
+    }
+
+    #[test]
+    fn each_signed_field_breaks_the_signature() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let geometry = signer.data_tree_geometry;
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            config.chunk_size,
+            0,
+            1,
+            &chunks,
+        )?;
+        for field in 0..8 {
+            let mut changed = proof.clone();
+            match field {
+                0 => changed.tx_id.0[0] ^= 1,
+                1 => changed.data_root.0.0[0] ^= 1,
+                2 => changed.data_size += 1,
+                3 => changed.chunk_start += 1,
+                4 => changed.chunk_end += 1,
+                5 => changed.ingress_root.0.0[0] ^= 1,
+                6 => changed.chain_id += 1,
+                7 => changed.anchor.0[0] ^= 1,
+                _ => unreachable!("field index is 0..8"),
+            }
+            assert_ne!(
+                changed.recover_signer(&geometry)?,
+                signer.address(),
+                "field {field}"
+            );
+            assert_ne!(changed.id(&geometry), proof.id(&geometry), "field {field}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_proof_signed_for_another_chain_recovers_and_is_rejected() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let foreign = generate_ingress_proof(
+            &signer,
+            H256::repeat_byte(6),
+            DataRoot(H256::repeat_byte(7)),
+            config.chunk_size,
+            0,
+            1,
+            chunks.iter().map(|chunk| Ok(chunk.as_slice())),
+            18,
+            H256::repeat_byte(9),
+        )?;
+
+        assert_eq!(
+            foreign.recover_signer(&signer.data_tree_geometry)?,
+            signer.address()
+        );
+        let error =
+            super::verify_ingress_proof(&foreign, &chunks, None, 17, &signer.data_tree_geometry)
+                .expect_err("the node chain id is not the proof chain id");
+        assert!(
+            error
+                .to_string()
+                .contains("Ingress proof chain ID mismatch")
+        );
         Ok(())
     }
 
@@ -1326,15 +1578,19 @@ mod tests {
         )
         .unwrap();
 
+        let geometry = &signer.data_tree_geometry;
         let reconstructed = proof
             .to_block_proof()
             .to_ingress_proof(&tx, consensus.chain_id);
         assert_eq!(reconstructed, proof);
-        assert_eq!(reconstructed.id(), proof.id());
-        assert_eq!(reconstructed.recover_signer().unwrap(), signer.address());
+        assert_eq!(reconstructed.id(geometry), proof.id(geometry));
         assert_eq!(
-            reconstructed.recover_signer().unwrap(),
-            proof.recover_signer().unwrap()
+            reconstructed.recover_signer(geometry).unwrap(),
+            signer.address()
+        );
+        assert_eq!(
+            reconstructed.recover_signer(geometry).unwrap(),
+            proof.recover_signer(geometry).unwrap()
         );
     }
 
@@ -1365,11 +1621,12 @@ mod tests {
         .unwrap();
 
         change(&mut tx, &mut chain_id);
+        let geometry = &signer.data_tree_geometry;
         let rebuilt = proof.to_block_proof().to_ingress_proof(&tx, chain_id);
-        assert_ne!(rebuilt.id(), proof.id());
+        assert_ne!(rebuilt.id(geometry), proof.id(geometry));
         assert!(
             rebuilt
-                .recover_signer()
+                .recover_signer(geometry)
                 .map_or(true, |address| address != signer.address())
         );
     }
@@ -1410,7 +1667,7 @@ mod tests {
 #[cfg(test)]
 mod prop_ingress_tests {
     use super::*;
-    use alloy_rlp::Decodable as _;
+    use alloy_rlp::{Decodable as _, Encodable as _};
     use proptest::prelude::*;
 
     fn arb_ingress_proof_v2() -> impl Strategy<Value = IngressProofV2> {
@@ -1506,8 +1763,9 @@ mod prop_ingress_tests {
             prop_assert_ne!(with_sig.signature, without_sig.signature,
                 "precondition: signatures must differ");
 
-            prop_assert_eq!(with_sig.signature_hash(), without_sig.signature_hash());
-            prop_assert_ne!(with_sig.id(), without_sig.id(),
+            let geometry = irys_data_tree::Geometry::TESTING;
+            prop_assert_eq!(with_sig.signing_digest(&geometry), without_sig.signing_digest(&geometry));
+            prop_assert_ne!(with_sig.id(&geometry), without_sig.id(&geometry),
                 "proof identity includes the signature bytes");
 
             let mut buf1 = bytes::BytesMut::new();

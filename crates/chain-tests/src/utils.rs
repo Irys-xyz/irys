@@ -1854,7 +1854,9 @@ impl IrysNodeTest<IrysNodeCtx> {
                             );
                             tracing::info!(
                                 "proof {} signer: {}",
-                                ingress_proof.proof.id(),
+                                ingress_proof
+                                    .proof
+                                    .id(&self.node_ctx.config.data_tree_geometry()),
                                 ingress_proof.address
                             );
                         }

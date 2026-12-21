@@ -26,6 +26,7 @@ const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-root/v1/segment-leaf";
 const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-root/v1/chunk-leaf";
 const INGRESS_NODE_TAG: &str = "irys/l1/ingress-root/v1/node";
 const INGRESS_ROOT_TAG: &str = "irys/l1/ingress-root/v2";
+const INGRESS_PROOF_SIGNATURE_TAG: &str = "irys/l1/ingress-proof/v2/signature";
 
 /// Three caller-selected names for the generic offset-annotated tree (spec §13).
 pub(crate) struct NotedDomain {
@@ -617,6 +618,32 @@ pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) 
     message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
     message.extend_from_slice(&segments_per_chunk.to_be_bytes());
     tagged_hash(COMMITMENT_TAG, &message)
+}
+
+/// Signing digest (spec §12.9). The message is 144 bytes:
+/// `be64(chain_id) ‖ tx_id ‖ D ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root ‖ anchor`.
+/// `D` is [`data_commitment`] of `data_root` and `data_size`. The caller does not pass `D`.
+pub(crate) fn ingress_proof_signing_digest(
+    geometry: &Geometry,
+    chain_id: u64,
+    tx_id: &Hash,
+    data_root: &Hash,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    ingress_root: &Hash,
+    anchor: &Hash,
+) -> Hash {
+    let commitment = data_commitment(geometry, data_root, data_size);
+    let mut message = Vec::with_capacity(144);
+    message.extend_from_slice(&chain_id.to_be_bytes());
+    message.extend_from_slice(tx_id);
+    message.extend_from_slice(&commitment);
+    message.extend_from_slice(&chunk_start.to_be_bytes());
+    message.extend_from_slice(&chunk_end.to_be_bytes());
+    message.extend_from_slice(ingress_root);
+    message.extend_from_slice(anchor);
+    tagged_hash(INGRESS_PROOF_SIGNATURE_TAG, &message)
 }
 
 /// `path(c, L[0..C])`: the sibling hashes of chunk `c`, leaf to root (spec §4).
