@@ -9390,6 +9390,7 @@ mod tests {
         assert_eq!(full_filters.block_cache_bytes, 128 * 1024 * 1024);
         assert_eq!(full_filters.cache_shard_bits, 0);
         assert!(!full_filters.share_resources);
+        assert!(full_filters.describe().contains("shared_resources=off"));
         assert_eq!(base.cache_shard_bits, -1);
         assert_eq!(base.recycle_log_file_num, 4);
         assert!(base.use_fsync);

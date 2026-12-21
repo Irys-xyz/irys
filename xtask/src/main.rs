@@ -753,6 +753,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 }
 
                 let scope_args_lcov = scope_args.clone(); // clone: needed for lcov cmd! invocation
+                let scope_args_json = scope_args.clone(); // clone: needed for json cmd! invocation
                 let scope_args_mismatch = scope_args.clone(); // clone: needed for mismatch analysis
                 let html_result = cmd!(
                     sh,
@@ -770,6 +771,12 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 )
                 .remove_and_run();
 
+                let json_result = cmd!(
+                    sh,
+                    "cargo llvm-cov report --json --output-path target/llvm-cov/coverage.json {scope_args_json...}"
+                )
+                .remove_and_run();
+
                 if html_result.is_ok() {
                     println!("  HTML report: target/llvm-cov/html/index.html");
                     if std::env::var("CI").is_err() {
@@ -784,9 +791,15 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 if lcov_result.is_ok() {
                     println!("  LCOV report: target/llvm-cov/lcov.info");
                 }
+                if json_result.is_ok() {
+                    println!("  JSON report: target/llvm-cov/coverage.json");
+                }
 
                 if let Err(e) = lcov_result {
                     eprintln!("LCOV report generation failed: {e}");
+                }
+                if let Err(e) = json_result {
+                    eprintln!("JSON report generation failed: {e}");
                 }
 
                 // Log which functions have mismatched coverage data

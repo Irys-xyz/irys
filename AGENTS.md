@@ -191,7 +191,7 @@ Never add "Co-Authored-By" lines to commit messages.
 - `NodeConfig::testing()` / `ConsensusConfig::testing()` for test configurations
 - `rstest` for parameterized tests, `proptest` for property-based tests
 - Failure tracking: `cargo xtask test` records failures to `target/nextest-failure-tracking/failures.json`
-- Coverage regression diffing: `scripts/util/llvm-cov-diff.py capture <pkg> <out.json>` / `diff <base.json> <after.json> [--show-lines]` diffs production line coverage while ignoring `#[cfg(test)]` blocks
+- Coverage regression diffing: `scripts/util/llvm-cov-diff.py capture <pkg> <out.json>` / `diff <base.json> <after.json> [--show-lines]` / `summary <report.json>` checks production lines, regions, and derive/macro function regions while ignoring `#[cfg(test)]` blocks
 - Crypto crates (`irys-vdf`, `irys-packing`, `irys-c`, `sha2`) are always compiled with `opt-level = 3`, even in dev builds
 - Use `irys_testing_utils::TempDirBuilder` for temp dirs in tests — never use `tempfile::tempdir()` or `std::env::temp_dir()` directly, so all test dirs go through `.tmp/`
 
