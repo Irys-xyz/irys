@@ -215,11 +215,15 @@ pub fn generate_nextest_config(
     config_content.push_str("filter = 'all()'\n");
     config_content.push_str("run-wrapper = 'xtask-monitor'\n");
 
-    // Coverage instrumentation adds overhead; give tests 3× the default timeout
+    // Coverage instrumentation adds overhead; give tests 3× the default timeout,
+    // and retry/disable fail-fast so coverage runs measure the full suite rather
+    // than aborting early on flakes.
     if coverage {
         if !config_content.contains("[profile.coverage]") {
             config_content.push_str("\n[profile.coverage]\n");
-            config_content.push_str("slow-timeout = { period = \"90s\", terminate-after = 2 }\n\n");
+            config_content.push_str("slow-timeout = { period = \"90s\", terminate-after = 2 }\n");
+            config_content.push_str("retries = 2\n");
+            config_content.push_str("fail-fast = false\n\n");
         }
         if !config_content.contains("[[profile.coverage.scripts]]") {
             config_content.push_str("[[profile.coverage.scripts]]\n");

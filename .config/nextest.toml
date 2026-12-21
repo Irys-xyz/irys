@@ -63,6 +63,13 @@ command = 'nextest-wrapper'
 test-threads = 1                                        # Reduce parallelism during profiling (less noise)
 slow-timeout = { period = "120s", terminate-after = 2 } # Allow extra time for profiling overhead
 
+[profile.coverage]
+# Coverage instrumentation adds overhead; give tests 3× the default timeout.
+slow-timeout = { period = "90s", terminate-after = 2 }
+# Coverage runs aim to measure the full suite rather than fail fast on flakes.
+retries = 2
+fail-fast = false
+
 [profile.cpu-profile]
 test-threads = 1
 
