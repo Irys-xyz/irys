@@ -318,7 +318,7 @@ pub(crate) struct NegativeCase {
     pub node_hash: Option<String>,
     pub commitment: String,
     #[serde(default)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "deserialized from shared negative vector schema")]
     pub unanchored_commitment: Option<String>,
     pub proof: String,
     pub expected_error: String,

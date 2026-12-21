@@ -20,9 +20,9 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import difflib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -131,18 +131,57 @@ def is_ignored_file(fname: str) -> bool:
     )
 
 
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
 def map_base_to_after_lines(
-    base_src: list[str], after_src: list[str]
+    rel_path: str,
+    repo_root: str,
+    base_ref: str | None,
+    after_ref: str | None,
+    base_len: int,
 ) -> dict[int, int]:
-    """Map 1-indexed unchanged source lines from base_src to after_src."""
-    if base_src == after_src:
-        return {i: i for i in range(1, len(base_src) + 1)}
-    sm = difflib.SequenceMatcher(None, base_src, after_src, autojunk=False)
+    """Map 1-indexed unchanged source lines from base to after via `git diff -U0`."""
+    if base_ref is None:
+        return {i: i for i in range(1, base_len + 1)}
+    cmd = ["git", "diff", "-U0", "--no-renames", base_ref]
+    if after_ref is not None:
+        cmd.append(after_ref)
+    cmd += ["--", rel_path]
+    diff_out = subprocess.check_output(cmd, cwd=repo_root, text=True)
+    if not diff_out:
+        return {i: i for i in range(1, base_len + 1)}
+
+    # Collect changed base ranges and net line delta per hunk
+    hunks: list[tuple[int, int, int]] = []
+    for line in diff_out.splitlines():
+        m = _HUNK_RE.match(line)
+        if not m:
+            continue
+        b_start = int(m.group(1))
+        b_count = int(m.group(2)) if m.group(2) is not None else 1
+        a_count = int(m.group(4)) if m.group(4) is not None else 1
+        hunks.append((b_start, b_count, a_count - b_count))
+
     mapping: dict[int, int] = {}
-    for tag, i1, i2, j1, _j2 in sm.get_opcodes():
-        if tag == "equal":
-            for offset in range(i2 - i1):
-                mapping[i1 + offset + 1] = j1 + offset + 1
+    delta = 0
+    h_idx = 0
+    num_hunks = len(hunks)
+    b = 1
+    while b <= base_len:
+        if h_idx < num_hunks:
+            b_start, b_count, h_delta = hunks[h_idx]
+            if b_count == 0 and b > b_start:
+                delta += h_delta
+                h_idx += 1
+                continue
+            if b_count > 0 and b == b_start:
+                b += b_count
+                delta += h_delta
+                h_idx += 1
+                continue
+        mapping[b] = b + delta
+        b += 1
     return mapping
 
 
@@ -212,8 +251,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
         after_entry = after.get(fname)
         if after_entry is None:
             continue
-        alines, asrc = after_entry
-        line_map = map_base_to_after_lines(bsrc, asrc)
+        alines, _asrc = after_entry
+        line_map = map_base_to_after_lines(
+            fname, repo_root, args.base_ref, args.after_ref, len(bsrc)
+        )
         lost = []
         for bline, bcount in sorted(blines.items()):
             if bcount <= 0:

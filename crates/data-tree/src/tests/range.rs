@@ -985,7 +985,7 @@ fn chunk_range_part_rejects_bad_indexes_roots_and_lengths() {
         let mut mutated = part.clone();
         mutate(&mut mutated);
         assert_ne!(mutated, part, "{label}");
-        assert_eq!(check(&mutated), Err(expected.clone()), "{label}");
+        assert_eq!(check(&mutated), Err(*expected), "{label}");
     }
     for length in [
         0,

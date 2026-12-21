@@ -107,8 +107,6 @@ const NEGATIVE_CASES: usize = FIXED_NEGATIVE_CASES + 1 + SIZE_PROOF_CASES + 2;
 /// spec §5: test geometry, `n = 20`, one hash other than `empty(0)` at leaf 3.
 const MIXED_LEAF_DATA_SIZE: u64 = 20;
 
-/// Width of `be32(c)` at the start of a chunk root item (spec §5).
-
 /// Two digests, `l ‖ r`, each [`HASH_SIZE`] (spec §3, §10).
 const TWO_DIGEST_SOURCE_DATA_SIZE: u64 = (HASH_SIZE * 2) as u64;
 

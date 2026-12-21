@@ -1069,7 +1069,7 @@ mod tests {
         let guard = build_tree(h0_correct.clone(), vec![h1_correct.clone()]);
 
         // Corrupt DB: store h1 with wrong total_chunks=999, and mark migrated.
-        let mut h1_corrupt = h1_correct.clone();
+        let mut h1_corrupt = h1_correct;
         h1_corrupt.data_ledgers[DataLedger::Submit as usize].total_chunks = 999;
         // The block hash changes if we re-sign, so deliberately keep same hash
         // to simulate a silent DB corruption (no hash change).
