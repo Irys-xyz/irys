@@ -1218,7 +1218,10 @@ mod tests {
         );
     }
 
-    fn publish_chain(previous: u64, total: u64) -> (tempfile::TempDir, reth_db::DatabaseEnv) {
+    fn open_consensus_db() -> (
+        irys_testing_utils::utils::tempfile::TempDir,
+        reth_db::DatabaseEnv,
+    ) {
         let dir = TempDirBuilder::new().build();
         let db = open_or_create_db(
             dir.path(),
@@ -1226,6 +1229,46 @@ mod tests {
             DatabaseArguments::irys_testing().expect("testing args"),
         )
         .expect("open db");
+        (dir, db)
+    }
+
+    #[test]
+    fn read_stored_tx_data_path_reads_present_and_missing_offsets() -> eyre::Result<()> {
+        use crate::submodule::store::SubmoduleStore as _;
+        let dir = TempDirBuilder::new().build();
+        let index = crate::submodule::SubmoduleIndex::open_mdbx(
+            dir.path().join("sub"),
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let tx_hash = hid(1);
+        let tx_path = vec![1_u8, 2, 3];
+        let data_path = vec![4_u8, 5, 6];
+        let o0 = irys_types::PartitionChunkOffset::from(0);
+        let o1 = irys_types::PartitionChunkOffset::from(1);
+        index.update(|tx| {
+            tx.add_full_tx_path(tx_hash, tx_path.clone())?;
+            tx.add_tx_path_hash_to_offset_range(o0, o0, Some(tx_hash))
+        })?;
+        assert_eq!(super::read_stored_tx_data_path(&index, o0)?, (None, None));
+        index.update(|tx| {
+            tx.write_data_path_updates(vec![
+                (o0, hid(2), data_path.clone()),
+                (o1, hid(3), data_path.clone()),
+            ])
+        })?;
+        assert_eq!(
+            super::read_stored_tx_data_path(&index, o0)?,
+            (Some(tx_path), Some(data_path.clone()))
+        );
+        assert_eq!(
+            super::read_stored_tx_data_path(&index, o1)?,
+            (None, Some(data_path))
+        );
+        Ok(())
+    }
+
+    fn publish_chain(previous: u64, total: u64) -> (tempfile::TempDir, reth_db::DatabaseEnv) {
+        let (dir, db) = open_consensus_db();
         let txs = [tx_at(1, 32), tx_at(2, 32)];
         let blocks = [
             block_with(0, &[], previous, &[], 0),
@@ -1278,13 +1321,7 @@ mod tests {
 
     #[test]
     fn index_end_must_match_the_header_total() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
+        let (_dir, db) = open_consensus_db();
         let txs = [tx_at(1, 32), tx_at(2, 32)];
         // Index end 13 and start 11 keep a span of 2, equal to the tree.
         // The stored header total is 12.
@@ -1333,13 +1370,7 @@ mod tests {
             "those words in a plain report are not a frontier skip"
         );
 
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
+        let (_dir, db) = open_consensus_db();
 
         let empty =
             derive_tx_path_at_offset(&db, DataLedger::Publish, 0, 32).expect_err("empty index");
@@ -1813,13 +1844,7 @@ mod tests {
 
     #[test]
     fn derive_matches_merklize_and_maps_offsets() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
+        let (_dir, db) = open_consensus_db();
 
         let publish_0 = tx_at(1, 32);
         let publish_1 = tx_at(2, 64);
@@ -1942,13 +1967,7 @@ mod tests {
 
     #[test]
     fn parallel_header_fetch_matches_serial_order() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
+        let (_dir, db) = open_consensus_db();
         let headers: Vec<_> = (1..=37).map(|id| tx_at(id, 32)).collect();
         db.update_eyre(|tx| {
             for header in &headers {
@@ -2026,20 +2045,6 @@ mod tests {
 
     #[test]
     fn offline_tool_refuses_populated_old_headers_and_reads_current_ones() {
-        fn open() -> (
-            irys_testing_utils::utils::tempfile::TempDir,
-            reth_db::DatabaseEnv,
-        ) {
-            let dir = TempDirBuilder::new().build();
-            let db = open_or_create_db(
-                dir.path(),
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().expect("testing args"),
-            )
-            .expect("open db");
-            (dir, db)
-        }
-
         // (version, insert a header, expect Ok, error substring)
         let rows = [
             (irys_types::DatabaseVersion::V3, false, true, None),
@@ -2065,7 +2070,7 @@ mod tests {
             ),
         ];
         for (index, (version, insert_header, expect_ok, needle)) in rows.into_iter().enumerate() {
-            let (_dir, db) = open();
+            let (_dir, db) = open_consensus_db();
             db.update_eyre(|tx| {
                 crate::set_database_schema_version(tx, version)?;
                 if insert_header {
@@ -2087,13 +2092,7 @@ mod tests {
 
     #[test]
     fn typed_header_reads_refuse_populated_v6_in_the_same_transaction() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
+        let (_dir, db) = open_consensus_db();
         let header = tx_at(7, 32);
         let genesis = block_with(0, &[], 0, &[], 0);
         let block = block_with(1, std::slice::from_ref(&header), 1, &[], 0);
@@ -2131,13 +2130,7 @@ mod tests {
         use crate::tables::Metadata;
         use reth_db::transaction::DbTxMut as _;
 
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
+        let (_dir, db) = open_consensus_db();
         let future = u32::from(irys_types::DatabaseVersion::CURRENT) + 1;
         db.update_eyre(|tx| {
             tx.put::<Metadata>(MetadataKey::DBSchemaVersion, future.to_le_bytes().to_vec())?;
@@ -2152,13 +2145,7 @@ mod tests {
 
     #[test]
     fn synthetic_skips_block_tx_root() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
+        let (_dir, db) = open_consensus_db();
         let headers = [tx_at(1, 32), tx_at(2, 40), tx_at(3, 10)];
         let mut block = block_with(1, &[], 0, &[], 0);
         db.update_eyre(|tx| {
@@ -2206,13 +2193,7 @@ mod tests {
     #[test]
     fn derive_span_records_db_and_cpu() {
         let header = tx_at(1, 32);
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
+        let (_dir, db) = open_consensus_db();
         let blocks = [
             block_with(0, &[], 0, &[], 0),
             block_with(1, std::slice::from_ref(&header), 1, &[], 0),

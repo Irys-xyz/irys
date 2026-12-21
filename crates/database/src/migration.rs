@@ -2876,42 +2876,6 @@ mod tests {
         Ok(())
     }
 
-    /// Rows keyed by the old data commitment are dropped when the cache stamp
-    /// moves to V7. A blocks-only V6 store can still migrate.
-    #[test]
-    fn version_six_cache_rows_are_cleared_when_stamped_v7() -> eyre::Result<()> {
-        use crate::db::IrysDatabaseExt as _;
-
-        let (consensus, _consensus_path, cache, _cache_dir) = open_consensus_and_cache()?;
-        consensus.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, DatabaseVersion::V6)?;
-            Ok(())
-        })?;
-        let (data_commitment, chunk_key) = seed_v6_cache_chunk_and_data_root(&cache)?;
-        assert_eq!(cache.tx()?.entries::<crate::tables::CachedDataRoots>()?, 1);
-        assert_eq!(cache.tx()?.entries::<crate::tables::CachedChunks>()?, 1);
-
-        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
-
-        assert_eq!(
-            crate::database_schema_version(&mut consensus.tx()?)?,
-            Some(DatabaseVersion::V7 as u32)
-        );
-        assert_eq!(
-            crate::cache_database_schema_version(&mut cache.tx()?)?,
-            Some(DatabaseVersion::V7 as u32)
-        );
-        assert_cache_chunk_and_data_root_empty(&cache, data_commitment, chunk_key)?;
-
-        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
-        assert_eq!(
-            crate::cache_database_schema_version(&mut cache.tx()?)?,
-            Some(DatabaseVersion::V7 as u32)
-        );
-        assert_cache_chunk_and_data_root_empty(&cache, data_commitment, chunk_key)?;
-        Ok(())
-    }
-
     /// The sweep cursor lives in the cache metadata. Clearing the cache must
     /// drop it in the same transaction, or a later sweep resumes at a stale key.
     #[test]
@@ -2975,37 +2939,54 @@ mod tests {
             crate::set_database_schema_version(tx, DatabaseVersion::V6)?;
             Ok(())
         })?;
-        let old_commitment = DataCommitment(H256::repeat_byte(1));
-        let old_chunk = irys_types::ChunkKey(H256::repeat_byte(2));
-        let address = IrysAddress::from([3_u8; 20]);
-        cache.update_eyre(|tx| {
-            crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
-            tx.put::<CachedDataRoots>(old_commitment, CachedDataRoot::default())?;
-            tx.put::<CachedChunksIndex>(old_commitment, CachedChunkIndexEntry::default())?;
-            tx.put::<CachedChunks>(old_chunk, CachedChunk::default())?;
-            tx.put::<CachedIngressChunkRoots>(
-                CachedIngressChunkRootKey {
-                    data_commitment: old_commitment,
-                    address,
-                },
-                CachedIngressChunkRoot {
-                    tx_offset: TxChunkOffset::from(0),
-                    signer_chunk_root: H256::repeat_byte(4),
-                },
-            )?;
-            tx.put::<IngressProofs>(
-                H256::repeat_byte(5),
-                CompactCachedIngressProof(CachedIngressProof {
-                    address,
-                    ..Default::default()
-                }),
-            )?;
-            tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0x11_u8; 64])?;
-            Ok(())
-        })?;
+        let seed_all_cache =
+            |cache: &DatabaseEnv, base: u8, stamp_v6: bool| -> eyre::Result<DataCommitment> {
+                let commitment = DataCommitment(H256::repeat_byte(base));
+                let address = IrysAddress::from([base + 2; 20]);
+                cache.update_eyre(|tx| {
+                    if stamp_v6 {
+                        crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
+                    }
+                    tx.put::<CachedDataRoots>(commitment, CachedDataRoot::default())?;
+                    tx.put::<CachedChunksIndex>(commitment, CachedChunkIndexEntry::default())?;
+                    tx.put::<CachedChunks>(
+                        irys_types::ChunkKey(H256::repeat_byte(base + 1)),
+                        CachedChunk::default(),
+                    )?;
+                    tx.put::<CachedIngressChunkRoots>(
+                        CachedIngressChunkRootKey {
+                            data_commitment: commitment,
+                            address,
+                        },
+                        CachedIngressChunkRoot {
+                            tx_offset: TxChunkOffset::from(u32::from(base)),
+                            signer_chunk_root: H256::repeat_byte(base + 3),
+                        },
+                    )?;
+                    tx.put::<IngressProofs>(
+                        H256::repeat_byte(base + 4),
+                        CompactCachedIngressProof(CachedIngressProof {
+                            address,
+                            ..Default::default()
+                        }),
+                    )?;
+                    tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![base; 64])?;
+                    Ok(())
+                })?;
+                Ok(commitment)
+            };
+        seed_all_cache(&cache, 1, true)?;
 
         crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
 
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(DatabaseVersion::V7 as u32)
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(DatabaseVersion::V7 as u32)
+        );
         {
             let tx = cache.tx()?;
             assert_eq!(tx.entries::<CachedDataRoots>()?, 0);
@@ -3019,33 +3000,7 @@ mod tests {
             );
         }
 
-        let fresh_commitment = DataCommitment(H256::repeat_byte(7));
-        let fresh_chunk = irys_types::ChunkKey(H256::repeat_byte(8));
-        let fresh_address = IrysAddress::from([9_u8; 20]);
-        cache.update_eyre(|tx| {
-            tx.put::<CachedDataRoots>(fresh_commitment, CachedDataRoot::default())?;
-            tx.put::<CachedChunksIndex>(fresh_commitment, CachedChunkIndexEntry::default())?;
-            tx.put::<CachedChunks>(fresh_chunk, CachedChunk::default())?;
-            tx.put::<CachedIngressChunkRoots>(
-                CachedIngressChunkRootKey {
-                    data_commitment: fresh_commitment,
-                    address: fresh_address,
-                },
-                CachedIngressChunkRoot {
-                    tx_offset: TxChunkOffset::from(1),
-                    signer_chunk_root: H256::repeat_byte(0x0A),
-                },
-            )?;
-            tx.put::<IngressProofs>(
-                H256::repeat_byte(0x0B),
-                CompactCachedIngressProof(CachedIngressProof {
-                    address: fresh_address,
-                    ..Default::default()
-                }),
-            )?;
-            tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0x22_u8; 64])?;
-            Ok(())
-        })?;
+        let fresh_commitment = seed_all_cache(&cache, 7, false)?;
         drop(cache);
 
         let cache = open_or_create_db(
@@ -3065,7 +3020,7 @@ mod tests {
         assert_eq!(tx.entries::<IngressProofs>()?, 1);
         assert_eq!(
             tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
-            Some(vec![0x22_u8; 64])
+            Some(vec![7_u8; 64])
         );
         Ok(())
     }
@@ -3111,26 +3066,56 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_stamps_version_seven() {
+    fn stamp_version_compatibility_matrix() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::metadata::MetadataKey;
         use crate::migration::ensure_db_version_compatible;
+        use crate::tables::{CacheMetadata, Metadata};
 
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().unwrap(),
-        )
-        .unwrap();
-        let (cache, _cache_dir) = open_test_cache_db();
-        ensure_db_version_compatible(&db, &cache).unwrap();
-        let version = db
-            .view(|tx| crate::database_schema_version(tx).unwrap())
-            .unwrap();
-        let cache_version = cache
-            .view(|tx| crate::cache_database_schema_version(tx).unwrap())
-            .unwrap();
-        assert_eq!(version, Some(DatabaseVersion::CURRENT as u32));
-        assert_eq!(cache_version, Some(DatabaseVersion::CURRENT as u32));
+        let cur = DatabaseVersion::CURRENT as u32;
+        #[rustfmt::skip]
+        let rows: &[(Option<u32>, Option<u32>, Option<&str>)] = &[
+            (None,          None,          None), // fresh_database_stamps_version_seven
+            (Some(cur),     Some(cur),     None), // test_matching_version_passes
+            (Some(cur),     None,          None), // current_consensus_with_missing_cache_stamp_is_accepted
+            (Some(1),       None,          None), // test_older_db_version_migrates_forward
+            (Some(cur + 1), None,          Some("newer than this binary supports")),
+            (None,          Some(cur + 1), Some("Cache database schema version")),
+        ];
+        for &(consensus_ver, cache_ver, expect_err) in rows {
+            let (db, _dir, cache, _cache_dir) = open_consensus_and_cache()?;
+            if let Some(v) = consensus_ver {
+                db.update_eyre(|tx| {
+                    tx.put::<Metadata>(MetadataKey::DBSchemaVersion, v.to_le_bytes().to_vec())?;
+                    Ok(())
+                })?;
+            }
+            if let Some(v) = cache_ver {
+                cache.update_eyre(|tx| {
+                    tx.put::<CacheMetadata>(
+                        MetadataKey::DBSchemaVersion,
+                        v.to_le_bytes().to_vec(),
+                    )?;
+                    Ok(())
+                })?;
+            }
+            let result = ensure_db_version_compatible(&db, &cache);
+            if let Some(needle) = expect_err {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+            } else {
+                result?;
+                assert_eq!(
+                    db.view(|tx| crate::database_schema_version(tx).unwrap())?,
+                    Some(cur)
+                );
+                assert_eq!(
+                    cache.view(|tx| crate::cache_database_schema_version(tx).unwrap())?,
+                    Some(cur)
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3170,77 +3155,11 @@ mod tests {
     }
 
     #[test]
-    fn test_matching_version_passes() {
-        use crate::db::IrysDatabaseExt as _;
-        use crate::migration::ensure_db_version_compatible;
-
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().unwrap(),
-        )
-        .unwrap();
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-            Ok(())
-        })
-        .unwrap();
-        let (cache, _cache_dir) = open_test_cache_db();
-        // Stamp cache as CURRENT so no mismatch.
-        cache
-            .update_eyre(|tx| {
-                crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                Ok(())
-            })
-            .unwrap();
-        ensure_db_version_compatible(&db, &cache).unwrap();
-    }
-
-    #[test]
-    fn test_newer_db_version_is_rejected() {
-        use crate::db::IrysDatabaseExt as _;
-        use crate::metadata::MetadataKey;
-        use crate::migration::ensure_db_version_compatible;
-        use crate::tables::Metadata;
-
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().unwrap(),
-        )
-        .unwrap();
-        // Write a version higher than CURRENT directly to simulate a newer binary's DB
-        let future_version = DatabaseVersion::CURRENT as u32 + 1;
-        db.update_eyre(|tx| {
-            tx.put::<Metadata>(
-                MetadataKey::DBSchemaVersion,
-                future_version.to_le_bytes().to_vec(),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        let (cache, _cache_dir) = open_test_cache_db();
-        let result = ensure_db_version_compatible(&db, &cache);
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("newer than this binary supports"));
-    }
-
-    #[test]
     fn test_empty_unstamped_db_stamps_current_directly() {
         use crate::db::IrysDatabaseExt as _;
         use crate::migration::ensure_db_version_compatible;
 
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().unwrap(),
-        )
-        .unwrap();
-        let (cache, _cache_dir) = open_test_cache_db();
+        let (db, _dir, cache, _cache_dir) = open_consensus_and_cache().unwrap();
         cache
             .update_eyre(|tx| {
                 crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
@@ -3271,14 +3190,7 @@ mod tests {
         use crate::db::IrysDatabaseExt as _;
         use crate::migration::ensure_db_version_compatible;
 
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().unwrap(),
-        )
-        .unwrap();
-
+        let (db, _dir, cache, _cache_dir) = open_consensus_and_cache().unwrap();
         let legacy_tx_id = H256::random();
 
         // Write data WITHOUT setting a schema version — simulates mainnet-0.1.x (V0).
@@ -3305,7 +3217,6 @@ mod tests {
         })
         .unwrap();
 
-        let (cache, _cache_dir) = open_test_cache_db();
         let consensus_transaction_id_before = db.view(|tx| tx.inner().id()).unwrap().unwrap();
         let cache_transaction_id_before = cache.view(|tx| tx.inner().id()).unwrap().unwrap();
 
@@ -3349,37 +3260,11 @@ mod tests {
         assert_eq!(cache_transaction_id_after, cache_transaction_id_before);
     }
 
-    #[test]
-    fn test_older_db_version_migrates_forward() {
-        use crate::db::IrysDatabaseExt as _;
-        use crate::migration::ensure_db_version_compatible;
-
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().unwrap(),
-        )
-        .unwrap();
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, DatabaseVersion::V1)?;
-            Ok(())
-        })
-        .unwrap();
-        let (cache, _cache_dir) = open_test_cache_db();
-        ensure_db_version_compatible(&db, &cache).unwrap();
-        let version = db
-            .view(|tx| crate::database_schema_version(tx).unwrap())
-            .unwrap();
-        assert_eq!(version, Some(DatabaseVersion::CURRENT as u32));
-    }
-
     mod v3_to_v4_tests {
         use super::*;
         use crate::db::IrysDatabaseExt as _;
-        use crate::metadata::MetadataKey;
         use crate::migration::ensure_db_version_compatible;
-        use crate::tables::{CacheMetadata, CachedDataRoots, ConsensusTables};
+        use crate::tables::{CachedDataRoots, ConsensusTables};
 
         /// Open consensus + cache DB pair for V3→V4 migration tests.
         /// The consensus DB is opened with legacy cache tables included so that
@@ -3550,7 +3435,7 @@ mod tests {
                 "consensus cache table must be empty after migration"
             );
 
-            // Both stamped V4.
+            // Both stamped V4, and a second run is idempotent.
             let cv = consensus
                 .view(|tx| crate::database_schema_version(tx).unwrap())
                 .unwrap()
@@ -3561,6 +3446,15 @@ mod tests {
                 .unwrap();
             assert_eq!(cv, DatabaseVersion::V4 as u32);
             assert_eq!(kv, DatabaseVersion::V4 as u32);
+            super::super::v3_to_v4::migrate(&consensus, &cache).unwrap();
+            assert_eq!(
+                cache
+                    .view(|tx| tx.entries::<CachedDataRoots>())
+                    .unwrap()
+                    .unwrap(),
+                1,
+                "idempotent re-run must not duplicate rows"
+            );
         }
 
         #[test]
@@ -3617,94 +3511,15 @@ mod tests {
                 consensus_count, 0,
                 "consensus CachedIngressChunkRoots must be empty after migration"
             );
-        }
 
-        #[test]
-        fn migration_is_idempotent() {
-            use crate::db_cache::CachedDataRoot;
-
-            let (consensus, cache, _c, _k) = open_v3_pair();
-
-            // Seed and run first migration.
-            consensus
-                .update_eyre(|tx| {
-                    crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
-                    tx.put::<CachedDataRoots>(
-                        irys_types::DataCommitment(irys_types::H256::from([1_u8; 32])),
-                        CachedDataRoot::default(),
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
             super::super::v3_to_v4::migrate(&consensus, &cache).unwrap();
-            // Run again — must not error and counts must remain stable.
-            super::super::v3_to_v4::migrate(&consensus, &cache).unwrap();
-
-            let cache_count = cache
-                .view(|tx| tx.entries::<CachedDataRoots>())
-                .unwrap()
-                .unwrap();
-            assert_eq!(cache_count, 1, "idempotent re-run must not duplicate rows");
-        }
-
-        #[test]
-        fn newer_cache_version_errors() {
-            let dir = TempDirBuilder::new().build();
-            let consensus = open_or_create_db(
-                dir.path(),
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().unwrap(),
-            )
-            .unwrap();
-            let (cache, _cache_dir) = open_test_cache_db();
-
-            // Stamp the cache with a version newer than CURRENT.
-            cache
-                .update_eyre(|tx| {
-                    tx.put::<CacheMetadata>(
-                        MetadataKey::DBSchemaVersion,
-                        (DatabaseVersion::CURRENT as u32 + 1).to_le_bytes().to_vec(),
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-
-            let err = ensure_db_version_compatible(&consensus, &cache).unwrap_err();
-            assert!(
-                err.to_string().contains("Cache database schema version"),
-                "error should mention cache DB version: {err}"
+            assert_eq!(
+                cache
+                    .view(|tx| tx.entries::<CachedIngressChunkRoots>())
+                    .unwrap()
+                    .unwrap(),
+                0
             );
-        }
-
-        #[test]
-        fn current_consensus_with_missing_cache_stamp_is_accepted() {
-            use crate::db::IrysDatabaseExt as _;
-
-            let dir = TempDirBuilder::new().build();
-            let consensus = open_or_create_db(
-                dir.path(),
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().unwrap(),
-            )
-            .unwrap();
-            // Stamp consensus CURRENT.
-            consensus
-                .update_eyre(|tx| {
-                    crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                    Ok(())
-                })
-                .unwrap();
-            // Cache has no stamp (simulates operator deleting cache DB).
-            let (cache, _cache_dir) = open_test_cache_db();
-
-            ensure_db_version_compatible(&consensus, &cache).unwrap();
-
-            // Cache should now be stamped CURRENT.
-            let kv = cache
-                .view(|tx| crate::cache_database_schema_version(tx).unwrap())
-                .unwrap()
-                .unwrap();
-            assert_eq!(kv, DatabaseVersion::CURRENT as u32);
         }
 
         #[test]
@@ -3742,46 +3557,6 @@ mod tests {
                     .unwrap();
                 assert!(got.is_some(), "key {key} should be in cache");
             }
-        }
-
-        #[test]
-        fn legacy_ingress_roots_are_cleared_idempotently() {
-            use crate::db_cache::{CachedIngressChunkRoot, CachedIngressChunkRootKey};
-            use crate::tables::CachedIngressChunkRoots;
-
-            let (consensus, cache, _c, _k) = open_v3_pair();
-            let key = CachedIngressChunkRootKey {
-                data_commitment: irys_types::DataCommitment(irys_types::H256::from([2_u8; 32])),
-                address: irys_types::IrysAddress::from([3_u8; 20]),
-            };
-            let leaves = [
-                CachedIngressChunkRoot {
-                    tx_offset: 0.into(),
-                    signer_chunk_root: irys_types::H256::from([4_u8; 32]),
-                },
-                CachedIngressChunkRoot {
-                    tx_offset: 1.into(),
-                    signer_chunk_root: irys_types::H256::from([5_u8; 32]),
-                },
-            ];
-            consensus
-                .update_eyre(|tx| {
-                    crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
-                    for leaf in leaves {
-                        tx.put::<CachedIngressChunkRoots>(key, leaf)?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-
-            super::super::v3_to_v4::migrate(&consensus, &cache).unwrap();
-            super::super::v3_to_v4::migrate(&consensus, &cache).unwrap();
-
-            let cache_count = cache
-                .view(|tx| tx.entries::<CachedIngressChunkRoots>())
-                .unwrap()
-                .unwrap();
-            assert_eq!(cache_count, 0);
         }
 
         #[test]

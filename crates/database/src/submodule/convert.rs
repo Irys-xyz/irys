@@ -6964,49 +6964,54 @@ mod tests {
         )
     }
 
-    /// `CONVERTING` is written only after `LOCK` is flocked. A replace that
-    /// sees the sentinel must fail while that flock is held, and must succeed
-    /// after the holder drops it.
-    #[test]
-    fn held_conversion_lock_blocks_replace_before_the_database_opens() -> eyre::Result<()> {
-        let root = temp("convert-lock-before-open");
-        let rocks = root.path().join("rocks");
-        let held = super::prepare_rocks_target(&rocks, false)?;
-        assert!(rocks.join("LOCK").is_file());
-        assert!(rocks.join("CONVERTING").is_file());
-        assert!(!rocks.join("CURRENT").exists());
-        fs::write(rocks.join("KEEP"), b"keep")?;
-        let err = super::prepare_rocks_target(&rocks, true).unwrap_err();
+    fn assert_held_conversion_lock_blocks_replace<G>(
+        label: &str,
+        dir_name: &str,
+        db_file: &str,
+        check_no_schema: bool,
+        prepare: impl Fn(&Path, bool) -> eyre::Result<G>,
+    ) -> eyre::Result<()> {
+        let root = temp(label);
+        let path = root.path().join(dir_name);
+        let held = prepare(&path, false)?;
+        assert!(path.join("LOCK").is_file());
+        assert!(path.join("CONVERTING").is_file());
+        assert!(!path.join(db_file).exists());
+        fs::write(path.join("KEEP"), b"keep")?;
+        let err = prepare(&path, true).err().expect("lock must block replace");
         assert!(format!("{err:#}").contains("may be running"), "{err:#}");
-        assert_eq!(fs::read(rocks.join("KEEP"))?, b"keep");
-        assert!(rocks.join("CONVERTING").is_file());
+        assert_eq!(fs::read(path.join("KEEP"))?, b"keep");
+        assert!(path.join("CONVERTING").is_file());
         drop(held);
-        super::prepare_rocks_target(&rocks, true)?;
-        assert!(!rocks.join("KEEP").is_file());
-        assert!(rocks.join("CONVERTING").is_file());
-        assert!(!rocks.join("SCHEMA").is_file());
+        prepare(&path, true)?;
+        assert!(!path.join("KEEP").is_file());
+        assert!(path.join("CONVERTING").is_file());
+        assert!(!path.join(db_file).exists());
+        if check_no_schema {
+            assert!(!path.join("SCHEMA").is_file());
+        }
         Ok(())
     }
 
-    /// Same order for an MDBX target: the flock is held before `mdbx.dat` exists.
+    /// `CONVERTING` is written only after `LOCK` is flocked. A replace that
+    /// sees the sentinel must fail while that flock is held, and must succeed
+    /// after the holder drops it (for both RocksDB and MDBX targets).
     #[test]
-    fn held_conversion_lock_blocks_mdbx_replace_before_the_env_opens() -> eyre::Result<()> {
-        let root = temp("convert-mdbx-lock-before-open");
-        let path = root.path().join("mdbx");
-        let held = super::prepare_mdbx_target(&path, testing_args()?, false)?;
-        assert!(path.join("LOCK").is_file());
-        assert!(path.join("CONVERTING").is_file());
-        assert!(!path.join("mdbx.dat").exists());
-        fs::write(path.join("KEEP"), b"keep")?;
-        let err = super::prepare_mdbx_target(&path, testing_args()?, true).unwrap_err();
-        assert!(format!("{err:#}").contains("may be running"), "{err:#}");
-        assert_eq!(fs::read(path.join("KEEP"))?, b"keep");
-        drop(held);
-        super::prepare_mdbx_target(&path, testing_args()?, true)?;
-        assert!(!path.join("KEEP").is_file());
-        assert!(path.join("CONVERTING").is_file());
-        assert!(!path.join("mdbx.dat").exists());
-        Ok(())
+    fn held_conversion_lock_blocks_replace_before_the_database_opens() -> eyre::Result<()> {
+        assert_held_conversion_lock_blocks_replace(
+            "convert-lock-before-open",
+            "rocks",
+            "CURRENT",
+            true,
+            super::prepare_rocks_target,
+        )?;
+        assert_held_conversion_lock_blocks_replace(
+            "convert-mdbx-lock-before-open",
+            "mdbx",
+            "mdbx.dat",
+            false,
+            |path, replace| super::prepare_mdbx_target(path, testing_args()?, replace),
+        )
     }
 
     /// `CURRENT` with no `LOCK` file is not a dropped conversion. Delete would
@@ -8153,14 +8158,8 @@ mod tests {
         data
     }
 
-    /// One v1 tx over `n` chunks. `hole` keeps the tx-path hash and stores no
-    /// data path, so the placement still covers that offset.
-    fn write_v1_one_tx_with_hole(root: &Path, n: u64, hole: u64) -> eyre::Result<PathBuf> {
-        write_v1_one_tx_with_holes(root, n, &[hole])
-    }
-
-    /// Same run as [`write_v1_one_tx_with_hole`], with every offset in `holes`
-    /// storing a tx-path hash and no data path.
+    /// One v1 tx over `n` chunks, with every offset in `holes` storing a
+    /// tx-path hash and no data path so the placement still covers that offset.
     fn write_v1_one_tx_with_holes(root: &Path, n: u64, holes: &[u64]) -> eyre::Result<PathBuf> {
         use crate::submodule::tables::v1_fixture::master;
         use crate::tx_path_derive::{TxPathBlockCache, derive_tx_path_at_offset_cached};
@@ -8341,111 +8340,35 @@ mod tests {
     #[test]
     fn v1_range_copy_follows_the_byte_cap() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
-        struct Row {
-            label: &'static str,
-            n: u64,
-            path_len: usize,
-            cap: usize,
-            group: Option<usize>,
-            reads: usize,
-            batches: &'static [usize],
-            intervals: Option<u64>,
-            skipped_frontier: Option<u64>,
-            copy_views: Option<usize>,
-            copy_views_below_n: bool,
-            copy_views_above_reads: bool,
-        }
-        let rows = [
-            Row {
-                label: "convert-v1-range-split",
-                n: 4,
-                path_len: 80,
-                cap: 100,
-                group: None,
-                reads: 2,
-                batches: &[80, 80, 80, 80],
-                intervals: Some(1),
-                skipped_frontier: Some(0),
-                copy_views: Some(2),
-                copy_views_below_n: true,
-                copy_views_above_reads: false,
-            },
-            Row {
-                label: "convert-v1-range-fit",
-                n: 7,
-                path_len: 30,
-                cap: 200,
-                group: None,
-                reads: 7,
-                batches: &[180, 30],
-                intervals: None,
-                skipped_frontier: None,
-                copy_views: None,
-                copy_views_below_n: false,
-                copy_views_above_reads: false,
-            },
-            Row {
-                label: "convert-v1-range-oversize",
-                n: 2,
-                path_len: 120,
-                cap: 100,
-                group: None,
-                reads: 2,
-                batches: &[120, 120],
-                intervals: None,
-                skipped_frontier: None,
-                copy_views: None,
-                copy_views_below_n: false,
-                copy_views_above_reads: false,
-            },
-            Row {
-                label: "convert-v1-range-path-views",
-                n: 4,
-                path_len: 80,
-                cap: 100,
-                group: Some(1),
-                reads: 2,
-                batches: &[],
-                intervals: None,
-                skipped_frontier: None,
-                copy_views: Some(4),
-                copy_views_below_n: false,
-                copy_views_above_reads: true,
-            },
+        // (label, n, path_len, cap, group, reads, batches, copy_views)
+        #[rustfmt::skip]
+        let rows: &[(&str, u64, usize, usize, Option<usize>, usize, &[usize], Option<usize>)] = &[
+            ("convert-v1-range-split",      4,  80, 100, None,    2, &[80, 80, 80, 80], Some(2)),
+            ("convert-v1-range-fit",        7,  30, 200, None,    7, &[180, 30],        None),
+            ("convert-v1-range-oversize",   2, 120, 100, None,    2, &[120, 120],       None),
+            ("convert-v1-range-path-views", 4,  80, 100, Some(1), 2, &[],               Some(4)),
         ];
-        for row in rows {
-            let run = run_v1_path_cap_grouped(row.label, row.n, row.path_len, row.cap, row.group)?;
-            assert_eq!(run.stats.data_paths, row.n, "{} {:?}", row.label, run.stats);
-            assert_eq!(run.reads, row.reads, "{}", row.label);
-            if !row.batches.is_empty() {
-                assert_eq!(run.batches, row.batches, "{}", row.label);
+        for &(label, n, path_len, cap, group, reads, batches, copy_views) in rows {
+            let run = run_v1_path_cap_grouped(label, n, path_len, cap, group)?;
+            assert_eq!(run.stats.data_paths, n, "{label} {:?}", run.stats);
+            assert_eq!(run.stats.intervals, 1, "{label}");
+            assert_eq!(run.stats.skipped_frontier, 0, "{label}");
+            assert_eq!(run.reads, reads, "{label}");
+            if !batches.is_empty() {
+                assert_eq!(run.batches, batches, "{label}");
             }
-            if let Some(intervals) = row.intervals {
-                assert_eq!(run.stats.intervals, intervals, "{}", row.label);
+            if let Some(expected_views) = copy_views {
+                assert_eq!(run.copy_views, expected_views, "{label}");
             }
-            if let Some(skipped) = row.skipped_frontier {
-                assert_eq!(run.stats.skipped_frontier, skipped, "{}", row.label);
-            }
-            if let Some(copy_views) = row.copy_views {
-                assert_eq!(run.copy_views, copy_views, "{}", row.label);
-            }
-            if row.copy_views_below_n {
+            if group.is_none() && copy_views.is_some() {
                 assert!(
-                    run.copy_views < usize::try_from(row.n).unwrap_or(usize::MAX),
-                    "{} copy views counted a path",
-                    row.label
+                    run.copy_views < usize::try_from(n).unwrap_or(usize::MAX),
+                    "{label}"
                 );
+            } else if group.is_some() {
+                assert!(run.copy_views > run.reads, "{label}");
             }
-            if row.copy_views_above_reads {
-                assert!(
-                    run.copy_views > run.reads,
-                    "{} copy views {} are not above reads {}",
-                    row.label,
-                    run.copy_views,
-                    run.reads
-                );
-            }
-            assert_v1_paths_stored(&run.rocks, row.n, row.path_len)?;
+            assert_v1_paths_stored(&run.rocks, n, path_len)?;
         }
         Ok(())
     }
@@ -8471,81 +8394,71 @@ mod tests {
     fn convert_v1_partition(
         label: &str,
         n: u64,
-    ) -> eyre::Result<(tempfile::TempDir, PathBuf, PathBuf, ConvertOptions)> {
+        holes: &[u64],
+    ) -> eyre::Result<(
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        ConvertOptions,
+        ConvertStats,
+    )> {
         let root = temp(label);
-        let consensus = write_v1_one_tx_partition(root.path(), n)?;
+        let consensus = if holes.is_empty() {
+            write_v1_one_tx_partition(root.path(), n)?
+        } else {
+            write_v1_one_tx_with_holes(root.path(), n, holes)?
+        };
         let mdbx = root.path().join("db");
         let rocks = root.path().join("rocks");
         let mut options = options_for(&consensus)?;
         options.slot_index = 0;
         options.chunks_per_partition = n;
-        convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
-        Ok((root, mdbx, rocks, options))
+        let stats = convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        Ok((root, mdbx, rocks, options, stats))
     }
 
-    /// One v1 interval's data paths and offset metas are two views, not one per chunk.
-    #[test]
-    fn verify_v1_loads_each_path_batch_in_two_views() -> eyre::Result<()> {
-        let _allow = allow_v1_data_rows();
-        const N: u64 = 3;
-        let (_root, mdbx, rocks, options) = convert_v1_partition("convert-verify-v1-views", N)?;
-        reset_verify_views();
-        let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
-        assert!(!report.has_mismatch(), "{report}");
-        assert_eq!(verify_views(), 2);
-        Ok(())
+    fn write_packed_rows(rocks: &Path, rows: Vec<PackedOffsetRow>) -> eyre::Result<()> {
+        let opened = RocksSubmoduleStore::open(rocks)?;
+        opened.update(|tx| {
+            tx.write_packed_offset_rows(rows)?;
+            Ok(())
+        })
     }
 
-    /// A view per path row counts once per view.
+    /// One v1 interval's data paths and offset metas are two views (not one per
+    /// chunk), accepted hash rows are not point-read again, and grouping by 1
+    /// counts once per view.
     #[test]
-    fn verify_v1_counts_each_path_batch_view() -> eyre::Result<()> {
+    fn verify_v1_path_batch_views_and_skip_accepted_hashes() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
         const N: u64 = 3;
-        let (_root, mdbx, rocks, options) =
-            convert_v1_partition("convert-verify-v1-views-per-row", N)?;
-        let _group = set_v1_path_view_group(1);
-        reset_verify_views();
-        let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
-        assert!(!report.has_mismatch(), "{report}");
-        assert_eq!(verify_views(), 6, "{report}");
-        Ok(())
-    }
-
-    /// Offsets whose hash row was already compared do not need another read.
-    #[test]
-    fn verify_v1_does_not_point_read_accepted_hash_rows() -> eyre::Result<()> {
-        let _allow = allow_v1_data_rows();
-        const N: u64 = 3;
-        let (_root, mdbx, rocks, options) =
-            convert_v1_partition("convert-verify-v1-point-reads", N)?;
+        let (_root, mdbx, rocks, options, _) =
+            convert_v1_partition("convert-verify-v1-views", N, &[])?;
         reset_v1_uncompared_hash_views();
         reset_verify_views();
         let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
         assert!(!report.has_mismatch(), "{report}");
-        assert_eq!(
-            v1_uncompared_hash_views(),
-            0,
-            "accepted hash rows are already compared"
-        );
+        assert_eq!(v1_uncompared_hash_views(), 0);
         assert_eq!(verify_views(), 2);
+
+        let _group = set_v1_path_view_group(1);
+        reset_verify_views();
+        let per_row = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
+        assert!(!per_row.has_mismatch(), "{per_row}");
+        assert_eq!(verify_views(), 6, "{per_row}");
         Ok(())
     }
 
     /// Two checksum rows inside a v1 path hole are one hash-table read, not
-    /// one read per offset. A verify before those rows exist does not read them.
+    /// one read per offset. A verify before those rows exist does not read them,
+    /// and a group of 1 counts each view separately.
     #[test]
     fn verify_v1_reads_uncompared_offsets_in_one_view() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
         const N: u64 = 4;
         let holes = [1_u64, 2];
-        let root = temp("convert-v1-uncompared-views");
-        let consensus = write_v1_one_tx_with_holes(root.path(), N, &holes)?;
-        let mdbx = root.path().join("db");
-        let rocks = root.path().join("rocks");
-        let mut options = options_for(&consensus)?;
-        options.slot_index = 0;
-        options.chunks_per_partition = N;
-        let stats = convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        let (_root, mdbx, rocks, options, stats) =
+            convert_v1_partition("convert-v1-uncompared-views", N, &holes)?;
         assert_eq!(stats.data_paths, N - holes.len() as u64, "{stats:?}");
 
         reset_v1_uncompared_hash_views();
@@ -8555,81 +8468,35 @@ mod tests {
         assert_eq!(v1_uncompared_hash_views(), 0, "{clean}");
         assert_eq!(verify_views(), 2, "{clean}");
 
-        {
-            let opened = RocksSubmoduleStore::open(&rocks)?;
-            opened.update(|tx| {
-                tx.write_packed_offset_rows(vec![
-                    PackedOffsetRow {
-                        offset: PartitionChunkOffset(holes[0] as u32),
-                        crc: Some(0x11),
-                        proof: None,
-                    },
-                    PackedOffsetRow {
-                        offset: PartitionChunkOffset(holes[1] as u32),
-                        crc: Some(0x22),
-                        proof: None,
-                    },
-                ])?;
-                Ok(())
-            })?;
-        }
+        write_packed_rows(
+            &rocks,
+            vec![
+                PackedOffsetRow {
+                    offset: PartitionChunkOffset(holes[0] as u32),
+                    crc: Some(0x11),
+                    proof: None,
+                },
+                PackedOffsetRow {
+                    offset: PartitionChunkOffset(holes[1] as u32),
+                    crc: Some(0x22),
+                    proof: None,
+                },
+            ],
+        )?;
         reset_v1_uncompared_hash_views();
         reset_verify_views();
         let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
         assert!(report.mismatch_chunk_crc >= 2, "{report}");
-        assert_eq!(
-            v1_uncompared_hash_views(),
-            1,
-            "two uncompared offsets are one hash read, counter stayed {}",
-            v1_uncompared_hash_views()
-        );
-        assert_eq!(
-            verify_views(),
-            3,
-            "path compare is two views plus one hash batch"
-        );
-        Ok(())
-    }
+        assert_eq!(v1_uncompared_hash_views(), 1, "{report}");
+        assert_eq!(verify_views(), 3, "{report}");
 
-    /// A view per uncompared offset counts once per view.
-    #[test]
-    fn verify_v1_counts_each_uncompared_hash_view() -> eyre::Result<()> {
-        let _allow = allow_v1_data_rows();
-        const N: u64 = 4;
-        let holes = [1_u64, 2];
-        let root = temp("convert-v1-uncompared-per-key");
-        let consensus = write_v1_one_tx_with_holes(root.path(), N, &holes)?;
-        let mdbx = root.path().join("db");
-        let rocks = root.path().join("rocks");
-        let mut options = options_for(&consensus)?;
-        options.slot_index = 0;
-        options.chunks_per_partition = N;
-        convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
-        {
-            let opened = RocksSubmoduleStore::open(&rocks)?;
-            opened.update(|tx| {
-                tx.write_packed_offset_rows(vec![
-                    PackedOffsetRow {
-                        offset: PartitionChunkOffset(holes[0] as u32),
-                        crc: Some(0x11),
-                        proof: None,
-                    },
-                    PackedOffsetRow {
-                        offset: PartitionChunkOffset(holes[1] as u32),
-                        crc: Some(0x22),
-                        proof: None,
-                    },
-                ])?;
-                Ok(())
-            })?;
-        }
         let _group = set_v1_uncompared_hash_group(1);
         reset_v1_uncompared_hash_views();
         reset_verify_views();
-        let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
-        assert!(report.mismatch_chunk_crc >= 2, "{report}");
-        assert_eq!(v1_uncompared_hash_views(), 2, "{report}");
-        assert_eq!(verify_views(), 4, "{report}");
+        let per_key = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
+        assert!(per_key.mismatch_chunk_crc >= 2, "{per_key}");
+        assert_eq!(v1_uncompared_hash_views(), 2, "{per_key}");
+        assert_eq!(verify_views(), 4, "{per_key}");
         Ok(())
     }
 
@@ -8639,8 +8506,8 @@ mod tests {
     fn verify_v1_stores_accepted_offsets_as_merged_ranges() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
         const N: u64 = 4;
-        let (_root, mdbx, rocks, options) =
-            convert_v1_partition("convert-verify-v1-accepted-ranges", N)?;
+        let (_root, mdbx, rocks, options, _) =
+            convert_v1_partition("convert-verify-v1-accepted-ranges", N, &[])?;
         reset_accepted_offset_ranges();
         reset_v1_uncompared_hash_views();
         let dense = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
@@ -8652,15 +8519,9 @@ mod tests {
             "a dense run of {N} offsets is one range"
         );
 
-        let hole_root = temp("convert-verify-v1-accepted-hole");
         let hole = 1_u64;
-        let consensus = write_v1_one_tx_with_hole(hole_root.path(), N, hole)?;
-        let mdbx = hole_root.path().join("db");
-        let rocks = hole_root.path().join("rocks");
-        let mut options = options_for(&consensus)?;
-        options.slot_index = 0;
-        options.chunks_per_partition = N;
-        convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        let (_hole_root, mdbx, rocks, options, _) =
+            convert_v1_partition("convert-verify-v1-accepted-hole", N, &[hole])?;
         reset_accepted_offset_ranges();
         reset_v1_uncompared_hash_views();
         let clean = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
@@ -8672,17 +8533,14 @@ mod tests {
             "the hole at {hole} splits the compared offsets"
         );
 
-        {
-            let opened = RocksSubmoduleStore::open(&rocks)?;
-            opened.update(|tx| {
-                tx.write_packed_offset_rows(vec![PackedOffsetRow {
-                    offset: PartitionChunkOffset(hole as u32),
-                    crc: Some(0x0102_0304),
-                    proof: None,
-                }])?;
-                Ok(())
-            })?;
-        }
+        write_packed_rows(
+            &rocks,
+            vec![PackedOffsetRow {
+                offset: PartitionChunkOffset(hole as u32),
+                crc: Some(0x0102_0304),
+                proof: None,
+            }],
+        )?;
         reset_accepted_offset_ranges();
         let crc = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
         assert!(crc.mismatch_chunk_crc >= 1, "{crc}");
@@ -9337,14 +9195,8 @@ mod tests {
         let _allow = allow_v1_data_rows();
         const N: u64 = 3;
         const HOLE: u32 = 1;
-        let root = temp("convert-v1-path-hole");
-        let consensus = write_v1_one_tx_with_hole(root.path(), N, u64::from(HOLE))?;
-        let mdbx = root.path().join("db");
-        let rocks = root.path().join("rocks");
-        let mut options = options_for(&consensus)?;
-        options.slot_index = 0;
-        options.chunks_per_partition = N;
-        let stats = convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        let (_root, mdbx, rocks, options, stats) =
+            convert_v1_partition("convert-v1-path-hole", N, &[u64::from(HOLE)])?;
         assert_eq!(stats.data_paths, N - 1, "{stats}");
         reset_v1_uncompared_hash_views();
         let clean = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
@@ -9352,17 +9204,14 @@ mod tests {
         assert_eq!(v1_uncompared_hash_views(), 0, "{clean}");
         assert_eq!(clean.index_audit_findings, 0, "{clean}");
 
-        {
-            let opened = RocksSubmoduleStore::open(&rocks)?;
-            opened.update(|tx| {
-                tx.write_packed_offset_rows(vec![PackedOffsetRow {
-                    offset: PartitionChunkOffset(HOLE),
-                    crc: Some(0x0102_0304),
-                    proof: None,
-                }])?;
-                Ok(())
-            })?;
-        }
+        write_packed_rows(
+            &rocks,
+            vec![PackedOffsetRow {
+                offset: PartitionChunkOffset(HOLE),
+                crc: Some(0x0102_0304),
+                proof: None,
+            }],
+        )?;
         let crc = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
         assert!(
             crc.has_mismatch(),
@@ -9371,17 +9220,14 @@ mod tests {
         assert!(crc.mismatch_chunk_crc >= 1, "{crc}");
         assert_eq!(crc.index_audit_findings, 0, "{crc}");
 
-        {
-            let opened = RocksSubmoduleStore::open(&rocks)?;
-            opened.update(|tx| {
-                tx.write_packed_offset_rows(vec![PackedOffsetRow {
-                    offset: PartitionChunkOffset(HOLE),
-                    crc: None,
-                    proof: Some(b"hole-proof".to_vec()),
-                }])?;
-                Ok(())
-            })?;
-        }
+        write_packed_rows(
+            &rocks,
+            vec![PackedOffsetRow {
+                offset: PartitionChunkOffset(HOLE),
+                crc: None,
+                proof: Some(b"hole-proof".to_vec()),
+            }],
+        )?;
         let proof = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
         assert!(
             proof.has_mismatch(),
@@ -9403,17 +9249,14 @@ mod tests {
             options,
         } = populated("verify-crc-only")?;
         convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
-        {
-            let opened = RocksSubmoduleStore::open(&rocks)?;
-            opened.update(|tx| {
-                tx.write_packed_offset_rows(vec![PackedOffsetRow {
-                    offset: PartitionChunkOffset(50),
-                    crc: Some(7),
-                    proof: None,
-                }])?;
-                Ok(())
-            })?;
-        }
+        write_packed_rows(
+            &rocks,
+            vec![PackedOffsetRow {
+                offset: PartitionChunkOffset(50),
+                crc: Some(7),
+                proof: None,
+            }],
+        )?;
         let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
         assert!(report.mismatch_chunk_crc >= 1, "{report}");
         assert!(report.intervals_checked >= 1, "{report}");

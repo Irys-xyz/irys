@@ -3735,12 +3735,17 @@ mod tests {
         Ok(())
     }
 
+    fn open_rocks(prefix: &str) -> eyre::Result<(tempfile::TempDir, SubmoduleIndex)> {
+        let dir = TempDirBuilder::new().prefix(prefix).build();
+        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        Ok((dir, store))
+    }
+
+    /// A clean `DB` drop is not a power loss: close may sync the WAL, and
+    /// shutdown does sync it. This checks the covering write, then reopen.
     #[test]
     fn rocks_full_group_does_not_sync_until_a_durable_write() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_group_n")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (dir, store) = open_rocks("submodule_rocks_group_n")?;
         store.set_wal_backstop(Duration::from_secs(60));
         store.enable_group_commit(2)?;
         put_registration(&store, 1, 1)?;
@@ -3761,8 +3766,11 @@ mod tests {
         })?;
         assert_eq!(store.wal_sync_count(), 0);
         store.update(|tx| {
+            let at = PartitionChunkOffset::from(4);
+            ensure_placement_cover(tx, at)?;
+            tx.add_full_data_path(at, vec![4])?;
             tx.set_path_hashes_by_offset(
-                PartitionChunkOffset::from(4),
+                at,
                 ChunkPathHashes {
                     data_path_hash: Some(H256::repeat_byte(4)),
                     tx_path_hash: None,
@@ -3774,6 +3782,10 @@ mod tests {
         assert_eq!(store.group_sync_count(), 0);
         assert!(store.durable_generation() >= published);
         store.wait_until_durable(published)?;
+        drop(store);
+        let reopened = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        assert!(path_at(&reopened, 1)?.is_some());
+        assert!(path_at(&reopened, 4)?.is_some());
         Ok(())
     }
 
@@ -3985,70 +3997,23 @@ mod tests {
         })
     }
 
-    /// A clean `DB` drop is not a power loss: close may sync the WAL, and
-    /// shutdown does sync it. This checks the covering write, then reopen.
-    #[test]
-    fn rocks_synced_write_makes_an_unsynced_registration_durable() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_cover_reopen")
-            .build();
-        let path = dir.path().join("index");
-        {
-            let store = SubmoduleIndex::open_rocks(&path)?;
-            store.set_wal_backstop(Duration::from_secs(60));
-            store.enable_group_commit(8)?;
-            put_registration(&store, 1, 1)?;
-            assert_eq!(store.wal_sync_count(), 0);
-            assert_eq!(store.wal_backstop_sync_count(), 0);
-            let published = store.published_generation();
-            assert!(published > store.durable_generation());
-            store.update(|tx| {
-                ensure_placement_cover(tx, PartitionChunkOffset::from(2))?;
-                tx.add_full_data_path(PartitionChunkOffset::from(2), vec![2])?;
-                tx.set_path_hashes_by_offset(
-                    PartitionChunkOffset::from(2),
-                    ChunkPathHashes {
-                        data_path_hash: Some(H256::repeat_byte(2)),
-                        tx_path_hash: None,
-                    },
-                )
-            })?;
-            assert!(store.durable_generation() >= published);
-            assert_eq!(store.wal_backstop_sync_count(), 0);
-            assert_eq!(store.wal_sync_count(), 1);
-            store.wait_until_durable(published)?;
-        }
-        let store = SubmoduleIndex::open_rocks(&path)?;
-        assert!(path_at(&store, 1)?.is_some());
-        assert!(path_at(&store, 2)?.is_some());
-        Ok(())
-    }
-
     #[test]
     fn rocks_shutdown_syncs_a_quiet_registration() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_shutdown_sync")
-            .build();
-        let path = dir.path().join("index");
-        {
-            let store = SubmoduleIndex::open_rocks(&path)?;
-            store.set_wal_backstop(Duration::from_secs(60));
-            store.enable_group_commit(8)?;
-            put_registration(&store, 6, 6)?;
-            assert_eq!(store.wal_sync_count(), 0);
-            assert!(store.published_generation() > store.durable_generation());
-        }
-        let store = SubmoduleIndex::open_rocks(&path)?;
+        let (dir, store) = open_rocks("submodule_rocks_shutdown_sync")?;
+        store.set_wal_backstop(Duration::from_secs(60));
+        store.enable_group_commit(8)?;
+        put_registration(&store, 6, 6)?;
+        assert_eq!(store.wal_sync_count(), 0);
+        assert!(store.published_generation() > store.durable_generation());
+        drop(store);
+        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
         assert!(path_at(&store, 6)?.is_some());
         Ok(())
     }
 
     #[test]
     fn rocks_backstop_syncs_a_quiet_registration() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_backstop")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (_dir, store) = open_rocks("submodule_rocks_backstop")?;
         let delay = Duration::from_millis(80);
         store.set_wal_backstop(delay);
         store.enable_group_commit(1_000)?;
@@ -4072,10 +4037,17 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy)]
+    enum StickyWriteMode {
+        Update,
+        Covered,
+        Registration,
+    }
+
     fn assert_sticky_path_write_rejected(
         store: &SubmoduleIndex,
         offset: u32,
-        covered: bool,
+        mode: StickyWriteMode,
         needle: &str,
     ) -> eyre::Result<()> {
         let hashes = || ChunkPathHashes {
@@ -4083,14 +4055,16 @@ mod tests {
             tx_path_hash: None,
         };
         let at = PartitionChunkOffset::from(offset);
-        let err = if covered {
-            store
-                .update_covered(|tx| tx.set_path_hashes_by_offset(at, hashes()))
-                .unwrap_err()
-        } else {
-            store
+        let err = match mode {
+            StickyWriteMode::Update => store
                 .update(|tx| tx.set_path_hashes_by_offset(at, hashes()))
-                .unwrap_err()
+                .unwrap_err(),
+            StickyWriteMode::Covered => store
+                .update_covered(|tx| tx.set_path_hashes_by_offset(at, hashes()))
+                .unwrap_err(),
+            StickyWriteMode::Registration => store
+                .update_registration(|tx| tx.set_path_hashes_by_offset(at, hashes()))
+                .unwrap_err(),
         };
         assert!(err.to_string().contains(needle), "{err}");
         assert!(path_at(store, offset)?.is_none());
@@ -4105,10 +4079,7 @@ mod tests {
     /// sync does too.
     #[test]
     fn rocks_wal_sync_failure_rejects_later_writes() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_wal_sync_fail")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (dir, store) = open_rocks("submodule_rocks_wal_sync_fail")?;
         let label = dir
             .path()
             .file_name()
@@ -4126,8 +4097,8 @@ mod tests {
         );
         assert!(store.wal_sync_failed());
         assert!(path_at(&store, 1)?.is_some(), "the row stays visible");
-        assert_sticky_path_write_rejected(&store, 2, false, "read-only")?;
-        assert_sticky_path_write_rejected(&store, 3, true, label.as_ref())?;
+        assert_sticky_path_write_rejected(&store, 2, StickyWriteMode::Update, "read-only")?;
+        assert_sticky_path_write_rejected(&store, 3, StickyWriteMode::Covered, label.as_ref())?;
         Ok(())
     }
 
@@ -4139,10 +4110,7 @@ mod tests {
     /// unsynced path, which must still stop.
     #[test]
     fn rocks_synced_batch_wal_failure_rejects_later_writes() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_synced_batch_fail")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (_dir, store) = open_rocks("submodule_rocks_synced_batch_fail")?;
         store.set_wal_backstop(Duration::from_secs(60));
         store.enable_group_commit(8)?;
         store.update(|tx| {
@@ -4180,18 +4148,15 @@ mod tests {
             path_at(&store, 1)?.is_some(),
             "the rejected batch must not clear the row"
         );
-        assert_sticky_path_write_rejected(&store, 3, false, "read-only")?;
-        assert_sticky_path_write_rejected(&store, 4, true, "read-only")?;
+        assert_sticky_path_write_rejected(&store, 3, StickyWriteMode::Update, "read-only")?;
+        assert_sticky_path_write_rejected(&store, 4, StickyWriteMode::Covered, "read-only")?;
         Ok(())
     }
 
     /// Metadata uses the same synced batch helper as a reset marker.
     #[test]
     fn rocks_metadata_synced_batch_wal_failure_rejects_later_writes() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_metadata_batch_fail")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (_dir, store) = open_rocks("submodule_rocks_metadata_batch_fail")?;
         store.fail_next_synced_write();
         let err = store.set_reset_in_progress().unwrap_err();
         assert!(
@@ -4200,19 +4165,14 @@ mod tests {
         );
         assert!(store.wal_sync_failed());
         assert!(!store.reset_in_progress()?);
-        let later = put_registration(&store, 1, 1).unwrap_err();
-        assert!(later.to_string().contains("read-only"), "{later}");
-        assert!(path_at(&store, 1)?.is_none());
+        assert_sticky_path_write_rejected(&store, 1, StickyWriteMode::Registration, "read-only")?;
         Ok(())
     }
 
     /// Compaction's `flush_wal(true)` is a durable point. Its failure sticks.
     #[test]
     fn rocks_flush_synced_batch_wal_failure_rejects_later_writes() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_flush_wal_fail")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (_dir, store) = open_rocks("submodule_rocks_flush_wal_fail")?;
         put_registration(&store, 1, 1)?;
         assert!(!store.wal_sync_failed());
         store.fail_next_synced_write();
@@ -4223,9 +4183,7 @@ mod tests {
         );
         assert!(store.wal_sync_failed());
         assert!(path_at(&store, 1)?.is_some());
-        let later = put_registration(&store, 2, 2).unwrap_err();
-        assert!(later.to_string().contains("read-only"), "{later}");
-        assert!(path_at(&store, 2)?.is_none());
+        assert_sticky_path_write_rejected(&store, 2, StickyWriteMode::Registration, "read-only")?;
         Ok(())
     }
 
@@ -4233,31 +4191,14 @@ mod tests {
     /// the synced-write failure armed for the next `update`.
     #[test]
     fn rocks_unsynced_write_preserves_synced_batch_wal_failure() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_unsynced_keeps_fail")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (_dir, store) = open_rocks("submodule_rocks_unsynced_keeps_fail")?;
         store.set_wal_backstop(Duration::from_secs(60));
         store.enable_group_commit(8)?;
         store.fail_next_synced_write();
         put_registration(&store, 1, 1)?;
         assert!(!store.wal_sync_failed());
         assert!(path_at(&store, 1)?.is_some());
-        let err = store
-            .update(|tx| {
-                tx.set_path_hashes_by_offset(
-                    PartitionChunkOffset::from(2),
-                    ChunkPathHashes {
-                        data_path_hash: Some(H256::repeat_byte(2)),
-                        tx_path_hash: None,
-                    },
-                )
-            })
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("injected"),
-            "the unsynced append must not take the synced failure: {err}"
-        );
+        assert_sticky_path_write_rejected(&store, 2, StickyWriteMode::Update, "injected")?;
         assert!(store.wal_sync_failed());
         assert!(path_at(&store, 1)?.is_some());
         Ok(())
@@ -4266,10 +4207,7 @@ mod tests {
     /// The backstop thread uses the same sync as shutdown's last flush.
     #[test]
     fn rocks_backstop_sync_failure_rejects_later_writes() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_backstop_fail")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (_dir, store) = open_rocks("submodule_rocks_backstop_fail")?;
         store.set_wal_backstop(Duration::from_millis(30));
         store.enable_group_commit(1_000)?;
         store.fail_next_wal_sync();
@@ -4281,30 +4219,14 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            store
-                .update_registration(|tx| {
-                    tx.set_path_hashes_by_offset(
-                        PartitionChunkOffset::from(5),
-                        ChunkPathHashes {
-                            data_path_hash: Some(H256::repeat_byte(5)),
-                            tx_path_hash: None,
-                        },
-                    )
-                })
-                .is_err()
-        );
+        assert_sticky_path_write_rejected(&store, 5, StickyWriteMode::Registration, "")?;
         assert!(path_at(&store, 4)?.is_some());
-        assert!(path_at(&store, 5)?.is_none());
         Ok(())
     }
 
     #[test]
     fn rocks_backstop_defaults_to_one_second() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("submodule_rocks_backstop_default")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let (_dir, store) = open_rocks("submodule_rocks_backstop_default")?;
         store.enable_group_commit(8)?;
         assert_eq!(
             store.wal_backstop_delay(),
