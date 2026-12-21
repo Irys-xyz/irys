@@ -198,11 +198,10 @@ required. Use `submit` for the first inclusion block. Use `publish` for the
 promotion block. Receipts are available only for the Submit and Publish
 ledgers. Term-ledger receipts are not supported.
 
-The receipt can be verified against a signed block header or against a trusted
-block-index anchor. A version 1 header must contain its signed PoA chunk. A
-version 2 header can have `poa.chunk` set to `null`. The version 2 signing
-preimage contains `chunkHash`, but it does not contain `poa.chunk`. Block
-validation binds the chunk bytes to this hash.
+The receipt can be verified against a signed block header, a version 2
+`ReceiptHeaderOpening`, or a trusted block-index anchor (see
+[Block header commitment](../20-datachain/05-header-commitment.md) for version
+1 vs. version 2 header and `poa.chunk` rules).
 
 The response fields are:
 
@@ -262,8 +261,9 @@ When both bounds are set, the response adds `chunkRange`:
 `proof` does not repeat `dataRoot`, `dataSize`, or the geometry. When the query
 has no chunk bounds, `chunkRange` is absent. It is not `null`.
 
-Verify the transaction receipt first, against a signed header or a trusted
-block-index anchor. `verify_tx_receipt` and `verify_tx_receipt_against_anchor`
+Verify the transaction receipt first, against a signed header, a trusted
+block-index anchor, or a version 2 header opening. `verify_tx_receipt`,
+`verify_tx_receipt_against_anchor`, and `verify_tx_receipt_with_header_opening`
 do not check `chunkRange`. After that check, open `proof` for the same
 `[chunk_start, chunk_end)` with `verify_chunk_range_proof`, under the verified
 data root, data size, and the caller's geometry. It returns the chunk roots in
@@ -272,23 +272,11 @@ order. A proof for another range is rejected before the bytes are opened.
 This proves that those chunk roots belong to the transaction. It does not prove
 that the node stores those chunks now. A later read can miss.
 
-Pass the transaction id from the request URL and the ledger from the query
-into the verifier. A receipt for another transaction in the same block, or for
-the other ledger, does not verify. The header path checks the position and
-count against the signed transaction list and takes the previous ledger total
-from a trusted chain index. The anchor path takes the root and both ledger
-totals from a trusted block index. The anchor fixes the ledger, so that path
-takes only the requested transaction id. The node builds `txPath` with its own
-consensus geometry. A verifier passes the geometry of the chain it trusts.
-That geometry must not come from the receipt or from the serving node. The
-receipt has no geometry field. In both paths, `txPath` is a noted-tree proof:
-40-byte steps, leaf to root. The first step is the leaf value and `be64(end)`.
-Each later step is a sibling and `be64(pivot)`. The verifier rejects an opened
-end above the trusted block total (`total_chunks` minus the previous total).
-For the last leaf it also requires that end to equal the trusted block total.
-The proved block chunk range is the opened range. It does not come from a
-receipt field. The full trust rules are in
-[Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
+Verification requires the requested `tx_id`, `ledger`, trusted previous ledger
+total, and trusted chain geometry (never taken from the receipt or serving
+node). For the full verification steps, `txPath` layout, and trust rules, see
+[Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt)
+and [Receipt header opening](../20-datachain/05-header-commitment.md#receipt-header-opening).
 
 A transaction receipt proves inclusion only. The chunk-range proof is a
 separate check, described above. To prove data content, fetch the chunks in a
@@ -312,8 +300,9 @@ separate read and check them against `dataRoot` with their data paths.
   internal error occurs. A missing path is not a 500.
 - `503`: The canonical chain is empty
   (`Canonical chain is empty - no blocks found`). Too many receipt lookups are
-  in flight
-  (`Too many receipt lookups in flight. Please try again later.`). On a
+  in flight (eight receipt queries are already in flight; this also occurs on a
+  healthy chain, so retry later;
+  `Too many receipt lookups in flight. Please try again later.`). On a
   chunk-range request, the placement search stopped before it finished
   (`the placement search stopped before it finished; this node cannot serve this range now, try another node`), or
   too many chunk-path reads are in flight

@@ -1947,6 +1947,7 @@ mod tests {
             &receipt,
             &inclusion,
             0,
+            ConsensusConfig::testing().chain_id,
             &Geometry::TESTING,
         )
         .expect("receipt matches the signed header");

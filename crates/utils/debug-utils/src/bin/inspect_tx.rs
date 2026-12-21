@@ -104,7 +104,10 @@ fn main() -> eyre::Result<()> {
                     hex::encode(hash.as_bytes())
                 );
                 // Also fetch the block header to confirm it's there
-                match tx.get::<IrysBlockHeaders>(hash) {
+                // Key only. A row this binary cannot decode is still present.
+                match tx.get::<irys_database::reth_db::tables::RawTable<IrysBlockHeaders>>(
+                    irys_database::reth_db::tables::RawKey::new(hash),
+                ) {
                     Ok(Some(_)) => println!(
                         "  ↳ IrysBlockHeaders[{}] EXISTS",
                         hash.as_bytes().to_base58()

@@ -125,12 +125,13 @@ macro_rules! impl_json_version_tagged_serde {
                                 fields.insert(key, value);
                             }
                         }
-                        let inner_value = serde_json::Value::Object(fields);
                         match version {
                             $(
                                 Some($version) => {
-                                    let inner: $inner = serde_json::from_value(inner_value)
-                                        .map_err(serde::de::Error::custom)?;
+                                    let inner: $inner = serde_json::from_value(
+                                        serde_json::Value::Object(fields),
+                                    )
+                                    .map_err(serde::de::Error::custom)?;
                                     Ok($enum_name::$variant(inner))
                                 }
                             )+

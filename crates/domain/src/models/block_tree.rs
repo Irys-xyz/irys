@@ -230,8 +230,12 @@ impl BlockTree {
             ..Default::default()
         };
         let sealed_genesis = Arc::new(
-            SealedBlock::new(genesis_block_header.clone(), genesis_body)
-                .expect("genesis block must seal successfully"),
+            SealedBlock::new(
+                genesis_block_header.clone(),
+                genesis_body,
+                consensus_config.chain_id,
+            )
+            .expect("genesis block must seal successfully"),
         );
 
         // Initialize longest chain cache to contain the genesis block
@@ -365,7 +369,11 @@ impl BlockTree {
             data_transactions: start_block_data_txs.into_values().flatten().collect(),
             commitment_transactions: start_block_commitment_txs,
         };
-        let sealed_start_block = Arc::new(SealedBlock::new(start_block.clone(), start_block_body)?);
+        let sealed_start_block = Arc::new(SealedBlock::new(
+            start_block.clone(),
+            start_block_body,
+            consensus_config.chain_id,
+        )?);
 
         // Initialize cache with start block
         let entry = make_block_tree_entry(Arc::clone(&sealed_start_block));
@@ -432,8 +440,12 @@ impl BlockTree {
 
             // note: we need the poa chunk so that it's available in the tree for gossip purposes
             let block = block_header_by_hash(&tx, &block_hash, true)
-                .unwrap()
-                .unwrap();
+                .map_err(|error| {
+                    eyre::eyre!("block header at height {block_height} hash {block_hash}: {error}")
+                })?
+                .ok_or_else(|| {
+                    eyre::eyre!("missing block header at height {block_height} hash {block_hash}")
+                })?;
 
             // Load commitment transactions (from DB during startup)
             let commitment_txs =
@@ -481,7 +493,11 @@ impl BlockTree {
                 data_transactions: data_txs.into_values().flatten().collect(),
                 commitment_transactions: commitment_txs.clone(),
             };
-            let sealed_block = Arc::new(SealedBlock::new(block.clone(), block_body)?);
+            let sealed_block = Arc::new(SealedBlock::new(
+                block.clone(),
+                block_body,
+                consensus_config.chain_id,
+            )?);
 
             prev_commitment_snapshot = arc_commitment_snapshot.clone();
             prev_ema_snapshot = arc_ema_snapshot.clone();
@@ -1899,7 +1915,14 @@ mod tests {
             block_hash: header.block_hash,
             ..Default::default()
         };
-        Arc::new(SealedBlock::new(header.clone(), body).expect("sealing block with empty body"))
+        Arc::new(
+            SealedBlock::new(
+                header.clone(),
+                body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .expect("sealing block with empty body"),
+        )
     }
 
     /// Creates a properly signed data transaction for testing.
@@ -1926,7 +1949,14 @@ mod tests {
             data_transactions: data_txs,
             commitment_transactions: vec![],
         };
-        Arc::new(SealedBlock::new(header.clone(), body).expect("sealing block with txs"))
+        Arc::new(
+            SealedBlock::new(
+                header.clone(),
+                body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .expect("sealing block with txs"),
+        )
     }
 
     fn dummy_ema_snapshot() -> Arc<EmaSnapshot> {
@@ -3832,6 +3862,120 @@ mod tests {
             cache.remove_block(&fork.block_hash, RemovalReason::ValidationInvalid),
             Ok(()),
             "a block that is not Onchain can still be removed"
+        );
+    }
+
+    /// A version 2 data header above the restore floor with no `IrysPoAChunks`
+    /// row must fail `BlockTree::restore_from_db` and report its height and hash.
+    #[test]
+    fn restore_from_db_fails_when_poa_chunk_row_is_missing() {
+        use crate::BlockIndex;
+        use irys_database::DatabaseProviderTestExt as _;
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::insert_block_header;
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::IrysPoAChunks;
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{Base64, BlockIndexItem, DataLedger, NodeConfig};
+
+        let tmp = TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
+            .expect("open test db");
+        let index = BlockIndex::new_for_testing(db.clone());
+
+        let node_config = NodeConfig::testing().with_consensus(|consensus| {
+            consensus.block_migration_depth = 1;
+            consensus.block_tree_depth = 4;
+            consensus.epoch.num_blocks_in_epoch = 100;
+        });
+        let config = Config::new_with_random_peer_id(node_config);
+        let signer = config.irys_signer();
+
+        let mut headers = Vec::new();
+        for height in 0..=4_u64 {
+            let mut header = if height == 0 {
+                IrysBlockHeader::new_mock_header()
+            } else {
+                IrysBlockHeader::V2(irys_types::IrysBlockHeaderV1::default())
+            };
+            header.height = height;
+            header.cumulative_diff = U256::from(height);
+            header.diff = U256::from(1);
+            if let Some(prev) = headers.last() {
+                let prev: &IrysBlockHeader = prev;
+                header.previous_block_hash = prev.block_hash;
+                header.previous_cumulative_diff = prev.cumulative_diff;
+            }
+            if height == 0 {
+                header.poa.chunk = Some(Base64(vec![1; 32]));
+            } else {
+                header.poa.tx_path = None;
+                header.poa.data_path = None;
+                header.poa.ledger_id = None;
+                header.poa.chunk = None;
+            }
+            signer
+                .sign_block_header(&mut header)
+                .expect("sign test block header");
+            headers.push(header);
+        }
+
+        // Persist all headers and index entries; turn height 3 (floor + 1) into a
+        // V2 data header with its `IrysPoAChunks` row deleted.
+        let floor = restore_cache_floor(
+            4,
+            config.consensus.block_tree_depth,
+            u64::from(config.consensus.block_migration_depth),
+            stored_finalized_height(&db).expect("finalized height"),
+        );
+        let missing_height = floor + 1;
+        let missing_idx = usize::try_from(missing_height).expect("height fits usize");
+        assert!(missing_idx < headers.len(), "floor {floor} out of range");
+
+        db.update_eyre(|tx| {
+            for header in &headers {
+                insert_block_header(tx, header)?;
+            }
+            let mut bad = headers[missing_idx].clone();
+            bad.poa.ledger_id = Some(DataLedger::Publish.into());
+            bad.poa.tx_path = Some(Base64(vec![1; 16]));
+            bad.poa.data_path = Some(Base64(vec![2; 16]));
+            bad.poa.chunk = None;
+            tx.delete::<IrysPoAChunks>(bad.block_hash, None)?;
+            insert_block_header(tx, &bad)?;
+            Ok(())
+        })
+        .expect("seed consensus db");
+
+        for header in &headers {
+            index
+                .push_item(
+                    &BlockIndexItem {
+                        block_hash: header.block_hash,
+                        ..BlockIndexItem::default()
+                    },
+                    header.height,
+                )
+                .expect("push block index item");
+        }
+
+        let index_guard = BlockIndexReadGuard::new(index);
+        let replay = EpochReplayData {
+            genesis_block_header: headers[0].clone(),
+            genesis_commitments: Vec::new(),
+            epoch_blocks: Vec::new(),
+        };
+        let missing_hash = headers[missing_idx].block_hash;
+        let error = BlockTree::restore_from_db(index_guard, replay, db, config)
+            .expect_err("a missing chunk after the floor must fail restore");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!("height {missing_height} hash {missing_hash}")),
+            "restore error floor {floor}: {text}"
+        );
+        assert!(
+            text.contains("poa chunk not present when reading the header"),
+            "restore error floor {floor}: {text}"
         );
     }
 }

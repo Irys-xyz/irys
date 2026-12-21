@@ -1,0 +1,310 @@
+[
+  {
+    "name": "empty",
+    "chain_id": 1,
+    "header": {
+      "height": 0,
+      "diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "cumulative_diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_cumulative_diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "last_diff_timestamp_ms": 0,
+      "timestamp_ms": 0,
+      "solution_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_solution_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "last_epoch_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "chunk_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_block_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "evm_block_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "miner_address_hex": "0000000000000000000000000000000000000000",
+      "reward_address_hex": "0000000000000000000000000000000000000000",
+      "reward_amount_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "oracle_irys_price_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ema_irys_price_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "treasury_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "poa": {
+        "partition_chunk_offset": 0,
+        "partition_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "ledger_id": null,
+        "tx_path_hex": null,
+        "data_path_hex": null
+      },
+      "vdf": {
+        "output_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "global_step_number": 0,
+        "seed_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "next_seed_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "prev_output_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "last_step_checkpoints_hex": [],
+        "steps_hex": [],
+        "vdf_difficulty": null,
+        "next_vdf_difficulty": null
+      },
+      "system_ledgers": [],
+      "data_ledgers": []
+    },
+    "expected": {
+      "chain": "f36eadb6f84a51e394e11aafae3362cbe57c4160f374bbd859c62640a89d5620",
+      "state": "1de46af9a9fb6ec3e1629a144336b4874f8e5de2a57e6acb393cfa93c4b39f59",
+      "mining": "64ebaa035ee1cf856f624c09787afb9e31e22d4ced3e464b7cb297d5c4d5b8ab",
+      "detail": "9a1ea7400f57b8f6cae3d0c3cb07f8e76b8a4cfab0196e9ef7e6f471f05e24e8",
+      "system_ledgers": "b3f7033fd603d46f94d7a8b8dd8c41239de4886415b9b09d5fbdfc3a10c50d49",
+      "data_ledger_hashes": [],
+      "data_ledgers": "ffe68123449e72c9cd4daf7cbc93b8cc8a1f718692eef1db717d1fb52cbfbe21",
+      "block_hash": "56b0f38628d12e4f8e55e08d1215278bcbee54627bebdf26ab930dd8473a4b1d",
+      "signature_digest": "e9b39e61e644d0f8c4cb46775b96cc5b8e466ce458abc70179f0ced7bcc850c7"
+    }
+  },
+  {
+    "name": "chain_id",
+    "chain_id": 2,
+    "header": {
+      "height": 0,
+      "diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "cumulative_diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_cumulative_diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "last_diff_timestamp_ms": 0,
+      "timestamp_ms": 0,
+      "solution_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_solution_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "last_epoch_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "chunk_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_block_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "evm_block_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "miner_address_hex": "0000000000000000000000000000000000000000",
+      "reward_address_hex": "0000000000000000000000000000000000000000",
+      "reward_amount_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "oracle_irys_price_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ema_irys_price_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "treasury_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "poa": {
+        "partition_chunk_offset": 0,
+        "partition_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "ledger_id": null,
+        "tx_path_hex": null,
+        "data_path_hex": null
+      },
+      "vdf": {
+        "output_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "global_step_number": 0,
+        "seed_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "next_seed_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "prev_output_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "last_step_checkpoints_hex": [],
+        "steps_hex": [],
+        "vdf_difficulty": null,
+        "next_vdf_difficulty": null
+      },
+      "system_ledgers": [],
+      "data_ledgers": []
+    },
+    "expected": {
+      "chain": "d37d49e23c3a39928d11a8f428b86b69a8f6d07ad8be498d8fe6a765404594e2",
+      "state": "1de46af9a9fb6ec3e1629a144336b4874f8e5de2a57e6acb393cfa93c4b39f59",
+      "mining": "64ebaa035ee1cf856f624c09787afb9e31e22d4ced3e464b7cb297d5c4d5b8ab",
+      "detail": "9a1ea7400f57b8f6cae3d0c3cb07f8e76b8a4cfab0196e9ef7e6f471f05e24e8",
+      "system_ledgers": "b3f7033fd603d46f94d7a8b8dd8c41239de4886415b9b09d5fbdfc3a10c50d49",
+      "data_ledger_hashes": [],
+      "data_ledgers": "ffe68123449e72c9cd4daf7cbc93b8cc8a1f718692eef1db717d1fb52cbfbe21",
+      "block_hash": "8348ec720e0c398735e7baff662d5c75d57639347b4ce0fb7a1393795f73d85c",
+      "signature_digest": "f8bbfb58be66cc006c2331c244554c7bdc11c6d8b8b9e5c418a18d73352ae15e"
+    }
+  },
+  {
+    "name": "some_zero_and_empty",
+    "chain_id": 1,
+    "header": {
+      "height": 0,
+      "diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "cumulative_diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_cumulative_diff_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "last_diff_timestamp_ms": 0,
+      "timestamp_ms": 0,
+      "solution_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_solution_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "last_epoch_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "chunk_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "previous_block_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "evm_block_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "miner_address_hex": "0000000000000000000000000000000000000000",
+      "reward_address_hex": "0000000000000000000000000000000000000000",
+      "reward_amount_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "oracle_irys_price_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ema_irys_price_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "treasury_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "poa": {
+        "partition_chunk_offset": 0,
+        "partition_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "ledger_id": 0,
+        "tx_path_hex": "",
+        "data_path_hex": ""
+      },
+      "vdf": {
+        "output_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "global_step_number": 0,
+        "seed_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "next_seed_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "prev_output_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "last_step_checkpoints_hex": [],
+        "steps_hex": [],
+        "vdf_difficulty": 0,
+        "next_vdf_difficulty": 0
+      },
+      "system_ledgers": [
+        {
+          "ledger_id": 0,
+          "tx_ids_hex": []
+        }
+      ],
+      "data_ledgers": [
+        {
+          "ledger_id": 0,
+          "tx_root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+          "total_chunks": 0,
+          "expires": 0,
+          "required_proof_count": 0,
+          "tx_ids_hex": [],
+          "proofs": [
+            []
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "chain": "f36eadb6f84a51e394e11aafae3362cbe57c4160f374bbd859c62640a89d5620",
+      "state": "1de46af9a9fb6ec3e1629a144336b4874f8e5de2a57e6acb393cfa93c4b39f59",
+      "mining": "c1f89fb9b013c4d23d7a195e2efceea63f009c516046cefd749df9b48a095d25",
+      "detail": "2207a5b9b448339c06d403668eb70b2f73ccaa00a0d9321c68bddf410756586e",
+      "system_ledgers": "1e4b4b7b5e2a18862b924f152b7447f8c2c88dc86429525972eeb88f2c072977",
+      "data_ledger_hashes": [
+        "fa5e87fff2555532af9084c528d42283c0bd45680233fd2b9ac6c7010fa499a7"
+      ],
+      "data_ledgers": "45a2b0aadb58ac99a98031ee8c122b4b7874a9fe51ecd962949c543c7fd5b69f",
+      "block_hash": "ae0469d670dcaf50149e509bd66e77d40c46d43d52ff1a7fcd144b4ae487e4d1",
+      "signature_digest": "eb715e924bfe28a8ded2bdf92ff065887106bf47f900b3629f23ef453b630da9"
+    }
+  },
+  {
+    "name": "asymmetric",
+    "chain_id": 7,
+    "header": {
+      "height": 66051,
+      "diff_hex": "0112233445566778899aabbccddeef05162738495a6b7c8d9eafc0d1e2f3091a",
+      "cumulative_diff_hex": "02132435465768798a9bacbdcedff0061728394a5b6c7d8e9fb0c1d2e3f40a1b",
+      "previous_cumulative_diff_hex": "031425364758697a8b9cadbecfe0f10718293a4b5c6d7e8fa0b1c2d3e4f50b1c",
+      "last_diff_timestamp_ms": 1108152157446,
+      "timestamp_ms": 7731092785932,
+      "solution_hash_hex": "0b1c2d3e4f60718293a4b5c6d7e8f90f2031425364758697a8b9cadbec021324",
+      "previous_solution_hash_hex": "0c1d2e3f5061728394a5b6c7d8e9fa102132435465768798a9bacbdced031425",
+      "last_epoch_hash_hex": "0d1e2f405162738495a6b7c8d9ea00112233445566778899aabbccddee041526",
+      "chunk_hash_hex": "0e1f30415263748596a7b8c9daeb0112233445566778899aabbccddeef051627",
+      "previous_block_hash_hex": "0f2031425364758697a8b9cadbec02132435465768798a9bacbdcedff0061728",
+      "evm_block_hash_hex": "102132435465768798a9bacbdced031425364758697a8b9cadbecfe0f1071829",
+      "miner_address_hex": "112233445566778899aabbccddee041526374859",
+      "reward_address_hex": "12233445566778899aabbccddeef05162738495a",
+      "reward_amount_hex": "132435465768798a9bacbdcedff0061728394a5b6c7d8e9fb0c1d2e3f40a1b2c",
+      "oracle_irys_price_hex": "1425364758697a8b9cadbecfe0f10718293a4b5c6d7e8fa0b1c2d3e4f50b1c2d",
+      "ema_irys_price_hex": "15263748596a7b8c9daebfd0e1f208192a3b4c5d6e7f90a1b2c3d4e5f60c1d2e",
+      "treasury_hex": "162738495a6b7c8d9eafc0d1e2f3091a2b3c4d5e6f8091a2b3c4d5e6f70d1e2f",
+      "poa": {
+        "partition_chunk_offset": 16909060,
+        "partition_hash_hex": "1728394a5b6c7d8e9fb0c1d2e3f40a1b2c3d4e5f708192a3b4c5d6e7f80e1f30",
+        "ledger_id": 0,
+        "tx_path_hex": "0102",
+        "data_path_hex": "030405"
+      },
+      "vdf": {
+        "output_hex": "18293a4b5c6d7e8fa0b1c2d3e4f50b1c2d3e4f60718293a4b5c6d7e8f90f2031",
+        "global_step_number": 4328719365,
+        "seed_hex": "192a3b4c5d6e7f90a1b2c3d4e5f60c1d2e3f5061728394a5b6c7d8e9fa102132",
+        "next_seed_hex": "1a2b3c4d5e6f8091a2b3c4d5e6f70d1e2f405162738495a6b7c8d9ea00112233",
+        "prev_output_hex": "1b2c3d4e5f708192a3b4c5d6e7f80e1f30415263748596a7b8c9daeb01122334",
+        "last_step_checkpoints_hex": [
+          "1c2d3e4f60718293a4b5c6d7e8f90f2031425364758697a8b9cadbec02132435",
+          "1d2e3f5061728394a5b6c7d8e9fa102132435465768798a9bacbdced03142536"
+        ],
+        "steps_hex": [
+          "1e2f405162738495a6b7c8d9ea00112233445566778899aabbccddee04152637"
+        ],
+        "vdf_difficulty": null,
+        "next_vdf_difficulty": null
+      },
+      "system_ledgers": [
+        {
+          "ledger_id": 1,
+          "tx_ids_hex": [
+            "1f30415263748596a7b8c9daeb0112233445566778899aabbccddeef05162738"
+          ]
+        }
+      ],
+      "data_ledgers": [
+        {
+          "ledger_id": 0,
+          "tx_root_hex": "061728394a5b6c7d8e9fb0c1d2e3f40a1b2c3d4e5f708192a3b4c5d6e7f80e1f",
+          "total_chunks": 66051,
+          "expires": null,
+          "required_proof_count": 1,
+          "tx_ids_hex": [
+            "0718293a4b5c6d7e8fa0b1c2d3e4f50b1c2d3e4f60718293a4b5c6d7e8f90f20",
+            "2e3f5061728394a5b6c7d8e9fa102132435465768798a9bacbdced0314253647"
+          ],
+          "proofs": [
+            [
+              {
+                "version": 2,
+                "signature_hex": "28394a5b6c7d8e9fb0c1d2e3f40a1b2c3d4e5f708192a3b4c5d6e7f80e1f3041293a4b5c6d7e8fa0b1c2d3e4f50b1c2d3e4f60718293a4b5c6d7e8f90f2031421b",
+                "chunk_start": 16909060,
+                "chunk_end": 84281096,
+                "ingress_root_hex": "2a3b4c5d6e7f90a1b2c3d4e5f60c1d2e3f5061728394a5b6c7d8e9fa10213243",
+                "anchor_hex": "2b3c4d5e6f8091a2b3c4d5e6f70d1e2f405162738495a6b7c8d9ea0011223344"
+              },
+              {
+                "version": 2,
+                "signature_hex": "2c3d4e5f708192a3b4c5d6e7f80e1f30415263748596a7b8c9daeb01122334452d3e4f60718293a4b5c6d7e8f90f2031425364758697a8b9cadbec02132435461c",
+                "chunk_start": 33752069,
+                "chunk_end": 101124105,
+                "ingress_root_hex": "2f405162738495a6b7c8d9ea00112233445566778899aabbccddee0415263748",
+                "anchor_hex": "30415263748596a7b8c9daeb0112233445566778899aabbccddeef0516273849"
+              }
+            ],
+            [
+              {
+                "version": 2,
+                "signature_hex": "31425364758697a8b9cadbec02132435465768798a9bacbdcedff0061728394a32435465768798a9bacbdced031425364758697a8b9cadbecfe0f10718293a4b1c",
+                "chunk_start": 50595078,
+                "chunk_end": 117967114,
+                "ingress_root_hex": "33445566778899aabbccddee0415263748596a7b8c9daebfd0e1f208192a3b4c",
+                "anchor_hex": "3445566778899aabbccddeef05162738495a6b7c8d9eafc0d1e2f3091a2b3c4d"
+              }
+            ]
+          ]
+        },
+        {
+          "ledger_id": 1,
+          "tx_root_hex": "08192a3b4c5d6e7f90a1b2c3d4e5f60c1d2e3f5061728394a5b6c7d8e9fa1021",
+          "total_chunks": 263430,
+          "expires": 460809,
+          "required_proof_count": null,
+          "tx_ids_hex": [
+            "091a2b3c4d5e6f8091a2b3c4d5e6f70d1e2f405162738495a6b7c8d9ea001122",
+            "0a1b2c3d4e5f708192a3b4c5d6e7f80e1f30415263748596a7b8c9daeb011223"
+          ],
+          "proofs": null
+        }
+      ]
+    },
+    "expected": {
+      "chain": "8997b8e603eee886acf41f629e0897b37586e4d4cf82e3657bf781be57ca4904",
+      "state": "6a017639fdc0d862bbfcae8405222423f81e3c515d495fbf7a790ed52d273265",
+      "mining": "89bd4562a25c24588d45b590b9825fddadb84468e02c4a3fa751f2bef64b0a9e",
+      "detail": "19edc5faea65ee597319a02f319206a97b91a22c2c6a56b5d045ea3cdffacf51",
+      "system_ledgers": "7c969b3946863f5c3d436f1eac37112bafff3053337cfdf99a361d0bccddf1c3",
+      "data_ledger_hashes": [
+        "bb9a439dff816b73277e5e06eab882b87b33d4a873bc5054263327070317606e",
+        "38f21d3c0d0b1126d41cd7dd67bdb8ef1e95e60d92a15c0cf90f1c558e5307bf"
+      ],
+      "data_ledgers": "0e65f0333f16bef38b83a5b2e30844d87b0b372e1d01374555fa37b7782db8c0",
+      "block_hash": "7f418d3d93ac6d969c5e6ba99f02d5fad08500ab0254ac738cd3802ecc276c14",
+      "signature_digest": "04f3cc408c4a15a6fb77a57e26315034dfeea101961c064db546353f1170f42a"
+    }
+  }
+]

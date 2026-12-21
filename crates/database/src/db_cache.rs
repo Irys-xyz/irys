@@ -6,7 +6,7 @@ use irys_types::{
     TxChunkOffset, UnixTimestamp, partition::PartitionHash,
 };
 use reth_db::DatabaseError;
-use reth_db::table::{Decode, Encode};
+use reth_db::table::{Compress, Decode, Decompress, Encode};
 use serde::{Deserialize, Serialize};
 
 // TODO: move all of these into types
@@ -89,7 +89,6 @@ mod global_chunk_offset_tests {
 #[cfg(test)]
 mod cached_chunk_tests {
     use super::*;
-    use reth_db::table::{Compress as _, Decompress as _};
 
     /// The commitment and the chunk index come back from the row exactly:
     /// a lookup by chunk key depends on them.
@@ -178,6 +177,24 @@ pub struct CachedDataRoot {
     /// Used for FIFO eviction strategies that use time or size.
     #[serde(default)]
     pub cached_at: UnixTimestamp,
+}
+
+impl Compress for CachedDataRoot {
+    type Compressed = Vec<u8>;
+
+    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+        let bytes = crate::compact_row::encode_cache(self);
+        buf.put_slice(&bytes);
+    }
+}
+
+impl Decompress for CachedDataRoot {
+    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
+        crate::compact_row::decode_cache(value).map_err(|error| {
+            tracing::error!(%error, "malformed cache row");
+            DatabaseError::Decode
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]

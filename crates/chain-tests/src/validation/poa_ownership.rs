@@ -50,7 +50,11 @@ fn discovery(node: &IrysNodeTest<IrysNodeCtx>) -> BlockDiscoveryFacadeImpl {
 fn reseal(block: &SealedBlock, header: IrysBlockHeader) -> eyre::Result<Arc<SealedBlock>> {
     let mut body = block.to_block_body();
     body.block_hash = header.block_hash;
-    Ok(Arc::new(SealedBlock::new(header, body)?))
+    Ok(Arc::new(SealedBlock::new(
+        header,
+        body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?))
 }
 
 async fn produce_block(node: &IrysNodeTest<IrysNodeCtx>) -> eyre::Result<Arc<SealedBlock>> {
@@ -233,8 +237,16 @@ impl BlockProdStrategy for UnownedPartitionStrategy {
             .expect("parent epoch snapshot")
             .resolve_reward_address(solution.mining_address);
 
+        let fission = self
+            .inner()
+            .block_tree_guard
+            .read()
+            .get_epoch_snapshot(&prev_block_header.block_hash)
+            .expect("parent epoch snapshot")
+            .consensus_context()
+            .fission();
         let Some((poa, _)) = self
-            .create_poa_data(solution, None)
+            .create_poa_data(solution, None, fission)
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {
@@ -409,6 +421,12 @@ async fn poa_ownership_and_epoch_lifecycle() -> eyre::Result<()> {
         header.poa.ledger_id = Some(other_ledger);
         header.poa.tx_path = Some(Base64(vec![1]));
         header.poa.data_path = Some(Base64(vec![2]));
+        // A version 2 capacity header has no chunk. A data PoA needs one whose
+        // hash is chunk_hash, or the chunk check hides the ledger mismatch.
+        let chunk_len = usize::try_from(node.node_ctx.config.consensus.chunk_size)?;
+        let chunk = vec![0xA5; chunk_len];
+        header.chunk_hash = H256(irys_types::hash_sha256(&chunk));
+        header.poa.chunk = Some(Base64(chunk));
         signer.sign_block_header(&mut header)?;
         let tampered = reseal(&block, header)?;
 

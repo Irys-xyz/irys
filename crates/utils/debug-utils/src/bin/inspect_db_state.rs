@@ -12,27 +12,14 @@
 
 use eyre::{Context as _, eyre};
 use irys_database::reth_db::{
-    Database as _, DatabaseEnv, DatabaseEnvKind, cursor::DbCursorRO as _, mdbx::DatabaseArguments,
-    transaction::DbTx as _,
+    Database as _, DatabaseEnv, cursor::DbCursorRO as _, transaction::DbTx as _,
 };
 use irys_database::tables::{IrysBlockHeaders, IrysDataTxMetadata, MigratedBlockHashes};
 use irys_types::{H256, ToBase58 as _};
-use reth_node_core::version::default_client_version;
 use std::path::PathBuf;
 
 fn parse_hash(s: &str) -> eyre::Result<H256> {
     H256::from_base58_result(s).with_context(|| format!("decode base58 {s:?}"))
-}
-
-fn open_ro(db_path: &PathBuf) -> eyre::Result<DatabaseEnv> {
-    DatabaseEnv::open(
-        db_path,
-        DatabaseEnvKind::RO,
-        DatabaseArguments::new(default_client_version())
-            .with_log_level(None)
-            .with_exclusive(Some(false)),
-    )
-    .with_context(|| format!("open env at {db_path:?}"))
 }
 
 fn b58(h: &H256) -> String {
@@ -47,7 +34,7 @@ fn dump_block(
     match tx.get::<IrysBlockHeaders>(*hash)? {
         None => println!("{indent}IrysBlockHeaders[{}] MISSING", b58(hash)),
         Some(compact) => {
-            let header: irys_types::IrysBlockHeader = compact.into();
+            let header = compact.into_value(*hash)?;
             println!(
                 "{indent}IrysBlockHeaders[{}] height={} parent={}",
                 b58(hash),
@@ -75,8 +62,9 @@ fn main() -> eyre::Result<()> {
         .into();
     let sub = args.next().ok_or_else(|| eyre!("missing subcommand"))?;
 
-    let env = open_ro(&db_path)?;
-    let tx = env.tx().context("begin RO txn")?;
+    let env = irys_debug_utils::db::open_debug_consensus(&db_path)?;
+    let mut tx = env.tx().context("begin RO txn")?;
+    tx.disable_long_read_transaction_safety();
 
     match sub.as_str() {
         "migrated-range" => {
