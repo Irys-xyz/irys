@@ -3,15 +3,51 @@
 use crate::hash::node;
 use crate::types::{HASH_SIZE, NodeHash};
 
-/// Largest power of two strictly below `chunk_count` (`k` in spec §4).
-///
-/// `chunk_count >= 2`. `floor_log2(chunk_count - 1)` is
-/// `u32::BITS - 1 - (chunk_count - 1).leading_zeros()`. Shifting 1 by that
-/// amount is the greatest power of two that is `<= chunk_count - 1`, so it is
-/// strictly below `chunk_count`.
-fn largest_power_of_two_below(chunk_count: u32) -> u32 {
-    debug_assert!(chunk_count >= 2);
-    1_u32 << (u32::BITS - 1 - (chunk_count - 1).leading_zeros())
+/// Position of a proof sibling relative to the current node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiblingSide {
+    Left,
+    Right,
+}
+
+/// RFC 9162 inclusion-walk directions, from the leaf to the root.
+#[derive(Clone)]
+pub(crate) struct PathSteps {
+    node_index: usize,
+    last_index: usize,
+}
+
+impl Iterator for PathSteps {
+    type Item = SiblingSide;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.last_index == 0 {
+            return None;
+        }
+        let side = if self.node_index & 1 == 1 || self.node_index == self.last_index {
+            while self.node_index & 1 == 0 && self.node_index != 0 {
+                self.node_index >>= 1;
+                self.last_index >>= 1;
+            }
+            SiblingSide::Left
+        } else {
+            SiblingSide::Right
+        };
+        self.node_index >>= 1;
+        self.last_index >>= 1;
+        Some(side)
+    }
+}
+
+/// Return the RFC 9162 path walk for a valid leaf index and leaf count.
+pub(crate) fn path_steps(leaf_index: usize, leaf_count: usize) -> Option<PathSteps> {
+    if leaf_count == 0 || leaf_index >= leaf_count {
+        return None;
+    }
+    Some(PathSteps {
+        node_index: leaf_index,
+        last_index: leaf_count - 1,
+    })
 }
 
 /// Chunk-level siblings in the proof of chunk `c` (spec §5).
@@ -22,23 +58,8 @@ fn largest_power_of_two_below(chunk_count: u32) -> u32 {
 ///
 /// `c` is `chunk_index`. `C` is `chunk_count`.
 pub fn depth(chunk_index: u32, chunk_count: u32) -> Option<u32> {
-    if chunk_count == 0 || chunk_index >= chunk_count {
-        return None;
-    }
-    let mut chunk_index = chunk_index;
-    let mut chunk_count = chunk_count;
-    let mut sibling_count = 0_u32;
-    while chunk_count > 1 {
-        let left_subtree_size = largest_power_of_two_below(chunk_count);
-        if chunk_index < left_subtree_size {
-            // `k` is a power of two, so `trailing_zeros` is `log2(k)` (spec §5).
-            return Some(sibling_count + 1 + left_subtree_size.trailing_zeros());
-        }
-        chunk_index -= left_subtree_size;
-        chunk_count -= left_subtree_size;
-        sibling_count += 1;
-    }
-    Some(sibling_count)
+    let steps = path_steps(chunk_index as usize, chunk_count as usize)?;
+    u32::try_from(steps.count()).ok()
 }
 
 /// RFC 9162 §2.1.3.2 inclusion walk. `node()` is the hash (spec §5).
@@ -61,31 +82,18 @@ pub(crate) fn climb(
     if chunk_count == 0 || chunk_index >= chunk_count || !proof.len().is_multiple_of(HASH_SIZE) {
         return None;
     }
-    // `fn` / `sn` in RFC 9162 §2.1.3.2.
-    let mut node_index = chunk_index;
-    let mut last_index = chunk_count - 1;
+    let mut steps = path_steps(chunk_index as usize, chunk_count as usize)?;
     for sibling in proof.chunks_exact(HASH_SIZE) {
-        if last_index == 0 {
-            return None;
-        }
+        let side = steps.next()?;
         let bytes = <[u8; HASH_SIZE]>::try_from(sibling)
             .expect("chunks_exact yields HASH_SIZE-byte slices");
         let sibling = NodeHash::from(bytes);
-        // `fn` is odd, or it is the last index: the sibling is on the left (spec §5).
-        if node_index & 1 == 1 || node_index == last_index {
-            running_hash = node(&sibling, &running_hash);
-            // While `fn` is even and not zero, both indices move up one level (spec §5).
-            while node_index & 1 == 0 && node_index != 0 {
-                node_index >>= 1;
-                last_index >>= 1;
-            }
-        } else {
-            running_hash = node(&running_hash, &sibling);
-        }
-        node_index >>= 1;
-        last_index >>= 1;
+        running_hash = match side {
+            SiblingSide::Left => node(&sibling, &running_hash),
+            SiblingSide::Right => node(&running_hash, &sibling),
+        };
     }
-    if last_index != 0 {
+    if steps.next().is_some() {
         return None;
     }
     Some(running_hash)

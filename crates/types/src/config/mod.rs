@@ -447,6 +447,12 @@ impl Config {
             .data_tree_geometry()
             .map_err(|error| error.wrap_err("invalid data tree geometry"))?;
         ensure!(
+            self.consensus.chunk_size <= ConsensusConfig::CHUNK_SIZE,
+            "chunk_size ({}) must be <= {}: C/CUDA packing does not support larger chunks",
+            self.consensus.chunk_size,
+            ConsensusConfig::CHUNK_SIZE
+        );
+        ensure!(
             self.consensus.num_chunks_in_partition > 0,
             "num_chunks_in_partition must be > 0"
         );
@@ -2333,6 +2339,21 @@ mod tests {
             .expect_err("an invalid data tree geometry must fail validation");
         assert!(
             err.to_string().contains("invalid data tree geometry"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_a_chunk_larger_than_packing_supports() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().chunk_size =
+            ConsensusConfig::CHUNK_SIZE + crate::merkle::HASH_SIZE as u64;
+        let err = Config::new_with_random_peer_id(node_config)
+            .validate()
+            .expect_err("packing has a fixed maximum chunk size")
+            .to_string();
+        assert!(
+            err.contains("C/CUDA packing") && err.contains("262144"),
             "got: {err}"
         );
     }

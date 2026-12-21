@@ -14,22 +14,30 @@ pub(crate) const HASH_SIZE: usize = 32;
 /// One SHA-256 digest.
 pub(crate) type Hash = [u8; HASH_SIZE];
 
-/// Tag of a segment leaf (spec §3).
-const LEAF_TAG: u8 = 0x00;
-/// Tag of an internal node (spec §3).
-const NODE_TAG: u8 = 0x01;
-/// Tag of the size witness (spec §3).
-const SIZE_TAG: u8 = 0x02;
-/// Tag of a chunk key (spec §3).
-const CHUNK_KEY_TAG: u8 = 0x03;
-/// Tag of a chunk leaf (spec §3).
-const CHUNK_LEAF_TAG: u8 = 0x08;
-/// Tag of a signer-bound ingress segment (spec §12).
-const INGRESS_SEGMENT_TAG: u8 = 0x09;
-/// Tag of an absolute-index ingress chunk leaf (spec §12).
-const INGRESS_CHUNK_TAG: u8 = 0x0a;
-/// Tag of the ingress range witness (spec §12).
-const INGRESS_RANGE_TAG: u8 = 0x0b;
+const LEAF_TAG: &str = "irys/l1/data-root/v1/segment-leaf";
+const NODE_TAG: &str = "irys/l1/data-root/v1/node";
+const SIZE_TAG: &str = "irys/l1/data-commitment/v1/size-witness";
+const CHUNK_KEY_TAG: &str = "irys/l1/chunk-key/v1";
+const CHUNK_LEAF_TAG: &str = "irys/l1/data-root/v1/chunk-leaf";
+const COMMITMENT_TAG: &str = "irys/l1/data-commitment/v1";
+const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-root/v1/segment-leaf";
+const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-root/v1/chunk-leaf";
+const INGRESS_NODE_TAG: &str = "irys/l1/ingress-root/v1/node";
+const INGRESS_RANGE_TAG: &str = "irys/l1/ingress-root/v1/range-witness";
+
+/// Three caller-selected names for the generic offset-annotated tree (spec §13).
+pub(crate) struct NotedDomain {
+    leaf: &'static str,
+    node: &'static str,
+    count: &'static str,
+}
+
+/// Node `tx_root` domain used by the shared noted-tree vectors.
+pub(crate) const TEST_NOTED_DOMAIN: NotedDomain = NotedDomain {
+    leaf: "irys/l1/tx-root/v2/leaf",
+    node: "irys/l1/tx-root/v2/node",
+    count: "irys/l1/tx-root/v2/count",
+};
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
 const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
@@ -124,30 +132,38 @@ pub(crate) fn sha256(preimage: &[u8]) -> Hash {
     Sha256::digest(preimage).into()
 }
 
-/// `leaf(bytes) = H(0x00 ‖ bytes)` (spec §3).
+/// BIP-340 tagged hash (spec §3).
+pub(crate) fn tagged_hash(name: &str, message: &[u8]) -> Hash {
+    let tag_hash = sha256(name.as_bytes());
+    let mut preimage = Vec::with_capacity(2 * HASH_SIZE + message.len());
+    preimage.extend_from_slice(&tag_hash);
+    preimage.extend_from_slice(&tag_hash);
+    preimage.extend_from_slice(message);
+    sha256(&preimage)
+}
+
+/// Segment-leaf tagged hash (spec §3).
 pub(crate) fn leaf(bytes: &[u8]) -> Hash {
-    let mut preimage = vec![LEAF_TAG];
-    preimage.extend_from_slice(bytes);
-    sha256(&preimage)
+    tagged_hash(LEAF_TAG, bytes)
 }
 
-/// `node(l, r) = H(0x01 ‖ l ‖ r)` (spec §3).
+/// Data-tree-node tagged hash (spec §3).
 pub(crate) fn node(left: &Hash, right: &Hash) -> Hash {
-    let mut preimage = vec![NODE_TAG];
-    preimage.extend_from_slice(left);
-    preimage.extend_from_slice(right);
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(2 * HASH_SIZE);
+    message.extend_from_slice(left);
+    message.extend_from_slice(right);
+    tagged_hash(NODE_TAG, &message)
 }
 
-/// `size_witness(G, n) = H(0x02 ‖ be64(n) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))` (spec §3).
+/// Size-witness tagged hash (spec §3).
 pub(crate) fn size_witness(geometry: &Geometry, data_size: u64) -> Hash {
     let segments_per_chunk = u16::try_from(geometry.segments_per_chunk)
         .expect("segments_per_chunk is at most 256 (spec §2)");
-    let mut preimage = vec![SIZE_TAG];
-    preimage.extend_from_slice(&data_size.to_be_bytes());
-    preimage.extend_from_slice(&geometry.chunk_size.to_be_bytes());
-    preimage.extend_from_slice(&segments_per_chunk.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(18);
+    message.extend_from_slice(&data_size.to_be_bytes());
+    message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
+    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
+    tagged_hash(SIZE_TAG, &message)
 }
 
 /// `empty(0) = leaf("")`, `empty(k) = node(empty(k−1), empty(k−1))` (spec §3).
@@ -159,28 +175,259 @@ pub(crate) fn empty(height: u32) -> Hash {
     }
 }
 
-/// `chunk_key(D, c) = H(0x03 ‖ D ‖ be32(c))` (spec §3).
+/// Chunk-key tagged hash (spec §3).
 pub(crate) fn chunk_key(commitment: &Hash, chunk_index: u32) -> Hash {
-    let mut preimage = vec![CHUNK_KEY_TAG];
-    preimage.extend_from_slice(commitment);
-    preimage.extend_from_slice(&chunk_index.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(36);
+    message.extend_from_slice(commitment);
+    message.extend_from_slice(&chunk_index.to_be_bytes());
+    tagged_hash(CHUNK_KEY_TAG, &message)
 }
 
-/// `chunk_leaf(c, R) = H(0x08 ‖ be32(c) ‖ R)`: the chunk-level leaf (spec §3, §4).
+/// Chunk-leaf tagged hash (spec §3, §4).
 pub(crate) fn chunk_leaf(chunk_index: u32, chunk_root: &Hash) -> Hash {
-    let mut preimage = vec![CHUNK_LEAF_TAG];
-    preimage.extend_from_slice(&chunk_index.to_be_bytes());
-    preimage.extend_from_slice(chunk_root);
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(36);
+    message.extend_from_slice(&chunk_index.to_be_bytes());
+    message.extend_from_slice(chunk_root);
+    tagged_hash(CHUNK_LEAF_TAG, &message)
 }
 
-/// `H(0x09 ‖ signer ‖ bytes)` (spec §12).
+/// Noted-leaf tagged hash (spec §13).
+pub(crate) fn noted_leaf(domain: &NotedDomain, value: &Hash, end: u64) -> Hash {
+    let mut message = Vec::with_capacity(40);
+    message.extend_from_slice(value);
+    message.extend_from_slice(&end.to_be_bytes());
+    tagged_hash(domain.leaf, &message)
+}
+
+/// Noted-node tagged hash (spec §13).
+pub(crate) fn noted_node(domain: &NotedDomain, left: &Hash, right: &Hash, pivot: u64) -> Hash {
+    let mut message = Vec::with_capacity(72);
+    message.extend_from_slice(left);
+    message.extend_from_slice(right);
+    message.extend_from_slice(&pivot.to_be_bytes());
+    tagged_hash(domain.node, &message)
+}
+
+/// Noted-tree root (spec §13). A count of 0 is 32 zero bytes, with no wrapper.
+fn noted_count_root(domain: &NotedDomain, inner_root: &Hash, leaf_count: usize) -> Hash {
+    if leaf_count == 0 {
+        return [0; HASH_SIZE];
+    }
+    let leaf_count = u32::try_from(leaf_count).expect("vector leaf count fits u32");
+    let mut message = Vec::with_capacity(36);
+    message.extend_from_slice(inner_root);
+    message.extend_from_slice(&leaf_count.to_be_bytes());
+    tagged_hash(domain.count, &message)
+}
+
+/// Build the noted-tree root from `(value, size)` leaves (spec §13).
+pub(crate) fn noted_root(domain: &NotedDomain, leaves: &[(Hash, u64)]) -> Hash {
+    if leaves.is_empty() {
+        return noted_count_root(domain, &[0; HASH_SIZE], 0);
+    }
+    let noted = noted_leaves(leaves);
+    noted_count_root(domain, &noted_subtree(domain, &noted), noted.len())
+}
+
+/// Build one leaf-to-root noted proof (spec §13).
+pub(crate) fn noted_proof(
+    domain: &NotedDomain,
+    leaves: &[(Hash, u64)],
+    leaf_index: usize,
+) -> Vec<u8> {
+    let noted = noted_leaves(leaves);
+    assert!(leaf_index < noted.len());
+    let mut proof = Vec::new();
+    append_noted_proof(domain, &noted, leaf_index, &mut proof);
+    proof
+}
+
+/// Count root of a proof with the note rules skipped (spec §13).
+///
+/// The walk is the RFC 9162 inclusion walk. A verifier that skips the note
+/// rules accepts this root. Only the rule check rejects the proof.
+pub(crate) fn forged_noted_root(
+    domain: &NotedDomain,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
+) -> Hash {
+    assert!(leaf_count > 0);
+    assert!(leaf_index < leaf_count);
+    assert!(proof.len().is_multiple_of(40) && proof.len() >= 40);
+    let value = Hash::try_from(&proof[..HASH_SIZE]).expect("leaf value is one hash");
+    let end = u64::from_be_bytes(proof[HASH_SIZE..40].try_into().expect("leaf end is u64"));
+    let mut running = noted_leaf(domain, &value, end);
+    let mut directions = Vec::new();
+    noted_directions(leaf_index, leaf_count, &mut directions);
+    let steps = proof[40..].chunks_exact(40);
+    assert_eq!(steps.len(), directions.len());
+    for (step, direction) in steps.zip(directions) {
+        let sibling = Hash::try_from(&step[..HASH_SIZE]).expect("sibling is one hash");
+        let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("pivot is u64"));
+        running = match direction {
+            NotedDirection::CurrentRight => noted_node(domain, &sibling, &running, pivot),
+            NotedDirection::CurrentLeft => noted_node(domain, &running, &sibling, pivot),
+        };
+    }
+    noted_count_root(domain, &running, leaf_count)
+}
+
+/// Check a noted proof with the rules in spec §13.
+pub(crate) fn validate_noted(
+    domain: &NotedDomain,
+    root: &Hash,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
+) -> Result<(Hash, u64, u64), &'static str> {
+    if u32::try_from(leaf_count).is_err() {
+        return Err("LeafCountOutOfRange");
+    }
+    if leaf_count == 0 {
+        if *root != noted_count_root(domain, &[0; HASH_SIZE], 0) {
+            return Err("RootMismatch");
+        }
+        return Err("LeafIndexOutOfRange");
+    }
+    if leaf_index >= leaf_count {
+        return Err("LeafIndexOutOfRange");
+    }
+    let mut directions = Vec::new();
+    noted_directions(leaf_index, leaf_count, &mut directions);
+    let expected = 40 * (directions.len() + 1);
+    if proof.len() != expected {
+        return Err("InvalidProofLength");
+    }
+    let value = Hash::try_from(&proof[..HASH_SIZE]).expect("leaf value is one hash");
+    let end = u64::from_be_bytes(proof[HASH_SIZE..40].try_into().expect("leaf end is u64"));
+    if end == 0 {
+        return Err("InvalidLeafNote");
+    }
+    let mut running = noted_leaf(domain, &value, end);
+    let mut start = None;
+    let mut last_right = None;
+    let mut last_left = None;
+    for (step, direction) in proof[40..].chunks_exact(40).zip(directions) {
+        let sibling = Hash::try_from(&step[..HASH_SIZE]).expect("sibling is one hash");
+        let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("pivot is u64"));
+        match direction {
+            NotedDirection::CurrentRight => {
+                if pivot == 0 || last_right.is_some_and(|previous| pivot >= previous) {
+                    return Err("InvalidRightPivot");
+                }
+                start.get_or_insert(pivot);
+                last_right = Some(pivot);
+                running = noted_node(domain, &sibling, &running, pivot);
+            }
+            NotedDirection::CurrentLeft => {
+                if last_left.map_or(pivot != end, |previous| pivot <= previous) || pivot == u64::MAX
+                {
+                    return Err("InvalidLeftPivot");
+                }
+                last_left = Some(pivot);
+                running = noted_node(domain, &running, &sibling, pivot);
+            }
+        }
+    }
+    let start = start.unwrap_or(0);
+    if start >= end {
+        return Err("InvalidLeafNote");
+    }
+    if noted_count_root(domain, &running, leaf_count) != *root {
+        return Err("RootMismatch");
+    }
+    Ok((value, start, end))
+}
+
+#[derive(Clone, Copy)]
+struct NotedLeaf {
+    value: Hash,
+    end: u64,
+}
+
+fn noted_leaves(leaves: &[(Hash, u64)]) -> Vec<NotedLeaf> {
+    assert!(!leaves.is_empty());
+    let mut end = 0_u64;
+    leaves
+        .iter()
+        .map(|(value, size)| {
+            assert!(*size > 0);
+            end = end.checked_add(*size).expect("vector end fits u64");
+            NotedLeaf { value: *value, end }
+        })
+        .collect()
+}
+
+fn noted_subtree(domain: &NotedDomain, leaves: &[NotedLeaf]) -> Hash {
+    if leaves.len() == 1 {
+        return noted_leaf(domain, &leaves[0].value, leaves[0].end);
+    }
+    let split = largest_power_of_two_below(leaves.len());
+    noted_node(
+        domain,
+        &noted_subtree(domain, &leaves[..split]),
+        &noted_subtree(domain, &leaves[split..]),
+        leaves[split - 1].end,
+    )
+}
+
+fn append_noted_proof(
+    domain: &NotedDomain,
+    leaves: &[NotedLeaf],
+    leaf_index: usize,
+    proof: &mut Vec<u8>,
+) {
+    if leaves.len() == 1 {
+        proof.extend_from_slice(&leaves[0].value);
+        proof.extend_from_slice(&leaves[0].end.to_be_bytes());
+        return;
+    }
+    let split = largest_power_of_two_below(leaves.len());
+    if leaf_index < split {
+        append_noted_proof(domain, &leaves[..split], leaf_index, proof);
+        proof.extend_from_slice(&noted_subtree(domain, &leaves[split..]));
+    } else {
+        append_noted_proof(domain, &leaves[split..], leaf_index - split, proof);
+        proof.extend_from_slice(&noted_subtree(domain, &leaves[..split]));
+    }
+    proof.extend_from_slice(&leaves[split - 1].end.to_be_bytes());
+}
+
+#[derive(Clone, Copy)]
+enum NotedDirection {
+    CurrentLeft,
+    CurrentRight,
+}
+
+fn noted_directions(leaf_index: usize, leaf_count: usize, out: &mut Vec<NotedDirection>) {
+    if leaf_count == 1 {
+        return;
+    }
+    let split = largest_power_of_two_below(leaf_count);
+    if leaf_index < split {
+        noted_directions(leaf_index, split, out);
+        out.push(NotedDirection::CurrentLeft);
+    } else {
+        noted_directions(leaf_index - split, leaf_count - split, out);
+        out.push(NotedDirection::CurrentRight);
+    }
+}
+
+/// Tagged hash of `signer ‖ bytes` (spec §12).
 pub(super) fn ingress_segment_leaf(signer: &[u8; 20], bytes: &[u8]) -> Hash {
-    let mut preimage = vec![INGRESS_SEGMENT_TAG];
-    preimage.extend_from_slice(signer);
-    preimage.extend_from_slice(bytes);
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(signer.len() + bytes.len());
+    message.extend_from_slice(signer);
+    message.extend_from_slice(bytes);
+    tagged_hash(INGRESS_SEGMENT_TAG, &message)
+}
+
+/// Ingress-tree-node tagged hash (spec §3, §12).
+fn ingress_node(left: &Hash, right: &Hash) -> Hash {
+    let mut message = Vec::with_capacity(2 * HASH_SIZE);
+    message.extend_from_slice(left);
+    message.extend_from_slice(right);
+    tagged_hash(INGRESS_NODE_TAG, &message)
 }
 
 /// Signer-bound empty subtree of height `k` (spec §12).
@@ -189,16 +436,16 @@ pub(super) fn ingress_empty(signer: &[u8; 20], height: u32) -> Hash {
         ingress_segment_leaf(signer, &[])
     } else {
         let child = ingress_empty(signer, height - 1);
-        node(&child, &child)
+        ingress_node(&child, &child)
     }
 }
 
-/// `H(0x0a ‖ be32(c) ‖ R_c^(S))` (spec §12).
+/// Tagged hash of `be32(c) ‖ R_c^(S)` (spec §12).
 fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &Hash) -> Hash {
-    let mut preimage = vec![INGRESS_CHUNK_TAG];
-    preimage.extend_from_slice(&chunk_index.to_be_bytes());
-    preimage.extend_from_slice(signer_chunk_root);
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(36);
+    message.extend_from_slice(&chunk_index.to_be_bytes());
+    message.extend_from_slice(signer_chunk_root);
+    tagged_hash(INGRESS_CHUNK_TAG, &message)
 }
 
 /// Perfect signer-bound chunk root with signer-bound empty tail leaves (spec §12).
@@ -218,7 +465,7 @@ pub(super) fn ingress_chunk_root(geometry: &Geometry, signer: &[u8; 20], bytes: 
     while level.len() > 1 {
         level = level
             .chunks_exact(2)
-            .map(|pair| node(&pair[0], &pair[1]))
+            .map(|pair| ingress_node(&pair[0], &pair[1]))
             .collect();
     }
     level[0]
@@ -248,16 +495,16 @@ pub(crate) fn ingress_range_witness(
         .expect("non-empty range starts below data size");
     let segments_per_chunk =
         u16::try_from(geometry.segments_per_chunk).expect("segments_per_chunk fits be16");
-    let mut preimage = vec![INGRESS_RANGE_TAG];
-    preimage.extend_from_slice(commitment);
-    preimage.extend_from_slice(&data_size.to_be_bytes());
-    preimage.extend_from_slice(&geometry.chunk_size.to_be_bytes());
-    preimage.extend_from_slice(&segments_per_chunk.to_be_bytes());
-    preimage.extend_from_slice(signer);
-    preimage.extend_from_slice(&chunk_start.to_be_bytes());
-    preimage.extend_from_slice(&chunk_count.to_be_bytes());
-    preimage.extend_from_slice(&range_size.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(86);
+    message.extend_from_slice(commitment);
+    message.extend_from_slice(&data_size.to_be_bytes());
+    message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
+    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
+    message.extend_from_slice(signer);
+    message.extend_from_slice(&chunk_start.to_be_bytes());
+    message.extend_from_slice(&chunk_count.to_be_bytes());
+    message.extend_from_slice(&range_size.to_be_bytes());
+    tagged_hash(INGRESS_RANGE_TAG, &message)
 }
 
 /// Signer-bound ingress root over one absolute chunk range (spec §12).
@@ -284,7 +531,7 @@ pub(crate) fn ingress_root(
             ingress_chunk_leaf(chunk_index, &root)
         })
         .collect::<Vec<_>>();
-    let range_root = data_root(&leaves);
+    let range_root = ingress_tree_root(&leaves);
     let witness = ingress_range_witness(
         geometry,
         commitment,
@@ -293,7 +540,19 @@ pub(crate) fn ingress_root(
         chunk_start,
         chunk_end,
     );
-    node(&range_root, &witness)
+    ingress_node(&range_root, &witness)
+}
+
+fn ingress_tree_root(leaves: &[Hash]) -> Hash {
+    assert!(!leaves.is_empty());
+    if leaves.len() == 1 {
+        return leaves[0];
+    }
+    let left_count = largest_power_of_two_below(leaves.len());
+    ingress_node(
+        &ingress_tree_root(&leaves[..left_count]),
+        &ingress_tree_root(&leaves[left_count..]),
+    )
 }
 
 /// `L_c = chunk_leaf(c, R_c)` for every chunk root, `c` its position from 0 (spec §4).
@@ -379,9 +638,12 @@ pub(crate) fn data_root(chunk_leaves: &[Hash]) -> Hash {
     )
 }
 
-/// `data_commitment = node(data_root, size_witness(G, n))` (spec §4).
+/// Tagged hash of `data_root ‖ size_witness(G, n)` (spec §4).
 pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) -> Hash {
-    node(root, &size_witness(geometry, data_size))
+    let mut message = Vec::with_capacity(64);
+    message.extend_from_slice(root);
+    message.extend_from_slice(&size_witness(geometry, data_size));
+    tagged_hash(COMMITMENT_TAG, &message)
 }
 
 /// `path(c, L[0..C])`: the sibling hashes of chunk `c`, leaf to root (spec §4).
@@ -639,14 +901,14 @@ pub(crate) fn verify_chunk(
     }
     let hashes = proof_hashes(proof);
     require_size_witness_last(geometry, data_size, &hashes)?;
-    let (witness, siblings) = hashes.split_last().expect("proof holds the witness");
+    let (_, siblings) = hashes.split_last().expect("proof holds the witness");
     let root = climb(
         chunk_leaf(chunk_index, &chunk_root(geometry, bytes)),
         chunk_index,
         chunk_count,
         siblings,
     )?;
-    if node(&root, witness) == *commitment {
+    if data_commitment(geometry, &root, data_size) == *commitment {
         Ok(())
     } else {
         Err(Rejection::Commitment)
@@ -678,7 +940,7 @@ pub(crate) fn verify_segment(
     }
     let hashes = proof_hashes(proof);
     require_size_witness_last(geometry, data_size, &hashes)?;
-    let (witness, siblings) = hashes.split_last().expect("proof holds the witness");
+    let (_, siblings) = hashes.split_last().expect("proof holds the witness");
     // `s`: a segment at or past this index is empty.
     let data_segment_count = geometry
         .chunk_len(data_size, chunk_index)
@@ -705,7 +967,7 @@ pub(crate) fn verify_segment(
         chunk_count,
         &siblings[subtree_height as usize..],
     )?;
-    if node(&root, witness) == *commitment {
+    if data_commitment(geometry, &root, data_size) == *commitment {
         Ok(())
     } else {
         Err(Rejection::Commitment)
@@ -768,7 +1030,7 @@ pub(crate) fn verify_segment_range(
     }
     let hashes = proof_hashes(proof);
     require_size_witness_last(geometry, data_size, &hashes)?;
-    let (witness, siblings) = hashes.split_last().expect("proof holds witness");
+    let (_, siblings) = hashes.split_last().expect("proof holds witness");
     let mut cursor = BoundaryCursor::new(siblings);
     let mut byte_offset = 0_usize;
     let mut chunk_nodes = Vec::new();
@@ -810,7 +1072,7 @@ pub(crate) fn verify_segment_range(
         None,
         &mut cursor,
     )?;
-    if !cursor.is_empty() || node(&root, witness) != *commitment {
+    if !cursor.is_empty() || data_commitment(geometry, &root, data_size) != *commitment {
         Err(Rejection::Commitment)
     } else {
         Ok(())

@@ -22,13 +22,15 @@ use irys_database::submodule::{
         TxLeafBinding,
     },
 };
+use irys_database::tx_path_derive::tx_path_hash;
 use irys_packing::unpack;
 use irys_types::{
     Base64, ChunkBytes, ChunkDataPath, ChunkPathHash, Config, DataCommitment, DataLedger, DataRoot,
-    DataTransactionHeader, DataTransactionLedger, DatabaseConfig, H256, IrysAddress,
-    LedgerChunkOffset, LedgerChunkRange, PackedChunk, PartitionChunkOffset, PartitionChunkRange,
-    ProofDeserialize as _, RelativeChunkOffset, TxChunkOffset, TxPath, UnpackedChunk,
-    get_leaf_proof, ledger_chunk_offset_ie, max_chunk_offset,
+    DataTransactionHeader, DatabaseConfig, H256, IrysAddress, LedgerChunkOffset, LedgerChunkRange,
+    PackedChunk, PartitionChunkOffset, PartitionChunkRange, RelativeChunkOffset, TxChunkOffset,
+    TxPath, UnpackedChunk,
+    data_tree::Geometry,
+    ledger_chunk_offset_ie, max_chunk_offset,
     partition::{PartitionAssignment, PartitionHash},
     partition_chunk_offset_ii,
     partition_packing::PartitionPacking,
@@ -120,41 +122,40 @@ fn intersect_data_runs(ranges: Vec<(u32, u32)>, map: &StorageIntervals) -> Vec<(
     merge_inclusive_ranges(intersections)
 }
 
-/// Real data tree root and data commitment for a stored tx path, checked
-/// against the proof leaf.
+fn check_stored_tx_path(
+    tx_path_hash: H256,
+    tx_path: &[u8],
+    binding: &TxLeafBinding,
+) -> eyre::Result<()> {
+    binding.check_stored_path(tx_path_hash, tx_path)
+}
+
+/// Data tree root and data commitment for a stored tx path.
 ///
-/// `Ok(None)` when the tx-path bytes are absent. A missing binding, or a leaf
-/// that does not match the stored fold, is corruption.
+/// The keyed binding supplies the returned root and size. This check does not
+/// check a ledger root. `Ok(None)` means that the path bytes are absent. A
+/// missing binding or a key mismatch is corruption.
 fn data_root_for_tx_path_hash(
     tx: &dyn SubmoduleRead,
     tx_path_hash: irys_types::TxPathHash,
-) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
+    geometry: &Geometry,
+) -> eyre::Result<Option<(DataRoot, DataCommitment, u64)>> {
     index_read_metrics::note("tx_path");
     let Some(tx_path) = tx.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
     };
     index_read_metrics::note("tx_leaf");
 
-    let leaf = get_leaf_proof(&Base64::from(tx_path))?
-        .hash()
-        .map(H256::from)
-        .ok_or_eyre("Unable to parse tx_path leaf hash")?;
-
     let binding = tx
         .get_tx_leaf_binding(tx_path_hash)?
-        .ok_or_eyre("missing tx_path -> (data_root, prefix_hash) binding for stored tx_path")?;
-    // Re-verify via the single canonical fold (same formula block production/validation use).
-    let expected_leaf =
-        DataTransactionLedger::fold_tx_root_leaf(binding.data_root, binding.prefix_hash);
-    eyre::ensure!(
-        leaf == expected_leaf,
-        "tx_path leaf {leaf:?} != fold(stored data_root {:?}, prefix_hash {:?}) = {expected_leaf:?} \
-         — submodule corruption (binding out of sync with stored proof)",
-        binding.data_root,
-        binding.prefix_hash,
-    );
+        .ok_or_eyre("missing tx_path binding for stored tx_path")?;
+    check_stored_tx_path(tx_path_hash, &tx_path, &binding)?;
 
-    Ok(Some((DataRoot(binding.data_root), binding.data_commitment)))
+    Ok(Some((
+        DataRoot(binding.data_root),
+        binding.data_commitment(geometry),
+        binding.data_size,
+    )))
 }
 
 /// Placement covering `offset`. Advances `index` past rows that already ended.
@@ -181,19 +182,23 @@ fn metas_in_tx(
     start: PartitionChunkOffset,
     end: PartitionChunkOffset,
     chunk_size: u64,
+    geometry: &Geometry,
 ) -> eyre::Result<BTreeMap<PartitionChunkOffset, ChunkIndexMeta>> {
     index_read_metrics::note("offset_walk");
     let rows = tx.path_hashes_in_inclusive_range(start, end)?;
-    let placements = tx.placements_in_range(start, end)?;
-    let mut noted_roots: HashMap<DataCommitment, ()> = HashMap::new();
+    let placements = tx.placements_in_range(start, end, geometry)?;
+    let mut bound_commitments: HashMap<DataCommitment, ()> = HashMap::new();
     for placement in &placements {
         index_read_metrics::note("tx_path");
         index_read_metrics::note("tx_leaf");
-        if noted_roots.insert(placement.data_commitment, ()).is_none() {
+        if bound_commitments
+            .insert(placement.data_commitment, ())
+            .is_none()
+        {
             index_read_metrics::note("data_commitment");
         }
     }
-    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataRoot, DataCommitment)>> =
+    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataRoot, DataCommitment, u64)>> =
         HashMap::new();
     let mut infos: HashMap<DataCommitment, DataRootInfos> = HashMap::new();
     let mut data_paths: HashMap<ChunkPathHash, Option<Base64>> = HashMap::new();
@@ -212,18 +217,22 @@ fn metas_in_tx(
             )
         } else {
             // No placement: missing path bytes are skipped. A data root with
-            // no info is an error.
+            // no info is an error. An info whose root or size disagrees with
+            // the binding is the same class of local corruption.
             let bound = if let Some(cached) = tx_roots.get(&tx_path_hash) {
                 *cached
             } else {
-                let loaded = data_root_for_tx_path_hash(tx, tx_path_hash)?;
+                let loaded = data_root_for_tx_path_hash(tx, tx_path_hash, geometry)?;
                 tx_roots.insert(tx_path_hash, loaded);
                 loaded
             };
-            let Some((data_root, data_commitment)) = bound else {
+            let Some((data_root, data_commitment, bound_size)) = bound else {
                 continue;
             };
             let info = data_root_info_for_offset(tx, data_commitment, offset, &mut infos)?;
+            if info.data_root != data_root || info.data_size != bound_size {
+                return Err(eyre!("data root info does not match the tx binding"));
+            }
             (data_root, info.data_size, info.start_offset)
         };
         let Some(data_path_hash) = hashes.data_path_hash else {
@@ -4397,10 +4406,11 @@ impl StorageModule {
         &self,
         offset: PartitionChunkOffset,
     ) -> eyre::Result<Option<DataCommitment>> {
+        let geometry = self.config.data_tree_geometry();
         let (_, submodule) = self.get_submodule_for_offset(offset)?;
         submodule.db.view(|tx| {
             tx.tx_interval_at(offset)?
-                .map(|interval| tx.interval_data_commitment(&interval))
+                .map(|interval| tx.interval_data_commitment(&interval, &geometry))
                 .transpose()
         })
     }
@@ -4590,13 +4600,14 @@ impl StorageModule {
         data_commitment: DataCommitment,
         span: Interval<PartitionChunkOffset>,
     ) -> eyre::Result<Vec<Interval<PartitionChunkOffset>>> {
+        let geometry = self.config.data_tree_geometry();
         let mut owned = Vec::new();
         for (range, submodule) in self.submodules.overlapping(span) {
             let start = range.start().max(span.start());
             let end = range.end().min(span.end());
             submodule.db.view(|tx| {
                 for row in tx.tx_intervals_in_range(start, end)? {
-                    if tx.interval_data_commitment(&row)? == data_commitment {
+                    if tx.interval_data_commitment(&row, &geometry)? == data_commitment {
                         owned.push((row.start.0.max(start.0), row.end.0.min(end.0)));
                     }
                 }
@@ -4699,6 +4710,7 @@ impl StorageModule {
     ) -> eyre::Result<bool> {
         let start = span.start().0;
         let end = span.end().0;
+        let geometry = self.config.data_tree_geometry();
         // Labels alone cannot prove ownership, and holes still need index heal.
         let mut covered_until = u64::from(start);
         for (range, submodule) in self.submodules.overlapping(span) {
@@ -4709,7 +4721,7 @@ impl StorageModule {
                     range.end().min(span.end()),
                 )? {
                     if u64::from(row.start.0) > next
-                        || tx.interval_data_commitment(&row)? != data_commitment
+                        || tx.interval_data_commitment(&row, &geometry)? != data_commitment
                     {
                         return Ok(None);
                     }
@@ -4802,6 +4814,7 @@ impl StorageModule {
         }
         let infos = self.collect_data_root_infos(data_commitment)?;
         let chunk_size = self.config.consensus.chunk_size;
+        let geometry = self.config.data_tree_geometry();
         let num_chunks_in_partition = self.partition_chunks();
         // A placement that spans submodules has one info row in each.
         let mut seen = BTreeSet::new();
@@ -4831,7 +4844,10 @@ impl StorageModule {
                             for row in tx.tx_intervals_in_range(start, end)? {
                                 owners.insert(
                                     row.start.max(start),
-                                    (row.end.min(end), tx.interval_data_commitment(&row)?),
+                                    (
+                                        row.end.min(end),
+                                        tx.interval_data_commitment(&row, &geometry)?,
+                                    ),
                                 );
                             }
                             Ok(())
@@ -9785,15 +9801,16 @@ impl StorageModule {
         tx_path: &TxPath,
         chunk_range: LedgerChunkRange,
         block_height: u64,
+        ledger: DataLedger,
     ) -> eyre::Result<()> {
-        self.index_transaction_data_in(data_tx, tx_path, chunk_range, block_height, None, None)
+        self.index_transaction_data_in(data_tx, tx_path, chunk_range, block_height, ledger, None)
     }
 
     /// [`Self::index_transaction_data`], plus the ledger placement that owns this copy.
     ///
-    /// `ledger` and `tx_index` locate the tx in the block whose ledger tree
-    /// covers this placement. Publish uses the promotion block, not the Submit
-    /// inclusion. `None` leaves those fields unset. Schema v2 ignores them.
+    /// `ledger` is the ledger that includes the transaction. Publish uses the
+    /// promotion block. It does not use the Submit inclusion. `tx_index` is
+    /// stored only by an index engine that keeps the placement origin.
     ///
     /// The rows are computed for the assignment and assignment generation
     /// captured at the start. The commit holds the assignment read lock and
@@ -9809,7 +9826,7 @@ impl StorageModule {
         tx_path: &TxPath,
         chunk_range: LedgerChunkRange,
         block_height: u64,
-        ledger: Option<DataLedger>,
+        ledger: DataLedger,
         tx_index: Option<u32>,
     ) -> eyre::Result<()> {
         // Start and finish each move the placement generation and track active
@@ -9848,9 +9865,7 @@ impl StorageModule {
         };
         // The snapshot is the assignment now, not the ledger the caller
         // selected. Rows for the old ledger must not commit here.
-        if let Some(ledger) = ledger
-            && captured.ledger_id != Some(ledger as u32)
-        {
+        if captured.ledger_id != Some(ledger.get_id()) {
             let current = self.assignment_state.read().unwrap().assignment;
             self.note_registration_dropped(captured, current);
             return Err(eyre::eyre!(
@@ -9861,10 +9876,12 @@ impl StorageModule {
         // different slot and back, and the equality check would then commit
         // the wrong rows.
         let storage_range = snapshot.ledger_range().into_range()?;
-        let tx_path_hash = H256::from(irys_types::hash_sha256(tx_path));
         let (partition_overlap, start_offset) =
             self.partition_overlap_in(chunk_range, storage_range)?;
         let data_commitment = data_tx.data_commitment(&self.config.data_tree_geometry());
+        let binding = TxLeafBinding::from_header(ledger.get_id(), data_tx);
+        let tx_path_hash = tx_path_hash(binding.tx_entry_hash(), tx_path);
+        let geometry = self.config.data_tree_geometry();
 
         // Rows are computed. The commit has not started. A test can reset
         // and change the assignment in this gap. The wait holds neither
@@ -9888,23 +9905,15 @@ impl StorageModule {
 
         for (interval, submodule) in self.submodules.overlapping(partition_overlap) {
             submodule.db.update_registration(|tx| -> eyre::Result<()> {
-                if let (Some(ledger), Some(tx_index)) = (ledger, tx_index) {
+                if let Some(tx_index) = tx_index {
                     tx.note_placement_origin(ledger.get_id(), block_height, tx_index)?;
                 }
                 // Because each submodule index receives a copy of the path, we need to clone it
                 tx.add_full_tx_path(tx_path_hash, tx_path.clone())?;
-                // Record the (data_root, prefix_hash) this tx_path leaf folds from, so the
-                // real data_root can be recovered on read (the leaf now stores the folded
-                // hash_all_sha256([data_root, prefix_hash]), not the raw data_root) and the
-                // proof leaf re-verified against it.
-                tx.add_tx_leaf_binding(
-                    tx_path_hash,
-                    &TxLeafBinding {
-                        data_root: data_tx.data_root.0,
-                        prefix_hash: data_tx.prefix_hash,
-                        data_commitment,
-                    },
-                )?;
+                // Keep the tx-entry inputs with the stored path. A read rebuilds
+                // the tx-entry hash and compares the storage key. It does not
+                // walk the path.
+                tx.add_tx_leaf_binding(tx_path_hash, &binding, &geometry)?;
                 if let Some(range) = interval.intersection(&partition_overlap) {
                     // Only the same commitment may replay live coverage. Data paths stay.
                     tx.add_tx_path_hash_to_offset_range(
@@ -10591,11 +10600,12 @@ impl StorageModule {
         end: PartitionChunkOffset,
     ) -> Result<BTreeMap<PartitionChunkOffset, ChunkIndexMeta>> {
         let chunk_size = self.config.consensus.chunk_size;
+        let geometry = self.config.data_tree_geometry();
         let slices =
             self.map_submodule_slices(start, end, |submodule, slice_start, slice_end| {
                 submodule
                     .db
-                    .view(|tx| metas_in_tx(tx, slice_start, slice_end, chunk_size))
+                    .view(|tx| metas_in_tx(tx, slice_start, slice_end, chunk_size, &geometry))
             })?;
         let mut out = BTreeMap::new();
         for slice in slices {
@@ -10925,9 +10935,10 @@ impl StorageModule {
         partition_offset: PartitionChunkOffset,
     ) -> eyre::Result<Option<(DataCommitment, DataRoot, TxChunkOffset)>> {
         let chunk_size = self.config.consensus.chunk_size;
+        let geometry = self.config.data_tree_geometry();
         self.query_submodule_db_by_offset(partition_offset, |tx| {
             Ok(
-                Self::resolve_placement(tx, partition_offset, chunk_size)?.map(
+                Self::resolve_placement(tx, partition_offset, chunk_size, &geometry)?.map(
                     |(data_commitment, data_root, tx_offset, _data_size)| {
                         (data_commitment, data_root, tx_offset)
                     },
@@ -10946,9 +10957,10 @@ impl StorageModule {
         partition_offset: PartitionChunkOffset,
     ) -> eyre::Result<Option<(DataCommitment, DataRoot, u64, TxChunkOffset)>> {
         let chunk_size = self.config.consensus.chunk_size;
+        let geometry = self.config.data_tree_geometry();
         self.query_submodule_db_by_offset(partition_offset, |tx| {
             Ok(
-                Self::resolve_placement(tx, partition_offset, chunk_size)?.map(
+                Self::resolve_placement(tx, partition_offset, chunk_size, &geometry)?.map(
                     |(data_commitment, data_root, tx_offset, data_size)| {
                         (data_commitment, data_root, data_size, tx_offset)
                     },
@@ -10971,6 +10983,7 @@ impl StorageModule {
             return Ok(Vec::new());
         }
         let chunk_size = self.config.consensus.chunk_size;
+        let geometry = self.config.data_tree_geometry();
         let len = usize::try_from(u64::from(end.0 - start.0) + 1)
             .map_err(|_| eyre!("placement span does not fit in memory"))?;
         let mut out = vec![None; len];
@@ -10980,7 +10993,7 @@ impl StorageModule {
             let sub_last = PartitionChunkOffset(std::cmp::min(end.0, interval.end().0));
             let group_start = offset;
             submodule.db.view(|tx| {
-                let placements = tx.placements_in_range(group_start, sub_last)?;
+                let placements = tx.placements_in_range(group_start, sub_last, &geometry)?;
                 for _placement in &placements {
                     index_read_metrics::note("tx_path");
                     index_read_metrics::note("tx_leaf");
@@ -11045,8 +11058,9 @@ impl StorageModule {
         tx: &mut dyn SubmoduleRead,
         partition_offset: PartitionChunkOffset,
         chunk_size: u64,
+        geometry: &Geometry,
     ) -> eyre::Result<Option<PlacedChunk>> {
-        let Some(placement) = tx.placement_at(partition_offset)? else {
+        let Some(placement) = tx.placement_at(partition_offset, geometry)? else {
             return Ok(None);
         };
         index_read_metrics::note("tx_path");
@@ -12237,6 +12251,303 @@ mod tests {
         }
     }
 
+    fn test_binding(data_root: H256, tx_id: H256, data_size: u64) -> TxLeafBinding {
+        TxLeafBinding {
+            ledger_id: 1,
+            tx_id,
+            data_root,
+            data_size,
+            prefix_size: 7,
+            metadata_format: 1,
+        }
+    }
+
+    fn test_commitment(data_root: H256, data_size: u64) -> DataCommitment {
+        irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(data_root), data_size)
+    }
+
+    fn stored_binding(data_root: H256, tx_id: H256, data_size: u64) -> (TxLeafBinding, Vec<u8>) {
+        let binding = test_binding(data_root, tx_id, data_size);
+        let tree =
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+                &[binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
+            )
+            .expect("positive test data size");
+        let proof = tree.proof(0).expect("one-leaf proof");
+        (binding, proof.into_bytes())
+    }
+
+    /// No placement was returned, so the read uses the info row. That row's
+    /// root and size still have to match the binding. 33 bytes against a
+    /// 32-byte binding must not come back as the chunk size.
+    #[test]
+    fn fallback_refuses_an_info_that_disagrees_with_the_binding() {
+        let root = H256::repeat_byte(1);
+        let (binding, proof) = stored_binding(root, H256::repeat_byte(2), 32);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof);
+        let commitment = binding.data_commitment(&Geometry::TESTING);
+        let reader = StaleInfoRead {
+            path_hash,
+            proof,
+            binding,
+            commitment,
+            info: DataRootInfo {
+                start_offset: RelativeChunkOffset(0),
+                data_size: 33,
+                data_root: DataRoot(root),
+            },
+        };
+        let err = metas_in_tx(
+            &reader,
+            PartitionChunkOffset::from(0),
+            PartitionChunkOffset::from(0),
+            32,
+            &Geometry::TESTING,
+        )
+        .expect_err("a 33-byte info must not pair with the 32-byte binding");
+        assert!(
+            err.to_string().contains("does not match the tx binding"),
+            "{err}"
+        );
+
+        let (binding, proof) = stored_binding(root, H256::repeat_byte(2), 32);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof);
+        let commitment = binding.data_commitment(&Geometry::TESTING);
+        let reader = StaleInfoRead {
+            path_hash,
+            proof,
+            binding,
+            commitment,
+            info: DataRootInfo {
+                start_offset: RelativeChunkOffset(0),
+                data_size: 32,
+                data_root: DataRoot(H256::repeat_byte(9)),
+            },
+        };
+        let err = metas_in_tx(
+            &reader,
+            PartitionChunkOffset::from(0),
+            PartitionChunkOffset::from(0),
+            32,
+            &Geometry::TESTING,
+        )
+        .expect_err("an info root must match the binding");
+        assert!(
+            err.to_string().contains("does not match the tx binding"),
+            "{err}"
+        );
+    }
+
+    struct StaleInfoRead {
+        path_hash: H256,
+        proof: Vec<u8>,
+        binding: TxLeafBinding,
+        commitment: DataCommitment,
+        info: DataRootInfo,
+    }
+
+    impl SubmoduleRead for StaleInfoRead {
+        fn get_data_path_by_offset(
+            &self,
+            offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<ChunkDataPath>> {
+            Ok((offset == PartitionChunkOffset::from(0)).then(|| vec![1]))
+        }
+
+        fn get_tx_path_by_offset(
+            &self,
+            _offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<TxPath>> {
+            Ok(None)
+        }
+
+        fn get_path_hashes_by_offset(
+            &self,
+            _offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<irys_database::submodule::tables::ChunkPathHashes>> {
+            Ok(None)
+        }
+
+        fn path_hashes_in_inclusive_range(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<
+            Vec<(
+                PartitionChunkOffset,
+                irys_database::submodule::tables::ChunkPathHashes,
+            )>,
+        > {
+            Ok(vec![(
+                PartitionChunkOffset::from(0),
+                irys_database::submodule::tables::ChunkPathHashes {
+                    data_path_hash: Some(H256::repeat_byte(7)),
+                    tx_path_hash: Some(self.path_hash),
+                },
+            )])
+        }
+
+        fn first_missing_path_hash_offset(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<Option<PartitionChunkOffset>> {
+            Ok(None)
+        }
+
+        fn missing_path_hash_ranges(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<Vec<(PartitionChunkOffset, PartitionChunkOffset)>> {
+            Ok(Vec::new())
+        }
+
+        fn get_full_tx_path(&self, path_hash: H256) -> eyre::Result<Option<TxPath>> {
+            Ok((path_hash == self.path_hash).then(|| self.proof.clone()))
+        }
+
+        fn get_tx_leaf_binding(&self, path_hash: H256) -> eyre::Result<Option<TxLeafBinding>> {
+            Ok((path_hash == self.path_hash).then(|| self.binding.clone()))
+        }
+
+        fn get_data_root_infos_for_commitment(
+            &self,
+            data_commitment: DataCommitment,
+        ) -> eyre::Result<Option<DataRootInfos>> {
+            Ok(
+                (data_commitment == self.commitment)
+                    .then(|| DataRootInfos(vec![self.info.clone()])),
+            )
+        }
+
+        fn get_pending_body_migration(
+            &self,
+            _offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<PendingBodyMigration>> {
+            Ok(None)
+        }
+
+        fn pending_body_migrations_from(
+            &self,
+            _start: Option<PartitionChunkOffset>,
+            _limit: Option<usize>,
+        ) -> eyre::Result<Vec<(PartitionChunkOffset, PendingBodyMigration)>> {
+            Ok(Vec::new())
+        }
+
+        fn has_pending_in_inclusive_range(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        fn has_pending_in_ranges(
+            &self,
+            _ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
+        ) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        fn tx_interval_overlaps(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        fn tx_intervals_overlap_ranges(
+            &self,
+            _ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
+        ) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        fn data_root_entries(&self) -> eyre::Result<Vec<(DataCommitment, DataRootInfos)>> {
+            Ok(Vec::new())
+        }
+
+        fn tx_interval_at(
+            &self,
+            _offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<irys_database::submodule::IntervalRow>> {
+            Ok(None)
+        }
+
+        fn tx_intervals_in_range(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<Vec<irys_database::submodule::IntervalRow>> {
+            Ok(Vec::new())
+        }
+
+        fn placements_in_range(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+            _geometry: &Geometry,
+        ) -> eyre::Result<Vec<Placement>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn stored_path_key_rechecks_all_claims() {
+        let data_root = H256::repeat_byte(1);
+        let tx_id = H256::repeat_byte(2);
+        let (binding, proof) = stored_binding(data_root, tx_id, 64);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof);
+        check_stored_tx_path(path_hash, &proof, &binding).expect("the stored path is valid");
+
+        for corrupt in [
+            TxLeafBinding {
+                data_root: H256::repeat_byte(3),
+                ..binding
+            },
+            TxLeafBinding {
+                tx_id: H256::repeat_byte(4),
+                ..binding
+            },
+            TxLeafBinding {
+                ledger_id: 2,
+                ..binding
+            },
+            TxLeafBinding {
+                data_size: 63,
+                ..binding
+            },
+            TxLeafBinding {
+                prefix_size: 8,
+                ..binding
+            },
+            TxLeafBinding {
+                metadata_format: 2,
+                ..binding
+            },
+        ] {
+            assert!(check_stored_tx_path(path_hash, &proof, &corrupt).is_err());
+        }
+
+        // The key is the hash of these bytes. A stale key would reject them
+        // even if the length check were gone. 17 is not a multiple of 40.
+        let seventeen = [0_u8; 17];
+        for malformed in [&[][..], seventeen.as_slice()] {
+            let key = tx_path_hash(binding.tx_entry_hash(), malformed);
+            let error = check_stored_tx_path(key, malformed, &binding)
+                .expect_err("path length must be 40 bytes times 1 to 33 noted steps");
+            assert!(
+                error
+                    .to_string()
+                    .contains("40 bytes times 1 to 33 noted steps"),
+                "{error}"
+            );
+        }
+    }
+
     fn leave_slot(
         module: &StorageModule,
         next: PartitionAssignment,
@@ -13206,18 +13517,12 @@ mod tests {
         // hash is what a later read reports as `tx_path_hash`.
         let offset = PartitionChunkOffset::from(7);
         let root = H256::repeat_byte(1);
+        let data_commitment = test_commitment(root, 1);
         index.update(|tx| {
-            tx.add_tx_leaf_binding(
-                root,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
-            )?;
+            tx.add_tx_leaf_binding(root, &test_binding(root, root, 1), &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
             tx.add_data_root_info(
-                DataCommitment(root),
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 1,
@@ -13362,18 +13667,12 @@ mod tests {
         let index = open_submodule_index(&module_dir, &index_database())?;
         let offset = PartitionChunkOffset::from(7);
         let root = H256::repeat_byte(1);
+        let data_commitment = test_commitment(root, 1);
         index.update(|tx| {
-            tx.add_tx_leaf_binding(
-                root,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
-            )?;
+            tx.add_tx_leaf_binding(root, &test_binding(root, root, 1), &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
             tx.add_data_root_info(
-                DataCommitment(root),
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 1,
@@ -13434,17 +13733,15 @@ mod tests {
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.set_wal_backstop(Duration::from_secs(60));
         let data_root = H256::repeat_byte(4);
+        let data_commitment = presence_commitment(&storage, data_root, 32);
         let syncs_before = submodule.db.wal_sync_count();
         // RocksDB v1 stores the data-commitment row on the interval. A row with no
         // interval is refused. The registration stays unsynced.
         submodule.db.update_registration(|tx| {
             tx.add_tx_leaf_binding(
                 data_root,
-                &TxLeafBinding {
-                    data_root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(data_root),
-                },
+                &test_binding(data_root, data_root, 32),
+                &storage.config.data_tree_geometry(),
             )?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0),
@@ -13452,7 +13749,7 @@ mod tests {
                 Some(data_root),
             )?;
             tx.add_data_root_info(
-                DataCommitment(data_root),
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 32,
@@ -13466,7 +13763,7 @@ mod tests {
         assert_eq!(submodule.db.wal_backstop_sync_count(), 0);
         assert!(
             !storage
-                .collect_data_root_infos(DataCommitment(data_root))?
+                .collect_data_root_infos(data_commitment)?
                 .0
                 .is_empty(),
             "the registration is visible before it is durable"
@@ -13476,7 +13773,7 @@ mod tests {
         assert!(!storage.is_data_chunk_durable_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
+                .durable_tx_offsets_for_data_commitment(data_commitment, &candidates)?
                 .is_empty()
         );
 
@@ -13492,7 +13789,7 @@ mod tests {
         assert!(!storage.is_data_chunk_durable_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
+                .durable_tx_offsets_for_data_commitment(data_commitment, &candidates)?
                 .is_empty()
         );
 
@@ -13500,8 +13797,7 @@ mod tests {
         storage.force_sync_pending_chunks()?;
         assert!(storage.is_data_chunk_durable_at(offset));
         assert_eq!(
-            storage
-                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?,
+            storage.durable_tx_offsets_for_data_commitment(data_commitment, &candidates)?,
             candidates
         );
         Ok(())
@@ -13516,6 +13812,7 @@ mod tests {
     fn prune_gate_waits_for_the_persisted_completion() -> eyre::Result<()> {
         let (_tmp, config, storage) = open_presence_module_with("prune_gate_persisted", 3600)?;
         let data_root = H256::repeat_byte(5);
+        let data_commitment = presence_commitment(&storage, data_root, 32);
         let offset = PartitionChunkOffset::from(0);
         let candidates = BTreeSet::from([TxChunkOffset::from(0)]);
         let register = |storage: &StorageModule| -> eyre::Result<()> {
@@ -13523,15 +13820,12 @@ mod tests {
             submodule.db.update_registration(|tx| {
                 tx.add_tx_leaf_binding(
                     data_root,
-                    &TxLeafBinding {
-                        data_root,
-                        prefix_hash: H256::zero(),
-                        data_commitment: DataCommitment(data_root),
-                    },
+                    &test_binding(data_root, data_root, 32),
+                    &storage.config.data_tree_geometry(),
                 )?;
                 tx.add_tx_path_hash_to_offset_range(offset, offset, Some(data_root))?;
                 tx.add_data_root_info(
-                    DataCommitment(data_root),
+                    data_commitment,
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(0),
                         data_size: 32,
@@ -13548,7 +13842,7 @@ mod tests {
         assert!(!storage.is_data_chunk_persisted_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
+                .durable_tx_offsets_for_data_commitment(data_commitment, &candidates)?
                 .is_empty()
         );
 
@@ -13562,7 +13856,7 @@ mod tests {
         );
         assert!(
             storage
-                .collect_data_root_infos(DataCommitment(data_root))?
+                .collect_data_root_infos(data_commitment)?
                 .0
                 .is_empty()
         );
@@ -13573,14 +13867,13 @@ mod tests {
         storage.sync_pending_chunks()?;
         assert!(
             storage
-                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
+                .durable_tx_offsets_for_data_commitment(data_commitment, &candidates)?
                 .is_empty()
         );
         storage.flush_interval_completions_locked(true)?;
         assert!(storage.is_data_chunk_persisted_at(offset));
         assert_eq!(
-            storage
-                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?,
+            storage.durable_tx_offsets_for_data_commitment(data_commitment, &candidates)?,
             candidates
         );
         Ok(())
@@ -13595,14 +13888,12 @@ mod tests {
         let (_tmp, _config, storage) = open_presence_module("uncovered_proof")?;
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         let data_root = H256::repeat_byte(4);
+        let data_commitment = presence_commitment(&storage, data_root, 32);
         submodule.db.update(|tx| {
             tx.add_tx_leaf_binding(
                 data_root,
-                &TxLeafBinding {
-                    data_root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(data_root),
-                },
+                &test_binding(data_root, data_root, 32),
+                &storage.config.data_tree_geometry(),
             )?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0),
@@ -13610,7 +13901,7 @@ mod tests {
                 Some(data_root),
             )?;
             tx.add_data_root_info(
-                DataCommitment(data_root),
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 32,
@@ -13802,7 +14093,7 @@ mod tests {
         // 8 chunks of 32 bytes. Offsets 0 and 1 are persisted `Data`.
         let (_tmp, _config, storage) = open_presence_module_with("placement_persisted", 0)?;
         let data_root = H256::repeat_byte(7);
-        let data_commitment = DataCommitment(data_root);
+        let data_commitment = presence_commitment(&storage, data_root, 64);
         let placement = |start: i32, data_size: u64| DataRootInfo {
             start_offset: RelativeChunkOffset(start),
             data_size,
@@ -13818,11 +14109,8 @@ mod tests {
             submodule.db.update_registration(|tx| {
                 tx.add_tx_leaf_binding(
                     tx_path_hash,
-                    &TxLeafBinding {
-                        data_root,
-                        prefix_hash: tx_path_hash,
-                        data_commitment,
-                    },
+                    &test_binding(data_root, tx_path_hash, 64),
+                    &storage.config.data_tree_geometry(),
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset::from(start),
@@ -13891,8 +14179,8 @@ mod tests {
         let (_lower_dir, lower) = open("persisted_range_lower", 0)?;
         let (_upper_dir, upper) = open("persisted_range_upper", 1)?;
         let data_root = H256::repeat_byte(0x42);
-        let data_commitment = DataCommitment(data_root);
         let data_size = 128;
+        let data_commitment = presence_commitment(&lower, data_root, data_size);
         let register = |storage: &StorageModule,
                         start_offset: RelativeChunkOffset,
                         first_partition_offset: u32|
@@ -13903,11 +14191,8 @@ mod tests {
             submodule.db.update_registration(|tx| {
                 tx.add_tx_leaf_binding(
                     tx_path_hash,
-                    &TxLeafBinding {
-                        data_root,
-                        prefix_hash: tx_path_hash,
-                        data_commitment,
-                    },
+                    &test_binding(data_root, tx_path_hash, data_size),
+                    &storage.config.data_tree_geometry(),
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset::from(first_partition_offset),
@@ -13978,17 +14263,14 @@ mod tests {
     fn data_span_persisted_counts_a_proof_only_row() -> eyre::Result<()> {
         let (_tmp, _config, storage) = open_presence_module_with("span_proof_only", 0)?;
         let data_root = H256::repeat_byte(7);
-        let data_commitment = DataCommitment(data_root);
+        let data_commitment = presence_commitment(&storage, data_root, 64);
         let tx_path_hash = H256::repeat_byte(0x11);
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.update_registration(|tx| {
             tx.add_tx_leaf_binding(
                 tx_path_hash,
-                &TxLeafBinding {
-                    data_root,
-                    prefix_hash: tx_path_hash,
-                    data_commitment,
-                },
+                &test_binding(data_root, tx_path_hash, 64),
+                &storage.config.data_tree_geometry(),
             )?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0),
@@ -14276,11 +14558,8 @@ mod tests {
             submodule.db.update(|tx| {
                 tx.add_tx_leaf_binding(
                     root,
-                    &TxLeafBinding {
-                        data_root: root,
-                        prefix_hash: H256::zero(),
-                        data_commitment,
-                    },
+                    &test_binding(root, root, data_size),
+                    &storage.config.data_tree_geometry(),
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
                     range.start().max(span.start()),
@@ -14364,23 +14643,15 @@ mod tests {
     fn seed_mixed_index(module: &StorageModule) -> eyre::Result<SeededIndex> {
         let tx_hash = H256::repeat_byte(9);
         let data_root = H256::repeat_byte(4);
-        let leaf = TxLeafBinding {
-            data_root,
-            prefix_hash: H256::repeat_byte(1),
-            data_commitment: DataCommitment(data_root),
-        };
-        // Readiness re-checks the tx-path leaf against fold(data_root, prefix_hash).
-        // A leaf-only proof is the shortest bytes that check accepts.
-        let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, leaf.prefix_hash);
-        let mut tx_path = folded.0.to_vec();
-        tx_path.extend_from_slice(&[0_u8; 32]);
+        let (leaf, tx_path) = stored_binding(data_root, H256::repeat_byte(1), 64);
+        let data_commitment = leaf.data_commitment(&module.config.data_tree_geometry());
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(1),
             data_size: 64,
             data_root: DataRoot(data_root),
         };
         let pending = PendingBodyMigration {
-            data_commitment: DataCommitment(data_root),
+            data_commitment,
             data_root: DataRoot(data_root),
             data_size: 64,
             start_offset: RelativeChunkOffset(1),
@@ -14390,13 +14661,13 @@ mod tests {
         let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.update(|tx| {
             tx.add_full_tx_path(tx_hash, tx_path.clone())?;
-            tx.add_tx_leaf_binding(tx_hash, &leaf)?;
+            tx.add_tx_leaf_binding(tx_hash, &leaf, &module.config.data_tree_geometry())?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(1),
                 PartitionChunkOffset::from(6),
                 Some(tx_hash),
             )?;
-            tx.add_data_root_info(DataCommitment(data_root), &info)?;
+            tx.add_data_root_info(data_commitment, &info)?;
             tx.write_data_path_updates(vec![
                 (PartitionChunkOffset::from(2), H256::repeat_byte(2), vec![2]),
                 (PartitionChunkOffset::from(3), H256::repeat_byte(3), vec![3]),
@@ -14460,10 +14731,22 @@ mod tests {
         let header = data_header(data_root, data_size);
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(0, 7));
         let height = 11_u64;
-        storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
+        storage_module.index_transaction_data(
+            &header,
+            &vec![1, 2, 3, 4],
+            range,
+            height,
+            DataLedger::Submit,
+        )?;
         assert_index_consistent(&storage_module)?;
         // Same tx again: the interval, data-commitment row, and pending job stay owned.
-        storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
+        storage_module.index_transaction_data(
+            &header,
+            &vec![1, 2, 3, 4],
+            range,
+            height,
+            DataLedger::Submit,
+        )?;
         assert_index_consistent(&storage_module)?;
 
         let jobs = storage_module.pending_body_migrations()?;
@@ -14503,9 +14786,10 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            submodule.db.view(
-                |tx| tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root))
-            )?,
+            submodule
+                .db
+                .view(|tx| tx
+                    .get_data_root_infos_for_commitment(test_commitment(seeded.data_root, 64)))?,
             Some(DataRootInfos(vec![seeded.info.clone()]))
         );
         assert!(
@@ -14593,9 +14877,9 @@ mod tests {
                 .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(3)))?
                 .is_none()
         );
-        let infos = submodule
-            .db
-            .view(|tx| tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root)))?;
+        let infos = submodule.db.view(|tx| {
+            tx.get_data_root_infos_for_commitment(test_commitment(seeded.data_root, 64))
+        })?;
         assert!(infos.as_ref().is_none_or(|infos| infos.0.is_empty()));
         assert!(!module.is_data_root_index_ready_at(PartitionChunkOffset::from(2)));
         Ok(())
@@ -14803,7 +15087,7 @@ mod tests {
                         .is_none()
                 );
                 let infos = reloaded_sub.db.view(|tx| {
-                    tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root))
+                    tx.get_data_root_infos_for_commitment(test_commitment(seeded.data_root, 64))
                 })?;
                 assert!(infos.as_ref().is_none_or(|infos| infos.0.is_empty()));
                 assert!(!reloaded.is_data_root_index_ready_at(PartitionChunkOffset::from(2)));
@@ -14882,21 +15166,14 @@ mod tests {
                 let offset = PartitionChunkOffset::from(2);
                 let tx_hash = H256::repeat_byte(9);
                 let data_root = H256::repeat_byte(4);
-                let leaf = TxLeafBinding {
-                    data_root,
-                    prefix_hash: H256::repeat_byte(1),
-                    data_commitment: DataCommitment(data_root),
-                };
+                let (leaf, tx_path) = stored_binding(data_root, H256::repeat_byte(1), 64);
                 // RocksDB v1 writes the interval only when this batch also stores
                 // the leaf. That interval is what lets a pre-clear proof commit
                 // on RocksDB. MDBX stores the proof either way.
-                let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, leaf.prefix_hash);
-                let mut tx_path = folded.0.to_vec();
-                tx_path.extend_from_slice(&[0_u8; 32]);
                 let (_, submodule) = storage.get_submodule_for_offset(offset)?;
                 submodule.db.update(|tx| {
                     tx.add_full_tx_path(tx_hash, tx_path.clone())?;
-                    tx.add_tx_leaf_binding(tx_hash, &leaf)?;
+                    tx.add_tx_leaf_binding(tx_hash, &leaf, &storage.config.data_tree_geometry())?;
                     tx.add_tx_path_hash_to_offset_range(
                         PartitionChunkOffset::from(1),
                         PartitionChunkOffset::from(6),
@@ -15017,18 +15294,11 @@ mod tests {
     fn seed_proof_coverage(storage: &StorageModule) -> eyre::Result<()> {
         let tx_hash = H256::repeat_byte(9);
         let data_root = H256::repeat_byte(4);
-        let leaf = TxLeafBinding {
-            data_root,
-            prefix_hash: H256::repeat_byte(1),
-            data_commitment: DataCommitment(data_root),
-        };
-        let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, leaf.prefix_hash);
-        let mut tx_path = folded.0.to_vec();
-        tx_path.extend_from_slice(&[0_u8; 32]);
+        let (leaf, tx_path) = stored_binding(data_root, H256::repeat_byte(1), 64);
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.update(|tx| {
             tx.add_full_tx_path(tx_hash, tx_path)?;
-            tx.add_tx_leaf_binding(tx_hash, &leaf)?;
+            tx.add_tx_leaf_binding(tx_hash, &leaf, &storage.config.data_tree_geometry())?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(1),
                 PartitionChunkOffset::from(6),
@@ -18537,7 +18807,12 @@ mod tests {
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         let placement = submodule
             .db
-            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
+            .view(|tx| {
+                tx.placement_at(
+                    PartitionChunkOffset::from(0),
+                    &storage.config.data_tree_geometry(),
+                )
+            })?
             .is_some();
         let infos = storage
             .collect_data_root_infos(index_one_commitment(storage))?
@@ -18564,7 +18839,6 @@ mod tests {
 
     fn index_one(storage: &StorageModule, tx_index: u32) -> eyre::Result<()> {
         let data_root = H256::repeat_byte(4);
-        let prefix_hash = H256::repeat_byte(1);
         let chunk_size = storage.config.consensus.chunk_size;
         let chunks = storage.config.consensus.num_chunks_in_partition;
         let data_size = chunks * chunk_size;
@@ -18572,21 +18846,23 @@ mod tests {
             tx: DataTransactionHeaderV1 {
                 data_root: DataRoot(data_root),
                 data_size,
-                prefix_hash,
                 ..Default::default()
             },
             metadata: irys_types::DataTransactionMetadata::new(),
         });
-        let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, prefix_hash);
-        let mut tx_path = folded.0.to_vec();
-        tx_path.extend_from_slice(&[0_u8; 32]);
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Publish.get_id(),
+            std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
+        )?;
+        let tx_path = proofs[0].proof.clone();
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1));
         storage.index_transaction_data_in(
             &header,
             &tx_path,
             range,
             11,
-            Some(DataLedger::Publish),
+            DataLedger::Publish,
             Some(tx_index),
         )
     }
@@ -18926,6 +19202,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             tx_range,
             block_height,
+            DataLedger::Submit,
         )?;
 
         let jobs = storage_module.pending_body_migrations()?;
@@ -19045,6 +19322,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             tx_range,
             block_height,
+            DataLedger::Submit,
         )?;
         assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
 
@@ -19096,6 +19374,7 @@ mod tests {
                 &vec![at as u8],
                 LedgerChunkRange(ledger_chunk_offset_ii!(at, at)),
                 height,
+                DataLedger::Submit,
             )
         };
         let geometry = storage_module.config.data_tree_geometry();
@@ -19185,6 +19464,7 @@ mod tests {
             &vec![1, 2, 3, 4, 5, 6],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 5)),
             height,
+            DataLedger::Submit,
         )?;
         assert_eq!(
             storage_module.pending_body_coverage_ranges()?,
@@ -19214,6 +19494,7 @@ mod tests {
             &vec![9],
             LedgerChunkRange(ledger_chunk_offset_ii!(8, 8)),
             height,
+            DataLedger::Submit,
         )?;
         assert_eq!(
             storage_module.pending_body_coverage_ranges()?,
@@ -19249,6 +19530,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = five_byte_chunk(data_root);
 
@@ -19302,6 +19584,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = five_byte_chunk(data_root);
         Ok((tmp_dir, storage_module, chunk))
@@ -19342,6 +19625,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = five_byte_chunk(data_root);
         storage_module.fail_next_index_commit();
@@ -19405,6 +19689,7 @@ mod tests {
             &vec![8, 7, 6, 5],
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
+            DataLedger::Submit,
         )?;
 
         let busy = PartitionChunkOffset::from(0);
@@ -19437,6 +19722,7 @@ mod tests {
             &vec![8, 7, 6, 5],
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
+            DataLedger::Submit,
         )?;
 
         storage_module.fail_entropy_read_at(2);
@@ -19472,6 +19758,7 @@ mod tests {
                 &path,
                 LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
                 0,
+                DataLedger::Submit,
             )?;
             storage_module.deposit_data_chunk(&UnpackedChunk {
                 data_root: DataRoot(data_root),
@@ -19553,6 +19840,7 @@ mod tests {
                 &path,
                 LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
                 0,
+                DataLedger::Submit,
             )?;
             chunks.push(UnpackedChunk {
                 data_root: DataRoot(data_root),
@@ -19630,6 +19918,7 @@ mod tests {
             &path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         storage.deposit_data_chunk(&UnpackedChunk {
             data_root: DataRoot(data_root),
@@ -19725,12 +20014,20 @@ mod tests {
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
         assert_eq!(unpacked.len(), 4, "one tx covers the partition");
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
+        )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 3)),
             0,
+            DataLedger::Submit,
         )?;
         Ok(unpacked)
     }
@@ -19747,15 +20044,23 @@ mod tests {
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
         assert_eq!(unpacked.len(), 4, "one tx covers the partition");
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
+        )?;
         let tx_path = proofs[0].proof.clone();
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 3)),
             0,
+            DataLedger::Submit,
         )?;
-        Ok((unpacked, tx.header, tx_path))
+        Ok((unpacked, header, tx_path))
     }
 
     fn synced_packed_rows(storage: &StorageModule) -> eyre::Result<Vec<(Vec<u8>, Option<u32>)>> {
@@ -20032,12 +20337,20 @@ mod tests {
         let data = (0..chunks as u8).flat_map(|byte| vec![byte; 32]).collect();
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            config.consensus.chunk_size,
+        )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1)),
             0,
+            DataLedger::Submit,
         )?;
         for chunk in &unpacked {
             storage.write_data_chunk(chunk)?;
@@ -20082,12 +20395,20 @@ mod tests {
         let data = (0..chunks as u8).flat_map(|byte| vec![byte; 32]).collect();
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            config.consensus.chunk_size,
+        )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1)),
             0,
+            DataLedger::Submit,
         )?;
         for chunk in unpacked.iter().filter(|chunk| chunk.tx_offset.0 != 3) {
             storage.write_data_chunk(chunk)?;
@@ -20174,12 +20495,17 @@ mod tests {
             .sign_transaction(signer.create_transaction(vec![0xA5; chunk_size], H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
         assert_eq!(unpacked.len(), 1);
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )?;
         storage.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         storage.write_data_chunk(&unpacked[0])?;
         storage.force_sync_pending_chunks()?;
@@ -20217,12 +20543,17 @@ mod tests {
         let tx = signer
             .sign_transaction(signer.create_transaction(vec![0xA5; chunk_size], H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )?;
         storage.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         storage.write_data_chunk(&unpacked[0])?;
         storage.force_sync_pending_chunks()?;
@@ -21236,13 +21567,17 @@ mod tests {
         let num_chunks = data_size.div_ceil(chunk_size as usize) as u32;
         assert_eq!(num_chunks, 3);
         let end = start + num_chunks - 1;
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            sm.config.consensus.chunk_size,
+        )?;
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(start, end)),
             0,
+            DataLedger::Publish,
         )?;
 
         // No write_data_chunk: every offset is a residual hole (Entropy, no data_path).
@@ -21300,18 +21635,15 @@ mod tests {
 
         // Index a dense range [0, 9].
         let data_root = H256::random();
-        let data_commitment = DataCommitment(data_root);
+        let data_commitment = presence_commitment(&storage_module, data_root, 320);
         let tx_path_hash = H256::random();
         let (_, submodule) =
             storage_module.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.update(|tx| {
             tx.add_tx_leaf_binding(
                 tx_path_hash,
-                &TxLeafBinding {
-                    data_root,
-                    prefix_hash: H256::zero(),
-                    data_commitment,
-                },
+                &test_binding(data_root, tx_path_hash, 320),
+                &storage_module.config.data_tree_geometry(),
             )?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0),
@@ -21635,13 +21967,17 @@ mod tests {
 
         let signer = IrysSigner::random_signer(&config.consensus);
         let tx = signer.sign_transaction(signer.create_transaction(chunk_data, H256::zero())?)?;
-        let (_, tx_paths) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, tx_paths) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )?;
         storage_module.index_transaction_data(
             &tx.header,
             &tx_paths[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Publish,
         )?;
         let chunk = tx
             .data_chunks()?
@@ -22943,6 +23279,7 @@ mod tests {
             &vec![9, 8, 7, 6],
             LedgerChunkRange(ledger_chunk_offset_ii!(5, 5)),
             40,
+            DataLedger::Submit,
         )?;
         for (_, submodule) in storage.submodules.iter() {
             submodule.db.sync_group()?;
@@ -23447,6 +23784,7 @@ mod tests {
                 &tx_path,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 0,
+                DataLedger::Publish,
             );
 
             for chunk in tx.data_chunks()? {
@@ -23943,12 +24281,20 @@ mod tests {
         let tx =
             signer.sign_transaction(signer.create_transaction(vec![0x5A; 32], H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
+        )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         storage
             .write_data_chunk(&unpacked[0])
@@ -25837,11 +26183,8 @@ mod tests {
         submodule.db.update(|tx| {
             tx.add_tx_leaf_binding(
                 root,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
+                &test_binding(root, root, 1),
+                &storage.config.data_tree_geometry(),
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))
         })?;
@@ -26130,11 +26473,8 @@ mod tests {
         submodule.db.update(|tx| {
             tx.add_tx_leaf_binding(
                 root,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
+                &test_binding(root, root, 1),
+                &storage.config.data_tree_geometry(),
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))
         })?;
@@ -26212,19 +26552,20 @@ mod tests {
         let chunk_size = storage.config.consensus.chunk_size;
         let chunks = storage.config.consensus.num_chunks_in_partition;
         let data_size = chunks * chunk_size;
-        let prefix_hash = H256::zero();
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 data_root: DataRoot(data_root),
                 data_size,
-                prefix_hash,
                 ..Default::default()
             },
             metadata: irys_types::DataTransactionMetadata::new(),
         });
-        let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, prefix_hash);
-        let mut tx_path = folded.0.to_vec();
-        tx_path.extend_from_slice(&[0_u8; 32]);
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
+        )?;
+        let tx_path = proofs[0].proof.clone();
         let start = slot as u64 * chunks;
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(start, start + chunks - 1));
         storage.index_transaction_data_in(
@@ -26232,7 +26573,7 @@ mod tests {
             &tx_path,
             range,
             11,
-            Some(DataLedger::Submit),
+            DataLedger::Submit,
             Some(0),
         )?;
         Ok(header.data_commitment(&storage.config.data_tree_geometry()))
@@ -27144,6 +27485,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = five_byte_chunk(data_root);
 
@@ -27326,12 +27668,20 @@ mod tests {
         let tx = signer
             .sign_transaction(signer.create_transaction(vec![0xAB; chunk_size], H256::zero())?)?;
         let replacement = tx.data_chunks()?;
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
+        )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             1,
+            DataLedger::Submit,
         )?;
         storage.write_data_chunk(&replacement[0])?;
         storage.force_sync_pending_chunks()?;
@@ -27595,13 +27945,21 @@ mod tests {
             pattern.len(),
             unpacked.len()
         );
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
+        )?;
         let last = u32::try_from(pattern.len() - 1)?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, last)),
             block_height,
+            DataLedger::Submit,
         )?;
         Ok((unpacked, tx.header.data_root))
     }
@@ -28271,6 +28629,7 @@ mod tests {
             &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 3)),
             1,
+            DataLedger::Submit,
         )?;
         assert!(
             reopened.is_data_root_index_ready_at(offset),

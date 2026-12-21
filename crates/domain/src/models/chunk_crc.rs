@@ -985,12 +985,18 @@ mod tests {
         let tx =
             signer.sign_transaction(signer.create_transaction(bytes, irys_types::H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .expect("positive test tx size");
         module.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            irys_types::DataLedger::Publish,
         )?;
         Ok(unpacked[0].clone())
     }

@@ -24,8 +24,10 @@ use irys_database::submodule::tables::{
 use irys_database::submodule::{
     RocksTuning, SubmoduleIndex, SubmoduleStore as _, encode_offset_meta,
 };
+use irys_database::tx_path_derive::tx_path_hash;
 use irys_types::{
-    DataCommitment, DataRoot, DbSyncMode, H256, PartitionChunkOffset, RelativeChunkOffset, TERABYTE,
+    DataCommitment, DataRoot, DataTransactionHeader, DbSyncMode, H256, PartitionChunkOffset,
+    RelativeChunkOffset, TERABYTE, data_tree::Geometry,
 };
 use reth_db::mdbx::DatabaseArguments;
 
@@ -36,12 +38,11 @@ const MAX_DATA_TX_CHUNKS: u64 = 20_971_520;
 /// Mainnet max data transactions in one block. Sizes the tx-path proof.
 const MAX_DATA_TXS_PER_BLOCK: u64 = 100;
 const CHUNK_SIZE: u64 = 256 * 1024;
-/// Hash width. Tx proofs (v1 tree) also use 32-byte notes; data proofs
-/// (data tree v2) are hashes only.
+/// Hash width. Data proofs contain hashes only.
 const HASH_SIZE: usize = 32;
-const NOTE_SIZE: usize = 32;
-const BRANCH_SIZE: usize = HASH_SIZE * 2 + NOTE_SIZE;
-const LEAF_SIZE: usize = HASH_SIZE + NOTE_SIZE;
+/// A noted transaction-path step is one hash and one 8-byte chunk-unit note.
+const NOTE_SIZE: usize = 8;
+const NOTED_STEP_SIZE: usize = HASH_SIZE + NOTE_SIZE;
 /// Raw proof bytes above this need `IRYS_INDEX_BENCH_LARGE=1`.
 const LARGE_RAW_BYTES: u64 = 8 << 30;
 /// Filled run past a typical HDD cache. 4096-byte paths, about 4 GiB raw.
@@ -69,7 +70,7 @@ const fn pairing_layers(mut n: u64) -> usize {
 }
 
 const fn proof_bytes(layers: usize) -> usize {
-    layers * BRANCH_SIZE + LEAF_SIZE
+    (layers + 1) * NOTED_STEP_SIZE
 }
 
 /// Siblings in the deepest data chunk proof of a max-size transaction: 25.
@@ -77,7 +78,7 @@ const fn proof_bytes(layers: usize) -> usize {
 const DATA_PROOF_SIBLINGS: usize = pairing_layers(MAX_DATA_TX_CHUNKS);
 /// Those siblings, then the size witness (data tree spec §5): 832 bytes.
 const DATA_PROOF_BYTES: usize = (DATA_PROOF_SIBLINGS + 1) * HASH_SIZE;
-/// Deepest tx proof of a full block: 7 branches + one leaf.
+/// Deepest noted tx proof of a full block: 7 branches + one leaf (8 steps = 320 bytes).
 const TX_PROOF_LAYERS: usize = pairing_layers(MAX_DATA_TXS_PER_BLOCK);
 const TX_PROOF_BYTES: usize = proof_bytes(TX_PROOF_LAYERS);
 /// `--mid-txs` draws a size from this inclusive range.
@@ -445,14 +446,8 @@ fn run_index_span(args: &Args) -> eyre::Result<()> {
         store.update(|tx| {
             let hash = hash_at(1);
             let root = hash_at(0x1000_0000);
-            tx.add_tx_leaf_binding(
-                hash,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
-            )?;
+            let binding = synthetic_binding(hash, root, u64::from(args.chunks) * CHUNK_SIZE);
+            tx.add_tx_leaf_binding(hash, &binding, &Geometry::MAINNET)?;
             tx.add_tx_path_hash_to_offset_range(PartitionChunkOffset::from(0), end, Some(hash))
         })
     })?;
@@ -518,14 +513,8 @@ fn write_offset_rows(store: &SubmoduleIndex, chunks: u32, batch: u32) -> eyre::R
         store.update(|tx| {
             for raw in offset..end {
                 let hash = hash_at(u64::from(raw).saturating_add(1));
-                tx.add_tx_leaf_binding(
-                    hash,
-                    &TxLeafBinding {
-                        data_root: hash,
-                        prefix_hash: H256::zero(),
-                        data_commitment: DataCommitment(hash),
-                    },
-                )?;
+                let binding = synthetic_binding(hash, hash, CHUNK_SIZE);
+                tx.add_tx_leaf_binding(hash, &binding, &Geometry::MAINNET)?;
                 tx.set_path_hashes_by_offset(
                     PartitionChunkOffset::from(raw),
                     ChunkPathHashes {
@@ -738,11 +727,13 @@ impl Drop for MemWatch {
 struct IndexTx {
     start: PartitionChunkOffset,
     end: PartitionChunkOffset,
-    tx_hash: H256,
+    path_hash: H256,
     data_root: H256,
     tx_path: Vec<u8>,
     start_offset: RelativeChunkOffset,
     data_size: u64,
+    binding: TxLeafBinding,
+    data_commitment: DataCommitment,
 }
 
 fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> eyre::Result<()> {
@@ -762,31 +753,32 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
             let count = place.stored;
             let start = PartitionChunkOffset::from(place.start);
             let end = PartitionChunkOffset::from(place.start + count - 1);
+            let tx_id = hash_at(u64::from(place.start));
+            let data_root = hash_at(u64::from(place.start) + 0x1000_0000);
+            let data_size = place.leaves.saturating_mul(CHUNK_SIZE);
+            let binding = synthetic_binding(tx_id, data_root, data_size);
+            let data_commitment = binding.data_commitment(&Geometry::MAINNET);
+            let tx_path = tx_path_bytes(args, place.start);
             group.push(IndexTx {
                 start,
                 end,
-                tx_hash: hash_at(u64::from(place.start)),
-                data_root: hash_at(u64::from(place.start) + 0x1000_0000),
-                tx_path: tx_path_bytes(args, place.start),
+                path_hash: tx_path_hash(binding.tx_entry_hash(), &tx_path),
+                data_root,
+                tx_path,
                 start_offset: RelativeChunkOffset(i32::try_from(place.start)?),
-                data_size: place.leaves.saturating_mul(CHUNK_SIZE),
+                data_size,
+                binding,
+                data_commitment,
             });
             offset += count;
         }
         store.update(|tx| {
             for piece in group {
-                tx.add_full_tx_path(piece.tx_hash, piece.tx_path)?;
-                tx.add_tx_leaf_binding(
-                    piece.tx_hash,
-                    &TxLeafBinding {
-                        data_root: piece.data_root,
-                        prefix_hash: H256::zero(),
-                        data_commitment: DataCommitment(piece.data_root),
-                    },
-                )?;
-                tx.add_tx_path_hash_to_offset_range(piece.start, piece.end, Some(piece.tx_hash))?;
+                tx.add_full_tx_path(piece.path_hash, piece.tx_path)?;
+                tx.add_tx_leaf_binding(piece.path_hash, &piece.binding, &Geometry::MAINNET)?;
+                tx.add_tx_path_hash_to_offset_range(piece.start, piece.end, Some(piece.path_hash))?;
                 tx.add_data_root_info(
-                    DataCommitment(piece.data_root),
+                    piece.data_commitment,
                     &DataRootInfo {
                         start_offset: piece.start_offset,
                         data_size: piece.data_size,
@@ -796,7 +788,7 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
                 tx.add_pending_body_migration(
                     piece.start,
                     &PendingBodyMigration {
-                        data_commitment: DataCommitment(piece.data_root),
+                        data_commitment: piece.data_commitment,
                         data_root: DataRoot(piece.data_root),
                         data_size: piece.data_size,
                         start_offset: piece.start_offset,
@@ -1087,6 +1079,20 @@ fn read_phase(
             },
         )?;
     }
+    // The index write stored this hash. rmw_path and rmw_root must leave it.
+    // A data-path row with no tx-path hash is not that write: both sides would
+    // be None and a later equality check would pass. MDBX keeps the tx-path
+    // hash. RocksDB v1 reports the placement data root. Neither value is the
+    // transaction id at offset 0.
+    let tx_path_before_rmw = {
+        let store = open(dir)?;
+        let hashes = store
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .ok_or_else(|| eyre::eyre!("offset 0 missing before rmw"))?;
+        hashes
+            .tx_path_hash
+            .ok_or_else(|| eyre::eyre!("offset 0 has no tx path hash before the updates"))?
+    };
     time_reopen(
         dir,
         disk.as_ref(),
@@ -1129,17 +1135,9 @@ fn read_phase(
     let store = open(dir)?;
     let kept = store.view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?;
     let kept = kept.ok_or_else(|| eyre::eyre!("offset 0 missing after rmw"))?;
-    // MDBX keeps the stored tx-path hash. RocksDB v1 reports the
-    // placement data root. Offset 0 is the start of the first transaction.
-    // MDBX-SUBMODULE-INDEX: delete this arm. Only MDBX stores the tx-path hash.
-    let expected_tx = if store.stores_tx_paths() {
-        hash_at(0)
-    } else {
-        hash_at(0x1000_0000)
-    };
     eyre::ensure!(
-        kept.tx_path_hash == Some(expected_tx),
-        "rmw_path dropped the tx path hash"
+        kept.tx_path_hash == Some(tx_path_before_rmw),
+        "rmw dropped the offset 0 tx path hash"
     );
     Ok(())
 }
@@ -1169,16 +1167,22 @@ fn rmw_root_sample(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Result<
         return Ok(RmwRoot::Skipped(ROCKS_RMW_ROOT_SKIP));
     }
     let at = sample_offset(i.wrapping_add(4), args.data_chunks);
-    let tx_start = at / args.tx_chunks * args.tx_chunks;
-    let root = hash_at(u64::from(tx_start) + 0x1000_0000);
-    // Distinct from the indexed row and from every other sample, so
-    // the read-before-write always appends and both engines commit.
+    let place = place_tx(args, at);
+    let root = hash_at(u64::from(place.start) + 0x1000_0000);
+    // Same root and full size as the indexed row, so this is the same
+    // data_commitment. A distinct start offset appends one list element.
     let info = DataRootInfo {
-        start_offset: RelativeChunkOffset(-1),
-        data_size: indexed_data_size(args, 1).saturating_add(u64::from(i) + 1),
+        start_offset: RelativeChunkOffset(
+            i32::try_from(i.saturating_add(1))
+                .unwrap_or(i32::MAX)
+                .saturating_neg(),
+        ),
+        data_size: place.leaves.saturating_mul(CHUNK_SIZE),
         data_root: DataRoot(root),
     };
-    store.update(|tx| tx.add_data_root_info(DataCommitment(root), &info))?;
+    let data_commitment =
+        irys_types::data_tree::data_commitment(&Geometry::MAINNET, DataRoot(root), info.data_size);
+    store.update(|tx| tx.add_data_root_info(data_commitment, &info))?;
     Ok(RmwRoot::Wrote)
 }
 
@@ -1935,17 +1939,6 @@ fn mid_spans(chunks: u32) -> Vec<(u32, u32)> {
     spans
 }
 
-fn indexed_data_size(args: &Args, count: u32) -> u64 {
-    // A short tail is still the start of a max transaction, so the row records
-    // the full transaction size. The filled mode records only the chunks written.
-    let chunks = if args.workload.is_worst() {
-        MAX_DATA_TX_CHUNKS
-    } else {
-        u64::from(count)
-    };
-    chunks * CHUNK_SIZE
-}
-
 fn rewritten_data_path(args: &Args, offset: u32) -> Vec<u8> {
     let mut path = data_path_bytes(args, offset);
     let last = path.len() - 1;
@@ -1972,59 +1965,48 @@ fn data_path_bytes(args: &Args, offset: u32) -> Vec<u8> {
 }
 
 fn tx_path_bytes(args: &Args, tx_start: u32) -> Vec<u8> {
-    if !args.workload.is_tree() {
-        return fill(args.path_bytes, u64::from(tx_start));
-    }
-    let leaf_end = if args.workload.is_worst() {
-        let ordinal = u64::from(tx_start) / MAX_DATA_TX_CHUNKS;
-        ordinal
-            .saturating_add(1)
-            .saturating_mul(MAX_DATA_TX_CHUNKS)
-            .saturating_mul(CHUNK_SIZE)
+    let place = place_tx(args, tx_start);
+    let leaf_end_chunks = place.leaves.max(1);
+    if args.workload.is_tree() {
+        // Protocol-shaped noted path: (layers + 1) steps of (hash[32] || be64(chunk_note)).
+        // Models the transaction as the first leaf of a synthetic 100-leaf block
+        // whose remaining leaves have unit chunk width, preserving max depth and
+        // valid strictly increasing left-subtree boundary pivots.
+        shaped_proof(
+            TX_PROOF_LAYERS,
+            leaf_end_chunks,
+            u64::from(tx_start).wrapping_add(0x4000_0000),
+        )
     } else {
-        u64::from(tx_start)
-            .saturating_add(1)
-            .saturating_mul(CHUNK_SIZE)
-    };
-    shaped_proof(
-        TX_PROOF_LAYERS,
-        leaf_end,
-        u64::from(tx_start).wrapping_add(0x4000_0000),
-    )
+        // Arbitrary fill workload rounded up to whole noted steps.
+        let length = args.path_bytes.div_ceil(NOTED_STEP_SIZE) * NOTED_STEP_SIZE;
+        fill(length, u64::from(tx_start))
+    }
 }
 
-/// Root-to-leaf. A note is 24 zero bytes and a big-endian offset, the layout
-/// `to_note_vec` writes. Ids are not hashes; they only have to be incompressible.
-fn shaped_proof(layers: usize, leaf_end: u64, seed: u64) -> Vec<u8> {
+/// Leaf-to-root noted proof in chunk units. Synthetic hashes only need to resist compression.
+fn shaped_proof(layers: usize, leaf_end_chunks: u64, seed: u64) -> Vec<u8> {
     let mut out = vec![0_u8; proof_bytes(layers)];
     let mut state = mix_seed(seed);
-    for level in 0..layers {
-        let at = level * BRANCH_SIZE;
-        fill_span(&mut out[at..at + HASH_SIZE], &mut state);
-        fill_span(&mut out[at + HASH_SIZE..at + HASH_SIZE * 2], &mut state);
-        write_note(
-            &mut out[at + HASH_SIZE * 2..at + BRANCH_SIZE],
-            branch_pivot(leaf_end, level, layers),
-        );
+    for (level, step) in out.chunks_exact_mut(NOTED_STEP_SIZE).enumerate() {
+        fill_span(&mut step[..HASH_SIZE], &mut state);
+        let note = if level == 0 {
+            leaf_end_chunks
+        } else {
+            branch_pivot(leaf_end_chunks, level - 1)
+        };
+        step[HASH_SIZE..].copy_from_slice(&note.to_be_bytes());
     }
-    let leaf = layers * BRANCH_SIZE;
-    fill_span(&mut out[leaf..leaf + HASH_SIZE], &mut state);
-    write_note(&mut out[leaf + HASH_SIZE..leaf + LEAF_SIZE], leaf_end);
     out
 }
 
-/// Left-child boundary. High bytes stay zero for a 5 TiB transaction.
-fn branch_pivot(leaf_end: u64, level: usize, layers: usize) -> u64 {
-    let shift = u32::try_from(layers - 1 - level).unwrap_or(40).min(40);
-    let span = CHUNK_SIZE.saturating_mul(1_u64 << shift);
-    let aligned = leaf_end.saturating_sub(1) / span * span;
-    aligned.max(CHUNK_SIZE).min(leaf_end.max(CHUNK_SIZE))
-}
-
-fn write_note(out: &mut [u8], value: u64) {
-    debug_assert_eq!(out.len(), NOTE_SIZE);
-    out[..NOTE_SIZE - 8].fill(0);
-    out[NOTE_SIZE - 8..].copy_from_slice(&value.to_be_bytes());
+/// Cumulative left-subtree end in chunk units for leaf 0 of a synthetic block
+/// whose leaf 0 has width `leaf_end_chunks` and every sibling leaf has width 1.
+/// Level 0 equals `leaf_end_chunks`; higher levels strictly increase as
+/// `leaf_end_chunks + (2^level - 1)`.
+fn branch_pivot(leaf_end_chunks: u64, level: usize) -> u64 {
+    let extra = (1_u64 << level.min(62)).saturating_sub(1);
+    leaf_end_chunks.saturating_add(extra)
 }
 
 fn fill_span(out: &mut [u8], state: &mut u64) {
@@ -2126,6 +2108,14 @@ fn hash_at(n: u64) -> H256 {
     raw[..8].copy_from_slice(&n.to_be_bytes());
     raw[8..16].copy_from_slice(&n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
     H256(raw)
+}
+
+fn synthetic_binding(tx_id: H256, data_root: H256, data_size: u64) -> TxLeafBinding {
+    let mut header = DataTransactionHeader::default();
+    header.id = tx_id;
+    header.data_root = DataRoot(data_root);
+    header.data_size = data_size;
+    TxLeafBinding::from_header(0, &header)
 }
 
 /// SplitMix64, then force odd. A plain `seed | 1` maps 2k and 2k+1 onto one
@@ -2756,8 +2746,8 @@ mod tests {
 
     use super::{
         Args, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, Engines, FILLED_MAP_CEILING,
-        HASH_SIZE, HEAD_SAMPLES, LEAF_SIZE, MAX_DATA_TX_CHUNKS, MID_CHUNKS, MID_MDBX_PATH_BATCH,
-        MID_MDBX_TXS_PER_COMMIT, NOTE_SIZE, PARTITION_CHUNKS, SubmoduleIndex, TX_PROOF_BYTES,
+        Geometry, HASH_SIZE, HEAD_SAMPLES, MAX_DATA_TX_CHUNKS, MID_CHUNKS, MID_MDBX_PATH_BATCH,
+        MID_MDBX_TXS_PER_COMMIT, NOTED_STEP_SIZE, PARTITION_CHUNKS, SubmoduleIndex, TX_PROOF_BYTES,
         TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for, crc_shape_proof, data_path_bytes,
         hash_at, head_tail, mdbx_map_bytes, memory_predict, mid_spans, pairing_layers,
         parse_arg_list, parse_diskstats, parse_mount_line, parse_proc_status, percentile, place_tx,
@@ -2919,9 +2909,9 @@ mod tests {
     #[test]
     fn max_proofs_match_the_tree_layouts() {
         assert_eq!(pairing_layers(1), 0);
-        assert_eq!(proof_bytes(0), LEAF_SIZE);
+        assert_eq!(proof_bytes(0), NOTED_STEP_SIZE);
         assert_eq!(pairing_layers(2), 1);
-        assert_eq!(proof_bytes(1), 160);
+        assert_eq!(proof_bytes(1), 80);
         assert_eq!(DATA_PROOF_SIBLINGS, 25);
         assert_eq!(DATA_PROOF_BYTES, 832);
         let max_chunks = u32::try_from(MAX_DATA_TX_CHUNKS).unwrap();
@@ -2930,8 +2920,8 @@ mod tests {
             irys_data_tree::depth(0, max_chunks).unwrap() as usize
         );
         assert_eq!(TX_PROOF_LAYERS, 7);
-        assert_eq!(TX_PROOF_BYTES, 736);
-        assert!((TX_PROOF_BYTES - LEAF_SIZE).is_multiple_of(HASH_SIZE * 2 + NOTE_SIZE));
+        assert_eq!(TX_PROOF_BYTES, 320);
+        assert!(TX_PROOF_BYTES.is_multiple_of(NOTED_STEP_SIZE));
     }
 
     /// Every synthetic data proof has the v2 length `32 × (depth + 1)`, and
@@ -2975,21 +2965,35 @@ mod tests {
     }
 
     #[test]
-    fn shaped_proof_keeps_zero_notes_and_changes_per_chunk() {
-        let first = shaped_proof(TX_PROOF_LAYERS, 262_144, 1);
-        let second = shaped_proof(TX_PROOF_LAYERS, 524_288, 2);
-        assert_eq!(first.len(), TX_PROOF_BYTES);
-        assert_ne!(first, second);
-        assert!(first[..HASH_SIZE].iter().any(|byte| *byte != 0));
-        let leaf = &first[first.len() - LEAF_SIZE..];
-        assert!(
-            leaf[HASH_SIZE..HASH_SIZE + NOTE_SIZE - 8]
-                .iter()
-                .all(|byte| *byte == 0)
+    fn shaped_proof_keeps_noted_steps_and_changes_per_chunk() {
+        let decode_notes = |proof: &[u8]| -> Vec<u64> {
+            proof
+                .chunks_exact(NOTED_STEP_SIZE)
+                .map(|step| u64::from_be_bytes(step[HASH_SIZE..].try_into().unwrap()))
+                .collect()
+        };
+
+        let unit = shaped_proof(TX_PROOF_LAYERS, 1, 1);
+        let multi = shaped_proof(TX_PROOF_LAYERS, 3, 2);
+        let worst = shaped_proof(TX_PROOF_LAYERS, MAX_DATA_TX_CHUNKS, 3);
+        assert_eq!(unit.len(), TX_PROOF_BYTES);
+        assert_ne!(unit, multi);
+        assert!(unit[..HASH_SIZE].iter().any(|byte| *byte != 0));
+        assert_eq!(decode_notes(&unit), vec![1, 1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(decode_notes(&multi), vec![3, 3, 4, 6, 10, 18, 34, 66]);
+        assert_eq!(
+            decode_notes(&worst),
+            vec![
+                MAX_DATA_TX_CHUNKS,
+                MAX_DATA_TX_CHUNKS,
+                MAX_DATA_TX_CHUNKS + 1,
+                MAX_DATA_TX_CHUNKS + 3,
+                MAX_DATA_TX_CHUNKS + 7,
+                MAX_DATA_TX_CHUNKS + 15,
+                MAX_DATA_TX_CHUNKS + 31,
+                MAX_DATA_TX_CHUNKS + 63,
+            ]
         );
-        assert_eq!(&leaf[leaf.len() - 8..], &262_144_u64.to_be_bytes());
-        let branch_note = &first[HASH_SIZE * 2..HASH_SIZE * 2 + NOTE_SIZE];
-        assert!(branch_note[..NOTE_SIZE - 8].iter().all(|byte| *byte == 0));
     }
 
     #[test]
@@ -3510,7 +3514,9 @@ VmHWM:\t   8600000 kB
             assert!(store.view(|tx| tx.get_full_tx_path(tx_hash))?.is_none());
             assert!(store.view(|tx| tx.get_tx_leaf_binding(tx_hash))?.is_none());
             let got = store
-                .view(|tx| tx.placement_at(PartitionChunkOffset::from(place.start)))?
+                .view(|tx| {
+                    tx.placement_at(PartitionChunkOffset::from(place.start), &Geometry::MAINNET)
+                })?
                 .expect("placement");
             assert_eq!(got.data_root.0, root);
             assert_eq!(got.data_size, place.leaves * 256 * 1024);
@@ -3567,7 +3573,7 @@ VmHWM:\t   8600000 kB
         )?;
         write_tx_index(&store, &args, 8)?;
         let before = store
-            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
+            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0), &Geometry::MAINNET))?
             .expect("placement");
         let outcome = super::rmw_root_sample(&store, &args, 0)?;
         let super::RmwRoot::Skipped(reason) = outcome else {
@@ -3576,11 +3582,180 @@ VmHWM:\t   8600000 kB
         assert!(reason.contains("RocksDB v1"), "{reason}");
         assert!(reason.contains("read-modify-write"), "{reason}");
         let after = store
-            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
+            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0), &Geometry::MAINNET))?
             .expect("placement");
         assert_eq!(after.data_size, before.data_size);
         assert_eq!(after.data_root.0, before.data_root.0);
         assert_eq!(after.tx_start_offset, before.tx_start_offset);
+        Ok(())
+    }
+
+    #[test]
+    fn rmw_root_on_mdbx_appends_one_info_for_the_indexed_root() -> eyre::Result<()> {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::submodule::SubmoduleStore as _;
+        use irys_types::DbSyncMode;
+        use reth_db::mdbx::DatabaseArguments;
+
+        let args = parse(&[
+            "--dir",
+            "index-bench",
+            "--chunks",
+            "4",
+            "--small-txs",
+            "2",
+            "--engine",
+            "mdbx",
+            "--reads",
+            "1",
+            "--batch",
+            "4",
+        ])?;
+        let dir = irys_testing_utils::TempDirBuilder::new()
+            .prefix("index_bench_rmw_root_mdbx")
+            .build();
+        let path = dir.path().join("mdbx");
+        std::fs::create_dir_all(&path)?;
+        let store = SubmoduleIndex::open_mdbx(
+            &path,
+            DatabaseArguments::irys_default(DbSyncMode::Durable)?
+                .with_geometry_max_size(Some(1 << 26)),
+        )?;
+        write_tx_index(&store, &args, 8)?;
+        let at = sample_offset(4, args.data_chunks);
+        let place = place_tx(&args, at);
+        let root = hash_at(u64::from(place.start) + 0x1000_0000);
+        let data_size = place.leaves.saturating_mul(super::CHUNK_SIZE);
+        let commitment = irys_types::data_tree::data_commitment(
+            &Geometry::MAINNET,
+            irys_types::DataRoot(root),
+            data_size,
+        );
+        let before = store
+            .view(|tx| tx.get_data_root_infos_for_commitment(commitment))?
+            .expect("indexed infos");
+        assert_eq!(before.0.len(), 1);
+        assert_eq!(before.0[0].data_root.0, root);
+        assert_eq!(before.0[0].data_size, data_size);
+        let outcome = super::rmw_root_sample(&store, &args, 0)?;
+        assert!(matches!(outcome, super::RmwRoot::Wrote));
+        let after = store
+            .view(|tx| tx.get_data_root_infos_for_commitment(commitment))?
+            .expect("infos after append");
+        assert_eq!(after.0.len(), before.0.len() + 1);
+        assert!(
+            after
+                .0
+                .iter()
+                .all(|info| info.data_root.0 == root && info.data_size == data_size)
+        );
+        Ok(())
+    }
+
+    /// The read phase rewrites data paths and appends an info. Offset 0 keeps
+    /// the tx-path hash from the index write. That hash is not `hash_at(0)`.
+    #[test]
+    fn mdbx_read_phase_keeps_the_offset_zero_key() -> eyre::Result<()> {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::submodule::SubmoduleStore as _;
+        use irys_types::DbSyncMode;
+        use irys_types::PartitionChunkOffset;
+        use reth_db::mdbx::DatabaseArguments;
+
+        let args = parse(&[
+            "--dir",
+            "index-bench",
+            "--chunks",
+            "4",
+            "--small-txs",
+            "2",
+            "--engine",
+            "mdbx",
+            "--reads",
+            "1",
+            "--batch",
+            "4",
+        ])?;
+        let dir = irys_testing_utils::TempDirBuilder::new()
+            .prefix("index_bench_mdbx_reads")
+            .build();
+        let path = dir.path().join("mdbx");
+        std::fs::create_dir_all(&path)?;
+        let open = |dir: &std::path::Path| {
+            SubmoduleIndex::open_mdbx(
+                dir,
+                DatabaseArguments::irys_default(DbSyncMode::Durable)?
+                    .with_geometry_max_size(Some(1 << 26)),
+            )
+        };
+        let store = open(&path)?;
+        write_tx_index(&store, &args, 8)?;
+        write_data_paths(&store, &args, 4)?;
+        let before = store
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .expect("offset 0");
+        let saved = before.tx_path_hash.expect("offset 0 tx path hash");
+        assert_ne!(
+            saved,
+            hash_at(0),
+            "offset 0 stores the path hash, not the transaction id"
+        );
+        drop(store);
+        super::read_phase(&path, "mdbx", &args, &open)?;
+        let after = open(&path)?
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .expect("offset 0 after reads");
+        assert_eq!(after.tx_path_hash, Some(saved));
+        Ok(())
+    }
+
+    /// A data-path row at offset 0 with no tx-path hash must stop the read
+    /// phase before the updates. `None == None` is not a kept hash.
+    #[test]
+    fn mdbx_read_phase_rejects_a_data_only_offset_zero_row() -> eyre::Result<()> {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::submodule::SubmoduleStore as _;
+        use irys_types::DbSyncMode;
+        use irys_types::PartitionChunkOffset;
+        use reth_db::mdbx::DatabaseArguments;
+
+        let args = parse(&[
+            "--dir",
+            "index-bench",
+            "--chunks",
+            "4",
+            "--small-txs",
+            "2",
+            "--engine",
+            "mdbx",
+            "--reads",
+            "1",
+            "--batch",
+            "4",
+        ])?;
+        let dir = irys_testing_utils::TempDirBuilder::new()
+            .prefix("index_bench_mdbx_data_only")
+            .build();
+        let path = dir.path().join("mdbx");
+        std::fs::create_dir_all(&path)?;
+        let open = |dir: &std::path::Path| {
+            SubmoduleIndex::open_mdbx(
+                dir,
+                DatabaseArguments::irys_default(DbSyncMode::Durable)?
+                    .with_geometry_max_size(Some(1 << 26)),
+            )
+        };
+        let store = open(&path)?;
+        write_data_paths(&store, &args, 4)?;
+        let before = store
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .expect("offset 0 data row");
+        assert!(before.data_path_hash.is_some());
+        assert!(before.tx_path_hash.is_none());
+        drop(store);
+        let error = super::read_phase(&path, "mdbx", &args, &open)
+            .expect_err("a data row without a tx path hash");
+        assert!(error.to_string().contains("tx path hash"), "{error:#}");
         Ok(())
     }
 
@@ -3739,7 +3914,8 @@ VmHWM:\t   8600000 kB
             );
             assert!(
                 store
-                    .view(|tx| tx.placement_at(PartitionChunkOffset::from(offset)))?
+                    .view(|tx| tx
+                        .placement_at(PartitionChunkOffset::from(offset), &Geometry::MAINNET))?
                     .is_some()
             );
         }
@@ -3751,7 +3927,8 @@ VmHWM:\t   8600000 kB
             assert!(meta.proof.is_none());
             assert!(
                 store
-                    .view(|tx| tx.placement_at(PartitionChunkOffset::from(offset)))?
+                    .view(|tx| tx
+                        .placement_at(PartitionChunkOffset::from(offset), &Geometry::MAINNET))?
                     .is_none()
             );
         }

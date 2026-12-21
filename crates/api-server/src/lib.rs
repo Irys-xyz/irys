@@ -54,6 +54,7 @@ pub struct ApiState {
     pub http_chunk_waiters: Arc<Semaphore>,
     pub tx_ingress_admission: Arc<Semaphore>,
     pub persisted_query_admission: Arc<Semaphore>,
+    pub receipt_query_admission: Arc<Semaphore>,
     pub mempool_guard: MempoolReadGuard,
     pub chunk_provider: Arc<ChunkProvider>,
     pub peer_list: PeerList,
@@ -158,6 +159,7 @@ pub fn routes() -> impl HttpServiceFactory {
         .route("/price/{ledger}/{size}", web::get().to(price::get_price))
         .route("/tx", web::post().to(tx::post_tx))
         .route("/tx/{tx_id}", web::get().to(tx::get_transaction_api))
+        .route("/tx/{tx_id}/receipt", web::get().to(tx::get_tx_receipt))
         .route("/tx/{tx_id}/status", web::get().to(tx::get_tx_status))
         .route(
             "/tx/{tx_id}/promotion-status",

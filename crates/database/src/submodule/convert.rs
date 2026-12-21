@@ -28,7 +28,6 @@ use reth_db::mdbx::DatabaseArguments;
 use reth_db::transaction::DbTx as _;
 use reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind, DatabaseError};
 
-use crate::database_schema_version;
 use crate::db::IrysDatabaseExt as _;
 use crate::metadata::MetadataKey;
 use crate::submodule::db::read_schema_bytes;
@@ -37,7 +36,7 @@ use irys_types::DataCommitment;
 
 use crate::tx_path_derive::{
     DerivedTxPath, TxPathBlockCache, consensus_is_behind, derive_tx_path_at_offset_cached,
-    ledger_frontier, tx_header_schema, tx_path_hash,
+    ledger_frontier, tx_path_hash,
 };
 
 use super::migrate::{self, OpenRun};
@@ -1102,9 +1101,8 @@ struct PreparedPlacement {
     start: PartitionChunkOffset,
     end: PartitionChunkOffset,
     path_hash: TxPathHash,
-    data_root: H256,
     data_commitment: DataCommitment,
-    prefix_hash: H256,
+    binding: TxLeafBinding,
     info: Option<DataRootInfo>,
     ledger_id: u32,
     block_height: u64,
@@ -1154,15 +1152,7 @@ fn open_consensus(options: &ConvertOptions) -> eyre::Result<DatabaseEnv> {
 }
 
 fn check_consensus_schema(db: &DatabaseEnv) -> eyre::Result<()> {
-    let version = db
-        .view(database_schema_version)
-        .map_err(|err| eyre::eyre!("schema txn failed: {err}"))?
-        .map_err(|err| eyre::eyre!("read consensus schema stamp: {err}"))?;
-    let schema = tx_header_schema(version);
-    if !schema.readable {
-        eyre::bail!("{}", schema.message);
-    }
-    Ok(())
+    crate::tx_path_derive::ensure_offline_consensus_headers(db)
 }
 
 /// Orphan and frontier skips for rows that follow a placement pass.
@@ -1283,7 +1273,7 @@ where
             if let Some(dst) = dst {
                 dst.update(|tx| {
                     for item in &prepared {
-                        write_rocks_placement(tx, item)?;
+                        write_rocks_placement(tx, item, &map.data_tree_geometry)?;
                     }
                     Ok(())
                 })?;
@@ -1376,7 +1366,7 @@ fn copy_rocks_into_mdbx(
             if let Some(dst) = dst {
                 dst.update(|tx| {
                     for item in &rebuilt {
-                        write_v2_placement(tx, item)?;
+                        write_v2_placement(tx, item, &map.data_tree_geometry)?;
                     }
                     Ok(())
                 })?;
@@ -1399,7 +1389,7 @@ fn copy_rocks_into_mdbx(
                 keys.iter()
                     .map(|offset| {
                         let path = tx.get_data_path_by_offset(*offset)?;
-                        let covered = tx.placement_at(*offset)?.is_some();
+                        let covered = tx.placement_at(*offset, &map.data_tree_geometry)?.is_some();
                         Ok((*offset, path, covered))
                     })
                     .collect::<eyre::Result<Vec<_>>>()
@@ -1441,7 +1431,7 @@ fn copy_rocks_into_mdbx(
                 keys.iter()
                     .map(|offset| {
                         let job = tx.get_pending_body_migration(*offset)?;
-                        let covered = tx.placement_at(*offset)?.is_some();
+                        let covered = tx.placement_at(*offset, &map.data_tree_geometry)?.is_some();
                         Ok((*offset, job, covered))
                     })
                     .collect::<eyre::Result<Vec<_>>>()
@@ -1556,14 +1546,18 @@ fn prepare_v2_placement<S: SubmoduleStore>(
         let stored = tx.get_full_tx_path(interval.tx_path_hash)?;
         let binding = tx.get_tx_leaf_binding(interval.tx_path_hash)?;
         let infos = match &binding {
-            Some(binding) => tx.get_data_root_infos_for_commitment(binding.data_commitment)?,
+            Some(binding) => tx.get_data_root_infos_for_commitment(
+                binding.data_commitment(&map.data_tree_geometry),
+            )?,
             None => None,
         };
         Ok((stored, binding, infos))
     })?;
     let stored =
         stored.ok_or_else(|| eyre::eyre!("partition offset {} has no stored tx path", start.0))?;
-    let bound_commitment = binding.as_ref().map(|binding| binding.data_commitment);
+    let bound_commitment = binding
+        .as_ref()
+        .map(|binding| binding.data_commitment(&map.data_tree_geometry));
     split_stored_interval(
         db,
         cache,
@@ -1636,22 +1630,20 @@ fn split_stored_interval(
         );
     }
     let first_header = load_header(db, &first, start)?;
-    let data_commitment = map.data_commitment(first.data_root, first_header.data_size);
+    let expected_binding = binding_for_derived(map, &first, &first_header)?;
+    if tx_path_hash(expected_binding.tx_entry_hash(), stored) != path_hash {
+        eyre::bail!(
+            "tx path key at partition offset {} does not match the derived entry and stored path",
+            start.0
+        );
+    }
+    let data_commitment = expected_binding.data_commitment(&map.data_tree_geometry);
     if let Some(binding) = &binding
-        && (binding.data_root != first.data_root || binding.prefix_hash != first_header.prefix_hash)
+        && *binding != expected_binding
     {
         eyre::bail!(
             "tx leaf binding at partition offset {} does not match the derived tx",
             start.0
-        );
-    }
-    if let Some(binding) = &binding
-        && binding.data_commitment != data_commitment
-    {
-        eyre::bail!(
-            "tx leaf binding at partition offset {} names data commitment {}, but the derived tx has {data_commitment}. Check that --config has the consensus config of the chain that wrote this index: a config for another chain or preset derives other commitments.",
-            start.0,
-            binding.data_commitment
         );
     }
     let infos = load_infos(first.data_root, data_commitment)?;
@@ -1689,7 +1681,10 @@ fn split_stored_interval(
                 );
             }
             let header = load_header(db, &derived, seg_start)?;
-            let seg_hash = tx_path_hash(&derived.proof.proof);
+            let seg_hash = tx_path_hash(
+                TxLeafBinding::from_header(map.ledger.get_id(), &header).tx_entry_hash(),
+                &derived.proof.proof,
+            );
             (derived, header, seg_hash, true)
         };
         if map.data_commitment(derived.data_root, header.data_size) != data_commitment {
@@ -1718,13 +1713,13 @@ fn split_stored_interval(
         }
         let tx_index = u32::try_from(derived.tx_index)
             .map_err(|_| eyre::eyre!("tx index at partition offset {} exceeds u32", seg_start.0))?;
+        let binding = TxLeafBinding::from_header(map.ledger.get_id(), &header);
         placements.push(PreparedPlacement {
             start: seg_start,
             end: seg_end,
             path_hash: seg_hash,
-            data_root: derived.data_root,
             data_commitment,
-            prefix_hash: header.prefix_hash,
+            binding,
             info: select_covering_info(&infos, seg_start)?,
             ledger_id: map.ledger.get_id(),
             block_height: derived.height,
@@ -1751,6 +1746,23 @@ fn load_header(
                 at.0
             )
         })
+}
+
+fn binding_for_derived(
+    map: &PlacementMap,
+    derived: &DerivedTxPath,
+    header: &DataTransactionHeader,
+) -> eyre::Result<TxLeafBinding> {
+    let binding = TxLeafBinding::from_header(map.ledger.get_id(), header);
+    eyre::ensure!(
+        binding.data_root == derived.data_root,
+        "derived tx path root does not match its transaction header"
+    );
+    eyre::ensure!(
+        binding.data_size == derived.data_size,
+        "derived tx path size does not match its transaction header"
+    );
+    Ok(binding)
 }
 
 fn derive_at(
@@ -1828,16 +1840,10 @@ fn tx_segments(
 fn write_rocks_placement(
     tx: &mut dyn SubmoduleWrite,
     item: &PreparedPlacement,
+    geometry: &Geometry,
 ) -> eyre::Result<()> {
     tx.note_placement_origin(item.ledger_id, item.block_height, item.tx_index)?;
-    tx.add_tx_leaf_binding(
-        item.path_hash,
-        &TxLeafBinding {
-            data_root: item.data_root,
-            prefix_hash: item.prefix_hash,
-            data_commitment: item.data_commitment,
-        },
-    )?;
+    tx.add_tx_leaf_binding(item.path_hash, &item.binding, geometry)?;
     tx.add_tx_path_hash_to_offset_range(item.start, item.end, Some(item.path_hash))?;
     if let Some(info) = &item.info {
         tx.add_data_root_info_at(item.start, item.data_commitment, info)?;
@@ -1850,9 +1856,8 @@ struct RebuiltPlacement {
     end: PartitionChunkOffset,
     path_hash: TxPathHash,
     proof: TxPath,
-    data_root: H256,
     data_commitment: DataCommitment,
-    prefix_hash: H256,
+    binding: TxLeafBinding,
     info: Option<DataRootInfo>,
 }
 
@@ -1939,25 +1944,21 @@ fn rebuild_from_placement(
     Ok(Some(RebuiltPlacement {
         start: placement.start,
         end: placement.end,
-        path_hash: tx_path_hash(&derived.proof.proof),
+        path_hash: tx_path_hash(derived.tx_entry_hash(), &derived.proof.proof),
         proof: derived.proof.proof,
-        data_root: derived.data_root,
         data_commitment: placement.data_commitment,
-        prefix_hash: header.prefix_hash,
+        binding: TxLeafBinding::from_header(map.ledger.get_id(), &header),
         info,
     }))
 }
 
-fn write_v2_placement(tx: &mut dyn SubmoduleWrite, item: &RebuiltPlacement) -> eyre::Result<()> {
+fn write_v2_placement(
+    tx: &mut dyn SubmoduleWrite,
+    item: &RebuiltPlacement,
+    geometry: &Geometry,
+) -> eyre::Result<()> {
     tx.add_full_tx_path(item.path_hash, item.proof.clone())?;
-    tx.add_tx_leaf_binding(
-        item.path_hash,
-        &TxLeafBinding {
-            data_root: item.data_root,
-            prefix_hash: item.prefix_hash,
-            data_commitment: item.data_commitment,
-        },
-    )?;
+    tx.add_tx_leaf_binding(item.path_hash, &item.binding, geometry)?;
     tx.add_tx_path_hash_to_offset_range(item.start, item.end, Some(item.path_hash))?;
     if let Some(info) = &item.info {
         tx.add_data_root_info(item.data_commitment, info)?;
@@ -2186,7 +2187,7 @@ fn compare_one_placement<S: SubmoduleStore>(
     report: &mut EngineEquivalenceReport,
 ) -> eyre::Result<()> {
     let interval = v2.view(|tx| tx.tx_interval_at(key))?;
-    let place = v3.view(|tx| tx.placement_at(key))?;
+    let place = v3.view(|tx| tx.placement_at(key, &map.data_tree_geometry))?;
     let Some(interval) = interval else {
         report.intervals_mismatches = report.intervals_mismatches.saturating_add(1);
         note(report, "interval", format!("offset {}", key.0));
@@ -2204,7 +2205,7 @@ fn compare_one_placement<S: SubmoduleStore>(
     let binding = v2.view(|tx| tx.get_tx_leaf_binding(interval.tx_path_hash))?;
     let info_key = binding
         .as_ref()
-        .map(|item| item.data_commitment)
+        .map(|item| item.data_commitment(&map.data_tree_geometry))
         .unwrap_or(place.data_commitment);
     let infos = v2
         .view(|tx| tx.get_data_root_infos_for_commitment(info_key))?
@@ -2256,7 +2257,7 @@ fn compare_one_placement<S: SubmoduleStore>(
         }
     };
     if let Some(stored) = &stored
-        && tx_path_hash(stored) != interval.tx_path_hash
+        && tx_path_hash(derived.tx_entry_hash(), stored) != interval.tx_path_hash
     {
         report.mismatch_tx_path_hash = report.mismatch_tx_path_hash.saturating_add(1);
         note(report, "tx_path_hash", format!("offset {}", key.0));
@@ -2283,9 +2284,9 @@ fn compare_one_placement<S: SubmoduleStore>(
     let tx_index = u32::try_from(derived.tx_index).ok();
     let same = place.data_root.0 == derived.data_root
         && place.data_commitment == map.data_commitment(derived.data_root, derived.data_size)
-        && binding
-            .as_ref()
-            .is_none_or(|item| item.data_commitment == place.data_commitment)
+        && binding.as_ref().is_none_or(|item| {
+            item.data_commitment(&map.data_tree_geometry) == place.data_commitment
+        })
         && place.end == segment_end
         && place.block_height == Some(derived.height)
         && place.tx_index == tx_index
@@ -2297,17 +2298,15 @@ fn compare_one_placement<S: SubmoduleStore>(
     report.data_roots_checked = report.data_roots_checked.saturating_add(1);
     if is_first && let Some(binding) = &binding {
         report.tx_leaf_bindings_checked = report.tx_leaf_bindings_checked.saturating_add(1);
-        if binding.data_root != derived.data_root
-            || binding.prefix_hash != header.prefix_hash
-            || binding.data_commitment != map.data_commitment(derived.data_root, derived.data_size)
-        {
+        let expected_binding = binding_for_derived(map, &derived, &header)?;
+        if *binding != expected_binding {
             report.tx_leaf_bindings_mismatches =
                 report.tx_leaf_bindings_mismatches.saturating_add(1);
             note(report, "tx_leaf_binding", format!("offset {}", key.0));
         }
     }
     if binding.is_some() {
-        match v2.view(|tx| tx.placement_at(key))? {
+        match v2.view(|tx| tx.placement_at(key, &map.data_tree_geometry))? {
             Some(v2_place)
                 if v2_place.tx_start_offset != place.tx_start_offset
                     || v2_place.data_size != place.data_size =>
@@ -2349,7 +2348,10 @@ fn note_missing_later_segments(
     report: &mut EngineEquivalenceReport,
 ) -> eyre::Result<()> {
     for (cut, _) in segments.iter().skip_while(|(start, _)| *start <= key) {
-        if v3.view(|tx| tx.placement_at(*cut))?.is_some() {
+        if v3
+            .view(|tx| tx.placement_at(*cut, &map.data_tree_geometry))?
+            .is_some()
+        {
             continue;
         }
         if derive_at(db, cache, map, *cut)?.is_none() {
@@ -3264,6 +3266,7 @@ struct V1Sink<'a> {
     written: &'a mut FrontierSkips,
     frontier: &'a mut FrontierSkips,
     out: &'a mut V1Out,
+    geometry: &'a Geometry,
 }
 
 /// One streaming read of the v1 hash table. Placements and their data paths
@@ -3310,6 +3313,7 @@ fn copy_mdbx_v1_into_rocks(
             written: &mut written,
             frontier: &mut frontier,
             out: &mut out,
+            geometry: &map.data_tree_geometry,
         };
         loop {
             let batch = read_v1_hash_batch(env, after, limits)?;
@@ -3500,7 +3504,7 @@ fn flush_v1_out(sink: &mut V1Sink<'_>) -> eyre::Result<()> {
     if let Some(dst) = sink.dst {
         dst.update(|tx| {
             for item in items {
-                write_rocks_placement(tx, &item.placement)?;
+                write_rocks_placement(tx, &item.placement, sink.geometry)?;
                 for (offset, path) in item.paths {
                     require_interval(tx, offset, "data path")?;
                     tx.add_full_data_path(offset, path)?;
@@ -3524,12 +3528,6 @@ fn prepare_v1_placement(
     let end = PartitionChunkOffset(run.end);
     let stored = read_v1_tx_path(env, run.tx_hash)?
         .ok_or_else(|| eyre::eyre!("partition offset {} has no stored tx path", start.0))?;
-    if tx_path_hash(&stored) != run.tx_hash {
-        eyre::bail!(
-            "tx path hash at partition offset {} does not match the stored path",
-            start.0
-        );
-    }
     let binding = read_v1_binding(env, run.tx_hash)?;
     split_stored_interval(
         db,
@@ -4332,14 +4330,13 @@ fn compare_v1_interval(
         note(report, "tx_path", format!("offset {}", start.0));
         return Ok(());
     };
-    if tx_path_hash(&stored) != run.tx_hash {
-        report.mismatch_tx_path_hash = report.mismatch_tx_path_hash.saturating_add(1);
-        note(report, "tx_path_hash", format!("offset {}", start.0));
-    }
     let Some(derived) = derive_at(db, cache, map, start)? else {
         report.skipped_frontier = report.skipped_frontier.saturating_add(1);
         frontier.push(start, end);
-        if v3.view(|tx| tx.placement_at(start))?.is_some() {
+        if v3
+            .view(|tx| tx.placement_at(start, &map.data_tree_geometry))?
+            .is_some()
+        {
             report.intervals_mismatches = report.intervals_mismatches.saturating_add(1);
             note(
                 report,
@@ -4370,6 +4367,11 @@ fn compare_v1_interval(
         return Ok(());
     }
     let binding = read_v1_binding(env, run.tx_hash)?;
+    let expected_binding = binding_for_derived(map, &derived, &header)?;
+    if tx_path_hash(expected_binding.tx_entry_hash(), &stored) != run.tx_hash {
+        report.mismatch_tx_path_hash = report.mismatch_tx_path_hash.saturating_add(1);
+        note(report, "tx_path_hash", format!("offset {}", start.0));
+    }
     let infos = v1_infos(env, v1_key(derived.data_root))?;
     let segments = tx_segments(start, end, &infos);
     let mut written_end = None;
@@ -4380,7 +4382,14 @@ fn compare_v1_interval(
         } else {
             match derive_at(db, cache, map, seg_start)? {
                 None => {
-                    note_v1_frontier_segment(v3, seg_start, end, frontier, report)?;
+                    note_v1_frontier_segment(
+                        v3,
+                        seg_start,
+                        end,
+                        &map.data_tree_geometry,
+                        frontier,
+                        report,
+                    )?;
                     break;
                 }
                 Some(next) if next.data_root != derived.data_root => {
@@ -4414,7 +4423,14 @@ fn compare_v1_interval(
         if seg_end != seg_start {
             match derive_at(db, cache, map, seg_end)? {
                 None => {
-                    note_v1_frontier_segment(v3, seg_start, end, frontier, report)?;
+                    note_v1_frontier_segment(
+                        v3,
+                        seg_start,
+                        end,
+                        &map.data_tree_geometry,
+                        frontier,
+                        report,
+                    )?;
                     break;
                 }
                 Some(at_end)
@@ -4437,7 +4453,7 @@ fn compare_v1_interval(
             report.intervals_checked = report.intervals_checked.saturating_add(1);
             report.tx_paths_checked = report.tx_paths_checked.saturating_add(1);
         }
-        let Some(place) = v3.view(|tx| tx.placement_at(seg_start))? else {
+        let Some(place) = v3.view(|tx| tx.placement_at(seg_start, &map.data_tree_geometry))? else {
             report.intervals_mismatches = report.intervals_mismatches.saturating_add(1);
             note(report, "interval", format!("offset {}", seg_start.0));
             stop_paths = true;
@@ -4460,15 +4476,13 @@ fn compare_v1_interval(
         }
         if index == 0 {
             report.tx_leaf_bindings_checked = report.tx_leaf_bindings_checked.saturating_add(1);
-            if let Some(binding) = &binding
-                && (binding.data_root != seg_derived.data_root
-                    || binding.prefix_hash != seg_header.prefix_hash
-                    || binding.data_commitment
-                        != map.data_commitment(seg_derived.data_root, seg_derived.data_size))
-            {
-                report.tx_leaf_bindings_mismatches =
-                    report.tx_leaf_bindings_mismatches.saturating_add(1);
-                note(report, "tx_leaf_binding", format!("offset {}", seg_start.0));
+            if let Some(binding) = &binding {
+                let expected_binding = binding_for_derived(map, &seg_derived, &seg_header)?;
+                if *binding != expected_binding {
+                    report.tx_leaf_bindings_mismatches =
+                        report.tx_leaf_bindings_mismatches.saturating_add(1);
+                    note(report, "tx_leaf_binding", format!("offset {}", seg_start.0));
+                }
             }
         }
         report.data_roots_checked = report.data_roots_checked.saturating_add(1);
@@ -4493,12 +4507,16 @@ fn note_v1_frontier_segment(
     v3: &RocksSubmoduleStore,
     seg_start: PartitionChunkOffset,
     interval_end: PartitionChunkOffset,
+    geometry: &Geometry,
     frontier: &mut FrontierSkips,
     report: &mut EngineEquivalenceReport,
 ) -> eyre::Result<()> {
     report.skipped_frontier = report.skipped_frontier.saturating_add(1);
     frontier.push(seg_start, interval_end);
-    if v3.view(|tx| tx.placement_at(seg_start))?.is_some() {
+    if v3
+        .view(|tx| tx.placement_at(seg_start, geometry))?
+        .is_some()
+    {
         report.intervals_mismatches = report.intervals_mismatches.saturating_add(1);
         note(
             report,
@@ -5303,7 +5321,7 @@ mod tests {
     use crate::db::IrysDatabaseExt as _;
     use crate::submodule::rocks::RocksSubmoduleStore;
     use crate::tables::ConsensusTables;
-    use crate::tx_path_derive::{derive_tx_path_at_offset, tx_path_hash};
+    use crate::tx_path_derive::{DerivedTxPath, derive_tx_path_at_offset, tx_path_hash};
     use crate::{
         IrysDatabaseArgs as _, insert_block_header, insert_block_index_items_for_block,
         insert_tx_header, open_or_create_db,
@@ -5342,7 +5360,6 @@ mod tests {
         let mut header = DataTransactionHeader::default();
         header.id = hid(n);
         header.data_root = DataRoot(hid(n.saturating_add(100)));
-        header.prefix_hash = hid(n.saturating_add(200));
         header.data_size = size;
         header
     }
@@ -5353,7 +5370,12 @@ mod tests {
         txs: &[DataTransactionHeader],
         total: u64,
     ) {
-        let (root, _) = DataTransactionLedger::merklize_tx_root(txs);
+        let (root, _) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Publish.get_id(),
+            txs,
+            Geometry::TESTING.chunk_size(),
+        )
+        .expect("fixture tree");
         let slot = block
             .data_ledgers
             .iter_mut()
@@ -5396,7 +5418,7 @@ mod tests {
                 insert_block_header(tx, block)?;
                 insert_block_index_items_for_block(tx, block)?;
             }
-            crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
             Ok(())
         })?;
         drop(db);
@@ -5417,8 +5439,14 @@ mod tests {
         proof_b: Vec<u8>,
         root_a: H256,
         root_b: H256,
-        prefix_a: H256,
-        prefix_b: H256,
+        binding_a: TxLeafBinding,
+        binding_b: TxLeafBinding,
+    }
+
+    fn binding_for(derived: &DerivedTxPath, header: &DataTransactionHeader) -> TxLeafBinding {
+        assert_eq!(derived.data_root, header.data_root.0);
+        assert_eq!(derived.data_size, header.data_size);
+        TxLeafBinding::from_header(DataLedger::Publish.get_id(), header)
     }
 
     fn derived_pair(consensus: &Path) -> eyre::Result<DerivedPair> {
@@ -5427,41 +5455,29 @@ mod tests {
         let b = derive_tx_path_at_offset(&db, DataLedger::Publish, 11, 32)?;
         let header_a = tx_at(1, 352);
         let header_b = tx_at(2, 32);
+        let binding_a = binding_for(&a, &header_a);
+        let binding_b = binding_for(&b, &header_b);
         Ok(DerivedPair {
             proof_a: a.proof.proof,
             proof_b: b.proof.proof,
             root_a: a.data_root,
             root_b: b.data_root,
-            prefix_a: header_a.prefix_hash,
-            prefix_b: header_b.prefix_hash,
+            binding_a,
+            binding_b,
         })
     }
 
     fn write_index(store: &impl SubmoduleStore, consensus: &Path) -> eyre::Result<()> {
         let pair = derived_pair(consensus)?;
-        let hash_a = tx_path_hash(&pair.proof_a);
-        let hash_b = tx_path_hash(&pair.proof_b);
+        let hash_a = tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a);
+        let hash_b = tx_path_hash(pair.binding_b.tx_entry_hash(), &pair.proof_b);
         let data_0 = indexed_data_leaf(1);
         let data_3 = indexed_data_leaf(3);
         store.update(|tx| {
             tx.add_full_tx_path(hash_a, pair.proof_a.clone())?;
             tx.add_full_tx_path(hash_b, pair.proof_b.clone())?;
-            tx.add_tx_leaf_binding(
-                hash_a,
-                &TxLeafBinding {
-                    data_root: pair.root_a,
-                    prefix_hash: pair.prefix_a,
-                    data_commitment: commitment(pair.root_a, 352),
-                },
-            )?;
-            tx.add_tx_leaf_binding(
-                hash_b,
-                &TxLeafBinding {
-                    data_root: pair.root_b,
-                    prefix_hash: pair.prefix_b,
-                    data_commitment: commitment(pair.root_b, 32),
-                },
-            )?;
+            tx.add_tx_leaf_binding(hash_a, &pair.binding_a, &Geometry::TESTING)?;
+            tx.add_tx_leaf_binding(hash_b, &pair.binding_b, &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset(0),
                 PartitionChunkOffset(2),
@@ -5569,7 +5585,7 @@ mod tests {
                 Some(indexed_data_leaf(3))
             );
             let place = tx
-                .placement_at(PartitionChunkOffset(0))?
+                .placement_at(PartitionChunkOffset(0), &Geometry::TESTING)?
                 .expect("placement 0");
             assert_eq!(place.data_root.0, pair.root_a);
             assert_eq!(place.tx_start_offset, RelativeChunkOffset(-8));
@@ -5577,7 +5593,7 @@ mod tests {
             assert_eq!(place.end, PartitionChunkOffset(2));
             assert_eq!(place.ledger, None);
             let tail = tx
-                .placement_at(PartitionChunkOffset(3))?
+                .placement_at(PartitionChunkOffset(3), &Geometry::TESTING)?
                 .expect("placement 3");
             assert_eq!(tail.data_root.0, pair.root_b);
             assert_eq!(tail.tx_start_offset, RelativeChunkOffset(3));
@@ -5597,9 +5613,12 @@ mod tests {
         let pair = derived_pair(consensus)?;
         store.view(|tx| {
             assert_eq!(tx.get_tx_path_by_offset(PartitionChunkOffset(0))?, None);
-            assert_eq!(tx.get_full_tx_path(tx_path_hash(&pair.proof_a))?, None);
+            assert_eq!(
+                tx.get_full_tx_path(tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a,))?,
+                None
+            );
             let place = tx
-                .placement_at(PartitionChunkOffset(1))?
+                .placement_at(PartitionChunkOffset(1), &Geometry::TESTING)?
                 .expect("placement covers 1");
             assert_eq!(place.start, PartitionChunkOffset(0));
             assert_eq!(place.end, PartitionChunkOffset(2));
@@ -5610,7 +5629,7 @@ mod tests {
             assert_eq!(place.block_height, Some(1));
             assert_eq!(place.tx_index, Some(0));
             let tail = tx
-                .placement_at(PartitionChunkOffset(3))?
+                .placement_at(PartitionChunkOffset(3), &Geometry::TESTING)?
                 .expect("placement 3");
             assert_eq!(tail.data_root.0, pair.root_b);
             assert_eq!(tail.block_height, Some(2));
@@ -6055,13 +6074,11 @@ mod tests {
         Ok(())
     }
 
-    /// A binding for the first tx's root under the commitment of another size.
+    /// A binding for the first transaction with another data size.
     fn binding_with_other_size(pair: &DerivedPair) -> TxLeafBinding {
-        TxLeafBinding {
-            data_root: pair.root_a,
-            prefix_hash: pair.prefix_a,
-            data_commitment: commitment(pair.root_a, 353),
-        }
+        let mut binding = pair.binding_a.clone();
+        binding.data_size = 353;
+        binding
     }
 
     #[test]
@@ -6077,12 +6094,16 @@ mod tests {
         {
             let store = MdbxSubmoduleStore::open(&mdbx, testing_args()?)?;
             store.update(|tx| {
-                tx.add_tx_leaf_binding(tx_path_hash(&pair.proof_a), &binding_with_other_size(&pair))
+                tx.add_tx_leaf_binding(
+                    tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a),
+                    &binding_with_other_size(&pair),
+                    &Geometry::TESTING,
+                )
             })?;
         }
         let err = convert_mdbx_to_rocks(&mdbx, &rocks, &options).unwrap_err();
         let message = format!("{err:#}");
-        assert!(message.contains("data commitment"), "{message}");
+        assert!(message.contains("tx leaf binding"), "{message}");
         assert!(!rocks.join("SCHEMA").exists());
         Ok(())
     }
@@ -6103,7 +6124,7 @@ mod tests {
         // The live span is cleared first. A different commitment cannot
         // overwrite it.
         {
-            let hash = tx_path_hash(&pair.proof_a);
+            let hash = tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a);
             let opened = RocksSubmoduleStore::open(&rocks)?;
             opened.update(|tx| {
                 tx.add_tx_path_hash_to_offset_range(
@@ -6111,7 +6132,7 @@ mod tests {
                     PartitionChunkOffset(2),
                     None,
                 )?;
-                tx.add_tx_leaf_binding(hash, &other_size)?;
+                tx.add_tx_leaf_binding(hash, &other_size, &Geometry::TESTING)?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset(0),
                     PartitionChunkOffset(2),
@@ -6148,7 +6169,7 @@ mod tests {
 
         let pair = derived_pair(consensus)?;
         let data_hash = H256::from(hash_sha256(data));
-        let path_hash = tx_path_hash(&pair.proof_a);
+        let path_hash = tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a);
         let db = open_or_create_db(mdbx, master::MasterV1Tables::ALL, testing_args()?)?;
         let tx = db.tx_mut()?;
         tx.put::<master::ChunkPathHashesByOffset>(
@@ -6159,14 +6180,7 @@ mod tests {
             },
         )?;
         if bound {
-            tx.put::<master::TxLeafBindingByTxPathHash>(
-                path_hash,
-                TxLeafBinding {
-                    data_root: pair.root_a,
-                    prefix_hash: pair.prefix_a,
-                    data_commitment: commitment(pair.root_a, 352),
-                },
-            )?;
+            tx.put::<master::TxLeafBindingByTxPathHash>(path_hash, pair.binding_a)?;
         }
         tx.put::<master::ChunkDataPathByPathHash>(data_hash, data.to_vec())?;
         tx.put::<master::TxPathByTxPathHash>(path_hash, pair.proof_a.clone())?;
@@ -6236,7 +6250,7 @@ mod tests {
                 Some(data)
             );
             let place = tx
-                .placement_at(PartitionChunkOffset(0))?
+                .placement_at(PartitionChunkOffset(0), &Geometry::TESTING)?
                 .expect("placement");
             assert_eq!(place.data_root.0, pair.root_a);
             assert_eq!(place.block_height, Some(1));
@@ -7481,7 +7495,10 @@ mod tests {
             let opened = RocksSubmoduleStore::open(&rocks)?;
             assert!(opened.reset_in_progress()?);
             opened.view(|tx| {
-                assert!(tx.placement_at(PartitionChunkOffset(0))?.is_none());
+                assert!(
+                    tx.placement_at(PartitionChunkOffset(0), &Geometry::TESTING)?
+                        .is_none()
+                );
                 assert!(
                     tx.get_data_path_by_offset(PartitionChunkOffset(0))?
                         .is_none()
@@ -7737,9 +7754,11 @@ mod tests {
     fn add_orphan_and_frontier(mdbx: &Path) -> eyre::Result<()> {
         let store = MdbxSubmoduleStore::open(mdbx, testing_args()?)?;
         let hash = hid(77);
+        let binding = TxLeafBinding::from_header(DataLedger::Publish.get_id(), &tx_at(77, 32));
         store.update(|tx| {
             tx.add_full_data_path(PartitionChunkOffset(7), b"orphan-path".to_vec())?;
             tx.add_full_tx_path(hash, b"frontier-path".to_vec())?;
+            tx.add_tx_leaf_binding(hash, &binding, &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset(20),
                 PartitionChunkOffset(20),
@@ -7792,7 +7811,10 @@ mod tests {
                     tx.get_data_path_by_offset(PartitionChunkOffset(7))?
                         .is_none()
                 );
-                assert!(tx.placement_at(PartitionChunkOffset(20))?.is_none());
+                assert!(
+                    tx.placement_at(PartitionChunkOffset(20), &Geometry::TESTING)?
+                        .is_none()
+                );
                 Ok(())
             })?;
         }
@@ -7877,11 +7899,8 @@ mod tests {
         let mut left = tx_at(1, 32);
         let mut right = tx_at(2, 32);
         let data_root = hid(50);
-        let prefix = hid(60);
         left.data_root = DataRoot(data_root);
         right.data_root = DataRoot(data_root);
-        left.prefix_hash = prefix;
-        right.prefix_hash = prefix;
         let blocks = [
             block_with(0, &[], 0),
             block_with(1, &[left.clone(), right.clone()], 2),
@@ -7894,7 +7913,7 @@ mod tests {
                 insert_block_header(tx, block)?;
                 insert_block_index_items_for_block(tx, block)?;
             }
-            crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
             Ok(())
         })?;
         drop(db);
@@ -7904,21 +7923,15 @@ mod tests {
         let second = derive_tx_path_at_offset(&opened, DataLedger::Publish, 1, 32)?;
         assert_ne!(first.tx_index, second.tx_index);
         assert_eq!(first.data_root, data_root);
-        let stored_hash = tx_path_hash(&first.proof.proof);
+        let first_binding = binding_for(&first, &left);
+        let stored_hash = tx_path_hash(first_binding.tx_entry_hash(), &first.proof.proof);
         drop(opened);
 
         let mdbx = root.path().join("db");
         let store = MdbxSubmoduleStore::open(&mdbx, testing_args()?)?;
         store.update(|tx| {
             tx.add_full_tx_path(stored_hash, first.proof.proof.clone())?;
-            tx.add_tx_leaf_binding(
-                stored_hash,
-                &TxLeafBinding {
-                    data_root,
-                    prefix_hash: prefix,
-                    data_commitment: commitment(data_root, 32),
-                },
-            )?;
+            tx.add_tx_leaf_binding(stored_hash, &first_binding, &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset(0),
                 PartitionChunkOffset(1),
@@ -7958,7 +7971,7 @@ mod tests {
         let opened = RocksSubmoduleStore::open(&rocks)?;
         opened.view(|tx| {
             let head = tx
-                .placement_at(PartitionChunkOffset(0))?
+                .placement_at(PartitionChunkOffset(0), &Geometry::TESTING)?
                 .expect("first placement");
             assert_eq!(head.start, PartitionChunkOffset(0));
             assert_eq!(head.end, PartitionChunkOffset(0));
@@ -7967,7 +7980,7 @@ mod tests {
             assert_eq!(head.data_size, 32);
             assert_eq!(head.tx_start_offset, RelativeChunkOffset(0));
             let tail = tx
-                .placement_at(PartitionChunkOffset(1))?
+                .placement_at(PartitionChunkOffset(1), &Geometry::TESTING)?
                 .expect("second placement");
             assert_eq!(tail.start, PartitionChunkOffset(1));
             assert_eq!(tail.end, PartitionChunkOffset(1));
@@ -7993,19 +8006,12 @@ mod tests {
         let consensus = root.path().join("consensus");
         write_chain(&consensus)?;
         let pair = derived_pair(&consensus)?;
-        let hash_b = tx_path_hash(&pair.proof_b);
+        let hash_b = tx_path_hash(pair.binding_b.tx_entry_hash(), &pair.proof_b);
         let mdbx = root.path().join("db");
         let store = MdbxSubmoduleStore::open(&mdbx, testing_args()?)?;
         store.update(|tx| {
             tx.add_full_tx_path(hash_b, pair.proof_b.clone())?;
-            tx.add_tx_leaf_binding(
-                hash_b,
-                &TxLeafBinding {
-                    data_root: pair.root_b,
-                    prefix_hash: pair.prefix_b,
-                    data_commitment: commitment(pair.root_b, 32),
-                },
-            )?;
+            tx.add_tx_leaf_binding(hash_b, &pair.binding_b, &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset(3),
                 PartitionChunkOffset(4),
@@ -8060,7 +8066,7 @@ mod tests {
                 insert_block_header(tx, block)?;
                 insert_block_index_items_for_block(tx, block)?;
             }
-            crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
             Ok(())
         })?;
         drop(db);
@@ -8100,8 +8106,8 @@ mod tests {
                     offset,
                     32,
                 )?;
+                let path_hash = tx_path_hash(derived.tx_entry_hash(), &derived.proof.proof);
                 let proof = derived.proof.proof;
-                let path_hash = tx_path_hash(&proof);
                 let data = v1_path_of(offset, path_len);
                 let data_hash = H256::from(hash_sha256(&data));
                 let key = PartitionChunkOffset(offset as u32);
@@ -8172,8 +8178,8 @@ mod tests {
                     offset,
                     32,
                 )?;
+                let path_hash = tx_path_hash(derived.tx_entry_hash(), &derived.proof.proof);
                 let proof = derived.proof.proof;
-                let path_hash = tx_path_hash(&proof);
                 let key = PartitionChunkOffset(offset as u32);
                 let data_path_hash = if holes.contains(&offset) {
                     None
@@ -8255,8 +8261,14 @@ mod tests {
                 tx.get_data_path_by_offset(PartitionChunkOffset(4))?,
                 Some(v1_path_bytes(4))
             );
-            assert!(tx.placement_at(PartitionChunkOffset(0))?.is_some());
-            assert!(tx.placement_at(PartitionChunkOffset(4))?.is_some());
+            assert!(
+                tx.placement_at(PartitionChunkOffset(0), &Geometry::TESTING)?
+                    .is_some()
+            );
+            assert!(
+                tx.placement_at(PartitionChunkOffset(4), &Geometry::TESTING)?
+                    .is_some()
+            );
             Ok(())
         })?;
         Ok(())
@@ -8777,8 +8789,8 @@ mod tests {
                     offset,
                     32,
                 )?;
+                let path_hash = tx_path_hash(derived.tx_entry_hash(), &derived.proof.proof);
                 let proof = derived.proof.proof;
-                let path_hash = tx_path_hash(&proof);
                 let mut data = vec![0xab; data_len.max(8)];
                 data[..8].copy_from_slice(&offset.to_be_bytes());
                 let data_hash = H256::from(hash_sha256(&data));
@@ -8849,7 +8861,7 @@ mod tests {
         let opened = RocksSubmoduleStore::open(&rocks)?;
         opened.view(|tx| {
             let place = tx
-                .placement_at(PartitionChunkOffset(2))?
+                .placement_at(PartitionChunkOffset(2), &Geometry::TESTING)?
                 .expect("third placement");
             assert_eq!(place.tx_index, Some(2));
             assert_eq!(place.end, PartitionChunkOffset(2));
@@ -8886,7 +8898,9 @@ mod tests {
         let opened = RocksSubmoduleStore::open(&rocks)?;
         assert!(
             opened
-                .view(|tx| tx.placement_at(PartitionChunkOffset((N - 1) as u32)))?
+                .view(
+                    |tx| tx.placement_at(PartitionChunkOffset((N - 1) as u32), &Geometry::TESTING)
+                )?
                 .is_some()
         );
         drop(opened);
@@ -9045,22 +9059,21 @@ mod tests {
             let store = RocksSubmoduleStore::open(dir)?;
             let path_hash = H256::repeat_byte(4);
             let data_root = H256::repeat_byte(5);
+            let binding = TxLeafBinding {
+                data_root,
+                data_size: 64,
+                ..Default::default()
+            };
+            let data_commitment = binding.data_commitment(&Geometry::TESTING);
             store.update(|tx| {
-                tx.add_tx_leaf_binding(
-                    path_hash,
-                    &TxLeafBinding {
-                        data_root,
-                        prefix_hash: H256::repeat_byte(1),
-                        data_commitment: DataCommitment(data_root),
-                    },
-                )?;
+                tx.add_tx_leaf_binding(path_hash, &binding, &Geometry::TESTING)?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset::from(0),
                     PartitionChunkOffset::from(3),
                     Some(path_hash),
                 )?;
                 tx.add_data_root_info(
-                    DataCommitment(data_root),
+                    data_commitment,
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(1),
                         data_size: 64,
@@ -9070,7 +9083,7 @@ mod tests {
                 tx.add_pending_body_migration(
                     PartitionChunkOffset::from(0),
                     &PendingBodyMigration {
-                        data_commitment: DataCommitment(data_root),
+                        data_commitment,
                         data_root: DataRoot(data_root),
                         data_size: 64,
                         start_offset: RelativeChunkOffset(1),

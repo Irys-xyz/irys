@@ -1871,6 +1871,7 @@ async fn in_flight_storage_write_accepts_the_second_push_once() -> eyre::Result<
         &tx_path,
         LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
         0,
+        DataLedger::Submit,
     )?;
     modules
         .write()

@@ -631,6 +631,25 @@ impl ChunkProvider {
         })
     }
 
+    /// Unpacked chunk of the data with `data_commitment` at a tx-relative offset.
+    ///
+    /// This uses the same storage-module and cache lookup as
+    /// [`Self::get_chunk_by_commitment`]. A packed storage-module hit is
+    /// unpacked before it is returned.
+    pub fn get_unpacked_chunk_by_commitment(
+        &self,
+        ledger: DataLedger,
+        data_commitment: DataCommitment,
+        data_tx_offset: TxChunkOffset,
+    ) -> eyre::Result<Option<UnpackedChunk>> {
+        self.get_chunk_by_commitment(ledger, data_commitment, data_tx_offset)?
+            .map(|chunk| match chunk {
+                ChunkFormat::Unpacked(chunk) => Ok(chunk),
+                ChunkFormat::Packed(chunk) => unpack_packed(&self.config, &chunk),
+            })
+            .transpose()
+    }
+
     fn commitment_in_caller(
         &self,
         ledger: DataLedger,
@@ -1096,13 +1115,23 @@ mod tests {
             .collect();
 
         let index_header = |header: &DataTransactionHeader, ledger_start: u64, chunks: u64| {
-            let (_tx_root, proofs) =
-                DataTransactionLedger::merklize_tx_root(std::slice::from_ref(header));
+            let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                header.ledger_id,
+                std::slice::from_ref(header),
+                config.consensus.chunk_size,
+            )
+            .expect("positive test tx size");
             let range = LedgerChunkRange(ledger_chunk_offset_ii!(
                 ledger_start,
                 ledger_start + chunks - 1
             ));
-            storage_module.index_transaction_data(header, &proofs[0].proof, range, 0)
+            storage_module.index_transaction_data(
+                header,
+                &proofs[0].proof,
+                range,
+                0,
+                DataLedger::Publish,
+            )
         };
         index_header(&long_tx.header, 10, 3)?;
         index_header(&short_header, 20, 2)?;
@@ -1390,14 +1419,24 @@ mod tests {
         tx: &irys_types::DataTransaction,
         ledger_start: u64,
     ) -> eyre::Result<()> {
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            storage_module.config.consensus.chunk_size,
+        )
+        .expect("positive test tx size");
         let chunk_count = tx.data_chunks().unwrap().len() as u64;
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(
             ledger_start,
             ledger_start + chunk_count - 1
         ));
-        storage_module.index_transaction_data(&tx.header, &proofs[0].proof, range, 0)
+        storage_module.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            range,
+            0,
+            DataLedger::Publish,
+        )
     }
 
     fn unpacked_chunks_for(tx: &irys_types::DataTransaction) -> eyre::Result<Vec<UnpackedChunk>> {
@@ -1502,13 +1541,23 @@ mod tests {
     }
 
     fn index_one(sm: &StorageModule, tx: &DataTransaction, ledger_offset: u64) {
-        let (_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name the module ledger, not the header default.
+        let ledger =
+            DataLedger::try_from(sm.partition_assignment().unwrap().ledger_id.unwrap()).unwrap();
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(ledger);
+        let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            sm.config.consensus.chunk_size,
+        )
+        .expect("positive test tx size");
         sm.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
             0,
+            ledger,
         )
         .unwrap();
     }
@@ -2438,6 +2487,7 @@ mod tests {
         let db = create_test_db(&tmp.path().join("db"));
         cache_one(&db, &config, &tx_a, &bytes_a);
         cache_one(&db, &config, &tx_b, &bytes_b);
+        let chunk_size = config.consensus.chunk_size;
         let provider = make_provider(config, vec![Arc::clone(&sm)], db);
         let reading = Arc::clone(&sm);
         let span = std::thread::scope(|scope| -> eyre::Result<_> {
@@ -2472,13 +2522,17 @@ mod tests {
             // offset 0 of that slot is ledger offset 4.
             reading.reset()?;
             reading.set_memory_assignment(Some(moved));
-            let (_root, proofs) =
-                DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_b.header));
+            let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                DataLedger::Publish.get_id(),
+                std::slice::from_ref(&tx_b.header),
+                chunk_size,
+            )?;
             reading.index_transaction_data(
                 &tx_b.header,
                 &proofs[0].proof,
                 LedgerChunkRange(ledger_chunk_offset_ii!(4, 4)),
                 0,
+                DataLedger::Publish,
             )?;
             reading.release_sync_pause();
             done_rx

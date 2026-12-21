@@ -2,7 +2,7 @@
 //!
 //! A verifier computes `rightmost_chunk(n')` and `rightmost_segment(n')` from
 //! the size `n'` it checks. A proof at those indexes that opens
-//! `node(data_root, size_witness(G, n'))` fixes `n'`: for the honest root
+//! The data commitment re-derived for `n'` fixes `n'`: for the honest root
 //! of `n` bytes, only `n' = n` passes.
 //!
 //! The candidates for each claimed `n' ≠ n` are every honest chunk proof and
@@ -21,13 +21,13 @@
 use rstest::rstest;
 
 use super::{empty_at_height, pattern};
+use super::{verify_chunk, verify_segment};
 use crate::DataTree;
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
 use crate::hash::{data_commitment, size_witness};
 use crate::shape::climb;
 use crate::types::{DataCommitment, HASH_SIZE, NodeHash};
-use crate::verify::{verify_chunk, verify_segment};
 
 /// spec §10: every `data_size` from 1 through this size in test geometry.
 const TESTING_LAST_DATA_SIZE: u64 = 199;
@@ -200,7 +200,7 @@ impl<'a> Claim<'a> {
             chunk_count: geometry.chunk_count(data_size).unwrap(),
             chunk_index,
             segment_index,
-            // `node(data_root(n), size_witness(G, n'))` (spec §9).
+            // the data commitment re-derived from `data_root(n)` and `n'` (spec §9).
             commitment: data_commitment(geometry, &tree.data_root(), data_size),
         }
     }
@@ -362,9 +362,9 @@ fn rightmost_proofs(geometry: &Geometry, data_size: u64) -> RightmostProofs {
         .segment_proof(chunk_index, segment_index, &chunk)
         .unwrap();
     RightmostProofs {
-        chunk_proof: tree.chunk_proof(chunk_index).unwrap(),
+        chunk_proof: tree.chunk_proof(chunk_index).unwrap().into_bytes(),
         segment,
-        segment_proof,
+        segment_proof: segment_proof.into_bytes(),
         chunk,
     }
 }
@@ -375,7 +375,7 @@ fn honest_chunk_proofs(geometry: &Geometry, data: &[u8], tree: &DataTree) -> Vec
             chunk_index,
             segment_index: 0,
             bytes: chunk_bytes(geometry, data, chunk_index),
-            siblings: without_witness(tree.chunk_proof(chunk_index).unwrap()),
+            siblings: without_witness(tree.chunk_proof(chunk_index).unwrap().into_bytes()),
         })
         .collect()
 }
@@ -392,7 +392,7 @@ fn honest_segment_proofs(geometry: &Geometry, data: &[u8], tree: &DataTree) -> V
                 chunk_index,
                 segment_index,
                 bytes: segment_bytes(geometry, &chunk, segment_index),
-                siblings: without_witness(proof),
+                siblings: without_witness(proof.into_bytes()),
             });
         }
     }

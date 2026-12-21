@@ -301,19 +301,12 @@ pub struct DataTransactionHeaderV1 {
     #[serde(with = "string_u64")]
     pub data_size: u64,
 
-    /// How many leading data bytes the signer claims `prefix_hash` covers.
-    /// Signed. The node rejects `prefix_size > data_size`. It does not check the
-    /// hash against the bytes. This field is not a `tx_root` input: changing only
-    /// `prefix_size` leaves that root unchanged.
+    /// Size of the prefix (tags/schema section) in bytes.
+    ///
+    /// The prefix is `data[0..prefix_size]`. The data tree commits to these
+    /// bytes. The ledger `tx_root` commits to this size.
     #[serde(with = "string_u64")]
     pub prefix_size: u64,
-
-    /// Signer-asserted SHA-256 of the first `prefix_size` data bytes. Signed, and
-    /// folded into the ledger `tx_root` with `data_root`. The node does not check
-    /// the digest against the data. The transaction builder leaves the zero hash
-    /// when it sets no prefix. Rebuilding `tx_root` needs each pair and each
-    /// `data_size`.
-    pub prefix_hash: H256,
 
     /// Funds the storage of the transaction data during the storage term (protocol-enforced cost)
     pub term_fee: BoundedFee,
@@ -339,6 +332,9 @@ pub struct DataTransactionHeaderV1 {
     /// at the configured Publish replica count, with the annual `decay_rate`, plus
     /// the ingress-proof reward pool. Absent on a term-only ledger. A present fee
     /// there is rejected.
+    ///
+    /// A trailing `None` is omitted from the signing RLP. `Some(0)` appends
+    /// `0x80` and changes the list length and the signing bytes.
     #[serde(default)]
     pub perm_fee: Option<BoundedFee>,
 }
@@ -363,6 +359,9 @@ impl DataTransactionHeaderV1 {
     ///
     /// Callers that do not have [`Signable`] in scope still reach this method
     /// through [`Deref`]. It must not return the unversioned inner list.
+    ///
+    /// A trailing `None` `perm_fee` is omitted from the preimage. `Some(0)` is
+    /// encoded and is not the same preimage.
     pub fn encode_for_signing(&self, out: &mut dyn alloy_rlp::BufMut) {
         let mut inner = Vec::new();
         self.encode(&mut inner);
@@ -410,7 +409,7 @@ impl DataTransaction {
                 Ok(UnpackedChunk {
                     data_root: self.header.data_root,
                     data_size: self.header.data_size,
-                    data_path: Base64(tree.chunk_proof(chunk_index.0)?),
+                    data_path: Base64(tree.chunk_proof(chunk_index.0)?.into_bytes()),
                     bytes: Base64(bytes.to_vec()),
                     tx_offset: chunk_index,
                 })
@@ -420,7 +419,9 @@ impl DataTransaction {
 
     /// The data path of chunk `chunk_index`.
     pub fn chunk_proof(&self, chunk_index: TxChunkOffset) -> eyre::Result<Base64> {
-        Ok(Base64(self.tree()?.chunk_proof(chunk_index.0)?))
+        Ok(Base64(
+            self.tree()?.chunk_proof(chunk_index.0)?.into_bytes(),
+        ))
     }
 
     fn tree(&self) -> eyre::Result<&DataTree> {
@@ -439,7 +440,6 @@ impl DataTransactionHeaderV1 {
             data_root: DataRoot(H256::zero()),
             data_size: 0,
             prefix_size: 0,
-            prefix_hash: H256::zero(),
             term_fee: BoundedFee::zero(),
             perm_fee: None,
             ledger_id: DataLedger::Publish.into(),
@@ -483,7 +483,8 @@ impl DataTransactionHeaderV1 {
 
 pub type TxPath = Vec<u8>;
 
-/// sha256(tx_path)
+/// Key of a stored tx path: `sha256(tx_entry_hash ‖ tx_path)`. The path bytes
+/// alone do not identify a tx.
 pub type TxPathHash = H256;
 
 // Trait to abstract common behavior
@@ -963,7 +964,6 @@ mod tests {
             data_root: DataRoot(H256::from([3_u8; 32])),
             data_size: 1024,
             prefix_size: 0,
-            prefix_hash: H256::zero(),
             term_fee: BoundedFee::from(100_u64),
             perm_fee: Some(BoundedFee::from(200_u64)),
             ledger_id: DataLedger::Submit.into(),
@@ -1026,6 +1026,38 @@ mod tests {
 
         // Assert: verify the nested structure
         assert_eq!(nested_outer, dec);
+    }
+
+    #[test]
+    fn trailing_perm_fee_none_and_zero_are_different_signing_preimages() {
+        let none = DataTransactionHeaderV1::default();
+        let mut zero = none.clone();
+        zero.perm_fee = Some(BoundedFee::from(0_u64));
+
+        let mut none_bytes = Vec::new();
+        none.encode(&mut none_bytes);
+        let mut zero_bytes = Vec::new();
+        zero.encode(&mut zero_bytes);
+
+        assert_ne!(none_bytes, zero_bytes);
+        assert!(
+            zero_bytes.ends_with(&[0x80]),
+            "Some(0) appends the empty RLP string, got {zero_bytes:?}"
+        );
+        assert_eq!(zero_bytes.len(), none_bytes.len() + 1);
+        assert_eq!(
+            DataTransactionHeaderV1::decode(&mut zero_bytes.as_slice())
+                .unwrap()
+                .perm_fee,
+            None,
+            "the trailing-option decoder reads an explicit zero as None"
+        );
+        assert_eq!(
+            DataTransactionHeaderV1::decode(&mut none_bytes.as_slice())
+                .unwrap()
+                .perm_fee,
+            None
+        );
     }
 
     #[test]
@@ -1374,7 +1406,6 @@ mod tests {
                 data_root: DataRoot(H256::from([3_u8; 32])),
                 data_size: 1024,
                 prefix_size: 0,
-                prefix_hash: H256::zero(),
                 term_fee: BoundedFee::from(100_u64),
                 perm_fee: Some(BoundedFee::from(200_u64)),
                 ledger_id: DataLedger::Submit.into(),

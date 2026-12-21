@@ -158,6 +158,7 @@ pub struct IrysNodeCtx {
     pub http_chunk_waiters: Arc<Semaphore>,
     pub tx_ingress_admission: Arc<Semaphore>,
     pub persisted_query_admission: Arc<Semaphore>,
+    pub receipt_query_admission: Arc<Semaphore>,
     /// Atomic timestamps tracking the last canonical advance / last reorg
     /// observed by [`BlockTreeService`]; same `Arc` is shared with the
     /// service worker and with [`ApiState`] so `/v1/tip` does not have to
@@ -188,6 +189,7 @@ impl IrysNodeCtx {
             http_chunk_waiters: Arc::clone(&self.http_chunk_waiters),
             tx_ingress_admission: Arc::clone(&self.tx_ingress_admission),
             persisted_query_admission: Arc::clone(&self.persisted_query_admission),
+            receipt_query_admission: Arc::clone(&self.receipt_query_admission),
             started_at: self.started_at,
             mining_address: self.config.node_config.miner_address(),
             block_tree_lifecycle: self.block_tree_lifecycle.clone(),
@@ -575,8 +577,9 @@ impl IrysNode {
         http_listener: TcpListener,
         gossip_listener: TcpListener,
     ) -> eyre::Result<Self> {
-        let peer_id = get_or_create_peer_id(&node_config)?;
+        // Refuse an unbootable store before writing a peer key.
         let irys_db = init_irys_db(&node_config)?;
+        let peer_id = get_or_create_peer_id(&node_config)?;
         let config = Config::new(node_config, peer_id);
         config.validate()?;
 
@@ -761,9 +764,9 @@ impl IrysNode {
         .expect("Must be able to read genesis commitment tx from trusted peer");
 
         // Validate the fetched genesis block
-        if !genesis_block.is_signature_valid() {
+        if !genesis_block.is_signature_and_poa_chunk_valid() {
             panic!(
-                "FATAL: Invalid genesis block signature from trusted peer. Block hash: {} miner: {}",
+                "FATAL: Invalid genesis block signature or PoA chunk from trusted peer. Block hash: {} miner: {}",
                 genesis_block.block_hash, genesis_block.miner_address
             );
         }
@@ -2423,6 +2426,9 @@ impl IrysNode {
             persisted_query_admission: Arc::new(Semaphore::new(
                 irys_api_server::routes::storage::MAX_IN_FLIGHT_PERSISTED_QUERIES,
             )),
+            receipt_query_admission: Arc::new(Semaphore::new(
+                irys_api_server::routes::tx::MAX_IN_FLIGHT_RECEIPT_QUERIES,
+            )),
             block_tree_lifecycle: block_tree_lifecycle.clone(),
             backfill_complete,
         };
@@ -2511,6 +2517,7 @@ impl IrysNode {
                 http_chunk_waiters: Arc::clone(&irys_node_ctx.http_chunk_waiters),
                 tx_ingress_admission: Arc::clone(&irys_node_ctx.tx_ingress_admission),
                 persisted_query_admission: Arc::clone(&irys_node_ctx.persisted_query_admission),
+                receipt_query_admission: Arc::clone(&irys_node_ctx.receipt_query_admission),
                 started_at: irys_node_ctx.started_at,
                 mining_address: irys_node_ctx.config.node_config.miner_address(),
                 block_tree_lifecycle: irys_node_ctx.block_tree_lifecycle.clone(),
@@ -3274,6 +3281,170 @@ pub async fn stake_and_pledge(
 mod tests {
     use super::*;
     use tokio::runtime::Handle;
+
+    fn v6_config_with_a_data_transaction()
+    -> (NodeConfig, irys_testing_utils::utils::tempfile::TempDir) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::tables::ConsensusTables;
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
+
+        let dir = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.path().to_path_buf();
+        let db = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        db.update_eyre(|tx| {
+            set_database_schema_version(tx, DatabaseVersion::V6)?;
+            insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+            Ok(())
+        })
+        .expect("seed V6 data transaction");
+        drop(db);
+        (config, dir)
+    }
+
+    #[test]
+    fn refusing_a_populated_v6_store_does_not_write_a_peer_key() {
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let key_path = config.peer_info_dir().join("peer_key.bin");
+        assert!(!key_path.exists());
+        let http = std::net::TcpListener::bind("127.0.0.1:0").expect("http listener");
+        let gossip = std::net::TcpListener::bind("127.0.0.1:0").expect("gossip listener");
+        let err = match IrysNode::new_with_listeners(config, http, gossip) {
+            Ok(_) => panic!("populated V6 must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+        assert!(
+            !key_path.exists(),
+            "a refused startup must not write peer_key.bin"
+        );
+    }
+
+    #[test]
+    fn populated_v6_without_a_cache_dir_is_refused_before_the_cache_is_created() {
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!cache_dir.exists());
+        let err = super::init_irys_db(&config).expect_err("populated V6 must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+        assert!(
+            !cache_dir.exists(),
+            "refusing a populated V6 store must not create the cache dir"
+        );
+    }
+
+    #[test]
+    fn newer_cache_stamp_still_reports_populated_v6_data_transactions() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::metadata::MetadataKey;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheMetadata, CacheTables};
+        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
+        use irys_types::DatabaseVersion;
+
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                tx.put::<CacheMetadata>(
+                    MetadataKey::DBSchemaVersion,
+                    (u32::from(DatabaseVersion::CURRENT) + 1)
+                        .to_le_bytes()
+                        .to_vec(),
+                )?;
+                Ok(())
+            })
+            .expect("stamp a newer cache");
+        drop(cache);
+
+        let err = super::init_irys_db(&config).expect_err("populated V6 must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+    }
+
+    #[test]
+    fn v5_with_a_legacy_proof_after_a_clean_block_does_not_create_the_cache_dir() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_block_header, open_or_create_db,
+            set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
+
+        let dir = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.path().to_path_buf();
+        let db = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.block_hash = H256::zero();
+        db.update_eyre(|tx| {
+            insert_block_header(tx, &block)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(H256::repeat_byte(0x22)),
+                RawValue::from_vec(
+                    include_bytes!("../../database/fixtures/v5_publish_v1_proof_header.bin")
+                        .to_vec(),
+                ),
+            )?;
+            set_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })
+        .expect("seed V5 header with a later legacy proof");
+        drop(db);
+
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!cache_dir.exists());
+        let err = super::init_irys_db(&config)
+            .expect_err("a V5 store with a legacy proof must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+        );
+        assert!(
+            !cache_dir.exists(),
+            "refusing a V5 store with a legacy proof must not create the cache dir"
+        );
+    }
 
     mod vdf_free_run {
         use super::*;

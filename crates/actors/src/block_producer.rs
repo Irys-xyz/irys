@@ -42,8 +42,8 @@ use irys_types::{
     DataTransactionHeader, DataTransactionLedger, H256, H256List, IrysAddress, IrysBlockHeader,
     IrysTokenPrice, PoaData, SealedBlock as IrysSealedBlock, SendTraced as _, Signature,
     SystemTransactionLedger, TokioServiceHandle, Traced, U256, UnixTimestamp, UnixTimestampMs,
-    VDFLimiterInfo, block_production::SolutionContext, compute_solution_hash,
-    storage_pricing::Amount, u256_from_le_bytes as hash_to_number,
+    VDFLimiterInfo, block_production::SolutionContext, checked_ledger_total_chunks,
+    compute_solution_hash, storage_pricing::Amount, u256_from_le_bytes as hash_to_number,
 };
 use irys_vdf::state::VdfStateReadonly;
 use ledger_expiry::LedgerExpiryBalanceDelta;
@@ -303,7 +303,8 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         // solution or our own key, and checked against the same inputs. The
         // tx checks compare the header with the body, which the producer
         // builds from the same tx lists.
-        PreValidationError::BlockSignatureInvalid
+        PreValidationError::BlockHeaderVersionMismatch { .. }
+        | PreValidationError::BlockSignatureInvalid
         | PreValidationError::CumulativeDifficultyMismatch { .. }
         | PreValidationError::DataLedgersNotEmptyWhilePendingResize { .. }
         | PreValidationError::DifficultyMismatch { .. }
@@ -330,6 +331,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::TermLedgerExpiryMismatch { .. }
         | PreValidationError::TimestampOlderThanParent { .. }
         | PreValidationError::TotalChunksMismatch { .. }
+        | PreValidationError::LedgerChunkTotalOverflow { .. }
         | PreValidationError::TransactionIdMismatch { .. }
         | PreValidationError::TxRootMismatch { .. }
         | PreValidationError::VDFPreviousOutputMismatch { .. } => {
@@ -395,7 +397,6 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::PoADataPartitionExpired { .. }
         | PreValidationError::PoALedgerInactive { .. }
         | PreValidationError::PoAOffCanonicalAncestor { .. }
-        | PreValidationError::PoaTxRootLeafMismatch { .. }
         | PreValidationError::SolutionHashLinkInvalid { .. }
         | PreValidationError::TimestampTooFarInFuture { .. }
         | PreValidationError::UnexpectedCommitmentTransactions
@@ -1677,13 +1678,12 @@ pub trait BlockProdStrategy {
         let evm_block_hash = eth_built_payload.hash();
 
         // Publish Ledger Transactions
-        let publish_chunks_added = calculate_chunks_added(
+        let chunk_size = self.inner().config.consensus.chunk_size;
+        let publish_total_chunks = ledger_total_chunks(
+            prev_block_header.data_ledgers[DataLedger::Publish].total_chunks,
             &mempool_bundle.publish_txs.txs,
-            self.inner().config.consensus.chunk_size,
-        );
-        let publish_total_chunks = prev_block_header.data_ledgers[DataLedger::Publish]
-            .total_chunks
-            .saturating_add(publish_chunks_added);
+            chunk_size,
+        )?;
         let opt_proofs = mempool_bundle.publish_txs.proofs.clone();
 
         // Difficulty adjustment logic
@@ -1760,11 +1760,11 @@ pub trait BlockProdStrategy {
             // Record the hash of the epoch block (previous block) as our epoch reference
             last_epoch_hash = prev_block_hash;
         }
-        let chunk_size = self.inner().config.consensus.chunk_size;
-        let submit_chunks_added = calculate_chunks_added(&mempool_bundle.submit_txs, chunk_size);
-        let submit_total_chunks = prev_block_header.data_ledgers[DataLedger::Submit]
-            .total_chunks
-            .saturating_add(submit_chunks_added);
+        let submit_total_chunks = ledger_total_chunks(
+            prev_block_header.data_ledgers[DataLedger::Submit].total_chunks,
+            &mempool_bundle.submit_txs,
+            chunk_size,
+        )?;
 
         let cascade_for_epoch = self
             .inner()
@@ -1791,8 +1791,10 @@ pub trait BlockProdStrategy {
             vec![]
         };
 
-        // build a new block header
-        let mut irys_block = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1 {
+        // Build the common fields before the branch-local Fission state selects
+        // the signing format. Activation block E uses version 1. Its children
+        // and later descendants use version 2.
+        let header = irys_types::IrysBlockHeaderV1 {
             block_hash: H256::zero(), // block_hash is initialized after signing
             height: block_height,
             diff,
@@ -1808,7 +1810,8 @@ pub trait BlockProdStrategy {
             reward_address,
             reward_amount: block_reward.amount,
             miner_address: solution.mining_address,
-            signature: Signature::test_signature().into(), // temp value until block is signed with the mining singer
+            // The mining signer replaces this temporary value.
+            signature: Signature::test_signature().into(),
             timestamp: current_timestamp,
             system_ledgers,
             data_ledgers: {
@@ -1816,10 +1819,12 @@ pub trait BlockProdStrategy {
                     // Permanent Publish Ledger
                     DataTransactionLedger {
                         ledger_id: DataLedger::Publish.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
+                        tx_root: DataTransactionLedger::compute_tx_root(
+                            DataLedger::Publish.get_id(),
                             &mempool_bundle.publish_txs.txs,
+                            chunk_size,
                         )
-                        .0,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .publish_txs
@@ -1844,10 +1849,12 @@ pub trait BlockProdStrategy {
                     // Term Submit Ledger
                     DataTransactionLedger {
                         ledger_id: DataLedger::Submit.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
+                        tx_root: DataTransactionLedger::compute_tx_root(
+                            DataLedger::Submit.get_id(),
                             &mempool_bundle.submit_txs,
+                            chunk_size,
                         )
-                        .0,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .submit_txs
@@ -1868,32 +1875,35 @@ pub trait BlockProdStrategy {
                     },
                 ];
                 if let Some(cascade) = &cascade {
-                    let one_year_chunks_added =
-                        calculate_chunks_added(&mempool_bundle.one_year_txs, chunk_size);
-                    let one_year_total_chunks = prev_block_header
-                        .data_ledgers
-                        .iter()
-                        .find(|l| l.ledger_id == DataLedger::OneYear as u32)
-                        .map(|l| l.total_chunks)
-                        .unwrap_or(0)
-                        .saturating_add(one_year_chunks_added);
-
-                    let thirty_day_chunks_added =
-                        calculate_chunks_added(&mempool_bundle.thirty_day_txs, chunk_size);
-                    let thirty_day_total_chunks = prev_block_header
-                        .data_ledgers
-                        .iter()
-                        .find(|l| l.ledger_id == DataLedger::ThirtyDay as u32)
-                        .map(|l| l.total_chunks)
-                        .unwrap_or(0)
-                        .saturating_add(thirty_day_chunks_added);
+                    let one_year_total_chunks = ledger_total_chunks(
+                        prev_block_header
+                            .data_ledgers
+                            .iter()
+                            .find(|l| l.ledger_id == DataLedger::OneYear as u32)
+                            .map(|l| l.total_chunks)
+                            .unwrap_or(0),
+                        &mempool_bundle.one_year_txs,
+                        chunk_size,
+                    )?;
+                    let thirty_day_total_chunks = ledger_total_chunks(
+                        prev_block_header
+                            .data_ledgers
+                            .iter()
+                            .find(|l| l.ledger_id == DataLedger::ThirtyDay as u32)
+                            .map(|l| l.total_chunks)
+                            .unwrap_or(0),
+                        &mempool_bundle.thirty_day_txs,
+                        chunk_size,
+                    )?;
 
                     ledgers.push(DataTransactionLedger {
                         ledger_id: DataLedger::OneYear.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
+                        tx_root: DataTransactionLedger::compute_tx_root(
+                            DataLedger::OneYear.get_id(),
                             &mempool_bundle.one_year_txs,
+                            chunk_size,
                         )
-                        .0,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .one_year_txs
@@ -1908,10 +1918,12 @@ pub trait BlockProdStrategy {
                     });
                     ledgers.push(DataTransactionLedger {
                         ledger_id: DataLedger::ThirtyDay.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
+                        tx_root: DataTransactionLedger::compute_tx_root(
+                            DataLedger::ThirtyDay.get_id(),
                             &mempool_bundle.thirty_day_txs,
+                            chunk_size,
                         )
-                        .0,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .thirty_day_txs
@@ -1937,13 +1949,17 @@ pub trait BlockProdStrategy {
             oracle_irys_price: ema_calculation.oracle_price_for_block_inclusion,
             ema_irys_price: ema_calculation.ema,
             treasury: final_treasury,
-        });
+        };
+        let mut irys_block = match consensus_context.fission() {
+            irys_types::hardfork_config::Activation::Active(_) => IrysBlockHeader::V2(header),
+            irys_types::hardfork_config::Activation::Inactive => IrysBlockHeader::V1(header),
+        };
 
         // Validators reject a header whose signed bytes fit more than one value;
         // the producer must emit the one form they accept.
         debug_assert_eq!(block_header_fields_are_canonical(&irys_block), Ok(()));
 
-        // Now that all fields are initialized, Sign the block and initialize its block_hash
+        // Sign the complete canonical header and set its block hash.
         let block_signer = self.inner().config.irys_signer();
         block_signer
             .sign_block_header(&mut irys_block)
@@ -2487,6 +2503,35 @@ pub trait BlockProdStrategy {
         // chunks added by this block's selected txs. This is the exact value that
         // lands in the block header (see produce_block_*), so the validator — which
         // reads it from that header — settles the identical expiring set.
+        // Overflow fails the attempt. A saturated total would settle the wrong slots.
+        let chunk_total = |ledger: DataLedger, txs: &[DataTransactionHeader]| {
+            checked_ledger_total_chunks(
+                prev_block_header.ledger_total_chunks(ledger),
+                txs,
+                chunk_size,
+            )
+            .map_err(|error| {
+                ledger_expiry::LedgerExpiryError::Other(eyre!(
+                    "{ledger:?} chunk total does not fit in u64: {error}"
+                ))
+            })
+        };
+        let submit_total = chunk_total(DataLedger::Submit, &mempool_txs.submit_tx)?;
+        // Term ledgers are settled only while Cascade is active for the epoch.
+        // Their txs are not in the block otherwise, so a bad term tx must not
+        // drop the attempt here.
+        let (one_year_total, thirty_day_total) = if cascade_for_epoch.is_active() {
+            (
+                chunk_total(DataLedger::OneYear, &mempool_txs.one_year_tx)?,
+                chunk_total(DataLedger::ThirtyDay, &mempool_txs.thirty_day_tx)?,
+            )
+        } else {
+            (
+                prev_block_header.ledger_total_chunks(DataLedger::OneYear),
+                prev_block_header.ledger_total_chunks(DataLedger::ThirtyDay),
+            )
+        };
+        let publish_total = prev_block_header.ledger_total_chunks(DataLedger::Publish);
         ledger_expiry::calculate_all_expired_ledger_fees(
             parent_epoch_snapshot,
             prev_block_header,
@@ -2498,16 +2543,11 @@ pub trait BlockProdStrategy {
             &self.inner().db,
             cascade_for_block,
             cascade_for_epoch,
-            |ledger| {
-                let txs: &[DataTransactionHeader] = match ledger {
-                    DataLedger::Submit => &mempool_txs.submit_tx,
-                    DataLedger::OneYear => &mempool_txs.one_year_tx,
-                    DataLedger::ThirtyDay => &mempool_txs.thirty_day_tx,
-                    DataLedger::Publish => &[],
-                };
-                prev_block_header
-                    .ledger_total_chunks(ledger)
-                    .saturating_add(calculate_chunks_added(txs, chunk_size))
+            |ledger| match ledger {
+                DataLedger::Submit => submit_total,
+                DataLedger::OneYear => one_year_total,
+                DataLedger::ThirtyDay => thirty_day_total,
+                DataLedger::Publish => publish_total,
             },
         )
         .in_current_span()
@@ -2630,22 +2670,26 @@ pub async fn current_timestamp(
     }
 }
 
-/// Calculates the total number of full chunks needed to store a list of transactions,
-/// taking into account padding for partial chunks. Each transaction's data is padded
-/// to the next full chunk boundary if it doesn't align perfectly with the chunk size.
-///
-/// # Arguments
-/// * `txs` - Vector of transaction headers containing data size information
-/// * `chunk_size` - Size of each chunk in bytes
-///
-/// # Returns
-/// Total number of chunks needed, including padding for partial chunks
-pub fn calculate_chunks_added(txs: &[DataTransactionHeader], chunk_size: u64) -> u64 {
-    let bytes_added = txs.iter().fold(0_u64, |acc, tx| {
-        acc.saturating_add(tx.data_size.div_ceil(chunk_size).saturating_mul(chunk_size))
-    });
+pub use irys_types::calculate_chunks_added;
 
-    bytes_added / chunk_size
+/// Parent total plus the chunks in `txs`, or a recoverable production failure.
+///
+/// Overflow and a zero size both drop the attempt. The same sum is what the
+/// validator requires in the header.
+fn ledger_total_chunks(
+    parent_total: u64,
+    txs: &[DataTransactionHeader],
+    chunk_size: u64,
+) -> Result<u64, BlockProductionError> {
+    checked_ledger_total_chunks(parent_total, txs, chunk_size).map_err(|error| {
+        let reason = match error {
+            irys_types::data_tree::NotedError::ChunkRangeOverflow { .. } => {
+                "ledger_chunk_total_overflow"
+            }
+            _ => "invalid_tx_entry",
+        };
+        BlockProductionError::recoverable(reason)(error)
+    })
 }
 
 /// Capture post-parent VDF steps `[prev_last + 1 ..= solution.vdf_step - 1]`
