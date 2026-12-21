@@ -2307,8 +2307,8 @@ pub async fn prevalidate_block(
         "solution_hash_is_valid",
     );
 
-    // A version 2 capacity header has no chunk here. The blocking check
-    // rebuilds the entropy and checks this link from those bytes.
+    // A version 2 capacity header has no chunk here. The blocking PoA check
+    // rebuilds the entropy and checks this link when VDF/PoA validation is enabled.
     if let Some(poa_chunk) = poa_chunk {
         solution_hash_link_is_valid(block, poa_chunk, &config.consensus.hardforks)?;
     }

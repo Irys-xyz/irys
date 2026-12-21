@@ -55,7 +55,8 @@ formats change in place. The current `DatabaseVersion` is V8. A V6 database
 that contains data transactions is not supported and must be wiped. A V6
 database with no data transaction is stamped V7, then V8. The header bytes are not rewritten. A cache below V7 clears its data, its
 ingress rows, and its sweep cursor in the transaction that writes V8. Those
-rows use the old key. A valid V7 cache keeps its rows and its sweep cursor.
+rows use the old key. A valid V7 cache keeps its data-cache tables, while
+clearing `IngressProofs` and its sweep cursor before writing V8.
 V8 reads the previous row layout and writes tagged rows.
 
 ## Tree and root

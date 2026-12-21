@@ -128,8 +128,8 @@ version must select its length from the version byte.
 
 A signature is `be256(r) || be256(s) || u8(v)`. The hash stores `v` as 27 or
 28. JSON carries the 65 bytes as base58; decoding canonicalizes parity to 27
-or 28 (mapping `0`/`27` and even EIP-155 values to 27, `1`/`28` and odd
-EIP-155 values to 28, and rejecting invalid parity bytes such as 2). Local
+or 28 (mapping `0`/`27` to 27, `1`/`28` to 28, EIP-155 values `v >= 35` via
+`27 + ((v - 35) % 2)`, and rejecting invalid parity bytes such as 2). Local
 storage encodes the same parity as 0 or 1 and rejects any other parity byte.
 
 An external verifier must apply that same rule before it hashes. A block proof
