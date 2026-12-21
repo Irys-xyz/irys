@@ -268,7 +268,13 @@ impl BlockProdStrategy for EvilPublishStrategy {
                     self.proofs
                         .0
                         .iter()
-                        .map(|proof| proof.recover_signer().expect("valid test proof"))
+                        .flatten()
+                        .map(|proof| {
+                            proof
+                                .to_ingress_proof(&self.publish_tx, self.publish_tx.chain_id)
+                                .recover_signer(&self.inner().config.data_tree_geometry())
+                                .expect("valid test proof")
+                        })
                         .collect(),
                 ],
             },
@@ -931,7 +937,16 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
                             self.proofs
                                 .0
                                 .iter()
-                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .flatten()
+                                .map(|proof| {
+                                    proof
+                                        .to_ingress_proof(
+                                            &self.publish_tx,
+                                            self.publish_tx.chain_id,
+                                        )
+                                        .recover_signer(&self.inner().config.data_tree_geometry())
+                                        .expect("valid test proof")
+                                })
                                 .collect(),
                         ],
                     },
@@ -988,7 +1003,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
 
         let strategy = EvilPublishOneProofStrategy {
             publish_tx: fake_tx,
-            proofs: IngressProofsList(vec![proof]),
+            proofs: IngressProofsList(vec![vec![proof.to_block_proof()]]),
             prod: ProductionStrategy {
                 inner: genesis_node.node_ctx.block_producer_inner.clone(),
             },

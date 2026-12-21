@@ -148,6 +148,9 @@ macro_rules! impl_integer_tagged {
                         let mut fields = ::serde_json::Map::new();
 
                         while let Some(key) = map.next_key::<String>()? {
+                            if (key == $tag && version.is_some()) || fields.contains_key(&key) {
+                                return Err(::serde::de::Error::custom(format!("duplicate field `{key}`")));
+                            }
                             if key == $tag {
                                 version = Some(map.next_value()?);
                             } else {

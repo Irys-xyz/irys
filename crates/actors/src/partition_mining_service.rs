@@ -14,7 +14,7 @@ use irys_types::{
     BlockHash, ChunkDataPath, Config, DataLedger, H256List, PartitionChunkOffset, SendTraced as _,
     TokioServiceHandle, U256,
     block_production::{Seed, SolutionContext, TxPathJob, TxPathSource},
-    data_tree::verify_data_chunk,
+    data_tree::{verify_data_chunk, verify_data_chunk_path},
     partition_chunk_offset_ie, u256_from_le_bytes,
 };
 use irys_vdf::state::VdfStateReadonly;
@@ -878,6 +878,16 @@ impl PartitionMiningServiceInner {
         let geometry = self.config.data_tree_geometry();
         let chunk_length = geometry.chunk_len(data_size, chunk_index.0).ok()?;
         let chunk_length = usize::try_from(chunk_length).ok()?;
+        // The path opens the chunk before entropy. A bad path does not pay
+        // for packing. The placement gives the index. The path must match it.
+        verify_data_chunk_path(
+            &geometry,
+            data_commitment,
+            data_size,
+            chunk_index,
+            data_path,
+        )
+        .ok()?;
         // Hash and packing are one assignment. Two reads can pair a new
         // hash with the packing of the assignment that was just replaced.
         let assignment = self.storage_module.partition_assignment()?;
@@ -1711,8 +1721,12 @@ mod tests {
                 )
                 .expect("signed transaction");
             let unpacked = tx.data_chunks().expect("data chunks");
-            let (_, proofs) =
-                DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+            let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                DataLedger::Submit.get_id(),
+                std::slice::from_ref(&tx.header),
+                config.consensus.chunk_size,
+            )
+            .unwrap();
             // The identity matches the chain `write_submit_chain` writes:
             // tx 0 of the Submit ledger at height 1.
             storage_module
@@ -1721,7 +1735,7 @@ mod tests {
                     &proofs[0].proof,
                     LedgerChunkRange(ledger_chunk_offset_ii!(0, tx_chunks - 1)),
                     1,
-                    Some(DataLedger::Submit),
+                    DataLedger::Submit,
                     Some(0),
                 )
                 .expect("index transaction");
@@ -2309,14 +2323,19 @@ mod tests {
             )
             .expect("signed transaction");
         let unpacked = tx.data_chunks().expect("data chunks");
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .expect("tx root");
         storage_module
             .index_transaction_data_in(
                 &tx.header,
                 &proofs[0].proof,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 1,
-                Some(DataLedger::Submit),
+                DataLedger::Submit,
                 Some(0),
             )
             .expect("index transaction");
@@ -2564,7 +2583,12 @@ mod tests {
     fn missing_stored_tx_path_derives_the_merkle_proof() {
         let (tmp, storage, _inner, header) = open_data_miner(U256::zero(), true);
         let header = header.expect("indexed header");
-        let (_, paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&header));
+        let (_, paths) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
+        )
+        .unwrap();
         let expected = paths[0].proof.clone();
         let (mut inner, runtime) = miner_with_tx_path_derivation(tmp.path(), &storage, &header);
         let _enter = runtime.enter();
@@ -2804,11 +2828,11 @@ mod tests {
         let mut genesis = IrysBlockHeader::new_mock_header();
         genesis.height = 0;
         genesis.block_hash = H256::repeat_byte(1);
-        set_submit(&mut genesis, &[], 0);
+        set_submit(&mut genesis, &[], 0, chunk_size);
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = 1;
         block.block_hash = H256::repeat_byte(2);
-        set_submit(&mut block, std::slice::from_ref(header), chunks);
+        set_submit(&mut block, std::slice::from_ref(header), chunks, chunk_size);
         let db = DatabaseProvider::for_testing(dir, &dir.join("cache")).expect("open test db");
         db.update_eyre(|tx| {
             insert_tx_header(tx, header)?;
@@ -2826,8 +2850,11 @@ mod tests {
         block: &mut irys_types::IrysBlockHeader,
         txs: &[irys_types::DataTransactionHeader],
         total: u64,
+        chunk_size: u64,
     ) {
-        let (root, _) = DataTransactionLedger::merklize_tx_root(txs);
+        let (root, _) =
+            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), txs, chunk_size)
+                .unwrap();
         let slot = block
             .data_ledgers
             .iter_mut()

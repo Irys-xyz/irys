@@ -56,6 +56,8 @@ pub enum SizeError {
     ///
     /// For ingress segment openings this is the chunk's real, non-empty
     /// segment count. Other APIs use the geometry's `segments_per_chunk`.
+    /// A single-segment proof whose embedded `be16(s)` is not strictly below
+    /// `segments_per_chunk` uses this error as well.
     #[error("segment index {segment_index} is outside 0..{segments_per_chunk}")]
     SegmentIndexOutOfRange {
         /// Rejected segment index (`j`).
@@ -72,6 +74,18 @@ pub enum SizeError {
         chunk_end: u32,
         /// Chunk count for the data size.
         chunk_count: u32,
+    },
+    /// The chunk is not in the range whose signer chunk roots the caller supplied (spec §12).
+    #[error(
+        "chunk index {chunk_index} is outside the {chunk_count} chunks that start at {chunk_start}"
+    )]
+    ChunkIndexOutsideRange {
+        /// Rejected absolute chunk index (`c`).
+        chunk_index: u32,
+        /// First chunk in the range.
+        chunk_start: u32,
+        /// Number of supplied chunk roots.
+        chunk_count: usize,
     },
     /// A global segment range is empty, overflows, or reaches past the last
     /// segment that holds data.
@@ -155,9 +169,8 @@ pub enum ProofError {
         /// Length of the supplied slice.
         actual: u64,
     },
-    /// The bytes hash to a chunk root whose chunk leaf at `c` is not the one
-    /// stored at `c`.
-    #[error("chunk bytes do not match the stored chunk leaf")]
+    /// The bytes do not hash to the chunk root stored at `c`.
+    #[error("chunk bytes do not match the stored chunk root")]
     ChunkRootMismatch,
 }
 
@@ -191,11 +204,8 @@ pub enum VerifyError {
         /// Length of the supplied slice.
         actual: u64,
     },
-    /// The proof is not `32 × (depth(c, C) + 1)` bytes for a chunk, or
-    /// `32 × (h + depth(c, C) + 1)` bytes for a segment (spec §5).
-    ///
-    /// The extra hash is the size witness. A length that is not a multiple of 32
-    /// fails here, before any hashing (spec §5, §9).
+    /// The proof does not have the exact length that spec §5 and §12 give for
+    /// the trusted size and index. This fails before any hashing (spec §9).
     #[error("proof length {actual} does not match {expected}")]
     InvalidProofLength {
         /// Byte length required by `(data_size, c[, j])`.
@@ -203,17 +213,142 @@ pub enum VerifyError {
         /// Byte length of the supplied proof.
         actual: usize,
     },
-    /// The proof's last hash is not `size_witness(G, data_size)` (spec §5, §11 Q10).
+    /// The chunk index in the path is not the index the caller expects (spec §5).
+    #[error("proof is for chunk {actual}, expected chunk {expected}")]
+    ChunkIndexMismatch {
+        /// Index the caller asked for (`c`).
+        expected: u32,
+        /// Index at the same place in the proof.
+        actual: u32,
+    },
+    /// The segment index in a single-segment proof is not the index the caller expects (spec §5).
     ///
-    /// The verifier computes `size_witness(G, n)` from `G` and `n`.
-    /// A supplied witness is not climbed until it matches that value.
-    #[error("size witness does not match")]
-    SizeWitnessMismatch,
+    /// An embedded index at or above `segments_per_chunk` is
+    /// [`SizeError::SegmentIndexOutOfRange`], not this error.
+    #[error("proof is for segment {actual}, expected segment {expected}")]
+    SegmentIndexMismatch {
+        /// Index the caller asked for (`j`).
+        expected: u32,
+        /// Index in the leading `be16(s)` of the proof.
+        actual: u32,
+    },
+    /// The bytes do not hash to the chunk root that the path opened (spec §5).
+    #[error("bytes do not match the proven chunk root")]
+    ChunkRootMismatch,
+    /// A range builder needs exactly one stored path per covered chunk (spec §5).
+    #[error("{actual} chunk paths do not match the {expected} covered chunks")]
+    ChunkPathCountMismatch {
+        /// Number of covered chunks.
+        expected: u32,
+        /// Number of supplied paths.
+        actual: usize,
+    },
     /// The proof does not open the anchored commitment or ingress root (spec §5, §12).
     ///
-    /// A bad climb, a climbed root that does not match the commitment, and an
+    /// A bad climb, a climbed root that does not match the commitment, an
     /// in-chunk sibling that must be empty but is not, and an index outside a
     /// valid ingress range all fail here.
     #[error("commitment does not match")]
     CommitmentMismatch,
+}
+
+/// A noted-tree build, proof request, or proof check failed (spec §13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum NotedError {
+    /// The chain chunk size must be positive.
+    #[error("chunk_size must be greater than 0")]
+    ChunkSizeZero,
+    /// A transaction with no data has no positive chunk range.
+    #[error("data_size must be greater than 0")]
+    DataSizeZero,
+    /// A chunk-count sum does not fit in `u64`.
+    #[error("transaction range start {start} plus width {width} overflows u64")]
+    ChunkRangeOverflow {
+        /// Accumulated start.
+        start: u64,
+        /// Width that does not fit.
+        width: u64,
+    },
+    /// A leaf size must be positive.
+    #[error("noted leaf {leaf_index} has size 0")]
+    ZeroSizeLeaf {
+        /// Index of the rejected leaf.
+        leaf_index: usize,
+    },
+    /// The cumulative exclusive end does not fit in `u64`.
+    #[error("noted leaf {leaf_index} end overflows u64")]
+    OffsetOverflow {
+        /// Index of the leaf whose end overflowed.
+        leaf_index: usize,
+    },
+    /// The leaf count does not fit in the count root's `u32` field.
+    #[error("noted leaf count {leaf_count} does not fit in u32")]
+    LeafCountOutOfRange {
+        /// Supplied leaf count.
+        leaf_count: usize,
+    },
+    /// The leaf index and count do not identify a leaf.
+    #[error("noted leaf index {leaf_index} is outside 0..{leaf_count}")]
+    LeafIndexOutOfRange {
+        /// Rejected leaf index.
+        leaf_index: usize,
+        /// Supplied leaf count.
+        leaf_count: usize,
+    },
+    /// The proof is not exactly one 40-byte leaf step and one 40-byte step per level.
+    #[error("noted proof length {actual} does not match {expected}")]
+    InvalidProofLength {
+        /// Byte length required by `(leaf_index, leaf_count)`.
+        expected: usize,
+        /// Supplied byte length.
+        actual: usize,
+    },
+    /// The leaf end is 0, or its derived start is not below its end.
+    #[error("noted leaf range is not positive")]
+    InvalidLeafNote,
+    /// A pivot for a current right child is not positive and strictly decreasing.
+    #[error("noted right-child pivot is not valid")]
+    InvalidRightPivot,
+    /// A pivot for a current left child does not start at the leaf end and increase.
+    #[error("noted left-child pivot is not valid")]
+    InvalidLeftPivot,
+    /// The proof does not open the supplied root.
+    #[error("noted root does not match")]
+    RootMismatch,
+}
+
+/// A typed noted proof did not open the expected entry and range width.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum NotedVerifyError {
+    /// The noted tree rejected the proof structure or entry size.
+    #[error(transparent)]
+    Noted(#[from] NotedError),
+    /// The proof opened another entry value.
+    #[error("noted proof opened entry {actual:?} instead of {expected:?}")]
+    EntryMismatch {
+        /// Value derived from the expected entry.
+        expected: [u8; 32],
+        /// Value opened by the proof.
+        actual: [u8; 32],
+    },
+    /// The opened range width differs from the entry size.
+    #[error("noted proof range width {actual} does not match entry size {expected}")]
+    RangeWidthMismatch {
+        /// Size derived from the expected entry.
+        expected: u64,
+        /// Width opened by the proof.
+        actual: u64,
+        /// Opened range start.
+        actual_start: u64,
+        /// Opened range end.
+        actual_end: u64,
+    },
+    /// The opened range does not start at the trusted offset.
+    #[error("transaction starts at {actual}, expected trusted offset {expected}")]
+    StartMismatch {
+        /// Trusted block-relative offset.
+        expected: u64,
+        /// Opened block-relative offset.
+        actual: u64,
+    },
 }

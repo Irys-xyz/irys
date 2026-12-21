@@ -1990,8 +1990,11 @@ mod tests {
             });
             let data_commitment =
                 tx_header.data_commitment(&self.service.config.data_tree_geometry());
-            let (_, tx_paths) =
-                DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_header));
+            let (_, tx_paths) = DataTransactionLedger::merklize_tx_root(
+                DataLedger::Submit.get_id(),
+                std::slice::from_ref(&tx_header),
+                self.service.config.consensus.chunk_size,
+            )?;
             let local_address = self.service.config.irys_signer().address();
             let partition_chunks = self.service.config.consensus.num_chunks_in_partition;
             let mut modules = Vec::new();
@@ -2026,6 +2029,7 @@ mod tests {
                         submit_start + 1
                     )),
                     0,
+                    irys_types::DataLedger::Submit,
                 )?;
                 let mut entropy = Vec::with_capacity(32);
                 irys_packing::capacity_single::compute_entropy_chunk(
@@ -2046,7 +2050,7 @@ mod tests {
                 module.write_data_chunk(&UnpackedChunk {
                     data_root,
                     data_size,
-                    data_path: Base64(data_paths[id].clone()),
+                    data_path: Base64(data_paths[id].clone().into_bytes()),
                     bytes: Base64(chunks[id].clone()),
                     tx_offset: TxChunkOffset::from(u32::try_from(id)?),
                 })?;

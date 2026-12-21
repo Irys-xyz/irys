@@ -27,6 +27,7 @@ futures.workspace = true
 irys-actors = { workspace = true, features = ["test-utils"] }
 irys-api-server.workspace = true
 irys-chain.workspace = true
+irys-data-tree.workspace = true
 irys-macros-diag-slow.workspace = true
 irys-p2p.workspace = true
 irys-packing.workspace = true

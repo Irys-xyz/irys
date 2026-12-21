@@ -15,8 +15,8 @@ use irys_domain::{
 };
 use irys_types::{
     Base64, BlockHash, Config, DataLedger, DataRoot, DataTransactionHeader, DataTransactionLedger,
-    H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange, Proof, SendTraced as _,
-    TxChunkOffset, UnpackedChunk,
+    H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange, SendTraced as _, TxChunkOffset,
+    TxRootProof, UnpackedChunk,
     data_tree::{Geometry, data_commitment, verify_data_chunk},
 };
 use nodit::interval::ie;
@@ -282,9 +282,10 @@ pub(crate) fn process_ledger_transactions(
     storage_modules_guard: &StorageModulesReadGuard,
     touched: &mut Vec<Arc<StorageModule>>,
 ) -> Result<(), MigrationError> {
-    let path_pairs = get_tx_path_pairs(block, ledger, txs).map_err(|e| {
-        MigrationError::Other(format!("tx path merklization failed for {ledger:?}: {e}"))
-    })?;
+    let path_pairs =
+        get_tx_path_pairs(block, ledger, txs, config.consensus.chunk_size).map_err(|e| {
+            MigrationError::Other(format!("tx path merklization failed for {ledger:?}: {e}"))
+        })?;
     let mut prev_chunk_offset = ledger_start_offset(block, ledger, block_index)?;
 
     for (tx_index, ((_txid, tx_path), tx)) in path_pairs.into_iter().enumerate() {
@@ -390,8 +391,10 @@ fn get_tx_path_pairs<'a>(
     block: &'a IrysBlockHeader,
     ledger: DataLedger,
     txs: &'a [DataTransactionHeader],
-) -> eyre::Result<Vec<((H256, Proof), &'a DataTransactionHeader)>> {
-    let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(txs);
+    chunk_size: u64,
+) -> eyre::Result<Vec<((H256, TxRootProof), &'a DataTransactionHeader)>> {
+    let (tx_root, proofs) =
+        DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, chunk_size)?;
 
     let block_tx_root = block.data_ledgers[ledger].tx_root;
     if tx_root != block_tx_root {
@@ -435,7 +438,7 @@ fn update_storage_module_indexes(
                 &tx_path_proof.to_vec(),
                 tx_chunk_range,
                 block_height,
-                Some(ledger),
+                ledger,
                 Some(tx_index),
             )
             .map_err(|e| {
@@ -669,8 +672,11 @@ mod tests {
         let data = vec![7_u8; (chunk_size * num_chunks) as usize];
         let signer = IrysSigner::random_signer(&config.consensus);
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
-        let (tx_root, _) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (tx_root, _) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&tx.header),
+            chunk_size,
+        )?;
 
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = 0;
@@ -835,6 +841,24 @@ mod tests {
         assert!(!f.sm.has_pending_writes());
         assert_ne!(f.chunk_type(0), Some(ChunkType::Data));
         assert!(f.placement_at(0)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_proofs_are_bound_to_the_including_ledger() -> eyre::Result<()> {
+        let f = fixture(1)?;
+        let txs = std::slice::from_ref(&f.tx.header);
+        let chunk_size = f.config.consensus.chunk_size;
+        let mut block = (*f.block).clone();
+        block.data_ledgers[DataLedger::Publish].tx_root =
+            block.data_ledgers[DataLedger::Submit].tx_root;
+        assert!(get_tx_path_pairs(&block, DataLedger::Publish, txs, chunk_size).is_err());
+
+        block.data_ledgers[DataLedger::Publish].tx_root =
+            DataTransactionLedger::compute_tx_root(DataLedger::Publish.get_id(), txs, chunk_size)?;
+        let pairs = get_tx_path_pairs(&block, DataLedger::Publish, txs, chunk_size)?;
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].1.id, f.tx.header.id);
         Ok(())
     }
 
@@ -1060,6 +1084,7 @@ mod tests {
             &vec![1, 2, 3],
             LedgerChunkRange(ie(LedgerChunkOffset::from(0), LedgerChunkOffset::from(1))),
             f.block.height,
+            DataLedger::Submit,
         )?;
         assert_eq!(
             db.wal_sync_count(),

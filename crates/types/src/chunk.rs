@@ -58,8 +58,8 @@ pub struct UnpackedChunk {
     /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
     #[serde(with = "string_u64")]
     pub data_size: u64,
-    /// The chunk proof: the sibling hashes from the chunk to the data tree
-    /// root, then the size witness (data tree spec §5)
+    /// The chunk proof: `be32(c) ‖ R_c`, then the sibling hashes from that
+    /// chunk leaf to the data tree root (data tree spec §5).
     pub data_path: Base64,
     /// Raw bytes to be stored, should be CHUNK_SIZE in length unless it is the
     /// last chunk in the transaction
@@ -124,8 +124,8 @@ pub struct PackedChunk {
     /// Total data size in bytes.
     /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
     pub data_size: u64,
-    /// The chunk proof: the sibling hashes from the chunk to the data tree
-    /// root, then the size witness (data tree spec §5)
+    /// The chunk proof: `be32(c) ‖ R_c`, then the sibling hashes from that
+    /// chunk leaf to the data tree root (data tree spec §5).
     pub data_path: Base64,
     /// Raw bytes to be stored, should be CHUNK_SIZE in length unless it is the
     /// last chunk in the transaction

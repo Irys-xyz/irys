@@ -1,7 +1,8 @@
 use crate::geometry::Geometry;
-use crate::hash::{chunk_leaf, node, size_witness};
-use crate::shape::{climb, depth};
-use crate::types::{HASH_SIZE, NodeHash};
+use crate::geometry::MAX_CHUNK_COUNT;
+use crate::hash::{chunk_leaf, node};
+use crate::shape::{climb, depth, is_chunk_path_length};
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, HASH_SIZE, NodeHash};
 use crate::{DataTree, DataTreeBuilder};
 
 /// Every chunk count from 1 through this count is checked against `build_layer`
@@ -40,7 +41,9 @@ fn builder_layers_and_root_match_spec_for_every_chunk_count() {
     let chunk_size = Geometry::TESTING.chunk_size();
     for chunk_count in 1..=SHAPE_LOCK_MAX_CHUNK_COUNT {
         let (leaves, tree) = tree_for_chunk_count(chunk_count);
-        let expect_layers = build_layer(&leaves);
+        let mut expect_layers = build_layer(&leaves);
+        // The tree stores `R_c` in layer 0 and hashes the leaf when it needs it.
+        expect_layers[0] = (0..chunk_count).map(chunk_root_for_index).collect();
         assert_eq!(
             tree.layers().len(),
             expect_layers.len(),
@@ -218,25 +221,40 @@ fn assert_chunk_proof(
     let proof = tree
         .chunk_proof(chunk_index)
         .expect("chunk index is inside this tree");
-    let mut expect_proof = concatenated_path(expect_path);
-    expect_proof.extend_from_slice(size_witness(&Geometry::TESTING, tree.data_size()).as_bytes());
+    let mut expect_proof = super::chunk_root_item(chunk_index, &chunk_root_for_index(chunk_index));
+    expect_proof.extend(concatenated_path(expect_path));
     assert_eq!(
-        proof, expect_proof,
-        "path ‖ size_witness C={chunk_count} c={chunk_index}"
+        proof.as_bytes(),
+        expect_proof,
+        "be32(c) ‖ R_c ‖ path C={chunk_count} c={chunk_index}"
     );
-    let hash_count = depth(chunk_index, chunk_count).expect("chunk_index is below chunk_count") + 1;
+    let hash_count = depth(chunk_index, chunk_count).expect("chunk_index is below chunk_count");
     assert_eq!(
         proof.len(),
-        usize::try_from(hash_count).expect("depth fits usize") * HASH_SIZE,
-        "depth + witness C={chunk_count} c={chunk_index}"
+        CHUNK_ROOT_ITEM_SIZE + usize::try_from(hash_count).expect("depth fits usize") * HASH_SIZE,
+        "36 + 32 × depth C={chunk_count} c={chunk_index}"
     );
-    let siblings = &proof[..proof.len() - HASH_SIZE];
+    let siblings = &proof[CHUNK_ROOT_ITEM_SIZE..];
     let leaf_index = usize::try_from(chunk_index).expect("chunk index fits usize");
     assert_eq!(
         climb(leaves[leaf_index], chunk_index, chunk_count, siblings),
         Some(expect_root),
         "climb C={chunk_count} c={chunk_index}"
     );
+}
+
+#[test]
+fn chunk_path_length_is_36_plus_a_multiple_of_32_up_to_max_depth() {
+    let max_depth = depth(0, MAX_CHUNK_COUNT).expect("MAX_CHUNK_COUNT is non-zero");
+    let max_length =
+        CHUNK_ROOT_ITEM_SIZE + usize::try_from(max_depth).expect("depth fits usize") * HASH_SIZE;
+    assert!(is_chunk_path_length(CHUNK_ROOT_ITEM_SIZE));
+    assert!(is_chunk_path_length(CHUNK_ROOT_ITEM_SIZE + HASH_SIZE));
+    assert!(is_chunk_path_length(max_length));
+    assert!(!is_chunk_path_length(0));
+    assert!(!is_chunk_path_length(HASH_SIZE));
+    assert!(!is_chunk_path_length(CHUNK_ROOT_ITEM_SIZE + 1));
+    assert!(!is_chunk_path_length(max_length + HASH_SIZE));
 }
 
 /// `build_layer`: pair left to right, carry an odd tail unchanged (spec §4).

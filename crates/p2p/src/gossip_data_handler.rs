@@ -761,7 +761,7 @@ where
 
         let proof = proof_request.data;
         // The sender keys the proof the same way (`GossipCacheKey::ingress_proof`).
-        let proof_id = proof.id();
+        let proof_id = proof.id(&self.config.data_tree_geometry());
 
         let already_seen = self.cache.seen_ingress_proof_from_any_peer(&proof_id)?;
 
@@ -962,12 +962,12 @@ where
         header: &IrysBlockHeader,
         check_data_ledgers: bool,
     ) -> GossipResult<()> {
-        // Checks that the signature recovers over the header's RLP encoding. A valid
-        // signature does not by itself prove the header is well formed, so structural
-        // checks (`block_header_fields_are_canonical`) and full validation still apply.
-        if !header.is_signature_valid() {
+        // Version 2 signs commitments to the PoA chunk through `chunk_hash` and
+        // `solution_hash`. Bind the supplied chunk to `chunk_hash` before caching.
+        // Structural checks (`block_header_fields_are_canonical`) and full validation still apply.
+        if !header.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size) {
             warn!(
-                "Node: {}: Block {} from {} has an invalid signature",
+                "Node: {}: Block {} from {} has an invalid signature or PoA chunk",
                 self.gossip_client.mining_address, header.block_hash, source_peer_id
             );
 
@@ -983,7 +983,7 @@ where
 
             self.peer_list.decrease_peer_score_by_peer_id(
                 source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block signature".into()),
+                ScoreDecreaseReason::BogusData("Invalid block signature or PoA chunk".into()),
             );
 
             return Err(GossipError::InvalidData(
@@ -1453,12 +1453,13 @@ where
             GossipDataRequestV2::BlockHeader(block_hash) => {
                 let maybe_block = self.block_pool.get_block_header(block_hash).await?;
                 if let Some(block) = &maybe_block
-                    && block.poa.chunk.is_none()
+                    && !block.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size)
                 {
                     error!(
                         block.hash = ?block.block_hash,
-                        "Block pool returned a block without a POA chunk"
+                        "Block pool returned an inauthentic full header"
                     );
+                    return Ok(None);
                 }
                 Ok(maybe_block.map(GossipDataV2::BlockHeader))
             }
@@ -1603,7 +1604,7 @@ where
                 .is_a_trusted_peer(source_miner_address, data_source_ip)
     }
 
-    /// Fetches a block header from the network with retries, validating the signature on each attempt.
+    /// Fetches a block header from the network with retries, validating its authenticity each time.
     async fn fetch_header_with_retries(
         &self,
         block_hash: BlockHash,
@@ -2227,7 +2228,10 @@ mod body_fetch_recovery_tests {
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::SealedBlock;
     use irys_types::v2::GossipDataV2;
-    use irys_types::{BlockBody, Config, H256, IrysAddress, IrysPeerId, NodeConfig, PeerScore};
+    use irys_types::{
+        Base64, BlockBody, Config, H256, IrysAddress, IrysBlockHeader, IrysPeerId, NodeConfig,
+        PeerScore, hash_sha256,
+    };
     use irys_utils::circuit_breaker::CircuitBreakerConfig;
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -2324,6 +2328,200 @@ mod body_fetch_recovery_tests {
             data_transactions: vec![],
             commitment_transactions: vec![],
         }))))
+    }
+
+    fn signed_v2_header() -> IrysBlockHeader {
+        let header = irys_testing_utils::new_mock_signed_header();
+        let mut header = match header {
+            IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+            IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
+        };
+        header.height = 1;
+        header.previous_block_hash = H256::random();
+        let chunk = vec![0xA5; 32];
+        header.chunk_hash = H256::from(hash_sha256(&chunk));
+        header.poa.chunk = Some(Base64(chunk));
+        header.test_sign();
+        header
+    }
+
+    async fn assert_invalid_v2_chunk_does_not_block_honest_header(
+        mut tamper: impl FnMut(&mut IrysBlockHeader),
+        peer_byte: u8,
+    ) {
+        let (_dir, peer_list, handler) = test_handler();
+        let honest = signed_v2_header();
+        let mut invalid = honest.clone();
+        tamper(&mut invalid);
+        assert!(invalid.is_signature_valid(), "the signature stays valid");
+        assert!(
+            !invalid.is_signature_and_poa_chunk_valid(handler.config.consensus.chunk_size),
+            "the full-header authenticity check rejects the chunk"
+        );
+        let block_hash = honest.block_hash;
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(peer_byte, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let rejected = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(peer_byte),
+                Arc::new(invalid),
+                addr,
+            )
+            .await;
+        assert!(
+            matches!(
+                rejected,
+                Err(GossipError::InvalidData(
+                    InvalidDataError::InvalidBlockSignature
+                ))
+            ),
+            "expected the invalid-signature path, got {rejected:?}"
+        );
+        assert!(
+            !handler
+                .cache
+                .seen_block_from_any_peer(&block_hash)
+                .expect("cache read"),
+            "the invalid header must not mark the hash as seen"
+        );
+        assert!(
+            !handler.block_pool.contains_block(&block_hash).await,
+            "the invalid header must not enter pool dedup"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
+        assert!(
+            peer_list
+                .get_peer(&peer_id)
+                .expect("peer remains listed")
+                .reputation_score
+                .get()
+                < PeerScore::INITIAL,
+            "the invalid header must lower the peer score"
+        );
+
+        let _ = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(peer_byte),
+                Arc::new(honest),
+                addr,
+            )
+            .await;
+        assert!(
+            pulls.load(Ordering::SeqCst) > 0,
+            "the honest copy must reach the body pull"
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_v2_poa_chunk_does_not_block_the_honest_header() {
+        assert_invalid_v2_chunk_does_not_block_honest_header(
+            |header| {
+                header.poa.chunk = Some(Base64(vec![0x5A; 32]));
+            },
+            0x63,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn missing_v2_poa_chunk_does_not_block_the_honest_header() {
+        assert_invalid_v2_chunk_does_not_block_honest_header(
+            |header| header.poa.chunk = None,
+            0x64,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stored_inauthentic_v2_header_is_not_served() {
+        let (_dir, _peer_list, handler) = test_handler();
+        let honest = signed_v2_header();
+        let mut invalid = honest.clone();
+        invalid.poa.chunk = Some(Base64(vec![0x5A; 32]));
+        assert!(invalid.is_signature_valid(), "the signature stays valid");
+        assert!(!invalid.is_signature_and_poa_chunk_valid(handler.config.consensus.chunk_size));
+
+        let invalid = Arc::new(invalid);
+        let block_hash = invalid.block_hash;
+        handler
+            .block_pool
+            .test_insert_block_into_cache(seal(&invalid), false)
+            .await;
+        assert!(
+            handler
+                .block_pool
+                .get_block_header(&block_hash)
+                .await
+                .expect("read stored header")
+                .is_some(),
+            "the inauthentic header is stored for this serve-side test"
+        );
+
+        let response = handler
+            .resolve_data_request(
+                &GossipDataRequestV2::BlockHeader(block_hash),
+                IrysAddress::repeat_byte(0x66),
+            )
+            .await
+            .expect("resolve stored header");
+        assert!(
+            response.is_none(),
+            "an inauthentic header must not be served"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_header_authenticity_still_uses_its_signature() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = irys_testing_utils::new_mock_signed_header();
+        header.height = 1;
+        header.previous_block_hash = H256::random();
+        header.poa.chunk = Some(Base64(vec![0x11; 32]));
+        header.chunk_hash = H256::repeat_byte(0x22);
+        header.test_sign();
+        assert!(matches!(header, IrysBlockHeader::V1(_)));
+        assert_eq!(
+            header.is_signature_and_poa_chunk_valid(handler.config.consensus.chunk_size),
+            header.is_signature_valid()
+        );
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x65, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let _ = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x65),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+        assert!(
+            pulls.load(Ordering::SeqCst) > 0,
+            "the version 1 header must reach the body pull"
+        );
     }
 
     /// A signed header with an unknown or repeated data ledger id is rejected
@@ -2559,6 +2757,7 @@ mod body_fetch_recovery_tests {
                 CircuitBreakerConfig::p2p_defaults(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
         }
 
@@ -3781,7 +3980,7 @@ mod ingress_tests {
             chain_id: config.consensus.chain_id,
             anchor: H256::random(),
         });
-        let proof_id = proof.id();
+        let proof_id = proof.id(&config.data_tree_geometry());
         let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(7));
         let request = || GossipRequestV2 {
             peer_id,
@@ -3870,7 +4069,7 @@ mod ingress_tests {
             chain_id: config.consensus.chain_id,
             anchor: H256::random(),
         });
-        let proof_id = proof.id();
+        let proof_id = proof.id(&config.data_tree_geometry());
         let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(9));
         let request = || GossipRequestV2 {
             peer_id,

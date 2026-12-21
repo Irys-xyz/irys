@@ -1736,7 +1736,7 @@ impl StorageModule {
         waited: bool,
         notify: Option<SweepNotify>,
     ) -> Result<OccupyOutcome, OccupyFailure> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_sync_paused(super::SyncPausePoint::AfterOccupyResolved);
 
         let chunk_size = self.config.consensus.chunk_size;
@@ -5217,6 +5217,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            irys_types::DataLedger::Publish,
         )?;
         Ok(UnpackedChunk {
             data_root: DataRoot(data_root),
@@ -6579,6 +6580,7 @@ mod tests {
             &path,
             LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
             0,
+            irys_types::DataLedger::Publish,
         )?;
         Ok(UnpackedChunk {
             data_root: DataRoot(data_root),

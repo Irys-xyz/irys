@@ -1,9 +1,11 @@
 //! Streaming signer-bound ingress tree (spec §12).
 
-use crate::error::{BuildError, SizeError};
+use crate::error::{BuildError, ChunkLengthError, SizeError};
 use crate::geometry::Geometry;
-use crate::hash::{ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf, node};
-use crate::types::{DataCommitment, IngressRoot, NodeHash};
+use crate::hash::{ingress_chunk_leaf, ingress_node, ingress_root, ingress_segment_leaf};
+use crate::types::{
+    CHUNK_ROOT_ITEM_SIZE, DataCommitment, HASH_SIZE, IngressPath, IngressRoot, NodeHash,
+};
 
 /// Streams one fixed signer-bound chunk range with `O(log range_chunk_count)` memory.
 #[derive(Debug, Clone)]
@@ -72,7 +74,7 @@ impl IngressTreeBuilder {
         Ok(())
     }
 
-    /// Fold the remaining RFC-shaped peaks and append the range witness.
+    /// Fold the remaining RFC-shaped peaks and apply the final ingress-root hash.
     pub fn finish(self) -> Result<IngressRoot, BuildError> {
         let expected = self.range_chunk_count();
         if self.pushed != expected {
@@ -85,22 +87,18 @@ impl IngressTreeBuilder {
         let mut range_root = None;
         for peak in self.frontier.into_iter().flatten() {
             range_root = Some(match range_root {
-                Some(right) => node(&peak, &right),
+                Some(right) => ingress_node(&peak, &right),
                 None => peak,
             });
         }
         let range_root = range_root.expect("a non-empty complete range has a frontier root");
-        let witness = ingress_range_witness(
-            &self.geometry,
+        Ok(ingress_root(
+            &range_root,
             &self.commitment,
-            self.data_size,
             &self.signer,
             self.chunk_start,
-            self.chunk_end,
-        )
-        .expect("the range was validated at construction");
-        let witness = NodeHash::from(*witness.as_bytes());
-        Ok(IngressRoot::from(*node(&range_root, &witness).as_bytes()))
+            expected,
+        ))
     }
 
     fn prepare_push(&self, actual: u64) -> Result<u32, BuildError> {
@@ -135,7 +133,7 @@ impl IngressTreeBuilder {
             }
             match self.frontier[level].take() {
                 Some(left) => {
-                    current = node(&left, &current);
+                    current = ingress_node(&left, &current);
                     level += 1;
                 }
                 None => {
@@ -174,21 +172,98 @@ fn validate_range(
     Ok(())
 }
 
+/// Build the ingress chunk path of one chunk from the signer chunk roots of its
+/// whole range, with no chunk bytes (spec §12).
+///
+/// `signer_chunk_roots[i]` is the signer chunk root of chunk `chunk_start + i`.
+/// The function cannot check the roots. A path built from wrong roots fails
+/// verification.
+pub fn ingress_path_from_chunk_roots(
+    chunk_start: u32,
+    signer_chunk_roots: &[NodeHash],
+    chunk_index: u32,
+) -> Result<IngressPath, SizeError> {
+    let chunk_end = u32::try_from(signer_chunk_roots.len())
+        .ok()
+        .and_then(|chunk_count| chunk_start.checked_add(chunk_count));
+    let (Some(chunk_end), true) = (
+        chunk_end,
+        chunk_index >= chunk_start && chunk_end.is_some_and(|end| chunk_index < end),
+    ) else {
+        return Err(SizeError::ChunkIndexOutsideRange {
+            chunk_index,
+            chunk_start,
+            chunk_count: signer_chunk_roots.len(),
+        });
+    };
+    let mut layer: Vec<NodeHash> = (chunk_start..chunk_end)
+        .zip(signer_chunk_roots)
+        .map(|(index, root)| ingress_chunk_leaf(index, root))
+        .collect();
+    let mut node_index = usize::try_from(chunk_index - chunk_start).expect("index fits usize");
+    let mut path = Vec::with_capacity(CHUNK_ROOT_ITEM_SIZE);
+    path.extend_from_slice(&chunk_index.to_be_bytes());
+    path.extend_from_slice(signer_chunk_roots[node_index].as_bytes());
+    while layer.len() > 1 {
+        // A missing sibling is an unpaired node that is carried up (spec §4).
+        if let Some(sibling) = layer.get(node_index ^ 1) {
+            path.extend_from_slice(sibling.as_bytes());
+        }
+        layer = layer
+            .chunks(2)
+            .map(|pair| match pair {
+                [left, right] => ingress_node(left, right),
+                carried => carried[0],
+            })
+            .collect();
+        node_index >>= 1;
+    }
+    debug_assert!((path.len() - CHUNK_ROOT_ITEM_SIZE).is_multiple_of(HASH_SIZE));
+    Ok(IngressPath::from_generated(path))
+}
+
 pub(crate) fn signer_empty_table(geometry: &Geometry, signer: &[u8; 20]) -> Vec<NodeHash> {
     let table_length = usize::try_from(geometry.height()).expect("height fits usize") + 1;
     let mut table = Vec::with_capacity(table_length);
     table.push(ingress_segment_leaf(signer, b""));
     for height in 1..table_length {
-        table.push(node(&table[height - 1], &table[height - 1]));
+        table.push(ingress_node(&table[height - 1], &table[height - 1]));
     }
     table
 }
 
-pub(crate) fn signer_chunk_root(geometry: &Geometry, signer: &[u8; 20], bytes: &[u8]) -> NodeHash {
+/// Compute the signer-bound root of one chunk, with canonical empty segments.
+///
+/// `bytes` must be in `1..=chunk_size`. A longer slice is an error. It is not
+/// truncated.
+pub fn signer_chunk_root(
+    geometry: &Geometry,
+    signer: &[u8; 20],
+    bytes: &[u8],
+) -> Result<NodeHash, ChunkLengthError> {
+    let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
+    if chunk_length == 0 {
+        return Err(ChunkLengthError::Empty);
+    }
+    if chunk_length > geometry.chunk_size() {
+        return Err(ChunkLengthError::TooLong {
+            chunk_length,
+            chunk_size: geometry.chunk_size(),
+        });
+    }
     let signer_empties = signer_empty_table(geometry, signer);
-    signer_chunk_root_with_empties(geometry, signer, &signer_empties, bytes)
+    Ok(signer_chunk_root_with_empties(
+        geometry,
+        signer,
+        &signer_empties,
+        bytes,
+    ))
 }
 
+/// Root of a chunk whose length is already in `1..=chunk_size`.
+///
+/// The streaming builder checks the length before this call. Bytes past
+/// `chunk_size` are not part of the hash, so an unchecked caller must not use it.
 fn signer_chunk_root_with_empties(
     geometry: &Geometry,
     signer: &[u8; 20],
@@ -250,12 +325,37 @@ fn signer_subtree(
         right_start,
         subtree_height - 1,
     );
-    node(&left, &right)
+    ingress_node(&left, &right)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signer_chunk_root_rejects_a_length_outside_one_chunk() {
+        let geometry = Geometry::TESTING;
+        assert_eq!(geometry.chunk_size(), 32);
+        let signer = [0x51; 20];
+        assert_eq!(
+            signer_chunk_root(&geometry, &signer, &[]).unwrap_err(),
+            crate::error::ChunkLengthError::Empty
+        );
+
+        let exact = vec![0xab; 32];
+        let root = signer_chunk_root(&geometry, &signer, &exact).expect("chunk_size fits");
+        assert_ne!(root, NodeHash::from([0; 32]));
+
+        let mut over = exact;
+        over.push(0xcd);
+        assert_eq!(
+            signer_chunk_root(&geometry, &signer, &over).unwrap_err(),
+            crate::error::ChunkLengthError::TooLong {
+                chunk_length: 33,
+                chunk_size: 32,
+            }
+        );
+    }
 
     #[test]
     fn signer_empty_table_matches_the_public_formula() {

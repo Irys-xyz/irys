@@ -37,6 +37,7 @@ pub use peer_response::{ResponseBodyTooLarge, accumulate_response_bytes};
 pub mod precompile;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod range_specifier;
+pub mod receipt;
 pub mod serialization;
 pub mod shutdown;
 pub mod signature;
@@ -99,6 +100,7 @@ pub use merkle::*;
 pub use node_version::*;
 pub use nodit::Interval;
 pub use peer_list::*;
+pub use receipt::*;
 pub use reth_codecs::Compact;
 pub use rlp::*;
 pub use simple_rng::*;

@@ -190,18 +190,23 @@ mod tests {
             H256::random(),
         )
         .expect("sign reanchored proof");
-        assert_ne!(first.id(), reanchored.id());
+        let geometry = signer.data_tree_geometry;
+        assert_ne!(first.id(&geometry), reanchored.id(&geometry));
 
         let cache = GossipCache::new();
         let peer = IrysPeerId::from(signer.address());
         cache
-            .record_seen(peer, GossipCacheKey::ingress_proof(&first))
+            .record_seen(peer, GossipCacheKey::ingress_proof(&first, &geometry))
             .expect("record first proof");
 
-        assert!(cache.seen_ingress_proof_from_any_peer(&first.id()).unwrap());
+        assert!(
+            cache
+                .seen_ingress_proof_from_any_peer(&first.id(&geometry))
+                .unwrap()
+        );
         assert!(
             !cache
-                .seen_ingress_proof_from_any_peer(&reanchored.id())
+                .seen_ingress_proof_from_any_peer(&reanchored.id(&geometry))
                 .unwrap()
         );
     }
@@ -261,5 +266,90 @@ mod tests {
         cache.blocks.run_pending_tasks();
 
         assert!(cache.blocks.entry_count() <= GOSSIP_CACHE_MAX_BLOCKS);
+    }
+
+    #[test]
+    fn chunks_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+
+        for value in 0..=GOSSIP_CACHE_MAX_CHUNKS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::Chunk(irys_types::ChunkKey(H256::from_low_u64_be(value))),
+                )
+                .unwrap();
+        }
+        cache.chunks.run_pending_tasks();
+
+        assert!(cache.chunks.entry_count() <= GOSSIP_CACHE_MAX_CHUNKS);
+    }
+
+    #[test]
+    fn transactions_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+        let peer = IrysPeerId::from(irys_types::IrysAddress::from([7_u8; 20]));
+        let key = GossipCacheKey::Transaction(H256::from_low_u64_be(1));
+        cache.record_seen(peer, key).unwrap();
+        assert!(
+            cache.peers_that_have_seen(&key).unwrap().contains(&peer),
+            "the lookup returns the peer that saw the transaction"
+        );
+
+        for value in 0..=GOSSIP_CACHE_MAX_TRANSACTIONS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::Transaction(H256::from_low_u64_be(value)),
+                )
+                .unwrap();
+        }
+        cache.transactions.run_pending_tasks();
+
+        assert!(cache.transactions.entry_count() <= GOSSIP_CACHE_MAX_TRANSACTIONS);
+    }
+
+    #[test]
+    fn payloads_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+        let peer = IrysPeerId::from(irys_types::IrysAddress::from([7_u8; 20]));
+        let key =
+            GossipCacheKey::ExecutionPayload(B256::from(reth::revm::primitives::U256::from(1_u64)));
+        cache.record_seen(peer, key).unwrap();
+        assert!(
+            cache.peers_that_have_seen(&key).unwrap().contains(&peer),
+            "the lookup returns the peer that saw the execution payload"
+        );
+
+        for value in 0..=GOSSIP_CACHE_MAX_PAYLOADS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::ExecutionPayload(B256::from(
+                        reth::revm::primitives::U256::from(value),
+                    )),
+                )
+                .unwrap();
+        }
+        cache.payloads.run_pending_tasks();
+
+        assert!(cache.payloads.entry_count() <= GOSSIP_CACHE_MAX_PAYLOADS);
+    }
+
+    #[test]
+    fn ingress_proofs_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+
+        for value in 0..=GOSSIP_CACHE_MAX_INGRESS_PROOFS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::IngressProof(H256::from_low_u64_be(value)),
+                )
+                .unwrap();
+        }
+        cache.ingress_proofs.run_pending_tasks();
+
+        assert!(cache.ingress_proofs.entry_count() <= GOSSIP_CACHE_MAX_INGRESS_PROOFS);
     }
 }

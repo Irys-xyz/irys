@@ -340,12 +340,13 @@ async fn run_ingress_proof_anchor_edge_case(
         genesis_node.node_ctx.config.consensus.chain_id,
         edge_case_block.block_hash,
     )?;
+    let geometry = genesis_node.node_ctx.config.data_tree_geometry();
 
     info!(
         "Submitting ingress proof with anchor at height {} (block hash: {}, id: {})",
         edge_case_anchor_height,
         edge_case_block.block_hash,
-        edge_case_ingress_proof.id()
+        edge_case_ingress_proof.id(&geometry)
     );
 
     // Post chunks first so the node auto-generates an ingress proof once submit-confirmed.
@@ -377,7 +378,6 @@ async fn run_ingress_proof_anchor_edge_case(
     // The ingress-proof sweep re-anchors a held proof that is near expiry, and
     // the producer then promotes with the new anchor. Hold the generation lease
     // so the edge-case proof is the only proof until the block is mined.
-    let geometry = genesis_node.node_ctx.config.data_tree_geometry();
     let data_commitment = edge_data_tx.header.data_commitment(&geometry);
     let lease_deadline = Instant::now() + Duration::from_secs(seconds_to_wait as u64);
     let _generation_lease = loop {
@@ -443,7 +443,7 @@ async fn run_ingress_proof_anchor_edge_case(
                     eyre::bail!(
                         "Expected submit tx {} to NOT be promoted by ingress proof {}",
                         &edge_data_tx.header.id,
-                        &edge_case_ingress_proof.id(),
+                        &edge_case_ingress_proof.id(&geometry),
                     );
                 }
             } else if should_promote {
@@ -451,7 +451,7 @@ async fn run_ingress_proof_anchor_edge_case(
                 eyre::bail!(
                     "Expected submit tx {} to be promoted by ingress proof {}",
                     &edge_data_tx.header.id,
-                    &edge_case_ingress_proof.id(),
+                    &edge_case_ingress_proof.id(&geometry),
                 );
             } else {
                 info!("tx was NOT promoted as expected");

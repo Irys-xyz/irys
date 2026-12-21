@@ -97,11 +97,12 @@ impl From<ChunkIngressError> for GossipError {
             ChunkIngressError::Advisory(err) => match err {
                 // Retryable local conditions map to `RateLimited`. Otherwise
                 // gossip reports invalid data and can blame the sender.
-                AdvisoryChunkIngressError::Overloaded | AdvisoryChunkIngressError::PartialWrite => {
-                    Self::RateLimited
-                }
+                AdvisoryChunkIngressError::Overloaded
+                | AdvisoryChunkIngressError::PartialWrite
+                | AdvisoryChunkIngressError::NoLocalPlacement => Self::RateLimited,
                 other @ (AdvisoryChunkIngressError::PreHeaderOversizedBytes
                 | AdvisoryChunkIngressError::PreHeaderOversizedDataPath
+                | AdvisoryChunkIngressError::PreHeaderMalformedDataPath
                 | AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap
                 | AdvisoryChunkIngressError::PreHeaderInvalidOffset(_)
                 | AdvisoryChunkIngressError::Other(_)) => {

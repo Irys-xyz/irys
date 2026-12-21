@@ -20,14 +20,15 @@ const OFFSET_FLAG_CRC_PRESENT: u8 = 0x02;
 /// Encode one offset row: proof bytes (when stored), then a trailer of the
 /// CRC32C (little-endian, when the flag is set), the flags byte, and
 /// [`OFFSET_META_FORMAT`]. A stored CRC of zero is a real checksum; unknown
-/// is the flag being unset. The proof is a data chunk proof: a non-zero
-/// multiple of 32 bytes, siblings leaf to root, then the size witness. A
-/// one-chunk upload's proof is the 32-byte witness alone.
+/// is the flag being unset. The proof is a data tree v2 chunk path:
+/// `be32(c) ‖ R_c`, then the sibling hashes. A one-chunk upload's path is
+/// 36 bytes. The encoder stores the bytes it is given.
 ///
-/// The trailer follows the proof so LZ4 sees the upper siblings and the
-/// size witness that neighbouring proofs share. A measured checksum prefix
-/// costs more bytes on that shape. Values are length-delimited, so the format
-/// byte can sit last. The schema marker names the layout.
+/// The trailer follows the proof so LZ4 sees the upper siblings that
+/// neighbouring proofs share. A measured checksum prefix costs more bytes
+/// on that shape. The measurement predates the 36-byte prefix. Values are
+/// length-delimited, so the format byte can sit last. The schema marker
+/// names the layout.
 pub fn encode_offset_meta(meta: &OffsetMeta) -> eyre::Result<Vec<u8>> {
     let proof = meta.proof.as_deref().unwrap_or(&[]);
     let has_proof = meta.proof.is_some();
@@ -369,6 +370,17 @@ pub(super) struct DataRootPlacement {
     pub tx_start: i32,
     pub data_size: u64,
     pub data_root: [u8; 32],
+}
+
+impl From<PlacementRecord> for DataRootPlacement {
+    fn from(record: PlacementRecord) -> Self {
+        Self {
+            end: record.end,
+            tx_start: record.tx_start,
+            data_size: record.data_size,
+            data_root: record.data_root,
+        }
+    }
 }
 
 pub(super) fn encode_placement(value: &PlacementRecord) -> [u8; PLACEMENT_LEN] {

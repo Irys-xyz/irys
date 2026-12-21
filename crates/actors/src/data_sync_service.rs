@@ -8,8 +8,7 @@ use crate::{
     chunk_fetcher::ChunkFetcherFactory,
     chunk_ingress_service::{
         AdvisoryChunkIngressError, ChunkIngressError, ChunkIngressSource,
-        CriticalChunkIngressError, FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG,
-        facade::ChunkIngressFacadeImpl,
+        CriticalChunkIngressError, facade::ChunkIngressFacadeImpl,
     },
     metrics,
     services::ServiceSenders,
@@ -76,7 +75,7 @@ async fn attempt_data_sync_write(
             DataSyncWriteOutcome::MissingDataRootIndex
         }
         Err(e) => DataSyncWriteOutcome::Other(e.to_string()),
-        Ok(()) => {
+        Ok(_) => {
             // write_data_chunk only enqueues into pending_writes; get_chunk_type
             // can report Data before persistence. Keep the request in an
             // explicit awaiting-durability state until the normal batched sync
@@ -208,7 +207,7 @@ fn check_against_placement(
         return Err(DeliveryError::PlacementMismatch {
             expected: (data_root, tx_offset, data_size),
             detail: format!(
-                "fetched data_root {} tx_offset {} data_size {} does not match the local data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
+                "fetched data_root {} tx_offset {} data_size {} does not match the requested data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
                 unpacked.data_root, unpacked.tx_offset, unpacked.data_size,
             ),
         });
@@ -257,11 +256,91 @@ impl Drop for ActiveCounterGuard {
     }
 }
 
+/// The packed path opens `tx_offset` of the commitment the chunk claims.
+///
+/// This does not hash the chunk bytes. Call it before unpack.
+fn reject_unopened_packed_path(
+    geometry: &Geometry,
+    data_root: DataRoot,
+    data_size: u64,
+    tx_offset: TxChunkOffset,
+    data_path: &[u8],
+) -> Result<(), String> {
+    let commitment = irys_types::data_tree::data_commitment(geometry, data_root, data_size);
+    irys_types::data_tree::verify_data_chunk_path(
+        geometry, commitment, data_size, tx_offset, data_path,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("peer chunk data path failed before unpack: {error}"))
+}
+
+#[cfg(test)]
+mod packed_path_checks {
+    use super::reject_unopened_packed_path;
+    use irys_types::data_tree::Geometry;
+    use irys_types::{DataRoot, H256, TxChunkOffset};
+
+    #[test]
+    fn a_rewritten_chunk_index_fails_before_the_bytes_are_hashed() {
+        let geometry = Geometry::TESTING;
+        let data = vec![7_u8; 32];
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).expect("one chunk");
+        let proof = tree.chunk_proof(0).expect("chunk 0").into_bytes();
+        let root = DataRoot(H256(*tree.data_root().as_bytes()));
+        reject_unopened_packed_path(&geometry, root, 32, TxChunkOffset::from(0), &proof)
+            .expect("the honest path opens chunk 0");
+        let mut forged = proof;
+        forged[..4].copy_from_slice(&1_u32.to_be_bytes());
+        let error =
+            reject_unopened_packed_path(&geometry, root, 32, TxChunkOffset::from(0), &forged)
+                .expect_err("the embedded index is not the caller's index");
+        assert!(error.contains("before unpack"), "{error}");
+    }
+
+    #[test]
+    fn an_oversized_path_fails_before_the_bytes_are_hashed() {
+        let geometry = Geometry::TESTING;
+        let data = vec![7_u8; 32];
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).expect("one chunk");
+        let root = DataRoot(H256(*tree.data_root().as_bytes()));
+        let max_len = irys_data_tree::max_chunk_path_len();
+        assert_eq!(max_len, 1060);
+        let expected_len = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
+        let oversized = vec![0_u8; max_len + irys_data_tree::HASH_SIZE];
+        let error =
+            reject_unopened_packed_path(&geometry, root, 32, TxChunkOffset::from(0), &oversized)
+                .expect_err("a path longer than any chunk path is rejected");
+        assert_eq!(
+            error,
+            format!(
+                "peer chunk data path failed before unpack: proof length {} does not match {expected_len}",
+                oversized.len()
+            )
+        );
+        let commitment = irys_types::data_tree::data_commitment(&geometry, root, 32);
+        assert_eq!(
+            irys_types::data_tree::verify_data_chunk(
+                &geometry,
+                commitment,
+                32,
+                TxChunkOffset::from(0),
+                &data,
+                &oversized,
+            ),
+            Err(irys_data_tree::VerifyError::InvalidProofLength {
+                expected: expected_len,
+                actual: oversized.len(),
+            })
+        );
+    }
+}
+
 /// Unpack a peer body on the blocking pool. At mainnet packing iterations
 /// one 256 KiB chunk is tens of milliseconds of hashing, which must not hold
 /// the data-sync loop.
 async fn unpack_off_loop(
     chunk: ChunkFormat,
+    expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
     pipeline: &DeliveryPipeline,
 ) -> Result<UnpackedChunk, DeliveryError> {
     let chunk_size = usize::try_from(pipeline.data_tree_geometry.chunk_size())
@@ -291,6 +370,37 @@ async fn unpack_off_loop(
             return Err(DeliveryError::UnconfirmedPacking(error.to_string()));
         }
         return Err(DeliveryError::InvalidBody(error.to_string()));
+    }
+    // Packing is already checked. A route that carries a placement is the
+    // trusted triple: the peer must name it, and the path must open under it.
+    // With no placement the path is checked against the peer's own fields.
+    // Both run before the unpack permit. An anchored check follows unpack.
+    let (data_root, data_size, tx_offset) = match expected_placement {
+        Some((data_root, tx_offset, data_size)) => {
+            if packed.data_root != data_root
+                || packed.tx_offset != tx_offset
+                || packed.data_size != data_size
+            {
+                return Err(DeliveryError::PlacementMismatch {
+                    expected: (data_root, tx_offset, data_size),
+                    detail: format!(
+                        "fetched data_root {} tx_offset {} data_size {} does not match the local data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
+                        packed.data_root, packed.tx_offset, packed.data_size,
+                    ),
+                });
+            }
+            (data_root, data_size, tx_offset)
+        }
+        None => (packed.data_root, packed.data_size, packed.tx_offset),
+    };
+    if let Err(error) = reject_unopened_packed_path(
+        &pipeline.data_tree_geometry,
+        data_root,
+        data_size,
+        tx_offset,
+        &packed.data_path.0,
+    ) {
+        return Err(DeliveryError::InvalidBody(error));
     }
     let unpack_failed =
         |error: String| DeliveryError::Local(format!("could not unpack the peer chunk: {error}"));
@@ -327,7 +437,7 @@ async fn process_delivered_body(
     expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
     pipeline: &DeliveryPipeline,
 ) -> Result<UnpackedChunk, DeliveryError> {
-    let unpacked = unpack_off_loop(chunk, pipeline).await?;
+    let unpacked = unpack_off_loop(chunk, expected_placement, pipeline).await?;
     let unpacked = match expected_placement {
         Some((data_root, tx_offset, data_size)) => check_against_placement(
             unpacked,
@@ -1386,8 +1496,8 @@ impl DataSyncServiceInner {
                 let missing_local_placement = matches!(
                     &error,
                     DeliveryError::Ingress(ChunkIngressError::Advisory(
-                        AdvisoryChunkIngressError::Other(msg),
-                    )) if msg == FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG
+                        AdvisoryChunkIngressError::NoLocalPlacement,
+                    ))
                 ) && sm
                     .as_deref()
                     .is_some_and(|m| !m.is_data_root_index_ready_at(chunk_offset));
@@ -1423,9 +1533,9 @@ impl DataSyncServiceInner {
                     // penalize that peer, but the offset remains unresolved.
                     orchestrator.requeue_after_local_write_failure(chunk_offset)?;
                 }
-                return Err(eyre::eyre!(
-                    "data sync did not accept the peer body before durable write: {error}"
-                ));
+                let message =
+                    format!("data sync did not accept the peer body before durable write: {error}");
+                return Err(eyre::Report::new(error).wrap_err(message));
             }
         };
 
@@ -1590,16 +1700,48 @@ impl DataSyncServiceInner {
     }
 
     fn handle_peer_disconnection(&mut self, peer_addr: IrysAddress) {
-        // Remove peer from all orchestrators
-        for orchestrator in self.chunk_orchestrators.values_mut() {
-            orchestrator.remove_peer(peer_addr);
+        // Another peer can still serve this mining address. Excluding it
+        // would skip that peer on the next fetch.
+        let still_served = self.peer_list.peer_by_mining_address(&peer_addr).is_some();
+        if !still_served {
+            for orchestrator in self.chunk_orchestrators.values_mut() {
+                orchestrator.remove_peer(peer_addr);
+            }
         }
+        self.update_orchestrator_peers();
+    }
 
-        // Remove from peer list
-        self.active_peer_bandwidth_managers
-            .write()
-            .unwrap()
-            .remove(&peer_addr);
+    /// Point each manager at the peer the mining lookup selects now.
+    /// Drop a manager when no peer serves its address. An API change drops
+    /// interval hints from the previous endpoint.
+    fn reconcile_bandwidth_managers(&mut self) {
+        let mut forget: Vec<IrysAddress> = Vec::new();
+        {
+            let mut managers = self.active_peer_bandwidth_managers.write().unwrap();
+            let miners: Vec<IrysAddress> = managers.keys().copied().collect();
+            for miner in miners {
+                match self.peer_list.peer_by_mining_address(&miner) {
+                    Some(peer) => {
+                        let Some(manager) = managers.get_mut(&miner) else {
+                            continue;
+                        };
+                        if manager.peer_address.api != peer.address.api {
+                            forget.push(miner);
+                        }
+                        manager.peer_address = peer.address;
+                    }
+                    None => {
+                        managers.remove(&miner);
+                        forget.push(miner);
+                    }
+                }
+            }
+        }
+        for miner in forget {
+            for orchestrator in self.chunk_orchestrators.values_mut() {
+                orchestrator.assignee_intervals.forget(&miner);
+            }
+        }
     }
 
     fn synchronize_peers_and_orchestrators(&mut self) {
@@ -1849,7 +1991,40 @@ impl DataSyncServiceInner {
         }
     }
 
+    fn on_peer_event(&mut self, event: irys_domain::PeerEvent) {
+        match event {
+            irys_domain::PeerEvent::BecameActive { .. } => {
+                self.synchronize_peers_and_orchestrators();
+            }
+            irys_domain::PeerEvent::BecameInactive { mining_addr, .. } => {
+                debug!("Peer became inactive: {}", mining_addr);
+                self.synchronize_peers_and_orchestrators();
+            }
+            irys_domain::PeerEvent::PeerUpdated { mining_addr, .. } => {
+                // A key change can name a miner that has no manager yet.
+                // Build that manager from the epoch assignments before the
+                // orchestrators choose peers. An existing miner only refreshes.
+                let missing = !self
+                    .active_peer_bandwidth_managers
+                    .read()
+                    .unwrap()
+                    .contains_key(&mining_addr);
+                if missing {
+                    self.sync_peer_partition_assignments();
+                }
+                self.update_orchestrator_peers();
+            }
+            irys_domain::PeerEvent::PeerRemoved { mining_addr, .. } => {
+                debug!("Peer removed: {}", mining_addr);
+                self.handle_peer_disconnection(mining_addr);
+            }
+        }
+    }
+
     fn update_orchestrator_peers(&mut self) {
+        // PeerUpdated and resync do not rebuild an existing manager. The
+        // lookup may now name a different API for the same mining address.
+        self.reconcile_bandwidth_managers();
         let storage_modules = self.storage_modules.read().unwrap().clone();
         let sm_ids: Vec<StorageModuleId> = self.chunk_orchestrators.keys().copied().collect();
 
@@ -2136,21 +2311,7 @@ impl DataSyncService {
 
                 evt = peer_events_rx.recv() => {
                     match evt {
-                        Ok(
-                            irys_domain::PeerEvent::BecameActive { .. }
-                            | irys_domain::PeerEvent::BecameInactive { .. },
-                        ) => {
-                            self.inner.synchronize_peers_and_orchestrators();
-                        }
-                        Ok(irys_domain::PeerEvent::PeerUpdated { .. }) => {
-                            // Metadata changed; just refresh orchestrator peer sets
-                            self.inner.update_orchestrator_peers();
-                        }
-                        Ok(irys_domain::PeerEvent::PeerRemoved { mining_addr, .. }) => {
-                            // Treat same as disconnect
-                            debug!("Peer removed: {}", mining_addr);
-                            self.inner.handle_peer_disconnection(mining_addr);
-                        }
+                        Ok(event) => self.inner.on_peer_event(event),
                         Err(error) => match peer_event_channel_fault(error) {
                             PeerEventChannelFault::Lagged => {
                                 // Missed events; do a conservative resync
@@ -2375,10 +2536,15 @@ mod ingress_handoff_tests {
             &mut entropy,
             7,
         );
+        // The path is checked before the unpack permit. A stand-in path
+        // returns at once and never waits for that permit.
+        let geometry = irys_types::data_tree::Geometry::new(chunk_size as u64, 1)
+            .expect("one segment per chunk");
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, data).expect("test data tree");
         PackedChunk {
-            data_root: DataRoot(H256::repeat_byte(0x31)),
-            data_size: chunk_size as u64,
-            data_path: Base64(vec![1, 2, 3]),
+            data_root: DataRoot(H256(*tree.data_root().as_bytes())),
+            data_size: u64::try_from(data.len()).expect("data length"),
+            data_path: Base64(tree.chunk_proof(0).expect("chunk 0").into_bytes()),
             bytes: Base64(
                 irys_packing::packing_xor_vec_u8(entropy, data)
                     .expect("test data fits the entropy buffer"),
@@ -2440,7 +2606,7 @@ mod ingress_handoff_tests {
         let permits = Arc::clone(&blocked.unpack_permits);
         let waiting = tokio::spawn({
             let packed = packed.clone();
-            async move { unpack_off_loop(ChunkFormat::Packed(packed), &blocked).await }
+            async move { unpack_off_loop(ChunkFormat::Packed(packed), None, &blocked).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished(), "no permit, so no unpack");
@@ -2465,6 +2631,7 @@ mod ingress_handoff_tests {
         };
         let passed = unpack_off_loop(
             ChunkFormat::Unpacked(already.clone()),
+            None,
             &pipeline(0, chunk_size as u64),
         )
         .await
@@ -2496,7 +2663,7 @@ mod ingress_handoff_tests {
         };
         let result = tokio::time::timeout(
             super::DELIVERY_TIMEOUT,
-            unpack_off_loop(ChunkFormat::Packed(packed), &pipe),
+            unpack_off_loop(ChunkFormat::Packed(packed), None, &pipe),
         )
         .await
         .expect("the packing check rejects the chunk inside the delivery timeout");
@@ -2517,7 +2684,7 @@ mod ingress_handoff_tests {
         let chunk_size = 64_usize;
         let mut packed = packed_chunk(&[0_u8; 64], chunk_size);
         packed.bytes.0.push(0);
-        let error = unpack_off_loop(ChunkFormat::Packed(packed), &pipeline(1, 64))
+        let error = unpack_off_loop(ChunkFormat::Packed(packed), None, &pipeline(1, 64))
             .await
             .expect_err("an oversized body is rejected");
         assert!(matches!(error, DeliveryError::InvalidBody(_)), "{error}");
@@ -2536,12 +2703,98 @@ mod ingress_handoff_tests {
         };
         let error = unpack_off_loop(
             ChunkFormat::Unpacked(unpacked),
+            None,
             &pipeline(0, chunk_size as u64),
         )
         .await
         .expect_err("an oversized unpacked body is rejected");
         assert!(matches!(error, DeliveryError::InvalidBody(_)), "{error}");
         assert!(error.is_peer_fault());
+    }
+
+    /// The peer's path would open under its own fields. The route names another
+    /// placement, so the body is rejected before the unpack permit.
+    #[tokio::test]
+    async fn packed_body_for_another_placement_is_rejected_before_the_unpack_permit() {
+        let chunk_size = 32_usize;
+        let packed = packed_chunk(&[7_u8; 32], chunk_size);
+        let pipe = pipeline(0, chunk_size as u64);
+        let placement = Some((
+            DataRoot(H256::repeat_byte(0x99)),
+            packed.tx_offset,
+            packed.data_size,
+        ));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            unpack_off_loop(ChunkFormat::Packed(packed), placement, &pipe),
+        )
+        .await
+        .expect("a placement mismatch returns before the unpack permit");
+        assert!(
+            matches!(result, Err(DeliveryError::PlacementMismatch { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// The fields match the placement. A path that does not open under that
+    /// placement is the peer's fault, and it returns before the unpack permit.
+    #[tokio::test]
+    async fn a_path_that_does_not_open_under_the_placement_is_rejected_before_the_permit() {
+        let chunk_size = 32_usize;
+        let mut packed = packed_chunk(&[7_u8; 32], chunk_size);
+        packed.data_path.0[4] ^= 1;
+        let pipe = pipeline(0, chunk_size as u64);
+        let placement = Some((packed.data_root, packed.tx_offset, packed.data_size));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            unpack_off_loop(ChunkFormat::Packed(packed), placement, &pipe),
+        )
+        .await
+        .expect("a bad path returns before the unpack permit");
+        let Err(DeliveryError::InvalidBody(message)) = result else {
+            panic!("expected InvalidBody, got {result:?}");
+        };
+        assert!(message.contains("before unpack"), "{message}");
+    }
+
+    /// Wrong packing and a placement mismatch together. Packing is checked
+    /// first, so the body is invalid peer data and not a placement mismatch.
+    #[tokio::test]
+    async fn packing_is_checked_before_the_placement() {
+        let partition_hash = H256::repeat_byte(0x44);
+        let miner_a = IrysAddress::repeat_byte(0xA1);
+        let pipe = pipeline_for(
+            0,
+            32,
+            block_tree_with_assignment(partition_hash, miner_a, 3),
+        );
+        let packed = PackedChunk {
+            partition_hash,
+            packing_address: miner_a,
+            bytes: Base64(vec![1_u8; 32]),
+            data_size: 32,
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix {
+                iterations: u32::MAX,
+            })
+        };
+        let placement = Some((
+            DataRoot(H256::repeat_byte(0x99)),
+            TxChunkOffset::from(1),
+            64,
+        ));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            unpack_off_loop(ChunkFormat::Packed(packed), placement, &pipe),
+        )
+        .await
+        .expect("the packing check returns before the unpack permit");
+        let Err(DeliveryError::InvalidBody(message)) = result else {
+            panic!("expected the packing check, got {result:?}");
+        };
+        assert!(
+            message.contains("assignment packing"),
+            "packing check must run before the placement check, got {message}"
+        );
     }
 
     #[tokio::test]
@@ -2695,13 +2948,21 @@ mod ingress_proof_peer_tests {
         let irys = IrysSigner::random_signer(&config.consensus);
         let tx = irys.create_transaction(data_bytes, H256::zero()).unwrap();
         let tx = irys.sign_transaction(tx).unwrap();
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
+            DataLedger::Submit,
         )
         .expect("index");
         assert!(sm.write_chunk(
@@ -2988,12 +3249,18 @@ mod write_outcome_tests {
         let tx = signer
             .create_transaction(vec![0xcd; chunk_size as usize], H256::zero())
             .expect("tx");
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Publish,
         )
         .expect("index transaction");
         let chunk = tx.data_chunks().expect("chunk").remove(0);
@@ -3172,13 +3439,18 @@ mod peer_chunk_validation_tests {
             .expect("tx");
         let good = tx.data_chunks().expect("chunk").remove(0);
         let offset = PartitionChunkOffset::from(0_u32);
-        let (_root, proofs) =
-            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Publish,
         )
         .expect("index transaction");
 
@@ -3270,10 +3542,7 @@ mod peer_chunk_validation_tests {
         )
         .await
         .expect_err("bytes the proof does not open must not be stored");
-        assert!(
-            err.to_string().contains("commitment does not match"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("proven chunk root"), "{err}");
         assert!(!sm.is_data_write_pending_at(offset));
         assert!(
             inner.chunk_orchestrators[&sm.id].chunk_requests[&offset]
@@ -3337,16 +3606,23 @@ mod peer_chunk_validation_tests {
             .expect("foreign tx");
         let foreign_tx = signer.sign_transaction(foreign_tx).expect("sign foreign");
         let (_root, local_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            local_tx.header.ledger_id,
             std::slice::from_ref(&local_tx.header),
-        );
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         let (_root, foreign_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            foreign_tx.header.ledger_id,
             std::slice::from_ref(&foreign_tx.header),
-        );
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &local_tx.header,
             &local_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Publish,
         )
         .expect("index local tx at offset 0");
         sm.index_transaction_data(
@@ -3354,6 +3630,7 @@ mod peer_chunk_validation_tests {
             &foreign_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
+            DataLedger::Publish,
         )
         .expect("index foreign tx at offset 1");
 
@@ -3487,14 +3764,20 @@ mod peer_chunk_validation_tests {
             .expect("sign delivered");
         let mut placed_header = delivered_tx.header.clone();
         placed_header.data_size = 3 * chunk_size;
+        // The path leaf must name Submit, not the header default.
+        placed_header.ledger_id = u32::from(DataLedger::Submit);
         let (_root, placed_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            placed_header.ledger_id,
             std::slice::from_ref(&placed_header),
-        );
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &placed_header,
             &placed_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 2)),
             0,
+            DataLedger::Submit,
         )
         .expect("index the placed tx at offsets 0 to 2");
 
@@ -3631,14 +3914,21 @@ mod peer_chunk_validation_tests {
         let tx = signer.sign_transaction(tx).expect("sign");
         let chunk = tx.data_chunks().expect("chunk").remove(0);
         if index {
+            // The path leaf must name this module's ledger, not the header default.
+            let mut header = tx.header;
+            header.ledger_id = u32::from(ledger);
             let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-                std::slice::from_ref(&tx.header),
-            );
+                header.ledger_id,
+                std::slice::from_ref(&header),
+                config.consensus.chunk_size,
+            )
+            .unwrap();
             sm.index_transaction_data(
-                &tx.header,
+                &header,
                 &proofs[0].proof,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 0,
+                ledger,
             )
             .expect("index tx");
         }
@@ -3661,9 +3951,7 @@ mod peer_chunk_validation_tests {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let result = if reject.load(Ordering::SeqCst) {
                         Err(ChunkIngressError::Advisory(
-                            AdvisoryChunkIngressError::Other(
-                                super::FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG.to_string(),
-                            ),
+                            AdvisoryChunkIngressError::NoLocalPlacement,
                         ))
                     } else {
                         Ok(())
@@ -3830,11 +4118,12 @@ mod peer_chunk_validation_tests {
         .await
         .expect_err("ingress did not store the fetched body");
 
-        assert!(
-            error
-                .to_string()
-                .contains(super::FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG)
-        );
+        assert!(matches!(
+            error.downcast_ref::<super::DeliveryError>(),
+            Some(super::DeliveryError::Ingress(ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::NoLocalPlacement
+            )))
+        ));
         assert_eq!(h.ingested.load(Ordering::SeqCst), 1);
         assert!(!h.sm.is_data_write_pending_at(offset));
         let request = &h.inner.chunk_orchestrators[&h.sm.id].chunk_requests[&offset];
@@ -4035,9 +4324,13 @@ mod peer_chunk_validation_tests {
         let replacement_tx = signer
             .sign_transaction(replacement_tx)
             .expect("sign replacement");
+        let ledger = DataLedger::ThirtyDay;
         let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            ledger.get_id(),
             std::slice::from_ref(&replacement_tx.header),
-        );
+            h.inner.config.consensus.chunk_size,
+        )
+        .expect("replacement tx root");
         h.sm.rollback_unassigned_range(
             offset,
             offset,
@@ -4050,6 +4343,7 @@ mod peer_chunk_validation_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             1,
+            ledger,
         )
         .expect("index replacement placement");
         assert_ne!(
@@ -4203,10 +4497,7 @@ mod peer_chunk_validation_tests {
         )
         .await
         .expect_err("bytes the proof does not open must not be stored");
-        assert!(
-            error.to_string().contains("commitment does not match"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("proven chunk root"), "{error}");
         assert!(!h.sm.is_data_write_pending_at(offset));
         assert_eq!(h.ingested.load(Ordering::SeqCst), 0);
     }
@@ -4714,6 +5005,430 @@ mod entropy_peer_sync_tests {
 }
 
 #[cfg(test)]
+mod bandwidth_manager_reconcile_tests {
+    use super::DataSyncServiceInner;
+    use crate::chunk_fetcher::{ChunkFetcherFactory, MockChunkFetcher};
+    use crate::services::ServiceSenders;
+    use irys_database::DatabaseProvider;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
+    use irys_testing_utils::TempDirBuilder;
+    use irys_types::{
+        Config, DataLedger, H256, IrysAddress, IrysBlockHeader, IrysPeerId, LedgerChunkOffset,
+        PartitionChunkOffset, PeerAddress, PeerListItem, PeerScore, ProtocolVersion,
+        partition::PartitionAssignment, partition_chunk_offset_ie,
+    };
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{Arc, RwLock},
+        time::{Duration, Instant},
+    };
+
+    /// Two peers share one mining address. The bandwidth manager is created
+    /// while the later peer owns the lookup, so it starts on that peer's API.
+    struct SharedMining {
+        inner: DataSyncServiceInner,
+        request_log: Arc<RwLock<Vec<(LedgerChunkOffset, SocketAddr)>>>,
+        peer_list: PeerList,
+        mining: IrysAddress,
+        peer_a: IrysPeerId,
+        peer_b: IrysPeerId,
+        api_a: SocketAddr,
+        api_b: SocketAddr,
+        sm_id: usize,
+        _tmp: irys_testing_utils::tempfile::TempDir,
+    }
+
+    impl SharedMining {
+        fn open() -> Self {
+            let tmp = TempDirBuilder::new().with_tracing().build();
+            let config =
+                Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
+            let mining = IrysAddress::from([0x11; 20]);
+            let api_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)), 19001);
+            let api_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)), 19002);
+            let peer_a = IrysPeerId::from([0xA1; 20]);
+            let peer_b = IrysPeerId::from([0xB1; 20]);
+            let pa = PartitionAssignment {
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(0),
+                miner_address: mining,
+                partition_hash: H256::from([0x44; 32]),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+            };
+            let sm_id = 7_usize;
+            let sm = Arc::new(
+                StorageModule::new(
+                    &StorageModuleInfo {
+                        id: sm_id,
+                        partition_assignment: Some(pa),
+                        submodules: vec![(
+                            partition_chunk_offset_ie!(0, 4),
+                            tmp.path().join("chunks"),
+                        )],
+                    },
+                    &config,
+                )
+                .expect("storage module"),
+            );
+            sm.pack_with_zeros();
+            assert!(
+                !sm.get_intervals(ChunkType::Entropy).is_empty(),
+                "the module must have entropy before peer sync, or no manager is created"
+            );
+
+            let db = DatabaseProvider::for_testing(
+                &(tmp.path().join("db")),
+                &(tmp.path().join("db")).join("cache"),
+            )
+            .expect("db");
+            let (service_senders, _receivers) = ServiceSenders::new();
+            let peer_list = PeerList::from_peers(
+                Vec::new(),
+                service_senders.peer_network.clone(),
+                &config,
+                tokio::sync::broadcast::channel(8).0,
+            )
+            .expect("peer list");
+            // The later insert owns the mining lookup.
+            peer_list.add_or_update_peer(peer_item(peer_a, mining, api_a, 1), true);
+            peer_list.add_or_update_peer(peer_item(peer_b, mining, api_b, 2), true);
+            assert_eq!(
+                peer_list
+                    .peer_by_mining_address(&mining)
+                    .expect("shared mining address")
+                    .peer_id,
+                peer_b,
+                "the later peer must own the lookup before the manager is created"
+            );
+
+            let mut genesis = IrysBlockHeader::new_mock_header();
+            {
+                use irys_testing_utils::IrysBlockHeaderTestExt as _;
+                genesis.test_sign();
+            }
+            let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+            let block_tree_guard =
+                irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+            {
+                let tip = block_tree_guard.read().tip;
+                let mut tree = block_tree_guard.write();
+                let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
+                let mut snapshot = irys_domain::EpochSnapshot::default();
+                snapshot
+                    .partition_assignments
+                    .data_partitions
+                    .insert(pa.partition_hash, pa);
+                entry.epoch_snapshot = Arc::new(snapshot);
+            }
+
+            let mock = Arc::new(MockChunkFetcher::new(u32::from(DataLedger::Submit) as usize));
+            let request_log = Arc::clone(&mock.request_log);
+            let chunk_fetcher_factory: ChunkFetcherFactory = Box::new(move |_| mock.clone());
+            let inner = DataSyncServiceInner::new(
+                block_tree_guard,
+                Arc::new(RwLock::new(vec![sm])),
+                peer_list.clone(),
+                db,
+                chunk_fetcher_factory,
+                service_senders,
+                config,
+                tokio::runtime::Handle::current(),
+                irys_domain::ChainSyncState::new(false, false),
+            );
+            {
+                let managers = inner.active_peer_bandwidth_managers.read().unwrap();
+                let manager = managers
+                    .get(&mining)
+                    .expect("a manager for the shared mining address");
+                assert_eq!(
+                    manager.peer_address.api, api_b,
+                    "the manager must start on the lookup owner's API"
+                );
+            }
+
+            Self {
+                inner,
+                request_log,
+                peer_list,
+                mining,
+                peer_a,
+                peer_b,
+                api_a,
+                api_b,
+                sm_id,
+                _tmp: tmp,
+            }
+        }
+
+        /// The assignee answered this partition and holds nothing. Dispatch
+        /// skips that miner until the hint is dropped.
+        fn block_with_empty_answer(&mut self) {
+            self.inner
+                .chunk_orchestrators
+                .get_mut(&self.sm_id)
+                .expect("orchestrator")
+                .assignee_intervals
+                .insert_known(self.mining, (0, 3), Vec::new(), Instant::now());
+        }
+
+        /// One ledger fetch. `None` when dispatch does not start a request.
+        async fn fetch(&mut self, partition_offset: u32) -> Option<SocketAddr> {
+            let before = self.request_log.read().unwrap().len();
+            let started = {
+                let orchestrator = self
+                    .inner
+                    .chunk_orchestrators
+                    .get_mut(&self.sm_id)
+                    .expect("orchestrator");
+                let offset = PartitionChunkOffset::from(partition_offset);
+                orchestrator.queue_pending_for_test(offset);
+                orchestrator
+                    .chunk_requests
+                    .get_mut(&offset)
+                    .expect("queued offset")
+                    .local_cache_miss = true;
+                orchestrator.dispatch_next()
+            };
+            if !started {
+                return None;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let observed = {
+                    let log = self.request_log.read().unwrap();
+                    (log.len() > before).then(|| log[before].1)
+                };
+                if let Some(api) = observed {
+                    return Some(api);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    fn peer_item(
+        peer_id: IrysPeerId,
+        mining: IrysAddress,
+        api: SocketAddr,
+        last_seen: u64,
+    ) -> PeerListItem {
+        PeerListItem {
+            peer_id,
+            mining_address: mining,
+            address: PeerAddress {
+                gossip: api,
+                api,
+                ..Default::default()
+            },
+            reputation_score: PeerScore::new(PeerScore::INITIAL),
+            is_online: true,
+            protocol_version: ProtocolVersion::V2,
+            last_seen,
+            ..Default::default()
+        }
+    }
+
+    async fn assert_starts_on_lookup_owner(shared: &mut SharedMining) {
+        assert_eq!(
+            shared.fetch(0).await,
+            Some(shared.api_b),
+            "before the peer change, the fetch must use the lookup owner's API"
+        );
+    }
+
+    /// Breaks if a mining-key change leaves the manager on the old API, or
+    /// refreshes the API but keeps a hint that skips the miner.
+    #[tokio::test]
+    async fn next_fetch_follows_the_mining_lookup_after_the_owner_changes_key() {
+        let mut shared = SharedMining::open();
+        assert_starts_on_lookup_owner(&mut shared).await;
+        shared.block_with_empty_answer();
+
+        let mut moved = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
+        moved.mining_address = IrysAddress::from([0x22; 20]);
+        shared.peer_list.add_or_update_peer(moved, true);
+        assert_eq!(
+            shared
+                .peer_list
+                .peer_by_mining_address(&shared.mining)
+                .expect("surviving owner")
+                .peer_id,
+            shared.peer_a
+        );
+        // PeerUpdated refreshes orchestrator membership and does not rebuild
+        // managers. The stale API must still be replaced on this path.
+        shared.inner.update_orchestrator_peers();
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(shared.api_a),
+            "the next fetch must use the peer that now serves the mining address"
+        );
+    }
+
+    /// Breaks if a mining-key change only refreshes managers that already
+    /// exist. The new key is already assigned to this slot. The peer stays
+    /// active, so only `PeerUpdated` fires. The old key has no copy of the
+    /// offset. The fetch must use the peer that now serves the new key.
+    #[tokio::test]
+    async fn peer_update_fetches_from_a_newly_assigned_key() {
+        let mut shared = SharedMining::open();
+        let new_mining = IrysAddress::from([0x22; 20]);
+        {
+            let tip = shared.inner.block_tree.read().tip;
+            let mut tree = shared.inner.block_tree.write();
+            let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
+            let mut snapshot = (*entry.epoch_snapshot).clone();
+            let pa = PartitionAssignment {
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(0),
+                miner_address: new_mining,
+                partition_hash: H256::from([0x45; 32]),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &shared.inner.config.consensus,
+                ),
+            };
+            snapshot
+                .partition_assignments
+                .data_partitions
+                .insert(pa.partition_hash, pa);
+            entry.epoch_snapshot = Arc::new(snapshot);
+        }
+        assert!(
+            shared
+                .inner
+                .active_peer_bandwidth_managers
+                .read()
+                .unwrap()
+                .get(&new_mining)
+                .is_none(),
+            "the new key has no manager until the update"
+        );
+
+        let mut moved = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
+        moved.mining_address = new_mining;
+        shared.peer_list.add_or_update_peer(moved, true);
+        let updated = shared
+            .peer_list
+            .peer_by_id(&shared.peer_b)
+            .expect("peer b after the key change");
+        assert_eq!(updated.mining_address, new_mining);
+        assert!(
+            shared
+                .peer_list
+                .peer_by_id(&shared.peer_a)
+                .expect("peer a")
+                .is_active(),
+            "the peer that keeps the old key stays active, so no activation resync runs"
+        );
+        assert!(
+            updated.is_active(),
+            "the peer stays active, so the update is the only event"
+        );
+
+        shared
+            .inner
+            .on_peer_event(irys_domain::PeerEvent::PeerUpdated {
+                mining_addr: new_mining,
+                peer: updated,
+            });
+        shared.block_with_empty_answer();
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(shared.api_b),
+            "the update must fetch from the peer that serves the new assigned key"
+        );
+    }
+
+    /// Breaks if removing the lookup owner drops the manager while another
+    /// peer still serves the address, or excludes that address.
+    #[tokio::test]
+    async fn next_fetch_follows_the_mining_lookup_after_the_owner_is_removed() {
+        let mut shared = SharedMining::open();
+        assert_starts_on_lookup_owner(&mut shared).await;
+        shared.block_with_empty_answer();
+
+        shared
+            .peer_list
+            .remove_peer_by_api_address(&shared.api_b)
+            .expect("removed peer b");
+        assert_eq!(
+            shared
+                .peer_list
+                .peer_by_mining_address(&shared.mining)
+                .expect("surviving owner")
+                .peer_id,
+            shared.peer_a
+        );
+        shared.inner.handle_peer_disconnection(shared.mining);
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(shared.api_a),
+            "the next fetch must use the peer that still serves the mining address"
+        );
+    }
+
+    /// Breaks if removing a peer that shares the address drops the manager
+    /// for the peer that still owns the lookup.
+    #[tokio::test]
+    async fn next_fetch_keeps_the_lookup_owner_after_the_other_peer_is_removed() {
+        let mut shared = SharedMining::open();
+        assert_starts_on_lookup_owner(&mut shared).await;
+
+        shared
+            .peer_list
+            .remove_peer_by_api_address(&shared.api_a)
+            .expect("removed peer a");
+        assert_eq!(
+            shared
+                .peer_list
+                .peer_by_mining_address(&shared.mining)
+                .expect("lookup owner")
+                .peer_id,
+            shared.peer_b
+        );
+        shared.inner.handle_peer_disconnection(shared.mining);
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(shared.api_b),
+            "the next fetch must stay on the peer that still serves the mining address"
+        );
+    }
+
+    /// Breaks if a resync keeps the previous API through `or_insert`, or
+    /// refreshes it but still skips the miner because of the old hint.
+    #[tokio::test]
+    async fn next_fetch_uses_the_new_api_after_partition_resync() {
+        let mut shared = SharedMining::open();
+        assert_starts_on_lookup_owner(&mut shared).await;
+        shared.block_with_empty_answer();
+
+        let new_api = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)), 19099);
+        let mut peer_b = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
+        peer_b.address.api = new_api;
+        shared.peer_list.add_or_update_peer(peer_b, true);
+        shared
+            .inner
+            .handle_message(super::DataSyncServiceMessage::SyncPartitions)
+            .await
+            .expect("resync");
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(new_api),
+            "the next fetch must use the peer's current API"
+        );
+    }
+}
+
+#[cfg(test)]
 mod residual_scan_tests {
     use super::DataSyncServiceInner;
     use super::chunk_orchestrator::LOW_OFFSET_PROBE_THRESHOLD;
@@ -4760,13 +5475,18 @@ mod residual_scan_tests {
             .create_transaction(data, H256::zero())
             .expect("transaction");
         let tx = signer.sign_transaction(tx).expect("signed transaction");
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            irys_types::DataLedger::Publish,
         )
         .expect("index");
 

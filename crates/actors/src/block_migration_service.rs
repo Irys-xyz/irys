@@ -1668,6 +1668,9 @@ mod tests {
                 data_root: DataRoot(data_root),
                 // Submit-ledger entries already carry Publish-targeting txs.
                 ledger_id: DataLedger::Publish as u32,
+                // The index rejects a zero data size. One byte is enough:
+                // this fixture checks inclusion heights, not chunk totals.
+                data_size: 1,
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
@@ -2786,31 +2789,47 @@ mod tests {
         // Indexed placements: one for the orphaned tx spanning both modules
         // (block 1), one for a genesis-range tx that must survive (block 0).
         let placement_tx = |data_size: u64| {
-            irys_types::DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-                tx: irys_types::DataTransactionHeaderV1 {
-                    data_root: DataRoot(H256::random()),
-                    data_size,
-                    ..Default::default()
+            let header = irys_types::DataTransactionHeader::V1(
+                irys_types::DataTransactionHeaderV1WithMetadata {
+                    tx: irys_types::DataTransactionHeaderV1 {
+                        data_root: DataRoot(H256::random()),
+                        data_size,
+                        ledger_id: DataLedger::Submit.get_id(),
+                        ..Default::default()
+                    },
+                    metadata: irys_types::DataTransactionMetadata::new(),
                 },
-                metadata: irys_types::DataTransactionMetadata::new(),
-            })
+            );
+            let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+                DataLedger::Submit.get_id(),
+                std::slice::from_ref(&header),
+                config.consensus.chunk_size,
+            )?;
+            Ok::<_, eyre::Report>((header, proofs[0].proof.clone()))
         };
         let chunk_size = config.consensus.chunk_size;
+        let (orphan_tx, orphan_path) = placement_tx(5 * chunk_size)?;
         let geometry = config.data_tree_geometry();
-        let orphan_tx = placement_tx(5 * chunk_size);
         let orphan_commitment = orphan_tx.data_commitment(&geometry);
         let orphan_range =
             LedgerChunkRange(ii(LedgerChunkOffset::from(3), LedgerChunkOffset::from(7)));
         for module in &modules {
-            module.index_transaction_data(&orphan_tx, &vec![1, 2, 3], orphan_range, 1)?;
+            module.index_transaction_data(
+                &orphan_tx,
+                &orphan_path,
+                orphan_range,
+                1,
+                DataLedger::Submit,
+            )?;
         }
-        let genesis_tx = placement_tx(3 * chunk_size);
+        let (genesis_tx, genesis_path) = placement_tx(3 * chunk_size)?;
         let genesis_commitment = genesis_tx.data_commitment(&geometry);
         modules[0].index_transaction_data(
             &genesis_tx,
-            &vec![4, 5, 6],
+            &genesis_path,
             LedgerChunkRange(ii(LedgerChunkOffset::from(0), LedgerChunkOffset::from(2))),
             0,
+            DataLedger::Submit,
         )?;
         assert_eq!(
             modules[0]
@@ -3132,11 +3151,8 @@ mod tests {
             submodule.db.update(|tx| {
                 tx.add_tx_leaf_binding(
                     tx_path_hash,
-                    &TxLeafBinding {
-                        data_root: shared_data_root,
-                        prefix_hash: H256::zero(),
-                        data_commitment: shared_commitment,
-                    },
+                    &TxLeafBinding::from_header(DataLedger::Submit.get_id(), &orphan_tx),
+                    &config.data_tree_geometry(),
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset::from(start),

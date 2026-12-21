@@ -135,6 +135,7 @@ impl P2PService {
         broadcast_data_receiver: UnboundedReceiver<Traced<GossipBroadcastMessageV2>>,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
+        chunk_size: u64,
     ) -> Self {
         Self::with_circuit_breaker(
             mining_address,
@@ -142,6 +143,7 @@ impl P2PService {
             broadcast_data_receiver,
             runtime_handle,
             max_peer_response_bytes,
+            chunk_size,
             CircuitBreakerManager::new(CircuitBreakerConfig::p2p_defaults()),
         )
     }
@@ -156,6 +158,7 @@ impl P2PService {
         broadcast_data_receiver: UnboundedReceiver<Traced<GossipBroadcastMessageV2>>,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
+        chunk_size: u64,
         circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     ) -> Self {
         let cache = Arc::new(GossipCache::new());
@@ -167,6 +170,7 @@ impl P2PService {
             peer_id,
             runtime_handle.clone(),
             max_peer_response_bytes,
+            chunk_size,
             circuit_breaker,
         );
 

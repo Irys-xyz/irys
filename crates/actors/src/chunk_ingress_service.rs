@@ -7,7 +7,6 @@ pub(crate) mod metrics;
 pub mod pending_chunks;
 pub(crate) mod pending_ingress_proofs;
 
-pub(crate) use chunks::FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG;
 pub use chunks::{AdvisoryChunkIngressError, ChunkIngressError, CriticalChunkIngressError};
 pub use http_admission::{HttpChunkEnqueueError, enqueue_http_chunk};
 pub use ingress_proofs::{
@@ -225,7 +224,9 @@ pub(crate) struct ChunkIngressServiceInner {
     pub(crate) recent_valid_chunks: tokio::sync::RwLock<LruCache<ChunkKey, ()>>,
     /// Sent chunks that every storage placement holds or has accepted.
     /// These chunks have no cache row.
-    /// A replay skips the placement scan, proof check, and module write.
+    /// A replay skips the proof check and the module write only while the
+    /// current assignments still read the chunk as `Data`. Otherwise the key
+    /// is dropped and the scan runs.
     /// It still verifies the body before it replaces a missing parked copy.
     /// The key can outlive the parked chunk.
     /// A header can drain the copy, or the pending map can remove it.

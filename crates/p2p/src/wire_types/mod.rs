@@ -39,13 +39,17 @@ pub(crate) use node_info::*;
 
 // Canonical `irys_types` DTOs whose JSON serialization is byte-identical to
 // the V2 gossip wire format (pinned by `gossip_fixture_tests.rs`).
+// Both block header versions and strict data transaction input (including
+// duplicate-key rejection and required metadataFormat) use canonical serde.
 #[cfg(test)]
 pub(crate) use irys_types::{
-    BlockBody, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2, DataTransactionHeader,
-    IngressProof, IrysBlockHeader, IrysTransactionResponse,
+    BlockBody, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2, IngressProof,
+    IrysTransactionResponse,
     v2::{GossipDataRequestV2, GossipDataV2},
 };
-pub(crate) use irys_types::{GossipRequestV2, UnpackedChunk, v2::ChunkAnnouncement};
+pub(crate) use irys_types::{
+    DataTransactionHeader, GossipRequestV2, IrysBlockHeader, UnpackedChunk, v2::ChunkAnnouncement,
+};
 
 // Envelope/response types defined in `crate::types` and serialized directly
 // into gossip HTTP responses.

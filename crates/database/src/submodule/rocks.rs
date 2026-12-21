@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use eyre::WrapErr as _;
 use irys_types::{
     ChunkDataPath, ChunkPathHash, DataCommitment, DataRoot, DatabaseConfig, H256,
-    PartitionChunkOffset, TxPathHash,
+    PartitionChunkOffset, TxPathHash, data_tree::Geometry,
 };
 use reth_db::table::{Decode as _, Encode};
 use rocksdb::{
@@ -2009,15 +2009,7 @@ impl RocksSubmoduleStore {
                 None => findings.push(format!(
                     "interval at {start} for {root} has no data-commitment row"
                 )),
-                Some(point)
-                    if (point.end, point.tx_start, point.data_size, point.data_root)
-                        != (
-                            record.end,
-                            record.tx_start,
-                            record.data_size,
-                            record.data_root,
-                        ) =>
-                {
+                Some(point) if *point != records::DataRootPlacement::from(*record) => {
                     findings.push(format!(
                         "data-commitment row {root} at {start} does not match its interval"
                     ));
@@ -2029,10 +2021,7 @@ impl RocksSubmoduleStore {
             match intervals.get(start) {
                 Some(record)
                     if DataCommitment(H256(record.data_commitment)) == *root
-                        && record.end == point.end
-                        && record.tx_start == point.tx_start
-                        && record.data_size == point.data_size
-                        && record.data_root == point.data_root => {}
+                        && records::DataRootPlacement::from(*record) == *point => {}
                 Some(_) => findings.push(format!(
                     "data-commitment placement {root} at {start} does not match its interval"
                 )),
@@ -3946,7 +3935,7 @@ pub struct RocksWrite<'a> {
     snap: &'a rocksdb::Snapshot<'a>,
     overlay: Overlay,
     /// Leaf bindings seen in this batch. RocksDB v1 does not store them.
-    bindings: HashMap<H256, TxLeafBinding>,
+    bindings: HashMap<H256, (TxLeafBinding, DataCommitment)>,
     /// Interval starts in this batch that still need a data-commitment info.
     unfilled: Vec<(u32, DataCommitment)>,
     origin: Option<records::PlacementOrigin>,
@@ -4003,7 +3992,7 @@ impl<'a> RocksWrite<'a> {
         let existing = self.rows().placement_intervals_touching(start, end)?;
         let next = match tx_path_hash {
             Some(hash) => {
-                let binding = self.bindings.get(&hash).ok_or_else(|| {
+                let (binding, data_commitment) = self.bindings.get(&hash).ok_or_else(|| {
                     eyre::eyre!(
                         "RocksDB v1 interval requires a tx leaf binding in this batch before the interval is written"
                     )
@@ -4013,21 +4002,21 @@ impl<'a> RocksWrite<'a> {
                 for row in &existing {
                     if row.start <= end.0
                         && row.value.end >= start.0
-                        && row.value.data_commitment != binding.data_commitment.0.0
+                        && row.value.data_commitment != data_commitment.0.0
                     {
                         let existing = DataCommitment(H256(row.value.data_commitment));
-                        tracing::error!(%start, %end, %existing, incoming = %binding.data_commitment,
+                        tracing::error!(%start, %end, %existing, incoming = %data_commitment,
                             "refusing placement over a different data commitment");
                         eyre::bail!(
                             "placement [{start}, {end}] for {} overlaps live commitment {existing}",
-                            binding.data_commitment
+                            data_commitment
                         );
                     }
                 }
                 Some(records::fresh_placement(
                     end.0,
                     binding.data_root,
-                    binding.data_commitment,
+                    *data_commitment,
                     self.origin,
                 ))
             }
@@ -4106,12 +4095,7 @@ impl<'a> RocksWrite<'a> {
     }
 
     fn put_data_root_point(&mut self, row: &records::PlacementSpan) {
-        let value = records::DataRootPlacement {
-            end: row.value.end,
-            tx_start: row.value.tx_start,
-            data_size: row.value.data_size,
-            data_root: row.value.data_root,
-        };
+        let value = records::DataRootPlacement::from(row.value);
         self.put_bytes(
             Cf::DataRoots,
             &records::data_root_key(&DataCommitment(H256(row.value.data_commitment)), row.start),
@@ -4955,6 +4939,23 @@ impl RocksRead<'_> {
         Ok(rows)
     }
 
+    pub fn first_placement_identity(
+        &self,
+    ) -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>> {
+        // These rows exist only for a placement that has its size.
+        let mut cursor = self.cursor(Cf::DataRoots, None)?;
+        let Some((key, bytes)) = cursor.next_kv()? else {
+            return Ok(None);
+        };
+        let (commitment, _start) = records::decode_data_root_key(&key)?;
+        let row = records::decode_data_root(&bytes)?;
+        Ok(Some((
+            DataRoot(H256(row.data_root)),
+            row.data_size,
+            commitment,
+        )))
+    }
+
     pub fn get_data_path_by_offset(
         &self,
         offset: PartitionChunkOffset,
@@ -5318,14 +5319,21 @@ impl RocksRead<'_> {
         data_commitment: DataCommitment,
     ) -> eyre::Result<Vec<Placement>> {
         let mut out = Vec::new();
-        for (start, _) in self.data_root_rows(&data_commitment)? {
-            if let Some(bytes) =
-                self.get_raw(Cf::Interval, &encode_key(PartitionChunkOffset(start)))?
-                && let Ok(value) = records::decode_placement(&bytes)
-                && value.data_commitment == data_commitment.0.0
-            {
-                out.push(self.placement_row(start, &value));
-            }
+        for (start, point) in self.data_root_rows(&data_commitment)? {
+            let bytes = self
+                .get_raw(Cf::Interval, &encode_key(PartitionChunkOffset(start)))?
+                .ok_or_else(|| {
+                    eyre::eyre!(
+                        "data-commitment placement {data_commitment} at {start} has no interval"
+                    )
+                })?;
+            let value = records::decode_placement(&bytes)?;
+            eyre::ensure!(
+                value.data_commitment == data_commitment.0.0
+                    && records::DataRootPlacement::from(value) == point,
+                "data-commitment placement {data_commitment} at {start} does not match its interval"
+            );
+            out.push(self.placement_row(start, &value));
         }
         out.sort_by_key(|placement| placement.start);
         Ok(out)
@@ -5595,6 +5603,7 @@ impl_batch_read! {
     interval_data_root(interval: &IntervalRow) -> eyre::Result<H256>;
     interval_data_commitment(interval: &IntervalRow) -> eyre::Result<DataCommitment>;
     get_data_path_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<ChunkDataPath>>;
+    first_placement_identity() -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>>;
     get_offset_meta(offset: PartitionChunkOffset) -> eyre::Result<Option<OffsetMeta>>;
     has_offset_meta(offset: PartitionChunkOffset) -> eyre::Result<bool>;
     offset_meta_presence(sorted_offsets: &[PartitionChunkOffset]) -> eyre::Result<Vec<bool>>;
@@ -5659,10 +5668,14 @@ impl RocksWrite<'_> {
         &mut self,
         path_hash: TxPathHash,
         binding: &TxLeafBinding,
+        geometry: &Geometry,
     ) -> eyre::Result<()> {
         // The interval row is written later in this batch and reads the root
         // from this map. No interval exists yet, so nothing is rewritten.
-        self.bindings.insert(path_hash, binding.clone());
+        self.bindings.insert(
+            path_hash,
+            (binding.clone(), binding.data_commitment(geometry)),
+        );
         Ok(())
     }
 
@@ -5911,6 +5924,21 @@ mod tests {
 
     fn temp_dir(prefix: &str) -> irys_testing_utils::utils::tempfile::TempDir {
         TempDirBuilder::new().prefix(prefix).build()
+    }
+
+    fn test_binding(data_root: H256, tx_id: H256, data_size: u64) -> TxLeafBinding {
+        TxLeafBinding {
+            ledger_id: 1,
+            tx_id,
+            data_root,
+            data_size,
+            prefix_size: 7,
+            metadata_format: 1,
+        }
+    }
+
+    fn test_commitment(data_root: H256, data_size: u64) -> DataCommitment {
+        irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(data_root), data_size)
     }
 
     #[test]
@@ -6825,18 +6853,12 @@ mod tests {
         let covered = PartitionChunkOffset::from(1);
         let missing = PartitionChunkOffset::from(4);
         let root = H256::repeat_byte(9);
+        let commitment = test_commitment(root, 32);
         store.update(|tx| {
-            tx.add_tx_leaf_binding(
-                root,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
-            )?;
+            tx.add_tx_leaf_binding(root, &test_binding(root, root, 32), &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(covered, covered, Some(root))?;
             tx.add_data_root_info(
-                DataCommitment(root),
+                commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(1),
                     data_size: 32,
@@ -6879,14 +6901,12 @@ mod tests {
         let store = RocksSubmoduleStore::open(&path)?;
         let tx_hash = H256::repeat_byte(9);
         let data_root = H256::repeat_byte(4);
+        let data_commitment = test_commitment(data_root, 64);
         store.update(|tx| {
             tx.add_tx_leaf_binding(
                 tx_hash,
-                &TxLeafBinding {
-                    data_root,
-                    prefix_hash: H256::repeat_byte(1),
-                    data_commitment: DataCommitment(data_root),
-                },
+                &test_binding(data_root, H256::repeat_byte(1), 64),
+                &Geometry::TESTING,
             )?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0),
@@ -6894,7 +6914,7 @@ mod tests {
                 Some(tx_hash),
             )?;
             tx.add_data_root_info(
-                DataCommitment(data_root),
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 64,
@@ -6955,7 +6975,7 @@ mod tests {
         );
         assert!(
             store
-                .view(|tx| tx.get_data_root_infos_for_commitment(DataCommitment(data_root)))?
+                .view(|tx| tx.get_data_root_infos_for_commitment(data_commitment))?
                 .is_none()
         );
         assert_eq!(store.interval_row_count()?, 0);
@@ -7588,14 +7608,6 @@ mod tests {
         proof
     }
 
-    fn test_commitment(data_root: H256, data_size: u64) -> DataCommitment {
-        irys_types::data_tree::data_commitment(
-            &irys_types::data_tree::Geometry::TESTING,
-            DataRoot(data_root),
-            data_size,
-        )
-    }
-
     fn write_test_placement(
         tx: &mut RocksWrite<'_>,
         start: u32,
@@ -7606,15 +7618,10 @@ mod tests {
         tx_index: u32,
     ) -> eyre::Result<()> {
         let end = start + 1;
+        let binding = test_binding(data_root, path_hash, 64);
+        assert_eq!(binding.data_commitment(&Geometry::TESTING), data_commitment);
         tx.note_placement_origin(0, block_height, tx_index)?;
-        tx.add_tx_leaf_binding(
-            path_hash,
-            &TxLeafBinding {
-                data_root,
-                prefix_hash: H256::repeat_byte(1),
-                data_commitment,
-            },
-        )?;
+        tx.add_tx_leaf_binding(path_hash, &binding, &Geometry::TESTING)?;
         tx.add_tx_path_hash_to_offset_range(
             PartitionChunkOffset(start),
             PartitionChunkOffset(end),
@@ -7752,24 +7759,19 @@ mod tests {
         data_at: &[u32],
     ) -> eyre::Result<()> {
         let path_hash = H256::repeat_byte(data_root.0[0]);
+        let data_size = u64::from(end - start + 1) * 32;
+        let binding = test_binding(data_root, path_hash, data_size);
+        let data_commitment = binding.data_commitment(&Geometry::TESTING);
         store.update(|tx| {
             tx.note_placement_origin(ledger, block_height, tx_index)?;
-            tx.add_tx_leaf_binding(
-                path_hash,
-                &TxLeafBinding {
-                    data_root,
-                    prefix_hash: H256::repeat_byte(1),
-                    data_commitment: DataCommitment(data_root),
-                },
-            )?;
+            tx.add_tx_leaf_binding(path_hash, &binding, &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(start),
                 PartitionChunkOffset::from(end),
                 Some(path_hash),
             )?;
-            let data_size = u64::from(end - start + 1) * 32;
             tx.add_data_root_info(
-                DataCommitment(data_root),
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(i32::try_from(start).expect("start")),
                     data_size,
@@ -7787,19 +7789,50 @@ mod tests {
     }
 
     #[test]
+    fn placement_read_refuses_a_stale_root_or_size() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_stale_placement");
+        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let root = H256::repeat_byte(1);
+        place_span(&store, 0, 1, root, 0, 7, 1, &[])?;
+        let commitment = test_commitment(root, 64);
+        let key = records::data_root_key(&commitment, 0);
+        let handle = cf_handle(&store.db, Cf::DataRoots)?;
+        for (data_root, data_size) in [(root.0, 63), ([2; 32], 64)] {
+            let stale = records::DataRootPlacement {
+                end: 1,
+                tx_start: 0,
+                data_root,
+                data_size,
+            };
+            store
+                .db
+                .put_cf(&handle, key, records::encode_data_root(&stale))?;
+            let err = store
+                .view(|tx| tx.placements_for_data_commitment(commitment))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("does not match its interval"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn data_root_prefix_seek_preserves_storage_and_overlay_reads() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_data_root_prefix_seek");
         let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
         let present = H256::repeat_byte(0x41);
         let other = H256::repeat_byte(0x42);
         place_span(&store, 2, 3, present, 0, 7, 1, &[2])?;
-        place_span(&store, 10, 12, present, 0, 7, 2, &[10])?;
+        place_span(&store, 10, 11, present, 0, 7, 2, &[10])?;
         store.flush_memtables()?;
         place_span(&store, 20, 21, present, 0, 7, 3, &[20])?;
         place_span(&store, 40, 40, other, 0, 7, 4, &[40])?;
 
-        let placements =
-            store.view(|tx| tx.placements_for_data_commitment(DataCommitment(present)))?;
+        let present_commitment = test_commitment(present, 64);
+        let other_commitment = test_commitment(other, 32);
+        let placements = store.view(|tx| tx.placements_for_data_commitment(present_commitment))?;
         assert_eq!(
             placements
                 .iter()
@@ -7821,7 +7854,7 @@ mod tests {
         );
         let present_infos = entries
             .iter()
-            .find(|(commitment, _)| *commitment == DataCommitment(present))
+            .find(|(commitment, _)| *commitment == present_commitment)
             .expect("present commitment");
         assert_eq!(
             present_infos
@@ -7836,20 +7869,17 @@ mod tests {
         assert!(
             entries
                 .iter()
-                .any(|(commitment, infos)| *commitment == DataCommitment(other)
-                    && infos.0.len() == 1),
+                .any(|(commitment, infos)| *commitment == other_commitment && infos.0.len() == 1),
             "the full scan must include the other commitment"
         );
 
         let staged = H256::repeat_byte(0x43);
+        let staged_commitment = test_commitment(staged, 64);
         store.update(|tx| {
             tx.add_tx_leaf_binding(
                 staged,
-                &TxLeafBinding {
-                    data_root: staged,
-                    prefix_hash: H256::repeat_byte(1),
-                    data_commitment: DataCommitment(staged),
-                },
+                &test_binding(staged, staged, 64),
+                &Geometry::TESTING,
             )?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(30),
@@ -7857,14 +7887,14 @@ mod tests {
                 Some(staged),
             )?;
             tx.add_data_root_info(
-                DataCommitment(staged),
+                staged_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(30),
                     data_size: 64,
                     data_root: DataRoot(staged),
                 },
             )?;
-            let staged_placements = tx.placements_for_data_commitment(DataCommitment(staged))?;
+            let staged_placements = tx.placements_for_data_commitment(staged_commitment)?;
             assert_eq!(staged_placements.len(), 1, "a staged put must be visible");
             assert_eq!(staged_placements[0].start, PartitionChunkOffset::from(30));
 
@@ -7872,7 +7902,7 @@ mod tests {
                 PartitionChunkOffset::from(2),
                 PartitionChunkOffset::from(3),
             )?;
-            let remaining = tx.placements_for_data_commitment(DataCommitment(present))?;
+            let remaining = tx.placements_for_data_commitment(present_commitment)?;
             assert_eq!(
                 remaining
                     .iter()
@@ -7993,7 +8023,8 @@ mod tests {
                 .view(|tx| tx.placement_at(PartitionChunkOffset::from(5)))?
                 .is_none()
         );
-        let for_b = store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root_b)))?;
+        let for_b =
+            store.view(|tx| tx.placements_for_data_commitment(test_commitment(root_b, 4 * 32)))?;
         assert_eq!(for_b.len(), 1);
         assert_eq!(for_b[0].start, PartitionChunkOffset::from(8));
 
@@ -8053,17 +8084,15 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("leaf binding"), "{err}");
         let err = store
-            .update(|tx| tx.add_data_root_info(DataCommitment(root), &info))
+            .update(|tx| tx.add_data_root_info(test_commitment(root, 32), &info))
             .unwrap_err();
         assert!(err.to_string().contains("no unfilled placement"), "{err}");
         store.update(|tx| {
+            let commitment = test_commitment(root, 32);
             tx.add_tx_leaf_binding(
                 hash,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::repeat_byte(1),
-                    data_commitment: DataCommitment(root),
-                },
+                &test_binding(root, H256::repeat_byte(1), 32),
+                &Geometry::TESTING,
             )?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0),
@@ -8075,11 +8104,9 @@ mod tests {
                 data_size: 0,
                 data_root: DataRoot(root),
             };
-            let err = tx
-                .add_data_root_info(DataCommitment(root), &zero)
-                .unwrap_err();
+            let err = tx.add_data_root_info(commitment, &zero).unwrap_err();
             assert!(err.to_string().contains("data_size of 0"), "{err}");
-            tx.add_data_root_info(DataCommitment(root), &info)?;
+            tx.add_data_root_info(commitment, &info)?;
             Ok(())
         })?;
         store.update(|tx| tx.add_full_data_path(PartitionChunkOffset::from(5), stored_proof(5)))?;
@@ -9254,14 +9281,7 @@ mod tests {
         let hashes = hashes_for(byte);
         let root = hashes.tx_path_hash.expect("placement root");
         store.update(|tx| {
-            tx.add_tx_leaf_binding(
-                root,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
-            )?;
+            tx.add_tx_leaf_binding(root, &test_binding(root, root, 1), &Geometry::TESTING)?;
             tx.set_path_hashes_by_offset(PartitionChunkOffset::from(offset), hashes)
         })
     }
@@ -10074,21 +10094,14 @@ mod tests {
         // synced update must still flush the WAL and cover the generation.
         store.update_registration(|tx| {
             let root = H256::repeat_byte(0x42);
-            tx.add_tx_leaf_binding(
-                root,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
-            )?;
+            tx.add_tx_leaf_binding(root, &test_binding(root, root, 32), &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset(0),
                 PartitionChunkOffset(0),
                 Some(root),
             )?;
             tx.add_data_root_info(
-                DataCommitment(root),
+                test_commitment(root, 32),
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 32,

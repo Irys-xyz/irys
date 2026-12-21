@@ -819,16 +819,16 @@ struct PublishCoverageGroup {
 
 struct PublishCoverageSelection {
     txs: Vec<DataTransactionHeader>,
-    proofs: Vec<IngressProof>,
+    proofs: Vec<Vec<IngressProof>>,
     signers: Vec<Vec<IrysAddress>>,
     submit_start_offsets: Vec<u64>,
 }
 
 fn select_publish_coverage_groups(
     coverage_groups: Vec<PublishCoverageGroup>,
-    chunk_size: u64,
     publish_cap: usize,
     max_proofs_per_block: usize,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> eyre::Result<PublishCoverageSelection> {
     let mut selected = PublishCoverageSelection {
         txs: Vec::new(),
@@ -836,6 +836,7 @@ fn select_publish_coverage_groups(
         signers: Vec::new(),
         submit_start_offsets: Vec::new(),
     };
+    let mut selected_proof_count = 0;
     for group in coverage_groups {
         if selected.txs.len() >= publish_cap {
             info!(
@@ -845,11 +846,11 @@ fn select_publish_coverage_groups(
             );
             break;
         }
-        let Some(proofs) = group.input.select(chunk_size) else {
+        let Some(proofs) = group.input.select(geometry) else {
             continue;
         };
         if !try_reserve_ingress_proof_group(
-            selected.proofs.len(),
+            selected_proof_count,
             proofs.len(),
             max_proofs_per_block,
         ) {
@@ -862,7 +863,7 @@ fn select_publish_coverage_groups(
                     .input
                     .candidates
                     .iter()
-                    .find(|(candidate, _)| candidate.id() == proof.id())
+                    .find(|(candidate, _)| candidate == proof)
                     .map(|(_, signer)| *signer)
                     .ok_or_else(|| eyre!("selected ingress proof lost its recovered signer"))
             })
@@ -877,7 +878,8 @@ fn select_publish_coverage_groups(
             .submit_start_offsets
             .push(group.submit_start_offset);
         selected.signers.push(selected_signers);
-        selected.proofs.extend(proofs);
+        selected_proof_count += proofs.len();
+        selected.proofs.push(proofs);
     }
     Ok(selected)
 }
@@ -1124,9 +1126,9 @@ async fn get_publish_txs_and_proofs(
 
         select_publish_coverage_groups(
             coverage_groups,
-            ctx.config.consensus.chunk_size,
             publish_cap,
             max_proofs_per_block,
+            &ctx.config.data_tree_geometry(),
         )?
     };
     let publish_txs = selected.txs;
@@ -1144,7 +1146,7 @@ async fn get_publish_txs_and_proofs(
         proofs: if publish_proofs.is_empty() {
             None
         } else {
-            Some(IngressProofsList::from(publish_proofs))
+            Some(IngressProofsList::from_full_proofs(&publish_proofs))
         },
         submit_start_offsets: publish_submit_start_offsets,
         recovered_signers: publish_signers,

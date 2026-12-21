@@ -375,6 +375,8 @@ pub struct GossipClient {
     pub peer_id: IrysPeerId,
     client: Client,
     max_peer_response_bytes: u64,
+    /// Chunk size of the chain. It bounds the PoA chunk of a pulled header.
+    chunk_size: u64,
     circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     runtime_handle: tokio::runtime::Handle,
     /// Where the next `hydrate_peers_online_status` pass starts in the peer
@@ -465,6 +467,7 @@ impl GossipClient {
         peer_id: IrysPeerId,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
+        chunk_size: u64,
     ) -> Self {
         Self::with_circuit_breaker_config(
             timeout,
@@ -473,6 +476,7 @@ impl GossipClient {
             CircuitBreakerConfig::p2p_defaults(),
             runtime_handle,
             max_peer_response_bytes,
+            chunk_size,
         )
     }
 
@@ -484,6 +488,7 @@ impl GossipClient {
         circuit_config: CircuitBreakerConfig,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
+        chunk_size: u64,
     ) -> Self {
         let circuit_breaker = CircuitBreakerManager::new(circuit_config);
         Self::with_circuit_breaker(
@@ -492,6 +497,7 @@ impl GossipClient {
             peer_id,
             runtime_handle,
             max_peer_response_bytes,
+            chunk_size,
             circuit_breaker,
         )
     }
@@ -508,6 +514,7 @@ impl GossipClient {
         peer_id: IrysPeerId,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
+        chunk_size: u64,
         circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     ) -> Self {
         Self {
@@ -518,6 +525,7 @@ impl GossipClient {
                 .build()
                 .expect("Failed to create reqwest client"),
             max_peer_response_bytes,
+            chunk_size,
             circuit_breaker,
             runtime_handle,
             hydrate_cursor: Arc::new(AtomicUsize::new(0)),
@@ -1734,7 +1742,7 @@ impl GossipClient {
             data_request,
             use_trusted_peers_only,
             peer_list,
-            |gossip_data| Self::requested_block_header(block_hash, gossip_data),
+            |gossip_data| self.requested_block_header(block_hash, gossip_data),
         )
         .await
     }
@@ -1809,7 +1817,9 @@ impl GossipClient {
         let (peer_id, header) = self
             .pull_data_from_peer_with_retry(data_request, peer, peer_list, Self::block, false)
             .await?;
-        if let Err(err) = Self::ensure_requested_block_header(block_hash, &header) {
+        if let Err(err) = Self::ensure_requested_block_header(block_hash, &header)
+            .and_then(|()| self.ensure_authentic_block_header(&header))
+        {
             peer_list.decrease_peer_score_by_peer_id(
                 &peer_id,
                 ScoreDecreaseReason::BogusData(format!("{err}")),
@@ -1850,16 +1860,28 @@ impl GossipClient {
         Ok(block)
     }
 
-    /// The reply must be the requested header. `block_hash` is the keccak of the
-    /// header signature, and block validation checks that binding and the
-    /// signature over the header contents, so comparing the field is enough here.
+    /// The reply must be an authentic full header for the requested block.
     fn requested_block_header(
+        &self,
         requested_hash: BlockHash,
         gossip_data: GossipDataV2,
     ) -> Result<Arc<IrysBlockHeader>, PeerNetworkError> {
         let header = Self::block(gossip_data)?;
         Self::ensure_requested_block_header(requested_hash, &header)?;
+        self.ensure_authentic_block_header(&header)?;
         Ok(header)
+    }
+
+    fn ensure_authentic_block_header(
+        &self,
+        header: &IrysBlockHeader,
+    ) -> Result<(), PeerNetworkError> {
+        if !header.is_signature_and_poa_chunk_valid(self.chunk_size) {
+            return Err(PeerNetworkError::UnexpectedData(
+                "Invalid block signature or PoA chunk".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_requested_block_header(
@@ -2642,6 +2664,7 @@ mod tests {
                     CircuitBreakerConfig::testing(),
                     tokio::runtime::Handle::current(),
                     irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                    irys_types::ConsensusConfig::CHUNK_SIZE,
                 ),
             }
         }
@@ -2655,6 +2678,7 @@ mod tests {
                     CircuitBreakerConfig::testing(),
                     tokio::runtime::Handle::current(),
                     irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                    irys_types::ConsensusConfig::CHUNK_SIZE,
                 ),
             }
         }
@@ -2668,6 +2692,7 @@ mod tests {
             CircuitBreakerConfig::testing(),
             tokio::runtime::Handle::current(),
             cap,
+            irys_types::ConsensusConfig::CHUNK_SIZE,
         )
     }
 
@@ -3415,6 +3440,7 @@ mod tests {
                 CircuitBreakerConfig::p2p_defaults(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 
@@ -3677,6 +3703,7 @@ mod tests {
                 CircuitBreakerConfig::p2p_defaults(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 
@@ -3899,6 +3926,7 @@ mod tests {
                 config,
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
             .with_push_backpressure_backoff(Duration::from_millis(5))
         }
@@ -4229,6 +4257,7 @@ mod tests {
                 config,
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
             let (peer_list, peer_id, peer, _) = peer_aimed_at(6, server.addr);
             let cache = Arc::new(GossipCache::new());
@@ -4654,6 +4683,7 @@ mod tests {
                 breaker_config,
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
             let peer_list = PeerList::test_mock().expect("peer list");
             let (peer_id, peer) = make_test_peer(7);
@@ -4978,6 +5008,7 @@ mod tests {
                 CircuitBreakerConfig::p2p_defaults(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 
@@ -5911,27 +5942,65 @@ mod tests {
 
     mod requested_block_header_tests {
         use super::*;
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
+        use irys_types::{Base64, PeerScore, hash_sha256};
 
         fn header_with_hash(byte: u8) -> Arc<IrysBlockHeader> {
-            let mut header = IrysBlockHeader::default();
-            header.block_hash = BlockHash::repeat_byte(byte);
+            let mut header = new_mock_signed_header();
+            header.height = u64::from(byte);
+            header.test_sign();
             Arc::new(header)
         }
 
-        #[test]
-        fn header_with_requested_hash_is_returned() {
+        fn signed_v2_header() -> Arc<IrysBlockHeader> {
+            let header = new_mock_signed_header();
+            let mut header = match header {
+                IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+                IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
+            };
+            let chunk = vec![0xA5; 32];
+            header.chunk_hash = H256::from(hash_sha256(&chunk));
+            header.poa.chunk = Some(Base64(chunk));
+            header.test_sign();
+            Arc::new(header)
+        }
+
+        fn changed_chunk(header: &IrysBlockHeader) -> Arc<IrysBlockHeader> {
+            let mut changed = header.clone();
+            changed.poa.chunk = Some(Base64(vec![0x5A; 32]));
+            assert!(changed.is_signature_valid(), "the signature stays valid");
+            assert!(
+                !changed.is_signature_and_poa_chunk_valid(irys_types::ConsensusConfig::CHUNK_SIZE)
+            );
+            Arc::new(changed)
+        }
+
+        fn test_client() -> GossipClient {
+            GossipClient::new(
+                Duration::from_secs(5),
+                IrysAddress::from([1_u8; 20]),
+                IrysPeerId::from([2_u8; 20]),
+                tokio::runtime::Handle::current(),
+                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
+            )
+        }
+
+        #[tokio::test]
+        async fn header_with_requested_hash_is_returned() {
             let header = header_with_hash(1);
-            let result = GossipClient::requested_block_header(
+            let result = test_client().requested_block_header(
                 header.block_hash,
                 GossipDataV2::BlockHeader(Arc::clone(&header)),
             );
             assert_eq!(result.expect("hash matches"), header);
         }
 
-        #[test]
-        fn header_with_other_hash_is_rejected() {
-            let result = GossipClient::requested_block_header(
-                BlockHash::repeat_byte(1),
+        #[tokio::test]
+        async fn header_with_other_hash_is_rejected() {
+            let requested = header_with_hash(1);
+            let result = test_client().requested_block_header(
+                requested.block_hash,
                 GossipDataV2::BlockHeader(header_with_hash(2)),
             );
             assert!(
@@ -5947,7 +6016,10 @@ mod tests {
                 GossipClient::ensure_requested_block_header(header.block_hash, &header).is_ok()
             );
             assert!(matches!(
-                GossipClient::ensure_requested_block_header(BlockHash::repeat_byte(2), &header),
+                GossipClient::ensure_requested_block_header(
+                    header_with_hash(2).block_hash,
+                    &header
+                ),
                 Err(PeerNetworkError::UnexpectedData(_))
             ));
         }
@@ -5955,26 +6027,20 @@ mod tests {
         #[tokio::test]
         async fn single_peer_pull_of_other_header_lowers_the_peer_score() {
             use crate::tests::util::{FakeGossipServer, peer_list_item};
-            use irys_types::PeerScore;
 
             let server = FakeGossipServer::new();
+            let requested = header_with_hash(1);
             server.set_on_pull_data_request(|_| {
                 GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(header_with_hash(2))))
             });
             let peer = peer_list_item(0x71, server.spawn(), true, PeerScore::INITIAL);
             let peer_list = PeerList::test_mock().expect("peer list");
             peer_list.add_or_update_peer(peer.clone(), true);
-            let client = GossipClient::new(
-                Duration::from_secs(5),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([2_u8; 20]),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-            );
+            let client = test_client();
 
             let result = client
                 .pull_block_header_from_peer(
-                    BlockHash::repeat_byte(1),
+                    requested.block_hash,
                     &(peer.peer_id, peer.clone()),
                     &peer_list,
                 )
@@ -5992,6 +6058,126 @@ mod tests {
                     .get()
                     < PeerScore::INITIAL,
                 "a peer that sends another header is scored down"
+            );
+        }
+
+        #[tokio::test]
+        async fn single_peer_pull_rejects_a_changed_v2_poa_chunk() {
+            use crate::tests::util::{FakeGossipServer, peer_list_item};
+
+            let honest = signed_v2_header();
+            let changed = changed_chunk(&honest);
+            let server = FakeGossipServer::new();
+            server.set_on_pull_data_request(move |_| {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
+            });
+            let peer = peer_list_item(0x72, server.spawn(), true, PeerScore::INITIAL);
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(peer.clone(), true);
+
+            let result = test_client()
+                .pull_block_header_from_peer(
+                    honest.block_hash,
+                    &(peer.peer_id, peer.clone()),
+                    &peer_list,
+                )
+                .await;
+
+            let err = result.expect_err("the changed PoA chunk must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("Invalid block signature or PoA chunk"),
+                "{err}"
+            );
+            assert!(
+                peer_list
+                    .get_peer(&peer.peer_id)
+                    .expect("peer in the list")
+                    .reputation_score
+                    .get()
+                    < PeerScore::INITIAL,
+                "the peer that changed the chunk is scored down"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn network_pull_uses_an_honest_v2_header_after_a_changed_chunk() {
+            use crate::tests::util::{FakeGossipServer, peer_list_item};
+
+            let honest = signed_v2_header();
+            let changed = changed_chunk(&honest);
+
+            let bad_server = FakeGossipServer::new();
+            bad_server.set_on_pull_data_request(move |_| {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
+            });
+            let bad_peer = peer_list_item(0x73, bad_server.spawn(), true, PeerScore::INITIAL);
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(bad_peer.clone(), true);
+
+            let (bad_penalized_tx, bad_penalized_rx) = std::sync::mpsc::sync_channel(1);
+            let observed_peer_list = peer_list.clone();
+            let bad_peer_id = bad_peer.peer_id;
+            tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let score = observed_peer_list
+                            .get_peer(&bad_peer_id)
+                            .expect("bad peer in the list")
+                            .reputation_score
+                            .get();
+                        if score < PeerScore::INITIAL {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the changed chunk is penalized");
+                bad_penalized_tx
+                    .send(())
+                    .expect("the honest server waits for the penalty");
+            });
+
+            let served = Arc::clone(&honest);
+            let bad_penalized_rx = Arc::new(std::sync::Mutex::new(bad_penalized_rx));
+            let honest_server = FakeGossipServer::new();
+            honest_server.set_on_pull_data_request(move |_| {
+                bad_penalized_rx
+                    .lock()
+                    .expect("bad-penalty channel lock")
+                    .recv()
+                    .expect("the changed chunk is handled first");
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            });
+            let honest_peer = peer_list_item(0x74, honest_server.spawn(), true, PeerScore::INITIAL);
+
+            peer_list.add_or_update_peer(honest_peer.clone(), true);
+
+            let (source, pulled) = test_client()
+                .pull_block_header_from_network(honest.block_hash, false, &peer_list)
+                .await
+                .expect("the honest peer supplies the requested header");
+
+            assert_eq!(source, honest_peer.peer_id);
+            assert_eq!(pulled, honest);
+            assert!(
+                peer_list
+                    .get_peer(&bad_peer.peer_id)
+                    .expect("bad peer in the list")
+                    .reputation_score
+                    .get()
+                    < PeerScore::INITIAL,
+                "only the peer that changed the chunk is penalised"
+            );
+            assert!(
+                peer_list
+                    .get_peer(&honest_peer.peer_id)
+                    .expect("honest peer in the list")
+                    .reputation_score
+                    .get()
+                    >= PeerScore::INITIAL,
+                "the honest peer is not penalised"
             );
         }
     }
@@ -6017,6 +6203,7 @@ mod tests {
                 IrysPeerId::from([2_u8; 20]),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 

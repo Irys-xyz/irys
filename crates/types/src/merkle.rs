@@ -1,6 +1,7 @@
 //! Validates merkle tree proofs for Irys transaction data and proof chunks
 
 use crate::Base64;
+#[cfg(test)]
 use crate::H256;
 use crate::TxChunkOffset;
 use borsh::BorshDeserialize as _;
@@ -281,24 +282,26 @@ pub fn validate_path(
     })
 }
 
-pub struct TxRootLeaf {
-    pub leaf_value: H256,
-    pub tx_size: usize,
+#[cfg(test)]
+struct LegacyIngressLeaf {
+    data_root: H256,
+    tx_size: usize,
 }
 
-/// Generates the merkle leaves of a `tx_root`
-pub fn generate_tx_root_leaves(tx_root_leaves: &[TxRootLeaf]) -> Result<Vec<Node>, Error> {
+/// Make v1 leaves for tests of the ingress-proof encoder and verifier.
+#[cfg(test)]
+fn legacy_ingress_leaves(data_roots: &[LegacyIngressLeaf]) -> Result<Vec<Node>, Error> {
     let mut leaves = Vec::<Node>::new();
     let mut min_byte_range = 0;
-    for leaf in tx_root_leaves.iter() {
-        let leaf_value = &leaf.leaf_value.0;
-        let max_byte_range = min_byte_range + leaf.tx_size;
+    for data_root in data_roots.iter() {
+        let data_root_hash = &data_root.data_root.0;
+        let max_byte_range = min_byte_range + data_root.tx_size;
         let max_byte_range_bytes = max_byte_range.to_note_vec();
-        let id = hash_all_sha256(vec![leaf_value, &max_byte_range_bytes]);
+        let id = hash_all_sha256(vec![data_root_hash, &max_byte_range_bytes]);
 
         leaves.push(Node {
             id,
-            data_hash: Some(*leaf_value),
+            data_hash: Some(*data_root_hash),
             min_byte_range,
             max_byte_range,
             left_child: None,
@@ -341,7 +344,7 @@ pub fn build_layer(nodes: Vec<Node>) -> Result<Vec<Node>, Error> {
 }
 
 /// Builds all layers from leaves up to single root node.
-pub fn generate_tx_root(mut nodes: Vec<Node>) -> Result<Node, Error> {
+pub fn generate_data_root(mut nodes: Vec<Node>) -> Result<Node, Error> {
     while nodes.len() > 1 {
         nodes = build_layer(nodes)?;
     }
@@ -432,13 +435,13 @@ mod tests {
     fn validate_is_rightmost_chunk() {
         // Build a minimal two-leaf tree and verify parent node metadata and proof encoding semantics.
         // Create two simple leaves using data roots to avoid chunked input complexity
-        let leaves = generate_tx_root_leaves(&[
-            TxRootLeaf {
-                leaf_value: H256([1_u8; HASH_SIZE]),
+        let leaves = legacy_ingress_leaves(&[
+            LegacyIngressLeaf {
+                data_root: H256([1_u8; HASH_SIZE]),
                 tx_size: 5,
             },
-            TxRootLeaf {
-                leaf_value: H256([2_u8; HASH_SIZE]),
+            LegacyIngressLeaf {
+                data_root: H256([2_u8; HASH_SIZE]),
                 tx_size: 7,
             },
         ])
@@ -447,7 +450,7 @@ mod tests {
         let leaf_node1 = leaves[0].clone();
         let leaf_node2 = leaves[1].clone();
 
-        let root = generate_tx_root(vec![leaf_node1, leaf_node2]).expect("expected tx root");
+        let root = generate_data_root(vec![leaf_node1, leaf_node2]).expect("expected data root");
         let proofs = resolve_proofs(root.clone(), None).expect("expected proofs");
 
         let proof1 = Base64::from(proofs[0].proof.clone());
@@ -467,17 +470,17 @@ mod tests {
         assert_eq!(right_result.max_byte_range, 5 + 7);
 
         // Build a 3 leaf data_root to validate we can still detect the rightmost chunk in an unbalanced binary tree
-        let leaves = generate_tx_root_leaves(&[
-            TxRootLeaf {
-                leaf_value: H256([1_u8; HASH_SIZE]),
+        let leaves = legacy_ingress_leaves(&[
+            LegacyIngressLeaf {
+                data_root: H256([1_u8; HASH_SIZE]),
                 tx_size: 5,
             },
-            TxRootLeaf {
-                leaf_value: H256([2_u8; HASH_SIZE]),
+            LegacyIngressLeaf {
+                data_root: H256([2_u8; HASH_SIZE]),
                 tx_size: 7,
             },
-            TxRootLeaf {
-                leaf_value: H256([3_u8; HASH_SIZE]),
+            LegacyIngressLeaf {
+                data_root: H256([3_u8; HASH_SIZE]),
                 tx_size: 11,
             },
         ])
@@ -487,8 +490,8 @@ mod tests {
         let leaf_node2 = leaves[1].clone();
         let leaf_node3 = leaves[2].clone();
 
-        let root =
-            generate_tx_root(vec![leaf_node1, leaf_node2, leaf_node3]).expect("expected tx root");
+        let root = generate_data_root(vec![leaf_node1, leaf_node2, leaf_node3])
+            .expect("expected data root");
         let proofs = resolve_proofs(root.clone(), None).expect("expected proofs");
 
         let proof1 = Base64::from(proofs[0].proof.clone());
@@ -517,13 +520,13 @@ mod tests {
     fn branch_metadata_invariants_and_proof_offset() {
         // Build a minimal two-leaf tree and verify parent node metadata and proof encoding semantics.
         // Create two simple leaves using data roots to avoid chunked input complexity
-        let leaves = generate_tx_root_leaves(&[
-            TxRootLeaf {
-                leaf_value: H256([1_u8; HASH_SIZE]),
+        let leaves = legacy_ingress_leaves(&[
+            LegacyIngressLeaf {
+                data_root: H256([1_u8; HASH_SIZE]),
                 tx_size: 5,
             },
-            TxRootLeaf {
-                leaf_value: H256([2_u8; HASH_SIZE]),
+            LegacyIngressLeaf {
+                data_root: H256([2_u8; HASH_SIZE]),
                 tx_size: 7,
             },
         ])
@@ -554,7 +557,7 @@ mod tests {
 
         // Proofs must encode the branch pivot (left_child.max_byte_range) used to recompute the branch id.
         // 2) Verify proofs encode left child's max_byte_range as the branch offset
-        let root = generate_tx_root(vec![left, right]).expect("expected tx root");
+        let root = generate_data_root(vec![left, right]).expect("expected data root");
         let proofs = resolve_proofs(root, None).expect("expected proofs");
         assert_eq!(proofs.len(), 2, "should produce one proof per leaf");
 
@@ -594,18 +597,18 @@ mod tests {
     fn validate_path_accepts_in_bounds_edges() {
         // Build a simple two-leaf tree: left size = 5 bytes, right size = 7 bytes
         // So the branch pivot is 5, and the right leaf's max_byte_range is 12.
-        let leaves = generate_tx_root_leaves(&[
-            TxRootLeaf {
-                leaf_value: H256([9_u8; HASH_SIZE]),
+        let leaves = legacy_ingress_leaves(&[
+            LegacyIngressLeaf {
+                data_root: H256([9_u8; HASH_SIZE]),
                 tx_size: 5,
             },
-            TxRootLeaf {
-                leaf_value: H256([8_u8; HASH_SIZE]),
+            LegacyIngressLeaf {
+                data_root: H256([8_u8; HASH_SIZE]),
                 tx_size: 7,
             },
         ])
         .expect("expected valid leaves");
-        let root = generate_tx_root(leaves).expect("expected root");
+        let root = generate_data_root(leaves).expect("expected root");
         let root_id = root.id;
         let proofs = resolve_proofs(root, None).expect("expected proofs");
         assert_eq!(proofs.len(), 2, "expected one proof per leaf");
@@ -660,18 +663,18 @@ mod tests {
     #[test]
     fn validate_path_rejects_above_max_byte_range() {
         // Same two-leaf setup as previous test
-        let leaves = generate_tx_root_leaves(&[
-            TxRootLeaf {
-                leaf_value: H256([7_u8; HASH_SIZE]),
+        let leaves = legacy_ingress_leaves(&[
+            LegacyIngressLeaf {
+                data_root: H256([7_u8; HASH_SIZE]),
                 tx_size: 5,
             },
-            TxRootLeaf {
-                leaf_value: H256([6_u8; HASH_SIZE]),
+            LegacyIngressLeaf {
+                data_root: H256([6_u8; HASH_SIZE]),
                 tx_size: 7,
             },
         ])
         .expect("expected valid leaves");
-        let root = generate_tx_root(leaves).expect("expected root");
+        let root = generate_data_root(leaves).expect("expected root");
         let root_id = root.id;
         let proofs = resolve_proofs(root, None).expect("expected proofs");
 
@@ -697,8 +700,8 @@ mod tests {
     }
 
     #[test]
-    fn generate_tx_root_rejects_empty_input() {
-        let err = generate_tx_root(vec![])
+    fn generate_data_root_rejects_empty_input() {
+        let err = generate_data_root(vec![])
             .expect_err("empty input should be rejected")
             .to_string();
         assert!(
@@ -749,11 +752,11 @@ mod prop_merkle_tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn pairs_to_leaves(pairs: &[([u8; 32], usize)]) -> Vec<TxRootLeaf> {
+    fn pairs_to_leaves(pairs: &[([u8; 32], usize)]) -> Vec<LegacyIngressLeaf> {
         pairs
             .iter()
-            .map(|(hash, size)| TxRootLeaf {
-                leaf_value: H256(*hash),
+            .map(|(hash, size)| LegacyIngressLeaf {
+                data_root: H256(*hash),
                 tx_size: *size,
             })
             .collect()
@@ -777,8 +780,8 @@ mod prop_merkle_tests {
             pairs in arb_leaf_pairs(1, 8),
         ) {
             let leaf_data = pairs_to_leaves(&pairs);
-            let leaves = generate_tx_root_leaves(&leaf_data).unwrap();
-            let root = generate_tx_root(leaves).unwrap();
+            let leaves = legacy_ingress_leaves(&leaf_data).unwrap();
+            let root = generate_data_root(leaves).unwrap();
             let root_id = root.id;
             let proofs = resolve_proofs(root, None).unwrap();
 
@@ -803,21 +806,21 @@ mod prop_merkle_tests {
             pairs in arb_leaf_pairs(1, 16),
         ) {
             let leaf_data = pairs_to_leaves(&pairs);
-            let leaves = generate_tx_root_leaves(&leaf_data).unwrap();
-            let root = generate_tx_root(leaves).unwrap();
+            let leaves = legacy_ingress_leaves(&leaf_data).unwrap();
+            let root = generate_data_root(leaves).unwrap();
             let proofs = resolve_proofs(root, None).unwrap();
             prop_assert_eq!(proofs.len(), leaf_data.len());
         }
 
         #[test]
-        fn prop_tx_root_deterministic(
+        fn prop_data_root_deterministic(
             pairs in arb_leaf_pairs(1, 8),
         ) {
             let leaf_data = pairs_to_leaves(&pairs);
-            let leaves1 = generate_tx_root_leaves(&leaf_data).unwrap();
-            let leaves2 = generate_tx_root_leaves(&leaf_data).unwrap();
-            let root1 = generate_tx_root(leaves1).unwrap();
-            let root2 = generate_tx_root(leaves2).unwrap();
+            let leaves1 = legacy_ingress_leaves(&leaf_data).unwrap();
+            let leaves2 = legacy_ingress_leaves(&leaf_data).unwrap();
+            let root1 = generate_data_root(leaves1).unwrap();
+            let root2 = generate_data_root(leaves2).unwrap();
             prop_assert_eq!(root1.id, root2.id);
         }
 
@@ -830,10 +833,10 @@ mod prop_merkle_tests {
                 return Ok(());
             }
 
-            let leaves_a = generate_tx_root_leaves(&pairs_to_leaves(&pairs_a)).unwrap();
-            let leaves_b = generate_tx_root_leaves(&pairs_to_leaves(&pairs_b)).unwrap();
-            let root_a = generate_tx_root(leaves_a).unwrap();
-            let root_b = generate_tx_root(leaves_b).unwrap();
+            let leaves_a = legacy_ingress_leaves(&pairs_to_leaves(&pairs_a)).unwrap();
+            let leaves_b = legacy_ingress_leaves(&pairs_to_leaves(&pairs_b)).unwrap();
+            let root_a = generate_data_root(leaves_a).unwrap();
+            let root_b = generate_data_root(leaves_b).unwrap();
             prop_assert_ne!(root_a.id, root_b.id);
         }
 
@@ -843,8 +846,8 @@ mod prop_merkle_tests {
             fake_root in proptest::array::uniform32(any::<u8>()),
         ) {
             let leaf_data = pairs_to_leaves(&pairs);
-            let leaves = generate_tx_root_leaves(&leaf_data).unwrap();
-            let root = generate_tx_root(leaves).unwrap();
+            let leaves = legacy_ingress_leaves(&leaf_data).unwrap();
+            let root = generate_data_root(leaves).unwrap();
             if fake_root == root.id {
                 return Ok(());
             }
@@ -859,7 +862,7 @@ mod prop_merkle_tests {
             pairs in arb_leaf_pairs(1, 8),
         ) {
             let leaf_data = pairs_to_leaves(&pairs);
-            let leaves = generate_tx_root_leaves(&leaf_data).unwrap();
+            let leaves = legacy_ingress_leaves(&leaf_data).unwrap();
 
             let mut expected_min: usize = 0;
             for (i, leaf) in leaves.iter().enumerate() {
@@ -883,13 +886,13 @@ mod prop_merkle_tests {
             hash in proptest::array::uniform32(any::<u8>()),
             size in 1_usize..1024_usize,
         ) {
-            let leaf_data = vec![TxRootLeaf {
-                leaf_value: H256(hash),
+            let leaf_data = vec![LegacyIngressLeaf {
+                data_root: H256(hash),
                 tx_size: size,
             }];
-            let leaves = generate_tx_root_leaves(&leaf_data).unwrap();
+            let leaves = legacy_ingress_leaves(&leaf_data).unwrap();
             let leaf_id = leaves[0].id;
-            let root = generate_tx_root(leaves).unwrap();
+            let root = generate_data_root(leaves).unwrap();
             prop_assert_eq!(root.id, leaf_id);
         }
     }

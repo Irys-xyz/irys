@@ -3,12 +3,129 @@
 //! bytes, which is a decode, not a proof.
 
 use core::fmt;
+use core::ops::Deref;
 
-/// SHA-256 digest width in bytes (spec §3, §5). Proofs are a sequence of these.
+/// SHA-256 digest width in bytes (spec §3, §5).
 pub const HASH_SIZE: usize = 32;
+
+/// Width of `be32(c) ‖ R_c`: the first bytes of a chunk path, and each item of
+/// a chunk-range part (spec §5).
+pub const CHUNK_ROOT_ITEM_SIZE: usize = size_of::<u32>() + HASH_SIZE;
+
+/// Width of the leading `be16(s)` on a single-segment proof (spec §5).
+///
+/// In-chunk siblings and chunk paths do not carry this prefix. A one-segment
+/// range proof is the single-segment proof without these two bytes.
+pub const SEGMENT_INDEX_LEN: usize = size_of::<u16>();
 
 /// Characters in the lowercase hex form of one digest.
 const HEX_LENGTH: usize = HASH_SIZE * 2;
+
+macro_rules! proof_bytes {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name(Vec<u8>);
+
+        impl $name {
+            /// Decode proof bytes supplied by a test, vector, or generic trust boundary.
+            pub fn from_untrusted_bytes(bytes: Vec<u8>) -> Self {
+                Self(bytes)
+            }
+
+            /// Borrow the encoded proof bytes.
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+
+            /// Return the unchanged encoded proof bytes.
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.0
+            }
+
+            /// Borrow the encoded proof as a slice.
+            pub fn as_slice(&self) -> &[u8] {
+                self.as_bytes()
+            }
+
+        }
+
+        impl AsRef<[u8]> for $name {
+            fn as_ref(&self) -> &[u8] {
+                self.as_bytes()
+            }
+        }
+
+        impl Deref for $name {
+            type Target = [u8];
+
+            fn deref(&self) -> &Self::Target {
+                self.as_bytes()
+            }
+        }
+
+        impl From<$name> for Vec<u8> {
+            fn from(path: $name) -> Self {
+                path.into_bytes()
+            }
+        }
+
+        impl PartialEq<$name> for Vec<u8> {
+            fn eq(&self, other: &$name) -> bool {
+                self.as_slice() == other.as_bytes()
+            }
+        }
+
+        impl PartialEq<Vec<u8>> for $name {
+            fn eq(&self, other: &Vec<u8>) -> bool {
+                self.as_bytes() == other.as_slice()
+            }
+        }
+
+        impl IntoIterator for $name {
+            type Item = u8;
+            type IntoIter = std::vec::IntoIter<u8>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.into_iter()
+            }
+        }
+    };
+}
+
+proof_bytes!(
+    /// A proof in the data tree. It cannot be used as an ingress-tree proof.
+    DataPath
+);
+
+proof_bytes!(
+    /// A proof in the signer-bound ingress tree.
+    IngressPath
+);
+
+impl IngressPath {
+    /// Wrap proof bytes produced inside this crate.
+    pub(crate) fn from_generated(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl DataPath {
+    /// Wrap proof bytes produced inside this crate.
+    pub(crate) fn from_generated(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Decode data-path bytes read from a database row.
+    pub fn from_database(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Decode data-path bytes carried by a transaction receipt.
+    pub fn from_receipt(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
 
 fn write_lower_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8; HASH_SIZE]) -> fmt::Result {
     const HEX_ALPHABET: &[u8] = b"0123456789abcdef";
@@ -89,63 +206,25 @@ impl DataRoot {
 }
 
 hash_id!(
-    /// Size and geometry witness (spec §3).
-    ///
-    /// `H(0x02 ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))`.
-    SizeWitness
-);
-
-hash_id!(
-    /// Identity of a v2 upload: `node(data_root, size_witness)` (spec §4).
+    /// Identity of a v2 upload: the data-commitment tagged hash (spec §4).
     ///
     /// Verify a chunk or a segment only against an anchored commitment (spec §6).
     /// An anchored commitment is one taken from a source the verifier already
     /// trusts, for example a signature-checked header, and never one re-derived
     /// from an unauthenticated `(data_root, data_size)`. A commitment derived
-    /// that way, under a chosen geometry, binds nothing. The witness is not a
-    /// secret. The attacker chooses the claimed
-    /// size (smaller or larger) and the claimed index, and writes
-    /// `size_witness(G, claimed n)` as the proof's last hash.
+    /// that way, under a chosen geometry, binds nothing. The attacker chooses the
+    /// claimed size (smaller or larger) and the claimed index.
     ///
     /// The bytes that pass are always honest bytes of that tree, at their honest
-    /// chunk index. They are never bytes from outside it. The rules below are for that
-    /// same geometry.
+    /// chunk index. They are never bytes from outside it. Spec §6 lists the exact
+    /// sizes and indexes under which an honest proof also passes against a
+    /// re-derived commitment. For a fixed honest root and geometry, checking the
+    /// claimed last chunk guarantees the chunk count. Another path may leave the
+    /// count ambiguous. Checking the claimed last data segment is sufficient to
+    /// prove the size (spec §6, §9).
     ///
-    /// A chunk proof for `(c, C)` passes as `(c', C')` against the re-derived
-    /// commitment when, and only when, `c' = c`, the left/right step sequence of
-    /// `(c, C')` equals that of `(c, C)` at every level, and `chunk_len(n', c)`
-    /// equals `chunk_len(n, c)`. The chunk leaf hashes the index, so another
-    /// index fails at the leaf. A proof of the rightmost chunk passes for no
-    /// other size (spec §6, §9).
-    ///
-    /// A segment proof passes as `(c', j)` against the re-derived commitment when
-    /// `c' = c`, the chunk-level left/right steps of `(c, C')` equal those of
-    /// `(c, C)`, `segment_len(n', c, j)` equals `segment_len(n, c, j)`, and every
-    /// in-chunk sibling at or past the claimed data-segment count is already
-    /// `empty(ℓ)`. That count is `s' = ceil(chunk_len(n', c) / segment_size)`. At
-    /// level `ℓ` the sibling subtree starts at `start = ((j >> ℓ) ^ 1) << ℓ`. That
-    /// sibling is at or past the claimed data when `start ≥ s'`.
-    /// `chunk_len(n', c)` need not equal `chunk_len(n, c)` when `j` is not the
-    /// last data segment of the claim. As a size proof, with the chunk and
-    /// segment indexes computed from the claimed size, a proof of the rightmost
-    /// data segment passes for no other size (spec §6, §9).
-    ///
-    /// `node(data_root, size_witness(G, claimed n))` equals the re-derived
-    /// commitment, so the proof passes against it and fails against the anchored
-    /// commitment. A proof that still carries the true witness fails earlier,
-    /// before the climb: the last hash is not `size_witness(G, claimed n)`.
-    ///
-    /// Across geometries the commitment differs. `size_witness` binds `chunk_size`
-    /// and `segments_per_chunk`, so `node(data_root, size_witness(G', n'))`
-    /// is not the commitment under `G`. Equal steps and an equal `chunk_len` are
-    /// not the accept rule under `G'`.
-    ///
-    /// Test geometry, same geometry. Chunk proofs: `n = 128`, chunk 0, passes as
-    /// chunk 0 of `C' = 3` after the last hash is `size_witness(G, 96)`; `n = 96`,
-    /// chunk 2, passes as nothing else (as chunk 1 of `n' = 64` it fails at the
-    /// chunk leaf). Segment proof: `n = 56`, chunk 1, segment 0
-    /// (`chunk_len = 24`) passes as that segment for every `n'` in `49..=64`
-    /// (`chunk_len` 17 to 32). `n'` in `33..=48` does not pass.
+    /// Across geometries the commitment differs: the message binds `chunk_size`
+    /// and `segments_per_chunk`.
     DataCommitment
 );
 
@@ -157,9 +236,4 @@ hash_id!(
 hash_id!(
     /// Signer-bound root of one exact ingress chunk range (spec §12).
     IngressRoot
-);
-
-hash_id!(
-    /// Witness binding an ingress root to its commitment, signer, geometry, and range (spec §12).
-    IngressRangeWitness
 );

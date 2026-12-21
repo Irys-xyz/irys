@@ -103,7 +103,6 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             data_root: DataRoot(data_root_1),
             data_size: data_bytes_1.len() as u64,
             prefix_size: 0,
-            prefix_hash: H256::zero(),
             term_fee: U256::from(1000).into(),
             perm_fee: Some(U256::from(1000).into()),
             ledger_id: 0,
@@ -168,7 +167,6 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             data_root: DataRoot(data_root_2),
             data_size: data_bytes_2.len() as u64,
             prefix_size: 0,
-            prefix_hash: H256::zero(),
             term_fee: U256::from(1000).into(),
             perm_fee: Some(U256::from(1000).into()),
             ledger_id: 0,
@@ -289,14 +287,26 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
     let proofs = publish.proofs.expect("publish txs should have proofs");
 
+    let full_proofs = proofs
+        .iter()
+        .zip(&publish.txs)
+        .flat_map(|(group, tx)| {
+            group.iter().map(|proof| {
+                proof.to_ingress_proof(tx, genesis_node.node_ctx.config.consensus.chain_id)
+            })
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        proofs.len(),
+        full_proofs.len(),
         4,
         "expected 4 total proofs, got {}",
-        proofs.len()
+        full_proofs.len()
     );
 
-    let signers: Vec<_> = proofs.iter().map(|p| p.recover_signer().unwrap()).collect();
+    let signers: Vec<_> = full_proofs
+        .iter()
+        .map(|p| p.recover_signer(&geometry).unwrap())
+        .collect();
     let signer_a_count = signers.iter().filter(|&&s| s == signer_a.address()).count();
     let signer_b_count = signers.iter().filter(|&&s| s == signer_b.address()).count();
     assert_eq!(
@@ -349,12 +359,12 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 irys_actors::block_producer::MempoolTxsBundle,
                 irys_actors::tx_selector::TxSelectorError,
             > {
-                let proofs = IngressProofsList(
+                let proofs = IngressProofsList(vec![
                     self.duplicate_proofs
                         .iter()
-                        .map(|p| p.proof.clone())
+                        .map(|p| p.proof.to_block_proof())
                         .collect(),
-                );
+                ]);
                 let epoch_snapshot = self
                     .inner()
                     .block_tree_guard
@@ -373,7 +383,13 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                             proofs
                                 .0
                                 .iter()
-                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .flatten()
+                                .map(|proof| {
+                                    proof
+                                        .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
+                                        .recover_signer(&self.inner().config.data_tree_geometry())
+                                        .expect("valid test proof")
+                                })
                                 .collect(),
                         ],
                         proofs: Some(proofs),
@@ -392,8 +408,8 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
         assert_eq!(proof_1a1.data_commitment(&geometry)?, data_commitment_1);
         assert_eq!(proof_1a2.data_commitment(&geometry)?, data_commitment_1);
-        assert_eq!(proof_1a1.recover_signer()?, signer_a.address());
-        assert_eq!(proof_1a2.recover_signer()?, signer_a.address());
+        assert_eq!(proof_1a1.recover_signer(&geometry)?, signer_a.address());
+        assert_eq!(proof_1a2.recover_signer(&geometry)?, signer_a.address());
 
         let duplicate_proofs = vec![
             CachedIngressProof {
@@ -443,7 +459,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
         // Distinct starts make the group canonical, so the overlap scan must now
         // reject [0, 2) and [1, 2) from the same signer.
-        let overlapping_proofs = IngressProofsList(vec![
+        let overlapping_proofs = IngressProofsList(vec![vec![
             generate_ingress_proof(
                 &signer_a,
                 data_tx_1.id,
@@ -454,7 +470,8 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 data_bytes_1.chunks(chunk_size).map(Ok),
                 chain_id,
                 anchor,
-            )?,
+            )?
+            .to_block_proof(),
             generate_ingress_proof(
                 &signer_a,
                 data_tx_1.id,
@@ -465,8 +482,9 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 data_bytes_1.chunks(chunk_size).skip(1).map(Ok),
                 chain_id,
                 anchor,
-            )?,
-        ]);
+            )?
+            .to_block_proof(),
+        ]]);
         let mut overlapping_header = (**block.header()).clone();
         overlapping_header.data_ledgers[DataLedger::Publish].proofs = Some(overlapping_proofs);
         genesis_node

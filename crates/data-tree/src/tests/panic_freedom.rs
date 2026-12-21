@@ -7,17 +7,22 @@
 use proptest::prelude::*;
 
 use super::strategies;
+use super::{
+    chunk_root_item, verify_chunk, verify_chunk_root, verify_chunk_root_range,
+    verify_ingress_chunk, verify_ingress_chunk_root, verify_ingress_segment, verify_segment,
+    verify_segment_range,
+};
 use crate::chunk_key;
 use crate::depth;
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
-use crate::hash::{ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf};
-use crate::types::{HASH_SIZE, IngressRoot};
-use crate::verify::{
-    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
-    verify_segment_range, verify_size,
-};
+use crate::hash::{ingress_chunk_leaf, ingress_segment_leaf};
+use crate::noted::validate_noted_path;
+use crate::types::{IngressRoot, NodeHash};
+use crate::verify::verify_size;
 use crate::{DataTree, IngressTreeBuilder};
+
+use super::TestNotedDomain;
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
 const UNTRUSTED_CASES: u32 = 256;
@@ -81,21 +86,9 @@ proptest! {
                 &ingress_segment_leaf(&signer, &data[usize::try_from(index).unwrap()..][..1]),
             )
         };
-        let mut ingress_path = Vec::with_capacity(3 * HASH_SIZE);
+        let mut ingress_path = chunk_root_item(chunk_index, &ingress_segment_leaf(&signer, bytes));
         ingress_path.extend_from_slice(ingress_leaf(1).as_bytes());
         ingress_path.extend_from_slice(ingress_leaf(3).as_bytes());
-        ingress_path.extend_from_slice(
-            ingress_range_witness(
-                &geometry,
-                &commitment,
-                data.len() as u64,
-                &signer,
-                chunk_start,
-                chunk_end,
-            )
-                .expect("the valid range has a witness")
-                .as_bytes(),
-        );
 
         verify_ingress_segment(
             &geometry,
@@ -115,22 +108,44 @@ proptest! {
 
         let path_index = path_probe % ingress_path.len();
         ingress_path[path_index] ^= mutation;
-        assert_eq!(
-            verify_ingress_segment(
-                &geometry,
-                &commitment,
-                data.len() as u64,
-                &ingress_root,
-                &signer,
-                chunk_start,
-                chunk_end,
-                chunk_index,
-                0,
-                bytes,
-                &data_path,
-                &ingress_path,
-            ),
-            Err(VerifyError::CommitmentMismatch)
+        let error = verify_ingress_segment(
+            &geometry,
+            &commitment,
+            data.len() as u64,
+            &ingress_root,
+            &signer,
+            chunk_start,
+            chunk_end,
+            chunk_index,
+            0,
+            bytes,
+            &data_path,
+            &ingress_path,
+        )
+        .expect_err("a changed ingress path must not verify");
+        if path_index < size_of::<u32>() {
+            let is_index_mismatch = matches!(error, VerifyError::ChunkIndexMismatch { .. });
+            assert!(is_index_mismatch, "byte {path_index}: {error}");
+        } else {
+            assert_eq!(error, VerifyError::CommitmentMismatch);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(strategies::case_config(UNTRUSTED_CASES))]
+
+    #[test]
+    fn noted_verifier_never_panics(
+        root in any::<[u8; 32]>(),
+        (leaf_index, leaf_count) in strategies::noted_leaf_index_and_count(),
+        proof in prop::collection::vec(any::<u8>(), 0..2048),
+    ) {
+        let _ = validate_noted_path::<TestNotedDomain>(
+            &NodeHash::from(root),
+            leaf_index,
+            leaf_count,
+            &proof,
         );
     }
 }
@@ -199,13 +214,43 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
     let _ = chunk_key(&input.commitment, input.chunk_index);
     let signer = [0x31; 20];
     let ingress_root = IngressRoot::from([0x92; 32]);
-    let _ = ingress_range_witness(
-        &geometry,
-        &input.commitment,
-        input.data_size,
-        &signer,
-        input.chunk_index,
-        input.segment_index,
+    assert!(
+        verify_ingress_chunk_root(
+            &geometry,
+            &input.data_root,
+            input.data_size,
+            &ingress_root,
+            &signer,
+            input.chunk_index,
+            input.segment_index,
+            input.chunk_index,
+            &input.proof,
+        )
+        .is_err(),
+        "verify_ingress_chunk_root accepted an unrelated ingress root"
+    );
+    assert!(
+        verify_chunk_root(
+            &geometry,
+            &input.commitment,
+            input.data_size,
+            input.chunk_index,
+            &input.proof,
+        )
+        .is_err(),
+        "verify_chunk_root accepted a commitment that was not built from this path"
+    );
+    assert!(
+        verify_chunk_root_range(
+            &geometry,
+            &input.commitment,
+            input.data_size,
+            input.chunk_index,
+            input.segment_index,
+            &input.proof,
+        )
+        .is_err(),
+        "verify_chunk_root_range accepted a commitment that was not built from this part"
     );
     let _ = IngressTreeBuilder::new(
         geometry,
@@ -240,6 +285,50 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
     assert!(
         segment.is_err(),
         "verify_segment accepted a commitment that was not built from these bytes (spec §6, §9)"
+    );
+    let unrelated_root = NodeHash::from([0x5a; crate::HASH_SIZE]);
+    assert!(
+        crate::verify_segment_in_chunk(
+            &geometry,
+            &unrelated_root,
+            input.data_size,
+            input.chunk_index,
+            input.segment_index,
+            &input.bytes,
+            &input.proof,
+        )
+        .is_err(),
+        "verify_segment_in_chunk accepted bytes under an unrelated chunk root"
+    );
+    let paths = [input.proof.as_slice()];
+    let first_segment = u64::from(input.chunk_index)
+        .checked_mul(u64::from(geometry.segments_per_chunk()))
+        .and_then(|first| first.checked_add(u64::from(input.segment_index)))
+        .unwrap_or(u64::MAX);
+    assert!(
+        crate::chunk_root_range_proof(
+            &geometry,
+            &input.commitment,
+            input.data_size,
+            input.chunk_index,
+            &paths,
+        )
+        .is_err(),
+        "chunk_root_range_proof accepted a commitment that was not built from these paths"
+    );
+    assert!(
+        crate::segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &input.commitment,
+            input.data_size,
+            first_segment,
+            1,
+            &paths,
+            &input.bytes,
+            &input.bytes,
+        )
+        .is_err(),
+        "segment_range_proof_from_chunk_proofs accepted a commitment that was not built from these paths"
     );
     let ingress_chunk = verify_ingress_chunk(
         &geometry,
@@ -276,10 +365,6 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
         ingress_segment.is_err(),
         "verify_ingress_segment accepted an unrelated commitment and ingress root"
     );
-    let first_segment = u64::from(input.chunk_index)
-        .checked_mul(u64::from(geometry.segments_per_chunk()))
-        .and_then(|first| first.checked_add(u64::from(input.segment_index)))
-        .unwrap_or(u64::MAX);
     let range = verify_segment_range(
         &geometry,
         &input.commitment,

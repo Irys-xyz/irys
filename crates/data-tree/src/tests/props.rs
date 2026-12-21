@@ -2,11 +2,11 @@
 
 use proptest::prelude::*;
 
+use super::{verify_chunk, verify_segment};
 use crate::DataTree;
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
 use crate::types::HASH_SIZE;
-use crate::verify::{verify_chunk, verify_segment};
 
 proptest! {
     #[test]
@@ -52,8 +52,8 @@ fn check_chunk(
         &proof,
     )
     .unwrap_err();
-    prop_assert_eq!(err, VerifyError::CommitmentMismatch);
-    check_proof_mutation(proof, |flipped_proof| {
+    prop_assert_eq!(err, VerifyError::ChunkRootMismatch);
+    check_proof_mutation(proof.into_bytes(), 0, 0, |flipped_proof| {
         verify_chunk(
             geometry,
             commitment,
@@ -138,37 +138,58 @@ fn check_segment(
             &proof,
         )
         .unwrap_err();
-        prop_assert_eq!(err, VerifyError::CommitmentMismatch);
+        prop_assert_eq!(err, VerifyError::ChunkRootMismatch);
     }
-    check_proof_mutation(proof, |flipped_proof| {
-        verify_segment(
-            geometry,
-            commitment,
-            data_size,
-            chunk_index,
-            segment_index,
-            &segment,
-            flipped_proof,
-        )
-    })
+    let in_chunk_bytes = usize::try_from(geometry.height()).unwrap() * HASH_SIZE;
+    check_proof_mutation(
+        proof.into_bytes(),
+        crate::SEGMENT_INDEX_LEN,
+        in_chunk_bytes,
+        |flipped_proof| {
+            verify_segment(
+                geometry,
+                commitment,
+                data_size,
+                chunk_index,
+                segment_index,
+                &segment,
+                flipped_proof,
+            )
+        },
+    )
 }
 
+/// `prefix_len` is 0 for a chunk path and [`crate::SEGMENT_INDEX_LEN`] for a
+/// single-segment proof. `in_chunk_bytes` is the length of the raw in-chunk
+/// siblings in front of the chunk path.
 fn check_proof_mutation(
     proof: Vec<u8>,
+    prefix_len: usize,
+    in_chunk_bytes: usize,
     check: impl Fn(&[u8]) -> Result<(), VerifyError>,
 ) -> Result<(), TestCaseError> {
-    // Every proof ends with the size witness, so the last hash is never absent.
-    prop_assert!(proof.len() >= HASH_SIZE);
-    let mut wrong_witness = proof.clone();
-    let last = wrong_witness.len() - 1;
-    wrong_witness[last] ^= 1;
-    let err = check(&wrong_witness).unwrap_err();
-    prop_assert_eq!(err, VerifyError::SizeWitnessMismatch);
-    if proof.len() > HASH_SIZE {
-        let mut flipped_sibling = proof;
-        flipped_sibling[0] ^= 1;
-        let err = check(&flipped_sibling).unwrap_err();
-        prop_assert_eq!(err, VerifyError::CommitmentMismatch);
+    let flipped = |byte_index: usize| {
+        let mut flipped_proof = proof.clone();
+        flipped_proof[byte_index] ^= 1;
+        check(&flipped_proof).unwrap_err()
+    };
+    // The low byte of `be32(c)`.
+    let index_start = prefix_len + in_chunk_bytes;
+    let index_end = index_start + size_of::<u32>();
+    let names_another_chunk = matches!(
+        flipped(index_end - 1),
+        VerifyError::ChunkIndexMismatch { .. }
+    );
+    prop_assert!(names_another_chunk);
+    // The first byte of `R_c`, and the last byte of `R_c` or of the last sibling.
+    prop_assert_eq!(flipped(index_end), VerifyError::CommitmentMismatch);
+    prop_assert_eq!(flipped(proof.len() - 1), VerifyError::CommitmentMismatch);
+    if in_chunk_bytes > 0 {
+        // A sibling past the data is pinned. Another one changes the rebuilt `R_c`.
+        prop_assert!(matches!(
+            flipped(prefix_len),
+            VerifyError::ChunkRootMismatch | VerifyError::CommitmentMismatch
+        ));
     }
     Ok(())
 }

@@ -107,6 +107,7 @@ pub fn validate_ingress_proof_anchor_for_inclusion(
     db: &DatabaseProvider,
     min_anchor_height: u64,
     ingress_proof: &IngressProof,
+    geometry: &irys_data_tree::Geometry,
 ) -> eyre::Result<bool> {
     let anchor = ingress_proof.anchor;
     let anchor_height = match get_anchor_height(block_tree, db, anchor, true).map_err(|e| {
@@ -122,7 +123,7 @@ pub fn validate_ingress_proof_anchor_for_inclusion(
     let new_enough = anchor_height >= min_anchor_height;
     debug!(
         "ingress proof ID: {} anchor_height: {anchor_height} min_anchor_height: {min_anchor_height}",
-        &ingress_proof.id()
+        &ingress_proof.id(geometry)
     );
     // note: we don't need old_enough as we're part of the block header
     // so there's no need to go through the mempool
@@ -131,7 +132,7 @@ pub fn validate_ingress_proof_anchor_for_inclusion(
         Ok(true)
     } else {
         let signer = ingress_proof
-            .recover_signer()
+            .recover_signer(geometry)
             .map(|addr| format!("{addr}"))
             .unwrap_or_else(|_| "unknown".to_string());
         warn!(

@@ -54,6 +54,8 @@ libc = "0.2"
 [dev-dependencies]
 workspace-hack.workspace = true
 irys-testing-utils.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp = { workspace = true, features = ["derive"] }
 irys-actors = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
 irys-types = { workspace = true, features = ["test-utils"] }

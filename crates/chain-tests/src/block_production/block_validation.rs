@@ -217,7 +217,11 @@ async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
     let mut header = (**ctx.block.header()).clone();
     let publish = &mut header.data_ledgers[DataLedger::Publish];
     publish.tx_ids = H256List(vec![tx.id]);
-    publish.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&tx));
+    publish.tx_root = DataTransactionLedger::compute_tx_root(
+        DataLedger::Publish.get_id(),
+        std::slice::from_ref(&tx),
+        consensus.chunk_size,
+    )?;
     publish.proofs = None;
     publish.required_proof_count = Some(required_proof_count);
     header.poa.chunk = None;
@@ -310,7 +314,7 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
     let mut header = (**ctx.block.header()).clone();
     let timestamp = header.timestamp_secs();
     let mut txs = Vec::with_capacity(TX_COUNT);
-    let mut proofs = Vec::with_capacity(2_200);
+    let mut proof_groups = Vec::with_capacity(TX_COUNT);
     for tx_index in 0..TX_COUNT {
         let mut tx = DataTransactionHeader::new(consensus);
         tx.anchor = ctx.parent_block.block_hash;
@@ -334,45 +338,59 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
         tx.term_fee = term_fee.into();
         tx.perm_fee = Some(perm_fee.amount.into());
         let tx = tx.sign(&ctx.config.signer())?;
+        let mut proofs = Vec::with_capacity(20);
         for &(chunk_start, chunk_end) in &[(0, partition_chunks), (partition_chunks, chunks_per_tx)]
         {
             for (signer_index, signer) in proof_signers.iter().enumerate() {
-                proofs.push(generate_ingress_proof_from_root(
-                    signer,
-                    tx.id,
-                    tx.data_root,
-                    tx.data_size,
-                    u32::try_from(chunk_start)?,
-                    u32::try_from(chunk_end)?,
-                    IngressRoot(H256::from_low_u64_be(
-                        u64::try_from(tx_index * 20 + signer_index)?
-                            + u64::from(chunk_start != 0)
-                            + 1,
-                    )),
-                    consensus.chain_id,
-                    ctx.parent_block.block_hash,
-                )?);
+                proofs.push(
+                    generate_ingress_proof_from_root(
+                        signer,
+                        tx.id,
+                        tx.data_root,
+                        tx.data_size,
+                        u32::try_from(chunk_start)?,
+                        u32::try_from(chunk_end)?,
+                        IngressRoot(H256::from_low_u64_be(
+                            u64::try_from(tx_index * 20 + signer_index)?
+                                + u64::from(chunk_start != 0)
+                                + 1,
+                        )),
+                        consensus.chain_id,
+                        ctx.parent_block.block_hash,
+                    )?
+                    .to_block_proof(),
+                );
             }
         }
+        proof_groups.push(proofs);
         txs.push(tx);
     }
-    assert_eq!(proofs.len(), 2_200);
+    assert_eq!(proof_groups.iter().map(Vec::len).sum::<usize>(), 2_200);
     let tx_ids = H256List(txs.iter().map(|tx| tx.id).collect());
-    let tx_root = DataTransactionLedger::compute_tx_root(&txs);
+    let submit_tx_root = DataTransactionLedger::compute_tx_root(
+        DataLedger::Submit.get_id(),
+        &txs,
+        consensus.chunk_size,
+    )?;
+    let publish_tx_root = DataTransactionLedger::compute_tx_root(
+        DataLedger::Publish.get_id(),
+        &txs,
+        consensus.chunk_size,
+    )?;
     for ledger in &mut header.data_ledgers {
         if ledger.ledger_id == u32::from(DataLedger::Submit) {
             ledger.tx_ids = tx_ids.clone();
-            ledger.tx_root = tx_root;
+            ledger.tx_root = submit_tx_root;
             ledger.total_chunks = ctx.parent_block.data_ledgers[DataLedger::Submit]
                 .total_chunks
                 .saturating_add(u64::try_from(TX_COUNT)? * chunks_per_tx);
         } else if ledger.ledger_id == u32::from(DataLedger::Publish) {
             ledger.tx_ids = tx_ids.clone();
-            ledger.tx_root = tx_root;
+            ledger.tx_root = publish_tx_root;
             ledger.total_chunks = ctx.parent_block.data_ledgers[DataLedger::Publish]
                 .total_chunks
                 .saturating_add(u64::try_from(TX_COUNT)? * chunks_per_tx);
-            ledger.proofs = Some(IngressProofsList(proofs.clone()));
+            ledger.proofs = Some(IngressProofsList(proof_groups.clone()));
             ledger.required_proof_count = Some(10);
         }
     }
@@ -411,7 +429,9 @@ async fn ingress_proof_cap_plus_one_precedes_other_prevalidation_work() -> Resul
         .as_mut()
         .expect("capacity proofs")
         .0
-        .push(IngressProof::default());
+        .last_mut()
+        .expect("capacity proof group")
+        .push(IngressProof::default().to_block_proof());
     header.poa = Default::default();
     header.vdf_limiter_info.seed = H256::repeat_byte(0xee);
     ctx.config.signer().sign_block_header(&mut header)?;
@@ -663,12 +683,16 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Publish as u32)
             .expect("Publish ledger should exist");
         publish_ledger.tx_ids = H256List(vec![tx.id]);
-        publish_ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&tx));
+        publish_ledger.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Publish.get_id(),
+            std::slice::from_ref(&tx),
+            consensus.chunk_size,
+        )?;
         publish_ledger.total_chunks = 1;
-        publish_ledger.proofs = Some(IngressProofsList(vec![
-            IngressProof::default(),
-            IngressProof::default(),
-        ]));
+        publish_ledger.proofs = Some(IngressProofsList(vec![vec![
+            IngressProof::default().to_block_proof(),
+            IngressProof::default().to_block_proof(),
+        ]]));
         // Testing consensus requires N = 1. If this pin ran after group
         // decoding, the default proofs would first fail with another error and
         // hide the count mismatch.
@@ -709,7 +733,9 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Submit as u32)
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![ztx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&ztx));
+        // Structural validation rejects the zero-size transaction before it
+        // checks this root. The tree cannot contain a zero-size leaf.
+        ledger.tx_root = H256::zero();
         ctx.config.signer().sign_block_header(&mut header)?;
 
         let mut body = ctx.block.to_block_body();
@@ -743,7 +769,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Submit as u32)
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![ptx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&ptx));
+        ledger.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&ptx),
+            consensus.chunk_size,
+        )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
         let mut body = ctx.block.to_block_body();
@@ -786,7 +816,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Submit as u32)
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![otx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&otx));
+        ledger.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&otx),
+            consensus.chunk_size,
+        )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
         let mut body = ctx.block.to_block_body();
@@ -827,7 +861,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Submit as u32)
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![ftx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&ftx));
+        ledger.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&ftx),
+            consensus.chunk_size,
+        )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
         let mut body = ctx.block.to_block_body();
@@ -1265,8 +1303,8 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
                 .find(|l| l.ledger_id == DataLedger::Publish as u32)
                 .expect("Publish ledger should exist");
             publish_ledger.tx_ids = H256List(vec![tx.id]);
-            publish_ledger.proofs =
-                Some(IngressProofsList(vec![generate_ingress_proof_from_root(
+            publish_ledger.proofs = Some(IngressProofsList(vec![vec![
+                generate_ingress_proof_from_root(
                     &ctx_ref.config.signer(),
                     tx.id,
                     tx.data_root,
@@ -1276,7 +1314,9 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
                     IngressRoot::default(),
                     config_override.consensus.chain_id,
                     proof_anchor,
-                )?]));
+                )?
+                .to_block_proof(),
+            ]]));
             let submit_ledger = header
                 .data_ledgers
                 .iter_mut()

@@ -3814,8 +3814,12 @@ mod assignment_reset_tests {
                     .expect("create tx"),
             )
             .expect("sign tx");
-        let (tx_root, _) =
-            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (tx_root, _) = irys_types::DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&tx.header),
+            chunk_size,
+        )
+        .expect("Submit root");
 
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = 0;
@@ -3909,8 +3913,11 @@ mod assignment_reset_tests {
         let data = vec![9_u8; (chunk_size * 2) as usize];
         let signer = irys_types::irys::IrysSigner::random_signer(&harness.inner.config.consensus);
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
-        let (tx_root, _) =
-            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (tx_root, _) = irys_types::DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&tx.header),
+            chunk_size,
+        )?;
         let commitment = tx
             .header
             .data_commitment(&harness.inner.config.data_tree_geometry());

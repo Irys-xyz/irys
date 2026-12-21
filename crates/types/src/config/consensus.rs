@@ -15,7 +15,7 @@ use crate::{
 };
 use crate::{UnixTimestamp, serde_utils, unix_timestamp_string_serde};
 use alloy_core::hex::FromHex as _;
-use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
+use alloy_eips::eip1559::{ETHEREUM_BLOCK_GAS_LIMIT_30M, ETHEREUM_BLOCK_GAS_LIMIT_36M};
 use alloy_genesis::GenesisAccount;
 use alloy_primitives::{Address, B256, U256};
 use eyre::Result;
@@ -317,6 +317,19 @@ pub struct IrysRethConfig {
     #[serde(default = "default_gas_limit")]
     pub gas_limit: u64,
 
+    /// The highest EVM gas limit that a block can have, at every height. The block producer moves
+    /// the gas limit from the genesis value to this value.
+    ///
+    /// Do not set this below the gas limit of an existing chain: validation then rejects its old
+    /// blocks and each possible next block.
+    ///
+    /// TODO: remove this maximum from block validation after the update to Reth 2.5 or later.
+    /// Those versions check a gas limit above twice the parent's before they execute the block.
+    /// Older versions check it only after execution. Without the maximum, more blocks are valid,
+    /// so the removal needs a hardfork activation.
+    #[serde(default = "default_max_gas_limit")]
+    pub max_gas_limit: u64,
+
     /// How the genesis EVM state is specified — inline `alloc` or a pinned state
     /// root. Defaults to an empty inline allocation.
     #[serde(default)]
@@ -325,6 +338,10 @@ pub struct IrysRethConfig {
 
 fn default_gas_limit() -> u64 {
     ETHEREUM_BLOCK_GAS_LIMIT_30M
+}
+
+fn default_max_gas_limit() -> u64 {
+    ETHEREUM_BLOCK_GAS_LIMIT_36M
 }
 
 impl IrysRethConfig {
@@ -844,6 +861,7 @@ impl ConsensusConfig {
             // Reth config
             reth: IrysRethConfig {
                 gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                max_gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_36M,
                 genesis_evm_state: GenesisEvmState::Alloc({
                     let mut map = BTreeMap::new();
                     map.insert(
@@ -1105,6 +1123,7 @@ impl ConsensusConfig {
             },
             reth: IrysRethConfig {
                 gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                max_gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_36M,
                 genesis_evm_state: GenesisEvmState::Alloc({
                     let mut map = BTreeMap::new();
                     map.insert(
@@ -1281,6 +1300,7 @@ impl ConsensusConfig {
             },
             reth: IrysRethConfig {
                 gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                max_gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_36M,
                 genesis_evm_state: GenesisEvmState::StateRoot(
                     B256::from_hex(
                         "0x7d4ce97c69022a80f58bcd5613cd522b2420b243fdcdb6b1662bac9849b88a24",
@@ -1476,7 +1496,7 @@ mod tests {
         // update this snapshot.
         assert_eq!(
             config.keccak256_hash(),
-            H256::from_base58("3gn5MNqTmcrikafaa6t2ZcVNVZPiEvJRVjDVMumxgvHX"), // spellchecker:disable-line
+            H256::from_base58("7YPYAWqE5hBx6EFoJ5KAZyMk9HWsobgerJbpPzN5oTsp"), // spellchecker:disable-line
             "mainnet consensus-config hash snapshot changed"
         );
     }
@@ -1494,7 +1514,7 @@ mod tests {
         );
         assert_eq!(
             config.keccak256_hash(),
-            H256::from_base58("HXtKFztaTUv9vKrGBMeaBTipp8gZhAde9sGFiaWP1BoX"), // spellchecker:disable-line
+            H256::from_base58("32wnadWpfcGna2grujCfNDFB7A8oTJn3YjEBAakpfTwg"), // spellchecker:disable-line
             "testnet consensus-config hash snapshot changed"
         );
     }
@@ -1841,7 +1861,7 @@ mod tests {
     #[test]
     fn test_consensus_hash_regression() {
         let config = ConsensusConfig::testing();
-        let expected_hash = H256::from_base58("2AAw4NC6bDk79EWuLUU8BGLw17tLSAUuv1ddkZH9ohtr");
+        let expected_hash = H256::from_base58("DYRZBErVAj1upA9RwAZL4vvEBDRZ6335CkoWhzLbVJtM");
         assert_eq!(
             config.keccak256_hash(),
             expected_hash,

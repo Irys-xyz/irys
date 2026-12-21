@@ -4,13 +4,26 @@
 //! A fully empty right subtree is `empty(k)` from the fixed table, not a walk
 //! over empty leaves (spec §8).
 
-use crate::error::ChunkLengthError;
+use crate::error::{ChunkLengthError, ProofError, SizeError};
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
 use crate::hash::{empty, leaf, node};
-use crate::types::NodeHash;
+use crate::types::{DataPath, NodeHash};
+
+#[cfg(test)]
+thread_local! {
+    static CHUNK_ROOT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls since the last take. Each test thread has its own count.
+#[cfg(test)]
+pub(crate) fn take_chunk_root_calls() -> u64 {
+    CHUNK_ROOT_CALLS.with(|cell| cell.replace(0))
+}
 
 /// Chunk root of `bytes`. The length must be in `1..=chunk_size` (spec §4).
 pub fn chunk_root(geometry: &Geometry, bytes: &[u8]) -> Result<NodeHash, ChunkLengthError> {
+    #[cfg(test)]
+    CHUNK_ROOT_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     // A slice length fits `u64` on every supported target.
     let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
     if chunk_length == 0 {
@@ -25,13 +38,37 @@ pub fn chunk_root(geometry: &Geometry, bytes: &[u8]) -> Result<NodeHash, ChunkLe
     Ok(subtree(geometry, bytes, 0, geometry.height()))
 }
 
-/// One aligned boundary subtree from a validated chunk.
-pub(crate) fn chunk_boundary_hash(
+/// Append the in-chunk boundary hashes of segments `[start, end)`, level 0
+/// first, left boundary before right boundary (spec §5).
+///
+/// The caller guarantees that `bytes` is a legal chunk.
+pub(crate) fn append_in_chunk_boundaries(
     geometry: &Geometry,
     bytes: &[u8],
-    level: u32,
-    node_index: u32,
-) -> NodeHash {
+    mut start: u32,
+    mut end: u32,
+    proof: &mut Vec<u8>,
+) {
+    let mut width = geometry.segments_per_chunk();
+    let mut level = 0_u32;
+    while width > 1 {
+        if start & 1 == 1 {
+            proof.extend_from_slice(
+                chunk_boundary_hash(geometry, bytes, level, start - 1).as_bytes(),
+            );
+        }
+        if end & 1 == 1 && end < width {
+            proof.extend_from_slice(chunk_boundary_hash(geometry, bytes, level, end).as_bytes());
+        }
+        start >>= 1;
+        end = end.div_ceil(2);
+        width /= 2;
+        level += 1;
+    }
+}
+
+/// One aligned boundary subtree from a validated chunk.
+fn chunk_boundary_hash(geometry: &Geometry, bytes: &[u8], level: u32, node_index: u32) -> NodeHash {
     let start_leaf = node_index
         .checked_shl(level)
         .expect("a chunk boundary index fits u32");
@@ -43,11 +80,7 @@ pub(crate) fn chunk_boundary_hash(
 /// The caller guarantees `j < segments_per_chunk` and that `bytes` is a legal chunk.
 ///
 /// `j` is `segment_index`.
-pub(crate) fn segment_siblings(
-    geometry: &Geometry,
-    bytes: &[u8],
-    segment_index: u32,
-) -> Vec<NodeHash> {
+fn segment_siblings(geometry: &Geometry, bytes: &[u8], segment_index: u32) -> Vec<NodeHash> {
     debug_assert!(segment_index < geometry.segments_per_chunk());
     let subtree_height = geometry.height();
     // `h = log2(segments_per_chunk)` fits `usize`.
@@ -64,6 +97,42 @@ pub(crate) fn segment_siblings(
         node_index >>= 1;
     }
     siblings
+}
+
+/// The `h` in-chunk siblings of segment `j`, level 0 first (spec §5).
+///
+/// These siblings open the segment against the chunk root with
+/// [`crate::verify_segment_in_chunk`]. They have no `be16(s)` prefix. A
+/// single-segment proof is `be16(s)`, then these siblings, then the chunk
+/// path. `chunk_bytes` must be the exact bytes of chunk `c`. The function
+/// checks the length and cannot check the content.
+///
+/// `n` is `data_size`. `c` is `chunk_index`. `j` is `segment_index`.
+pub fn segment_in_chunk_siblings(
+    geometry: &Geometry,
+    data_size: u64,
+    chunk_index: u32,
+    segment_index: u32,
+    chunk_bytes: &[u8],
+) -> Result<DataPath, ProofError> {
+    let expected = geometry.chunk_len(data_size, chunk_index)?;
+    if segment_index >= geometry.segments_per_chunk() {
+        return Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index,
+            segments_per_chunk: geometry.segments_per_chunk(),
+        }));
+    }
+    let actual = u64::try_from(chunk_bytes.len()).expect("byte length fits u64");
+    if actual != expected {
+        return Err(ProofError::InvalidChunkLength { expected, actual });
+    }
+    let siblings = segment_siblings(geometry, chunk_bytes, segment_index);
+    Ok(DataPath::from_generated(
+        siblings
+            .iter()
+            .flat_map(|sibling| *sibling.as_bytes())
+            .collect(),
+    ))
 }
 
 /// Root of the aligned subtree of height `subtree_height` whose first leaf is `start_leaf`.

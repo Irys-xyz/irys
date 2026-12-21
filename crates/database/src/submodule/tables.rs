@@ -1,6 +1,7 @@
 use irys_types::{
     ChunkDataPath, DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
 };
+use reth_codecs::Compact;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -122,14 +123,87 @@ pub struct DataRootInfo {
     pub data_root: DataRoot,
 }
 
-/// The `(data_root, prefix_hash)` a tx_path leaf folds from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Inputs for the noted transaction entry. RocksDB uses the binding in the
+/// registration batch and persists the placement, not the path or binding.
+/// Mining rebuilds the proof from the consensus database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
 pub struct TxLeafBinding {
+    /// ID of the ledger that includes the transaction.
+    pub ledger_id: u32,
+    /// ID of the transaction that owns the data.
+    pub tx_id: H256,
+    /// Root of the transaction data tree.
     pub data_root: H256,
-    pub prefix_hash: H256,
-    /// Commitment of the tx's data: `data_root` and the tx's `data_size`
-    /// under the consensus geometry. It keys the tx's [`DataRootInfos`] row.
-    pub data_commitment: DataCommitment,
+    /// Raw transaction size.
+    pub data_size: u64,
+    /// Size of the transaction prefix bytes.
+    pub prefix_size: u64,
+    /// Format of the transaction metadata.
+    pub metadata_format: u8,
+}
+
+impl TxLeafBinding {
+    /// Build a binding from a trusted header and its inclusion ledger.
+    pub fn from_header(ledger_id: u32, header: &irys_types::DataTransactionHeader) -> Self {
+        Self {
+            ledger_id,
+            tx_id: header.id,
+            data_root: header.data_root.0,
+            data_size: header.data_size,
+            prefix_size: header.prefix_size,
+            metadata_format: header.metadata_format,
+        }
+    }
+
+    /// Build the tx-entry hash that is associated with the stored path.
+    pub fn tx_entry_hash(&self) -> H256 {
+        irys_types::DataTransactionLedger::tx_entry_hash_fields(
+            self.ledger_id,
+            self.tx_id,
+            DataRoot(self.data_root),
+            self.data_size,
+            self.prefix_size,
+            self.metadata_format,
+        )
+    }
+
+    /// Build the complete typed tx-root entry under one chunk size.
+    pub fn tx_root_entry(&self, chunk_size: u64) -> irys_types::data_tree::TxRootEntry {
+        irys_types::data_tree::TxRootEntry {
+            ledger_id: self.ledger_id,
+            tx_id: self.tx_id.0,
+            data_root: self.data_root.0,
+            data_size: self.data_size,
+            prefix_size: self.prefix_size,
+            metadata_format: self.metadata_format,
+            chunk_size,
+        }
+    }
+
+    /// Derive the data commitment under the active consensus geometry.
+    pub fn data_commitment(&self, geometry: &irys_types::data_tree::Geometry) -> DataCommitment {
+        irys_types::data_tree::data_commitment(geometry, DataRoot(self.data_root), self.data_size)
+    }
+
+    /// Check the storage key and the noted wire-path shape for this binding.
+    ///
+    /// This check does not walk the path to a root. The path does not contain
+    /// trusted directions. PoA validation gets the directions and the root from the
+    /// block data.
+    pub fn check_stored_path(&self, path_hash: H256, tx_path: &[u8]) -> eyre::Result<()> {
+        const NOTED_STEP: usize = 32 + size_of::<u64>();
+        const MAX_NOTED_STEPS: usize = 33;
+        let steps = tx_path.len() / NOTED_STEP;
+        eyre::ensure!(
+            tx_path.len().is_multiple_of(NOTED_STEP) && (1..=MAX_NOTED_STEPS).contains(&steps),
+            "stored tx_path length is not 40 bytes times 1 to 33 noted steps"
+        );
+        eyre::ensure!(
+            crate::tx_path_derive::tx_path_hash(self.tx_entry_hash(), tx_path) == path_hash,
+            "stored tx_path key does not match its binding and bytes"
+        );
+        Ok(())
+    }
 }
 
 impl PartialOrd for DataRootInfo {
@@ -153,6 +227,36 @@ impl Ord for DataRootInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tx_leaf_binding_compact_round_trip() {
+        let binding = TxLeafBinding {
+            ledger_id: 1,
+            tx_id: H256::repeat_byte(2),
+            data_root: H256::repeat_byte(3),
+            data_size: 4,
+            prefix_size: 6,
+            metadata_format: 7,
+        };
+        let mut bytes = Vec::new();
+        let len = binding.to_compact(&mut bytes);
+        assert_eq!(len, bytes.len());
+        let (decoded, rest) = TxLeafBinding::from_compact(&bytes, len);
+        assert_eq!(decoded, binding);
+        assert!(rest.is_empty());
+
+        let tree =
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+                &[decoded.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
+            )
+            .expect("positive data size");
+        let proof = tree.proof(0).expect("one-leaf proof");
+        let path_hash = crate::tx_path_derive::tx_path_hash(decoded.tx_entry_hash(), &proof);
+        decoded
+            .check_stored_path(path_hash, &proof)
+            .expect("decoded binding matches its path");
+        assert_eq!(4 + 32 + 32 + 8 + 8 + 1, 85);
+    }
 
     /// Ansible greps the irys binary for this sentence. The formatted error
     /// must contain it as one contiguous literal.

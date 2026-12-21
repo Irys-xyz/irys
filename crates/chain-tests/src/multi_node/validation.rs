@@ -737,7 +737,9 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
             submit_tx: vec![],
             publish_tx: PublishLedgerWithTxs {
                 txs: vec![data_tx.header.clone()],
-                proofs: Some(IngressProofsList(vec![too_old_ingress_proof])),
+                proofs: Some(IngressProofsList(vec![vec![
+                    too_old_ingress_proof.to_block_proof(),
+                ]])),
                 submit_start_offsets: vec![0],
                 recovered_signers: vec![vec![genesis_signer.address()]],
             },
@@ -828,7 +830,9 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
             submit_tx: vec![fresh_submit_tx.header.clone()],
             publish_tx: PublishLedgerWithTxs {
                 txs: vec![fresh_publish_tx.header.clone()],
-                proofs: Some(IngressProofsList(vec![edge_case_ingress_proof])),
+                proofs: Some(IngressProofsList(vec![vec![
+                    edge_case_ingress_proof.to_block_proof(),
+                ]])),
                 submit_start_offsets: vec![0],
                 recovered_signers: vec![vec![genesis_signer.address()]],
             },

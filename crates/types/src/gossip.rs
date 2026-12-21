@@ -158,6 +158,17 @@ pub mod v2 {
             let key = GossipCacheKey::chunk(&chunk, geometry);
             Self::new(key, GossipDataV2::Chunk(chunk))
         }
+
+        /// The cache key is the proof id under `geometry`. The sender must use
+        /// the same trusted geometry the receiver uses to check the signature.
+        pub fn ingress_proof(
+            ingress_proof: IngressProof,
+            geometry: &irys_data_tree::Geometry,
+        ) -> Self {
+            let key = GossipCacheKey::ingress_proof(&ingress_proof, geometry);
+            let value = GossipDataV2::IngressProof(ingress_proof);
+            Self::new(key, value)
+        }
     }
 
     impl From<DataTransactionHeader> for GossipBroadcastMessageV2 {
@@ -172,14 +183,6 @@ pub mod v2 {
         fn from(commitment_tx: CommitmentTransaction) -> Self {
             let key = GossipCacheKey::commitment_transaction(&commitment_tx);
             let value = GossipDataV2::CommitmentTransaction(commitment_tx);
-            Self::new(key, value)
-        }
-    }
-
-    impl From<IngressProof> for GossipBroadcastMessageV2 {
-        fn from(ingress_proof: IngressProof) -> Self {
-            let key = GossipCacheKey::ingress_proof(&ingress_proof);
-            let value = GossipDataV2::IngressProof(ingress_proof);
             Self::new(key, value)
         }
     }
@@ -257,10 +260,8 @@ pub mod v2 {
                 }
                 Self::IngressProof(ingress_proof) => {
                     format!(
-                        "ingress proof for data tree root: {:?}, size: {} from {:?}",
-                        ingress_proof.data_root,
-                        ingress_proof.data_size,
-                        ingress_proof.recover_signer()
+                        "ingress proof tx {} data root {:?} size {}",
+                        ingress_proof.tx_id, ingress_proof.data_root, ingress_proof.data_size,
                     )
                 }
             }
@@ -327,11 +328,16 @@ impl GossipCacheKey {
         Self::ExecutionPayload(sealed_block.hash())
     }
 
-    /// Keyed by [`IngressProof::id`], a hash of the signature. A reanchor
-    /// keeps the Merkle root but signs a new anchor, so the repaired proof
-    /// must not collide with the original in a peer's gossip cache.
-    pub fn ingress_proof(ingress_proof: &IngressProof) -> Self {
-        Self::IngressProof(ingress_proof.id())
+    /// Keyed by [`IngressProof::id`], a hash of the signing digest and the
+    /// signature. A reanchor keeps the ingress root but signs a new anchor, so
+    /// the repaired proof must not collide with the original in a peer's
+    /// gossip cache. `geometry` is the trusted geometry used to derive the
+    /// data commitment inside the digest.
+    pub fn ingress_proof(
+        ingress_proof: &IngressProof,
+        geometry: &irys_data_tree::Geometry,
+    ) -> Self {
+        Self::IngressProof(ingress_proof.id(geometry))
     }
 }
 
@@ -351,6 +357,9 @@ mod tests {
     #[test]
     fn ingress_proof_cache_key_uses_the_signature_id() {
         let config = ConsensusConfig::testing();
+        let geometry = config
+            .data_tree_geometry()
+            .expect("testing geometry is valid");
         let mut first = IngressProof::default();
         IrysSigner::random_signer(&config)
             .sign_ingress_proof(&mut first)
@@ -362,12 +371,12 @@ mod tests {
 
         assert_eq!(first.ingress_root, second.ingress_root);
         assert_eq!(
-            GossipCacheKey::ingress_proof(&first),
-            GossipCacheKey::IngressProof(first.id())
+            GossipCacheKey::ingress_proof(&first, &geometry),
+            GossipCacheKey::IngressProof(first.id(&geometry))
         );
         assert_ne!(
-            GossipCacheKey::ingress_proof(&first),
-            GossipCacheKey::ingress_proof(&second)
+            GossipCacheKey::ingress_proof(&first, &geometry),
+            GossipCacheKey::ingress_proof(&second, &geometry)
         );
     }
 
@@ -377,6 +386,7 @@ mod tests {
     #[test]
     fn ingress_proof_gossip_key_changes_when_the_proof_is_re_signed() -> eyre::Result<()> {
         let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
+        let geometry = &signer.data_tree_geometry;
         let mut original = IngressProof::default();
         signer.sign_ingress_proof(&mut original)?;
 
@@ -386,12 +396,12 @@ mod tests {
 
         assert_eq!(reanchored.ingress_root, original.ingress_root);
         assert_ne!(
-            GossipCacheKey::ingress_proof(&reanchored),
-            GossipCacheKey::ingress_proof(&original)
+            GossipCacheKey::ingress_proof(&reanchored, geometry),
+            GossipCacheKey::ingress_proof(&original, geometry)
         );
         assert_eq!(
-            GossipCacheKey::ingress_proof(&original.clone()),
-            GossipCacheKey::ingress_proof(&original),
+            GossipCacheKey::ingress_proof(&original.clone(), geometry),
+            GossipCacheKey::ingress_proof(&original, geometry),
             "an unchanged proof keeps its key, so gossip still deduplicates it"
         );
         Ok(())

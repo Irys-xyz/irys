@@ -1,25 +1,33 @@
-use crate::{ApiClient, IrysApiClient, Method};
+use crate::{ApiClient, IrysApiClient};
+use irys_types::{DataLedger, H256, TxReceipt};
+use std::net::SocketAddr;
+
+#[cfg(any(test, feature = "test-utils"))]
+use crate::Method;
+#[cfg(any(test, feature = "test-utils"))]
 use eyre::OptionExt as _;
+#[cfg(any(test, feature = "test-utils"))]
 use irys_api_server::routes::{
     anchor::AnchorResponse,
     price::PriceInfo,
     tx::{IngressStatus, PromotionStatus},
 };
-use irys_types::{
-    Base64, BlockHash, DataLedger, DataTransaction, H256, TxChunkOffset, UnpackedChunk,
-};
-use std::{
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+#[cfg(any(test, feature = "test-utils"))]
+use irys_types::{Base64, BlockHash, DataTransaction, TxChunkOffset, UnpackedChunk};
+#[cfg(any(test, feature = "test-utils"))]
+use std::time::{Duration, Instant};
+#[cfg(any(test, feature = "test-utils"))]
 use tokio::time::sleep;
+#[cfg(any(test, feature = "test-utils"))]
 use tracing::debug;
 
 /// Trait defining the interface for the extended API client
 #[async_trait::async_trait]
 pub trait ApiClientExt: ApiClient {
+    #[cfg(any(test, feature = "test-utils"))]
     async fn upload_chunks(&self, peer: SocketAddr, tx: &DataTransaction) -> eyre::Result<()>;
 
+    #[cfg(any(test, feature = "test-utils"))]
     async fn upload_chunks_iter(
         &self,
         peer: SocketAddr,
@@ -27,6 +35,7 @@ pub trait ApiClientExt: ApiClient {
         mut data: impl Iterator<Item = eyre::Result<Vec<u8>>> + Send,
     ) -> eyre::Result<()>;
 
+    #[cfg(any(test, feature = "test-utils"))]
     async fn wait_for_promotion(
         &self,
         peer: SocketAddr,
@@ -35,12 +44,22 @@ pub trait ApiClientExt: ApiClient {
     ) -> eyre::Result<()>;
 
     /// `Ok(None)` when the peer responds 404.
+    #[cfg(any(test, feature = "test-utils"))]
     async fn get_ingress_status(
         &self,
         peer: SocketAddr,
         tx_id: H256,
     ) -> eyre::Result<Option<IngressStatus>>;
 
+    /// Fetch a Submit or Publish transaction receipt.
+    async fn get_tx_receipt(
+        &self,
+        peer: SocketAddr,
+        tx_id: H256,
+        ledger: DataLedger,
+    ) -> eyre::Result<Option<TxReceipt>>;
+
+    #[cfg(any(test, feature = "test-utils"))]
     async fn get_data_price(
         &self,
         peer: SocketAddr,
@@ -48,11 +67,13 @@ pub trait ApiClientExt: ApiClient {
         data_size: u64,
     ) -> eyre::Result<PriceInfo>;
 
+    #[cfg(any(test, feature = "test-utils"))]
     async fn get_anchor(&self, peer: SocketAddr) -> eyre::Result<BlockHash>;
 }
 
 #[async_trait::async_trait]
 impl ApiClientExt for IrysApiClient {
+    #[cfg(any(test, feature = "test-utils"))]
     async fn upload_chunks(&self, peer: SocketAddr, tx: &DataTransaction) -> eyre::Result<()> {
         for chunk in tx.data_chunks()? {
             let _response = self
@@ -63,6 +84,7 @@ impl ApiClientExt for IrysApiClient {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     async fn upload_chunks_iter(
         &self,
         peer: SocketAddr,
@@ -89,6 +111,7 @@ impl ApiClientExt for IrysApiClient {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     async fn wait_for_promotion(
         &self,
         peer: SocketAddr,
@@ -120,6 +143,7 @@ impl ApiClientExt for IrysApiClient {
         ))
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     async fn get_ingress_status(
         &self,
         peer: SocketAddr,
@@ -134,6 +158,32 @@ impl ApiClientExt for IrysApiClient {
         .await
     }
 
+    async fn get_tx_receipt(
+        &self,
+        peer: SocketAddr,
+        tx_id: H256,
+        ledger: DataLedger,
+    ) -> eyre::Result<Option<TxReceipt>> {
+        let ledger = match ledger {
+            DataLedger::Submit => "submit",
+            DataLedger::Publish => "publish",
+            _ => eyre::bail!("transaction receipts support only Submit and Publish"),
+        };
+        let mut url = crate::peer_base_url(peer)?;
+        url.path_segments_mut()
+            .map_err(|()| eyre::eyre!("peer URL cannot be a base"))?
+            .pop_if_empty()
+            .extend(["tx", &tx_id.to_string(), "receipt"]);
+        url.query_pairs_mut().append_pair("ledger", ledger);
+        // The same cap covers the untrusted server and the trusted node.
+        // A configured limit below the receipt cap still applies.
+        let cap = self
+            .max_peer_response_bytes
+            .min(crate::TX_RECEIPT_RESPONSE_CAP);
+        self.get_receipt_json(url.as_str(), cap).await
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
     async fn get_data_price(
         &self,
         peer: SocketAddr,
@@ -152,6 +202,7 @@ impl ApiClientExt for IrysApiClient {
         response.ok_or_eyre("unable to get price info")
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     async fn get_anchor(&self, peer: SocketAddr) -> eyre::Result<BlockHash> {
         Ok(self
             .make_request::<AnchorResponse, _>(peer, Method::GET, "/anchor", None::<&()>)

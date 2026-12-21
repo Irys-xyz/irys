@@ -14,8 +14,6 @@ use alloy_eips::eip2930::AccessList;
 use alloy_primitives::keccak256;
 use alloy_primitives::{Address, Bytes, FixedBytes, TxKind, U256};
 use borsh::{BorshDeserialize, BorshSerialize};
-use reth::rpc::builder::constants::DEFAULT_TX_FEE_CAP_WEI;
-use reth_primitives_traits::constants::MINIMUM_GAS_LIMIT;
 use std::sync::LazyLock;
 use thiserror::Error;
 
@@ -94,6 +92,10 @@ mod borsh_alloy {
         borsh::io::Error::new(borsh::io::ErrorKind::InvalidData, msg)
     }
 }
+// A shadow transaction has one canonical envelope. Keep these consensus
+// values independent of Reth's defaults.
+const SHADOW_TX_GAS_LIMIT: u64 = 5_000;
+const SHADOW_TX_MAX_FEE_PER_GAS: u128 = 1_000_000_000_000_000_000;
 
 /// A versioned shadow transaction, valid for a single block, encoding a protocol-level action.
 #[repr(u8)]
@@ -346,7 +348,7 @@ impl ShadowTransaction {
         }
     }
 
-    /// Compose this shadow transaction into an EIP-1559 transaction for inclusion in a block.
+    /// Compose the canonical unsigned EIP-1559 envelope for this shadow transaction.
     ///
     /// `max_priority_fee_per_gas` is charged by the EL as **raw wei** (not × gas) from the
     /// packet fee-payer to the miner. It is consensus-critical today: CL must match it to
@@ -359,9 +361,9 @@ impl ShadowTransaction {
         TxEip1559 {
             access_list: AccessList::default(),
             chain_id,
-            gas_limit: MINIMUM_GAS_LIMIT,
+            gas_limit: SHADOW_TX_GAS_LIMIT,
             input: shadow_tx_buf,
-            max_fee_per_gas: DEFAULT_TX_FEE_CAP_WEI,
+            max_fee_per_gas: SHADOW_TX_MAX_FEE_PER_GAS,
             max_priority_fee_per_gas,
             nonce: 0_u64,
             to: TxKind::Call(*SHADOW_TX_DESTINATION_ADDR),
@@ -405,9 +407,7 @@ impl ShadowTransaction {
         };
         *buf = rest;
         let shadow_tx = <Self as BorshDeserialize>::deserialize_reader(buf)?;
-        // Validators compare decoded packets, not raw input. Each shadow tx must
-        // have exactly one valid input encoding, so a producer cannot change the
-        // tx input (and its hash) without changing the decoded packet.
+        // The decoder requires one complete packet and rejects trailing bytes.
         if !buf.is_empty() {
             return Err(borsh::io::Error::new(
                 borsh::io::ErrorKind::InvalidData,
@@ -724,7 +724,29 @@ impl ShadowTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::SignableTransaction as _;
     use proptest::prelude::*;
+
+    #[test]
+    fn canonical_shadow_envelope_bytes() {
+        let shadow = ShadowTransaction::new_v1(
+            TransactionPacket::BlockReward(BlockRewardIncrement {
+                amount: U256::from(5),
+            }),
+            FixedBytes::repeat_byte(0xab),
+        );
+        let envelope = shadow.compose(42, 7);
+        assert_eq!(envelope.gas_limit, 5_000);
+        assert_eq!(envelope.max_fee_per_gas, 1_000_000_000_000_000_000);
+        let expected = alloy_primitives::hex!(
+            "02f87a2a8007880de0b6b3a7640000821388948a18ffd39ec491b6f3a7a77f988795b30ddf80db"
+            "80b852697279732d736861646f772d657865630102"
+            "0000000000000000000000000000000000000000000000000000000000000005"
+            "abababababababababababababababababababababababababababababababab"
+            "c0"
+        );
+        assert_eq!(envelope.encoded_for_signing(), expected);
+    }
 
     fn arb_address() -> impl Strategy<Value = Address> {
         any::<[u8; 20]>().prop_map(Address::from)

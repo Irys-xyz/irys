@@ -315,6 +315,9 @@ pub struct ChunkOrchestrator {
     /// Main node DB. Holds validated chunk bodies that have not reached this
     /// storage module yet.
     db: DatabaseProvider,
+    /// Placement reads for this offset fail before touching the storage module.
+    #[cfg(test)]
+    fail_dispatch_placement_read: Option<PartitionChunkOffset>,
     /// Local-cache lookups since the last [`Self::prepare_tick`].
     cache_lookups_this_tick: u32,
     /// What each assignee reports holding. The scan skips Entropy no assignee
@@ -406,6 +409,8 @@ impl ChunkOrchestrator {
             config,
             runtime_handle,
             db,
+            #[cfg(test)]
+            fail_dispatch_placement_read: None,
             cache_lookups_this_tick: 0,
             assignee_intervals: AssigneeIntervals::new(HINT_FRONTIER_MARGIN),
             hint_slot: pa.slot_index,
@@ -1304,6 +1309,7 @@ impl ChunkOrchestrator {
             }
 
             if all_peers_exhausted {
+                metrics::record_data_sync_peers_exhausted(self.ledger_id);
                 self.delay_request(chunk_offset, Instant::now());
                 continue;
             }
@@ -1945,7 +1951,6 @@ impl ChunkOrchestrator {
             retry_at: now + delay,
         };
         metrics::record_data_sync_retry_delay(self.ledger_id, delay);
-        metrics::record_data_sync_peers_exhausted(self.ledger_id);
         self.trim_delayed_requests();
     }
 
@@ -2184,26 +2189,18 @@ impl ChunkOrchestrator {
             return DispatchStart::Skip;
         };
 
-        let expected_placement = match self.trace_placements(chunk_offset, chunk_offset) {
-            Ok(placements) => placements.into_iter().next().flatten().map(
-                |(_commitment, data_root, tx_offset, data_size)| (data_root, tx_offset, data_size),
-            ),
+        let expected_placement = match self.read_dispatch_placement(chunk_offset) {
+            Ok(placement) => placement,
             Err(error) => {
                 warn!(
                     chunk.offset = %chunk_offset,
                     peer.address = %peer_addr,
+                    peer.is_assignee = use_ledger_offset,
                     %error,
-                    use_ledger_offset,
-                    "failed to capture placement for chunk fetch"
+                    "failed to capture placement for chunk fetch; deferring request"
                 );
-                self.ready_offsets.push_back(chunk_offset);
-                if !use_ledger_offset {
-                    if let Some(req) = self.chunk_requests.get_mut(&chunk_offset) {
-                        req.excluded.insert(peer_addr);
-                    }
-                    return DispatchStart::Skip;
-                }
-                return DispatchStart::Stop;
+                self.delay_request(chunk_offset, Instant::now());
+                return DispatchStart::Skip;
             }
         };
 
@@ -2365,6 +2362,24 @@ impl ChunkOrchestrator {
             ));
         }
         Ok((request, started))
+    }
+
+    fn read_dispatch_placement(
+        &self,
+        chunk_offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<(DataRoot, TxChunkOffset, u64)>> {
+        #[cfg(test)]
+        if self.fail_dispatch_placement_read == Some(chunk_offset) {
+            return Err(eyre::eyre!("injected dispatch placement read error"));
+        }
+        self.trace_placements(chunk_offset, chunk_offset)
+            .map(|placements| {
+                placements.into_iter().next().flatten().map(
+                    |(_commitment, data_root, tx_offset, data_size)| {
+                        (data_root, tx_offset, data_size)
+                    },
+                )
+            })
     }
 
     /// Peer delivered the chunk body. Releases the peer slot and records the
@@ -2673,6 +2688,7 @@ impl ChunkOrchestrator {
 
         let now = Instant::now();
         if all_peers_exhausted {
+            metrics::record_data_sync_peers_exhausted(self.ledger_id);
             self.delay_request(chunk_offset, now);
         } else {
             // A failed or currently unavailable offset remains unresolved, but
@@ -2726,6 +2742,19 @@ impl ChunkOrchestrator {
                 request.set_pending(now);
                 request.excluded.insert(addr);
                 ready.push(*offset);
+            }
+        }
+        // A slot is held while its row is `Requested` and the body is not in
+        // ingress. These rows left that state, so their slots go back now. A
+        // late result no longer matches a row and releases nothing. The
+        // manager can stay if the miner rejoins first, so the release must
+        // not wait for the manager to be dropped.
+        if !ready.is_empty()
+            && let Ok(mut managers) = self.active_sync_peers.write()
+            && let Some(manager) = managers.get_mut(&peer_addr)
+        {
+            for _ in &ready {
+                manager.stats.release_slot();
             }
         }
         self.sort_in_scan_order(&mut ready);

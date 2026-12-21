@@ -20,7 +20,9 @@ use irys_database::submodule::tables::{
     TxLeafBinding,
 };
 use irys_database::submodule::{RocksSubmoduleStore, RocksTuning, encode_offset_meta};
+use irys_database::tx_path_derive::tx_path_hash;
 use irys_types::{DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset};
+use irys_types::{DataTransactionHeader, data_tree::Geometry};
 
 /// Mainnet partition size (`CHUNKS_PER_PARTITION_20TB`).
 const PARTITION_CHUNKS: u64 = 75_534_400;
@@ -29,12 +31,11 @@ const MAX_DATA_TX_CHUNKS: u64 = 20_971_520;
 /// Mainnet max data transactions in one block. Sizes the tx-path proof.
 const MAX_DATA_TXS_PER_BLOCK: u64 = 100;
 const CHUNK_SIZE: u64 = 256 * 1024;
-/// Hash width. Tx proofs (v1 tree) also use 32-byte notes; data proofs
-/// (data tree v2) are hashes only.
+/// Hash width.
 const HASH_SIZE: usize = 32;
-const NOTE_SIZE: usize = 32;
-const BRANCH_SIZE: usize = HASH_SIZE * 2 + NOTE_SIZE;
-const LEAF_SIZE: usize = HASH_SIZE + NOTE_SIZE;
+/// A noted transaction-path step is one hash and one 8-byte chunk-unit note.
+const NOTE_SIZE: usize = 8;
+const NOTED_STEP_SIZE: usize = HASH_SIZE + NOTE_SIZE;
 /// Raw proof bytes above this need `IRYS_INDEX_BENCH_LARGE=1`.
 const LARGE_RAW_BYTES: u64 = 8 << 30;
 /// Filled run past a typical HDD cache. 4096-byte paths, about 4 GiB raw.
@@ -57,15 +58,15 @@ const fn pairing_layers(mut n: u64) -> usize {
 }
 
 const fn proof_bytes(layers: usize) -> usize {
-    layers * BRANCH_SIZE + LEAF_SIZE
+    (layers + 1) * NOTED_STEP_SIZE
 }
 
 /// Siblings in the deepest data chunk proof of a max-size transaction: 25.
 /// `ceil(log2(chunk_count))` is `depth(0, chunk_count)` (data tree spec §5).
 const DATA_PROOF_SIBLINGS: usize = pairing_layers(MAX_DATA_TX_CHUNKS);
-/// Those siblings, then the size witness (data tree spec §5): 832 bytes.
-const DATA_PROOF_BYTES: usize = (DATA_PROOF_SIBLINGS + 1) * HASH_SIZE;
-/// Deepest tx proof of a full block: 7 branches + one leaf.
+/// `be32(c) ‖ R_c`, then those siblings (data tree spec §5): 836 bytes.
+const DATA_PROOF_BYTES: usize = 4 + HASH_SIZE + DATA_PROOF_SIBLINGS * HASH_SIZE;
+/// Deepest noted tx proof of a full block: 7 branches + one leaf (8 steps = 320 bytes).
 const TX_PROOF_LAYERS: usize = pairing_layers(MAX_DATA_TXS_PER_BLOCK);
 const TX_PROOF_BYTES: usize = proof_bytes(TX_PROOF_LAYERS);
 /// `--mid-txs` draws a size from this inclusive range.
@@ -376,14 +377,8 @@ fn run_index_span(args: &Args) -> eyre::Result<()> {
         store.update(|tx| {
             let hash = hash_at(1);
             let root = hash_at(0x1000_0000);
-            tx.add_tx_leaf_binding(
-                hash,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
-            )?;
+            let binding = synthetic_binding(hash, root, u64::from(args.chunks) * CHUNK_SIZE);
+            tx.add_tx_leaf_binding(hash, &binding, &Geometry::MAINNET)?;
             tx.add_tx_path_hash_to_offset_range(PartitionChunkOffset::from(0), end, Some(hash))
         })
     })?;
@@ -449,14 +444,8 @@ fn write_offset_rows(store: &RocksSubmoduleStore, chunks: u32, batch: u32) -> ey
         store.update(|tx| {
             for raw in offset..end {
                 let hash = hash_at(u64::from(raw).saturating_add(1));
-                tx.add_tx_leaf_binding(
-                    hash,
-                    &TxLeafBinding {
-                        data_root: hash,
-                        prefix_hash: H256::zero(),
-                        data_commitment: DataCommitment(hash),
-                    },
-                )?;
+                let binding = synthetic_binding(hash, hash, CHUNK_SIZE);
+                tx.add_tx_leaf_binding(hash, &binding, &Geometry::MAINNET)?;
                 tx.set_path_hashes_by_offset(
                     PartitionChunkOffset::from(raw),
                     ChunkPathHashes {
@@ -665,10 +654,12 @@ impl Drop for MemWatch {
 struct IndexTx {
     start: PartitionChunkOffset,
     end: PartitionChunkOffset,
-    tx_hash: H256,
+    path_hash: H256,
     data_root: H256,
     start_offset: RelativeChunkOffset,
     data_size: u64,
+    binding: TxLeafBinding,
+    data_commitment: DataCommitment,
 }
 
 fn write_tx_index(
@@ -692,29 +683,30 @@ fn write_tx_index(
             let count = place.stored;
             let start = PartitionChunkOffset::from(place.start);
             let end = PartitionChunkOffset::from(place.start + count - 1);
+            let tx_id = hash_at(u64::from(place.start));
+            let data_root = hash_at(u64::from(place.start) + 0x1000_0000);
+            let data_size = place.leaves.saturating_mul(CHUNK_SIZE);
+            let binding = synthetic_binding(tx_id, data_root, data_size);
+            let data_commitment = binding.data_commitment(&Geometry::MAINNET);
+            let tx_path = tx_path_bytes(args, place.start);
             group.push(IndexTx {
                 start,
                 end,
-                tx_hash: hash_at(u64::from(place.start)),
-                data_root: hash_at(u64::from(place.start) + 0x1000_0000),
+                path_hash: tx_path_hash(binding.tx_entry_hash(), &tx_path),
+                data_root,
                 start_offset: RelativeChunkOffset(i32::try_from(place.start)?),
-                data_size: place.leaves.saturating_mul(CHUNK_SIZE),
+                data_size,
+                binding,
+                data_commitment,
             });
             offset += count;
         }
         store.update(|tx| {
             for piece in group {
-                tx.add_tx_leaf_binding(
-                    piece.tx_hash,
-                    &TxLeafBinding {
-                        data_root: piece.data_root,
-                        prefix_hash: H256::zero(),
-                        data_commitment: DataCommitment(piece.data_root),
-                    },
-                )?;
-                tx.add_tx_path_hash_to_offset_range(piece.start, piece.end, Some(piece.tx_hash))?;
+                tx.add_tx_leaf_binding(piece.path_hash, &piece.binding, &Geometry::MAINNET)?;
+                tx.add_tx_path_hash_to_offset_range(piece.start, piece.end, Some(piece.path_hash))?;
                 tx.add_data_root_info(
-                    DataCommitment(piece.data_root),
+                    piece.data_commitment,
                     &DataRootInfo {
                         start_offset: piece.start_offset,
                         data_size: piece.data_size,
@@ -992,6 +984,19 @@ fn read_phase(
             },
         )?;
     }
+    // The index write stored this hash. rmw_path and rmw_root must leave it.
+    // A data-path row with no tx-path hash is not that write: both sides would
+    // be None and a later equality check would pass. RocksDB v1 reports the
+    // placement data root here.
+    let tx_path_before_rmw = {
+        let store = open(dir)?;
+        let hashes = store
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .ok_or_else(|| eyre::eyre!("offset 0 missing before rmw"))?;
+        hashes
+            .tx_path_hash
+            .ok_or_else(|| eyre::eyre!("offset 0 has no tx path hash before the updates"))?
+    };
     time_reopen(
         dir,
         disk.as_ref(),
@@ -1016,12 +1021,9 @@ fn read_phase(
     let store = open(dir)?;
     let kept = store.view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?;
     let kept = kept.ok_or_else(|| eyre::eyre!("offset 0 missing after rmw"))?;
-    // RocksDB v1 reports the placement data root. Offset 0 is the start of the
-    // first transaction.
-    let expected_tx = hash_at(0x1000_0000);
     eyre::ensure!(
-        kept.tx_path_hash == Some(expected_tx),
-        "rmw_path dropped the tx path hash"
+        kept.tx_path_hash == Some(tx_path_before_rmw),
+        "rmw dropped the offset 0 tx path hash"
     );
     Ok(())
 }
@@ -1786,6 +1788,51 @@ fn data_path_bytes(args: &Args, offset: u32) -> Vec<u8> {
     )
 }
 
+fn tx_path_bytes(args: &Args, tx_start: u32) -> Vec<u8> {
+    let place = place_tx(args, tx_start);
+    let leaf_end_chunks = place.leaves.max(1);
+    if args.workload.is_tree() {
+        // Protocol-shaped noted path: (layers + 1) steps of (hash[32] || be64(chunk_note)).
+        // Models the transaction as the first leaf of a synthetic 100-leaf block
+        // whose remaining leaves have unit chunk width, preserving max depth and
+        // valid strictly increasing left-subtree boundary pivots.
+        shaped_proof(
+            TX_PROOF_LAYERS,
+            leaf_end_chunks,
+            u64::from(tx_start).wrapping_add(0x4000_0000),
+        )
+    } else {
+        // Arbitrary fill workload rounded up to whole noted steps.
+        let length = args.path_bytes.div_ceil(NOTED_STEP_SIZE) * NOTED_STEP_SIZE;
+        fill(length, u64::from(tx_start))
+    }
+}
+
+/// Leaf-to-root noted proof in chunk units. Synthetic hashes only need to resist compression.
+fn shaped_proof(layers: usize, leaf_end_chunks: u64, seed: u64) -> Vec<u8> {
+    let mut out = vec![0_u8; proof_bytes(layers)];
+    let mut state = mix_seed(seed);
+    for (level, step) in out.chunks_exact_mut(NOTED_STEP_SIZE).enumerate() {
+        fill_span(&mut step[..HASH_SIZE], &mut state);
+        let note = if level == 0 {
+            leaf_end_chunks
+        } else {
+            branch_pivot(leaf_end_chunks, level - 1)
+        };
+        step[HASH_SIZE..].copy_from_slice(&note.to_be_bytes());
+    }
+    out
+}
+
+/// Cumulative left-subtree end in chunk units for leaf 0 of a synthetic block
+/// whose leaf 0 has width `leaf_end_chunks` and every sibling leaf has width 1.
+/// Level 0 equals `leaf_end_chunks`; higher levels strictly increase as
+/// `leaf_end_chunks + (2^level - 1)`.
+fn branch_pivot(leaf_end_chunks: u64, level: usize) -> u64 {
+    let extra = (1_u64 << level.min(62)).saturating_sub(1);
+    leaf_end_chunks.saturating_add(extra)
+}
+
 fn fill_span(out: &mut [u8], state: &mut u64) {
     for byte in out {
         *state = state.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
@@ -1887,6 +1934,14 @@ fn hash_at(n: u64) -> H256 {
     H256(raw)
 }
 
+fn synthetic_binding(tx_id: H256, data_root: H256, data_size: u64) -> TxLeafBinding {
+    let mut header = DataTransactionHeader::default();
+    header.id = tx_id;
+    header.data_root = DataRoot(data_root);
+    header.data_size = data_size;
+    TxLeafBinding::from_header(0, &header)
+}
+
 /// SplitMix64, then force odd. A plain `seed | 1` maps 2k and 2k+1 onto one
 /// stream, so LZ4 stores each pair of 1-chunk tx paths once.
 fn mix_seed(seed: u64) -> u64 {
@@ -1924,29 +1979,24 @@ fn sibling_subtrees(chunk_count: u64, chunk_index: u64) -> Vec<(u64, u64)> {
     siblings
 }
 
-/// A v2-shaped data chunk proof: one 32-byte id per sibling subtree, leaf
-/// to root, then a 32-byte size witness. A sibling's bytes depend only on
+/// A v2-shaped data chunk proof: `be32(c) ‖ R_c`, then one 32-byte id per
+/// sibling subtree, leaf to root. A sibling's bytes depend only on
 /// `(data_root, subtree)`, so chunks of one transaction share them the way
-/// real proofs do. The witness is the same for every chunk of a transaction.
-/// Ids are not hashes. Empty when `chunk_index` is not below `chunk_count`.
+/// real proofs do. The chunk root differs per chunk. Ids are not hashes.
+/// Empty when `chunk_index` is not below `chunk_count`.
 fn shared_data_proof(data_root: &[u8; 32], chunk_count: u64, chunk_index: u64) -> Vec<u8> {
     if chunk_index >= chunk_count {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for (start, end) in sibling_subtrees(chunk_count, chunk_index) {
+    let siblings = sibling_subtrees(chunk_count, chunk_index);
+    let mut out = Vec::with_capacity(4 + HASH_SIZE * (1 + siblings.len()));
+    let index = u32::try_from(chunk_index).unwrap_or(u32::MAX);
+    out.extend_from_slice(&index.to_be_bytes());
+    fill_id(&mut out, data_root, 0, chunk_index, 2, HASH_SIZE);
+    for (start, end) in siblings {
         let width = u32::try_from(end - start).unwrap_or(u32::MAX);
         fill_id(&mut out, data_root, width, start, 1, HASH_SIZE);
     }
-    let geometry = irys_types::data_tree::Geometry::MAINNET;
-    let data_size = chunk_count
-        .checked_mul(geometry.chunk_size())
-        .expect("synthetic transaction size fits u64");
-    let mut geometry_id = [0_u8; 32];
-    geometry_id[..8].copy_from_slice(&geometry.chunk_size().to_be_bytes());
-    geometry_id[8..12].copy_from_slice(&geometry.segments_per_chunk().to_be_bytes());
-    // Like a real v2 witness, the synthetic id binds only size and geometry.
-    fill_id(&mut out, &geometry_id, 0, data_size, 4, HASH_SIZE);
     out
 }
 
@@ -2449,7 +2499,7 @@ Presets: {presets}. Each preset other than full-filters, fdatasync-wal-rotate, a
 --list-rocks prints the presets and exits.\n\
 --shuffle-paths RUN writes the data paths as runs of RUN consecutive chunks in a seeded random order, like scattered data sync. Each commit still holds the data-path batch size. RUN=1 is fully random. Transaction rows stay in offset order.\n\
 --txs-per-commit N overrides the transaction rows per durable commit. Production commits one block's transactions together, so --small-txs 1 should use the block's transaction count (100 at the expected cap).\n\
---small-txs N stores one data root every N chunks. Chunks of one transaction share sibling hashes and the size witness. --mid-txs draws each transaction from 257 to 4096 chunks. Neither flag takes --path-bytes or --tx-chunks.\n\
+--small-txs N stores one data root every N chunks. Chunks of one transaction share sibling hashes. Each path starts with the chunk index and the chunk root. --mid-txs draws each transaction from 257 to 4096 chunks. Neither flag takes --path-bytes or --tx-chunks.\n\
 --data-fraction F (default 1, and 0 < F <= 1) writes transactions, placements, and data rows for the first F × --chunks offsets. The transaction shape is the shape of that prefix. The header prints data_fraction and data_chunks.\n\
 --with-crc stores the proof plus the checksum trailer from encode_offset_meta.\n\
 {ENTROPY_FILL_HELP}\n\
@@ -2478,13 +2528,13 @@ mod tests {
 
     use super::{
         Args, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, GROUP_PATH_BATCH,
-        GROUP_TXS_PER_COMMIT, HASH_SIZE, HEAD_SAMPLES, LEAF_SIZE, MAX_DATA_TX_CHUNKS, MID_CHUNKS,
-        NOTE_SIZE, PARTITION_CHUNKS, RocksSubmoduleStore, TX_PROOF_BYTES, TX_PROOF_LAYERS,
+        GROUP_TXS_PER_COMMIT, HASH_SIZE, HEAD_SAMPLES, MAX_DATA_TX_CHUNKS, MID_CHUNKS,
+        NOTED_STEP_SIZE, PARTITION_CHUNKS, RocksSubmoduleStore, TX_PROOF_BYTES, TX_PROOF_LAYERS,
         Workload, bloom_bytes, commits_for, crc_shape_proof, data_path_bytes, hash_at, head_tail,
         memory_predict, mid_spans, pairing_layers, parse_arg_list, parse_diskstats,
         parse_mount_line, parse_proc_status, percentile, place_tx, proof_bytes, ranks,
-        rewritten_data_path, sample_offset, seq_offset, shared_data_proof, shuffled_runs, tx_count,
-        write_data_paths, write_entropy_rows, write_tx_index,
+        rewritten_data_path, sample_offset, seq_offset, shaped_proof, shared_data_proof,
+        shuffled_runs, tx_count, write_data_paths, write_entropy_rows, write_tx_index,
     };
 
     #[test]
@@ -2640,59 +2690,83 @@ mod tests {
     #[test]
     fn max_proofs_match_the_tree_layouts() {
         assert_eq!(pairing_layers(1), 0);
-        assert_eq!(proof_bytes(0), LEAF_SIZE);
+        assert_eq!(proof_bytes(0), NOTED_STEP_SIZE);
         assert_eq!(pairing_layers(2), 1);
-        assert_eq!(proof_bytes(1), 160);
+        assert_eq!(proof_bytes(1), 80);
         assert_eq!(DATA_PROOF_SIBLINGS, 25);
-        assert_eq!(DATA_PROOF_BYTES, 832);
+        assert_eq!(DATA_PROOF_BYTES, 836);
         let max_chunks = u32::try_from(MAX_DATA_TX_CHUNKS).unwrap();
         assert_eq!(
             DATA_PROOF_SIBLINGS,
             irys_data_tree::depth(0, max_chunks).unwrap() as usize
         );
         assert_eq!(TX_PROOF_LAYERS, 7);
-        assert_eq!(TX_PROOF_BYTES, 736);
-        assert!((TX_PROOF_BYTES - LEAF_SIZE).is_multiple_of(HASH_SIZE * 2 + NOTE_SIZE));
+        assert_eq!(TX_PROOF_BYTES, 320);
+        assert!(TX_PROOF_BYTES.is_multiple_of(NOTED_STEP_SIZE));
     }
 
-    /// Every synthetic data proof has the v2 length `32 × (depth + 1)`, and
-    /// the last hash is the same for every chunk of one transaction.
+    /// Every synthetic data proof is `be32(c) ‖ R_c ‖ siblings`.
     #[test]
     fn shared_data_proofs_have_the_v2_length() {
         let root = [0x33_u8; 32];
         for chunk_count in [1_u32, 2, 3, 5, 17, 4_096] {
-            let first = shared_data_proof(&root, u64::from(chunk_count), 0);
             for chunk_index in 0..chunk_count {
                 let proof =
                     shared_data_proof(&root, u64::from(chunk_count), u64::from(chunk_index));
                 let depth = irys_data_tree::depth(chunk_index, chunk_count).unwrap() as usize;
                 assert_eq!(
                     proof.len(),
-                    (depth + 1) * HASH_SIZE,
+                    4 + (depth + 1) * HASH_SIZE,
                     "{chunk_index}/{chunk_count}"
                 );
-                assert_eq!(
-                    proof[proof.len() - HASH_SIZE..],
-                    first[first.len() - HASH_SIZE..]
-                );
+                assert_eq!(&proof[..4], &chunk_index.to_be_bytes());
             }
         }
-        // Neighbours share every sibling above the first.
+        // Neighbours share every sibling above the first. The index, the
+        // chunk root, and the first sibling differ.
         let left = shared_data_proof(&root, 4_096, 6);
         let right = shared_data_proof(&root, 4_096, 7);
-        assert_ne!(left[..HASH_SIZE], right[..HASH_SIZE]);
-        assert_eq!(left[HASH_SIZE..], right[HASH_SIZE..]);
+        let head = 4 + HASH_SIZE;
+        assert_eq!(&left[..4], &6_u32.to_be_bytes());
+        assert_ne!(left[..head + HASH_SIZE], right[..head + HASH_SIZE]);
+        assert_eq!(left[head + HASH_SIZE..], right[head + HASH_SIZE..]);
         let other_root = shared_data_proof(&[0x44_u8; 32], 4_096, 6);
-        assert_ne!(
-            left[..left.len() - HASH_SIZE],
-            other_root[..other_root.len() - HASH_SIZE]
-        );
-        assert_eq!(
-            left[left.len() - HASH_SIZE..],
-            other_root[other_root.len() - HASH_SIZE..]
-        );
+        assert_eq!(left[..4], other_root[..4]);
+        assert_ne!(left[4..], other_root[4..]);
         assert!(shared_data_proof(&root, 3, 3).is_empty());
         assert!(!crc_shape_proof(CrcShape::WorstShared, u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn shaped_proof_keeps_noted_steps_and_changes_per_chunk() {
+        let decode_notes = |proof: &[u8]| -> Vec<u64> {
+            proof
+                .chunks_exact(NOTED_STEP_SIZE)
+                .map(|step| u64::from_be_bytes(step[HASH_SIZE..].try_into().unwrap()))
+                .collect()
+        };
+
+        let unit = shaped_proof(TX_PROOF_LAYERS, 1, 1);
+        let multi = shaped_proof(TX_PROOF_LAYERS, 3, 2);
+        let worst = shaped_proof(TX_PROOF_LAYERS, MAX_DATA_TX_CHUNKS, 3);
+        assert_eq!(unit.len(), TX_PROOF_BYTES);
+        assert_ne!(unit, multi);
+        assert!(unit[..HASH_SIZE].iter().any(|byte| *byte != 0));
+        assert_eq!(decode_notes(&unit), vec![1, 1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(decode_notes(&multi), vec![3, 3, 4, 6, 10, 18, 34, 66]);
+        assert_eq!(
+            decode_notes(&worst),
+            vec![
+                MAX_DATA_TX_CHUNKS,
+                MAX_DATA_TX_CHUNKS,
+                MAX_DATA_TX_CHUNKS + 1,
+                MAX_DATA_TX_CHUNKS + 3,
+                MAX_DATA_TX_CHUNKS + 7,
+                MAX_DATA_TX_CHUNKS + 15,
+                MAX_DATA_TX_CHUNKS + 31,
+                MAX_DATA_TX_CHUNKS + 63,
+            ]
+        );
     }
 
     #[test]
@@ -3038,12 +3112,16 @@ VmHWM:\t   8600000 kB
         }
         assert_eq!(starts, vec![0, 3, 6, 9]);
         assert_eq!(place_tx(&small, 9).leaves, 1);
-        // Leaf to root: chunks 0 and 1 of a 3-chunk tx share the upper
-        // sibling (chunk 2) and the size witness, the last 64 bytes.
+        // Chunks 0 and 1 of a 3-chunk tx share the upper sibling.
         let left = data_path_bytes(&small, 0);
         let right = data_path_bytes(&small, 1);
-        assert_eq!(left.len(), 3 * HASH_SIZE);
-        assert_eq!(&left[HASH_SIZE..], &right[HASH_SIZE..]);
+        assert_eq!(left.len(), 4 + 3 * HASH_SIZE);
+        assert_eq!(&left[..4], &0_u32.to_be_bytes());
+        assert_eq!(&right[..4], &1_u32.to_be_bytes());
+        assert_eq!(
+            &left[left.len() - HASH_SIZE..],
+            &right[right.len() - HASH_SIZE..]
+        );
         assert_ne!(left, right);
         let other = data_path_bytes(&small, 3);
         assert_ne!(&left[HASH_SIZE..], &other[HASH_SIZE..]);
@@ -3320,10 +3398,16 @@ VmHWM:\t   8600000 kB
             "mean {mean} rows {rows} sst {}",
             size.sst_bytes
         );
+        let offset = PartitionChunkOffset::from(0);
+        let before = store
+            .view(|tx| tx.placement_at(offset))?
+            .expect("placement");
         drop(store);
         super::read_phase(&path, &args, &|dir| {
             RocksSubmoduleStore::open_bench(dir, args.rocks)
         })?;
+        let store = RocksSubmoduleStore::open_bench(&path, args.rocks)?;
+        assert_eq!(store.view(|tx| tx.placement_at(offset))?, Some(before));
         Ok(())
     }
 }

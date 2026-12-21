@@ -1026,6 +1026,27 @@ impl AtomicMempoolState {
         .await;
     }
 
+    /// Ids of the commitments from `user_address` that the filter accepts and that are not in a
+    /// canonical block. Confirmed commitments stay in the mempool until their anchor expires,
+    /// also after an epoch executed them, so the chain state must be used for those.
+    pub async fn pending_commitment_ids(
+        &self,
+        user_address: &IrysAddress,
+        commitment_type_filter: impl Fn(CommitmentTypeV2) -> bool,
+    ) -> Result<HashSet<H256>, MempoolError> {
+        let mempool = self.read().await?;
+
+        Ok(mempool
+            .valid_commitment_tx
+            .get(user_address)
+            .into_iter()
+            .flatten()
+            .filter(|tx| tx.metadata().included_height.is_none())
+            .filter(|tx| commitment_type_filter(tx.commitment_type()))
+            .map(CommitmentTransaction::id)
+            .collect())
+    }
+
     /// Inserts tx into the mempool and marks it as recently valid.
     /// Uses bounded insertion which may evict lowest-fee transactions when at capacity.
     pub async fn insert_tx_and_mark_valid(
@@ -1895,9 +1916,8 @@ pub enum TxIngressError {
     /// to mirror the `ZeroSizeDataTx` consensus prevalidation check.
     #[error("Data transaction {0} has zero data_size")]
     ZeroDataSize(H256),
-    /// Data transaction's committed `prefix_size` exceeds its `data_size`. `prefix_hash`
-    /// commits to the first `prefix_size` data bytes, so `prefix_size > data_size` is a
-    /// structurally impossible claim; rejected at ingress to mirror the
+    /// Data transaction's committed `prefix_size` exceeds its `data_size`. A prefix
+    /// cannot be longer than the data. This is rejected at ingress to mirror the
     /// `PrefixSizeExceedsDataSize` consensus prevalidation check.
     #[error("Data transaction {0} has prefix_size greater than data_size")]
     PrefixSizeExceedsDataSize(H256),
@@ -2375,7 +2395,6 @@ mod bounded_mempool_tests {
                 data_root: DataRoot(H256::random()),
                 data_size: 1024,
                 prefix_size: 0,
-                prefix_hash: H256::zero(),
                 term_fee: U256::from(fee).into(),
                 perm_fee: Some(U256::from(100).into()),
                 ledger_id: DataLedger::Publish as u32,
@@ -2800,7 +2819,6 @@ mod test_helpers {
                 data_root: DataRoot(H256::random()),
                 data_size: 1024,
                 prefix_size: 0,
-                prefix_hash: H256::zero(),
                 term_fee: U256::from(1_u64).into(),
                 perm_fee: Some(U256::from(1_u64).into()),
                 ledger_id: ledger as u32,

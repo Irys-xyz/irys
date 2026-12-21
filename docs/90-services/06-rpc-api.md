@@ -121,12 +121,20 @@ acquires extents through the same route.
   {
     "ledger_id": 1,
     "offset": 42,            // absolute ledger chunk offset
+    "tx_offset": 0,          // chunk index inside the transaction
+    "data_root": "…",        // data tree root, the node's H256 JSON
+    "data_size": "917504",   // decimal string, the transaction size in bytes
     "bytes": [7, 0, 255],    // unpacked chunk data, plain integer array (not Base64)
-    "proof": [1, 2, 3]       // the chunk's dataPath: a data tree v2 chunk proof; verify_chunk
-                             // checks it against the commitment from dataRoot and dataSize
+    "proof": [1, 2, 3]       // the chunk's dataPath: be32(c) ‖ R_c ‖ siblings
   }
 ]
 ```
+
+`tx_offset`, `data_root`, and `data_size` are the placement the path opens. `verify_chunk` checks
+`proof` against the commitment of `data_root` and `data_size`. Response fields alone do not
+authenticate placement: consumers must compare the placement with trusted transaction metadata,
+or verify against an independently trusted commitment and expected offset. `data_size` is a
+decimal string so a size above 2^53 stays exact.
 
 `bytes` and `proof` are JSON integer arrays, unlike the `Base64` strings of the public chunk routes — the
 gateway decodes them as raw byte vectors.
@@ -167,17 +175,94 @@ and a different `dataSize` are different data. A client computes the commitment 
 `dataRoot` and `dataSize` and the chain's geometry:
 
 ```text
-size_witness    = SHA-256(0x02 ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
-data_commitment = SHA-256(0x01 ‖ data_root ‖ size_witness)
+data_commitment = tagged_hash("irys/l1/data-commitment/v2",
+                              data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
 ```
 
-`‖` is concatenation, `be64` / `be16` are big-endian integers, and `data_root` is the 32 bytes of
+The message is 50 bytes. A chunk path is `be32(c) ‖ R_c ‖` sibling hashes. Its length is 36 bytes
+plus a multiple of 32.
+
+`tagged_hash` is the BIP-340 construction in the data-tree spec. `‖` is
+concatenation, `be64` / `be16` are big-endian integers, and `data_root` is the 32 bytes of
 `dataRoot`. `chunk_size` and `segments_per_chunk` come from `GET /v1/network/config` (the consensus
 config): `chunkSize` is a JSON string (a `u64`), `segmentsPerChunk` is a JSON number.
 
 A packed response includes `packingFormat` and `packingIterations`: the packing
 that produced `bytes`. A client unpacks with these values. A node first checks
 that they match the packing of the partition's assignment.
+
+## Transaction receipt: `GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}`
+
+This public route returns a transaction inclusion receipt. `ledger` is
+required. Use `submit` for the first inclusion block. Use `publish` for the
+promotion block. Receipts are available only for the Submit and Publish
+ledgers. Term-ledger receipts are not supported.
+
+The receipt can be verified against a signed block header or against a trusted
+block-index anchor. A version 1 header must contain its signed PoA chunk. A
+version 2 header can have `poa.chunk` set to `null`. The version 2 signing
+preimage contains `chunkHash`, but it does not contain `poa.chunk`. Block
+validation binds the chunk bytes to this hash.
+
+The response fields are:
+
+- `blockHash`, `txId`, and `dataRoot`: Base58 strings.
+- `ledgerId`, `leafIndex`, `leafCount`, and `metadataFormat`: JSON numbers.
+  The leaf fields are in the `u32` range.
+- `dataSize` and `prefixSize`: Decimal JSON strings.
+- `txPath`: A Base64url, unpadded (no `=`), string.
+- `status`: `final` or `pending`. This is the serving node's view of whether
+  the inclusion height was at or below its stored finalized height when it
+  started the request. A block that becomes final during the request stays
+  `pending`. The verifiers do not read `status`. It is not part of the proof.
+  To decide finality, check the block against your own trusted chain.
+
+Example:
+
+```json
+{
+  "blockHash": "base58-block-hash",
+  "ledgerId": 1,
+  "txId": "base58-transaction-id",
+  "leafIndex": 0,
+  "leafCount": 3,
+  "dataRoot": "base58-data-tree-root",
+  "dataSize": "524289",
+  "prefixSize": "32",
+  "metadataFormat": 1,
+  "txPath": "base64url-noted-proof",
+  "status": "pending"
+}
+```
+
+Pass the transaction id from the request URL and the ledger from the query
+into the verifier. A receipt for another transaction in the same block, or for
+the other ledger, does not verify. The header path checks the position and
+count against the signed transaction list and takes the previous ledger total
+from a trusted chain index. The anchor path takes the root and both ledger
+totals from a trusted block index. The anchor fixes the ledger, so that path
+takes only the requested transaction id. The node builds `txPath` with its own
+consensus geometry. A verifier passes the geometry of the chain it trusts.
+That geometry must not come from the receipt or from the serving node. The
+receipt has no geometry field. In both paths, `txPath` is a noted-tree proof:
+40-byte steps, leaf to root. The first step is the leaf value and `be64(end)`.
+Each later step is a sibling and `be64(pivot)`. The verifier rejects an opened
+end above the trusted block total (`total_chunks` minus the previous total).
+For the last leaf it also requires that end to equal the trusted block total.
+The proved block chunk range is the opened range. It does not come from a
+receipt field. The full trust rules are in
+[Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
+
+A receipt proves inclusion only. To prove data content, fetch the chunks in a
+separate read and check them against `dataRoot` with their data paths.
+
+- `200`: The receipt was built and verified.
+- `400`: The ledger is invalid.
+- `404`: The transaction is unknown, is not in the requested ledger, or its
+  canonical inclusion block is unavailable.
+- `500`: Receipt construction or self-verification fails, a required
+  transaction header is unavailable, or another internal error occurs.
+- `503`: The canonical chain is empty, or all receipt lookup slots are occupied.
 
 ## Error and probe conventions
 

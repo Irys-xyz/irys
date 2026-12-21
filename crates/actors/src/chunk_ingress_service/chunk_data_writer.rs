@@ -210,6 +210,11 @@ impl BackgroundWriter {
         }
         match self.write_batch(batch) {
             Ok(outcomes) => {
+                debug_assert_eq!(
+                    outcomes.len(),
+                    batch.len(),
+                    "cache outcome count must match batch size"
+                );
                 for (pending, outcome) in batch.drain(..).zip(outcomes) {
                     let _ = pending.done.send(Ok(outcome));
                 }
@@ -244,16 +249,16 @@ impl BackgroundWriter {
             let mut written = 0_usize;
             let mut outcomes = Vec::with_capacity(batch.len());
             for (pending, chunk_key) in batch.iter().zip(&chunk_keys) {
-                let outcome =
-                    cache_chunk_verified(tx, &pending.chunk, &self.geometry).inspect_err(|e| {
+                let outcome = cache_chunk_verified(tx, &pending.chunk, &self.geometry)
+                    .inspect_err(|e| {
                         error!(
                             "Failed to cache chunk {} of {}: {:?}",
                             chunk_key, pending.chunk.data_root, e
                         );
                     })?;
                 if outcome == CacheChunkOutcome::DataRootGone {
-                    warn!(
-                        "Dropping chunk {} of {} in write-behind batch: data commitment no longer cached",
+                    debug!(
+                        "Chunk {} of {} has no cache record; caller decides how to handle it",
                         chunk_key, pending.chunk.data_root
                     );
                 } else {
@@ -502,7 +507,7 @@ mod tests {
                 Arc::new(UnpackedChunk {
                     data_root,
                     data_size,
-                    data_path: Base64(proof),
+                    data_path: Base64(proof.to_vec()),
                     bytes: Base64(raw_data[start..start + chunk_size].to_vec()),
                     tx_offset: TxChunkOffset::from(i as u32),
                 })
@@ -608,5 +613,85 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn pruned_root_does_not_discard_other_writes_in_the_batch() -> eyre::Result<()> {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let db = DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
+        let geometry = Geometry::TESTING;
+        let address = IrysAddress::random();
+        let tx_offset = TxChunkOffset::from(0_u32);
+        let removed_chunk = Arc::new(UnpackedChunk {
+            data_root: DataRoot(H256::random()),
+            data_size: 8,
+            data_path: Base64::default(),
+            bytes: Base64(vec![7_u8; 8]),
+            tx_offset,
+        });
+        let retained_chunk = Arc::new(UnpackedChunk {
+            data_root: DataRoot(H256::random()),
+            data_size: 8,
+            data_path: Base64::default(),
+            bytes: Base64(vec![8_u8; 8]),
+            tx_offset,
+        });
+        let removed_key = removed_chunk.data_commitment(&geometry);
+        let retained_key = retained_chunk.data_commitment(&geometry);
+        db.update_cache_eyre(|tx| {
+            for data_key in [removed_key, retained_key] {
+                tx.put::<CachedDataRoots>(
+                    data_key,
+                    CachedDataRoot {
+                        data_size: 8,
+                        block_set: vec![H256::random()],
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+
+        // Fill the channel before starting the dedicated thread. With a live
+        // writer the two sends can legitimately land in different batches.
+        let (tx, rx) = mpsc::channel(8);
+        let writer = ChunkDataWriter {
+            tx,
+            pending_chunk_keys: Arc::new(DashSet::new()),
+            geometry,
+        };
+        let removed_root = generate_signer_chunk_root(&geometry, &removed_chunk.bytes.0, address)?;
+        let retained_root =
+            generate_signer_chunk_root(&geometry, &retained_chunk.bytes.0, address)?;
+        let removed = writer.queue_write(removed_chunk, removed_root).await?;
+        let retained = writer.queue_write(retained_chunk, retained_root).await?;
+        let hook_db = db.clone();
+        let background = BackgroundWriter {
+            rx,
+            db: db.clone(),
+            address,
+            geometry,
+            pending_chunk_keys: Arc::clone(&writer.pending_chunk_keys),
+            before_write: Some(Arc::new(move || {
+                hook_db
+                    .update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(removed_key, None)?;
+                        Ok(())
+                    })
+                    .expect("remove cached data root before writer transaction");
+            })),
+        };
+        drop(writer);
+        tokio::task::spawn_blocking(move || background.run_blocking()).await?;
+        assert_eq!(removed.committed().await?, CacheChunkOutcome::DataRootGone);
+        assert_eq!(retained.committed().await?, CacheChunkOutcome::Written);
+
+        db.view_cache_eyre(|tx| {
+            assert!(cached_chunk_by_chunk_offset(tx, retained_key, tx_offset)?.is_some());
+            assert!(
+                cached_ingress_chunk_root(tx.inner(), retained_key, address, tx_offset)?.is_some()
+            );
+            Ok(())
+        })
     }
 }

@@ -2,13 +2,13 @@
 //!
 //! A verifier computes `rightmost_chunk(n')` and `rightmost_segment(n')` from
 //! the size `n'` it checks. A proof at those indexes that opens
-//! `node(data_root, size_witness(G, n'))` fixes `n'`: for the honest root
+//! the data commitment re-derived for `n'` fixes `n'`: for the honest root
 //! of `n` bytes, only `n' = n` passes.
 //!
 //! The candidates for each claimed `n' ≠ n` are every honest chunk proof and
 //! every honest segment proof of the `n`-byte tree, shown at the indexes
-//! computed from `n'` with `size_witness(G, n')` as the last hash, and the
-//! honest rightmost proofs of the `n'`-byte upload of the same pattern. A
+//! computed from `n'` with the chunk index in the path rewritten to match, and
+//! the honest rightmost proofs of the `n'`-byte upload of the same pattern. A
 //! segment candidate carries its honest bytes, or the bytes of the `n'`-byte
 //! upload at the claimed segment, so a padding slot can stand as a claimed data
 //! segment. Every candidate must fail.
@@ -20,14 +20,14 @@
 
 use rstest::rstest;
 
-use super::{empty_at_height, pattern};
+use super::{chunk_root_item, empty_at_height, pattern};
+use super::{verify_chunk, verify_segment};
 use crate::DataTree;
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
-use crate::hash::{data_commitment, size_witness};
+use crate::hash::data_commitment;
 use crate::shape::climb;
-use crate::types::{DataCommitment, HASH_SIZE, NodeHash};
-use crate::verify::{verify_chunk, verify_segment};
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, HASH_SIZE, NodeHash, SEGMENT_INDEX_LEN};
 
 /// spec §10: every `data_size` from 1 through this size in test geometry.
 const TESTING_LAST_DATA_SIZE: u64 = 199;
@@ -73,7 +73,7 @@ fn rightmost_proofs_verify_only_for_the_true_size(
     tally.assert_not_vacuous();
 }
 
-/// Candidates that reached the commitment check, by kind.
+/// Candidates that reached the root comparisons, by kind.
 #[derive(Default)]
 struct Tally {
     /// Chunk candidates with the claimed byte length and proof length.
@@ -102,12 +102,59 @@ impl Tally {
     }
 }
 
-/// One honest proof: its indexes, its bytes, and its siblings without the witness.
+/// One honest proof: its indexes, its bytes, and the parts of its proof.
 struct HonestProof {
     chunk_index: u32,
     segment_index: u32,
     bytes: Vec<u8>,
-    siblings: Vec<u8>,
+    /// `be16(s)` for a segment proof. Empty for a chunk proof.
+    index_prefix: Vec<u8>,
+    /// Empty for a chunk proof. No `be16(s)` prefix.
+    in_chunk_siblings: Vec<u8>,
+    chunk_root: NodeHash,
+    chunk_siblings: Vec<u8>,
+}
+
+impl HonestProof {
+    fn split(
+        chunk_index: u32,
+        segment_index: u32,
+        bytes: Vec<u8>,
+        proof: &[u8],
+        prefix_len: usize,
+        in_chunk_bytes: usize,
+    ) -> Self {
+        let (index_prefix, rest) = proof.split_at(prefix_len);
+        if prefix_len == SEGMENT_INDEX_LEN {
+            let embedded = u16::try_from(segment_index)
+                .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+            assert_eq!(index_prefix, embedded.to_be_bytes());
+        } else {
+            assert!(index_prefix.is_empty());
+        }
+        let (in_chunk_siblings, path) = rest.split_at(in_chunk_bytes);
+        let (item, chunk_siblings) = path.split_at(CHUNK_ROOT_ITEM_SIZE);
+        let (index, chunk_root) = item.split_at(size_of::<u32>());
+        assert_eq!(index, chunk_index.to_be_bytes());
+        Self {
+            chunk_index,
+            segment_index,
+            bytes,
+            index_prefix: index_prefix.to_vec(),
+            in_chunk_siblings: in_chunk_siblings.to_vec(),
+            chunk_root: NodeHash::from(<[u8; HASH_SIZE]>::try_from(chunk_root).unwrap()),
+            chunk_siblings: chunk_siblings.to_vec(),
+        }
+    }
+
+    /// The same proof with `claimed_index` in place of the honest chunk index.
+    fn renamed(&self, claimed_index: u32) -> Vec<u8> {
+        let mut proof = self.index_prefix.clone();
+        proof.extend_from_slice(&self.in_chunk_siblings);
+        proof.extend(chunk_root_item(claimed_index, &self.chunk_root));
+        proof.extend_from_slice(&self.chunk_siblings);
+        proof
+    }
 }
 
 /// The rightmost chunk and the rightmost data segment of one upload, with proofs.
@@ -200,7 +247,7 @@ impl<'a> Claim<'a> {
             chunk_count: geometry.chunk_count(data_size).unwrap(),
             chunk_index,
             segment_index,
-            // `node(data_root(n), size_witness(G, n'))` (spec §9).
+            // the data commitment re-derived from `data_root(n)` and `n'` (spec §9).
             commitment: data_commitment(geometry, &tree.data_root(), data_size),
         }
     }
@@ -244,20 +291,18 @@ impl<'a> Claim<'a> {
         result
     }
 
-    fn with_witness(&self, siblings: &[u8]) -> Vec<u8> {
-        let mut proof = siblings.to_vec();
-        proof.extend_from_slice(size_witness(self.geometry, self.data_size).as_bytes());
-        proof
-    }
-
     fn reject_honest_chunk(&self, tree: &DataTree, candidate: &HonestProof, tally: &mut Tally) {
-        let result = self.reject_chunk(&candidate.bytes, &self.with_witness(&candidate.siblings));
+        let result = self.reject_chunk(&candidate.bytes, &candidate.renamed(self.chunk_index));
         if result != Err(VerifyError::CommitmentMismatch) {
             return;
         }
         tally.chunk_reached_commitment += 1;
         if candidate.chunk_index != self.chunk_index
-            && self.steps_climb_the_honest_leaf(tree, candidate.chunk_index, &candidate.siblings)
+            && self.steps_climb_the_honest_leaf(
+                tree,
+                candidate.chunk_index,
+                &candidate.chunk_siblings,
+            )
         {
             tally.chunk_steps_match_at_moved_index += 1;
         }
@@ -270,23 +315,25 @@ impl<'a> Claim<'a> {
         claimed_bytes: &[u8],
         tally: &mut Tally,
     ) {
-        let proof = self.with_witness(&candidate.siblings);
+        let proof = candidate.renamed(self.chunk_index);
         for bytes in [candidate.bytes.as_slice(), claimed_bytes] {
-            if self.reject_segment(bytes, &proof) != Err(VerifyError::CommitmentMismatch) {
+            if !matches!(
+                self.reject_segment(bytes, &proof),
+                Err(VerifyError::CommitmentMismatch | VerifyError::ChunkRootMismatch)
+            ) {
                 continue;
             }
             tally.segment_reached_commitment += 1;
             // Honest bytes at the honest segment index rebuild the honest chunk
             // root. The in-chunk pin must hold for the claim (spec §5).
-            let in_chunk_length = self.in_chunk_sibling_bytes();
             if bytes == candidate.bytes.as_slice()
                 && candidate.segment_index == self.segment_index
                 && candidate.chunk_index != self.chunk_index
-                && self.pins_hold(&candidate.siblings[..in_chunk_length])
+                && self.pins_hold(&candidate.in_chunk_siblings)
                 && self.steps_climb_the_honest_leaf(
                     tree,
                     candidate.chunk_index,
-                    &candidate.siblings[in_chunk_length..],
+                    &candidate.chunk_siblings,
                 )
             {
                 tally.segment_steps_match_at_moved_index += 1;
@@ -325,10 +372,6 @@ impl<'a> Claim<'a> {
             })
     }
 
-    fn in_chunk_sibling_bytes(&self) -> usize {
-        usize::try_from(self.geometry.height()).unwrap() * HASH_SIZE
-    }
-
     fn label(&self) -> String {
         format!(
             "chunk_size {} segments_per_chunk {} n' {}",
@@ -362,20 +405,24 @@ fn rightmost_proofs(geometry: &Geometry, data_size: u64) -> RightmostProofs {
         .segment_proof(chunk_index, segment_index, &chunk)
         .unwrap();
     RightmostProofs {
-        chunk_proof: tree.chunk_proof(chunk_index).unwrap(),
+        chunk_proof: tree.chunk_proof(chunk_index).unwrap().into_bytes(),
         segment,
-        segment_proof,
+        segment_proof: segment_proof.into_bytes(),
         chunk,
     }
 }
 
 fn honest_chunk_proofs(geometry: &Geometry, data: &[u8], tree: &DataTree) -> Vec<HonestProof> {
     (0..tree.chunk_count())
-        .map(|chunk_index| HonestProof {
-            chunk_index,
-            segment_index: 0,
-            bytes: chunk_bytes(geometry, data, chunk_index),
-            siblings: without_witness(tree.chunk_proof(chunk_index).unwrap()),
+        .map(|chunk_index| {
+            HonestProof::split(
+                chunk_index,
+                0,
+                chunk_bytes(geometry, data, chunk_index),
+                &tree.chunk_proof(chunk_index).unwrap(),
+                0,
+                0,
+            )
         })
         .collect()
 }
@@ -388,20 +435,17 @@ fn honest_segment_proofs(geometry: &Geometry, data: &[u8], tree: &DataTree) -> V
             let proof = tree
                 .segment_proof(chunk_index, segment_index, &chunk)
                 .unwrap();
-            proofs.push(HonestProof {
+            proofs.push(HonestProof::split(
                 chunk_index,
                 segment_index,
-                bytes: segment_bytes(geometry, &chunk, segment_index),
-                siblings: without_witness(proof),
-            });
+                segment_bytes(geometry, &chunk, segment_index),
+                &proof,
+                SEGMENT_INDEX_LEN,
+                usize::try_from(geometry.height()).unwrap() * HASH_SIZE,
+            ));
         }
     }
     proofs
-}
-
-fn without_witness(mut proof: Vec<u8>) -> Vec<u8> {
-    proof.truncate(proof.len() - HASH_SIZE);
-    proof
 }
 
 fn chunk_bytes(geometry: &Geometry, data: &[u8], chunk_index: u32) -> Vec<u8> {
