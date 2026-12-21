@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Capture and diff production line coverage via `cargo llvm-cov --json`.
+
+Designed for refactoring and test-trimming workflows where cuts must not reduce
+production code coverage. Compares per-line execution counts while ignoring
+test files, build scripts, and brace-balanced `#[cfg(test)]` blocks (resolved
+against `--base-ref` for the baseline and `--after-ref` or the working tree
+for the after report, so shifted test line numbers never cause false positives).
+
+Examples:
+  # Capture baseline on master
+  scripts/util/llvm-cov-diff.py capture irys-database /tmp/db.base.json
+
+  # Capture after edits (use --no-nextest for crates with >60s proptests)
+  scripts/util/llvm-cov-diff.py capture irys-data-tree /tmp/dt.after.json --no-nextest
+
+  # Diff production line coverage (exits 1 if any production line regressed)
+  scripts/util/llvm-cov-diff.py diff /tmp/db.base.json /tmp/db.after.json --show-lines
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+
+def find_repo_root() -> str:
+    return subprocess.check_output(
+        ["git", "rev-parse", "--show-toplevel"], text=True
+    ).strip()
+
+
+def get_source_lines(fname: str, repo_root: str, git_ref: str | None) -> list[str]:
+    prefix = repo_root.rstrip("/") + "/"
+    if git_ref is not None and fname.startswith(prefix):
+        rel = fname[len(prefix) :]
+        try:
+            out = subprocess.check_output(
+                ["git", "show", f"{git_ref}:{rel}"],
+                cwd=repo_root,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            return out.splitlines()
+        except subprocess.CalledProcessError:
+            pass
+    try:
+        with open(fname, "r", errors="ignore") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def cfg_test_line_ranges(lines: list[str]) -> list[tuple[int, int]]:
+    """Return 1-indexed inclusive (start, end) line ranges of all `#[cfg(test)]` items."""
+    ranges: list[tuple[int, int]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if stripped.startswith("#[cfg(test)]") or stripped.startswith("#[cfg(all(test,"):
+            start = i + 1
+            j = i
+            depth = 0
+            saw_brace = False
+            while j < n:
+                s = lines[j]
+                for ch in s:
+                    if ch == "{":
+                        depth += 1
+                        saw_brace = True
+                    elif ch == "}":
+                        depth -= 1
+                if saw_brace and depth <= 0:
+                    ranges.append((start, j + 1))
+                    i = j + 1
+                    break
+                if not saw_brace and s.rstrip().endswith(";"):
+                    ranges.append((start, j + 1))
+                    i = j + 1
+                    break
+                j += 1
+            else:
+                ranges.append((start, n))
+                i = n
+        else:
+            i += 1
+    return ranges
+
+
+def in_ranges(line: int, ranges: list[tuple[int, int]]) -> bool:
+    for s, e in ranges:
+        if s <= line <= e:
+            return True
+    return False
+
+
+def is_ignored_file(fname: str) -> bool:
+    return (
+        "/tests/" in fname
+        or "/chain-tests/" in fname
+        or "/testing-utils/" in fname
+        or "/build/" in fname
+        or fname.endswith("/build.rs")
+        or fname.endswith("_tests.rs")
+        or fname.endswith("/test_helpers.rs")
+    )
+
+
+def load_file_coverage(
+    path: str, repo_root: str, git_ref: str | None
+) -> dict[str, dict[int, int]]:
+    with open(path, "r") as f:
+        data = json.load(f)
+    prefix = repo_root.rstrip("/") + "/"
+    files: dict[str, dict[int, int]] = {}
+    for entry in data["data"]:
+        for fobj in entry["files"]:
+            fname = fobj["filename"]
+            if is_ignored_file(fname) or not fname.startswith(prefix):
+                continue
+            src_lines = get_source_lines(fname, repo_root, git_ref)
+            test_ranges = cfg_test_line_ranges(src_lines)
+
+            line_counts: dict[int, int] = {}
+            for seg in fobj.get("segments", []):
+                line, _col, count, has_count = seg[0], seg[1], seg[2], seg[3]
+                if not has_count or in_ranges(line, test_ranges):
+                    continue
+                prev = line_counts.get(line)
+                if prev is None or count > prev:
+                    line_counts[line] = count
+
+            files[fname] = line_counts
+    return files
+
+
+def format_ranges(lines: list[int]) -> str:
+    ranges = []
+    start = prev = lines[0]
+    for l in lines[1:]:
+        if l == prev + 1:
+            prev = l
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = l
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ", ".join(ranges)
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    cmd = ["cargo", "llvm-cov"]
+    if not args.no_nextest:
+        cmd.append("nextest")
+    cmd += ["--package", args.package, "--json", "--output-path", args.output]
+    if args.extra:
+        extra = args.extra[1:] if args.extra[0] == "--" else args.extra
+        cmd += extra
+    print("+", " ".join(cmd), file=sys.stderr)
+    return subprocess.call(cmd)
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    base = load_file_coverage(args.baseline, repo_root, args.base_ref)
+    after = load_file_coverage(args.after, repo_root, args.after_ref)
+
+    regressions: list[tuple[str, list[int]]] = []
+    for fname, blines in sorted(base.items()):
+        alines = after.get(fname)
+        if alines is None:
+            continue
+        lost = [
+            line
+            for line, bcount in sorted(blines.items())
+            if bcount > 0 and alines.get(line, 0) == 0
+        ]
+        if lost:
+            regressions.append((fname, lost))
+
+    if not regressions:
+        print("OK: 0 production line coverage regressions!")
+        return 0
+
+    print(f"REGRESSIONS in {len(regressions)} file(s):")
+    total_lost = 0
+    for fname, lost in regressions:
+        total_lost += len(lost)
+        rel = os.path.relpath(fname, repo_root)
+        print(f"  {rel}: {len(lost)} line(s) uncovered: {format_ranges(lost)}")
+        if args.show_lines:
+            src = get_source_lines(fname, repo_root, args.after_ref)
+            for l in lost:
+                text = src[l - 1] if 1 <= l <= len(src) else "<eof>"
+                print(f"    {l:6d} | {text}")
+    print(f"Total newly uncovered production lines: {total_lost}")
+    return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_cap = sub.add_parser("capture", help="Run cargo llvm-cov and export JSON")
+    p_cap.add_argument("package", help="Cargo package name (-p)")
+    p_cap.add_argument("output", help="Output JSON path")
+    p_cap.add_argument(
+        "--no-nextest",
+        action="store_true",
+        help="Use plain cargo test instead of nextest (avoids 60s slow timeout)",
+    )
+    p_cap.add_argument("extra", nargs=argparse.REMAINDER, help="Extra args after --")
+    p_cap.set_defaults(func=cmd_capture)
+
+    p_diff = sub.add_parser("diff", help="Diff production line coverage between two JSON exports")
+    p_diff.add_argument("baseline", help="Baseline llvm-cov JSON")
+    p_diff.add_argument("after", help="After-change llvm-cov JSON")
+    p_diff.add_argument(
+        "--base-ref",
+        default="master",
+        help="Git ref for baseline #[cfg(test)] detection (default: master)",
+    )
+    p_diff.add_argument(
+        "--after-ref",
+        default=None,
+        help="Git ref for after #[cfg(test)] detection (default: working tree)",
+    )
+    p_diff.add_argument(
+        "--show-lines",
+        action="store_true",
+        help="Print the source text of newly uncovered production lines",
+    )
+    p_diff.set_defaults(func=cmd_diff)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
