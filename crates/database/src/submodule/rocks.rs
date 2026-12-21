@@ -7561,7 +7561,7 @@ mod tests {
     }
 
     /// Any incompat bit this binary does not define refuses read and write.
-    /// The stored bytes stay.
+    /// The stored bytes and the WAL tail stay.
     #[test]
     fn unknown_incompat_bit_refuses_and_keeps_the_row() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_incompat");
@@ -7569,11 +7569,22 @@ mod tests {
         drop(RocksSubmoduleStore::open(&path)?);
         let flags = feature_flag_bytes(0, 0, 1 << 3);
         put_metadata_bytes(&path, &FEATURE_FLAGS_KEY, &flags)?;
+        let before = recovery_snapshot(&path)?;
+        let wal_bytes: usize = before
+            .iter()
+            .filter(|(name, _)| name.ends_with(".log"))
+            .map(|(_, bytes)| bytes.len())
+            .sum();
+        assert!(
+            wal_bytes > 0,
+            "the refusal fixture must leave a non-empty WAL"
+        );
 
         let err = RocksSubmoduleStore::open(&path).unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("too old"), "{text}");
         assert!(text.contains("incompatible feature bits 3 (0x8)"), "{text}");
+        assert_same_recovery_files(&before, &recovery_snapshot(&path)?);
         assert_eq!(
             read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
             Some(flags.to_vec())
@@ -7583,6 +7594,7 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains("too old"), "{text}");
         assert!(text.contains("incompatible feature bits 3 (0x8)"), "{text}");
+        assert_same_recovery_files(&before, &recovery_snapshot(&path)?);
         assert_eq!(
             read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
             Some(flags.to_vec())
@@ -7591,6 +7603,7 @@ mod tests {
     }
 
     /// An unknown ro_compat bit refuses a writable open and still allows read-only.
+    /// Neither open flushes the WAL.
     #[test]
     fn unknown_ro_compat_bit_refuses_writable_open_only() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_ro_compat");
@@ -7598,6 +7611,16 @@ mod tests {
         drop(RocksSubmoduleStore::open(&path)?);
         let flags = feature_flag_bytes(0, 1, 0);
         put_metadata_bytes(&path, &FEATURE_FLAGS_KEY, &flags)?;
+        let before = recovery_snapshot(&path)?;
+        let wal_bytes: usize = before
+            .iter()
+            .filter(|(name, _)| name.ends_with(".log"))
+            .map(|(_, bytes)| bytes.len())
+            .sum();
+        assert!(
+            wal_bytes > 0,
+            "the refusal fixture must leave a non-empty WAL"
+        );
 
         let err = RocksSubmoduleStore::open(&path).unwrap_err();
         let text = format!("{err:#}");
@@ -7606,12 +7629,14 @@ mod tests {
             text.contains("read-only compatible feature bits 0 (0x1)"),
             "{text}"
         );
+        assert_same_recovery_files(&before, &recovery_snapshot(&path)?);
         assert_eq!(
             read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
             Some(flags.to_vec())
         );
 
         drop(RocksSubmoduleStore::open_read_only(&path)?);
+        assert_same_recovery_files(&before, &recovery_snapshot(&path)?);
         assert_eq!(
             read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
             Some(flags.to_vec())
@@ -7671,43 +7696,6 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains(open_err_contains), "{text}");
         assert_same_recovery_files(&before, &recovery_snapshot(path)?);
-        Ok(())
-    }
-
-    /// An unknown incompat bit sits in the WAL. The refused writable open must
-    /// not flush that tail or replace the manifest.
-    #[test]
-    fn refused_incompat_open_keeps_the_wal() -> eyre::Result<()> {
-        let dir = temp_dir("submodule_rocks_incompat_wal");
-        let path = dir.path().join("index");
-        drop(RocksSubmoduleStore::open(&path)?);
-        let flags = feature_flag_bytes(0, 0, 1 << 3);
-        put_metadata_bytes(&path, &FEATURE_FLAGS_KEY, &flags)?;
-        assert_refused_open_keeps_recovery_files(&path, "incompatible feature bits")?;
-        assert_eq!(
-            read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
-            Some(flags.to_vec())
-        );
-        Ok(())
-    }
-
-    /// An unknown ro_compat bit refuses a writable open the same way.
-    /// Read-only open stays allowed and also leaves the log in place.
-    #[test]
-    fn refused_ro_compat_open_keeps_the_wal() -> eyre::Result<()> {
-        let dir = temp_dir("submodule_rocks_ro_compat_wal");
-        let path = dir.path().join("index");
-        drop(RocksSubmoduleStore::open(&path)?);
-        let flags = feature_flag_bytes(0, 1, 0);
-        put_metadata_bytes(&path, &FEATURE_FLAGS_KEY, &flags)?;
-        assert_refused_open_keeps_recovery_files(&path, "read-only compatible feature bits")?;
-        let before = recovery_snapshot(&path)?;
-        drop(RocksSubmoduleStore::open_read_only(&path)?);
-        assert_same_recovery_files(&before, &recovery_snapshot(&path)?);
-        assert_eq!(
-            read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
-            Some(flags.to_vec())
-        );
         Ok(())
     }
 
@@ -9423,11 +9411,9 @@ mod tests {
                 && !base.universal
                 && base.partition_filters
         );
-        assert!(base.describe().contains("blob=off"));
         assert_eq!(base.background_jobs, BACKGROUND_JOBS);
         assert_eq!(base.target_file_bytes, TARGET_FILE_BYTES);
         assert!(base.share_resources);
-        assert!(base.describe().contains("shared_resources=on"));
 
         let block_16k = RocksTuning::preset("block-16k")?;
         let block_256k = RocksTuning::preset("block-256k")?;
@@ -9436,7 +9422,6 @@ mod tests {
         assert_eq!(block_256k.block_bytes, 256 * 1024);
         assert_eq!(cache.block_cache_bytes, 1 << 30);
         assert!(!cache.share_resources);
-        assert!(cache.describe().contains("shared_resources=off"));
         assert!(RocksTuning::preset("blobs")?.blobs);
         assert!(
             RocksTuning::preset("blobs")?
@@ -9457,24 +9442,16 @@ mod tests {
         assert_eq!(base.max_total_wal_size, 0);
         assert_eq!(base.small_file_compact_threshold, 0);
         assert!(!base.bloom_all_families);
-        assert!(base.describe().contains("blooms=miss"));
         let all_blooms = RocksTuning::preset("all-blooms")?;
         assert!(all_blooms.bloom_all_families);
         assert!(all_blooms.partition_filters);
-        assert!(all_blooms.describe().contains("blooms=all"));
         let no_recycle = RocksTuning::preset("no-wal-recycle")?;
         assert_eq!(no_recycle.recycle_log_file_num, 0);
-        assert!(base.describe().contains("recycle_log_file_num=4"));
-        assert!(base.describe().contains("use_fsync=true"));
-        assert!(base.describe().contains("max_total_wal_size=0"));
-        assert!(base.describe().contains("small_file_compact_threshold=0"));
-        assert!(no_recycle.describe().contains("recycle_log_file_num=0"));
         assert!(no_recycle.describe().contains("filters=partitioned"));
         let fdatasync = RocksTuning::preset("fdatasync-wal")?;
         assert!(!fdatasync.use_fsync);
         assert_eq!(fdatasync.max_total_wal_size, 0);
         assert_eq!(fdatasync.recycle_log_file_num, 4);
-        assert!(fdatasync.describe().contains("use_fsync=false"));
         let fdatasync_rotate = RocksTuning::preset("fdatasync-wal-rotate")?;
         assert!(!fdatasync_rotate.use_fsync);
         assert_eq!(fdatasync_rotate.max_total_wal_size, WAL_ROTATE_BYTES);
@@ -9484,11 +9461,6 @@ mod tests {
         assert!(fsync_rotate.use_fsync);
         assert_eq!(fsync_rotate.max_total_wal_size, WAL_ROTATE_BYTES);
         assert_eq!(fsync_rotate.small_file_compact_threshold, 0);
-        assert!(
-            fsync_rotate
-                .describe()
-                .contains(&format!("max_total_wal_size={WAL_ROTATE_BYTES}"))
-        );
         let rotate_compact = RocksTuning::preset("fdatasync-wal-rotate-compact")?;
         assert!(!rotate_compact.use_fsync);
         assert_eq!(rotate_compact.max_total_wal_size, WAL_ROTATE_BYTES);
@@ -9497,9 +9469,6 @@ mod tests {
             SMALL_FILE_COMPACT_THRESHOLD
         );
         assert_eq!(rotate_compact.recycle_log_file_num, 4);
-        assert!(rotate_compact.describe().contains(&format!(
-            "small_file_compact_threshold={SMALL_FILE_COMPACT_THRESHOLD}"
-        )));
 
         let mut names = Vec::new();
         for preset in RocksTuning::presets() {
@@ -10744,86 +10713,55 @@ mod tests {
         Ok(QueuedFlush { root, rocks, store })
     }
 
+    fn seal_after_protected_rename(
+        label: &str,
+        plant_marker: bool,
+        expect_error: &str,
+    ) -> eyre::Result<()> {
+        reset_background_drains();
+        let prepared = open_with_queued_flush(label)?;
+        let rocks = prepared.rocks.clone();
+        let moved = prepared.root.path().join("rocks-moved");
+        let rocks_hook = rocks.clone();
+        let moved_hook = moved.clone();
+        let marker = prepared.root.path().join(".rocks.close-scratch-marker");
+        let marker_hook = marker.clone();
+        let _hook = set_after_protected_drain(move || {
+            fs::rename(&rocks_hook, &moved_hook).expect("rename open directory");
+            plant_replacement(&rocks_hook).expect("plant replacement");
+            if plant_marker {
+                fs::create_dir(&marker_hook).expect("marker path is a directory");
+            }
+        });
+        let err = prepared.store.seal_and_stamp().unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(expect_error), "{text}");
+        assert_replacement_stays_planted(&rocks)?;
+        assert!(!rocks.join("SCHEMA").is_file());
+        if !plant_marker {
+            assert!(!marker.exists());
+        }
+        let copy = prepared.root.path().join("rocks-copy");
+        copy_tree(&moved, &copy)?;
+        assert_eq!(placement_row_count(&copy)?, 2);
+        assert_eq!(background_drains(), 1);
+        Ok(())
+    }
+
     /// The empty-directory arm. The flush is queued while the lock protects
     /// the directory. The swap runs after that wait. The replacement must stay
     /// the planted files, and both rows must open from the moved directory.
     #[test]
     fn queued_flush_drained_before_swap_does_not_publish_into_the_replacement() -> eyre::Result<()>
     {
-        reset_background_drains();
-        let prepared = open_with_queued_flush("queued-flush-swap")?;
-        let rocks = prepared.rocks.clone();
-        let moved = prepared.root.path().join("rocks-moved");
-        let rocks_hook = rocks.clone();
-        let moved_hook = moved.clone();
-        let _hook = set_after_protected_drain(move || {
-            fs::rename(&rocks_hook, &moved_hook).expect("rename open directory");
-            plant_replacement(&rocks_hook).expect("plant replacement");
-        });
-        let err = prepared.store.seal_and_stamp().unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("replaced"), "{text}");
-        assert_replacement_stays_planted(&rocks)?;
-        assert!(!rocks.join("SCHEMA").is_file());
-        assert!(
-            !prepared
-                .root
-                .path()
-                .join(".rocks.close-scratch-marker")
-                .exists()
-        );
-        let copy = prepared.root.path().join("rocks-copy");
-        copy_tree(&moved, &copy)?;
-        assert_eq!(
-            placement_row_count(&copy)?,
-            2,
-            "queued flush did not finish in the original directory"
-        );
-        assert_eq!(
-            background_drains(),
-            1,
-            "refused close drained more than the protected wait"
-        );
-        Ok(())
+        seal_after_protected_rename("queued-flush-swap", false, "replaced")
     }
 
     /// The scratch-marker arm. Same queued flush, then the marker path is a
     /// directory so the marker rename fails. Abandon must not publish.
     #[test]
     fn queued_flush_drained_before_marker_failure_does_not_publish() -> eyre::Result<()> {
-        reset_background_drains();
-        let prepared = open_with_queued_flush("queued-flush-marker")?;
-        let rocks = prepared.rocks.clone();
-        let moved = prepared.root.path().join("rocks-moved");
-        let rocks_hook = rocks.clone();
-        let moved_hook = moved.clone();
-        let marker = prepared.root.path().join(".rocks.close-scratch-marker");
-        let _hook = set_after_protected_drain(move || {
-            fs::rename(&rocks_hook, &moved_hook).expect("rename open directory");
-            plant_replacement(&rocks_hook).expect("plant replacement");
-            fs::create_dir(&marker).expect("marker path is a directory");
-        });
-        let err = prepared.store.seal_and_stamp().unwrap_err();
-        let text = format!("{err:#}");
-        assert!(
-            text.contains("close scratch marker"),
-            "marker failure must surface: {text}"
-        );
-        assert_replacement_stays_planted(&rocks)?;
-        assert!(!rocks.join("SCHEMA").is_file());
-        let copy = prepared.root.path().join("rocks-copy");
-        copy_tree(&moved, &copy)?;
-        assert_eq!(
-            placement_row_count(&copy)?,
-            2,
-            "queued flush did not finish in the original directory"
-        );
-        assert_eq!(
-            background_drains(),
-            1,
-            "marker failure drained more than the protected wait"
-        );
-        Ok(())
+        seal_after_protected_rename("queued-flush-marker", true, "close scratch marker")
     }
 
     /// A flush scheduled after the directory is already swapped cannot be

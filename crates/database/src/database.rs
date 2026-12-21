@@ -2982,15 +2982,21 @@ mod tests {
         tx_header_by_txid,
     };
 
-    #[test]
-    fn cached_unpacked_chunk_reads_body_and_local_data_size() -> eyre::Result<()> {
-        use super::{cache_chunk, cache_data_root, cached_unpacked_chunk};
+    fn seed_cached_unpacked_chunk() -> eyre::Result<(
+        crate::DatabaseProvider,
+        irys_testing_utils::utils::tempfile::TempDir,
+        irys_types::DataCommitment,
+        irys_types::UnpackedChunk,
+        irys_types::data_tree::Geometry,
+    )> {
+        use super::{cache_chunk, cache_data_root};
         use crate::DatabaseProvider;
         use crate::db::{DatabaseProviderCacheExt as _, DatabaseProviderTestExt as _};
         use irys_types::data_tree::Geometry;
         use irys_types::{
-            DataCommitment, DataRoot, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
-            DataTransactionMetadata, TxChunkOffset, UnpackedChunk,
+            DataRoot, DataTransactionHeader, DataTransactionHeaderV1,
+            DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, TxChunkOffset,
+            UnpackedChunk,
         };
 
         let path = irys_testing_utils::utils::TempDirBuilder::new().build();
@@ -3018,7 +3024,16 @@ mod tests {
             cache_chunk(tx, &chunk, &geometry)?;
             Ok(())
         })?;
+        Ok((db, path, data_commitment, chunk, geometry))
+    }
 
+    #[test]
+    fn cached_unpacked_chunk_reads_body_and_local_data_size() -> eyre::Result<()> {
+        use super::cached_unpacked_chunk;
+        use crate::db::DatabaseProviderCacheExt as _;
+        use irys_types::{DataCommitment, TxChunkOffset};
+
+        let (db, _path, data_commitment, chunk, geometry) = seed_cached_unpacked_chunk()?;
         let read = db
             .view_cache_eyre(|tx| {
                 cached_unpacked_chunk(tx, data_commitment, TxChunkOffset::from(0), &geometry)
@@ -3026,7 +3041,7 @@ mod tests {
             .expect("cached body");
         assert_eq!(read.data_size, 32, "data_size comes from CachedDataRoots");
         assert_eq!(
-            read.data_root, data_root,
+            read.data_root, chunk.data_root,
             "data_root comes from CachedDataRoots"
         );
         assert_eq!(read.bytes.0, vec![9_u8; 32]);
@@ -3055,40 +3070,14 @@ mod tests {
 
     #[test]
     fn cached_unpacked_chunk_is_none_when_body_reclaimed() -> eyre::Result<()> {
-        use super::{cache_chunk, cache_data_root, cached_unpacked_chunk};
-        use crate::DatabaseProvider;
-        use crate::db::{DatabaseProviderCacheExt as _, DatabaseProviderTestExt as _};
+        use super::cached_unpacked_chunk;
+        use crate::db::DatabaseProviderCacheExt as _;
         use crate::tables::CachedChunks;
-        use irys_types::data_tree::Geometry;
-        use irys_types::{
-            DataRoot, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
-            DataTransactionMetadata, TxChunkOffset, UnpackedChunk,
-        };
+        use irys_types::TxChunkOffset;
 
-        let path = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(path.path(), &path.path().join("cache"))?;
-        let geometry = Geometry::TESTING;
-        let data_root = DataRoot(H256::random());
-        let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                data_root,
-                data_size: 32,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        let data_commitment = header.data_commitment(&geometry);
-        let chunk = UnpackedChunk {
-            data_root,
-            data_size: 32,
-            data_path: vec![1, 2, 3].into(),
-            bytes: vec![9_u8; 32].into(),
-            tx_offset: TxChunkOffset::from(0),
-        };
+        let (db, _path, data_commitment, chunk, geometry) = seed_cached_unpacked_chunk()?;
         let body_key = chunk.chunk_key(&geometry);
         db.update_cache_eyre(|tx| {
-            cache_data_root(tx, &header, None, &geometry)?;
-            cache_chunk(tx, &chunk, &geometry)?;
             let mut row = tx.get::<CachedChunks>(body_key)?.expect("row");
             row.chunk = None;
             tx.put::<CachedChunks>(body_key, row)?;
@@ -3106,6 +3095,7 @@ mod tests {
         );
         Ok(())
     }
+
     use reth_db::mdbx::DatabaseArguments;
 
     /// Two commitments of one data tree root can carry byte-identical chunk
@@ -3951,180 +3941,230 @@ mod tests {
             db.view_cache_eyre(|tx| ingress_proofs_by_tx_signer(tx, test_tx_id(), address))
         }
 
+        /// One row per replacement outcome. `own` uses the address entry point
+        /// (`from_peer = false`); the other rows use the external entry point.
+        /// 320 bytes is 10 chunks. End 10 replaces end 6 because it is the whole
+        /// transaction, not because 10 doubles 6.
         #[test]
-        fn containing_proof_with_newer_anchor_replaces_contained() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let contained = proof(5, 10, 1);
-            let containing = proof(0, 10, 2);
-            store(&db, &contained, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &containing,
-                    address,
-                    Some(101),
-                    &[(contained.anchor, 100)],
-                )?,
-                StoreOutcome::Replaced
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, containing);
-            Ok(())
-        }
-
-        #[test]
-        fn equal_anchor_widening_replaces_the_contained_proof() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let contained = proof(5, 10, 1);
-            let containing = proof(0, 10, 2);
-            store(&db, &contained, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &containing,
-                    address,
+        fn ingress_proof_replacement_follows_the_decision_table() -> eyre::Result<()> {
+            assert_eq!(Geometry::TESTING.chunk_count(TEN_CHUNK_DATA_SIZE)?, 10);
+            let cases = [
+                (
+                    "containing proof with a newer anchor replaces the contained range",
+                    (5, 10, 1),
                     Some(100),
-                    &[(contained.anchor, 100)],
-                )?,
-                StoreOutcome::Replaced
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, containing);
-            Ok(())
-        }
+                    (0, 10, 2),
+                    Some(101),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "equal-height widening replaces the contained range",
+                    (5, 10, 1),
+                    Some(100),
+                    (0, 10, 2),
+                    Some(100),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "same-anchor widening without doubling is dropped",
+                    (0, 4, 1),
+                    Some(100),
+                    (0, 5, 1),
+                    Some(100),
+                    StoreOutcome::DroppedAsDuplicate,
+                    false,
+                ),
+                (
+                    "same-anchor widening to the whole tx replaces",
+                    (0, 6, 1),
+                    Some(100),
+                    (0, 10, 1),
+                    Some(100),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "own same-anchor widening without doubling replaces",
+                    (0, 4, 1),
+                    Some(100),
+                    (0, 5, 1),
+                    Some(100),
+                    StoreOutcome::Replaced,
+                    true,
+                ),
+                (
+                    "same-anchor widening that doubles replaces",
+                    (0, 4, 1),
+                    Some(100),
+                    (0, 8, 1),
+                    Some(100),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "widening without doubling replaces past the reanchor margin",
+                    (0, 4, 1),
+                    Some(100),
+                    (0, 5, 2),
+                    Some(111),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "widening without doubling is dropped within the reanchor margin",
+                    (0, 4, 1),
+                    Some(100),
+                    (0, 5, 2),
+                    Some(101),
+                    StoreOutcome::DroppedAsDuplicate,
+                    false,
+                ),
+                (
+                    "older-anchor widening is dropped",
+                    (5, 10, 1),
+                    Some(100),
+                    (0, 10, 2),
+                    Some(99),
+                    StoreOutcome::DroppedAsDuplicate,
+                    false,
+                ),
+                (
+                    "an expired stored proof does not block a partial overlap",
+                    (0, 6, 1),
+                    Some(49),
+                    (4, 10, 2),
+                    Some(50),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "a noncanonical stored proof does not block a partial overlap",
+                    (0, 6, 1),
+                    None,
+                    (4, 10, 2),
+                    Some(100),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "an equal range replaces an expired stored proof inside the margin",
+                    (0, 6, 1),
+                    Some(49),
+                    (0, 6, 2),
+                    Some(50),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "a partial overlap with a newer anchor is dropped",
+                    (0, 6, 1),
+                    Some(100),
+                    (5, 10, 2),
+                    Some(101),
+                    StoreOutcome::DroppedAsDuplicate,
+                    false,
+                ),
+                (
+                    "a narrower proof replaces after the old anchor expires",
+                    (0, 10, 1),
+                    Some(49),
+                    (5, 10, 2),
+                    Some(50),
+                    StoreOutcome::Replaced,
+                    false,
+                ),
+                (
+                    "an older wider proof is dropped",
+                    (0, 5, 1),
+                    Some(150),
+                    (0, 10, 2),
+                    Some(100),
+                    StoreOutcome::DroppedAsDuplicate,
+                    false,
+                ),
+                (
+                    "a partial overlap at equal height is dropped",
+                    (0, 6, 1),
+                    Some(100),
+                    (5, 10, 2),
+                    Some(100),
+                    StoreOutcome::DroppedAsDuplicate,
+                    false,
+                ),
+                (
+                    "disjoint ranges are stored side by side",
+                    (0, 3, 1),
+                    Some(100),
+                    (7, 10, 2),
+                    Some(100),
+                    StoreOutcome::Stored,
+                    false,
+                ),
+            ];
 
-        #[test]
-        fn same_anchor_widening_without_doubling_is_dropped() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let original = proof(0, 4, 1);
-            let wider = proof(0, 5, 1);
-            store(&db, &original, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(&db, &wider, address, Some(100), &[(original.anchor, 100)],)?,
-                StoreOutcome::DroppedAsDuplicate
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, original);
-            Ok(())
-        }
-
-        #[test]
-        fn same_anchor_widening_to_the_whole_tx_replaces() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            // 320 bytes in 32-byte chunks: 10 chunks. 10 is not double 6.
-            let slot = proof(0, 6, 1);
-            let whole = proof(0, 10, 1);
-            assert_eq!(Geometry::TESTING.chunk_count(whole.data_size)?, 10);
-            store(&db, &slot, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(&db, &whole, address, Some(100), &[(slot.anchor, 100)])?,
-                StoreOutcome::Replaced
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, whole);
-            Ok(())
-        }
-
-        #[test]
-        fn own_same_anchor_widening_without_doubling_replaces() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let original = proof(0, 4, 1);
-            let wider = proof(0, 5, 1);
-            let store_own = |proof: &IngressProof, anchor_heights: &[(H256, u64)]| {
-                db.update_cache_eyre(|tx| {
-                    store_ingress_proof_for_address_checked(
-                        tx,
-                        proof,
-                        address,
-                        &Geometry::TESTING,
-                        Some(100),
-                        MINIMUM_VALID_ANCHOR_HEIGHT,
-                        REANCHOR_MARGIN,
-                        |anchor| {
-                            Ok(anchor_heights.iter().find_map(|(known_anchor, height)| {
-                                (*known_anchor == anchor).then_some(*height)
-                            }))
-                        },
-                        false,
-                    )
-                })
-            };
-            store_own(&original, &[])?;
-
-            assert_eq!(
-                store_own(&wider, &[(original.anchor, 100)])?,
-                StoreOutcome::Replaced
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, wider);
-            Ok(())
-        }
-
-        #[test]
-        fn same_anchor_widening_that_doubles_replaces() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let original = proof(0, 4, 1);
-            let wider = proof(0, 8, 1);
-            store(&db, &original, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(&db, &wider, address, Some(100), &[(original.anchor, 100)],)?,
-                StoreOutcome::Replaced
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, wider);
-            Ok(())
-        }
-
-        #[test]
-        fn widening_without_doubling_replaces_past_reanchor_margin() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let original = proof(0, 4, 1);
-            let wider = proof(0, 5, 2);
-            store(&db, &original, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(&db, &wider, address, Some(111), &[(original.anchor, 100)],)?,
-                StoreOutcome::Replaced
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, wider);
-            Ok(())
-        }
-
-        #[test]
-        fn widening_without_doubling_is_dropped_within_reanchor_margin() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let original = proof(0, 4, 1);
-            let wider = proof(0, 5, 2);
-            store(&db, &original, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(&db, &wider, address, Some(101), &[(original.anchor, 100)],)?,
-                StoreOutcome::DroppedAsDuplicate
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, original);
+            for (
+                label,
+                (stored_start, stored_end, stored_anchor),
+                stored_height,
+                (candidate_start, candidate_end, candidate_anchor),
+                candidate_height,
+                outcome,
+                own,
+            ) in cases
+            {
+                let (_path, db, data_commitment) = open_cache_with_data_root()?;
+                let address = IrysAddress::random();
+                let stored_proof = proof(stored_start, stored_end, stored_anchor);
+                let candidate = proof(candidate_start, candidate_end, candidate_anchor);
+                let known: Vec<(H256, u64)> = stored_height
+                    .map(|height| (stored_proof.anchor, height))
+                    .into_iter()
+                    .collect();
+                let store_one = |proof: &IngressProof, height, known: &[(H256, u64)]| {
+                    db.update_cache_eyre(|tx| {
+                        store_ingress_proof_for_address_checked(
+                            tx,
+                            proof,
+                            address,
+                            &Geometry::TESTING,
+                            height,
+                            MINIMUM_VALID_ANCHOR_HEIGHT,
+                            REANCHOR_MARGIN,
+                            |anchor| {
+                                Ok(known.iter().find_map(|(known_anchor, known_height)| {
+                                    (*known_anchor == anchor).then_some(*known_height)
+                                }))
+                            },
+                            !own,
+                        )
+                    })
+                };
+                store_one(&stored_proof, stored_height, &[])?;
+                assert_eq!(
+                    store_one(&candidate, candidate_height, &known)?,
+                    outcome,
+                    "{label}"
+                );
+                let stored = stored_proofs(&db, data_commitment, address)?;
+                match outcome {
+                    StoreOutcome::DroppedAsDuplicate => {
+                        assert_eq!(stored.len(), 1, "{label}");
+                        assert_eq!(stored[0].proof, stored_proof, "{label}");
+                    }
+                    StoreOutcome::Replaced => {
+                        assert_eq!(stored.len(), 1, "{label}");
+                        assert_eq!(stored[0].proof, candidate, "{label}");
+                    }
+                    StoreOutcome::Stored => {
+                        assert_eq!(stored.len(), 2, "{label}");
+                        assert_eq!(stored[0].proof, stored_proof, "{label}");
+                        assert_eq!(stored[1].proof, candidate, "{label}");
+                    }
+                    StoreOutcome::RejectedOverLimit => panic!("{label} is not a rejection row"),
+                }
+            }
             Ok(())
         }
 
@@ -4160,213 +4200,6 @@ mod tests {
                 (stored[0].proof.chunk_start, stored[0].proof.chunk_end),
                 (0, chunk_count)
             );
-            Ok(())
-        }
-
-        #[test]
-        fn older_anchor_widening_is_dropped() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let contained = proof(5, 10, 1);
-            let containing = proof(0, 10, 2);
-            store(&db, &contained, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &containing,
-                    address,
-                    Some(99),
-                    &[(contained.anchor, 100)],
-                )?,
-                StoreOutcome::DroppedAsDuplicate
-            );
-            assert_eq!(
-                stored_proofs(&db, data_commitment, address)?[0].proof,
-                contained
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn expired_stored_proof_does_not_block_a_partial_overlap() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let expired = proof(0, 6, 1);
-            let partial_overlap = proof(4, 10, 2);
-            store(&db, &expired, address, Some(49), &[])?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &partial_overlap,
-                    address,
-                    Some(50),
-                    &[(expired.anchor, 49)],
-                )?,
-                StoreOutcome::Replaced
-            );
-            assert_eq!(
-                stored_proofs(&db, data_commitment, address)?[0].proof,
-                partial_overlap
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn noncanonical_stored_proof_does_not_block_a_partial_overlap() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let noncanonical = proof(0, 6, 1);
-            let partial_overlap = proof(4, 10, 2);
-            store(&db, &noncanonical, address, None, &[])?;
-
-            assert_eq!(
-                store(&db, &partial_overlap, address, Some(100), &[],)?,
-                StoreOutcome::Replaced
-            );
-            assert_eq!(
-                stored_proofs(&db, data_commitment, address)?[0].proof,
-                partial_overlap
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn equal_range_replaces_an_expired_stored_proof_inside_the_margin() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let expired = proof(0, 6, 1);
-            let replacement = proof(0, 6, 2);
-            store(&db, &expired, address, Some(49), &[])?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &replacement,
-                    address,
-                    Some(50),
-                    &[(expired.anchor, 49)],
-                )?,
-                StoreOutcome::Replaced
-            );
-            assert_eq!(
-                stored_proofs(&db, data_commitment, address)?[0].proof,
-                replacement
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn partial_overlap_with_newer_anchor_is_dropped() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let stored_proof = proof(0, 6, 1);
-            let partial_overlap = proof(5, 10, 2);
-            store(&db, &stored_proof, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &partial_overlap,
-                    address,
-                    Some(101),
-                    &[(stored_proof.anchor, 100)],
-                )?,
-                StoreOutcome::DroppedAsDuplicate
-            );
-            assert_eq!(
-                stored_proofs(&db, data_commitment, address)?[0].proof,
-                stored_proof
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn narrower_proof_replaces_after_old_anchor_expires() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let expired = proof(0, 10, 1);
-            let narrower = proof(5, 10, 2);
-            store(&db, &expired, address, Some(49), &[])?;
-
-            assert_eq!(
-                store(&db, &narrower, address, Some(50), &[(expired.anchor, 49)],)?,
-                StoreOutcome::Replaced
-            );
-            assert_eq!(
-                stored_proofs(&db, data_commitment, address)?[0].proof,
-                narrower
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn older_wider_proof_is_dropped() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let contained = proof(0, 5, 1);
-            let older_wider = proof(0, 10, 2);
-            store(&db, &contained, address, Some(150), &[])?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &older_wider,
-                    address,
-                    Some(100),
-                    &[(contained.anchor, 150)],
-                )?,
-                StoreOutcome::DroppedAsDuplicate
-            );
-            assert_eq!(
-                stored_proofs(&db, data_commitment, address)?[0].proof,
-                contained
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn partial_overlap_at_equal_height_is_dropped() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let stored_proof = proof(0, 6, 1);
-            let partial_overlap = proof(5, 10, 2);
-            store(&db, &stored_proof, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &partial_overlap,
-                    address,
-                    Some(100),
-                    &[(stored_proof.anchor, 100)],
-                )?,
-                StoreOutcome::DroppedAsDuplicate
-            );
-            assert_eq!(
-                stored_proofs(&db, data_commitment, address)?[0].proof,
-                stored_proof
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn disjoint_ranges_are_stored_side_by_side() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let first = proof(0, 3, 1);
-            let second = proof(7, 10, 2);
-            store(&db, &first, address, Some(100), &[])?;
-
-            assert_eq!(
-                store(&db, &second, address, Some(100), &[(first.anchor, 100)],)?,
-                StoreOutcome::Stored
-            );
-            let stored = stored_proofs(&db, data_commitment, address)?;
-            assert_eq!(stored.len(), 2);
-            assert_eq!(stored[0].proof, first);
-            assert_eq!(stored[1].proof, second);
             Ok(())
         }
 
@@ -4479,23 +4312,35 @@ mod tests {
             Ok(())
         }
 
+        fn fill_to_cap(
+            db: &DatabaseProvider,
+            address: IrysAddress,
+            height_of_index: impl Fn(u8) -> u64,
+        ) -> eyre::Result<(Vec<(H256, u64)>, Vec<IngressProof>)> {
+            let mut anchor_heights = Vec::new();
+            let mut originals = Vec::new();
+            for index in 0..MAX_PROOFS {
+                let stored =
+                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                let height = height_of_index(index);
+                store(db, &stored, address, Some(height), &anchor_heights)?;
+                anchor_heights.push((stored.anchor, height));
+                originals.push(stored);
+            }
+            Ok((anchor_heights, originals))
+        }
+
         #[test]
         fn signer_at_limit_replaces_its_oldest_proof_with_a_newer_anchor() -> eyre::Result<()> {
             let (_path, db, data_commitment) =
                 open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
-            let mut anchor_heights = Vec::new();
-            for index in 0..MAX_PROOFS {
-                let stored =
-                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
-                let height = if index < 2 { 90 } else { 100 };
-                store(&db, &stored, address, Some(height), &anchor_heights)?;
-                anchor_heights.push((stored.anchor, height));
-            }
+            let (anchor_heights, _) =
+                fill_to_cap(&db, address, |index| if index < 2 { 90 } else { 100 })?;
             let replacement = cap_test_proof(16, 17, 20);
 
             assert_eq!(
-                store(&db, &replacement, address, Some(91), &anchor_heights,)?,
+                store(&db, &replacement, address, Some(91), &anchor_heights)?,
                 StoreOutcome::Replaced
             );
             let stored = stored_proofs(&db, data_commitment, address)?;
@@ -4510,17 +4355,11 @@ mod tests {
             let (_path, db, data_commitment) =
                 open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
-            let mut anchor_heights = Vec::new();
-            for index in 0..MAX_PROOFS {
-                let stored =
-                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
-                store(&db, &stored, address, Some(100), &anchor_heights)?;
-                anchor_heights.push((stored.anchor, 100));
-            }
+            let (anchor_heights, _) = fill_to_cap(&db, address, |_| 100)?;
             let rejected = cap_test_proof(16, 17, 20);
 
             assert_eq!(
-                store(&db, &rejected, address, Some(100), &anchor_heights,)?,
+                store(&db, &rejected, address, Some(100), &anchor_heights)?,
                 StoreOutcome::RejectedOverLimit
             );
             let stored = stored_proofs(&db, data_commitment, address)?;
@@ -4534,13 +4373,7 @@ mod tests {
             let (_path, db, data_commitment) =
                 open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
-            let mut anchor_heights = Vec::new();
-            for index in 0..MAX_PROOFS {
-                let stored =
-                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
-                store(&db, &stored, address, Some(49), &anchor_heights)?;
-                anchor_heights.push((stored.anchor, 49));
-            }
+            let (anchor_heights, _) = fill_to_cap(&db, address, |_| 49)?;
             let replacement = cap_test_proof(16, 17, 20);
 
             assert_eq!(
@@ -4559,14 +4392,8 @@ mod tests {
             let (_path, db, data_commitment) =
                 open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
-            let mut anchor_heights = Vec::new();
-            for index in 0..MAX_PROOFS {
-                let stored =
-                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
-                let height = if index == 0 { 49 } else { 100 };
-                store(&db, &stored, address, Some(height), &anchor_heights)?;
-                anchor_heights.push((stored.anchor, height));
-            }
+            let (anchor_heights, _) =
+                fill_to_cap(&db, address, |index| if index == 0 { 49 } else { 100 })?;
             let replacement = cap_test_proof(16, 17, 20);
 
             assert_eq!(
@@ -4592,15 +4419,7 @@ mod tests {
             let (_path, db, data_commitment) =
                 open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
-            let mut original = Vec::new();
-            let mut anchor_heights = Vec::new();
-            for index in 0..MAX_PROOFS {
-                let stored =
-                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
-                store(&db, &stored, address, Some(49), &anchor_heights)?;
-                anchor_heights.push((stored.anchor, 49));
-                original.push(stored);
-            }
+            let (anchor_heights, original) = fill_to_cap(&db, address, |_| 49)?;
             let rejected = cap_test_proof(16, 17, 20);
 
             assert_eq!(
@@ -4797,6 +4616,90 @@ mod tests {
             );
         }
 
+        enum PromoteSeed {
+            MissingMbh,
+            BlockCarriesTx,
+            BlockLacksTx,
+            MbhWithoutHeader,
+        }
+
+        fn seed_heights(
+            submit_height: u64,
+            promote_height: u64,
+            shape: PromoteSeed,
+        ) -> (
+            reth_db::DatabaseEnv,
+            irys_testing_utils::utils::tempfile::TempDir,
+            H256,
+        ) {
+            let path = irys_testing_utils::utils::TempDirBuilder::new().build();
+            let db = open_or_create_db(
+                path.path(),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing().unwrap(),
+            )
+            .unwrap();
+            let tx_id = H256::random();
+            let tx_header = make_tx_header(tx_id);
+            db.update(|tx| -> Result<(), DatabaseError> {
+                insert_tx_header(tx, &tx_header)
+                    .map_err(|error| DatabaseError::Other(error.to_string()))?;
+                set_data_tx_included_height(tx, &tx_id, submit_height)?;
+                set_data_tx_promoted_height(tx, &tx_id, promote_height)?;
+                match shape {
+                    PromoteSeed::MbhWithoutHeader => {
+                        tx.put::<MigratedBlockHashes>(submit_height, H256::random())?;
+                        tx.put::<MigratedBlockHashes>(promote_height, H256::random())?;
+                    }
+                    PromoteSeed::MissingMbh => {
+                        insert_canonical_block(
+                            tx,
+                            submit_height,
+                            H256::random(),
+                            DataLedger::Submit,
+                            vec![tx_id],
+                        )?;
+                    }
+                    PromoteSeed::BlockCarriesTx => {
+                        insert_canonical_block(
+                            tx,
+                            submit_height,
+                            H256::random(),
+                            DataLedger::Submit,
+                            vec![tx_id],
+                        )?;
+                        insert_canonical_block(
+                            tx,
+                            promote_height,
+                            H256::random(),
+                            DataLedger::Publish,
+                            vec![tx_id],
+                        )?;
+                    }
+                    PromoteSeed::BlockLacksTx => {
+                        insert_canonical_block(
+                            tx,
+                            submit_height,
+                            H256::random(),
+                            DataLedger::Submit,
+                            vec![tx_id],
+                        )?;
+                        insert_canonical_block(
+                            tx,
+                            promote_height,
+                            H256::random(),
+                            DataLedger::Publish,
+                            vec![H256::random()],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            (db, path, tx_id)
+        }
+
         /// Regression for the stranded-`promoted_height` bug.  Setup mirrors
         /// the production fault that crashed the validator with
         /// `BlockBoundsLookupError`:
@@ -4818,40 +4721,8 @@ mod tests {
         /// the Publish row is stranded.
         #[test]
         fn promoted_height_returns_none_when_mbh_disagrees() {
-            let path = irys_testing_utils::utils::TempDirBuilder::new().build();
-            let db = open_or_create_db(
-                path.path(),
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().unwrap(),
-            )
-            .unwrap();
-
-            let tx_id = H256::random();
-            let tx_header = make_tx_header(tx_id);
-            let canonical_submit_hash = H256::random();
-            let submit_height = 5_u64;
-            let stranded_promote_height = 24_688_u64;
+            let (db, _path, tx_id) = seed_heights(5, 24_688, PromoteSeed::MissingMbh);
             let parent_height = 25_000_u64;
-
-            db.update(|tx| -> Result<(), DatabaseError> {
-                insert_tx_header(tx, &tx_header)
-                    .map_err(|e| DatabaseError::Other(e.to_string()))?;
-                // Canonical Submit inclusion: metadata hint + MBH + header agree.
-                set_data_tx_included_height(tx, &tx_id, submit_height)?;
-                insert_canonical_block(
-                    tx,
-                    submit_height,
-                    canonical_submit_hash,
-                    DataLedger::Submit,
-                    vec![tx_id],
-                )?;
-                // Stranded promotion: metadata hint set, MBH deliberately absent.
-                set_data_tx_promoted_height(tx, &tx_id, stranded_promote_height)?;
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
-
             let submit = db
                 .view_eyre(|tx| canonical_submit_height(tx, &tx_id, parent_height))
                 .unwrap();
@@ -4861,7 +4732,7 @@ mod tests {
 
             assert_eq!(
                 submit,
-                Some(submit_height),
+                Some(5),
                 "canonical_submit_height must still attest the MBH-confirmed Submit row"
             );
             assert_eq!(
@@ -4879,46 +4750,8 @@ mod tests {
         /// signal disappears.
         #[test]
         fn promoted_height_returns_some_when_mbh_agrees() {
-            let path = irys_testing_utils::utils::TempDirBuilder::new().build();
-            let db = open_or_create_db(
-                path.path(),
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().unwrap(),
-            )
-            .unwrap();
-
-            let tx_id = H256::random();
-            let tx_header = make_tx_header(tx_id);
-            let submit_hash = H256::random();
-            let publish_hash = H256::random();
-            let submit_height = 5_u64;
-            let promote_height = 7_u64;
+            let (db, _path, tx_id) = seed_heights(5, 7, PromoteSeed::BlockCarriesTx);
             let parent_height = 25_000_u64;
-
-            db.update(|tx| -> Result<(), DatabaseError> {
-                insert_tx_header(tx, &tx_header)
-                    .map_err(|e| DatabaseError::Other(e.to_string()))?;
-                set_data_tx_included_height(tx, &tx_id, submit_height)?;
-                set_data_tx_promoted_height(tx, &tx_id, promote_height)?;
-                insert_canonical_block(
-                    tx,
-                    submit_height,
-                    submit_hash,
-                    DataLedger::Submit,
-                    vec![tx_id],
-                )?;
-                insert_canonical_block(
-                    tx,
-                    promote_height,
-                    publish_hash,
-                    DataLedger::Publish,
-                    vec![tx_id],
-                )?;
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
-
             let submit = db
                 .view_eyre(|tx| canonical_submit_height(tx, &tx_id, parent_height))
                 .unwrap();
@@ -4926,10 +4759,10 @@ mod tests {
                 .view_eyre(|tx| canonical_promoted_height(tx, &tx_id, parent_height))
                 .unwrap();
 
-            assert_eq!(submit, Some(submit_height));
+            assert_eq!(submit, Some(5));
             assert_eq!(
                 promoted,
-                Some(promote_height),
+                Some(7),
                 "MBH-confirmed promotion whose canonical block carries the tx must survive the cross-check"
             );
         }
@@ -4948,51 +4781,8 @@ mod tests {
         /// the stranded row return `None`.
         #[test]
         fn promoted_height_returns_none_when_canonical_block_lacks_tx() {
-            let path = irys_testing_utils::utils::TempDirBuilder::new().build();
-            let db = open_or_create_db(
-                path.path(),
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().unwrap(),
-            )
-            .unwrap();
-
-            let tx_id = H256::random();
-            let unrelated_tx = H256::random();
-            let tx_header = make_tx_header(tx_id);
-            let submit_hash = H256::random();
-            let publish_hash = H256::random();
-            let submit_height = 5_u64;
-            let stranded_promote_height = 7_u64;
+            let (db, _path, tx_id) = seed_heights(5, 7, PromoteSeed::BlockLacksTx);
             let parent_height = 25_000_u64;
-
-            db.update(|tx| -> Result<(), DatabaseError> {
-                insert_tx_header(tx, &tx_header)
-                    .map_err(|e| DatabaseError::Other(e.to_string()))?;
-                // Genuine canonical Submit inclusion.
-                set_data_tx_included_height(tx, &tx_id, submit_height)?;
-                insert_canonical_block(
-                    tx,
-                    submit_height,
-                    submit_hash,
-                    DataLedger::Submit,
-                    vec![tx_id],
-                )?;
-                // Stranded promotion hint at `stranded_promote_height`, where a
-                // DIFFERENT canonical block migrated that carries an unrelated
-                // tx (NOT `tx_id`) in its Publish ledger.
-                set_data_tx_promoted_height(tx, &tx_id, stranded_promote_height)?;
-                insert_canonical_block(
-                    tx,
-                    stranded_promote_height,
-                    publish_hash,
-                    DataLedger::Publish,
-                    vec![unrelated_tx],
-                )?;
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
-
             let submit = db
                 .view_eyre(|tx| canonical_submit_height(tx, &tx_id, parent_height))
                 .unwrap();
@@ -5002,7 +4792,7 @@ mod tests {
 
             assert_eq!(
                 submit,
-                Some(submit_height),
+                Some(5),
                 "the genuine Submit inclusion (canonical block carries the tx) must still attest"
             );
             assert_eq!(
@@ -5020,34 +4810,8 @@ mod tests {
         /// vantage point.
         #[test]
         fn promoted_height_returns_none_when_above_max_height() {
-            let path = irys_testing_utils::utils::TempDirBuilder::new().build();
-            let db = open_or_create_db(
-                path.path(),
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().unwrap(),
-            )
-            .unwrap();
-
-            let tx_id = H256::random();
-            let tx_header = make_tx_header(tx_id);
-            let submit_height = 3_u64;
-            let promote_height = 10_u64;
-            let parent_height = 5_u64; // < promote_height
-            let submit_hash = H256::random();
-            let publish_hash = H256::random();
-
-            db.update(|tx| -> Result<(), DatabaseError> {
-                insert_tx_header(tx, &tx_header)
-                    .map_err(|e| DatabaseError::Other(e.to_string()))?;
-                set_data_tx_included_height(tx, &tx_id, submit_height)?;
-                set_data_tx_promoted_height(tx, &tx_id, promote_height)?;
-                tx.put::<MigratedBlockHashes>(submit_height, submit_hash)?;
-                tx.put::<MigratedBlockHashes>(promote_height, publish_hash)?;
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
-
+            let (db, _path, tx_id) = seed_heights(3, 10, PromoteSeed::MbhWithoutHeader);
+            let parent_height = 5_u64;
             let promoted = db
                 .view_eyre(|tx| canonical_promoted_height(tx, &tx_id, parent_height))
                 .unwrap();
@@ -5198,143 +4962,161 @@ mod tests {
                 .unwrap()
         }
 
-        #[test]
-        fn update_returns_false_when_cdr_missing() {
-            let (db, _tmp) = open_db();
-            let res = db
-                .update_cache_eyre(|tx| {
-                    update_data_root_block_set(tx, DataCommitment(H256::random()), H256::random())
-                })
-                .unwrap();
-            assert!(!res, "missing CDR must be a no-op returning false");
+        #[derive(Clone, Copy)]
+        enum BlockSetOp {
+            Update,
+            Remove,
+        }
+
+        #[derive(Clone, Copy)]
+        enum BlockSetArg {
+            Fresh,
+            At(usize),
+        }
+
+        #[derive(Clone, Copy)]
+        enum ExpectSet {
+            TheArg,
+            At(&'static [usize]),
+        }
+
+        struct BlockSetRow {
+            label: &'static str,
+            op: BlockSetOp,
+            missing: bool,
+            initial: &'static [usize],
+            expiry: Option<u64>,
+            arg: BlockSetArg,
+            modified: bool,
+            expect: ExpectSet,
+            expect_expiry: Option<Option<u64>>,
         }
 
         #[test]
-        fn update_appends_hash_and_clears_expiry() {
-            let (db, _tmp) = open_db();
-            let data_root = H256::random();
-            let tx_id = H256::random();
-            let new_hash = H256::random();
-            seed_cdr(&db, data_root, tx_id, vec![], Some(42));
+        fn block_set_update_and_remove_follow_one_table() {
+            let rows = [
+                BlockSetRow {
+                    label: "update of a missing CDR returns false",
+                    op: BlockSetOp::Update,
+                    missing: true,
+                    initial: &[],
+                    expiry: None,
+                    arg: BlockSetArg::Fresh,
+                    modified: false,
+                    expect: ExpectSet::TheArg,
+                    expect_expiry: None,
+                },
+                BlockSetRow {
+                    label: "update appends the hash and clears expiry",
+                    op: BlockSetOp::Update,
+                    missing: false,
+                    initial: &[],
+                    expiry: Some(42),
+                    arg: BlockSetArg::Fresh,
+                    modified: true,
+                    expect: ExpectSet::TheArg,
+                    expect_expiry: Some(None),
+                },
+                BlockSetRow {
+                    label: "update is a no-op when the hash is present and expiry is clear",
+                    op: BlockSetOp::Update,
+                    missing: false,
+                    initial: &[0],
+                    expiry: None,
+                    arg: BlockSetArg::At(0),
+                    modified: false,
+                    expect: ExpectSet::At(&[0]),
+                    expect_expiry: Some(None),
+                },
+                BlockSetRow {
+                    label: "update clears expiry when the hash is already present",
+                    op: BlockSetOp::Update,
+                    missing: false,
+                    initial: &[0],
+                    expiry: Some(99),
+                    arg: BlockSetArg::At(0),
+                    modified: true,
+                    expect: ExpectSet::At(&[0]),
+                    expect_expiry: Some(None),
+                },
+                BlockSetRow {
+                    label: "remove of a missing CDR returns false",
+                    op: BlockSetOp::Remove,
+                    missing: true,
+                    initial: &[],
+                    expiry: None,
+                    arg: BlockSetArg::Fresh,
+                    modified: false,
+                    expect: ExpectSet::TheArg,
+                    expect_expiry: None,
+                },
+                BlockSetRow {
+                    label: "remove of an absent hash leaves expiry",
+                    op: BlockSetOp::Remove,
+                    missing: false,
+                    initial: &[2],
+                    expiry: Some(5),
+                    arg: BlockSetArg::Fresh,
+                    modified: false,
+                    expect: ExpectSet::At(&[2]),
+                    expect_expiry: Some(Some(5)),
+                },
+                BlockSetRow {
+                    label: "remove strips the hash and leaves expiry",
+                    op: BlockSetOp::Remove,
+                    missing: false,
+                    initial: &[0, 1],
+                    expiry: Some(50),
+                    arg: BlockSetArg::At(0),
+                    modified: true,
+                    expect: ExpectSet::At(&[1]),
+                    expect_expiry: Some(Some(50)),
+                },
+            ];
 
-            let res = db
-                .update_cache_eyre(|tx| {
-                    update_data_root_block_set(tx, commitment_of(data_root), new_hash)
-                })
-                .unwrap();
-            assert!(res, "append + clear-expiry must report a modification");
-
-            let cdr = read_cdr(&db, data_root).expect("CDR present");
-            assert_eq!(cdr.block_set, vec![new_hash]);
-            assert!(cdr.expiry_height.is_none(), "expiry must be cleared");
-        }
-
-        #[test]
-        fn update_is_idempotent_when_hash_present_and_expiry_already_cleared() {
-            let (db, _tmp) = open_db();
-            let data_root = H256::random();
-            let tx_id = H256::random();
-            let existing_hash = H256::random();
-            seed_cdr(&db, data_root, tx_id, vec![existing_hash], None);
-
-            let res = db
-                .update_cache_eyre(|tx| {
-                    update_data_root_block_set(tx, commitment_of(data_root), existing_hash)
-                })
-                .unwrap();
-            assert!(
-                !res,
-                "no-op when hash already present and expiry already cleared"
-            );
-
-            let cdr = read_cdr(&db, data_root).expect("CDR present");
-            assert_eq!(cdr.block_set, vec![existing_hash], "block_set unchanged");
-        }
-
-        #[test]
-        fn update_clears_expiry_even_if_hash_already_present() {
-            let (db, _tmp) = open_db();
-            let data_root = H256::random();
-            let tx_id = H256::random();
-            let existing_hash = H256::random();
-            seed_cdr(&db, data_root, tx_id, vec![existing_hash], Some(99));
-
-            let res = db
-                .update_cache_eyre(|tx| {
-                    update_data_root_block_set(tx, commitment_of(data_root), existing_hash)
-                })
-                .unwrap();
-            assert!(res, "modification reported when expiry is cleared");
-
-            let cdr = read_cdr(&db, data_root).expect("CDR present");
-            assert_eq!(cdr.block_set, vec![existing_hash], "block_set unchanged");
-            assert!(cdr.expiry_height.is_none(), "expiry cleared");
-        }
-
-        #[test]
-        fn remove_returns_false_when_cdr_missing() {
-            let (db, _tmp) = open_db();
-            let res = db
-                .update_cache_eyre(|tx| {
-                    remove_data_root_block_set_entry(
-                        tx,
-                        DataCommitment(H256::random()),
+            for row in rows {
+                let pool: Vec<H256> = (0..3).map(|_| H256::random()).collect();
+                let argument = match row.arg {
+                    BlockSetArg::Fresh => H256::random(),
+                    BlockSetArg::At(index) => pool[index],
+                };
+                let (db, _tmp) = open_db();
+                let data_root = H256::random();
+                let commitment = if row.missing {
+                    DataCommitment(H256::random())
+                } else {
+                    seed_cdr(
+                        &db,
+                        data_root,
                         H256::random(),
-                    )
-                })
-                .unwrap();
-            assert!(!res, "missing CDR must be a no-op returning false");
-        }
-
-        #[test]
-        fn remove_returns_false_when_hash_absent() {
-            let (db, _tmp) = open_db();
-            let data_root = H256::random();
-            let tx_id = H256::random();
-            let other_hash = H256::random();
-            seed_cdr(&db, data_root, tx_id, vec![other_hash], Some(5));
-
-            let res = db
-                .update_cache_eyre(|tx| {
-                    remove_data_root_block_set_entry(tx, commitment_of(data_root), H256::random())
-                })
-                .unwrap();
-            assert!(!res, "hash not in block_set must be a no-op");
-
-            let cdr = read_cdr(&db, data_root).expect("CDR present");
-            assert_eq!(cdr.block_set, vec![other_hash], "block_set unchanged");
-            assert_eq!(cdr.expiry_height, Some(5), "expiry unchanged");
-        }
-
-        #[test]
-        fn remove_strips_hash_and_leaves_expiry_alone() {
-            let (db, _tmp) = open_db();
-            let data_root = H256::random();
-            let tx_id = H256::random();
-            let target_hash = H256::random();
-            let keep_hash = H256::random();
-            seed_cdr(
-                &db,
-                data_root,
-                tx_id,
-                vec![target_hash, keep_hash],
-                Some(50),
-            );
-
-            let res = db
-                .update_cache_eyre(|tx| {
-                    remove_data_root_block_set_entry(tx, commitment_of(data_root), target_hash)
-                })
-                .unwrap();
-            assert!(res, "hash present must report a modification");
-
-            let cdr = read_cdr(&db, data_root).expect("CDR present");
-            assert_eq!(cdr.block_set, vec![keep_hash], "only target removed");
-            assert_eq!(
-                cdr.expiry_height,
-                Some(50),
-                "expiry_height intentionally left untouched per helper docblock"
-            );
+                        row.initial.iter().map(|index| pool[*index]).collect(),
+                        row.expiry,
+                    );
+                    commitment_of(data_root)
+                };
+                let op = row.op;
+                let modified = db
+                    .update_cache_eyre(|tx| match op {
+                        BlockSetOp::Update => update_data_root_block_set(tx, commitment, argument),
+                        BlockSetOp::Remove => {
+                            remove_data_root_block_set_entry(tx, commitment, argument)
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(modified, row.modified, "{}", row.label);
+                if row.missing {
+                    continue;
+                }
+                let cdr = read_cdr(&db, data_root).expect(row.label);
+                let expect = match row.expect {
+                    ExpectSet::TheArg => vec![argument],
+                    ExpectSet::At(indexes) => indexes.iter().map(|index| pool[*index]).collect(),
+                };
+                assert_eq!(cdr.block_set, expect, "{}", row.label);
+                if let Some(expiry) = row.expect_expiry {
+                    assert_eq!(cdr.expiry_height, expiry, "{}", row.label);
+                }
+            }
         }
 
         /// Scrubbing the last hash from `block_set` while `expiry_height` is

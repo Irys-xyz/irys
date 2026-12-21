@@ -5267,7 +5267,9 @@ fn verify_reset_target(
 
 #[cfg(test)]
 mod tests {
+    use crate::submodule::rocks::CloseScratchStop;
     use irys_types::DataCommitment;
+    use rstest::rstest;
 
     /// Lets this thread copy and verify v1 data rows until dropped. The v1
     /// copy mechanics stay tested; production refuses those rows.
@@ -6785,44 +6787,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn killed_close_after_the_marker_names_the_scratch() -> eyre::Result<()> {
-        assert_killed_refused_close(
-            "convert-close-after-marker",
-            crate::submodule::rocks::CloseScratchStop::Marker,
-        )
-    }
-
-    #[test]
-    fn killed_close_after_the_rename_names_the_scratch() -> eyre::Result<()> {
-        assert_killed_refused_close(
-            "convert-close-after-rename",
-            crate::submodule::rocks::CloseScratchStop::Rename,
-        )
-    }
-
-    #[test]
-    fn killed_close_after_the_empty_directory_names_the_scratch() -> eyre::Result<()> {
-        assert_killed_refused_close(
-            "convert-close-after-empty",
-            crate::submodule::rocks::CloseScratchStop::EmptyCreate,
-        )
-    }
-
-    #[test]
-    fn killed_close_after_the_flush_names_the_scratch() -> eyre::Result<()> {
-        assert_killed_refused_close(
-            "convert-close-after-flush",
-            crate::submodule::rocks::CloseScratchStop::Close,
-        )
-    }
-
-    #[test]
-    fn killed_close_after_restore_keeps_the_marker() -> eyre::Result<()> {
-        assert_killed_refused_close(
-            "convert-close-after-restore",
-            crate::submodule::rocks::CloseScratchStop::Restore,
-        )
+    #[rstest]
+    #[case("convert-close-after-marker", CloseScratchStop::Marker)]
+    #[case("convert-close-after-rename", CloseScratchStop::Rename)]
+    #[case("convert-close-after-empty", CloseScratchStop::EmptyCreate)]
+    #[case("convert-close-after-flush", CloseScratchStop::Close)]
+    #[case("convert-close-after-restore", CloseScratchStop::Restore)]
+    fn killed_close_names_the_scratch(
+        #[case] label: &str,
+        #[case] stop: CloseScratchStop,
+    ) -> eyre::Result<()> {
+        assert_killed_refused_close(label, stop)
     }
 
     /// The path is already gone. Close must not create it and publish `CURRENT`.
@@ -8313,17 +8288,8 @@ mod tests {
     }
 
     /// One v1 run copied under a path-byte cap. `batches` is the path bytes
-    /// in each range-copy write.
-    fn run_v1_path_cap(
-        prefix: &str,
-        n: u64,
-        path_len: usize,
-        value_bytes: usize,
-    ) -> eyre::Result<V1CapRun> {
-        run_v1_path_cap_grouped(prefix, n, path_len, value_bytes, None)
-    }
-
-    /// `group` splits each hash page. `None` is the production page size.
+    /// in each range-copy write. `group` splits each hash page. `None` is the
+    /// production page size.
     fn run_v1_path_cap_grouped(
         prefix: &str,
         n: u64,
@@ -8369,98 +8335,118 @@ mod tests {
         })
     }
 
-    /// Four 80-byte paths. A 100-byte cap holds three hash rows, then one.
-    /// Two paths are 160 bytes, so each range-copy write is one path.
+    /// Path-byte cap. `group` splits each hash page; `None` is the production
+    /// page size. The 4×80-byte / 100-byte row is one path per write and one
+    /// copy view per hash page.
     #[test]
-    fn v1_range_copy_splits_when_the_next_path_passes_the_byte_cap() -> eyre::Result<()> {
+    fn v1_range_copy_follows_the_byte_cap() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
-        const N: u64 = 4;
-        let run = run_v1_path_cap("convert-v1-range-split", N, 80, 100)?;
-        assert_eq!(run.stats.intervals, 1, "{:?}", run.stats);
-        assert_eq!(run.stats.data_paths, N, "{:?}", run.stats);
-        assert_eq!(run.stats.skipped_frontier, 0, "{:?}", run.stats);
-        assert_eq!(
-            run.reads, 2,
-            "first pass reads two paths; the rescan reads the hash page once"
-        );
-        assert_eq!(run.batches, vec![80, 80, 80, 80], "{:?}", run.batches);
-        assert_v1_paths_stored(&run.rocks, N, 80)?;
-        Ok(())
-    }
-
-    /// Seven 30-byte paths. Six hash rows fit in 200 bytes (180 path bytes)
-    /// and stay one write. The seventh path is its own write.
-    #[test]
-    fn v1_range_copy_keeps_a_hash_batch_that_fits() -> eyre::Result<()> {
-        let _allow = allow_v1_data_rows();
-        const N: u64 = 7;
-        let run = run_v1_path_cap("convert-v1-range-fit", N, 30, 200)?;
-        assert_eq!(run.stats.data_paths, N, "{:?}", run.stats);
-        assert_eq!(
-            run.reads, 7,
-            "first pass only; the rescan reads each hash page once"
-        );
-        assert_eq!(run.batches, vec![180, 30], "{:?}", run.batches);
-        assert_v1_paths_stored(&run.rocks, N, 30)?;
-        Ok(())
-    }
-
-    /// A path longer than the cap is still written. The next path is a new write.
-    #[test]
-    fn v1_range_copy_writes_a_path_larger_than_the_cap() -> eyre::Result<()> {
-        let _allow = allow_v1_data_rows();
-        const N: u64 = 2;
-        let run = run_v1_path_cap("convert-v1-range-oversize", N, 120, 100)?;
-        assert_eq!(run.stats.data_paths, N, "{:?}", run.stats);
-        assert_eq!(
-            run.reads, 2,
-            "first pass only; the rescan reads the hash page once"
-        );
-        assert_eq!(run.batches, vec![120, 120], "{:?}", run.batches);
-        assert_v1_paths_stored(&run.rocks, N, 120)?;
-        Ok(())
-    }
-
-    /// Four 80-byte paths and a 100-byte cap. The hash rows are two pages.
-    /// The first pass point-reads two paths. The rescan is one view per page.
-    #[test]
-    fn v1_range_copy_counts_one_view_per_hash_page() -> eyre::Result<()> {
-        let _allow = allow_v1_data_rows();
-        const N: u64 = 4;
-        let run = run_v1_path_cap("convert-v1-range-page-views", N, 80, 100)?;
-        assert_eq!(run.stats.data_paths, N, "{:?}", run.stats);
-        assert_eq!(run.reads, 2, "first pass only");
-        assert_eq!(
-            run.copy_views, 2,
-            "one view per hash page, not one per path; point reads {}",
-            run.reads
-        );
-        assert!(
-            run.copy_views < usize::try_from(N).unwrap_or(usize::MAX),
-            "copy views {} counted a path, not a page",
-            run.copy_views
-        );
-        assert_v1_paths_stored(&run.rocks, N, 80)?;
-        Ok(())
-    }
-
-    /// The same run with one row per view. The copy counter must move with
-    /// each view, and it must pass the first-pass point reads.
-    #[test]
-    fn v1_range_copy_counts_each_path_view_when_the_group_is_one() -> eyre::Result<()> {
-        let _allow = allow_v1_data_rows();
-        const N: u64 = 4;
-        let run = run_v1_path_cap_grouped("convert-v1-range-path-views", N, 80, 100, Some(1))?;
-        assert_eq!(run.stats.data_paths, N, "{:?}", run.stats);
-        assert_eq!(run.reads, 2, "the group does not add point reads");
-        assert!(
-            run.copy_views > run.reads,
-            "group 1 copy views {} are not above first-pass point reads {}",
-            run.copy_views,
-            run.reads
-        );
-        assert_eq!(run.copy_views, 4, "one view per path");
-        assert_v1_paths_stored(&run.rocks, N, 80)?;
+        struct Row {
+            label: &'static str,
+            n: u64,
+            path_len: usize,
+            cap: usize,
+            group: Option<usize>,
+            reads: usize,
+            batches: &'static [usize],
+            intervals: Option<u64>,
+            skipped_frontier: Option<u64>,
+            copy_views: Option<usize>,
+            copy_views_below_n: bool,
+            copy_views_above_reads: bool,
+        }
+        let rows = [
+            Row {
+                label: "convert-v1-range-split",
+                n: 4,
+                path_len: 80,
+                cap: 100,
+                group: None,
+                reads: 2,
+                batches: &[80, 80, 80, 80],
+                intervals: Some(1),
+                skipped_frontier: Some(0),
+                copy_views: Some(2),
+                copy_views_below_n: true,
+                copy_views_above_reads: false,
+            },
+            Row {
+                label: "convert-v1-range-fit",
+                n: 7,
+                path_len: 30,
+                cap: 200,
+                group: None,
+                reads: 7,
+                batches: &[180, 30],
+                intervals: None,
+                skipped_frontier: None,
+                copy_views: None,
+                copy_views_below_n: false,
+                copy_views_above_reads: false,
+            },
+            Row {
+                label: "convert-v1-range-oversize",
+                n: 2,
+                path_len: 120,
+                cap: 100,
+                group: None,
+                reads: 2,
+                batches: &[120, 120],
+                intervals: None,
+                skipped_frontier: None,
+                copy_views: None,
+                copy_views_below_n: false,
+                copy_views_above_reads: false,
+            },
+            Row {
+                label: "convert-v1-range-path-views",
+                n: 4,
+                path_len: 80,
+                cap: 100,
+                group: Some(1),
+                reads: 2,
+                batches: &[],
+                intervals: None,
+                skipped_frontier: None,
+                copy_views: Some(4),
+                copy_views_below_n: false,
+                copy_views_above_reads: true,
+            },
+        ];
+        for row in rows {
+            let run = run_v1_path_cap_grouped(row.label, row.n, row.path_len, row.cap, row.group)?;
+            assert_eq!(run.stats.data_paths, row.n, "{} {:?}", row.label, run.stats);
+            assert_eq!(run.reads, row.reads, "{}", row.label);
+            if !row.batches.is_empty() {
+                assert_eq!(run.batches, row.batches, "{}", row.label);
+            }
+            if let Some(intervals) = row.intervals {
+                assert_eq!(run.stats.intervals, intervals, "{}", row.label);
+            }
+            if let Some(skipped) = row.skipped_frontier {
+                assert_eq!(run.stats.skipped_frontier, skipped, "{}", row.label);
+            }
+            if let Some(copy_views) = row.copy_views {
+                assert_eq!(run.copy_views, copy_views, "{}", row.label);
+            }
+            if row.copy_views_below_n {
+                assert!(
+                    run.copy_views < usize::try_from(row.n).unwrap_or(usize::MAX),
+                    "{} copy views counted a path",
+                    row.label
+                );
+            }
+            if row.copy_views_above_reads {
+                assert!(
+                    run.copy_views > run.reads,
+                    "{} copy views {} are not above reads {}",
+                    row.label,
+                    run.copy_views,
+                    run.reads
+                );
+            }
+            assert_v1_paths_stored(&run.rocks, row.n, row.path_len)?;
+        }
         Ok(())
     }
 
@@ -8482,19 +8468,27 @@ mod tests {
         Ok(())
     }
 
+    fn convert_v1_partition(
+        label: &str,
+        n: u64,
+    ) -> eyre::Result<(tempfile::TempDir, PathBuf, PathBuf, ConvertOptions)> {
+        let root = temp(label);
+        let consensus = write_v1_one_tx_partition(root.path(), n)?;
+        let mdbx = root.path().join("db");
+        let rocks = root.path().join("rocks");
+        let mut options = options_for(&consensus)?;
+        options.slot_index = 0;
+        options.chunks_per_partition = n;
+        convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        Ok((root, mdbx, rocks, options))
+    }
+
     /// One v1 interval's data paths and offset metas are two views, not one per chunk.
     #[test]
     fn verify_v1_loads_each_path_batch_in_two_views() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
         const N: u64 = 3;
-        let root = temp("convert-verify-v1-views");
-        let consensus = write_v1_one_tx_partition(root.path(), N)?;
-        let mdbx = root.path().join("db");
-        let rocks = root.path().join("rocks");
-        let mut options = options_for(&consensus)?;
-        options.slot_index = 0;
-        options.chunks_per_partition = N;
-        convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        let (_root, mdbx, rocks, options) = convert_v1_partition("convert-verify-v1-views", N)?;
         reset_verify_views();
         let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
         assert!(!report.has_mismatch(), "{report}");
@@ -8507,14 +8501,8 @@ mod tests {
     fn verify_v1_counts_each_path_batch_view() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
         const N: u64 = 3;
-        let root = temp("convert-verify-v1-views-per-row");
-        let consensus = write_v1_one_tx_partition(root.path(), N)?;
-        let mdbx = root.path().join("db");
-        let rocks = root.path().join("rocks");
-        let mut options = options_for(&consensus)?;
-        options.slot_index = 0;
-        options.chunks_per_partition = N;
-        convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        let (_root, mdbx, rocks, options) =
+            convert_v1_partition("convert-verify-v1-views-per-row", N)?;
         let _group = set_v1_path_view_group(1);
         reset_verify_views();
         let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
@@ -8528,14 +8516,8 @@ mod tests {
     fn verify_v1_does_not_point_read_accepted_hash_rows() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
         const N: u64 = 3;
-        let root = temp("convert-verify-v1-point-reads");
-        let consensus = write_v1_one_tx_partition(root.path(), N)?;
-        let mdbx = root.path().join("db");
-        let rocks = root.path().join("rocks");
-        let mut options = options_for(&consensus)?;
-        options.slot_index = 0;
-        options.chunks_per_partition = N;
-        convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        let (_root, mdbx, rocks, options) =
+            convert_v1_partition("convert-verify-v1-point-reads", N)?;
         reset_v1_uncompared_hash_views();
         reset_verify_views();
         let report = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;
@@ -8657,14 +8639,8 @@ mod tests {
     fn verify_v1_stores_accepted_offsets_as_merged_ranges() -> eyre::Result<()> {
         let _allow = allow_v1_data_rows();
         const N: u64 = 4;
-        let root = temp("convert-verify-v1-accepted-ranges");
-        let consensus = write_v1_one_tx_partition(root.path(), N)?;
-        let mdbx = root.path().join("db");
-        let rocks = root.path().join("rocks");
-        let mut options = options_for(&consensus)?;
-        options.slot_index = 0;
-        options.chunks_per_partition = N;
-        convert_mdbx_to_rocks(&mdbx, &rocks, &options)?;
+        let (_root, mdbx, rocks, options) =
+            convert_v1_partition("convert-verify-v1-accepted-ranges", N)?;
         reset_accepted_offset_ranges();
         reset_v1_uncompared_hash_views();
         let dense = verify_mdbx_and_rocks(&mdbx, &rocks, &options)?;

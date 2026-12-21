@@ -4072,6 +4072,31 @@ mod tests {
         Ok(())
     }
 
+    fn assert_sticky_path_write_rejected(
+        store: &SubmoduleIndex,
+        offset: u32,
+        covered: bool,
+        needle: &str,
+    ) -> eyre::Result<()> {
+        let hashes = || ChunkPathHashes {
+            data_path_hash: Some(H256::repeat_byte(u8::try_from(offset).unwrap_or(0))),
+            tx_path_hash: None,
+        };
+        let at = PartitionChunkOffset::from(offset);
+        let err = if covered {
+            store
+                .update_covered(|tx| tx.set_path_hashes_by_offset(at, hashes()))
+                .unwrap_err()
+        } else {
+            store
+                .update(|tx| tx.set_path_hashes_by_offset(at, hashes()))
+                .unwrap_err()
+        };
+        assert!(err.to_string().contains(needle), "{err}");
+        assert!(path_at(store, offset)?.is_none());
+        Ok(())
+    }
+
     /// RocksDB `SyncWAL` (`FlushWAL(true)`) calls `WALIOStatusCheck` on an IO
     /// error. With paranoid checks left on, that is a background error and a
     /// file-scope WAL error stops later writes. RocksDB may clear it. This
@@ -4101,35 +4126,8 @@ mod tests {
         );
         assert!(store.wal_sync_failed());
         assert!(path_at(&store, 1)?.is_some(), "the row stays visible");
-        let update_err = store
-            .update(|tx| {
-                tx.set_path_hashes_by_offset(
-                    PartitionChunkOffset::from(2),
-                    ChunkPathHashes {
-                        data_path_hash: Some(H256::repeat_byte(2)),
-                        tx_path_hash: None,
-                    },
-                )
-            })
-            .unwrap_err();
-        assert!(update_err.to_string().contains("read-only"), "{update_err}");
-        let covered_err = store
-            .update_covered(|tx| {
-                tx.set_path_hashes_by_offset(
-                    PartitionChunkOffset::from(3),
-                    ChunkPathHashes {
-                        data_path_hash: Some(H256::repeat_byte(3)),
-                        tx_path_hash: None,
-                    },
-                )
-            })
-            .unwrap_err();
-        assert!(
-            covered_err.to_string().contains(label.as_ref()),
-            "{covered_err}"
-        );
-        assert!(path_at(&store, 2)?.is_none());
-        assert!(path_at(&store, 3)?.is_none());
+        assert_sticky_path_write_rejected(&store, 2, false, "read-only")?;
+        assert_sticky_path_write_rejected(&store, 3, true, label.as_ref())?;
         Ok(())
     }
 
@@ -4182,35 +4180,8 @@ mod tests {
             path_at(&store, 1)?.is_some(),
             "the rejected batch must not clear the row"
         );
-        let update_err = store
-            .update(|tx| {
-                tx.set_path_hashes_by_offset(
-                    PartitionChunkOffset::from(3),
-                    ChunkPathHashes {
-                        data_path_hash: Some(H256::repeat_byte(3)),
-                        tx_path_hash: None,
-                    },
-                )
-            })
-            .unwrap_err();
-        assert!(update_err.to_string().contains("read-only"), "{update_err}");
-        let covered_err = store
-            .update_covered(|tx| {
-                tx.set_path_hashes_by_offset(
-                    PartitionChunkOffset::from(4),
-                    ChunkPathHashes {
-                        data_path_hash: Some(H256::repeat_byte(4)),
-                        tx_path_hash: None,
-                    },
-                )
-            })
-            .unwrap_err();
-        assert!(
-            covered_err.to_string().contains("read-only"),
-            "{covered_err}"
-        );
-        assert!(path_at(&store, 3)?.is_none());
-        assert!(path_at(&store, 4)?.is_none());
+        assert_sticky_path_write_rejected(&store, 3, false, "read-only")?;
+        assert_sticky_path_write_rejected(&store, 4, true, "read-only")?;
         Ok(())
     }
 
