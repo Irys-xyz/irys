@@ -22,8 +22,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
 
 def find_repo_root() -> str:
@@ -102,6 +105,7 @@ def is_ignored_file(fname: str) -> bool:
         "/tests/" in fname
         or "/chain-tests/" in fname
         or "/testing-utils/" in fname
+        or "/macros/" in fname
         or "/build/" in fname
         or fname.endswith("/build.rs")
         or fname.endswith("_tests.rs")

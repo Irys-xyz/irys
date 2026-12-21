@@ -9399,6 +9399,7 @@ mod tests {
         let all_blooms = RocksTuning::preset("all-blooms")?;
         assert!(all_blooms.bloom_all_families);
         assert!(all_blooms.partition_filters);
+        assert!(all_blooms.describe().contains("blooms=all"));
         let no_recycle = RocksTuning::preset("no-wal-recycle")?;
         assert_eq!(no_recycle.recycle_log_file_num, 0);
         assert!(no_recycle.describe().contains("filters=partitioned"));
