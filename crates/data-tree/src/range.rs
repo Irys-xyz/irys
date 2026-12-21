@@ -277,8 +277,12 @@ pub fn chunk_root_range_proof<P: AsRef<[u8]>>(
 ///
 /// `chunk_paths` holds exactly one path per covered chunk, in order: each path
 /// carries the chunk root that the proof needs. The caller also supplies the
-/// complete bytes of the first and last covered chunks. It does not need the
-/// complete data tree. The output has the same bytes as
+/// complete bytes of the first and last covered chunks. Because storage nodes
+/// index chunk-level paths rather than per-segment subtrees, building a
+/// sub-chunk proof can require fetching and unpacking those 1–2 boundary chunks
+/// to derive the missing in-chunk segment sibling hashes (chunk-aligned range
+/// proofs via [`chunk_root_range_proof`] need no chunk bytes). It does not need
+/// the complete data tree. The output has the same bytes as
 /// [`crate::DataTree::segment_range_proof`].
 #[expect(
     clippy::too_many_arguments,
