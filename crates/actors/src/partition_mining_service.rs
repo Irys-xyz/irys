@@ -1343,6 +1343,49 @@ mod tests {
         )
     }
 
+    fn write_uniform_chunks(
+        sm: &StorageModule,
+        offsets: std::ops::Range<u32>,
+        byte: u8,
+        kind: ChunkType,
+    ) {
+        let chunk = vec![byte; sm.config.consensus.chunk_size as usize];
+        for offset in offsets {
+            assert!(sm.write_chunk(PartitionChunkOffset::from(offset), chunk.clone(), kind));
+        }
+        sm.force_sync_pending_chunks().expect("sync chunks");
+    }
+
+    fn store_vdf_steps(
+        vdf_state: &Arc<RwLock<VdfState>>,
+        steps: std::ops::RangeInclusive<u64>,
+        base_byte: u8,
+    ) {
+        let mut guard = vdf_state.write().unwrap();
+        for step in steps {
+            guard.store_step(Seed(H256::repeat_byte(base_byte + step as u8)), step);
+        }
+    }
+
+    fn wrap_mining_service(
+        state: PartitionMiningServiceInner,
+    ) -> (
+        PartitionMiningService,
+        tokio::sync::mpsc::UnboundedSender<PartitionMiningCommand>,
+        reth::tasks::shutdown::Signal,
+    ) {
+        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let broadcast_rx = state.service_senders.subscribe_mining_broadcast();
+        let svc = PartitionMiningService {
+            shutdown: shutdown_rx,
+            state,
+            cmd_rx,
+            broadcast_rx,
+        };
+        (svc, cmd_tx, shutdown_tx)
+    }
+
     /// `handle_reanchored` resets the recall rotation. The next query rebuilds
     /// from the corrected step buffer. The seed swap itself lives in `irys-vdf`.
     #[test]
@@ -1350,12 +1393,7 @@ mod tests {
         // 10 / 2 is a 5-range rotation.
         let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(2);
         // Step buffer holding the "poisoned" steps 1..=3.
-        for step in 1..=3_u64 {
-            vdf_state
-                .write()
-                .unwrap()
-                .store_step(Seed(H256::repeat_byte(0xA0 + step as u8)), step);
-        }
+        store_vdf_steps(&vdf_state, 1..=3, 0xA0);
 
         let mut inner = recall_inner(&config, storage_module, Arc::clone(&vdf_state));
 
@@ -1408,12 +1446,7 @@ mod tests {
     #[test]
     fn partition_change_restarts_the_rotation() {
         let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(1);
-        for step in 1..=3_u64 {
-            vdf_state
-                .write()
-                .unwrap()
-                .store_step(Seed(H256::repeat_byte(0xA0 + step as u8)), step);
-        }
+        store_vdf_steps(&vdf_state, 1..=3, 0xA0);
         let other = H256::repeat_byte(0x99);
         assert_ne!(other, partition_hash);
 
@@ -1434,12 +1467,7 @@ mod tests {
     #[test]
     fn behind_step_rebuilds_rotation_instead_of_fast_pathing() {
         let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(2);
-        for step in 1..=3_u64 {
-            vdf_state
-                .write()
-                .unwrap()
-                .store_step(Seed(H256::repeat_byte(0xA0 + step as u8)), step);
-        }
+        store_vdf_steps(&vdf_state, 1..=3, 0xA0);
 
         let mut inner = recall_inner(&config, Arc::clone(&storage_module), Arc::clone(&vdf_state));
         for step in 1..=3_u64 {
@@ -1470,16 +1498,7 @@ mod tests {
 
         // Pack offsets 1..10 as Entropy, leaving offset 0 Uninitialized (the hole).
         let chunk = vec![0_u8; config.consensus.chunk_size as usize];
-        for offset in 1..10_u32 {
-            storage_module.write_chunk(
-                PartitionChunkOffset::from(offset),
-                chunk.clone(),
-                ChunkType::Entropy,
-            );
-        }
-        storage_module
-            .force_sync_pending_chunks()
-            .expect("sync entropy writes");
+        write_uniform_chunks(&storage_module, 1..10, 0, ChunkType::Entropy);
 
         // Sanity: read_chunks skips offset 0, so the first key is 1 at dense index 0.
         let chunks = storage_module
@@ -1539,17 +1558,7 @@ mod tests {
     #[test]
     fn a_reset_between_the_recall_read_and_the_solution_drops_it() -> eyre::Result<()> {
         let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(10);
-        let chunk = vec![0_u8; config.consensus.chunk_size as usize];
-        for offset in 1..10_u32 {
-            storage_module.write_chunk(
-                PartitionChunkOffset::from(offset),
-                chunk.clone(),
-                ChunkType::Entropy,
-            );
-        }
-        storage_module
-            .force_sync_pending_chunks()
-            .expect("sync entropy writes");
+        write_uniform_chunks(&storage_module, 1..10, 0, ChunkType::Entropy);
 
         let mut inner = recall_inner(&config, Arc::clone(&storage_module), vdf_state);
         inner.solution_pause.arm();
@@ -1600,22 +1609,7 @@ mod tests {
         PartitionMiningServiceInner,
         Option<irys_types::DataTransactionHeader>,
     ) {
-        open_data_miner_with_tx_data(difficulty, indexed, None)
-    }
-
-    /// `tx_data` replaces the four full chunks when `indexed` is set. The
-    /// partition stays [`DATA_CHUNKS`] long, so a short tail still has a slot.
-    fn open_data_miner_with_tx_data(
-        difficulty: U256,
-        indexed: bool,
-        tx_data: Option<Vec<u8>>,
-    ) -> (
-        irys_testing_utils::utils::tempfile::TempDir,
-        Arc<StorageModule>,
-        PartitionMiningServiceInner,
-        Option<irys_types::DataTransactionHeader>,
-    ) {
-        open_data_miner_for_index(difficulty, indexed, tx_data, false, None, DATA_CHUNKS)
+        open_data_miner_for_index(difficulty, indexed, None, false, None, DATA_CHUNKS)
     }
 
     /// `assignment_packing` replaces the legacy iteration count on the module.
@@ -1673,27 +1667,15 @@ mod tests {
         if indexed {
             for offset in 0..chunks {
                 let mut entropy = Vec::with_capacity(chunk_size);
-                if packing == legacy {
-                    irys_packing::capacity_single::compute_entropy_chunk(
-                        config.node_config.miner_address(),
-                        offset,
-                        partition_hash.0,
-                        config.consensus.entropy_packing_iterations,
-                        chunk_size,
-                        &mut entropy,
-                        config.consensus.chain_id,
-                    );
-                } else {
-                    irys_packing::compute_entropy(
-                        packing,
-                        config.node_config.miner_address(),
-                        offset,
-                        partition_hash,
-                        chunk_size,
-                        &mut entropy,
-                        config.consensus.chain_id,
-                    );
-                }
+                irys_packing::compute_entropy(
+                    packing,
+                    config.node_config.miner_address(),
+                    offset,
+                    partition_hash,
+                    chunk_size,
+                    &mut entropy,
+                    config.consensus.chain_id,
+                );
                 assert!(storage_module.write_chunk(
                     PartitionChunkOffset::from(offset),
                     entropy,
@@ -1855,17 +1837,7 @@ mod tests {
             "an unplaced chunk has no chunk index, so its proof does not bind"
         );
 
-        let chunk_size = storage.config.consensus.chunk_size as usize;
-        for offset in 1..DATA_CHUNKS {
-            assert!(storage.write_chunk(
-                PartitionChunkOffset::from(offset as u32),
-                vec![0xE5_u8; chunk_size],
-                ChunkType::Entropy,
-            ));
-        }
-        storage
-            .force_sync_pending_chunks()
-            .expect("sync entropy overwrite");
+        write_uniform_chunks(&storage, 1..DATA_CHUNKS as u32, 0xE5, ChunkType::Entropy);
 
         let found = mine_once(&mut inner);
         if let Some(solution) = &found {
@@ -1893,16 +1865,7 @@ mod tests {
     #[test]
     fn tip_difficulty_overrides_stale_broadcast() {
         let (_tmp, storage, mut inner, _header) = open_data_miner(U256::zero(), true);
-        for offset in 0..DATA_CHUNKS {
-            assert!(storage.write_chunk(
-                PartitionChunkOffset::from(offset),
-                vec![0_u8; storage.config.consensus.chunk_size as usize],
-                ChunkType::Entropy,
-            ));
-        }
-        storage
-            .force_sync_pending_chunks()
-            .expect("sync entropy fixture");
+        write_uniform_chunks(&storage, 0..DATA_CHUNKS as u32, 0, ChunkType::Entropy);
         inner.update_difficulty(U256::MAX);
         assert!(
             mine_once(&mut inner).is_none(),
@@ -2106,17 +2069,7 @@ mod tests {
                 .iter()
                 .all(|(tx_path, data_path)| tx_path.is_none() && data_path.is_some())
         );
-        let garbage = vec![0xA5_u8; 32];
-        for offset in 0..DATA_CHUNKS {
-            assert!(storage.write_chunk(
-                PartitionChunkOffset::from(offset),
-                garbage.clone(),
-                ChunkType::Data,
-            ));
-        }
-        storage
-            .force_sync_pending_chunks()
-            .expect("sync overwritten bytes");
+        write_uniform_chunks(&storage, 0..DATA_CHUNKS as u32, 0xA5, ChunkType::Data);
         for (offset, expected) in before.iter().enumerate() {
             let after = storage
                 .read_tx_data_path(LedgerChunkOffset::from(offset as u32))
@@ -2144,7 +2097,7 @@ mod tests {
         }
         data.extend(std::iter::repeat_n(0x5A, tail));
         let (_tmp, storage, inner, _header) =
-            open_data_miner_with_tx_data(U256::zero(), true, Some(data));
+            open_data_miner_for_index(U256::zero(), true, Some(data), false, None, DATA_CHUNKS);
         let offset = PartitionChunkOffset::from(3);
         let read = storage
             .read_chunks(partition_chunk_offset_ie!(3, 4))
@@ -2198,7 +2151,7 @@ mod tests {
             .collect::<Vec<u8>>();
         assert_eq!(data.len(), chunk_size * DATA_CHUNKS as usize);
         let (_tmp, storage, inner, header) =
-            open_data_miner_with_tx_data(U256::zero(), true, Some(data));
+            open_data_miner_for_index(U256::zero(), true, Some(data), false, None, DATA_CHUNKS);
         let header = header.expect("indexed header");
         let offset = PartitionChunkOffset::from(2);
         let location = storage
@@ -2383,43 +2336,30 @@ mod tests {
     fn startup_derive_checks_assigned_drive_without_a_seed_and_parked_drive_on_a_seed() {
         use irys_database::submodule::SubmoduleStore as _;
 
-        let (assigned_tmp, assigned_storage, _inner, assigned_header) =
-            open_data_miner(U256::zero(), true);
-        let assigned_header = assigned_header.expect("indexed header");
-        let assigned_submodule = assigned_storage
-            .get_submodule(PartitionChunkOffset::from(0))
-            .expect("submodule");
-        assigned_submodule
-            .db
-            .update(|tx| {
-                tx.add_tx_path_hash_to_offset_range(
-                    PartitionChunkOffset::from(0),
-                    PartitionChunkOffset::from(0),
-                    None,
-                )
-            })
-            .expect("clear placement");
-        let (assigned_inner, _assigned_derive_runtime) =
-            miner_with_tx_path_derivation(assigned_tmp.path(), &assigned_storage, &assigned_header);
+        let open_cleared = || {
+            let (tmp, storage, _inner, header) = open_data_miner(U256::zero(), true);
+            let header = header.expect("indexed header");
+            let submodule = storage
+                .get_submodule(PartitionChunkOffset::from(0))
+                .expect("submodule");
+            submodule
+                .db
+                .update(|tx| {
+                    tx.add_tx_path_hash_to_offset_range(
+                        PartitionChunkOffset::from(0),
+                        PartitionChunkOffset::from(0),
+                        None,
+                    )
+                })
+                .expect("clear placement");
+            let (inner, derive_runtime) =
+                miner_with_tx_path_derivation(tmp.path(), &storage, &header);
+            (tmp, storage, inner, derive_runtime)
+        };
 
-        let (parked_tmp, parked_storage, _inner, parked_header) =
-            open_data_miner(U256::zero(), true);
-        let parked_header = parked_header.expect("indexed header");
-        let parked_submodule = parked_storage
-            .get_submodule(PartitionChunkOffset::from(0))
-            .expect("submodule");
-        parked_submodule
-            .db
-            .update(|tx| {
-                tx.add_tx_path_hash_to_offset_range(
-                    PartitionChunkOffset::from(0),
-                    PartitionChunkOffset::from(0),
-                    None,
-                )
-            })
-            .expect("clear placement");
-        let (parked_inner, _parked_derive_runtime) =
-            miner_with_tx_path_derivation(parked_tmp.path(), &parked_storage, &parked_header);
+        let (_assigned_tmp, _assigned_storage, assigned_inner, _assigned_derive_runtime) =
+            open_cleared();
+        let (_parked_tmp, parked_storage, parked_inner, _parked_derive_runtime) = open_cleared();
         let parked_assignment = parked_storage
             .park_assignment()
             .expect("assigned before parking");
@@ -2430,15 +2370,7 @@ mod tests {
             .expect("test runtime");
         runtime.block_on(async move {
             let before_assigned = metrics::tx_path_derive_failed_for_test();
-            let (_shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-            let (cmd_tx, cmd_rx) = unbounded_channel();
-            let broadcast_rx = assigned_inner.service_senders.subscribe_mining_broadcast();
-            let assigned_service = PartitionMiningService {
-                shutdown: shutdown_rx,
-                state: assigned_inner,
-                cmd_rx,
-                broadcast_rx,
-            };
+            let (assigned_service, cmd_tx, _shutdown_tx) = wrap_mining_service(assigned_inner);
             drop(cmd_tx);
             assigned_service.start().await;
             assert_eq!(
@@ -2449,15 +2381,7 @@ mod tests {
 
             let before_parked = metrics::tx_path_derive_failed_for_test();
             let bus = parked_inner.service_senders.mining_bus();
-            let broadcast_rx = parked_inner.service_senders.subscribe_mining_broadcast();
-            let (_shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-            let (cmd_tx, cmd_rx) = unbounded_channel();
-            let parked_service = PartitionMiningService {
-                shutdown: shutdown_rx,
-                state: parked_inner,
-                cmd_rx,
-                broadcast_rx,
-            };
+            let (parked_service, cmd_tx, _shutdown_tx) = wrap_mining_service(parked_inner);
             // Poll once so `start` reads the parked assignment before the
             // adopt below, then keep running the same future.
             let mut parked_start = Box::pin(parked_service.start());
@@ -2561,24 +2485,9 @@ mod tests {
     #[test]
     fn seed_backlog_mines_only_the_newest_ranges() {
         let (_tmp, config, storage_module, _partition_hash, vdf_state) = open_recall_miner(2);
-        let chunk_size = 32;
-        for offset in 0..10_u32 {
-            assert!(storage_module.write_chunk(
-                PartitionChunkOffset::from(offset),
-                vec![0x11_u8; chunk_size],
-                ChunkType::Data
-            ));
-        }
-        storage_module
-            .force_sync_pending_chunks()
-            .expect("sync data chunks");
+        write_uniform_chunks(&storage_module, 0..10, 0x11, ChunkType::Data);
         // Steps 1..=4 let `get_recall_range` reconstruct for a step-5 start.
-        for step in 1..=4_u64 {
-            vdf_state
-                .write()
-                .unwrap()
-                .store_step(Seed(H256::repeat_byte(0x20 + step as u8)), step);
-        }
+        store_vdf_steps(&vdf_state, 1..=4, 0x20);
 
         let (mut inner, mut receivers) =
             backlog_inner(&config, Arc::clone(&storage_module), vdf_state);
@@ -2605,12 +2514,7 @@ mod tests {
     #[test]
     fn seed_backlog_stops_at_the_newest_solution() {
         let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(2);
-        for step in 1..=4_u64 {
-            vdf_state
-                .write()
-                .unwrap()
-                .store_step(Seed(H256::repeat_byte(0x20 + step as u8)), step);
-        }
+        store_vdf_steps(&vdf_state, 1..=4, 0x20);
         let (mut inner, mut receivers) =
             backlog_inner(&config, Arc::clone(&storage_module), vdf_state);
 
@@ -2677,45 +2581,12 @@ mod tests {
     #[test]
     fn reanchored_event_drops_queued_seeds() {
         let (_tmp, config, storage_module, _partition_hash, vdf_state) = open_recall_miner(2);
-        let chunk_size = 32;
-        for offset in 0..10_u32 {
-            assert!(storage_module.write_chunk(
-                PartitionChunkOffset::from(offset),
-                vec![0x11_u8; chunk_size],
-                ChunkType::Data
-            ));
-        }
-        storage_module
-            .force_sync_pending_chunks()
-            .expect("sync data chunks");
-        for step in 1..=4_u64 {
-            vdf_state
-                .write()
-                .unwrap()
-                .store_step(Seed(H256::repeat_byte(0x20 + step as u8)), step);
-        }
+        write_uniform_chunks(&storage_module, 0..10, 0x11, ChunkType::Data);
+        store_vdf_steps(&vdf_state, 1..=4, 0x20);
 
-        let (service_senders, mut receivers) = ServiceSenders::new();
-        let bus = service_senders.mining_bus();
-        let broadcast_rx = service_senders.subscribe_mining_broadcast();
-        let inner = PartitionMiningServiceInner::new(
-            &config,
-            service_senders,
-            Arc::clone(&storage_module),
-            true,
-            VdfStateReadonly::new(vdf_state),
-            U256::zero(),
-            None,
-            None,
-        );
-        let (_shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-        let (_cmd_tx, cmd_rx) = unbounded_channel();
-        let mut svc = PartitionMiningService {
-            shutdown: shutdown_rx,
-            state: inner,
-            cmd_rx,
-            broadcast_rx,
-        };
+        let (inner, mut receivers) = backlog_inner(&config, Arc::clone(&storage_module), vdf_state);
+        let bus = inner.service_senders.mining_bus();
+        let (mut svc, _cmd_tx, _shutdown_tx) = wrap_mining_service(inner);
 
         // The in-flight seed (step 4) queues behind a reanchor, which queues
         // behind step 5. Only step 5 may be mined.
@@ -2834,28 +2705,21 @@ mod tests {
             }
         }
         let setup = setup_started.elapsed();
-        let entropy_started = std::time::Instant::now();
-        let entropy = storage.get_intervals(ChunkType::Entropy);
-        let entropy_elapsed = entropy_started.elapsed();
-        let uninit_started = std::time::Instant::now();
-        let uninit = storage.get_intervals(ChunkType::Uninitialized);
-        let uninit_elapsed = uninit_started.elapsed();
-        let data_started = std::time::Instant::now();
-        let data = storage.get_intervals(ChunkType::Data);
-        let data_elapsed = data_started.elapsed();
-        eprintln!(
-            "fragmented intervals: chunks={CHUNKS} setup={setup:?} entropy={} in {entropy_elapsed:?} uninit={} in {uninit_elapsed:?} data={} in {data_elapsed:?}",
-            entropy.len(),
-            uninit.len(),
-            data.len(),
-        );
-        assert_eq!(entropy.len(), usize::try_from(CHUNKS / 2).expect("half"));
-        assert_eq!(uninit.len(), usize::try_from(CHUNKS / 2).expect("half"));
-        assert!(data.is_empty());
+        let half = usize::try_from(CHUNKS / 2).expect("half");
         let budget = std::time::Duration::from_secs(10);
-        assert!(
-            entropy_elapsed < budget && uninit_elapsed < budget && data_elapsed < budget,
-            "get_intervals over {CHUNKS} fragments exceeded {budget:?}: entropy={entropy_elapsed:?} uninit={uninit_elapsed:?} data={data_elapsed:?}"
-        );
+        for (kind, expected_len) in [
+            (ChunkType::Entropy, half),
+            (ChunkType::Uninitialized, half),
+            (ChunkType::Data, 0),
+        ] {
+            let started = std::time::Instant::now();
+            let got = storage.get_intervals(kind);
+            let elapsed = started.elapsed();
+            assert_eq!(got.len(), expected_len, "{kind:?}");
+            assert!(
+                elapsed < budget,
+                "get_intervals({kind:?}) over {CHUNKS} fragments took {elapsed:?} (budget {budget:?}, setup={setup:?})"
+            );
+        }
     }
 }

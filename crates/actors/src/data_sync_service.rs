@@ -2648,18 +2648,177 @@ impl DataSyncService {
 }
 
 #[cfg(test)]
-mod peer_event_channel_tests {
-    use super::{
-        DataSyncService, DataSyncServiceInner, PeerEventChannelFault, peer_event_channel_fault,
-    };
-    use crate::chunk_fetcher::MockChunkFetcher;
+mod test_support {
+    use super::DataSyncServiceInner;
+    use crate::chunk_fetcher::{ChunkFetcherFactory, MockChunkFetcher};
     use crate::services::ServiceSenders;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{BlockTree, PeerList};
+    use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+    use irys_domain::{
+        BlockTree, BlockTreeReadGuard, ChainSyncState, EpochSnapshot, PeerList, StorageModule,
+        StorageModuleInfo,
+    };
+    use irys_types::{
+        Base64, Config, ConsensusConfig, H256, IrysAddress, IrysBlockHeader, IrysPeerId,
+        PackedChunk, PartitionChunkOffset, PeerAddress, PeerListItem, PeerScore, ProtocolVersion,
+        partition::PartitionAssignment, partition_chunk_offset_ie,
+        partition_packing::PartitionPacking,
+    };
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        path::{Path, PathBuf},
+        sync::{Arc, RwLock},
+    };
+
+    pub(super) fn signed_genesis() -> IrysBlockHeader {
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.test_sign();
+        genesis
+    }
+
+    pub(super) fn open_db(base: &Path) -> DatabaseProvider {
+        let dir = base.join("db");
+        DatabaseProvider::for_testing(&dir, &dir.join("cache")).expect("db")
+    }
+
+    pub(super) fn peer_item(
+        peer_id: IrysPeerId,
+        mining_address: IrysAddress,
+        api: SocketAddr,
+        last_seen: u64,
+    ) -> PeerListItem {
+        PeerListItem {
+            peer_id,
+            mining_address,
+            address: PeerAddress {
+                gossip: api,
+                api,
+                ..Default::default()
+            },
+            reputation_score: PeerScore::new(PeerScore::INITIAL),
+            is_online: true,
+            protocol_version: ProtocolVersion::V2,
+            last_seen,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn local_peer_item(mining_address: IrysAddress, port: u16) -> PeerListItem {
+        let api = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        peer_item(IrysPeerId::from(mining_address), mining_address, api, 0)
+    }
+
+    pub(super) fn peer_list_with(
+        peers: Vec<PeerListItem>,
+        service_senders: &ServiceSenders,
+        config: &Config,
+    ) -> PeerList {
+        PeerList::from_peers(
+            peers,
+            service_senders.peer_network.clone(),
+            config,
+            tokio::sync::broadcast::channel(8).0,
+        )
+        .expect("peer list")
+    }
+
+    pub(super) fn test_sm(
+        config: &Config,
+        id: usize,
+        partition_assignment: Option<PartitionAssignment>,
+        path: PathBuf,
+        chunks: u32,
+    ) -> Arc<StorageModule> {
+        Arc::new(
+            StorageModule::new(
+                &StorageModuleInfo {
+                    id,
+                    partition_assignment,
+                    submodules: vec![(partition_chunk_offset_ie!(0, chunks), path)],
+                },
+                config,
+            )
+            .expect("storage module"),
+        )
+    }
+
+    pub(super) fn block_tree_with(
+        consensus: &ConsensusConfig,
+        data: &[PartitionAssignment],
+        capacity: &[PartitionAssignment],
+    ) -> BlockTreeReadGuard {
+        let genesis = signed_genesis();
+        let mut tree = BlockTree::new(&genesis, consensus.clone());
+        if !data.is_empty() || !capacity.is_empty() {
+            let mut snapshot = EpochSnapshot::default();
+            for pa in data {
+                snapshot
+                    .partition_assignments
+                    .data_partitions
+                    .insert(pa.partition_hash, *pa);
+            }
+            for pa in capacity {
+                snapshot
+                    .partition_assignments
+                    .capacity_partitions
+                    .insert(pa.partition_hash, *pa);
+            }
+            tree.blocks
+                .get_mut(&genesis.block_hash)
+                .expect("genesis entry")
+                .epoch_snapshot = Arc::new(snapshot);
+        }
+        BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
+    }
+
+    pub(super) fn mock_factory() -> ChunkFetcherFactory {
+        Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize)))
+    }
+
+    pub(super) fn open_sync_service(
+        base: &Path,
+        config: Config,
+        sms: Vec<Arc<StorageModule>>,
+        block_tree: BlockTreeReadGuard,
+        peer_list: PeerList,
+        service_senders: ServiceSenders,
+        factory: ChunkFetcherFactory,
+    ) -> DataSyncServiceInner {
+        DataSyncServiceInner::new(
+            block_tree,
+            Arc::new(RwLock::new(sms)),
+            peer_list,
+            open_db(base),
+            factory,
+            service_senders,
+            config,
+            tokio::runtime::Handle::current(),
+            ChainSyncState::new(false, false),
+        )
+    }
+
+    /// Packed at `u32::MAX` iterations. The canonical snapshot assigns 3.
+    pub(super) fn packed_chunk_at_max_iterations() -> PackedChunk {
+        PackedChunk {
+            partition_hash: H256::repeat_byte(0x44),
+            packing_address: IrysAddress::repeat_byte(0xA1),
+            bytes: Base64(vec![1_u8; 32]),
+            data_size: 32,
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix {
+                iterations: u32::MAX,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod peer_event_channel_tests {
+    use super::test_support::{block_tree_with, mock_factory, open_sync_service};
+    use super::{DataSyncService, PeerEventChannelFault, peer_event_channel_fault};
+    use crate::services::ServiceSenders;
+    use irys_domain::PeerList;
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{Config, NodeConfig};
-    use std::sync::{Arc, RwLock};
     use std::time::{Duration, Instant};
 
     #[tokio::test]
@@ -2668,26 +2827,16 @@ mod peer_event_channel_tests {
         let mut node_config = NodeConfig::testing();
         node_config.base_directory = tmp.path().to_path_buf();
         let config = Config::new_with_random_peer_id(node_config);
-        let env = DatabaseProvider::for_testing(
-            &(tmp.path().join("db")),
-            &(tmp.path().join("db")).join("cache"),
-        )
-        .expect("db");
         let (service_senders, _receivers) = ServiceSenders::new();
-        let genesis = irys_testing_utils::new_mock_signed_header();
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        let inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            Arc::new(RwLock::new(Vec::new())),
-            PeerList::test_mock().expect("peer list"),
-            env,
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize))),
-            service_senders,
+        let block_tree = block_tree_with(&config.consensus, &[], &[]);
+        let inner = open_sync_service(
+            tmp.path(),
             config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
+            Vec::new(),
+            block_tree,
+            PeerList::test_mock().expect("peer list"),
+            service_senders,
+            mock_factory(),
         );
         let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
@@ -2873,19 +3022,6 @@ mod ingress_handoff_tests {
         }
     }
 
-    /// Packed at `u32::MAX` iterations. The canonical snapshot assigns 3.
-    fn packed_chunk_at_max_iterations() -> PackedChunk {
-        PackedChunk {
-            partition_hash: H256::repeat_byte(0x44),
-            packing_address: IrysAddress::repeat_byte(0xA1),
-            bytes: Base64(vec![1_u8; 32]),
-            data_size: 32,
-            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix {
-                iterations: u32::MAX,
-            })
-        }
-    }
-
     /// A delivery that panics still yields a local error, which sends the
     /// offset back to pending instead of leaving it requested for good.
     #[tokio::test]
@@ -2967,11 +3103,31 @@ mod ingress_handoff_tests {
     }
 
     /// A packed body whose iterations the snapshot did not assign is an invalid
-    /// body. The check names both packings and returns before unpack: an unpack
-    /// at `u32::MAX` would not finish inside [`DELIVERY_TIMEOUT`].
+    /// body, even when the route also has a placement mismatch. The check names
+    /// both packings and returns before unpack: an unpack at `u32::MAX` would
+    /// not finish inside [`DELIVERY_TIMEOUT`].
+    #[rstest::rstest]
+    #[case::no_placement(
+        no_placement(),
+        &[
+            "chunk packing Sha256Matrix { iterations: 4294967295 }",
+            "assignment packing Sha256Matrix { iterations: 3 }",
+        ]
+    )]
+    #[case::before_placement_mismatch(
+        DeliveryRoute::Direct {
+            data_root: DataRoot(H256::repeat_byte(0x99)),
+            tx_offset: TxChunkOffset::from(1),
+            data_size: 64,
+        },
+        &["assignment packing"]
+    )]
     #[tokio::test]
-    async fn peer_chunk_with_wrong_packing_is_rejected_before_unpack() {
-        let packed = packed_chunk_at_max_iterations();
+    async fn peer_chunk_with_wrong_packing_is_rejected_before_unpack(
+        #[case] route: DeliveryRoute,
+        #[case] expected_substrings: &[&str],
+    ) {
+        let packed = super::test_support::packed_chunk_at_max_iterations();
         // No unpack permit. A missed packing check waits instead of hashing u32::MAX.
         let pipe = pipeline_for(
             0,
@@ -2980,18 +3136,19 @@ mod ingress_handoff_tests {
         );
         let result = tokio::time::timeout(
             super::DELIVERY_TIMEOUT,
-            unpack_off_loop(ChunkFormat::Packed(packed), no_placement(), &pipe),
+            unpack_off_loop(ChunkFormat::Packed(packed), route, &pipe),
         )
         .await
         .expect("the packing check rejects the chunk inside the delivery timeout");
         let Err(DeliveryError::InvalidBody(message)) = result else {
             panic!("expected InvalidBody from the packing check, got {result:?}");
         };
-        assert!(
-            message.contains("chunk packing Sha256Matrix { iterations: 4294967295 }")
-                && message.contains("assignment packing Sha256Matrix { iterations: 3 }"),
-            "packing check must name the mismatch, got {message}"
-        );
+        for needle in expected_substrings {
+            assert!(
+                message.contains(needle),
+                "packing check must mention '{needle}', got {message}"
+            );
+        }
     }
 
     /// A body longer than a chunk is the peer's fault. Packed would index past
@@ -3075,36 +3232,6 @@ mod ingress_handoff_tests {
         assert!(message.contains("before unpack"), "{message}");
     }
 
-    /// Wrong packing and a placement mismatch together. Packing is checked
-    /// first, so the body is invalid peer data and not a placement mismatch.
-    #[tokio::test]
-    async fn packing_is_checked_before_the_placement() {
-        let packed = packed_chunk_at_max_iterations();
-        let pipe = pipeline_for(
-            0,
-            32,
-            block_tree_with_assignment(packed.partition_hash, packed.packing_address, 3),
-        );
-        let route = DeliveryRoute::Direct {
-            data_root: DataRoot(H256::repeat_byte(0x99)),
-            tx_offset: TxChunkOffset::from(1),
-            data_size: 64,
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            unpack_off_loop(ChunkFormat::Packed(packed), route, &pipe),
-        )
-        .await
-        .expect("the packing check returns before the unpack permit");
-        let Err(DeliveryError::InvalidBody(message)) = result else {
-            panic!("expected the packing check, got {result:?}");
-        };
-        assert!(
-            message.contains("assignment packing"),
-            "packing check must run before the placement check, got {message}"
-        );
-    }
-
     #[tokio::test]
     async fn closed_ingress_channel_fails_the_handoff() {
         let (senders, receivers) = ServiceSenders::new();
@@ -3135,15 +3262,13 @@ mod ingress_handoff_tests {
 #[cfg(test)]
 mod storage_module_lookup_tests {
     use super::storage_module_by_id;
-    use irys_domain::{StorageModule, StorageModuleInfo};
+    use super::test_support::test_sm;
+    use irys_domain::StorageModule;
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::{
-        Config, DataLedger, H256, IrysAddress, PartitionChunkOffset,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
-    };
+    use irys_types::{Config, DataLedger, H256, IrysAddress, partition::PartitionAssignment};
     use std::sync::Arc;
 
-    fn test_sm(id: usize, ledger: Option<u32>, base: &std::path::Path) -> Arc<StorageModule> {
+    fn make_sm(id: usize, ledger: Option<u32>, base: &std::path::Path) -> Arc<StorageModule> {
         let node_config = super::sync_test_node_config(&base.join(format!("sm-{id}")), 4);
         let config = Config::new_with_random_peer_id(node_config);
         let pa = ledger.map(|ledger_id| PartitionAssignment {
@@ -3153,12 +3278,7 @@ mod storage_module_lookup_tests {
             partition_hash: H256::random(),
             packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         });
-        let info = StorageModuleInfo {
-            id,
-            partition_assignment: pa,
-            submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
-        };
-        Arc::new(StorageModule::new(&info, &config).expect("storage module"))
+        test_sm(&config, id, pa, "chunks".into(), 4)
     }
 
     /// Regression: module vec is ledger-order, not id-order. Lookup must use
@@ -3170,10 +3290,10 @@ mod storage_module_lookup_tests {
         // Mimic the drive verdict placement order (ledger priority):
         // Publish(id=0), Submit(id=1), OneYear(id=7), ThirtyDay(id=6).
         let modules = vec![
-            test_sm(0, Some(DataLedger::Publish.into()), tmp.path()),
-            test_sm(1, Some(DataLedger::Submit.into()), tmp.path()),
-            test_sm(7, Some(DataLedger::OneYear.into()), tmp.path()),
-            test_sm(6, Some(DataLedger::ThirtyDay.into()), tmp.path()),
+            make_sm(0, Some(DataLedger::Publish.into()), tmp.path()),
+            make_sm(1, Some(DataLedger::Submit.into()), tmp.path()),
+            make_sm(7, Some(DataLedger::OneYear.into()), tmp.path()),
+            make_sm(6, Some(DataLedger::ThirtyDay.into()), tmp.path()),
         ];
 
         assert_eq!(storage_module_by_id(&modules, 0).unwrap().id, 0);
@@ -3196,27 +3316,19 @@ mod storage_module_lookup_tests {
 
 #[cfg(test)]
 mod ingress_proof_peer_tests {
-    use super::DataSyncServiceInner;
-    use crate::chunk_fetcher::MockChunkFetcher;
-    use crate::services::ServiceSenders;
-    use irys_database::DatabaseProvider;
-    use irys_database::db::DatabaseProviderCacheExt as _;
-    use irys_database::{
-        DatabaseProviderTestExt as _, cache_data_root, store_external_ingress_proof_checked,
+    use super::test_support::{
+        block_tree_with, local_peer_item, mock_factory, open_sync_service, peer_list_with, test_sm,
     };
-    use irys_domain::{BlockTree, PeerList, StorageModule, StorageModuleInfo};
+    use crate::services::ServiceSenders;
+    use irys_database::db::DatabaseProviderCacheExt as _;
+    use irys_database::{cache_data_root, store_external_ingress_proof_checked};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{
-        Config, DataLedger, DataTransactionLedger, H256, IrysAddress, IrysBlockHeader, IrysPeerId,
-        LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset, PeerAddress, PeerListItem,
-        PeerScore, ProtocolVersion, ingress::IngressProof, irys::IrysSigner,
-        ledger_chunk_offset_ii, partition::PartitionAssignment, partition_chunk_offset_ie,
+        Config, DataLedger, DataTransactionLedger, H256, IrysAddress, LedgerChunkOffset,
+        LedgerChunkRange, PartitionChunkOffset, ingress::IngressProof, irys::IrysSigner,
+        ledger_chunk_offset_ii, partition::PartitionAssignment,
     };
     use nodit::interval::ii;
-    use std::{
-        net::{IpAddr, Ipv4Addr, SocketAddr},
-        sync::{Arc, RwLock},
-    };
 
     /// Residual Entropy hole with an online ingress-proof signer must expand
     /// `get_best_available_peers` beyond assignees-only — otherwise empty×empty
@@ -3238,17 +3350,7 @@ mod ingress_proof_peer_tests {
             partition_hash: H256::random(),
             packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 0,
-                    partition_assignment: Some(pa),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 20), "hdd0".into())],
-                },
-                &config,
-            )
-            .expect("sm"),
-        );
+        let sm = test_sm(&config, 0, Some(pa), "hdd0".into(), 20);
         sm.pack_with_zeros();
 
         let data_size = (chunk_size * 2) as usize;
@@ -3280,108 +3382,57 @@ mod ingress_proof_peer_tests {
         ));
         sm.force_sync_pending_chunks().expect("persist chunk 1");
 
-        // Main DB: CDR + ingress proof from prover (non-assignee).
-        let db = DatabaseProvider::for_testing(
-            &tmp.path().join("irys_db"),
-            &tmp.path().join("irys_db").join("cache"),
-        )
-        .unwrap();
-        db.update_cache_eyre(|wtx| {
-            cache_data_root(wtx, &tx.header, None, &config.data_tree_geometry())?;
-            let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
-                signature: Default::default(),
-                tx_id: tx.header.id,
-                data_root: tx.header.data_root,
-                data_size: tx.header.data_size,
-                chunk_start: 1,
-                chunk_end: 2,
-                ingress_root: irys_types::IngressRoot(H256::random()),
-                chain_id: config.consensus.chain_id,
-                anchor: H256::zero(),
-            });
-            store_external_ingress_proof_checked(
-                wtx,
-                &proof,
-                prover,
-                &config.data_tree_geometry(),
-                Some(u64::MAX),
-                0,
-                0,
-                |_| Ok(Some(0)),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
         // Peer list: assignee + online prover (no Submit assignment for prover).
         // Distinct gossip sockets — two processes cannot share a listen address.
         let (service_senders, _rx) = ServiceSenders::new();
-        let assignee_api = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9998);
-        let prover_api = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999);
-        let peers = vec![
-            PeerListItem {
-                peer_id: IrysPeerId::from(assignee),
-                mining_address: assignee,
-                address: PeerAddress {
-                    gossip: assignee_api,
-                    api: assignee_api,
-                    ..Default::default()
-                },
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                last_seen: 0,
-                is_online: true,
-                protocol_version: ProtocolVersion::default(),
-                ..Default::default()
-            },
-            PeerListItem {
-                peer_id: IrysPeerId::from(prover),
-                mining_address: prover,
-                address: PeerAddress {
-                    gossip: prover_api,
-                    api: prover_api,
-                    ..Default::default()
-                },
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                last_seen: 0,
-                is_online: true,
-                protocol_version: ProtocolVersion::default(),
-                ..Default::default()
-            },
-        ];
-        let peer_list = PeerList::from_peers(
-            peers,
-            service_senders.peer_network.clone(),
+        let peer_list = peer_list_with(
+            vec![
+                local_peer_item(assignee, 9998),
+                local_peer_item(prover, 9999),
+            ],
+            &service_senders,
             &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        {
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-            genesis.test_sign();
-        }
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-
-        let storage_modules = Arc::new(RwLock::new(vec![sm.clone()]));
-        let factory: crate::chunk_fetcher::ChunkFetcherFactory =
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize)));
-
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            storage_modules,
-            peer_list,
-            db,
-            factory,
-            service_senders,
-            config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
         );
+        let block_tree_guard = block_tree_with(&config.consensus, &[], &[]);
+        let mut inner = open_sync_service(
+            tmp.path(),
+            config,
+            vec![sm.clone()],
+            block_tree_guard,
+            peer_list,
+            service_senders,
+            mock_factory(),
+        );
+
+        // Main DB: CDR + ingress proof from prover (non-assignee).
+        inner
+            .db
+            .update_cache_eyre(|wtx| {
+                cache_data_root(wtx, &tx.header, None, &inner.config.data_tree_geometry())?;
+                let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
+                    signature: Default::default(),
+                    tx_id: tx.header.id,
+                    data_root: tx.header.data_root,
+                    data_size: tx.header.data_size,
+                    chunk_start: 1,
+                    chunk_end: 2,
+                    ingress_root: irys_types::IngressRoot(H256::random()),
+                    chain_id: inner.config.consensus.chain_id,
+                    anchor: H256::zero(),
+                });
+                store_external_ingress_proof_checked(
+                    wtx,
+                    &proof,
+                    prover,
+                    &inner.config.data_tree_geometry(),
+                    Some(u64::MAX),
+                    0,
+                    0,
+                    |_| Ok(Some(0)),
+                )?;
+                Ok(())
+            })
+            .unwrap();
 
         // Manually ensure assignee bandwidth manager with matching PA (epoch snapshot
         // is empty in this unit fixture; production path fills this from epoch).
@@ -3460,28 +3511,19 @@ mod ingress_proof_peer_tests {
 
 #[cfg(test)]
 mod write_outcome_tests {
+    use super::test_support::test_sm;
     use super::{DataSyncWriteOutcome, attempt_data_sync_write};
-    use irys_domain::{StorageModule, StorageModuleInfo, WriteDataChunkError};
+    use irys_domain::WriteDataChunkError;
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataRoot;
     use irys_types::{
         Config, DataLedger, DataTransactionLedger, H256, IrysAddress, LedgerChunkOffset,
         LedgerChunkRange, PartitionChunkOffset, StorageSyncConfig, TxChunkOffset, UnpackedChunk,
         irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
-        partition_chunk_offset_ie,
     };
     use nodit::interval::ii;
-    use std::sync::Arc;
 
-    /// Unindexed data_commitment must classify as MissingDataRootIndex (not Other/requeue thrash).
-    #[tokio::test]
-    async fn unindexed_data_root_classifies_as_missing_index() {
-        let tmp = TempDirBuilder::new().with_tracing().build();
-        let num_chunks = 4_u64;
-        let chunk_size = 32_u64;
-        let node_config = super::sync_test_node_config(tmp.path(), num_chunks);
-        let config = Config::new_with_random_peer_id(node_config);
-
+    fn publish_sm(config: &Config, num_chunks: u64) -> std::sync::Arc<irys_domain::StorageModule> {
         let pa = PartitionAssignment {
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(0),
@@ -3489,17 +3531,21 @@ mod write_outcome_tests {
             partition_hash: H256::random(),
             packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
-        let info = StorageModuleInfo {
-            id: 0,
-            partition_assignment: Some(pa),
-            submodules: vec![(
-                partition_chunk_offset_ie!(0, num_chunks as u32),
-                "chunks".into(),
-            )],
-        };
-        let sm = Arc::new(StorageModule::new(&info, &config).expect("storage module"));
-        // Packed entropy, but deliberately no index_transaction_data — peer-4 hole case.
+        let sm = test_sm(config, 0, Some(pa), "chunks".into(), num_chunks as u32);
         sm.pack_with_zeros();
+        sm
+    }
+
+    /// Unindexed data_commitment must classify as MissingDataRootIndex (not Other/requeue thrash).
+    #[tokio::test]
+    async fn unindexed_data_root_classifies_as_missing_index() {
+        let tmp = TempDirBuilder::new().with_tracing().build();
+        let num_chunks = 4_u64;
+        let chunk_size = 32_u64;
+        let config =
+            Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), num_chunks));
+        // Packed entropy, but deliberately no index_transaction_data — peer-4 hole case.
+        let sm = publish_sm(&config, num_chunks);
 
         let chunk = UnpackedChunk {
             data_root: DataRoot(H256::random()),
@@ -3535,22 +3581,7 @@ mod write_outcome_tests {
             ..StorageSyncConfig::default()
         };
         let config = Config::new_with_random_peer_id(node_config);
-        let info = StorageModuleInfo {
-            id: 0,
-            partition_assignment: Some(PartitionAssignment {
-                ledger_id: Some(DataLedger::Publish.into()),
-                slot_index: Some(0),
-                miner_address: IrysAddress::from([7_u8; 20]),
-                partition_hash: H256::random(),
-                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
-            }),
-            submodules: vec![(
-                partition_chunk_offset_ie!(0, num_chunks as u32),
-                "chunks".into(),
-            )],
-        };
-        let sm = Arc::new(StorageModule::new(&info, &config).expect("storage module"));
-        sm.pack_with_zeros();
+        let sm = publish_sm(&config, num_chunks);
 
         let offset = PartitionChunkOffset::from(0_u32);
         let signer = IrysSigner::random_signer(&config.consensus);
@@ -3590,19 +3621,16 @@ mod write_outcome_tests {
 
 #[cfg(test)]
 mod body_migration_holes_routing_tests {
+    use super::DataSyncServiceMessage;
     use super::chunk_orchestrator::ChunkRequestState;
-    use super::{DataSyncServiceInner, DataSyncServiceMessage};
-    use crate::chunk_fetcher::MockChunkFetcher;
+    use super::test_support::{
+        block_tree_with, mock_factory, open_sync_service, peer_list_with, test_sm,
+    };
     use crate::services::ServiceSenders;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{BlockTree, PeerList, StorageModule, StorageModuleInfo};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{
-        Config, DataLedger, H256, IrysAddress, IrysBlockHeader, PartitionChunkOffset,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
+        Config, DataLedger, H256, IrysAddress, PartitionChunkOffset, partition::PartitionAssignment,
     };
-    use std::sync::{Arc, RwLock};
 
     /// The service message reaches the orchestrator for that storage-module id.
     /// An unknown id is ignored.
@@ -3610,60 +3638,27 @@ mod body_migration_holes_routing_tests {
     async fn body_migration_holes_message_queues_on_that_storage_module() {
         let tmp = TempDirBuilder::new().with_tracing().build();
         let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 3,
-                    partition_assignment: Some(PartitionAssignment {
-                        ledger_id: Some(DataLedger::Publish.into()),
-                        slot_index: Some(0),
-                        miner_address: IrysAddress::from([1_u8; 20]),
-                        partition_hash: H256::random(),
-                        packing: irys_types::partition_packing::PartitionPacking::legacy(
-                            &config.consensus,
-                        ),
-                    }),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
+        let pa = PartitionAssignment {
+            ledger_id: Some(DataLedger::Publish.into()),
+            slot_index: Some(0),
+            miner_address: IrysAddress::from([1_u8; 20]),
+            partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+        };
+        let sm = test_sm(&config, 3, Some(pa), "chunks".into(), 4);
         sm.pack_with_zeros();
 
-        let db = DatabaseProvider::for_testing(
-            &(tmp.path().join("db")),
-            &(tmp.path().join("db")).join("cache"),
-        )
-        .expect("db");
         let (service_senders, _receivers) = ServiceSenders::new();
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        {
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-            genesis.test_sign();
-        }
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        let peer_list = PeerList::from_peers(
-            Vec::new(),
-            service_senders.peer_network.clone(),
-            &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let factory: crate::chunk_fetcher::ChunkFetcherFactory =
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize)));
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            Arc::new(RwLock::new(vec![sm.clone()])),
-            peer_list,
-            db,
-            factory,
-            service_senders,
+        let block_tree = block_tree_with(&config.consensus, &[], &[]);
+        let peer_list = peer_list_with(Vec::new(), &service_senders, &config);
+        let mut inner = open_sync_service(
+            tmp.path(),
             config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
+            vec![sm.clone()],
+            block_tree,
+            peer_list,
+            service_senders,
+            mock_factory(),
         );
 
         let orchestrator = inner
@@ -3706,27 +3701,22 @@ mod peer_chunk_validation_tests {
     use super::chunk_orchestrator::{ChunkRequest, ChunkRequestState};
     use super::peer_bandwidth_manager::PeerBandwidthManager;
     use super::{DataSyncServiceInner, DataSyncServiceMessage, DeliveryError};
-    use crate::chunk_fetcher::MockChunkFetcher;
     use crate::chunk_ingress_service::{
         AdvisoryChunkIngressError, ChunkIngressError, ChunkIngressMessage, ChunkIngressSource,
     };
     use crate::services::ServiceSenders;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
+    use irys_domain::{ChunkType, StorageModule};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataRoot;
     use irys_types::{
-        Base64, ChunkFormat, Config, DataLedger, H256, IrysAddress, IrysBlockHeader,
-        LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset, PeerListItem, Traced,
-        TxChunkOffset, UnpackedChunk, irys::IrysSigner, ledger_chunk_offset_ii,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
+        Base64, ChunkFormat, Config, DataLedger, H256, IrysAddress, LedgerChunkOffset,
+        LedgerChunkRange, PartitionChunkOffset, PeerListItem, Traced, TxChunkOffset, UnpackedChunk,
+        irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
         partition_packing::PartitionPacking,
     };
     use nodit::interval::ii;
     use std::{
-        net::SocketAddr,
-        sync::{Arc, RwLock},
+        sync::Arc,
         time::{Duration, Instant},
     };
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -4058,60 +4048,24 @@ mod peer_chunk_validation_tests {
         ledger: DataLedger,
         index: bool,
         bytes: Vec<u8>,
-    ) -> (RouteHarness, impl Sized) {
+    ) -> (RouteHarness, irys_testing_utils::tempfile::TempDir) {
+        use super::test_support::{
+            block_tree_with, mock_factory, open_sync_service, peer_list_with, test_sm,
+        };
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let tmp = TempDirBuilder::new().with_tracing().build();
         let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 0,
-                    partition_assignment: Some(PartitionAssignment {
-                        ledger_id: Some(ledger.into()),
-                        slot_index: Some(0),
-                        miner_address: IrysAddress::from([1_u8; 20]),
-                        partition_hash: H256::random(),
-                        packing: irys_types::partition_packing::PartitionPacking::legacy(
-                            &config.consensus,
-                        ),
-                    }),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
+        let pa = PartitionAssignment {
+            ledger_id: Some(ledger.into()),
+            slot_index: Some(0),
+            miner_address: IrysAddress::from([1_u8; 20]),
+            partition_hash: H256::random(),
+            packing: PartitionPacking::legacy(&config.consensus),
+        };
+        let sm = test_sm(&config, 0, Some(pa), "chunks".into(), 4);
         sm.pack_with_zeros();
-        let signer = IrysSigner::random_signer(&config.consensus);
-        let tx = signer.create_transaction(bytes, H256::zero()).expect("tx");
-        let tx = signer.sign_transaction(tx).expect("sign");
-        let chunk = tx.data_chunks().expect("chunk").remove(0);
-        if index {
-            // The path leaf must name this module's ledger, not the header default.
-            let mut header = tx.header;
-            header.ledger_id = u32::from(ledger);
-            let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-                header.ledger_id,
-                std::slice::from_ref(&header),
-                config.consensus.chunk_size,
-            )
-            .unwrap();
-            sm.index_transaction_data(
-                &header,
-                &proofs[0].proof,
-                LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
-                0,
-                ledger,
-            )
-            .expect("index tx");
-        }
 
-        let env = DatabaseProvider::for_testing(
-            &(tmp.path().join("db")),
-            &(tmp.path().join("db")).join("cache"),
-        )
-        .expect("db");
         let (service_senders, receivers) = ServiceSenders::new();
         let mut ingress_rx = receivers.chunk_ingress;
         let ingested = Arc::new(AtomicUsize::new(0));
@@ -4136,42 +4090,39 @@ mod peer_chunk_validation_tests {
                 }
             }
         });
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        {
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-            genesis.test_sign();
-        }
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let peer_list = PeerList::from_peers(
-            Vec::new(),
-            service_senders.peer_network.clone(),
-            &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let factory: crate::chunk_fetcher::ChunkFetcherFactory =
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize)));
+        let block_tree = block_tree_with(&config.consensus, &[], &[]);
+        let peer_list = peer_list_with(Vec::new(), &service_senders, &config);
         let harness_config = config.clone();
-        let inner = DataSyncServiceInner::new(
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree))),
-            Arc::new(RwLock::new(vec![sm.clone()])),
-            peer_list,
-            env,
-            factory,
-            service_senders,
+        let inner = open_sync_service(
+            tmp.path(),
             config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
+            vec![sm.clone()],
+            block_tree,
+            peer_list,
+            service_senders,
+            mock_factory(),
         );
-        let harness = RouteHarness {
+        let mut harness = RouteHarness {
             inner,
             sm,
             data_sync_rx: receivers.data_sync,
             ingested,
             reject_ingress,
-            chunk,
+            chunk: UnpackedChunk::default(),
             config: harness_config,
             ledger,
+        };
+        harness.chunk = if index {
+            index_at(&harness, 0, bytes)
+        } else {
+            let signer = IrysSigner::random_signer(&harness.config.consensus);
+            let tx = signer.create_transaction(bytes, H256::zero()).expect("tx");
+            signer
+                .sign_transaction(tx)
+                .expect("sign")
+                .data_chunks()
+                .expect("chunk")
+                .remove(0)
         };
         (harness, tmp)
     }
@@ -4463,36 +4414,16 @@ mod peer_chunk_validation_tests {
             "the response arrives after the placement moved"
         );
 
-        h.inner
-            .on_chunk_completed(
-                h.sm.id,
-                offset,
-                peer,
-                ChunkFormat::Unpacked(h.chunk.clone()),
-            )
-            .expect("completion");
-
-        let (msg, _span) = h.data_sync_rx.recv().await.expect("result").into_parts();
-        let DataSyncServiceMessage::ChunkIngressed {
-            storage_module_id,
-            chunk_offset,
-            peer_address,
-            requested_at,
-            result,
-        } = msg
-        else {
-            panic!("expected ChunkIngressed");
-        };
-        let error = h
-            .inner
-            .on_chunk_ingressed(
-                storage_module_id,
-                chunk_offset,
-                peer_address,
-                requested_at,
-                result,
-            )
-            .expect_err("the body is not stored");
+        let error = deliver(
+            &mut h.inner,
+            &mut h.data_sync_rx,
+            h.sm.id,
+            offset,
+            peer,
+            ChunkFormat::Unpacked(h.chunk.clone()),
+        )
+        .await
+        .expect_err("the body is not stored");
         assert!(error.to_string().contains("placement"), "{error}");
         let request = &h.inner.chunk_orchestrators[&h.sm.id].chunk_requests[&offset];
         assert!(
@@ -4624,46 +4555,12 @@ mod peer_chunk_validation_tests {
 
     /// Canonical snapshot assigns iterations 3. `syncing` is the node's flag.
     fn packing_miss_harness(syncing: bool) -> PackingMissHarness {
-        let tmp = TempDirBuilder::new().with_tracing().build();
-        let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 0,
-                    partition_assignment: Some(PartitionAssignment {
-                        ledger_id: Some(DataLedger::Publish.into()),
-                        slot_index: Some(0),
-                        miner_address: IrysAddress::from([1_u8; 20]),
-                        partition_hash: H256::random(),
-                        packing: PartitionPacking::legacy(&config.consensus),
-                    }),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
-        sm.pack_with_zeros();
-
-        let db = DatabaseProvider::for_testing(
-            &(tmp.path().join("db")),
-            &(tmp.path().join("db")).join("cache"),
-        )
-        .expect("db");
-        let (service_senders, receivers) = ServiceSenders::new();
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        {
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-            genesis.test_sign();
-        }
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+        let (mut h, tmp) = route_harness_with(DataLedger::Publish, false, vec![3_u8; 32]);
         let partition_hash = H256::repeat_byte(0x44);
         let miner = IrysAddress::repeat_byte(0xA1);
         {
-            let tip = block_tree_guard.read().tip;
-            let mut tree = block_tree_guard.write();
+            let tip = h.inner.block_tree.read().tip;
+            let mut tree = h.inner.block_tree.write();
             let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
             let mut snapshot = irys_domain::EpochSnapshot::default();
             snapshot.partition_assignments.capacity_partitions.insert(
@@ -4678,50 +4575,22 @@ mod peer_chunk_validation_tests {
             );
             entry.epoch_snapshot = Arc::new(snapshot);
         }
-        let peer_list = PeerList::from_peers(
-            Vec::new(),
-            service_senders.peer_network.clone(),
-            &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            Arc::new(RwLock::new(vec![sm.clone()])),
-            peer_list,
-            db,
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize))),
-            service_senders,
-            config.clone(),
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
-        );
-        inner.delivery.chain_sync_state.set_is_syncing(syncing);
+        h.inner.delivery.chain_sync_state.set_is_syncing(syncing);
         // An unpack at `u32::MAX` cannot finish inside this bound.
-        inner.delivery.timeout = Duration::from_secs(2);
+        h.inner.delivery.timeout = Duration::from_secs(2);
 
         let peer = IrysAddress::from([9_u8; 20]);
-        let api = SocketAddr::from(([127, 0, 0, 1], 9));
-        let item = irys_types::PeerListItem {
-            mining_address: peer,
-            address: irys_types::PeerAddress {
-                api,
-                gossip: api,
-                ..Default::default()
-            },
-            is_online: true,
-            ..Default::default()
-        };
-        inner
+        let item = super::test_support::local_peer_item(peer, 9);
+        h.inner
             .active_peer_bandwidth_managers
             .write()
             .unwrap()
-            .insert(peer, PeerBandwidthManager::new(&peer, &item, &config));
+            .insert(peer, PeerBandwidthManager::new(&peer, &item, &h.config));
 
         PackingMissHarness {
-            inner,
-            data_sync_rx: receivers.data_sync,
-            sm,
+            inner: h.inner,
+            data_sync_rx: h.data_sync_rx,
+            sm: h.sm,
             offset: PartitionChunkOffset::from(0_u32),
             peer,
             _tmp: tmp,
@@ -4736,20 +4605,6 @@ mod peer_chunk_validation_tests {
             manager.total_failures(),
             manager.health_score(),
         )
-    }
-
-    /// Packed under iterations the canonical snapshot did not assign.
-    /// Unpacking it would not finish inside the harness timeout.
-    fn mismatched_packed_chunk() -> irys_types::PackedChunk {
-        irys_types::PackedChunk {
-            partition_hash: H256::repeat_byte(0x44),
-            packing_address: IrysAddress::repeat_byte(0xA1),
-            bytes: Base64(vec![1_u8; 32]),
-            data_size: 32,
-            ..irys_types::PackedChunk::for_test(PartitionPacking::Sha256Matrix {
-                iterations: u32::MAX,
-            })
-        }
     }
 
     struct DeliveryOutcome {
@@ -4845,8 +4700,11 @@ mod peer_chunk_validation_tests {
             .expect("requested offset")
             .excluded
             .insert(faulted_peer);
-        let outcome =
-            deliver_and_apply(&mut harness, ChunkFormat::Packed(mismatched_packed_chunk())).await;
+        let outcome = deliver_and_apply(
+            &mut harness,
+            ChunkFormat::Packed(super::test_support::packed_chunk_at_max_iterations()),
+        )
+        .await;
         assert!(
             outcome.unconfirmed_packing,
             "a syncing packing miss is not a peer body error: {}",
@@ -4883,27 +4741,52 @@ mod peer_chunk_validation_tests {
         assert_still_entropy(&harness);
     }
 
-    /// The same miss while caught up is a peer fault.
+    /// A packing miss while caught up or a data-path failure while syncing is a
+    /// peer fault.
+    #[rstest::rstest]
+    #[case::packing_miss_caught_up(false, true)]
+    #[case::data_path_failure_syncing(true, false)]
     #[tokio::test]
-    async fn packing_miss_while_not_syncing_is_a_peer_fault() {
-        let mut harness = packing_miss_harness(false);
+    async fn invalid_peer_chunk_is_a_peer_fault(
+        #[case] syncing: bool,
+        #[case] packed_mismatch: bool,
+    ) {
+        let mut harness = packing_miss_harness(syncing);
         let health_before = peer_health(&harness.inner, harness.peer);
+        let chunk = if packed_mismatch {
+            ChunkFormat::Packed(super::test_support::packed_chunk_at_max_iterations())
+        } else {
+            ChunkFormat::Unpacked(UnpackedChunk {
+                bytes: Base64(vec![1_u8; 4]),
+                data_size: 32,
+                ..UnpackedChunk::default()
+            })
+        };
         mark_requested(
             &mut harness.inner,
             harness.sm.id,
             harness.offset,
             harness.peer,
         );
-        let outcome =
-            deliver_and_apply(&mut harness, ChunkFormat::Packed(mismatched_packed_chunk())).await;
+        let outcome = deliver_and_apply(&mut harness, chunk).await;
         assert!(!outcome.unconfirmed_packing, "{}", outcome.message);
         assert!(outcome.peer_fault, "{}", outcome.message);
-        assert!(
-            outcome.message.contains("iterations: 4294967295")
-                && outcome.message.contains("iterations: 3"),
-            "{}",
-            outcome.message
-        );
+        if packed_mismatch {
+            assert!(
+                outcome.message.contains("iterations: 4294967295")
+                    && outcome.message.contains("iterations: 3"),
+                "{}",
+                outcome.message
+            );
+        } else {
+            assert!(
+                outcome.message.contains("data path")
+                    || outcome.message.contains("length")
+                    || outcome.message.contains("hash"),
+                "{}",
+                outcome.message
+            );
+        }
         let error = outcome.apply.expect_err("a peer fault is reported");
         assert!(error.to_string().contains("did not accept"), "{error}");
         let request =
@@ -4915,65 +4798,17 @@ mod peer_chunk_validation_tests {
         assert!(health_after.2 < health_before.2);
         assert_still_entropy(&harness);
     }
-
-    /// A data-path failure is a peer fault even while the node is syncing.
-    #[tokio::test]
-    async fn data_path_failure_while_syncing_is_a_peer_fault() {
-        let mut harness = packing_miss_harness(true);
-        let health_before = peer_health(&harness.inner, harness.peer);
-        let short = UnpackedChunk {
-            bytes: Base64(vec![1_u8; 4]),
-            data_size: 32,
-            ..UnpackedChunk::default()
-        };
-        mark_requested(
-            &mut harness.inner,
-            harness.sm.id,
-            harness.offset,
-            harness.peer,
-        );
-        let outcome = deliver_and_apply(&mut harness, ChunkFormat::Unpacked(short)).await;
-        assert!(!outcome.unconfirmed_packing, "{}", outcome.message);
-        assert!(outcome.peer_fault, "{}", outcome.message);
-        assert!(
-            outcome.message.contains("data path")
-                || outcome.message.contains("length")
-                || outcome.message.contains("hash"),
-            "{}",
-            outcome.message
-        );
-        let error = outcome
-            .apply
-            .expect_err("a data-path failure is a peer fault");
-        assert!(error.to_string().contains("did not accept"), "{error}");
-        let request =
-            &harness.inner.chunk_orchestrators[&harness.sm.id].chunk_requests[&harness.offset];
-        assert!(request.excluded.contains(&harness.peer));
-        let health_after = peer_health(&harness.inner, harness.peer);
-        assert_eq!(health_after.0, 1);
-        assert!(health_after.2 < health_before.2);
-        assert_still_entropy(&harness);
-    }
 }
 
 #[cfg(test)]
 mod entropy_peer_sync_tests {
-    use super::DataSyncServiceInner;
-    use crate::chunk_fetcher::MockChunkFetcher;
+    use super::test_support::{
+        block_tree_with, local_peer_item, mock_factory, open_sync_service, peer_list_with, test_sm,
+    };
     use crate::services::ServiceSenders;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
+    use irys_domain::ChunkType;
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::{
-        Config, DataLedger, H256, IrysAddress, IrysBlockHeader, IrysPeerId, PartitionChunkOffset,
-        PeerAddress, PeerListItem, PeerScore, ProtocolVersion, partition::PartitionAssignment,
-        partition_chunk_offset_ie,
-    };
-    use std::{
-        net::{IpAddr, Ipv4Addr, SocketAddr},
-        sync::{Arc, RwLock},
-    };
+    use irys_types::{Config, DataLedger, H256, IrysAddress, partition::PartitionAssignment};
 
     /// A module that was entirely non-entropy at the last peer sync has no
     /// bandwidth managers. The first entropy interval must attach the slot's
@@ -4990,81 +4825,29 @@ mod entropy_peer_sync_tests {
             partition_hash: H256::from([0x31; 32]),
             packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 2,
-                    partition_assignment: Some(pa),
-                    // Absolute, so clear_assignment rewrites the same packing_params.toml
-                    // that open read (a relative path resolves against the cwd).
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), tmp.path().join("chunks"))],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
+        // Absolute, so clear_assignment rewrites the same packing_params.toml
+        // that open read (a relative path resolves against the cwd).
+        let sm = test_sm(&config, 2, Some(pa), tmp.path().join("chunks"), 4);
         assert!(
             sm.get_intervals(ChunkType::Entropy).is_empty(),
             "the module starts with no entropy, so peer sync must skip it"
         );
 
-        let db = DatabaseProvider::for_testing(
-            &(tmp.path().join("db")),
-            &(tmp.path().join("db")).join("cache"),
-        )
-        .expect("db");
         let (service_senders, _receivers) = ServiceSenders::new();
-        let api = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19091);
-        let peers = vec![PeerListItem {
-            peer_id: IrysPeerId::from(assignee),
-            mining_address: assignee,
-            address: PeerAddress {
-                gossip: api,
-                api,
-                ..Default::default()
-            },
-            reputation_score: PeerScore::new(PeerScore::INITIAL),
-            is_online: true,
-            protocol_version: ProtocolVersion::default(),
-            ..Default::default()
-        }];
-        let peer_list = PeerList::from_peers(
-            peers,
-            service_senders.peer_network.clone(),
+        let peer_list = peer_list_with(
+            vec![local_peer_item(assignee, 19091)],
+            &service_senders,
             &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        {
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-            genesis.test_sign();
-        }
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        {
-            let tip = block_tree_guard.read().tip;
-            let mut tree = block_tree_guard.write();
-            let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
-            let mut snapshot = irys_domain::EpochSnapshot::default();
-            snapshot
-                .partition_assignments
-                .data_partitions
-                .insert(pa.partition_hash, pa);
-            entry.epoch_snapshot = Arc::new(snapshot);
-        }
-
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            Arc::new(RwLock::new(vec![sm.clone()])),
-            peer_list,
-            db,
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize))),
-            service_senders,
+        );
+        let block_tree = block_tree_with(&config.consensus, &[pa], &[]);
+        let mut inner = open_sync_service(
+            tmp.path(),
             config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
+            vec![sm.clone()],
+            block_tree,
+            peer_list,
+            service_senders,
+            mock_factory(),
         );
 
         assert!(
@@ -5118,16 +4901,16 @@ mod entropy_peer_sync_tests {
 #[cfg(test)]
 mod bandwidth_manager_reconcile_tests {
     use super::DataSyncServiceInner;
+    use super::test_support::{
+        block_tree_with, open_sync_service, peer_item, peer_list_with, test_sm,
+    };
     use crate::chunk_fetcher::{ChunkFetcherFactory, MockChunkFetcher};
     use crate::services::ServiceSenders;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
+    use irys_domain::{ChunkType, PeerList};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{
-        Config, DataLedger, H256, IrysAddress, IrysBlockHeader, IrysPeerId, LedgerChunkOffset,
-        PartitionChunkOffset, PeerAddress, PeerListItem, PeerScore, ProtocolVersion,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
+        Config, DataLedger, H256, IrysAddress, IrysPeerId, LedgerChunkOffset, PartitionChunkOffset,
+        partition::PartitionAssignment,
     };
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -5168,39 +4951,15 @@ mod bandwidth_manager_reconcile_tests {
                 packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             };
             let sm_id = 7_usize;
-            let sm = Arc::new(
-                StorageModule::new(
-                    &StorageModuleInfo {
-                        id: sm_id,
-                        partition_assignment: Some(pa),
-                        submodules: vec![(
-                            partition_chunk_offset_ie!(0, 4),
-                            tmp.path().join("chunks"),
-                        )],
-                    },
-                    &config,
-                )
-                .expect("storage module"),
-            );
+            let sm = test_sm(&config, sm_id, Some(pa), tmp.path().join("chunks"), 4);
             sm.pack_with_zeros();
             assert!(
                 !sm.get_intervals(ChunkType::Entropy).is_empty(),
                 "the module must have entropy before peer sync, or no manager is created"
             );
 
-            let db = DatabaseProvider::for_testing(
-                &(tmp.path().join("db")),
-                &(tmp.path().join("db")).join("cache"),
-            )
-            .expect("db");
             let (service_senders, _receivers) = ServiceSenders::new();
-            let peer_list = PeerList::from_peers(
-                Vec::new(),
-                service_senders.peer_network.clone(),
-                &config,
-                tokio::sync::broadcast::channel(8).0,
-            )
-            .expect("peer list");
+            let peer_list = peer_list_with(Vec::new(), &service_senders, &config);
             // The later insert owns the mining lookup.
             peer_list.add_or_update_peer(peer_item(peer_a, mining, api_a, 1), true);
             peer_list.add_or_update_peer(peer_item(peer_b, mining, api_b, 2), true);
@@ -5213,39 +4972,18 @@ mod bandwidth_manager_reconcile_tests {
                 "the later peer must own the lookup before the manager is created"
             );
 
-            let mut genesis = IrysBlockHeader::new_mock_header();
-            {
-                use irys_testing_utils::IrysBlockHeaderTestExt as _;
-                genesis.test_sign();
-            }
-            let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-            let block_tree_guard =
-                irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-            {
-                let tip = block_tree_guard.read().tip;
-                let mut tree = block_tree_guard.write();
-                let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
-                let mut snapshot = irys_domain::EpochSnapshot::default();
-                snapshot
-                    .partition_assignments
-                    .data_partitions
-                    .insert(pa.partition_hash, pa);
-                entry.epoch_snapshot = Arc::new(snapshot);
-            }
-
+            let block_tree = block_tree_with(&config.consensus, &[pa], &[]);
             let mock = Arc::new(MockChunkFetcher::new(u32::from(DataLedger::Submit) as usize));
             let request_log = Arc::clone(&mock.request_log);
             let chunk_fetcher_factory: ChunkFetcherFactory = Box::new(move |_| mock.clone());
-            let inner = DataSyncServiceInner::new(
-                block_tree_guard,
-                Arc::new(RwLock::new(vec![sm])),
-                peer_list.clone(),
-                db,
-                chunk_fetcher_factory,
-                service_senders,
+            let inner = open_sync_service(
+                tmp.path(),
                 config,
-                tokio::runtime::Handle::current(),
-                irys_domain::ChainSyncState::new(false, false),
+                vec![sm],
+                block_tree,
+                peer_list.clone(),
+                service_senders,
+                chunk_fetcher_factory,
             );
             {
                 let managers = inner.active_peer_bandwidth_managers.read().unwrap();
@@ -5318,28 +5056,6 @@ mod bandwidth_manager_reconcile_tests {
                 }
                 tokio::task::yield_now().await;
             }
-        }
-    }
-
-    fn peer_item(
-        peer_id: IrysPeerId,
-        mining: IrysAddress,
-        api: SocketAddr,
-        last_seen: u64,
-    ) -> PeerListItem {
-        PeerListItem {
-            peer_id,
-            mining_address: mining,
-            address: PeerAddress {
-                gossip: api,
-                api,
-                ..Default::default()
-            },
-            reputation_score: PeerScore::new(PeerScore::INITIAL),
-            is_online: true,
-            protocol_version: ProtocolVersion::V2,
-            last_seen,
-            ..Default::default()
         }
     }
 
@@ -5456,60 +5172,42 @@ mod bandwidth_manager_reconcile_tests {
         );
     }
 
-    /// Breaks if removing the lookup owner drops the manager while another
-    /// peer still serves the address, or excludes that address.
+    /// Breaks if removing the lookup owner or another peer sharing the address
+    /// drops the manager while a peer still serves the address.
+    #[rstest::rstest]
+    #[case::owner_removed(true)]
+    #[case::other_peer_removed(false)]
     #[tokio::test]
-    async fn next_fetch_follows_the_mining_lookup_after_the_owner_is_removed() {
+    async fn next_fetch_follows_surviving_peer_after_removal(#[case] remove_owner: bool) {
         let mut shared = SharedMining::open();
         assert_starts_on_lookup_owner(&mut shared).await;
-        shared.block_with_empty_answer();
+        if remove_owner {
+            shared.block_with_empty_answer();
+        }
 
+        let (removed_api, expected_peer, expected_api) = if remove_owner {
+            (shared.api_b, shared.peer_a, shared.api_a)
+        } else {
+            (shared.api_a, shared.peer_b, shared.api_b)
+        };
         shared
             .peer_list
-            .remove_peer_by_api_address(&shared.api_b)
-            .expect("removed peer b");
+            .remove_peer_by_api_address(&removed_api)
+            .expect("removed peer");
         assert_eq!(
             shared
                 .peer_list
                 .peer_by_mining_address(&shared.mining)
                 .expect("surviving owner")
                 .peer_id,
-            shared.peer_a
+            expected_peer
         );
         shared.inner.handle_peer_disconnection(shared.mining);
 
         assert_eq!(
             shared.fetch(1).await,
-            Some(shared.api_a),
+            Some(expected_api),
             "the next fetch must use the peer that still serves the mining address"
-        );
-    }
-
-    /// Breaks if removing a peer that shares the address drops the manager
-    /// for the peer that still owns the lookup.
-    #[tokio::test]
-    async fn next_fetch_keeps_the_lookup_owner_after_the_other_peer_is_removed() {
-        let mut shared = SharedMining::open();
-        assert_starts_on_lookup_owner(&mut shared).await;
-
-        shared
-            .peer_list
-            .remove_peer_by_api_address(&shared.api_a)
-            .expect("removed peer a");
-        assert_eq!(
-            shared
-                .peer_list
-                .peer_by_mining_address(&shared.mining)
-                .expect("lookup owner")
-                .peer_id,
-            shared.peer_b
-        );
-        shared.inner.handle_peer_disconnection(shared.mining);
-
-        assert_eq!(
-            shared.fetch(1).await,
-            Some(shared.api_b),
-            "the next fetch must stay on the peer that still serves the mining address"
         );
     }
 
@@ -5634,35 +5332,24 @@ mod residual_scan_tests {
 
 #[cfg(test)]
 mod assignment_follow_tests {
+    use super::test_support::{
+        block_tree_with, local_peer_item, mock_factory, open_sync_service, peer_list_with, test_sm,
+    };
     use super::{DataSyncServiceInner, DataSyncServiceMessage};
     use crate::chunk_fetcher::{ChunkFetcher, ChunkFetcherFactory, MockChunkFetcher};
     use crate::data_sync_service::chunk_orchestrator::{ChunkRequest, ChunkRequestState};
     use crate::services::ServiceSenders;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{BlockTree, PeerList, StorageModule, StorageModuleInfo};
+    use irys_domain::{PeerList, StorageModule};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{
-        Config, DataLedger, H256, IrysAddress, IrysBlockHeader, IrysPeerId, PartitionChunkOffset,
-        PeerAddress, PeerListItem, PeerScore, ProtocolVersion, UnpackedChunk,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
+        Config, DataLedger, H256, IrysAddress, PartitionChunkOffset, UnpackedChunk,
+        partition::PartitionAssignment,
     };
-    use std::sync::{Arc, Mutex, RwLock};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     fn test_config(base: &std::path::Path) -> Config {
         Config::new_with_random_peer_id(super::sync_test_node_config(base, 4))
-    }
-
-    fn signed_genesis() -> IrysBlockHeader {
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.test_sign();
-        genesis
-    }
-
-    fn open_db(base: &std::path::Path) -> DatabaseProvider {
-        DatabaseProvider::for_testing(&base.join("db"), &base.join("db").join("cache")).expect("db")
     }
 
     fn module(
@@ -5678,17 +5365,7 @@ mod assignment_follow_tests {
             partition_hash: H256::repeat_byte(0x44),
             packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
-        Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 3,
-                    partition_assignment: Some(pa),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), path)],
-                },
-                config,
-            )
-            .expect("storage module"),
-        )
+        test_sm(config, 3, Some(pa), path, 4)
     }
 
     fn set_live_assignment(sm: &StorageModule, ledger_id: Option<u32>, slot_index: Option<usize>) {
@@ -5717,21 +5394,15 @@ mod assignment_follow_tests {
             fetcher
         });
         let (service_senders, _receivers) = ServiceSenders::new();
-        let genesis = signed_genesis();
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            Arc::new(RwLock::new(vec![Arc::clone(&sm)])),
-            peer_list,
-            open_db(base),
-            factory,
-            service_senders,
+        let block_tree = block_tree_with(&config.consensus, &[], &[]);
+        let inner = open_sync_service(
+            base,
             config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
+            vec![Arc::clone(&sm)],
+            block_tree,
+            PeerList::test_mock().expect("peer list"),
+            service_senders,
+            factory,
         );
         Built { inner, sm, built }
     }
@@ -5834,24 +5505,6 @@ mod assignment_follow_tests {
         );
     }
 
-    fn peer_item(address: IrysAddress, port: u16) -> PeerListItem {
-        let api =
-            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
-        PeerListItem {
-            peer_id: IrysPeerId::from(address),
-            mining_address: address,
-            address: PeerAddress {
-                gossip: api,
-                api,
-                ..Default::default()
-            },
-            reputation_score: PeerScore::new(PeerScore::INITIAL),
-            is_online: true,
-            protocol_version: ProtocolVersion::default(),
-            ..Default::default()
-        }
-    }
-
     fn install_epoch(guard: &irys_domain::BlockTreeReadGuard, assignments: &[PartitionAssignment]) {
         let tip = guard.read().tip;
         let mut tree = guard.write();
@@ -5880,45 +5533,26 @@ mod assignment_follow_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x21),
-            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+            packing,
         };
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 4,
-                    partition_assignment: Some(slot0),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), tmp.path().join("chunks"))],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
+        let sm = test_sm(&config, 4, Some(slot0), tmp.path().join("chunks"), 4);
         sm.pack_with_zeros();
 
         let (service_senders, _receivers) = ServiceSenders::new();
-        let peer_list = PeerList::from_peers(
-            vec![peer_item(assignee, 19191)],
-            service_senders.peer_network.clone(),
+        let peer_list = peer_list_with(
+            vec![local_peer_item(assignee, 19191)],
+            &service_senders,
             &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let genesis = signed_genesis();
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        install_epoch(&block_tree_guard, &[slot0]);
-
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard.clone(),
-            Arc::new(RwLock::new(vec![sm])),
-            peer_list,
-            open_db(tmp.path()),
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize))),
-            service_senders,
+        );
+        let block_tree_guard = block_tree_with(&config.consensus, &[slot0], &[]);
+        let mut inner = open_sync_service(
+            tmp.path(),
             config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
+            vec![sm],
+            block_tree_guard.clone(),
+            peer_list,
+            service_senders,
+            mock_factory(),
         );
 
         {
@@ -6019,45 +5653,26 @@ mod assignment_follow_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x31),
-            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+            packing,
         };
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 5,
-                    partition_assignment: Some(slot0),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), tmp.path().join("chunks"))],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
+        let sm = test_sm(&config, 5, Some(slot0), tmp.path().join("chunks"), 4);
         sm.pack_with_zeros();
 
         let (service_senders, _receivers) = ServiceSenders::new();
-        let peer_list = PeerList::from_peers(
-            vec![peer_item(assignee, 19192)],
-            service_senders.peer_network.clone(),
+        let peer_list = peer_list_with(
+            vec![local_peer_item(assignee, 19192)],
+            &service_senders,
             &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let genesis = signed_genesis();
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        install_epoch(&block_tree_guard, &[slot0]);
-
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard.clone(),
-            Arc::new(RwLock::new(vec![Arc::clone(&sm)])),
-            peer_list,
-            open_db(tmp.path()),
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize))),
-            service_senders,
+        );
+        let block_tree_guard = block_tree_with(&config.consensus, &[slot0], &[]);
+        let mut inner = open_sync_service(
+            tmp.path(),
             config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
+            vec![Arc::clone(&sm)],
+            block_tree_guard.clone(),
+            peer_list,
+            service_senders,
+            mock_factory(),
         );
         let sm_id = sm.id;
         assert!(inner.chunk_orchestrators.contains_key(&sm_id));
@@ -6344,20 +5959,7 @@ mod assignment_follow_tests {
             partition_hash: H256::repeat_byte(0x51),
             packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 6,
-                    partition_assignment: Some(slot0),
-                    submodules: vec![(
-                        partition_chunk_offset_ie!(0, 64),
-                        tmp.path().join("chunks"),
-                    )],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
+        let sm = test_sm(&config, 6, Some(slot0), tmp.path().join("chunks"), 64);
         sm.pack_with_zeros();
 
         let signer = irys_types::irys::IrysSigner::random_signer(&config.consensus);
@@ -6382,28 +5984,21 @@ mod assignment_follow_tests {
                 }
             }
         });
-        let peer_list = PeerList::from_peers(
-            vec![peer_item(assignee, 19193)],
-            service_senders.peer_network.clone(),
+        let peer_list = peer_list_with(
+            vec![local_peer_item(assignee, 19193)],
+            &service_senders,
             &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let block_tree = BlockTree::new(&signed_genesis(), config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        install_epoch(&block_tree_guard, &[slot0]);
+        );
+        let block_tree_guard = block_tree_with(&config.consensus, &[slot0], &[]);
         let chunk_fetcher_factory = factory(&chunks);
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            Arc::new(RwLock::new(vec![Arc::clone(&sm)])),
-            peer_list,
-            open_db(tmp.path()),
-            chunk_fetcher_factory,
-            service_senders,
+        let mut inner = open_sync_service(
+            tmp.path(),
             config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
+            vec![Arc::clone(&sm)],
+            block_tree_guard,
+            peer_list,
+            service_senders,
+            chunk_fetcher_factory,
         );
         let sm_id = sm.id;
         let orchestrator = inner
@@ -7034,12 +6629,7 @@ mod assignment_follow_tests {
         node.consensus.get_mut().chunk_size = 32;
         node.consensus.get_mut().num_chunks_in_partition = 8;
         let config = Config::new_with_random_peer_id(node);
-        let info = StorageModuleInfo {
-            id: 0,
-            partition_assignment: None,
-            submodules: vec![(partition_chunk_offset_ie!(0, 8), "hdd0".into())],
-        };
-        let sm = StorageModule::new(&info, &config)?;
+        let sm = test_sm(&config, 0, None, "hdd0".into(), 8);
         // Only offsets 4..8 hold Entropy; offsets 0..4 hold Data.
         for offset in 0..4_u32 {
             assert!(sm.write_chunk(

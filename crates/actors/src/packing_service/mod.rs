@@ -700,46 +700,18 @@ mod tests {
         // A chunk smaller than the entropy hash width makes the CPU worker
         // panic inside `spawn_blocking`. The join must fail the pack, and the
         // service must put the range back.
-        let tmp_dir = TempDirBuilder::new()
-            .prefix("panicked_pack_requeue")
-            .build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = tmp_dir.path().to_path_buf();
-        let consensus = node_config.consensus_config();
-        node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
-            entropy_packing_iterations: 1,
-            num_chunks_in_partition: 4,
-            chunk_size: 16,
-            ..consensus
-        });
-        let config = Config::new_with_random_peer_id(node_config);
-        let partition_hash = PartitionHash::zero();
-        let info = StorageModuleInfo {
-            id: 0,
-            partition_assignment: Some(PartitionAssignment {
-                partition_hash,
-                miner_address: config.node_config.miner_address(),
-                ledger_id: None,
-                slot_index: None,
-                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
-            }),
-            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), "hdd0".into())],
-        };
-        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let pack = open_legacy_pack("panicked_pack_requeue", 1, 4, |node_config| {
+            node_config.consensus.get_mut().chunk_size = 16;
+        })?;
         let request = PackingRequest::new(
-            storage_module.clone(),
+            pack.module.clone(),
             PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
         )?;
-
-        let packing = PackingService::new(Arc::new(config));
-        let runtime_handle = tokio::runtime::Handle::current();
-        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
-        let handle = packing.spawn_tokio_service(runtime_handle);
-        handle.send(request)?;
+        pack.handle.send(request)?;
 
         let start = std::time::Instant::now();
         let queued = loop {
-            let ranges = storage_module.take_packing_ranges();
+            let ranges = pack.module.take_packing_ranges();
             if !ranges.is_empty() {
                 break ranges;
             }
@@ -753,7 +725,7 @@ mod tests {
             vec![ii(PartitionChunkOffset(0), PartitionChunkOffset(0))]
         );
         assert_eq!(
-            storage_module.crc_repair_len(),
+            pack.module.crc_repair_len(),
             0,
             "a failed pack is not a checksum repair"
         );
@@ -765,46 +737,18 @@ mod tests {
     #[cfg(feature = "nvidia")]
     #[test_log::test(tokio::test)]
     async fn zero_gpu_batch_packs_on_cpu() -> eyre::Result<()> {
-        let tmp_dir = TempDirBuilder::new().prefix("zero_gpu_batch").build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = tmp_dir.path().to_path_buf();
-        node_config.packing.local.gpu_packing_batch_size = 0.into();
-        let consensus = node_config.consensus_config();
-        node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
-            entropy_packing_iterations: 1,
-            num_chunks_in_partition: 4,
-            chunk_size: 32,
-            ..consensus
-        });
-        let config = Config::new_with_random_peer_id(node_config);
-        let partition_hash = PartitionHash::zero();
-        let submodule_dir = tmp_dir.path().join("hdd0");
-        let info = StorageModuleInfo {
-            id: 0,
-            partition_assignment: Some(PartitionAssignment {
-                partition_hash,
-                miner_address: config.node_config.miner_address(),
-                ledger_id: None,
-                slot_index: None,
-                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
-            }),
-            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
-        };
-        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let pack = open_legacy_pack("zero_gpu_batch", 1, 4, |node_config| {
+            node_config.packing.local.gpu_packing_batch_size = 0.into();
+        })?;
         let request = PackingRequest::new(
-            storage_module.clone(),
+            pack.module.clone(),
             PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
         )?;
-
-        let packing = PackingService::new(Arc::new(config));
-        let runtime_handle = tokio::runtime::Handle::current();
-        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
-        let handle = packing.spawn_tokio_service(runtime_handle);
-        handle.send(request)?;
+        pack.handle.send(request)?;
 
         let start = std::time::Instant::now();
         loop {
-            if !storage_module.get_intervals(ChunkType::Entropy).is_empty() {
+            if !pack.module.get_intervals(ChunkType::Entropy).is_empty() {
                 break;
             }
             if start.elapsed() > Duration::from_secs(10) {
@@ -813,7 +757,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(
-            storage_module.get_intervals(ChunkType::Entropy),
+            pack.module.get_intervals(ChunkType::Entropy),
             vec![ie(
                 PartitionChunkOffset::from(0),
                 PartitionChunkOffset::from(0)
@@ -845,21 +789,10 @@ mod tests {
         use irys_types::partition_packing::PartitionPacking;
 
         let opened = paused_legacy_pack("mid_pack_reset", 1, 4, |_| {})?;
+        opened
+            .send_and_wait_paused(irys_types::partition_chunk_offset_ii!(0, 0))
+            .await?;
         let PausedLegacyPack { pack, pause } = opened;
-        let request = PackingRequest::new(
-            pack.module.clone(),
-            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
-        )?;
-        let started = pause.started.notified();
-        tokio::pin!(started);
-        assert!(
-            !started.as_mut().enable(),
-            "the pause must not already be notified"
-        );
-        pack.handle.send(request)?;
-        tokio::time::timeout(Duration::from_secs(5), started)
-            .await
-            .expect("pack starts while the module still has the recorded assignment");
 
         let recorded = pack
             .module
@@ -953,6 +886,7 @@ mod tests {
         let LegacyPack {
             _tmp,
             config,
+            info: _,
             module: storage_module,
             service: packing,
             handle,
@@ -1030,23 +964,12 @@ mod tests {
     async fn failed_pack_requeues_only_uninitialized_offsets() -> eyre::Result<()> {
         use std::collections::BTreeSet;
 
-        let PausedLegacyPack { pack, pause } =
-            paused_legacy_pack("requeue_uninitialized_only", 1, 4, |_| {})?;
+        let opened = paused_legacy_pack("requeue_uninitialized_only", 1, 4, |_| {})?;
+        opened
+            .send_and_wait_paused(irys_types::partition_chunk_offset_ii!(0, 3))
+            .await?;
+        let PausedLegacyPack { pack, pause } = opened;
         let storage_module = pack.module;
-        let request = PackingRequest::new(
-            storage_module.clone(),
-            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 3)),
-        )?;
-        let started = pause.started.notified();
-        tokio::pin!(started);
-        assert!(
-            !started.as_mut().enable(),
-            "the pause must not already be notified"
-        );
-        pack.handle.send(request)?;
-        tokio::time::timeout(Duration::from_secs(5), started)
-            .await
-            .expect("pack starts on the range the first filter accepted");
 
         assert!(storage_module.write_chunk(
             PartitionChunkOffset(0),
@@ -1130,7 +1053,7 @@ mod tests {
     async fn failed_pack_of_a_large_span_requeues_one_range() -> eyre::Result<()> {
         const SPAN_END: u32 = 4_095;
 
-        let PausedLegacyPack { pack, pause } = paused_legacy_pack(
+        let opened = paused_legacy_pack(
             "large_span_pack_requeue",
             1,
             u64::from(SPAN_END) + 1,
@@ -1140,20 +1063,11 @@ mod tests {
                 node_config.packing.local.cpu_packing_concurrency = 1;
             },
         )?;
+        let span = ii(PartitionChunkOffset(0), PartitionChunkOffset(SPAN_END));
+        opened.send_and_wait_paused(span).await?;
+        let PausedLegacyPack { pack, pause } = opened;
         let storage_module = pack.module;
         let packing = pack.service;
-        let span = ii(PartitionChunkOffset(0), PartitionChunkOffset(SPAN_END));
-        let request = PackingRequest::new(storage_module.clone(), PartitionChunkRange(span))?;
-        let started = pause.started.notified();
-        tokio::pin!(started);
-        assert!(
-            !started.as_mut().enable(),
-            "the pause must not already be notified"
-        );
-        pack.handle.send(request)?;
-        tokio::time::timeout(Duration::from_secs(5), started)
-            .await
-            .expect("pack starts on the uninitialized span");
 
         *pause.fail_with.lock().expect("fail flag") = Some("disk lane stayed full".to_string());
         pause.release.notify_one();
@@ -1211,33 +1125,15 @@ mod tests {
     #[cfg(not(feature = "nvidia"))]
     #[test_log::test(tokio::test)]
     async fn interrupted_label_is_packed() -> eyre::Result<()> {
-        let tmp_dir = TempDirBuilder::new()
-            .prefix("interrupted_label_packed")
-            .build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = tmp_dir.path().to_path_buf();
-        let consensus = node_config.consensus_config();
-        node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
-            entropy_packing_iterations: 1,
-            num_chunks_in_partition: 4,
-            chunk_size: 32,
-            ..consensus
-        });
-        let config = Config::new_with_random_peer_id(node_config);
-        let partition_hash = PartitionHash::zero();
-        let submodule_dir = tmp_dir.path().join("hdd0");
-        let info = StorageModuleInfo {
-            id: 0,
-            partition_assignment: Some(PartitionAssignment {
-                partition_hash,
-                miner_address: config.node_config.miner_address(),
-                ledger_id: None,
-                slot_index: None,
-                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
-            }),
-            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
-        };
-        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let LegacyPack {
+            _tmp,
+            config,
+            info,
+            module: storage_module,
+            service: _service,
+            handle,
+            _controllers,
+        } = open_legacy_pack("interrupted_label_packed", 1, 4, |_| {})?;
         assert!(storage_module.write_chunk(
             PartitionChunkOffset(1),
             vec![0xD4_u8; 32],
@@ -1276,11 +1172,6 @@ mod tests {
             storage_module.clone(),
             PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 3)),
         )?;
-
-        let packing = PackingService::new(Arc::new(config));
-        let runtime_handle = tokio::runtime::Handle::current();
-        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
-        let handle = packing.spawn_tokio_service(runtime_handle);
         handle.send(request)?;
 
         let start = std::time::Instant::now();
@@ -1330,24 +1221,18 @@ mod tests {
             .prefix("test_packing_actor")
             .with_tracing()
             .build();
-        let config = create_test_config_tuned(&tmp_dir, 1, num_chunks, 1);
+        let config = test_config(&tmp_dir, num_chunks, |c| {
+            c.storage.num_writes_before_sync = 1;
+            c.packing.local.cpu_packing_concurrency = 1;
+            c.packing.local.gpu_packing_batch_size = 1.into();
+        });
         let storage_module = create_test_storage_module(&config, &tmp_dir, 0)?;
 
         let request = PackingRequest::new(
             storage_module.clone(),
             PartitionChunkRange(irys_types::partition_chunk_offset_ie!(0, packing_end)),
         )?;
-        // Create an instance of the packing service
-        let packing = PackingService::new(Arc::new(config.clone()));
-
-        // Spawn packing controllers with runtime handle
-        // In this test context, get the Tokio runtime handle
-        let runtime_handle =
-            tokio::runtime::Handle::try_current().expect("Should be running in tokio runtime");
-        let _packing_handles = packing.spawn_packing_controllers(runtime_handle);
-        let handle = packing.spawn_tokio_service(
-            tokio::runtime::Handle::try_current().expect("Should be running in tokio runtime"),
-        );
+        let (_packing, handle, _packing_handles) = spawn_packing_service(&config);
 
         // action
         handle.send(request)?;
@@ -1421,7 +1306,12 @@ mod tests {
             .with_tracing()
             .build();
         // 0 keeps the CUDA build on the CPU. A non-zero batch uses the GPU.
-        let config = assignment_pack_config(&tmp_dir, 2, 0);
+        let config = test_config(&tmp_dir, 4, |c| {
+            c.consensus.get_mut().entropy_packing_iterations = 2;
+            c.storage.num_writes_before_sync = 1;
+            c.packing.local.cpu_packing_concurrency = 1;
+            c.packing.local.gpu_packing_batch_size = 0.into();
+        });
         let assignment_packing =
             irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 3 };
         assert_ne!(
@@ -1446,10 +1336,7 @@ mod tests {
             PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
         )?;
 
-        let packing = PackingService::new(Arc::new(config.clone()));
-        let runtime_handle = tokio::runtime::Handle::current();
-        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
-        let handle = packing.spawn_tokio_service(runtime_handle);
+        let (packing, handle, _controllers) = spawn_packing_service(&config);
         let finished_before = packing.jobs_finished();
         handle.send(request)?;
         wait_until_job_finished(&packing, finished_before).await;
@@ -1500,7 +1387,12 @@ mod tests {
             .prefix("reassigned_request")
             .with_tracing()
             .build();
-        let config = assignment_pack_config(&tmp_dir, 2, 1);
+        let config = test_config(&tmp_dir, 4, |c| {
+            c.consensus.get_mut().entropy_packing_iterations = 2;
+            c.storage.num_writes_before_sync = 1;
+            c.packing.local.cpu_packing_concurrency = 1;
+            c.packing.local.gpu_packing_batch_size = 1.into();
+        });
         let assignment_a =
             irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 3 };
         // Absolute. `assign_partition` writes `packing_params.toml` on this path.
@@ -1542,30 +1434,10 @@ mod tests {
                 StaleAssignmentField::Hash | StaleAssignmentField::Miner => assignment_a,
             },
         };
-        match field {
-            StaleAssignmentField::Hash => {
-                assert_ne!(next.partition_hash, partition_hash);
-                assert_eq!(next.miner_address, miner_a);
-                assert_eq!(next.packing, assignment_a);
-            }
-            StaleAssignmentField::Miner => {
-                assert_eq!(next.partition_hash, partition_hash);
-                assert_ne!(next.miner_address, miner_a);
-                assert_eq!(next.packing, assignment_a);
-            }
-            StaleAssignmentField::Packing => {
-                assert_eq!(next.partition_hash, partition_hash);
-                assert_eq!(next.miner_address, miner_a);
-                assert_ne!(next.packing, assignment_a);
-            }
-        }
         storage_module.assign_partition(next, 2)?;
         assert_eq!(request.packing(), assignment_a);
 
-        let packing = PackingService::new(Arc::new(config));
-        let runtime_handle = tokio::runtime::Handle::current();
-        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
-        let handle = packing.spawn_tokio_service(runtime_handle);
+        let (packing, handle, _controllers) = spawn_packing_service(&config);
         let finished_before = packing.jobs_finished();
         handle.send(request)?;
         wait_until_job_finished(&packing, finished_before).await;
@@ -1598,12 +1470,10 @@ mod tests {
             .prefix("test_idle_detection")
             .with_tracing()
             .build();
-        let config = create_test_config_with_chunks(&tmp_dir, 1, 10);
-        let service = PackingService::new(Arc::new(config.clone()));
-
-        let runtime_handle = tokio::runtime::Handle::current();
-        let _controllers = service.spawn_packing_controllers(runtime_handle.clone());
-        let handle = service.spawn_tokio_service(runtime_handle);
+        let config = test_config(&tmp_dir, 10, |c| {
+            c.packing.local.cpu_packing_concurrency = 1;
+        });
+        let (_service, handle, _controllers) = spawn_packing_service(&config);
 
         if !start_idle {
             let storage_module = create_test_storage_module(&config, &tmp_dir, 0)?;
@@ -1629,7 +1499,9 @@ mod tests {
             .prefix("test_concurrent_enqueue")
             .with_tracing()
             .build();
-        let config = create_test_config(&tmp_dir, 4);
+        let config = test_config(&tmp_dir, 50, |c| {
+            c.packing.local.cpu_packing_concurrency = 4;
+        });
         let service = PackingService::new(Arc::new(config.clone()));
         let handle = service.spawn_tokio_service(tokio::runtime::Handle::current());
 
@@ -1684,12 +1556,10 @@ mod tests {
             .prefix("test_semaphore")
             .with_tracing()
             .build();
-        let config = create_test_config_with_chunks(&tmp_dir, concurrency, 5);
-
-        let service = PackingService::new(Arc::new(config.clone()));
-        let runtime_handle = tokio::runtime::Handle::current();
-        let _controllers = service.spawn_packing_controllers(runtime_handle.clone());
-        let handle = service.spawn_tokio_service(runtime_handle);
+        let config = test_config(&tmp_dir, 5, |c| {
+            c.packing.local.cpu_packing_concurrency = concurrency;
+        });
+        let (_service, handle, _controllers) = spawn_packing_service(&config);
 
         let storage_module = create_test_storage_module(&config, &tmp_dir, 0)?;
 
@@ -1730,7 +1600,9 @@ mod tests {
             .prefix("test_sm_isolation")
             .with_tracing()
             .build();
-        let config = create_test_config(&tmp_dir, 4);
+        let config = test_config(&tmp_dir, 50, |c| {
+            c.packing.local.cpu_packing_concurrency = 4;
+        });
         let service = PackingService::new(Arc::new(config.clone()));
         let handle = service.spawn_tokio_service(tokio::runtime::Handle::current());
 
@@ -1777,7 +1649,9 @@ mod tests {
             .prefix("test_channel_saturation")
             .with_tracing()
             .build();
-        let config = create_test_config(&tmp_dir, 2);
+        let config = test_config(&tmp_dir, 50, |c| {
+            c.packing.local.cpu_packing_concurrency = 2;
+        });
         let service = PackingService::new(Arc::new(config.clone()));
 
         let (tx, rx) = tokio::sync::mpsc::channel::<PackingRequest>(2);
@@ -1866,7 +1740,9 @@ mod tests {
     fn entropy_target_ranges_reads_only_the_overlapping_fragments() -> eyre::Result<()> {
         const CHUNKS: u64 = 64;
         let tmp_dir = TempDirBuilder::new().prefix("entropy_range_scan").build();
-        let config = create_test_config_with_chunks(&tmp_dir, 1, CHUNKS);
+        let config = test_config(&tmp_dir, CHUNKS, |c| {
+            c.packing.local.cpu_packing_concurrency = 1;
+        });
         let module = create_test_storage_module(&config, &tmp_dir, 0)?;
         let identity = module
             .partition_assignment()
@@ -1920,20 +1796,29 @@ mod tests {
         Ok(())
     }
 
+    fn spawn_packing_service(
+        config: &Config,
+    ) -> (PackingService, PackingHandle, Vec<TokioServiceHandle>) {
+        let service = PackingService::new(Arc::new(config.clone()));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let controllers = service.spawn_packing_controllers(runtime_handle.clone());
+        let handle = service.spawn_tokio_service(runtime_handle);
+        (service, handle, controllers)
+    }
+
     /// One iteration and a short partition, so a paused hash finishes inside the wait.
     /// `tune` sets storage or concurrency on top of that. The submodule path is
     /// absolute: assignment writes join it, not the process cwd.
-    #[cfg(not(feature = "nvidia"))]
     struct LegacyPack {
         _tmp: irys_testing_utils::tempfile::TempDir,
         config: Config,
+        info: StorageModuleInfo,
         module: Arc<StorageModule>,
         service: PackingService,
         handle: PackingHandle,
         _controllers: Vec<TokioServiceHandle>,
     }
 
-    #[cfg(not(feature = "nvidia"))]
     fn open_legacy_pack(
         prefix: &str,
         iterations: u32,
@@ -1970,13 +1855,11 @@ mod tests {
             )],
         };
         let module = Arc::new(StorageModule::new(&info, &config)?);
-        let service = PackingService::new(Arc::new(config.clone()));
-        let runtime_handle = tokio::runtime::Handle::current();
-        let controllers = service.spawn_packing_controllers(runtime_handle.clone());
-        let handle = service.spawn_tokio_service(runtime_handle);
+        let (service, handle, controllers) = spawn_packing_service(&config);
         Ok(LegacyPack {
             _tmp: tmp,
             config,
+            info,
             module,
             service,
             handle,
@@ -1989,6 +1872,27 @@ mod tests {
     struct PausedLegacyPack {
         pack: LegacyPack,
         pause: Arc<super::strategies::cpu::PackPause>,
+    }
+
+    #[cfg(not(feature = "nvidia"))]
+    impl PausedLegacyPack {
+        async fn send_and_wait_paused(
+            &self,
+            range: nodit::Interval<PartitionChunkOffset>,
+        ) -> eyre::Result<()> {
+            let req = PackingRequest::new(self.pack.module.clone(), PartitionChunkRange(range))?;
+            let started = self.pause.started.notified();
+            tokio::pin!(started);
+            assert!(
+                !started.as_mut().enable(),
+                "the pause must not already be notified"
+            );
+            self.pack.handle.send(req)?;
+            tokio::time::timeout(Duration::from_secs(5), started)
+                .await
+                .expect("pack starts");
+            Ok(())
+        }
     }
 
     #[cfg(not(feature = "nvidia"))]
@@ -2009,22 +1913,20 @@ mod tests {
         Ok(PausedLegacyPack { pack, pause })
     }
 
-    /// Consensus iterations and a 4-chunk partition. `gpu_batch` stays per caller:
-    /// `0` keeps the CUDA build on the CPU.
-    fn assignment_pack_config(
+    fn test_config(
         tmp_dir: &irys_testing_utils::tempfile::TempDir,
-        iterations: u32,
-        gpu_batch: u32,
+        num_chunks: u64,
+        tune: impl FnOnce(&mut NodeConfig),
     ) -> Config {
-        let node_config = NodeConfig {
+        let mut node_config = NodeConfig {
             consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
-                entropy_packing_iterations: iterations,
-                num_chunks_in_partition: 4,
+                entropy_packing_iterations: 10,
+                num_chunks_in_partition: num_chunks,
                 chunk_size: 32,
                 ..ConsensusConfig::testing()
             }),
             storage: StorageSyncConfig {
-                num_writes_before_sync: 1,
+                num_writes_before_sync: 10,
                 max_pending_write_bytes: None,
                 entropy_sweep_interval_millis: 0,
                 min_durable_interval_ms: 0,
@@ -2033,7 +1935,7 @@ mod tests {
             packing: irys_types::PackingConfig {
                 local: irys_types::LocalPackingConfig {
                     cpu_packing_concurrency: 1,
-                    gpu_packing_batch_size: gpu_batch.into(),
+                    gpu_packing_batch_size: 10.into(),
                     cpu_packing_thread_priority: irys_types::CpuPackingThreadPriority::Idle,
                 },
                 remote: Default::default(),
@@ -2041,56 +1943,7 @@ mod tests {
             base_directory: tmp_dir.path().to_path_buf(),
             ..NodeConfig::testing()
         };
-        Config::new_with_random_peer_id(node_config)
-    }
-
-    fn create_test_config(
-        tmp_dir: &irys_testing_utils::tempfile::TempDir,
-        concurrency: u16,
-    ) -> Config {
-        create_test_config_with_chunks(tmp_dir, concurrency, 50)
-    }
-
-    fn create_test_config_with_chunks(
-        tmp_dir: &irys_testing_utils::tempfile::TempDir,
-        concurrency: u16,
-        num_chunks: u64,
-    ) -> Config {
-        create_test_config_tuned(tmp_dir, concurrency, num_chunks, 10)
-    }
-
-    fn create_test_config_tuned(
-        tmp_dir: &irys_testing_utils::tempfile::TempDir,
-        concurrency: u16,
-        num_chunks: u64,
-        writes_before_sync: u64,
-    ) -> Config {
-        let base_path = tmp_dir.path().to_path_buf();
-        let node_config = NodeConfig {
-            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
-                entropy_packing_iterations: 10,
-                num_chunks_in_partition: num_chunks,
-                chunk_size: 32,
-                ..ConsensusConfig::testing()
-            }),
-            storage: StorageSyncConfig {
-                num_writes_before_sync: writes_before_sync,
-                max_pending_write_bytes: None,
-                entropy_sweep_interval_millis: 0,
-                min_durable_interval_ms: 0,
-                ..StorageSyncConfig::default()
-            },
-            packing: irys_types::PackingConfig {
-                local: irys_types::LocalPackingConfig {
-                    cpu_packing_concurrency: concurrency,
-                    gpu_packing_batch_size: 10.into(),
-                    cpu_packing_thread_priority: irys_types::CpuPackingThreadPriority::Idle,
-                },
-                remote: Default::default(),
-            },
-            base_directory: base_path,
-            ..NodeConfig::testing()
-        };
+        tune(&mut node_config);
         Config::new_with_random_peer_id(node_config)
     }
 
@@ -2127,7 +1980,7 @@ mod tests {
 
         let sm = DUMMY_SM.get_or_init(|| {
             let tmp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-            let config = create_test_config(&tmp_dir, 1);
+            let config = test_config(&tmp_dir, 50, |_| {});
             let sm = create_test_storage_module(&config, &tmp_dir, 999).unwrap();
             std::mem::forget(tmp_dir);
             sm
@@ -2154,37 +2007,16 @@ mod tests {
             .prefix("pending_room_wait")
             .with_tracing()
             .build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = tmp_dir.path().to_path_buf();
-        let consensus = node_config.consensus_config();
-        node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
-            chunk_size: CHUNK,
-            num_chunks_in_partition: 4,
-            ..consensus
+        let config = test_config(&tmp_dir, 4, |c| {
+            c.storage = StorageSyncConfig {
+                num_writes_before_sync: 1,
+                max_pending_write_bytes: Some(CHUNK),
+                min_durable_interval_ms: 60_000,
+                durable_headroom_permille: 1000,
+                ..StorageSyncConfig::default()
+            };
         });
-        node_config.storage = StorageSyncConfig {
-            num_writes_before_sync: 1,
-            max_pending_write_bytes: Some(CHUNK),
-            min_durable_interval_ms: 60_000,
-            durable_headroom_permille: 1000,
-            ..StorageSyncConfig::default()
-        };
-        let config = Config::new_with_random_peer_id(node_config);
-        let info = StorageModuleInfo {
-            id: 0,
-            partition_assignment: Some(PartitionAssignment {
-                partition_hash: PartitionHash::zero(),
-                miner_address: config.node_config.miner_address(),
-                ledger_id: None,
-                slot_index: None,
-                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
-            }),
-            submodules: vec![(
-                ie(PartitionChunkOffset(0), PartitionChunkOffset(4)),
-                "hdd0".into(),
-            )],
-        };
-        let module = Arc::new(StorageModule::new(&info, &config)?);
+        let module = create_test_storage_module(&config, &tmp_dir, 0)?;
         assert!(
             module.write_chunk(
                 PartitionChunkOffset(0),
