@@ -267,44 +267,36 @@ pub struct ChainSyncServiceInner<B: BlockDiscoveryFacade, M: MempoolFacade> {
     runtime_handle: tokio::runtime::Handle,
 }
 
-/// Sets [`ChainSyncServiceInner::is_shutting_down`] on drop.
+/// Stores `value_on_drop` into an [`AtomicBool`] when dropped.
 ///
-/// A guard, not a store after the loop: the loop also exits by `?`, and every
-/// exit has to be visible to the detached periodic check.
-struct ShutdownFlagGuard(Arc<AtomicBool>);
+/// Used so service-loop exit (`is_shutting_down`), detached periodic checks
+/// (`is_periodic_check_running`), and spawned sync tasks (`is_sync_task_spawned`)
+/// always update their coordination flags across early `?` returns, panics,
+/// aborts, and futures dropped before their first poll.
+struct AtomicFlagGuard {
+    flag: Arc<AtomicBool>,
+    value_on_drop: bool,
+}
 
-impl Drop for ShutdownFlagGuard {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+impl AtomicFlagGuard {
+    fn set_on_drop(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            flag,
+            value_on_drop: true,
+        }
+    }
+
+    fn clear_on_drop(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            flag,
+            value_on_drop: false,
+        }
     }
 }
 
-/// Clears [`ChainSyncServiceInner::is_periodic_check_running`] on drop.
-///
-/// A plain store at the end of the task would leak the flag if the task is
-/// aborted (runtime shutdown) or panics, and a permanently-set flag silently
-/// disables every later periodic check — the one failure that leaves a node
-/// stuck behind with nothing in the log to say why.
-struct PeriodicCheckGuard(Arc<AtomicBool>);
-
-impl Drop for PeriodicCheckGuard {
+impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-/// Releases the claim on [`ChainSyncServiceInner::is_sync_task_spawned`].
-///
-/// The sync task can panic (hydration, payload repair or `sync_chain`) or be
-/// dropped at runtime shutdown. Releasing the slot by hand at the end of the
-/// task would miss both, and a claimed slot that is never released turns every
-/// later sync request — periodic or explicit — into a no-op for the rest of
-/// the process, which is exactly the "node quietly stops catching up" failure.
-struct SyncTaskSlotGuard(Arc<AtomicBool>);
-
-impl Drop for SyncTaskSlotGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.flag.store(self.value_on_drop, Ordering::Release);
     }
 }
 
@@ -425,7 +417,7 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
         // Build the guard here, not inside the task body: a task dropped before
         // its first poll (runtime shutdown right after `spawn`) never runs the
         // body, so a guard constructed there would leave the flag set forever.
-        let guard = PeriodicCheckGuard(Arc::clone(&self.is_periodic_check_running));
+        let guard = AtomicFlagGuard::clear_on_drop(Arc::clone(&self.is_periodic_check_running));
         let inner = self.clone();
         self.runtime_handle.spawn(
             async move {
@@ -545,7 +537,7 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
         let peer_list = self.peer_list.clone();
         let sync_state = self.sync_state.clone();
         let gossip_data_handler = self.gossip_data_handler.clone();
-        let sync_task_slot = SyncTaskSlotGuard(Arc::clone(&self.is_sync_task_spawned));
+        let sync_task_slot = AtomicFlagGuard::clear_on_drop(Arc::clone(&self.is_sync_task_spawned));
         let block_pool = self.block_pool.clone();
         let vdf_controller = self.vdf_controller.clone();
         let block_index = self.block_index.clone();
@@ -876,7 +868,7 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncService<B, M> {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn start(mut self) -> ChainSyncResult<()> {
         info!("Starting the sync service");
-        let _shutdown_flag = ShutdownFlagGuard(Arc::clone(&self.inner.is_shutting_down));
+        let _shutdown_flag = AtomicFlagGuard::set_on_drop(Arc::clone(&self.inner.is_shutting_down));
         let period_secs = self
             .inner
             .config
@@ -2673,1564 +2665,926 @@ async fn synced_peers_sorted_by_cumulative_diff_with_timeouts(
 mod tests {
     use super::*;
     use crate::peer_network_service::spawn_peer_network_service_with_client;
-    use crate::tests::util::FakeGossipServer;
+    use crate::tests::util::{
+        BlockDiscoveryStub, FakeGossipServer, MempoolStub, data_handler_stub, peer_list_item,
+    };
+    use crate::types::{GossipResponse, RejectionReason};
     use futures::future::BoxFuture;
     use futures::{FutureExt as _, future};
-    use irys_types::RethPeerInfo;
-    use std::sync::Arc;
+    use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+    use irys_domain::BlockIndex;
+    use irys_testing_utils::IrysBlockHeaderTestExt as _;
+    use irys_testing_utils::tempfile::TempDir;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
+    use irys_types::{
+        BlockBody, BlockHash, Config, H256, IrysAddress, IrysBlockHeader, IrysPeerId, NodeConfig,
+        PeerAddress, PeerListItem, PeerNetworkSender, PeerScore, RethPeerInfo, SealedBlock,
+    };
+    use irys_utils::circuit_breaker::CircuitBreakerConfig;
+    use rstest::rstest;
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    const START: usize = 5;
+    const LIMIT: usize = 10;
+    const RETRIES: usize = 5;
+    const MAIN_CHAIN: u8 = 0x01;
+    const OTHER_CHAIN: u8 = 0x02;
+    const TEST_CHAIN_ID: u64 = 1270;
 
     fn noop_reth_peer_sender() -> Arc<dyn Fn(RethPeerInfo) -> BoxFuture<'static, ()> + Send + Sync>
     {
-        Arc::new(|peer_info: RethPeerInfo| {
-            let _ = peer_info;
-            future::ready(()).boxed()
+        Arc::new(|_| future::ready(()).boxed())
+    }
+
+    fn peer_addr(addr: SocketAddr) -> PeerAddress {
+        PeerAddress {
+            gossip: addr,
+            api: addr,
+            execution: Default::default(),
+        }
+    }
+
+    fn gossip_client() -> GossipClient {
+        GossipClient::with_circuit_breaker_config(
+            Duration::from_secs(5),
+            IrysAddress::repeat_byte(0xFF),
+            IrysPeerId::from([0xAA_u8; 20]),
+            CircuitBreakerConfig::testing(),
+            tokio::runtime::Handle::current(),
+            irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+            irys_types::ConsensusConfig::CHUNK_SIZE,
+        )
+    }
+
+    fn peer_list_with_trusted(
+        peers: Vec<PeerListItem>,
+        trusted: Vec<PeerAddress>,
+    ) -> (Config, PeerList) {
+        let mut node_config = NodeConfig::testing();
+        node_config.trusted_peers = trusted;
+        let config = Config::new_with_random_peer_id(node_config);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pl = PeerList::from_peers(
+            peers,
+            PeerNetworkSender::new(tx),
+            &config,
+            tokio::sync::broadcast::channel(8).0,
+        )
+        .unwrap();
+        (config, pl)
+    }
+
+    fn trusted_peer_list(peers: Vec<PeerListItem>) -> PeerList {
+        let trusted = peers.iter().map(|p| p.address).collect();
+        peer_list_with_trusted(peers, trusted).1
+    }
+
+    fn empty_index(dir: &std::path::Path) -> BlockIndexReadGuard {
+        let db = DatabaseProvider::for_testing(dir, &dir.join("cache")).unwrap();
+        BlockIndexReadGuard::new(BlockIndex::new_for_testing(db))
+    }
+
+    fn push_index_height(index: &BlockIndexReadGuard, height: u64) {
+        let item = BlockIndexItem {
+            block_hash: H256::repeat_byte(height as u8),
+            ..Default::default()
+        };
+        index.read().push_item(&item, height).unwrap();
+    }
+
+    fn spawn_info(f: impl Fn() -> GossipResponse<NodeInfo> + Send + Sync + 'static) -> SocketAddr {
+        let s = FakeGossipServer::new();
+        s.set_on_info_request(f);
+        s.spawn()
+    }
+
+    fn info_at_height(height: u64, is_syncing: bool) -> GossipResponse<NodeInfo> {
+        GossipResponse::Accepted(NodeInfo {
+            block_index_height: height,
+            is_syncing,
+            ..Default::default()
         })
     }
-    use irys_types::BlockHash;
 
-    /// Pins the CAS-guarded pause/restore for a *pre-sync enabled* window via the
-    /// production `VdfSyncPause` helper: sync snapshots the enabled flag,
-    /// disables mining, then restores the SNAPSHOT. A concurrent disable during
-    /// the window is still overwritten on restore (the CAS sees the flag `false`
-    /// and re-enables to the snapshot).
-    #[test]
-    fn sync_pause_restore_is_last_writer_wins() {
-        use std::sync::atomic::AtomicBool;
-
-        let mining = Arc::new(AtomicBool::new(true));
-        let controller = VdfController::new(&mining);
-
-        // Begin: snapshot (true) + disable for the sync window.
-        let pause = VdfSyncPause::begin(controller.clone());
-        assert!(!controller.is_enabled(), "begin() disables mining");
-
-        // Concurrent stop_vdf() during sync — will be lost on restore.
-        controller.stop();
-
-        // Restore the pre-sync snapshot (sync end).
-        pause.restore();
-        assert!(
-            controller.is_enabled(),
-            "restore re-enables to the pre-sync snapshot (last-writer-wins)"
-        );
+    fn info_at_tip(difficulty: u64, is_syncing: bool, chain_id: u64) -> GossipResponse<NodeInfo> {
+        GossipResponse::Accepted(NodeInfo {
+            height: 1,
+            cumulative_difficulty: U256::from(difficulty),
+            is_syncing,
+            chain_id,
+            ..Default::default()
+        })
     }
 
-    /// The panic/abort path: dropping the guard WITHOUT calling `restore()`
-    /// (a sync task that unwinds or is aborted) must still write the snapshot
-    /// back, so mining can never be left stuck disabled.
-    #[test]
-    fn sync_pause_drop_without_restore_still_restores_snapshot() {
-        use std::sync::atomic::AtomicBool;
+    struct SyncHarness {
+        _temp: TempDir,
+        _cache: TempDir,
+        _p2p: TokioServiceHandle,
+        config: Config,
+        peer_list: PeerList,
+        sync_state: ChainSyncState,
+        data_handler: Arc<GossipDataHandler<MempoolStub, BlockDiscoveryStub>>,
+    }
 
-        let mining = Arc::new(AtomicBool::new(true));
-        let controller = VdfController::new(&mining);
+    impl SyncHarness {
+        fn with_state(configure: impl FnOnce(&mut NodeConfig), sync_state: ChainSyncState) -> Self {
+            let (temp, cache) = (
+                TempDirBuilder::new().with_tracing().build(),
+                TempDirBuilder::new().build(),
+            );
+            let db = DatabaseProvider::for_testing(temp.path(), cache.path()).unwrap();
+            let mut nc = NodeConfig::testing();
+            configure(&mut nc);
+            let config = Config::new_with_random_peer_id(nc);
+            let (tx, rx) = PeerNetworkSender::new_with_receiver();
+            let (p2p, peer_list) = spawn_peer_network_service_with_client(
+                db.clone(),
+                &config,
+                noop_reth_peer_sender(),
+                rx,
+                tx,
+                tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
+                tokio::runtime::Handle::current(),
+            );
+            let data_handler = data_handler_stub(&config, &peer_list, db, sync_state.clone());
+            Self {
+                _temp: temp,
+                _cache: cache,
+                _p2p: p2p,
+                config,
+                peer_list,
+                sync_state,
+                data_handler,
+            }
+        }
+    }
+
+    fn service_at_index_height(
+        height: u64,
+        mining_enabled: bool,
+    ) -> (
+        TempDir,
+        Arc<GossipDataHandler<MempoolStub, BlockDiscoveryStub>>,
+        ChainSyncServiceInner<BlockDiscoveryStub, MempoolStub>,
+        VdfController,
+    ) {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut nc = NodeConfig::testing();
+        nc.base_directory = dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(nc);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .unwrap();
+        let pl = PeerList::test_mock().unwrap();
+        let handler = data_handler_stub(&config, &pl, db, ChainSyncState::new(false, false));
+        if height > 0 {
+            push_index_height(&handler.block_index, height);
+        }
+        let controller = VdfController::new(&Arc::new(AtomicBool::new(mining_enabled)));
+        let service = ChainSyncServiceInner::new(
+            handler.sync_state.clone(),
+            handler.peer_list.clone(),
+            handler.config.clone(),
+            handler.block_index.clone(),
+            Arc::clone(&handler.block_pool),
+            Arc::clone(&handler),
+            controller.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        (dir, handler, service, controller)
+    }
+
+    #[test]
+    fn vdf_sync_pause_and_sync_drop_guards() {
+        // 1. VdfSyncPause: pre-sync enabled last-writer-wins, Drop-without-restore, concurrent enable survives
+        let c = VdfController::new(&Arc::new(AtomicBool::new(true)));
+        let pause = VdfSyncPause::begin(c.clone());
+        assert!(!c.is_enabled());
+        c.stop();
+        pause.restore();
+        assert!(c.is_enabled());
 
         {
-            let _pause = VdfSyncPause::begin(controller.clone());
-            assert!(!controller.is_enabled(), "begin() disables mining");
-            // Guard dropped here without restore() — the abort path.
+            let _pause = VdfSyncPause::begin(c.clone());
+            assert!(!c.is_enabled());
         }
+        assert!(c.is_enabled());
 
-        assert!(
-            controller.is_enabled(),
-            "Drop alone must restore the pre-sync snapshot"
-        );
-    }
-
-    /// The fix target: a concurrent enable during a *disabled* sync window must
-    /// survive the restore. `begin` snapshots `false` and disables; an external
-    /// `start_mining()` re-enables mid-sync; the CAS-guarded restore must leave
-    /// the flag enabled instead of clobbering it back to the snapshot.
-    #[test]
-    fn sync_pause_restore_preserves_concurrent_enable_when_snapshot_disabled() {
-        use std::sync::atomic::AtomicBool;
-
-        let mining = Arc::new(AtomicBool::new(false));
-        let controller = VdfController::new(&mining);
-
-        // Begin: snapshot (false) + disable for the sync window.
-        let pause = VdfSyncPause::begin(controller.clone());
-        assert!(!controller.is_enabled(), "begin() disables mining");
-
-        // Concurrent start_mining() during sync — must NOT be lost on restore.
-        controller.start();
-
-        // Restore (sync end): the CAS fails because the flag is now `true`, so
-        // the concurrent enable survives instead of reverting to the snapshot.
+        let c_off = VdfController::new(&Arc::new(AtomicBool::new(false)));
+        let pause = VdfSyncPause::begin(c_off.clone());
+        assert!(!c_off.is_enabled());
+        c_off.start();
         pause.restore();
-        assert!(
-            controller.is_enabled(),
-            "concurrent enable during a disabled sync window survives the CAS-guarded restore"
-        );
-    }
+        assert!(c_off.is_enabled());
 
-    /// The invariant that matters: a task holding the guard can be aborted
-    /// mid-await (e.g. runtime shutdown, or any future cancellation) and the
-    /// flag must still be cleared. A plain store at the end of
-    /// `handle_periodic_sync_check` would miss this path entirely and leave
-    /// every later periodic check silently disabled.
-    #[tokio::test]
-    async fn periodic_check_guard_clears_flag_when_task_is_aborted() {
-        let flag = Arc::new(AtomicBool::new(true));
-        let started = Arc::new(AtomicBool::new(false));
-
-        let flag_clone = Arc::clone(&flag);
-        let started_clone = Arc::clone(&started);
-        let handle = tokio::spawn(async move {
-            let _guard = PeriodicCheckGuard(flag_clone);
-            started_clone.store(true, Ordering::Release);
+        // 2. Unpolled future dropped with runtime clears AtomicFlagGuard
+        let unpolled = Arc::new(AtomicBool::new(true));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let g = AtomicFlagGuard::clear_on_drop(Arc::clone(&unpolled));
+        rt.handle().spawn(async move {
+            let _g = g;
             std::future::pending::<()>().await;
         });
+        drop(rt);
+        assert!(!unpolled.load(Ordering::Acquire));
 
-        // Make sure the guard has actually been constructed before aborting.
-        // Bounded so a task that never runs fails the test instead of hanging.
+        // 3. Early `?` return sets ShutdownFlagGuard
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let exit_err = || -> ChainSyncResult<()> {
+            let _g = AtomicFlagGuard::set_on_drop(Arc::clone(&shutdown));
+            Err(ChainSyncError::Internal("loop bailed".into()))
+        };
+        assert!(exit_err().is_err() && shutdown.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn sync_drop_guards_handle_abort_panic_and_disarm() {
+        // Abort mid-await clears flag
+        let (flag, started) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (f, s) = (Arc::clone(&flag), Arc::clone(&started));
+        let h = tokio::spawn(async move {
+            let _g = AtomicFlagGuard::clear_on_drop(f);
+            s.store(true, Ordering::Release);
+            std::future::pending::<()>().await;
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             while !started.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("spawned task must reach the guard");
+        .unwrap();
+        h.abort();
+        assert!(h.await.unwrap_err().is_cancelled() && !flag.load(Ordering::Acquire));
 
-        handle.abort();
-        let result = handle.await;
-        assert!(result.unwrap_err().is_cancelled());
-        assert!(
-            !flag.load(Ordering::Acquire),
-            "aborting the task must still clear the flag via Drop"
-        );
-    }
-
-    /// The window the abort test cannot reach: a task dropped before its first
-    /// poll. This is why the guard is built at the spawn site — a guard
-    /// constructed in the future body never exists on this path, so the flag
-    /// would stay set and disable every later periodic check.
-    #[test]
-    fn periodic_check_guard_clears_flag_when_task_is_dropped_before_first_poll() {
-        let flag = Arc::new(AtomicBool::new(true));
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("to build a test runtime");
-        let guard = PeriodicCheckGuard(Arc::clone(&flag));
-        runtime.handle().spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        });
-
-        // The runtime is never driven, so dropping it drops an unpolled future.
-        drop(runtime);
-
-        assert!(
-            !flag.load(Ordering::Acquire),
-            "dropping the task before its first poll must still clear the flag"
-        );
-    }
-
-    /// The loop also exits by `?`, not just by `break`, so the flag is set from
-    /// a guard rather than after the loop.
-    #[test]
-    fn shutdown_flag_is_set_on_every_exit_from_the_service_loop() {
-        let flag = Arc::new(AtomicBool::new(false));
-
-        let exit_by_error = || -> ChainSyncResult<()> {
-            let _guard = ShutdownFlagGuard(Arc::clone(&flag));
-            Err(ChainSyncError::Internal("loop bailed".into()))
-        };
-        assert!(exit_by_error().is_err());
-
-        assert!(
-            flag.load(Ordering::Acquire),
-            "an early return must still mark the service as shutting down"
-        );
-    }
-
-    /// A sync task that panics must hand the slot back. Releasing it by hand at
-    /// the end of the task would skip this path, and a slot that is never
-    /// released makes every later sync request a silent no-op.
-    #[tokio::test]
-    async fn sync_task_slot_is_released_when_the_task_panics() {
-        let flag = Arc::new(AtomicBool::new(true));
-
-        let guard = SyncTaskSlotGuard(Arc::clone(&flag));
-        let handle = tokio::spawn(async move {
-            let _guard = guard;
-            panic!("sync task blew up");
-        });
-        assert!(handle.await.unwrap_err().is_panic());
-
-        assert!(
-            !flag.load(Ordering::Acquire),
-            "a panicking sync task must still release the slot"
-        );
-    }
-
-    /// A panic mid-sync must also clear the syncing flag. It gates later sync
-    /// requests and disables gossip broadcast, so leaving it set stops the node
-    /// from both catching up and broadcasting — releasing only the spawn slot
-    /// would not be enough.
-    #[tokio::test]
-    async fn sync_state_is_finished_when_the_task_panics() {
+        // Panic clears slot and finishes sync_state (re-enabling broadcast)
+        let slot = Arc::new(AtomicBool::new(true));
         let sync_state = ChainSyncState::new(false, false);
         sync_state.set_is_syncing(true);
         assert!(!sync_state.is_gossip_broadcast_enabled());
-
-        let guarded_state = sync_state.clone();
-        let handle = tokio::spawn(async move {
-            let _guard = SyncInProgressGuard::new(guarded_state);
-            panic!("sync blew up mid-flight");
+        let (sg, st) = (
+            AtomicFlagGuard::clear_on_drop(Arc::clone(&slot)),
+            sync_state.clone(),
+        );
+        let ph = tokio::spawn(async move {
+            let (_s, _p) = (sg, SyncInProgressGuard::new(st));
+            panic!("sync blew up");
         });
-        assert!(handle.await.unwrap_err().is_panic());
-
+        assert!(ph.await.unwrap_err().is_panic());
         assert!(
-            !sync_state.is_syncing(),
-            "a panicking sync task must clear the syncing flag"
+            !slot.load(Ordering::Acquire)
+                && !sync_state.is_syncing()
+                && sync_state.is_gossip_broadcast_enabled()
         );
-        assert!(
-            sync_state.is_gossip_broadcast_enabled(),
-            "clearing the flag must re-enable gossip broadcast"
-        );
-    }
 
-    /// Once `sync_chain` returns, the flag belongs to its own success and error
-    /// paths again — the guard must not clear a state a later sync just claimed.
-    #[tokio::test]
-    async fn disarmed_sync_guard_leaves_the_syncing_flag_alone() {
-        let sync_state = ChainSyncState::new(false, false);
+        // Disarmed SyncInProgressGuard leaves syncing flag alone
         sync_state.set_is_syncing(true);
-
         {
-            let mut guard = SyncInProgressGuard::new(sync_state.clone());
-            guard.disarm();
+            let mut g = SyncInProgressGuard::new(sync_state.clone());
+            g.disarm();
+        }
+        assert!(sync_state.is_syncing());
+    }
+
+    #[tokio::test]
+    async fn catch_up_sync_and_non_zero_genesis_offline_peers() -> eyre::Result<()> {
+        // 1. Full catch-up with block retry and 2 index pages
+        let start_from = 10;
+        let (block_reqs, calls) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+        let (br_cb, c_info, c_idx) = (
+            Arc::clone(&block_reqs),
+            Arc::clone(&calls),
+            Arc::clone(&calls),
+        );
+        let sync_state = ChainSyncState::new(true, false);
+        let ss_cb = sync_state.clone();
+
+        let srv = FakeGossipServer::new();
+        srv.set_on_info_request(move || {
+            let n = c_info.lock().unwrap().len();
+            GossipResponse::Accepted(NodeInfo {
+                block_index_height: 11,
+                block_index_hash: BlockHash::repeat_byte(if n == 0 { 1 } else { 2 }),
+                ..Default::default()
+            })
+        });
+        srv.set_on_block_index_request(move |q| {
+            let mut c = c_idx.lock().unwrap();
+            let n = c.len();
+            c.push(q);
+            let items = match n {
+                0 => vec![BlockIndexItem {
+                    block_hash: BlockHash::repeat_byte(1),
+                    ..Default::default()
+                }],
+                1 => vec![BlockIndexItem {
+                    block_hash: BlockHash::repeat_byte(2),
+                    ..Default::default()
+                }],
+                _ => vec![],
+            };
+            GossipResponse::Accepted(items)
+        });
+        srv.set_on_pull_data_request(move |req| match req {
+            GossipDataRequestV2::BlockHeader(hash) => {
+                let mut r = br_cb.lock().unwrap();
+                let len = r.len();
+                r.push(hash);
+                if len == 0 {
+                    GossipResponse::Accepted(None)
+                } else {
+                    ss_cb.mark_processed(start_from + len);
+                    let mut hdr = IrysBlockHeader::new_mock_header();
+                    NodeConfig::testing()
+                        .new_random_signer()
+                        .sign_block_header(&mut hdr)
+                        .unwrap();
+                    hdr.block_hash = hash;
+                    GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::new(hdr))))
+                }
+            }
+            _ => GossipResponse::Accepted(None),
+        });
+
+        let addr = srv.spawn();
+        let h = SyncHarness::with_state(
+            |cfg| {
+                cfg.sync_mode = SyncMode::Full;
+                cfg.trusted_peers = vec![peer_addr(addr)];
+                cfg.genesis_peer_discovery_timeout_millis = 10;
+            },
+            sync_state,
+        );
+        h.peer_list
+            .add_or_update_peer(peer_list_item(2, addr, true, 100), true);
+        assert!(h.sync_state.is_syncing());
+
+        sync_chain(
+            h.sync_state.clone(),
+            &h.peer_list,
+            start_from,
+            &h.config,
+            h.data_handler.clone(),
+            &tokio::runtime::Handle::current(),
+        )
+        .await?;
+        {
+            let reqs = calls.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(
+                (reqs[0].height, reqs[0].limit, reqs[1].height, reqs[1].limit),
+                (11, 50, 11, 50)
+            );
+        }
+        assert!(!h.sync_state.is_syncing());
+
+        crate::tests::util::poll_until(Duration::from_secs(5), "block reqs", || {
+            block_reqs.lock().unwrap().len() >= 3
+        })
+        .await?;
+        {
+            let br = block_reqs.lock().unwrap();
+            assert!(
+                br.iter()
+                    .filter(|&&b| b == BlockHash::repeat_byte(1))
+                    .count()
+                    >= 2
+            );
+            assert!(br.contains(&BlockHash::repeat_byte(2)));
         }
 
+        // 2. Non-zero genesis with offline peers skips cleanly and clears is_syncing
+        let h2 = SyncHarness::with_state(
+            |cfg| {
+                cfg.node_mode = NodeMode::Genesis;
+                cfg.trusted_peers = vec![];
+                cfg.genesis_peer_discovery_timeout_millis = 10;
+            },
+            ChainSyncState::new(true, false),
+        );
+        h2.peer_list.add_or_update_peer(
+            peer_list_item(2, SocketAddr::from(([127, 0, 0, 1], 1279)), true, 100),
+            true,
+        );
+        sync_chain(
+            h2.sync_state.clone(),
+            &h2.peer_list,
+            10,
+            &h2.config,
+            h2.data_handler.clone(),
+            &tokio::runtime::Handle::current(),
+        )
+        .await?;
+        assert!(!h2.sync_state.is_syncing());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::second_peer_succeeds(true, 9)]
+    #[case::all_peers_fail(false, 7)]
+    #[tokio::test]
+    async fn pull_unique_highest_blocks_retries_across_peers(
+        #[case] second_succeeds: bool,
+        #[case] hash_byte: u8,
+    ) -> eyre::Result<()> {
+        let tip = BlockHash::repeat_byte(hash_byte);
+        let (c1, c2) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (c1_cb, c2_cb) = (Arc::clone(&c1), Arc::clone(&c2));
+
+        let mk = |count: Arc<AtomicUsize>, succeed: bool| {
+            let s = FakeGossipServer::new();
+            s.set_on_info_request(move || {
+                GossipResponse::Accepted(NodeInfo {
+                    block_hash: tip,
+                    ..Default::default()
+                })
+            });
+            s.set_on_pull_data_request(move |req| match req {
+                GossipDataRequestV2::BlockHeader(hash) => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if succeed {
+                        let mut hdr = irys_testing_utils::new_mock_signed_header();
+                        hdr.block_hash = hash;
+                        GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::new(hdr))))
+                    } else {
+                        GossipResponse::Accepted(None)
+                    }
+                }
+                _ => GossipResponse::Accepted(None),
+            });
+            s.spawn()
+        };
+
+        let h = SyncHarness::with_state(
+            |cfg| cfg.sync_mode = SyncMode::Full,
+            ChainSyncState::new(true, false),
+        );
+        h.peer_list
+            .add_or_update_peer(peer_list_item(0xA0, mk(c1_cb, false), true, 100), true);
+        h.peer_list.add_or_update_peer(
+            peer_list_item(0xB0, mk(c2_cb, second_succeeds), true, 99),
+            true,
+        );
+
+        pull_unique_highest_blocks(
+            &h.peer_list,
+            &h.data_handler.gossip_client,
+            h.data_handler.clone(),
+            false,
+            h.config.node_config.sync.retry_block_request_timeout_secs,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(c1.load(Ordering::SeqCst) >= 1 && c2.load(Ordering::SeqCst) >= 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn synced_peers_sorted_by_cumulative_diff_scenarios() {
+        let client = gossip_client();
+        let info_diff = |syncing, diff| {
+            GossipResponse::Accepted(NodeInfo {
+                is_syncing: syncing,
+                cumulative_difficulty: U256::from(diff),
+                ..Default::default()
+            })
+        };
+        let run = |pl: PeerList| {
+            let c = client.clone();
+            async move {
+                synced_peers_sorted_by_cumulative_diff_with_timeouts(
+                    &pl,
+                    &c,
+                    false,
+                    Duration::from_millis(50),
+                    Duration::from_millis(10),
+                )
+                .await
+            }
+        };
+
+        // 1. One syncing, one ready -> returns ready bucket only
+        let pl = PeerList::test_mock().unwrap();
+        let ok_peer = peer_list_item(0x02, spawn_info(move || info_diff(false, 42)), true, 100);
+        let ok_id = ok_peer.peer_id;
+        pl.add_or_update_peer(
+            peer_list_item(0x01, spawn_info(move || info_diff(true, 10)), true, 100),
+            true,
+        );
+        pl.add_or_update_peer(ok_peer, true);
+        let map = run(pl).await.unwrap();
+        assert_eq!(map.len(), 1);
+        let (diff, peers) = map.into_iter().next().unwrap();
+        assert_eq!((diff, peers.len(), peers[0].0), (U256::from(42), 1, ok_id));
+
+        // 2. All syncing -> times out with specific message
+        let pl = PeerList::test_mock().unwrap();
+        pl.add_or_update_peer(
+            peer_list_item(0x10, spawn_info(move || info_diff(true, 5)), true, 100),
+            true,
+        );
+        pl.add_or_update_peer(
+            peer_list_item(0x11, spawn_info(move || info_diff(true, 8)), true, 100),
+            true,
+        );
+        let err = run(pl).await.unwrap_err();
         assert!(
-            sync_state.is_syncing(),
-            "a disarmed guard must leave the flag as it found it"
+            matches!(err, ChainSyncError::Network(_))
+                && err
+                    .to_string()
+                    .contains("All peers are still syncing after timeout")
+        );
+
+        // 3. Mixed syncing + rejection error -> fails immediately
+        let pl = PeerList::test_mock().unwrap();
+        pl.add_or_update_peer(
+            peer_list_item(0x20, spawn_info(move || info_diff(true, 1)), true, 100),
+            true,
+        );
+        pl.add_or_update_peer(
+            peer_list_item(
+                0x21,
+                spawn_info(|| GossipResponse::Rejected(RejectionReason::GossipDisabled)),
+                true,
+                100,
+            ),
+            true,
+        );
+        let err = run(pl).await.unwrap_err();
+        assert!(
+            matches!(err, ChainSyncError::Network(_))
+                && err
+                    .to_string()
+                    .contains("No peers available after fetching cumulative difficulties")
         );
     }
 
-    mod catch_up_task {
-        use super::*;
-        use crate::tests::util::data_handler_stub;
-        use crate::types::GossipResponse;
-        use irys_database::DatabaseProviderTestExt as _;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
-        use irys_types::{
-            Config, IrysAddress, IrysBlockHeader, IrysPeerId, NodeConfig, PeerAddress,
-            PeerListItem, PeerNetworkSender, PeerScore,
-        };
-        use std::net::SocketAddr;
-        use std::sync::{Arc, Mutex};
-
-        #[tokio::test]
-        async fn should_sync_and_change_status() -> eyre::Result<()> {
-            let temp_dir = TempDirBuilder::new().with_tracing().build();
-            let start_from = 10;
-            let sync_state = ChainSyncState::new(true, false);
-
-            let _cache_dir = TempDirBuilder::new().build();
-            let db =
-                irys_database::DatabaseProvider::for_testing(temp_dir.path(), _cache_dir.path())
-                    .expect("test db setup");
-
-            let block_requests = Arc::new(Mutex::new(vec![]));
-            let block_requests_clone = block_requests.clone();
-            let fake_gossip_server = FakeGossipServer::new();
-            let sync_state_clone = sync_state.clone();
-            fake_gossip_server.set_on_pull_data_request(move |data_request| {
-                match data_request {
-                    GossipDataRequestV2::ExecutionPayload(_) => GossipResponse::Accepted(None),
-                    GossipDataRequestV2::BlockHeader(block_hash) => {
-                        info!("Fake server pull data request: {block_hash:?}");
-                        let mut block_requests = block_requests.lock().unwrap();
-                        let requests_len = block_requests.len();
-                        block_requests.push(block_hash);
-
-                        // Simulating one false response so the block gets requested again
-                        if requests_len == 0 {
-                            GossipResponse::Accepted(None)
-                        } else {
-                            sync_state_clone.mark_processed(start_from + requests_len);
-                            let random_signer = NodeConfig::testing().new_random_signer();
-                            let mut mock_header = IrysBlockHeader::new_mock_header();
-                            random_signer
-                                .sign_block_header(&mut mock_header)
-                                .expect("to sign mock header");
-                            mock_header.block_hash = block_hash;
-                            GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::new(
-                                mock_header,
-                            ))))
-                        }
-                    }
-                    GossipDataRequestV2::Chunk(_) => GossipResponse::Accepted(None),
-                    GossipDataRequestV2::BlockBody(_) => GossipResponse::Accepted(None),
-                    GossipDataRequestV2::Transaction(_) => GossipResponse::Accepted(None),
-                }
-            });
-
-            let calls = Arc::new(Mutex::new(vec![]));
-            let block_index_requests = calls.clone();
-            // The peer advertises the entry at height 11 that its next index
-            // answer gives.
-            let calls_for_info = calls.clone();
-            fake_gossip_server.set_on_info_request(move || {
-                let calls_len = calls_for_info.lock().unwrap().len();
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: 11,
-                    block_index_hash: BlockHash::repeat_byte(if calls_len == 0 { 1 } else { 2 }),
-                    ..NodeInfo::default()
-                })
-            });
-            fake_gossip_server.set_on_block_index_request(move |query| {
-                let mut calls_ref = calls.lock().unwrap();
-                let calls_len = calls_ref.len();
-                calls_ref.push(query);
-
-                // Simulate a process needing to make two calls
-                if calls_len == 0 {
-                    GossipResponse::Accepted(vec![BlockIndexItem {
-                        block_hash: BlockHash::repeat_byte(1),
-                        num_ledgers: 0,
-                        ledgers: vec![],
-                    }])
-                } else if calls_len == 1 {
-                    GossipResponse::Accepted(vec![BlockIndexItem {
-                        block_hash: BlockHash::repeat_byte(2),
-                        num_ledgers: 0,
-                        ledgers: vec![],
-                    }])
-                } else {
-                    GossipResponse::Accepted(vec![])
-                }
-            });
-
-            let fake_gossip_address = fake_gossip_server.spawn();
-            let fake_peer_address = PeerAddress {
-                gossip: fake_gossip_address,
-                api: fake_gossip_address,
-                execution: Default::default(),
-            };
-
-            let mut node_config = NodeConfig::testing();
-            node_config.sync_mode = SyncMode::Full;
-            node_config.trusted_peers = vec![fake_peer_address];
-            node_config.genesis_peer_discovery_timeout_millis = 10;
-            let config = Config::new_with_random_peer_id(node_config);
-
-            let (sender, receiver) = PeerNetworkSender::new_with_receiver();
-
-            let tokio_handle = tokio::runtime::Handle::current();
-            let reth_peer_sender = noop_reth_peer_sender();
-
-            let (_peer_network_handle, peer_list_guard) = spawn_peer_network_service_with_client(
-                db.clone(),
-                &config,
-                reth_peer_sender,
-                receiver,
-                sender,
-                tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-                tokio_handle,
-            );
-
-            let fake_mining_addr = IrysAddress::repeat_byte(2);
-            peer_list_guard.add_or_update_peer(
-                PeerListItem {
-                    peer_id: IrysPeerId::from(fake_mining_addr),
-                    mining_address: fake_mining_addr,
-                    reputation_score: PeerScore::new(100),
-                    response_time: 0,
-                    address: fake_peer_address,
-                    last_seen: 0,
-                    is_online: true,
-                    protocol_version: Default::default(),
-                    ..Default::default()
-                },
-                true,
-            );
-
-            let data_handler =
-                data_handler_stub(&config, &peer_list_guard, db.clone(), sync_state.clone());
-
-            // Check that the sync status is syncing
-            assert!(sync_state.is_syncing());
-
-            sync_chain(
-                sync_state.clone(),
-                &peer_list_guard,
-                10,
-                &config,
-                data_handler,
-                &tokio::runtime::Handle::current(),
-            )
-            .await
-            .expect("to finish catching up");
-
-            // Two calls that got items. The peer advertises no entries above
-            // height 11, so the sync ends with no third call.
-            {
-                let data_requests = block_index_requests.lock().unwrap();
-                assert_eq!(data_requests.len(), 2);
-                debug!("Data requests: {:?}", data_requests);
-                assert_eq!(data_requests[0].height, 11);
-                assert_eq!(data_requests[1].height, 11);
-                assert_eq!(data_requests[0].limit, 50);
-                assert_eq!(data_requests[1].limit, 50);
-            }
-
-            // Check that the sync status has changed to synced
-            assert!(!sync_state.is_syncing());
-
-            // Wait for all block requests to complete (with timeout)
-            let start = std::time::Instant::now();
-            let timeout = Duration::from_secs(5);
-            while start.elapsed() < timeout {
-                let len = block_requests_clone.lock().unwrap().len();
-                if len >= 3 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-
-            let block_requests = block_requests_clone.lock().unwrap();
-            // The first block should have been requested at least twice (initial + retry)
-            let first_block_request_count = block_requests
-                .iter()
-                .filter(|&block_hash| block_hash == &BlockHash::repeat_byte(1))
-                .count();
-            let requested_second_block = block_requests
-                .iter()
-                .find(|&block_hash| block_hash == &BlockHash::repeat_byte(2));
-            assert!(
-                first_block_request_count >= 2,
-                "Expected first block to be requested at least twice (retry), but was requested {} times",
-                first_block_request_count
-            );
-            assert!(requested_second_block.is_some());
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn should_sync_and_change_status_for_the_non_zero_genesis_with_offline_peers()
-        -> eyre::Result<()> {
-            let temp_dir = TempDirBuilder::new().with_tracing().build();
-            let start_from = 10;
-            let sync_state = ChainSyncState::new(true, false);
-
-            let _cache_dir = TempDirBuilder::new().build();
-            let db =
-                irys_database::DatabaseProvider::for_testing(temp_dir.path(), _cache_dir.path())
-                    .expect("test db setup");
-
-            let mut node_config = NodeConfig::testing();
-            node_config.node_mode = NodeMode::Genesis;
-            node_config.trusted_peers = vec![];
-            node_config.genesis_peer_discovery_timeout_millis = 10;
-            let config = Config::new_with_random_peer_id(node_config);
-
-            let (sender, receiver) = PeerNetworkSender::new_with_receiver();
-            let runtime_handle = tokio::runtime::Handle::current();
-            let reth_peer_sender = noop_reth_peer_sender();
-
-            let (_peer_network_handle, peer_list) = spawn_peer_network_service_with_client(
-                db.clone(),
-                &config,
-                reth_peer_sender,
-                receiver,
-                sender,
-                tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-                runtime_handle,
-            );
-
-            let fake_peer_address = PeerAddress {
-                gossip: SocketAddr::from(([127, 0, 0, 1], 1279)),
-                api: SocketAddr::from(([127, 0, 0, 1], 1270)),
-                execution: Default::default(),
-            };
-
-            let fake_mining_addr = IrysAddress::repeat_byte(2);
-            peer_list.add_or_update_peer(
-                PeerListItem {
-                    peer_id: IrysPeerId::from(fake_mining_addr),
-                    mining_address: fake_mining_addr,
-                    reputation_score: PeerScore::new(100),
-                    response_time: 0,
-                    address: fake_peer_address,
-                    last_seen: 0,
-                    is_online: true,
-                    protocol_version: Default::default(),
-                    ..Default::default()
-                },
-                true,
-            );
-
-            let data_handler = data_handler_stub(&config, &peer_list, db, sync_state.clone());
-
-            // Check that the sync status is syncing
-            assert!(sync_state.is_syncing());
-
-            sync_chain(
-                sync_state.clone(),
-                &peer_list,
-                start_from,
-                &config,
-                data_handler,
-                &tokio::runtime::Handle::current(),
-            )
-            .await
-            .expect("to finish catching up");
-
-            // Check that the sync status has changed to synced
-            assert!(!sync_state.is_syncing());
-
-            Ok(())
-        }
+    fn entry_hash(chain: u8, height: u64) -> BlockHash {
+        let mut h = BlockHash::from_low_u64_be(height);
+        h.0[0] = chain;
+        h
     }
 
-    mod post_sync_unique_highest_blocks {
-        use super::*;
-        use crate::tests::util::FakeGossipServer;
-        use crate::tests::util::data_handler_stub;
-        use crate::types::GossipResponse;
-        use eyre::Result as EyreResult;
-        use irys_database::DatabaseProviderTestExt as _;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
-        use irys_types::{
-            Config, IrysAddress, NodeConfig, NodeInfo, PeerAddress, PeerListItem,
-            PeerNetworkSender, PeerScore, SyncMode,
-        };
-        use std::net::SocketAddr;
-        use std::sync::{Arc, Mutex};
-
-        #[tokio::test]
-        async fn should_retry_next_peer_for_same_hash_and_succeed() -> EyreResult<()> {
-            let sync_state = ChainSyncState::new(true, false);
-            let temp_block_hash = BlockHash::repeat_byte(9);
-
-            // Fake servers: first returns None for block, second returns a block
-            let server1 = FakeGossipServer::new();
-            let server2 = FakeGossipServer::new();
-
-            let s1_calls = Arc::new(Mutex::new(0_usize));
-            let s2_calls = Arc::new(Mutex::new(0_usize));
-            let s1_calls_clone = s1_calls.clone();
-            server1.set_on_pull_data_request(move |req| match req {
-                GossipDataRequestV2::BlockHeader(_hash) => {
-                    let mut c = s1_calls_clone.lock().unwrap();
-                    *c += 1;
-                    GossipResponse::Accepted(None)
-                }
-                _ => GossipResponse::Accepted(None),
-            });
-
-            let s2_calls_clone = s2_calls.clone();
-            server2.set_on_pull_data_request(move |req| match req {
-                GossipDataRequestV2::BlockHeader(hash) => {
-                    let mut c = s2_calls_clone.lock().unwrap();
-                    *c += 1;
-                    let mut header = irys_testing_utils::new_mock_signed_header();
-                    header.block_hash = hash;
-                    GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::new(header))))
-                }
-                _ => GossipResponse::Accepted(None),
-            });
-
-            // Set info handler to return the same hash
-            server1.set_on_info_request(move || {
-                let info = NodeInfo {
-                    block_hash: temp_block_hash,
-                    ..NodeInfo::default()
-                };
-                GossipResponse::Accepted(info)
-            });
-            server2.set_on_info_request(move || {
-                let info = NodeInfo {
-                    block_hash: temp_block_hash,
-                    ..NodeInfo::default()
-                };
-                GossipResponse::Accepted(info)
-            });
-
-            let addr1 = server1.spawn();
-            let addr2 = server2.spawn();
-
-            // Config and services
-            let mut node_config = NodeConfig::testing();
-            node_config.sync_mode = SyncMode::Full;
-            let config = Config::new_with_random_peer_id(node_config);
-
-            let retry_timeout = config.node_config.sync.retry_block_request_timeout_secs;
-
-            let (sender, receiver) = PeerNetworkSender::new_with_receiver();
-            let temp_dir = TempDirBuilder::new().with_tracing().build();
-            let _cache_dir = TempDirBuilder::new().build();
-            let db =
-                irys_database::DatabaseProvider::for_testing(temp_dir.path(), _cache_dir.path())
-                    .expect("test db setup");
-
-            let runtime_handle = tokio::runtime::Handle::current();
-            let reth_peer_sender = noop_reth_peer_sender();
-
-            let (_peer_network_handle, peer_list_guard) = spawn_peer_network_service_with_client(
-                db.clone(),
-                &config,
-                reth_peer_sender,
-                receiver,
-                sender,
-                tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-                runtime_handle,
-            );
-
-            // Add two peers reporting the same highest hash
-            let addr_a = IrysAddress::repeat_byte(0xA0);
-            let addr_b = IrysAddress::repeat_byte(0xB0);
-            let peer1 = PeerListItem {
-                peer_id: IrysPeerId::from(addr_a),
-                mining_address: addr_a,
-                reputation_score: PeerScore::new(100),
-                response_time: 0,
-                address: PeerAddress {
-                    gossip: addr1,
-                    api: addr1,
-                    execution: Default::default(),
-                },
-                last_seen: 0,
-                is_online: true,
-                protocol_version: Default::default(),
+    fn entries(chain: u8, first: u64, last: u64) -> Vec<BlockIndexItem> {
+        (first..=last)
+            .map(|h| BlockIndexItem {
+                block_hash: entry_hash(chain, h),
                 ..Default::default()
-            };
-            let peer2 = PeerListItem {
-                peer_id: IrysPeerId::from(addr_b),
-                mining_address: addr_b,
-                reputation_score: PeerScore::new(99),
-                response_time: 0,
-                address: PeerAddress {
-                    gossip: addr2,
-                    api: addr2,
-                    execution: Default::default(),
-                },
-                last_seen: 0,
-                is_online: true,
-                protocol_version: Default::default(),
-                ..Default::default()
-            };
-
-            peer_list_guard.add_or_update_peer(peer1, true);
-            peer_list_guard.add_or_update_peer(peer2, true);
-
-            // Build data handler
-            let db = db.clone();
-            let data_handler = data_handler_stub(&config, &peer_list_guard, db, sync_state.clone());
-
-            // Execute helper
-            pull_unique_highest_blocks::<_, _>(
-                &peer_list_guard,
-                &data_handler.gossip_client,
-                data_handler.clone(),
-                false,
-                retry_timeout,
-            )
-            .await?;
-
-            // Validate retries occurred: first peer attempted, second peer attempted and succeeded
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(
-                *s1_calls.lock().unwrap() >= 1,
-                "expected the first peer to be attempted"
-            );
-            assert!(
-                *s2_calls.lock().unwrap() >= 1,
-                "expected retry to second peer"
-            );
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn should_try_all_peers_when_all_fail() -> EyreResult<()> {
-            let sync_state = ChainSyncState::new(true, false);
-            let temp_block_hash = BlockHash::repeat_byte(7);
-
-            let server1 = FakeGossipServer::new();
-            let server2 = FakeGossipServer::new();
-            let s1_calls = Arc::new(Mutex::new(0_usize));
-            let s2_calls = Arc::new(Mutex::new(0_usize));
-            let s1_calls_clone = s1_calls.clone();
-            server1.set_on_pull_data_request(move |req| match req {
-                GossipDataRequestV2::BlockHeader(_hash) => {
-                    *s1_calls_clone.lock().unwrap() += 1;
-                    GossipResponse::Accepted(None)
-                }
-                _ => GossipResponse::Accepted(None),
-            });
-            let s2_calls_clone = s2_calls.clone();
-            server2.set_on_pull_data_request(move |req| match req {
-                GossipDataRequestV2::BlockHeader(_hash) => {
-                    *s2_calls_clone.lock().unwrap() += 1;
-                    GossipResponse::Accepted(None)
-                }
-                _ => GossipResponse::Accepted(None),
-            });
-
-            server1.set_on_info_request(move || {
-                let info = NodeInfo {
-                    block_hash: temp_block_hash,
-                    ..NodeInfo::default()
-                };
-                GossipResponse::Accepted(info)
-            });
-            server2.set_on_info_request(move || {
-                let info = NodeInfo {
-                    block_hash: temp_block_hash,
-                    ..NodeInfo::default()
-                };
-                GossipResponse::Accepted(info)
-            });
-
-            let addr1: SocketAddr = server1.spawn();
-            let addr2: SocketAddr = server2.spawn();
-
-            let mut node_config = NodeConfig::testing();
-            node_config.sync_mode = SyncMode::Full;
-            let config = Config::new_with_random_peer_id(node_config);
-            let retry_timeout = config.node_config.sync.retry_block_request_timeout_secs;
-
-            let (sender, receiver) = PeerNetworkSender::new_with_receiver();
-            let temp_dir = TempDirBuilder::new().with_tracing().build();
-            let _cache_dir = TempDirBuilder::new().build();
-            let db =
-                irys_database::DatabaseProvider::for_testing(temp_dir.path(), _cache_dir.path())
-                    .expect("test db setup");
-
-            let runtime_handle = tokio::runtime::Handle::current();
-            let reth_peer_sender = noop_reth_peer_sender();
-
-            let (_peer_network_handle, peer_list_guard) = spawn_peer_network_service_with_client(
-                db.clone(),
-                &config,
-                reth_peer_sender,
-                receiver,
-                sender,
-                tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-                runtime_handle,
-            );
-
-            let addr_a = IrysAddress::repeat_byte(0xA1);
-            let addr_b = IrysAddress::repeat_byte(0xB1);
-            let peer1 = PeerListItem {
-                peer_id: IrysPeerId::from(addr_a),
-                mining_address: addr_a,
-                reputation_score: PeerScore::new(100),
-                response_time: 0,
-                address: PeerAddress {
-                    gossip: addr1,
-                    api: addr1,
-                    execution: Default::default(),
-                },
-                last_seen: 0,
-                is_online: true,
-                protocol_version: Default::default(),
-                ..Default::default()
-            };
-            let peer2 = PeerListItem {
-                peer_id: IrysPeerId::from(addr_b),
-                mining_address: addr_b,
-                reputation_score: PeerScore::new(99),
-                response_time: 0,
-                address: PeerAddress {
-                    gossip: addr2,
-                    api: addr2,
-                    execution: Default::default(),
-                },
-                last_seen: 0,
-                is_online: true,
-                protocol_version: Default::default(),
-                ..Default::default()
-            };
-            peer_list_guard.add_or_update_peer(peer1, true);
-            peer_list_guard.add_or_update_peer(peer2, true);
-
-            let db = db.clone();
-            let data_handler = data_handler_stub(&config, &peer_list_guard, db, sync_state.clone());
-
-            pull_unique_highest_blocks::<_, _>(
-                &peer_list_guard,
-                &data_handler.gossip_client,
-                data_handler.clone(),
-                false,
-                retry_timeout,
-            )
-            .await?;
-
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(
-                *s1_calls.lock().unwrap() >= 1 && *s2_calls.lock().unwrap() >= 1,
-                "expected both peers to be attempted"
-            );
-            Ok(())
-        }
+            })
+            .collect()
     }
 
-    mod synced_peers_sorted_by_cumulative_diff_tests {
-        use super::*;
-        use crate::tests::util::FakeGossipServer;
-        use crate::types::GossipResponse;
-        use irys_types::{
-            IrysAddress, IrysPeerId, NodeInfo, PeerAddress, PeerListItem, PeerScore, U256,
-        };
-        use irys_utils::circuit_breaker::CircuitBreakerConfig;
-        use std::net::SocketAddr;
-
-        fn make_peer(byte: u8, addr: SocketAddr) -> PeerListItem {
-            let mining_address = IrysAddress::repeat_byte(byte);
-            PeerListItem {
-                peer_id: IrysPeerId::from(mining_address),
-                mining_address,
-                reputation_score: PeerScore::new(100),
-                response_time: 0,
-                address: PeerAddress {
-                    gossip: addr,
-                    api: addr,
-                    execution: Default::default(),
-                },
-                last_seen: 0,
-                is_online: true,
-                protocol_version: Default::default(),
-                ..Default::default()
-            }
+    fn local_index() -> (TempDir, BlockIndexReadGuard) {
+        let dir = TempDirBuilder::new().build();
+        let index = empty_index(dir.path());
+        for (h, item) in entries(MAIN_CHAIN, 0, START as u64 - 1)
+            .into_iter()
+            .enumerate()
+        {
+            index.read().push_item(&item, h as u64).unwrap();
         }
-
-        fn setup() -> (PeerList, GossipClient) {
-            let peer_list = PeerList::test_mock().expect("test_mock peer list");
-            let gossip_client = GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(5),
-                IrysAddress::repeat_byte(0xFF),
-                IrysPeerId::from([0xAA_u8; 20]),
-                CircuitBreakerConfig::testing(),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            );
-            (peer_list, gossip_client)
-        }
-
-        /// Two servers: one syncing, one not. The non-syncing peer
-        /// should appear in the returned BTreeMap.
-        #[tokio::test]
-        async fn success_non_syncing_peer() {
-            let (peer_list, gossip_client) = setup();
-
-            let server_syncing = FakeGossipServer::new();
-            server_syncing.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    is_syncing: true,
-                    cumulative_difficulty: U256::from(10),
-                    ..NodeInfo::default()
-                })
-            });
-
-            let server_ok = FakeGossipServer::new();
-            server_ok.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    is_syncing: false,
-                    cumulative_difficulty: U256::from(42),
-                    ..NodeInfo::default()
-                })
-            });
-
-            let addr_syncing = server_syncing.spawn();
-            let addr_ok = server_ok.spawn();
-
-            let peer_syncing = make_peer(0x01, addr_syncing);
-            let peer_ok = make_peer(0x02, addr_ok);
-            let expected_peer_id = peer_ok.peer_id;
-
-            peer_list.add_or_update_peer(peer_syncing, true);
-            peer_list.add_or_update_peer(peer_ok, true);
-
-            let result = synced_peers_sorted_by_cumulative_diff_with_timeouts(
-                &peer_list,
-                &gossip_client,
-                false,
-                Duration::from_millis(50),
-                Duration::from_millis(10),
-            )
-            .await;
-
-            let map = result.expect("expected Ok(BTreeMap)");
-            assert_eq!(map.len(), 1, "expected exactly one difficulty bucket");
-            let (difficulty, peers) = map.into_iter().next().unwrap();
-            assert_eq!(difficulty, U256::from(42));
-            assert_eq!(peers.len(), 1);
-            assert_eq!(peers[0].0, expected_peer_id);
-        }
-
-        /// Both peers report is_syncing = true. The function should
-        /// retry until SYNCED_PEER_DISCOVERY_TIMEOUT, then return
-        /// the "still syncing after timeout" error.
-        #[tokio::test]
-        async fn all_peers_syncing_timeout() {
-            let (peer_list, gossip_client) = setup();
-
-            let server1 = FakeGossipServer::new();
-            server1.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    is_syncing: true,
-                    cumulative_difficulty: U256::from(5),
-                    ..NodeInfo::default()
-                })
-            });
-            let server2 = FakeGossipServer::new();
-            server2.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    is_syncing: true,
-                    cumulative_difficulty: U256::from(8),
-                    ..NodeInfo::default()
-                })
-            });
-
-            let addr1 = server1.spawn();
-            let addr2 = server2.spawn();
-
-            peer_list.add_or_update_peer(make_peer(0x10, addr1), true);
-            peer_list.add_or_update_peer(make_peer(0x11, addr2), true);
-
-            let result = synced_peers_sorted_by_cumulative_diff_with_timeouts(
-                &peer_list,
-                &gossip_client,
-                false,
-                Duration::from_millis(50),
-                Duration::from_millis(10),
-            )
-            .await;
-
-            let err = result.expect_err("expected error when all peers are syncing");
-            let msg = format!("{err}");
-            assert!(
-                msg.contains("All peers are still syncing after timeout"),
-                "unexpected error message: {msg}"
-            );
-            assert!(
-                matches!(err, ChainSyncError::Network(_)),
-                "expected ChainSyncError::Network, got: {err:?}"
-            );
-        }
-
-        /// One peer returns is_syncing = true, the other causes a
-        /// network error (via Rejected response). The function
-        /// should fail immediately (no retry).
-        #[tokio::test]
-        async fn mixed_failures_immediate_error() {
-            let (peer_list, gossip_client) = setup();
-
-            let server_syncing = FakeGossipServer::new();
-            server_syncing.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    is_syncing: true,
-                    cumulative_difficulty: U256::from(1),
-                    ..NodeInfo::default()
-                })
-            });
-
-            let server_error = FakeGossipServer::new();
-            server_error.set_on_info_request(|| {
-                GossipResponse::Rejected(crate::types::RejectionReason::GossipDisabled)
-            });
-
-            let addr_syncing = server_syncing.spawn();
-            let addr_error = server_error.spawn();
-
-            peer_list.add_or_update_peer(make_peer(0x20, addr_syncing), true);
-            peer_list.add_or_update_peer(make_peer(0x21, addr_error), true);
-
-            let result = synced_peers_sorted_by_cumulative_diff_with_timeouts(
-                &peer_list,
-                &gossip_client,
-                false,
-                Duration::from_millis(50),
-                Duration::from_millis(10),
-            )
-            .await;
-
-            let err = result.expect_err("expected error when mixed syncing + network failures");
-            let msg = format!("{err}");
-            assert!(
-                msg.contains("No peers available after fetching cumulative difficulties"),
-                "unexpected error message: {msg}"
-            );
-            assert!(
-                matches!(err, ChainSyncError::Network(_)),
-                "expected ChainSyncError::Network, got: {err:?}"
-            );
-        }
+        (dir, index)
     }
 
-    mod get_block_index_tests {
-        use super::behind_trusted_peers_tests::{gossip_client, peer_list_with_trusted};
-        use super::*;
-        use crate::tests::util::{FakeGossipServer, peer_list_item};
-        use crate::types::GossipResponse;
-        use irys_database::DatabaseProvider;
-        use irys_database::DatabaseProviderTestExt as _;
-        use irys_domain::BlockIndex;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{NodeConfig, PeerListItem};
-        use std::sync::atomic::AtomicUsize;
-
-        /// The first height that the sync needs. Our index has the main chain
-        /// entries `0..START`.
-        const START: usize = 5;
-        const LIMIT: usize = 10;
-        const RETRIES: usize = 5;
-        const MAIN_CHAIN: u8 = 0x01;
-        const OTHER_CHAIN: u8 = 0x02;
-
-        fn entry_hash(chain: u8, height: u64) -> BlockHash {
-            let mut hash = BlockHash::from_low_u64_be(height);
-            hash.0[0] = chain;
-            hash
-        }
-
-        /// The entries `first..=last` of `chain`.
-        fn entries(chain: u8, first: u64, last: u64) -> Vec<BlockIndexItem> {
-            (first..=last)
-                .map(|height| BlockIndexItem {
-                    block_hash: entry_hash(chain, height),
-                    ..BlockIndexItem::default()
-                })
-                .collect()
-        }
-
-        fn local_index(dir: &std::path::Path) -> BlockIndexReadGuard {
-            let db = DatabaseProvider::for_testing(dir, &dir.join("cache")).expect("open test db");
-            let index = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db));
-            for (height, item) in entries(MAIN_CHAIN, 0, START as u64 - 1)
-                .into_iter()
-                .enumerate()
-            {
-                index
-                    .read()
-                    .push_item(&item, height as u64)
-                    .expect("push index item");
-            }
-            index
-        }
-
-        /// The entries of `chain` that an index with the last entry at
-        /// `last_height` returns for `query`.
-        fn chain_answer(
-            chain: u8,
-            last_height: u64,
-        ) -> impl Fn(&BlockIndexQuery) -> Vec<BlockIndexItem> + Send + Sync + 'static {
-            move |query| {
-                let first = query.height as u64;
-                let last = last_height.min(first + query.limit as u64 - 1);
-                if first > last {
-                    Vec::new()
-                } else {
-                    entries(chain, first, last)
-                }
-            }
-        }
-
-        /// A source that advertises `cumulative_difficulty`, `index_height` and
-        /// `index_hash`, and answers each index request with `answer`. The
-        /// counter records the index requests that the source gets.
-        fn index_source(
-            peer_byte: u8,
-            cumulative_difficulty: u64,
-            index_height: u64,
-            index_hash: BlockHash,
-            answer: impl Fn(&BlockIndexQuery) -> Vec<BlockIndexItem> + Send + Sync + 'static,
-        ) -> (PeerListItem, Arc<AtomicUsize>) {
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(move || {
-                GossipResponse::Accepted(NodeInfo {
-                    cumulative_difficulty: U256::from(cumulative_difficulty),
-                    block_index_height: index_height,
-                    block_index_hash: index_hash,
-                    ..NodeInfo::default()
-                })
-            });
-            let index_requests = Arc::new(AtomicUsize::new(0));
-            let index_requests_in_server = index_requests.clone();
-            server.set_on_block_index_request(move |query| {
-                index_requests_in_server.fetch_add(1, Ordering::SeqCst);
-                GossipResponse::Accepted(answer(&query))
-            });
-            let peer = peer_list_item(peer_byte, server.spawn(), true, 100);
-            (peer, index_requests)
-        }
-
-        /// A source with the main chain up to `index_height`, whose answers
-        /// agree with its claims.
-        fn consistent_source(
-            peer_byte: u8,
-            cumulative_difficulty: u64,
-            index_height: u64,
-        ) -> (PeerListItem, Arc<AtomicUsize>) {
-            index_source(
-                peer_byte,
-                cumulative_difficulty,
-                index_height,
-                entry_hash(MAIN_CHAIN, index_height),
-                chain_answer(MAIN_CHAIN, index_height),
-            )
-        }
-
-        /// A source with another chain up to `START + 8`, whose answers agree
-        /// with its claims but do not start with our entry.
-        fn source_on_other_chain(peer_byte: u8) -> (PeerListItem, Arc<AtomicUsize>) {
-            index_source(
-                peer_byte,
-                1,
-                START as u64 + 8,
-                entry_hash(OTHER_CHAIN, START as u64 + 8),
-                chain_answer(OTHER_CHAIN, START as u64 + 8),
-            )
-        }
-
-        fn trusted_peer_list(peers: Vec<PeerListItem>) -> PeerList {
-            let trusted = peers.iter().map(|peer| peer.address).collect();
-            peer_list_with_trusted(peers, trusted).1
-        }
-
-        fn score(peer_list: &PeerList, peer: &PeerListItem) -> u16 {
-            peer_list
-                .peer_by_id(&peer.peer_id)
-                .expect("peer in the list")
-                .reputation_score
-                .get()
-        }
-
-        async fn fetch(
-            peer_list: &PeerList,
-            index: &BlockIndexReadGuard,
-            peer_count: usize,
-            trusted_only: bool,
-        ) -> ChainSyncResult<Vec<BlockIndexItem>> {
-            get_block_index(
-                peer_list,
-                &gossip_client(),
-                index,
-                START,
-                LIMIT,
-                peer_count,
-                RETRIES,
-                trusted_only,
-            )
-            .await
-        }
-
-        #[tokio::test]
-        async fn sources_in_a_group_are_asked_at_the_same_time_and_the_longest_valid_answer_wins() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            // Ranked first: it has entries up to START + 2.
-            let (first, first_requests) = consistent_source(0x11, 1, START as u64 + 2);
-            // Ranked second: it advertises START + 1, but its index grew to
-            // START + 6 before the index request.
-            let (second, second_requests) = index_source(
-                0x12,
-                1,
-                START as u64 + 1,
-                entry_hash(MAIN_CHAIN, START as u64 + 1),
-                chain_answer(MAIN_CHAIN, START as u64 + 6),
-            );
-            // It advertises no entries after our tip, so it is not asked.
-            let (third, third_requests) = consistent_source(0x13, 1, START as u64 - 1);
-            let peer_list = trusted_peer_list(vec![first, second, third]);
-
-            let fetched = fetch(&peer_list, &index, 3, true)
-                .await
-                .expect("block index");
-
-            assert_eq!(fetched, entries(MAIN_CHAIN, START as u64, START as u64 + 6));
-            for requests in [first_requests, second_requests] {
-                assert_eq!(requests.load(Ordering::SeqCst), 1);
-            }
-            assert_eq!(third_requests.load(Ordering::SeqCst), 0);
-        }
-
-        #[tokio::test]
-        async fn no_source_advertises_entries_gives_an_empty_index_with_no_request() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let (first, first_requests) = consistent_source(0x11, 1, START as u64 - 1);
-            let (second, second_requests) = consistent_source(0x12, 1, START as u64 - 1);
-            let peer_list = trusted_peer_list(vec![first, second]);
-
-            let fetched = fetch(&peer_list, &index, 2, true)
-                .await
-                .expect("block index");
-
-            assert!(fetched.is_empty());
-            assert_eq!(first_requests.load(Ordering::SeqCst), 0);
-            assert_eq!(second_requests.load(Ordering::SeqCst), 0);
-        }
-
-        /// A source that advertises the main chain up to `START + 2` and
-        /// fails its first `failures` index requests. The counter records the
-        /// index requests that the source gets.
-        fn source_that_fails_first(
-            peer_byte: u8,
-            failures: usize,
-        ) -> (PeerListItem, Arc<AtomicUsize>) {
-            let index_height = START as u64 + 2;
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(move || {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: index_height,
-                    block_index_hash: entry_hash(MAIN_CHAIN, index_height),
-                    ..NodeInfo::default()
-                })
-            });
-            let index_requests = Arc::new(AtomicUsize::new(0));
-            let index_requests_in_server = index_requests.clone();
-            let answer = chain_answer(MAIN_CHAIN, index_height);
-            server.set_on_block_index_request(move |query| {
-                if index_requests_in_server.fetch_add(1, Ordering::SeqCst) < failures {
-                    GossipResponse::Rejected(crate::types::RejectionReason::GossipDisabled)
-                } else {
-                    GossipResponse::Accepted(answer(&query))
-                }
-            });
-            let peer = peer_list_item(peer_byte, server.spawn(), true, 100);
-            (peer, index_requests)
-        }
-
-        #[tokio::test]
-        async fn failed_source_with_entries_is_asked_again_and_a_source_behind_is_not_asked() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let (first, first_requests) = source_that_fails_first(0x11, 1);
-            let (second, second_requests) = consistent_source(0x12, 1, START as u64 - 1);
-            let peer_list = trusted_peer_list(vec![first, second]);
-
-            let fetched = fetch(&peer_list, &index, 1, true)
-                .await
-                .expect("block index");
-
-            assert_eq!(fetched, entries(MAIN_CHAIN, START as u64, START as u64 + 2));
-            assert_eq!(first_requests.load(Ordering::SeqCst), 2);
-            assert_eq!(second_requests.load(Ordering::SeqCst), 0);
-        }
-
-        #[tokio::test]
-        async fn failed_source_with_entries_gives_a_network_error_not_an_empty_index() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let (first, first_requests) = source_that_fails_first(0x11, usize::MAX);
-            let (second, second_requests) = consistent_source(0x12, 1, START as u64 - 1);
-            let peer_list = trusted_peer_list(vec![first, second]);
-
-            let error = fetch(&peer_list, &index, 1, true)
-                .await
-                .expect_err("no valid answer");
-
-            assert!(
-                matches!(error, ChainSyncError::Network(_)),
-                "got: {error:?}"
-            );
-            assert_eq!(first_requests.load(Ordering::SeqCst), RETRIES);
-            assert_eq!(second_requests.load(Ordering::SeqCst), 0);
-        }
-
-        #[tokio::test]
-        async fn sources_that_contradict_their_claims_give_an_empty_index_when_no_other_source_has_entries()
-         {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            // It advertises entries but answers empty.
-            let (first, first_requests) = index_source(
-                0x11,
-                1,
-                START as u64 + 8,
-                entry_hash(MAIN_CHAIN, START as u64 + 8),
-                |_: &BlockIndexQuery| Vec::new(),
-            );
-            let (second, second_requests) = consistent_source(0x12, 1, START as u64 - 1);
-            let peer_list = trusted_peer_list(vec![first.clone(), second]);
-
-            let fetched = fetch(&peer_list, &index, 1, true)
-                .await
-                .expect("block index");
-
-            assert!(fetched.is_empty());
-            assert_eq!(first_requests.load(Ordering::SeqCst), 1);
-            assert!(score(&peer_list, &first) < 100);
-            assert_eq!(second_requests.load(Ordering::SeqCst), 0);
-        }
-
-        #[rstest::rstest]
-        #[case::trusted_mode(true)]
-        #[case::full_mode(false)]
-        #[tokio::test]
-        async fn sources_are_ranked_by_advertised_index_height(#[case] trusted_only: bool) {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            // The higher cumulative difficulty, but the lower index height.
-            let (first, first_requests) = consistent_source(0x11, 100, START as u64 + 1);
-            let (second, _) = consistent_source(0x12, 1, START as u64 + 20);
-            let peers = vec![first, second];
-            let peer_list = if trusted_only {
-                trusted_peer_list(peers)
+    fn chain_answer(
+        chain: u8,
+        last_h: u64,
+    ) -> impl Fn(&BlockIndexQuery) -> Vec<BlockIndexItem> + Send + Sync + 'static {
+        move |q| {
+            let first = q.height as u64;
+            let last = last_h.min(first + q.limit as u64 - 1);
+            if first > last {
+                Vec::new()
             } else {
-                peer_list_with_trusted(peers, vec![]).1
-            };
-
-            let fetched = fetch(&peer_list, &index, 1, trusted_only)
-                .await
-                .expect("block index");
-
-            assert_eq!(
-                fetched,
-                entries(MAIN_CHAIN, START as u64, START as u64 + LIMIT as u64 - 1)
-            );
-            assert_eq!(first_requests.load(Ordering::SeqCst), 0);
-        }
-
-        #[tokio::test]
-        async fn block_index_peer_count_from_the_config_sets_the_group_size() {
-            let mut node_config = NodeConfig::testing();
-            node_config.sync.block_index_peer_count = 2;
-            let params = SyncParams::from_config(&Config::new_with_random_peer_id(node_config));
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let sources: Vec<_> = (0x11..=0x13)
-                .map(|peer_byte| consistent_source(peer_byte, 1, START as u64 + 2))
-                .collect();
-            let peer_list =
-                trusted_peer_list(sources.iter().map(|(peer, _)| peer.clone()).collect());
-
-            fetch(&peer_list, &index, params.block_index_peer_count, true)
-                .await
-                .expect("block index");
-
-            let requests: usize = sources
-                .iter()
-                .map(|(_, requests)| requests.load(Ordering::SeqCst))
-                .sum();
-            assert_eq!(requests, 2);
-        }
-
-        /// Each case is a source ranked first whose answer contradicts its own
-        /// claims. The fetch takes the answer of the next source, and the
-        /// score of the first source goes down.
-        #[rstest::rstest]
-        #[case::other_hash_at_the_advertised_height(index_source(
-            0x11,
-            1,
-            START as u64 + 8,
-            entry_hash(OTHER_CHAIN, START as u64 + 8),
-            chain_answer(MAIN_CHAIN, START as u64 + 8),
-        ))]
-        #[case::empty_while_it_advertises_entries(index_source(
-            0x11,
-            1,
-            START as u64 + 8,
-            entry_hash(MAIN_CHAIN, START as u64 + 8),
-            |_: &BlockIndexQuery| Vec::new(),
-        ))]
-        #[case::shorter_than_the_advertised_height(index_source(
-            0x11,
-            1,
-            START as u64 + 8,
-            entry_hash(MAIN_CHAIN, START as u64 + 8),
-            chain_answer(MAIN_CHAIN, START as u64 + 6),
-        ))]
-        #[case::longer_than_the_limit(index_source(
-            0x11,
-            1,
-            START as u64 + 8,
-            entry_hash(MAIN_CHAIN, START as u64 + 8),
-            |query: &BlockIndexQuery| {
-                entries(
-                    MAIN_CHAIN,
-                    query.height as u64,
-                    (query.height + query.limit) as u64,
-                )
-            },
-        ))]
-        #[tokio::test]
-        async fn answer_that_breaks_a_rule_is_rejected_and_lowers_the_score(
-            #[case] first: (PeerListItem, Arc<AtomicUsize>),
-        ) {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let (first, _) = first;
-            let (second, _) = consistent_source(0x12, 1, START as u64 + 2);
-            let peer_list = trusted_peer_list(vec![first.clone(), second.clone()]);
-
-            let fetched = fetch(&peer_list, &index, 1, true)
-                .await
-                .expect("block index");
-
-            assert_eq!(fetched, entries(MAIN_CHAIN, START as u64, START as u64 + 2));
-            assert!(score(&peer_list, &first) < 100);
-            assert_eq!(score(&peer_list, &second), 100);
-        }
-
-        /// An answer that does not start with our entry is rejected, but our
-        /// own index can be the cause, so the score does not change.
-        #[tokio::test]
-        async fn answer_that_does_not_connect_to_our_index_does_not_lower_the_score() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let (first, first_requests) = source_on_other_chain(0x11);
-            let (second, _) = consistent_source(0x12, 1, START as u64 + 2);
-            let peer_list = trusted_peer_list(vec![first.clone(), second]);
-
-            let fetched = fetch(&peer_list, &index, 1, true)
-                .await
-                .expect("block index");
-
-            assert_eq!(fetched, entries(MAIN_CHAIN, START as u64, START as u64 + 2));
-            assert_eq!(first_requests.load(Ordering::SeqCst), 1);
-            assert_eq!(score(&peer_list, &first), 100);
-        }
-
-        /// No source is asked again after a rejection, and no score changes.
-        #[tokio::test]
-        async fn every_answer_that_does_not_connect_gives_a_local_index_error() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let sources = [source_on_other_chain(0x11), source_on_other_chain(0x12)];
-            let peer_list =
-                trusted_peer_list(sources.iter().map(|(peer, _)| peer.clone()).collect());
-
-            let error = fetch(&peer_list, &index, 1, true)
-                .await
-                .expect_err("no valid answer");
-
-            assert!(
-                matches!(error, ChainSyncError::LocalIndexMismatch(_)),
-                "got: {error:?}"
-            );
-            for (peer, requests) in &sources {
-                assert_eq!(requests.load(Ordering::SeqCst), 1);
-                assert_eq!(score(&peer_list, peer), 100);
+                entries(chain, first, last)
             }
         }
+    }
 
-        /// An answer that contradicts its own claims is a fault of that peer,
-        /// so the error is not a local index error.
-        #[tokio::test]
-        async fn answer_that_contradicts_its_claims_gives_a_network_error() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let (first, _) = source_on_other_chain(0x11);
-            // It advertises entries but answers empty.
-            let (second, _) = index_source(
-                0x12,
-                1,
-                START as u64 + 8,
-                entry_hash(MAIN_CHAIN, START as u64 + 8),
-                |_: &BlockIndexQuery| Vec::new(),
-            );
-            let peer_list = trusted_peer_list(vec![first, second]);
+    fn index_source(
+        byte: u8,
+        diff: u64,
+        height: u64,
+        hash: BlockHash,
+        answer: impl Fn(&BlockIndexQuery) -> Vec<BlockIndexItem> + Send + Sync + 'static,
+    ) -> (PeerListItem, Arc<AtomicUsize>) {
+        let s = FakeGossipServer::new();
+        s.set_on_info_request(move || {
+            GossipResponse::Accepted(NodeInfo {
+                cumulative_difficulty: U256::from(diff),
+                block_index_height: height,
+                block_index_hash: hash,
+                ..Default::default()
+            })
+        });
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let r = Arc::clone(&reqs);
+        s.set_on_block_index_request(move |q| {
+            r.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(answer(&q))
+        });
+        (peer_list_item(byte, s.spawn(), true, 100), reqs)
+    }
 
-            let error = fetch(&peer_list, &index, 2, true)
+    fn consistent_source(byte: u8, diff: u64, h: u64) -> (PeerListItem, Arc<AtomicUsize>) {
+        index_source(
+            byte,
+            diff,
+            h,
+            entry_hash(MAIN_CHAIN, h),
+            chain_answer(MAIN_CHAIN, h),
+        )
+    }
+
+    fn other_chain_source(byte: u8) -> (PeerListItem, Arc<AtomicUsize>) {
+        let h = START as u64 + 8;
+        index_source(
+            byte,
+            1,
+            h,
+            entry_hash(OTHER_CHAIN, h),
+            chain_answer(OTHER_CHAIN, h),
+        )
+    }
+
+    fn source_failing_first(byte: u8, failures: usize) -> (PeerListItem, Arc<AtomicUsize>) {
+        let h = START as u64 + 2;
+        let s = FakeGossipServer::new();
+        s.set_on_info_request(move || {
+            GossipResponse::Accepted(NodeInfo {
+                block_index_height: h,
+                block_index_hash: entry_hash(MAIN_CHAIN, h),
+                ..Default::default()
+            })
+        });
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let (r, ans) = (Arc::clone(&reqs), chain_answer(MAIN_CHAIN, h));
+        s.set_on_block_index_request(move |q| {
+            if r.fetch_add(1, Ordering::SeqCst) < failures {
+                GossipResponse::Rejected(RejectionReason::GossipDisabled)
+            } else {
+                GossipResponse::Accepted(ans(&q))
+            }
+        });
+        (peer_list_item(byte, s.spawn(), true, 100), reqs)
+    }
+
+    fn peer_score(pl: &PeerList, p: &PeerListItem) -> u16 {
+        pl.peer_by_id(&p.peer_id).unwrap().reputation_score.get()
+    }
+
+    async fn fetch_index(
+        pl: &PeerList,
+        idx: &BlockIndexReadGuard,
+        peer_count: usize,
+        trusted_only: bool,
+    ) -> ChainSyncResult<Vec<BlockIndexItem>> {
+        get_block_index(
+            pl,
+            &gossip_client(),
+            idx,
+            START,
+            LIMIT,
+            peer_count,
+            RETRIES,
+            trusted_only,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_block_index_grouping_retries_anchors_and_bounds() {
+        let (_dir, index) = local_index();
+
+        // 1. Parallel group picks longest valid (grown) answer; behind source not asked
+        let (p1, r1) = consistent_source(0x11, 1, START as u64 + 2);
+        let (p2, r2) = index_source(
+            0x12,
+            1,
+            START as u64 + 1,
+            entry_hash(MAIN_CHAIN, START as u64 + 1),
+            chain_answer(MAIN_CHAIN, START as u64 + 6),
+        );
+        let (p3, r3) = consistent_source(0x13, 1, START as u64 - 1);
+        let fetched = fetch_index(&trusted_peer_list(vec![p1, p2, p3]), &index, 3, true)
+            .await
+            .unwrap();
+        assert_eq!(fetched, entries(MAIN_CHAIN, START as u64, START as u64 + 6));
+        assert_eq!(
+            (
+                r1.load(Ordering::SeqCst),
+                r2.load(Ordering::SeqCst),
+                r3.load(Ordering::SeqCst)
+            ),
+            (1, 1, 0)
+        );
+
+        // 2. No source advertises entries -> empty index, 0 requests
+        let ((a, ra), (b, rb)) = (
+            consistent_source(0x21, 1, START as u64 - 1),
+            consistent_source(0x22, 1, START as u64 - 1),
+        );
+        assert!(
+            fetch_index(&trusted_peer_list(vec![a, b]), &index, 2, true)
                 .await
-                .expect_err("no valid answer");
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            (ra.load(Ordering::SeqCst), rb.load(Ordering::SeqCst)),
+            (0, 0)
+        );
 
-            assert!(
-                matches!(error, ChainSyncError::Network(_)),
-                "got: {error:?}"
-            );
+        // 3. Config block_index_peer_count caps group size
+        let mut nc = NodeConfig::testing();
+        nc.sync.block_index_peer_count = 2;
+        let params = SyncParams::from_config(&Config::new_with_random_peer_id(nc));
+        let srcs: Vec<_> = (0x31..=0x33)
+            .map(|b| consistent_source(b, 1, START as u64 + 2))
+            .collect();
+        fetch_index(
+            &trusted_peer_list(srcs.iter().map(|(p, _)| p.clone()).collect()),
+            &index,
+            params.block_index_peer_count,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            srcs.iter()
+                .map(|(_, r)| r.load(Ordering::SeqCst))
+                .sum::<usize>(),
+            2
+        );
+
+        // 4. Transient failure retries & succeeds; persistent failure -> Network after RETRIES; contradicting only ahead -> empty + penalized
+        let ((f1, rf1), (bh1, rbh1)) = (
+            source_failing_first(0x41, 1),
+            consistent_source(0x42, 1, START as u64 - 1),
+        );
+        assert_eq!(
+            fetch_index(&trusted_peer_list(vec![f1, bh1]), &index, 1, true)
+                .await
+                .unwrap(),
+            entries(MAIN_CHAIN, START as u64, START as u64 + 2)
+        );
+        assert_eq!(
+            (rf1.load(Ordering::SeqCst), rbh1.load(Ordering::SeqCst)),
+            (2, 0)
+        );
+
+        let ((f2, rf2), (bh2, rbh2)) = (
+            source_failing_first(0x43, usize::MAX),
+            consistent_source(0x44, 1, START as u64 - 1),
+        );
+        assert!(matches!(
+            fetch_index(&trusted_peer_list(vec![f2, bh2]), &index, 1, true)
+                .await
+                .unwrap_err(),
+            ChainSyncError::Network(_)
+        ));
+        assert_eq!(
+            (rf2.load(Ordering::SeqCst), rbh2.load(Ordering::SeqCst)),
+            (RETRIES, 0)
+        );
+
+        let (bad, rbad) = index_source(
+            0x45,
+            1,
+            START as u64 + 8,
+            entry_hash(MAIN_CHAIN, START as u64 + 8),
+            |_| Vec::new(),
+        );
+        let (bh3, rbh3) = consistent_source(0x46, 1, START as u64 - 1);
+        let pl = trusted_peer_list(vec![bad.clone(), bh3]);
+        assert!(fetch_index(&pl, &index, 1, true).await.unwrap().is_empty());
+        assert_eq!(
+            (rbad.load(Ordering::SeqCst), rbh3.load(Ordering::SeqCst)),
+            (1, 0)
+        );
+        assert!(peer_score(&pl, &bad) < 100);
+
+        // 5. Anchor mismatch: fallback keeps score; all mismatch -> LocalIndexMismatch; mixed -> Network; rejected excluded across retries (score 95)
+        let ((o1, ro1), (g1, _)) = (
+            other_chain_source(0x51),
+            consistent_source(0x52, 1, START as u64 + 2),
+        );
+        let pl = trusted_peer_list(vec![o1.clone(), g1]);
+        assert_eq!(
+            fetch_index(&pl, &index, 1, true).await.unwrap(),
+            entries(MAIN_CHAIN, START as u64, START as u64 + 2)
+        );
+        assert_eq!((ro1.load(Ordering::SeqCst), peer_score(&pl, &o1)), (1, 100));
+
+        let srcs = [other_chain_source(0x53), other_chain_source(0x54)];
+        let pl = trusted_peer_list(srcs.iter().map(|(p, _)| p.clone()).collect());
+        assert!(matches!(
+            fetch_index(&pl, &index, 1, true).await.unwrap_err(),
+            ChainSyncError::LocalIndexMismatch(_)
+        ));
+        for (p, r) in &srcs {
+            assert_eq!((r.load(Ordering::SeqCst), peer_score(&pl, p)), (1, 100));
         }
 
-        /// With a batch at the server maximum, the anchored query asks for
-        /// the anchor entry and one new entry fewer, not more than the
-        /// server accepts.
-        #[tokio::test]
-        async fn anchored_query_does_not_exceed_the_server_maximum() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let index_height = START as u64 + 2 * MAX_BLOCK_INDEX_QUERY_LIMIT as u64;
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(move || {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: index_height,
-                    block_index_hash: entry_hash(MAIN_CHAIN, index_height),
-                    ..NodeInfo::default()
-                })
-            });
-            // The server rejects a limit above its maximum.
-            let answer = chain_answer(MAIN_CHAIN, index_height);
-            server.set_on_block_index_request(move |query| {
-                if query.limit > MAX_BLOCK_INDEX_QUERY_LIMIT {
-                    GossipResponse::Rejected(crate::types::RejectionReason::InvalidData)
-                } else {
-                    GossipResponse::Accepted(answer(&query))
-                }
-            });
-            let peer_list =
-                trusted_peer_list(vec![peer_list_item(0x11, server.spawn(), true, 100)]);
+        let (o2, _) = other_chain_source(0x55);
+        let (bad2, _) = index_source(
+            0x56,
+            1,
+            START as u64 + 8,
+            entry_hash(MAIN_CHAIN, START as u64 + 8),
+            |_| Vec::new(),
+        );
+        assert!(matches!(
+            fetch_index(&trusted_peer_list(vec![o2, bad2]), &index, 2, true)
+                .await
+                .unwrap_err(),
+            ChainSyncError::Network(_)
+        ));
 
-            let fetched = get_block_index(
-                &peer_list,
-                &gossip_client(),
-                &index,
-                START,
-                MAX_BLOCK_INDEX_QUERY_LIMIT,
-                1,
-                RETRIES,
-                true,
+        let (bad3, rbad3) = index_source(
+            0x57,
+            1,
+            START as u64 + 8,
+            entry_hash(MAIN_CHAIN, START as u64 + 8),
+            |_| Vec::new(),
+        );
+        let (fail3, _) = source_failing_first(0x58, usize::MAX);
+        let pl = trusted_peer_list(vec![bad3.clone(), fail3]);
+        assert!(fetch_index(&pl, &index, 2, true).await.is_err());
+        assert_eq!(
+            (rbad3.load(Ordering::SeqCst), peer_score(&pl, &bad3)),
+            (1, 95)
+        );
+
+        // 6. Anchored query caps at MAX_BLOCK_INDEX_QUERY_LIMIT; batch 0 asks for DEFAULT + 1
+        let max_h = START as u64 + 2 * MAX_BLOCK_INDEX_QUERY_LIMIT as u64;
+        let srv = FakeGossipServer::new();
+        srv.set_on_info_request(move || {
+            GossipResponse::Accepted(NodeInfo {
+                block_index_height: max_h,
+                block_index_hash: entry_hash(MAIN_CHAIN, max_h),
+                ..Default::default()
+            })
+        });
+        let ans = chain_answer(MAIN_CHAIN, max_h);
+        srv.set_on_block_index_request(move |q| {
+            if q.limit > MAX_BLOCK_INDEX_QUERY_LIMIT {
+                GossipResponse::Rejected(RejectionReason::InvalidData)
+            } else {
+                GossipResponse::Accepted(ans(&q))
+            }
+        });
+        let fetched = get_block_index(
+            &trusted_peer_list(vec![peer_list_item(0x61, srv.spawn(), true, 100)]),
+            &gossip_client(),
+            &index,
+            START,
+            MAX_BLOCK_INDEX_QUERY_LIMIT,
+            1,
+            RETRIES,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fetched,
+            entries(
+                MAIN_CHAIN,
+                START as u64,
+                (START + MAX_BLOCK_INDEX_QUERY_LIMIT - 2) as u64
             )
-            .await
-            .expect("block index");
+        );
 
-            assert_eq!(
-                fetched,
+        for (ans_len, exp_len) in [
+            (
+                DEFAULT_BLOCK_INDEX_QUERY_LIMIT + 1,
+                DEFAULT_BLOCK_INDEX_QUERY_LIMIT,
+            ),
+            (DEFAULT_BLOCK_INDEX_QUERY_LIMIT, 0),
+        ] {
+            let h = START as u64 + 2 * DEFAULT_BLOCK_INDEX_QUERY_LIMIT as u64;
+            let sent = Arc::new(AtomicUsize::new(0));
+            let sent_cb = Arc::clone(&sent);
+            let (p, _) = index_source(0x62, 1, h, entry_hash(MAIN_CHAIN, h), move |q| {
+                sent_cb.store(q.limit, Ordering::SeqCst);
                 entries(
                     MAIN_CHAIN,
-                    START as u64,
-                    (START + MAX_BLOCK_INDEX_QUERY_LIMIT - 2) as u64
+                    q.height as u64,
+                    q.height as u64 + ans_len as u64 - 1,
                 )
-            );
-        }
-
-        /// A batch size of 0 asks for the default page size explicitly, so a
-        /// short answer breaks the length rule.
-        #[rstest::rstest]
-        #[case::full_page(DEFAULT_BLOCK_INDEX_QUERY_LIMIT + 1, DEFAULT_BLOCK_INDEX_QUERY_LIMIT)]
-        // The only source breaks its claims, so there is nothing to fetch.
-        #[case::short_page(DEFAULT_BLOCK_INDEX_QUERY_LIMIT, 0)]
-        #[tokio::test]
-        async fn zero_batch_size_asks_for_the_default_page(
-            #[case] answer_length: usize,
-            #[case] fetched_length: usize,
-        ) {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            let index_height = START as u64 + 2 * DEFAULT_BLOCK_INDEX_QUERY_LIMIT as u64;
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(move || {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: index_height,
-                    block_index_hash: entry_hash(MAIN_CHAIN, index_height),
-                    ..NodeInfo::default()
-                })
             });
-            let sent_limit = Arc::new(AtomicUsize::new(0));
-            let sent_limit_in_server = Arc::clone(&sent_limit);
-            server.set_on_block_index_request(move |query| {
-                sent_limit_in_server.store(query.limit, std::sync::atomic::Ordering::SeqCst);
-                let first = query.height as u64;
-                GossipResponse::Accepted(entries(
-                    MAIN_CHAIN,
-                    first,
-                    first + answer_length as u64 - 1,
-                ))
-            });
-            let peer_list =
-                trusted_peer_list(vec![peer_list_item(0x11, server.spawn(), true, 100)]);
-
-            let fetched = get_block_index(
-                &peer_list,
+            let got = get_block_index(
+                &trusted_peer_list(vec![p]),
                 &gossip_client(),
                 &index,
                 START,
@@ -4239,1268 +3593,523 @@ mod tests {
                 RETRIES,
                 true,
             )
-            .await;
-
-            // The anchored query asks for the anchor entry and a full page.
+            .await
+            .unwrap();
             assert_eq!(
-                sent_limit.load(std::sync::atomic::Ordering::SeqCst),
+                sent.load(Ordering::SeqCst),
                 DEFAULT_BLOCK_INDEX_QUERY_LIMIT + 1
             );
-            let fetched = fetched.expect("block index");
             assert_eq!(
-                fetched,
-                entries(
-                    MAIN_CHAIN,
-                    START as u64,
-                    (START + fetched_length) as u64 - 1
-                )
-            );
-        }
-
-        #[tokio::test]
-        async fn rejected_source_is_not_asked_again_in_the_same_fetch() {
-            let dir = TempDirBuilder::new().build();
-            let index = local_index(dir.path());
-            // It advertises entries but answers empty.
-            let (first, first_requests) = index_source(
-                0x11,
-                1,
-                START as u64 + 8,
-                entry_hash(MAIN_CHAIN, START as u64 + 8),
-                |_: &BlockIndexQuery| Vec::new(),
-            );
-            // It fails each index request, so the fetch uses all its retries.
-            let failing_server = FakeGossipServer::new();
-            failing_server.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: START as u64 + 8,
-                    ..NodeInfo::default()
-                })
-            });
-            failing_server.set_on_block_index_request(|_| {
-                GossipResponse::Rejected(crate::types::RejectionReason::GossipDisabled)
-            });
-            let second = peer_list_item(0x12, failing_server.spawn(), true, 100);
-            let peer_list = trusted_peer_list(vec![first.clone(), second]);
-
-            fetch(&peer_list, &index, 2, true)
-                .await
-                .expect_err("no valid answer");
-
-            assert_eq!(first_requests.load(Ordering::SeqCst), 1);
-            assert_eq!(score(&peer_list, &first), 95);
-        }
-
-        #[rstest::rstest]
-        // The peer has entries START..=20: the full page.
-        #[case(20, LIMIT, true)]
-        #[case(20, LIMIT - 1, false)]
-        #[case(20, LIMIT + 1, false)]
-        // The peer has entries START..=7: three entries.
-        #[case(7, 3, true)]
-        #[case(7, 2, false)]
-        // The index grew after `/info`.
-        #[case(7, 4, true)]
-        #[case(7, LIMIT, true)]
-        // The peer has no entries from START.
-        #[case(START as u64 - 1, 0, true)]
-        #[case(0, 0, true)]
-        #[case(START as u64, 0, false)]
-        fn answer_length_rule(
-            #[case] advertised_index_height: u64,
-            #[case] answer_length: usize,
-            #[case] matches: bool,
-        ) {
-            assert_eq!(
-                index_answer_length_matches(advertised_index_height, START, LIMIT, answer_length),
-                matches
-            );
-        }
-    }
-
-    /// The periodic behind-check asks the configured trusted set. The online
-    /// flag is for peer selection, not for "who is trusted".
-    mod behind_trusted_peers_tests {
-        use super::*;
-        use crate::tests::util::{FakeGossipServer, peer_list_item};
-        use crate::types::GossipResponse;
-        use irys_database::DatabaseProvider;
-        use irys_database::DatabaseProviderTestExt as _;
-        use irys_domain::BlockIndex;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{
-            IrysAddress, IrysPeerId, NodeConfig, NodeInfo, PeerAddress, PeerListItem,
-            PeerNetworkSender, PeerScore,
-        };
-        use irys_utils::circuit_breaker::CircuitBreakerConfig;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        pub(super) fn gossip_client() -> GossipClient {
-            GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(5),
-                IrysAddress::repeat_byte(0xFF),
-                IrysPeerId::from([0xAA_u8; 20]),
-                CircuitBreakerConfig::testing(),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            )
-        }
-
-        pub(super) fn peer_list_with_trusted(
-            peers: Vec<PeerListItem>,
-            trusted: Vec<PeerAddress>,
-        ) -> (Config, PeerList) {
-            let mut node_config = NodeConfig::testing();
-            node_config.trusted_peers = trusted;
-            let config = Config::new_with_random_peer_id(node_config);
-            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-            let peer_list = PeerList::from_peers(
-                peers,
-                PeerNetworkSender::new(sender),
-                &config,
-                tokio::sync::broadcast::channel(8).0,
-            )
-            .expect("peer list");
-            (config, peer_list)
-        }
-
-        fn empty_index(dir: &std::path::Path) -> BlockIndexReadGuard {
-            let db = DatabaseProvider::for_testing(dir, &dir.join("cache")).expect("open test db");
-            BlockIndexReadGuard::new(BlockIndex::new_for_testing(db))
-        }
-
-        fn push_index_height(index: &BlockIndexReadGuard, height: u64) {
-            index
-                .read()
-                .push_item(
-                    &BlockIndexItem {
-                        block_hash: irys_types::H256::repeat_byte(height as u8),
-                        ..BlockIndexItem::default()
-                    },
-                    height,
-                )
-                .expect("push index item");
-        }
-
-        fn info_at_height(height: u64) -> GossipResponse<NodeInfo> {
-            GossipResponse::Accepted(NodeInfo {
-                block_index_height: height,
-                ..NodeInfo::default()
-            })
-        }
-
-        /// Testing migration depth is 6, so an empty index (height 0) is behind
-        /// when a trusted index tip is above 12.
-        #[tokio::test]
-        async fn offline_trusted_peer_is_queried_for_the_behind_check() {
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(|| info_at_height(100));
-            let addr = server.spawn();
-
-            let peer = peer_list_item(0x31, addr, false, PeerScore::MAX);
-            let peer_id = peer.peer_id;
-            let (config, peer_list) = peer_list_with_trusted(
-                vec![peer],
-                vec![PeerAddress {
-                    gossip: addr,
-                    api: addr,
-                    execution: Default::default(),
-                }],
-            );
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-
-            let status = is_local_index_is_behind_trusted_peers(
-                &config,
-                &peer_list,
-                &gossip_client(),
-                &index,
-            )
-            .await;
-
-            assert!(
-                status
-                    .expect("an offline trusted peer must still be asked")
-                    .behind
-            );
-            assert!(
-                !peer_list.get_peer(&peer_id).expect("peer exists").is_online,
-                "the behind-check must not mark the peer online"
-            );
-        }
-
-        #[tokio::test]
-        async fn untrusted_peer_height_does_not_count() {
-            let trusted_server = FakeGossipServer::new();
-            trusted_server.set_on_info_request(|| info_at_height(1));
-            let trusted_addr = trusted_server.spawn();
-
-            let untrusted_hits = Arc::new(AtomicUsize::new(0));
-            let hits = Arc::clone(&untrusted_hits);
-            let untrusted_server = FakeGossipServer::new();
-            untrusted_server.set_on_info_request(move || {
-                hits.fetch_add(1, Ordering::SeqCst);
-                info_at_height(10_000)
-            });
-            let untrusted_addr = untrusted_server.spawn();
-
-            let trusted = peer_list_item(0x32, trusted_addr, false, PeerScore::MAX);
-            let untrusted = peer_list_item(0x33, untrusted_addr, true, PeerScore::MAX);
-            let (config, peer_list) = peer_list_with_trusted(
-                vec![trusted, untrusted],
-                vec![PeerAddress {
-                    gossip: trusted_addr,
-                    api: trusted_addr,
-                    execution: Default::default(),
-                }],
-            );
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-
-            let status = is_local_index_is_behind_trusted_peers(
-                &config,
-                &peer_list,
-                &gossip_client(),
-                &index,
-            )
-            .await;
-
-            assert!(
-                !status
-                    .expect("the offline trusted peer answers with a low tip")
-                    .behind,
-                "an untrusted tip must not make the local index look behind"
-            );
-            assert_eq!(
-                untrusted_hits.load(Ordering::SeqCst),
-                0,
-                "the behind-check must not query an untrusted peer"
-            );
-        }
-
-        #[tokio::test]
-        async fn empty_trusted_set_errors() {
-            let (config, peer_list) = peer_list_with_trusted(vec![], vec![]);
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-
-            let err = is_local_index_is_behind_trusted_peers(
-                &config,
-                &peer_list,
-                &gossip_client(),
-                &index,
-            )
-            .await
-            .expect_err("an empty trusted set is an error");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("No trusted peers available") && !msg.contains("that are online"),
-                "unexpected error message: {msg}"
-            );
-        }
-
-        #[tokio::test]
-        async fn trusted_peer_that_does_not_answer_errors() {
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(|| {
-                GossipResponse::Rejected(crate::types::RejectionReason::GossipDisabled)
-            });
-            let addr = server.spawn();
-            let peer = peer_list_item(0x34, addr, false, PeerScore::MAX);
-            let (config, peer_list) = peer_list_with_trusted(
-                vec![peer],
-                vec![PeerAddress {
-                    gossip: addr,
-                    api: addr,
-                    execution: Default::default(),
-                }],
-            );
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-
-            let err = is_local_index_is_behind_trusted_peers(
-                &config,
-                &peer_list,
-                &gossip_client(),
-                &index,
-            )
-            .await
-            .expect_err("no answer is an error");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("Wasn't able to fetch node info from any of the trusted peers"),
-                "unexpected error message: {msg}"
-            );
-        }
-
-        fn trusted_address(server: FakeGossipServer) -> PeerAddress {
-            let addr = server.spawn();
-            PeerAddress {
-                gossip: addr,
-                api: addr,
-                execution: Default::default(),
-            }
-        }
-
-        /// Not the default chain id of `NodeInfo`. A report must name this chain.
-        const TEST_CHAIN_ID: u64 = 1270;
-
-        fn info_at_tip(difficulty: u64, is_syncing: bool) -> GossipResponse<NodeInfo> {
-            GossipResponse::Accepted(NodeInfo {
-                // The same at every tip: height does not show the heavier fork.
-                height: 1,
-                cumulative_difficulty: U256::from(difficulty),
-                is_syncing,
-                chain_id: TEST_CHAIN_ID,
-                ..NodeInfo::default()
-            })
-        }
-
-        /// Blocks arrive slowly, with the tip still below the trusted tip. The wait
-        /// must not end before the last one.
-        #[tokio::test]
-        async fn tip_wait_ends_only_at_the_heaviest_trusted_tip() {
-            let low = FakeGossipServer::new();
-            low.set_on_info_request(|| info_at_tip(6, false));
-            let high = FakeGossipServer::new();
-            high.set_on_info_request(|| info_at_tip(9, false));
-            let trusted = [trusted_address(low), trusted_address(high)];
-
-            let client = gossip_client();
-            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
-            let local = AtomicUsize::new(6);
-            let mut wait = std::pin::pin!(wait_for_peer_tip(
-                &trusted,
-                &peer_list,
-                &client,
-                TEST_CHAIN_ID,
-                || U256::from(local.load(Ordering::SeqCst)),
-            ));
-            for difficulty in 6..9 {
-                local.store(difficulty, Ordering::SeqCst);
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(600), &mut wait)
-                        .await
-                        .is_err(),
-                    "the wait ended at difficulty {difficulty}"
-                );
-            }
-            local.store(9, Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(5), wait)
-                .await
-                .expect("the wait ends at the trusted tip");
-        }
-
-        /// The tip of a syncing peer can be old, so it is not a target. The wait asks
-        /// again until the peer is in sync.
-        #[tokio::test]
-        async fn tip_wait_does_not_use_the_tip_of_a_syncing_peer() {
-            let requests = Arc::new(AtomicUsize::new(0));
-            let server = FakeGossipServer::new();
-            let seen = Arc::clone(&requests);
-            server.set_on_info_request(move || match seen.fetch_add(1, Ordering::SeqCst) {
-                0 => info_at_tip(1, true),
-                _ => info_at_tip(3, false),
-            });
-            let trusted = [trusted_address(server)];
-            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
-
-            tokio::time::timeout(
-                Duration::from_secs(20),
-                wait_for_peer_tip(
-                    &trusted,
-                    &peer_list,
-                    &gossip_client(),
-                    TEST_CHAIN_ID,
-                    || U256::from(3),
-                ),
-            )
-            .await
-            .expect("the wait ends after the peer is in sync");
-            // The first answer is a syncing peer and is not a target. The second is in
-            // sync at the local difficulty, so that target is already reached. The third
-            // reads the tip again and it is not heavier, so the wait ends.
-            assert_eq!(requests.load(Ordering::SeqCst), 3);
-        }
-
-        /// A new network starts with one node.
-        #[tokio::test]
-        async fn tip_wait_returns_immediately_when_the_node_knows_no_peers() {
-            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                wait_for_peer_tip(&[], &peer_list, &gossip_client(), TEST_CHAIN_ID, U256::zero),
-            )
-            .await
-            .expect("there is no tip to wait for");
-        }
-
-        /// With no trusted peers, the wait uses the tip of the other peers.
-        #[tokio::test]
-        async fn tip_wait_uses_the_active_peers_when_none_is_trusted() {
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(|| info_at_tip(9, false));
-            let peer = peer_list_item(1, server.spawn(), true, 100);
-            let (_config, peer_list) = peer_list_with_trusted(vec![peer], vec![]);
-
-            let client = gossip_client();
-            let local = AtomicUsize::new(8);
-            let mut wait = std::pin::pin!(wait_for_peer_tip(
-                &[],
-                &peer_list,
-                &client,
-                TEST_CHAIN_ID,
-                || U256::from(local.load(Ordering::SeqCst)),
-            ));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(600), &mut wait)
-                    .await
-                    .is_err(),
-                "the wait ended below the reported tip"
-            );
-            local.store(9, Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(5), wait)
-                .await
-                .expect("the wait ends at the reported tip");
-        }
-
-        /// A peer that is not trusted can report a tip that does not exist. It can
-        /// delay the caller, but not stop it.
-        #[tokio::test]
-        async fn tip_wait_ends_when_an_untrusted_peer_reports_a_false_tip() {
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(|| info_at_tip(u64::MAX, false));
-            let peer = peer_list_item(1, server.spawn(), true, 100);
-            let (_config, peer_list) = peer_list_with_trusted(vec![peer], vec![]);
-
-            let client = gossip_client();
-            let mut wait = std::pin::pin!(wait_for_peer_tip(
-                &[],
-                &peer_list,
-                &client,
-                TEST_CHAIN_ID,
-                || U256::from(3),
-            ));
-            // The request needs real time. Skip only the wait that follows it.
-            assert!(
-                tokio::time::timeout(Duration::from_millis(600), &mut wait)
-                    .await
-                    .is_err(),
-                "the wait ended before its limit"
-            );
-            tokio::time::pause();
-            assert!(
-                tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT.mul_f32(0.9), &mut wait)
-                    .await
-                    .is_err(),
-                "the wait ended before its limit"
-            );
-            tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT, wait)
-                .await
-                .expect("the wait ends at its limit");
-        }
-
-        /// A heavier tip on another chain is not a target. The wait ends at the tip
-        /// reported for this chain.
-        #[tokio::test]
-        async fn tip_wait_ignores_a_tip_from_another_chain() {
-            let foreign = FakeGossipServer::new();
-            foreign.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    height: 1,
-                    cumulative_difficulty: U256::from(20),
-                    is_syncing: false,
-                    chain_id: TEST_CHAIN_ID + 1,
-                    ..NodeInfo::default()
-                })
-            });
-            let same_chain = FakeGossipServer::new();
-            same_chain.set_on_info_request(|| info_at_tip(4, false));
-            let trusted = [trusted_address(foreign), trusted_address(same_chain)];
-
-            let client = gossip_client();
-            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
-            let local = AtomicUsize::new(3);
-            let mut wait = std::pin::pin!(wait_for_peer_tip(
-                &trusted,
-                &peer_list,
-                &client,
-                TEST_CHAIN_ID,
-                || U256::from(local.load(Ordering::SeqCst)),
-            ));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(600), &mut wait)
-                    .await
-                    .is_err(),
-                "the wait ended below the tip on this chain"
-            );
-            local.store(4, Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(5), wait)
-                .await
-                .expect("the wait ends at the tip on this chain");
-        }
-
-        /// Peers can extend the chain while this node is still catching the previous tip.
-        /// The wait follows that new tip, and ends when a later read is not heavier.
-        #[tokio::test]
-        async fn tip_wait_follows_a_tip_that_moves_while_the_node_catches_up() {
-            let reported = Arc::new(AtomicUsize::new(5));
-            let server = FakeGossipServer::new();
-            let reported_for_handler = Arc::clone(&reported);
-            server.set_on_info_request(move || {
-                info_at_tip(reported_for_handler.load(Ordering::SeqCst) as u64, false)
-            });
-            let trusted = [trusted_address(server)];
-
-            let client = gossip_client();
-            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
-            let local = AtomicUsize::new(4);
-            let mut wait = std::pin::pin!(wait_for_peer_tip(
-                &trusted,
-                &peer_list,
-                &client,
-                TEST_CHAIN_ID,
-                || U256::from(local.load(Ordering::SeqCst)),
-            ));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(600), &mut wait)
-                    .await
-                    .is_err(),
-                "the wait ended below the reported tip"
-            );
-
-            // Raise the reported tip before the local chain reaches the old target, so
-            // the confirmation read cannot observe the old tip.
-            reported.store(8, Ordering::SeqCst);
-            local.store(5, Ordering::SeqCst);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(600), &mut wait)
-                    .await
-                    .is_err(),
-                "the wait ended at a tip the peers have already left"
-            );
-
-            local.store(8, Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(5), wait)
-                .await
-                .expect("the wait ends when a new read is not heavier");
-        }
-
-        fn decides_to_start(status: &TrustedPeerIndexStatus, peer_list: &PeerList) -> bool {
-            should_start_periodic_sync(
-                status.behind,
-                has_active_not_syncing_trusted_peer(peer_list, &status.sync_source_peer_ids),
-            )
-        }
-
-        /// One trusted peer. The query runs before the server is dropped.
-        async fn single_trusted_peer_status(
-            byte: u8,
-            is_online: bool,
-            score: u16,
-            height: u64,
-            is_syncing: bool,
-        ) -> (TrustedPeerIndexStatus, PeerList, SocketAddr, IrysPeerId) {
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(move || {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: height,
-                    is_syncing,
-                    ..NodeInfo::default()
-                })
-            });
-            let addr = server.spawn();
-            let peer = peer_list_item(byte, addr, is_online, score);
-            let peer_id = peer.peer_id;
-            let (config, peer_list) = peer_list_with_trusted(
-                vec![peer],
-                vec![PeerAddress {
-                    gossip: addr,
-                    api: addr,
-                    execution: Default::default(),
-                }],
-            );
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-            let status = is_local_index_is_behind_trusted_peers(
-                &config,
-                &peer_list,
-                &gossip_client(),
-                &index,
-            )
-            .await
-            .expect("the trusted peer answered");
-            (status, peer_list, addr, peer_id)
-        }
-
-        /// A trusted peer that is still syncing cannot serve `sync_chain`.
-        /// Its height must not set `behind`, or the periodic check spawns a
-        /// sync that pauses the VDF and then waits. The height is still
-        /// recorded so the check can warn without starting that sync.
-        #[tokio::test]
-        async fn syncing_trusted_peer_ahead_does_not_count_as_behind() {
-            let (status, peer_list, addr, peer_id) =
-                single_trusted_peer_status(0x35, true, PeerScore::MAX, 100, true).await;
-
-            assert!(
-                !status.behind,
-                "a syncing trusted peer must not count as ahead"
-            );
-            assert_eq!(status.best_trusted_height, None);
-            assert_eq!(status.best_peer_address, None);
-            assert_eq!(status.best_syncing_height, Some(100));
-            assert_eq!(status.best_syncing_peer_address, Some(addr));
-            assert!(
-                !status.sync_source_peer_ids.contains(&peer_id),
-                "a syncing answer must not be a usable peer"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&peer_id)
-                    .expect("peer exists")
-                    .is_active(),
-                "the peer is online and reputable; only is_syncing excludes it"
-            );
-            assert!(
-                !decides_to_start(&status, &peer_list),
-                "a syncing trusted peer must not start a sync"
-            );
-        }
-
-        /// A not-syncing answer sets `behind`. A syncing answer does not, even
-        /// when it is the one past the migration gap. Both heights are kept.
-        #[tokio::test]
-        async fn syncing_trusted_peer_and_not_syncing_peer_report_both_heights() {
-            let syncing_server = FakeGossipServer::new();
-            syncing_server.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: 100,
-                    is_syncing: true,
-                    ..NodeInfo::default()
-                })
-            });
-            let syncing_addr = syncing_server.spawn();
-
-            let ready_server = FakeGossipServer::new();
-            ready_server.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: 5,
-                    is_syncing: false,
-                    ..NodeInfo::default()
-                })
-            });
-            let ready_addr = ready_server.spawn();
-
-            let syncing_peer = peer_list_item(0x3A, syncing_addr, true, PeerScore::MAX);
-            let ready_peer = peer_list_item(0x3B, ready_addr, true, PeerScore::MAX);
-            let syncing_peer_id = syncing_peer.peer_id;
-            let ready_peer_id = ready_peer.peer_id;
-            let (config, peer_list) = peer_list_with_trusted(
-                vec![syncing_peer, ready_peer],
-                vec![
-                    PeerAddress {
-                        gossip: syncing_addr,
-                        api: syncing_addr,
-                        execution: Default::default(),
-                    },
-                    PeerAddress {
-                        gossip: ready_addr,
-                        api: ready_addr,
-                        execution: Default::default(),
-                    },
-                ],
-            );
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-
-            let status = is_local_index_is_behind_trusted_peers(
-                &config,
-                &peer_list,
-                &gossip_client(),
-                &index,
-            )
-            .await
-            .expect("both trusted peers answered");
-
-            // Testing migration depth is 6. Height 5 is inside the gap.
-            // Height 100 is not. Only the not-syncing height may set `behind`.
-            assert!(!status.behind);
-            assert_eq!(status.local_height, 0);
-            assert_eq!(status.best_trusted_height, Some(5));
-            assert_eq!(status.best_peer_address, Some(ready_addr));
-            assert_eq!(status.best_syncing_height, Some(100));
-            assert_eq!(status.best_syncing_peer_address, Some(syncing_addr));
-            assert!(
-                status.sync_source_peer_ids.is_empty(),
-                "a not-syncing peer inside the gap cannot supply the tip"
-            );
-            assert!(
-                !status.sync_source_peer_ids.contains(&syncing_peer_id),
-                "a syncing answer must not be a usable peer"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&ready_peer_id)
-                    .expect("peer exists")
-                    .is_active(),
-                "the not-syncing peer is active, so only `behind` can refuse the sync"
-            );
-            assert!(
-                !decides_to_start(&status, &peer_list),
-                "a syncing height must not start a sync"
-            );
-        }
-
-        /// One trusted peer fails `/info`. Another answers, is not syncing, and
-        /// is ahead. The miss must not hide the peer that can serve the sync.
-        #[tokio::test]
-        async fn trusted_peer_error_and_ahead_not_syncing_peer_is_behind_and_starts() {
-            let error_server = FakeGossipServer::new();
-            error_server.set_on_info_request(|| {
-                GossipResponse::Rejected(crate::types::RejectionReason::GossipDisabled)
-            });
-            let error_addr = error_server.spawn();
-
-            let ahead_server = FakeGossipServer::new();
-            ahead_server.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: 100,
-                    is_syncing: false,
-                    ..NodeInfo::default()
-                })
-            });
-            let ahead_addr = ahead_server.spawn();
-
-            let error_peer = peer_list_item(0x36, error_addr, true, PeerScore::MAX);
-            let ahead_peer = peer_list_item(0x37, ahead_addr, true, PeerScore::MAX);
-            let error_peer_id = error_peer.peer_id;
-            let ahead_peer_id = ahead_peer.peer_id;
-            let (config, peer_list) = peer_list_with_trusted(
-                vec![error_peer, ahead_peer],
-                vec![
-                    PeerAddress {
-                        gossip: error_addr,
-                        api: error_addr,
-                        execution: Default::default(),
-                    },
-                    PeerAddress {
-                        gossip: ahead_addr,
-                        api: ahead_addr,
-                        execution: Default::default(),
-                    },
-                ],
-            );
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-
-            let status = is_local_index_is_behind_trusted_peers(
-                &config,
-                &peer_list,
-                &gossip_client(),
-                &index,
-            )
-            .await
-            .expect("one trusted peer answered");
-
-            assert!(status.behind);
-            assert_eq!(status.local_height, 0);
-            assert_eq!(status.best_trusted_height, Some(100));
-            assert_eq!(status.best_peer_address, Some(ahead_addr));
-            assert_eq!(status.best_syncing_height, None);
-            assert_eq!(status.best_syncing_peer_address, None);
-            assert_eq!(status.sync_source_peer_ids, vec![ahead_peer_id]);
-            assert!(
-                !status.sync_source_peer_ids.contains(&error_peer_id),
-                "a peer that did not answer is not usable"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&ahead_peer_id)
-                    .expect("peer exists")
-                    .is_active()
-            );
-            assert!(
-                decides_to_start(&status, &peer_list),
-                "an active trusted peer that is ahead and not syncing starts a sync"
-            );
-        }
-
-        /// The peer that is ahead is offline. Another trusted peer is active but
-        /// at our height. That peer cannot supply the tip, so the check must not
-        /// start a sync that would pause the VDF and make no progress.
-        #[tokio::test]
-        async fn active_trusted_peer_that_is_not_ahead_does_not_start_a_sync() {
-            let ahead_server = FakeGossipServer::new();
-            ahead_server.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: 100,
-                    is_syncing: false,
-                    ..NodeInfo::default()
-                })
-            });
-            let ahead_addr = ahead_server.spawn();
-
-            let level_server = FakeGossipServer::new();
-            level_server.set_on_info_request(|| {
-                GossipResponse::Accepted(NodeInfo {
-                    block_index_height: 5,
-                    is_syncing: false,
-                    ..NodeInfo::default()
-                })
-            });
-            let level_addr = level_server.spawn();
-
-            let ahead_peer = peer_list_item(0x3C, ahead_addr, false, PeerScore::MAX);
-            let level_peer = peer_list_item(0x3D, level_addr, true, PeerScore::MAX);
-            let ahead_peer_id = ahead_peer.peer_id;
-            let level_peer_id = level_peer.peer_id;
-            let (config, peer_list) = peer_list_with_trusted(
-                vec![ahead_peer, level_peer],
-                vec![
-                    PeerAddress {
-                        gossip: ahead_addr,
-                        api: ahead_addr,
-                        execution: Default::default(),
-                    },
-                    PeerAddress {
-                        gossip: level_addr,
-                        api: level_addr,
-                        execution: Default::default(),
-                    },
-                ],
-            );
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-
-            let status = is_local_index_is_behind_trusted_peers(
-                &config,
-                &peer_list,
-                &gossip_client(),
-                &index,
-            )
-            .await
-            .expect("both trusted peers answered");
-
-            assert!(status.behind);
-            assert_eq!(status.sync_source_peer_ids, vec![ahead_peer_id]);
-            assert!(
-                peer_list
-                    .get_peer(&level_peer_id)
-                    .expect("peer exists")
-                    .is_active(),
-                "precondition: the level peer is active"
-            );
-            assert!(
-                !decides_to_start(&status, &peer_list),
-                "only an active peer that is ahead may start a sync"
-            );
-        }
-
-        /// Ahead and not syncing, but offline. The height counts. The peer is
-        /// not active, so the check must not spawn.
-        #[tokio::test]
-        async fn trusted_peer_ahead_not_syncing_but_offline_does_not_start_a_sync() {
-            let (status, peer_list, addr, peer_id) =
-                single_trusted_peer_status(0x38, false, PeerScore::MAX, 100, false).await;
-
-            assert!(status.behind);
-            assert_eq!(status.best_trusted_height, Some(100));
-            assert_eq!(status.best_peer_address, Some(addr));
-            assert_eq!(status.best_syncing_height, None);
-            assert_eq!(status.best_syncing_peer_address, None);
-            assert_eq!(status.sync_source_peer_ids, vec![peer_id]);
-            assert!(
-                !peer_list
-                    .get_peer(&peer_id)
-                    .expect("peer exists")
-                    .is_active()
-            );
-            assert!(
-                !decides_to_start(&status, &peer_list),
-                "an offline trusted peer must not start a sync"
-            );
-        }
-
-        /// Ahead, not syncing, and online, but below the reputation threshold.
-        /// `online` is not enough: `sync_chain` waits for `is_active`.
-        #[tokio::test]
-        async fn trusted_peer_ahead_not_syncing_but_below_reputation_does_not_start_a_sync() {
-            let (status, peer_list, addr, peer_id) =
-                single_trusted_peer_status(0x39, true, PeerScore::ACTIVE_THRESHOLD - 1, 100, false)
-                    .await;
-
-            let peer = peer_list.get_peer(&peer_id).expect("peer exists");
-            assert!(peer.is_online);
-            assert!(!peer.is_active());
-            assert!(status.behind);
-            assert_eq!(status.best_trusted_height, Some(100));
-            assert_eq!(status.best_peer_address, Some(addr));
-            assert_eq!(status.best_syncing_height, None);
-            assert_eq!(status.best_syncing_peer_address, None);
-            assert_eq!(status.sync_source_peer_ids, vec![peer_id]);
-            assert!(
-                !decides_to_start(&status, &peer_list),
-                "a trusted peer below the reputation threshold must not start a sync"
-            );
-        }
-
-        /// `sync_chain` needs an active trusted peer that is not syncing.
-        /// Spawning without one pauses the VDF and turns broadcast off, then
-        /// skips or waits.
-        #[test]
-        fn behind_with_no_active_not_syncing_trusted_peer_does_not_start_a_sync() {
-            assert!(
-                !should_start_periodic_sync(true, false),
-                "no active trusted peer that is done syncing means the sync cannot make progress"
-            );
-            assert!(
-                !should_start_periodic_sync(false, false),
-                "an up-to-date index does not start a sync"
-            );
-        }
-
-        #[test]
-        fn behind_with_an_active_not_syncing_trusted_peer_starts_a_sync() {
-            assert!(should_start_periodic_sync(true, true));
-            assert!(
-                !should_start_periodic_sync(false, true),
-                "an active trusted peer does not start a sync when the index is up to date"
-            );
-        }
-
-        /// Testing migration depth is 6, so the gap is 12. The peer answers
-        /// while the local index moves. `behind` uses the height after `/info`
-        /// returns.
-        async fn status_while_info_advances_index(
-            peer_height: u64,
-            advanced_local_height: u64,
-        ) -> TrustedPeerIndexStatus {
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let index = empty_index(dir.path());
-            let index_during_info = index.clone();
-            let server = FakeGossipServer::new();
-            server.set_on_info_request(move || {
-                push_index_height(&index_during_info, advanced_local_height);
-                info_at_height(peer_height)
-            });
-            let addr = server.spawn();
-            let peer = peer_list_item(0x41, addr, true, PeerScore::MAX);
-            let (config, peer_list) = peer_list_with_trusted(
-                vec![peer],
-                vec![PeerAddress {
-                    gossip: addr,
-                    api: addr,
-                    execution: Default::default(),
-                }],
-            );
-
-            is_local_index_is_behind_trusted_peers(&config, &peer_list, &gossip_client(), &index)
-                .await
-                .expect("the trusted peer answered")
-        }
-
-        /// A trusted `/info` that reports a tip just past the gap must not
-        /// count as `behind` when the local index moves past that gap while
-        /// the call is in flight.
-        #[tokio::test]
-        async fn index_advance_during_info_is_not_behind() {
-            // Empty index is height 0. Peer tip 13 is just past 0 + 12.
-            // Advancing to 1 during the call makes 1 + 12 < 13 false.
-            let status = status_while_info_advances_index(13, 1).await;
-
-            assert_eq!(status.local_height, 1);
-            assert_eq!(status.best_trusted_height, Some(13));
-            assert!(
-                !status.behind,
-                "the height after /info returns is inside the gap"
-            );
-            assert!(
-                status.sync_source_peer_ids.is_empty(),
-                "a peer inside the gap is not a sync source"
-            );
-        }
-
-        /// The same in-flight advance still reports `behind` when the fresh
-        /// height remains past the gap from the trusted tip.
-        #[tokio::test]
-        async fn index_advance_during_info_that_stays_behind_is_behind() {
-            let status = status_while_info_advances_index(100, 1).await;
-
-            assert_eq!(status.local_height, 1);
-            assert_eq!(status.best_trusted_height, Some(100));
-            assert!(status.behind);
-            assert_eq!(status.sync_source_peer_ids.len(), 1);
-        }
-
-        fn service_at_index_height(
-            height: u64,
-        ) -> (
-            irys_testing_utils::tempfile::TempDir,
-            ChainSyncServiceInner<
-                crate::tests::util::BlockDiscoveryStub,
-                crate::tests::util::MempoolStub,
-            >,
-            VdfController,
-        ) {
-            use crate::tests::util::data_handler_stub;
-            use irys_database::DatabaseProvider;
-            use irys_database::DatabaseProviderTestExt as _;
-            use irys_domain::PeerList;
-            use irys_domain::chain_sync_state::ChainSyncState;
-            use irys_testing_utils::utils::TempDirBuilder;
-            use irys_types::{Config, NodeConfig};
-
-            let dir = TempDirBuilder::new().with_tracing().build();
-            let mut node_config = NodeConfig::testing();
-            node_config.base_directory = dir.path().to_path_buf();
-            let config = Config::new_with_random_peer_id(node_config);
-            let db = DatabaseProvider::for_testing(
-                &config.node_config.base_directory,
-                &config.node_config.irys_cache_data_dir(),
-            )
-            .expect("open test db");
-            let peer_list = PeerList::test_mock().expect("peer list");
-            let handler =
-                data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
-            push_index_height(&handler.block_index, height);
-            let mining = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let controller = VdfController::new(&mining);
-            let service = ChainSyncServiceInner::new(
-                handler.sync_state.clone(),
-                handler.peer_list.clone(),
-                handler.config.clone(),
-                handler.block_index.clone(),
-                Arc::clone(&handler.block_pool),
-                Arc::clone(&handler),
-                controller.clone(),
-                tokio::runtime::Handle::current(),
-            );
-            (dir, service, controller)
-        }
-
-        /// The sync task re-reads the index after peer hydration and before
-        /// the VDF pause. A height that is no longer past the gap does not
-        /// pause mining.
-        #[tokio::test]
-        async fn sync_task_does_not_pause_when_the_live_index_caught_up() {
-            // Migration depth 6. At spawn, local 2 is behind trusted 30:
-            // 2 + 12 < 30.
-            let (_dir, service, controller) = service_at_index_height(2);
-            assert!(is_index_behind_trusted_height(2, 30, 6));
-            service.spawn_chain_sync_task(None, false, Some(30));
-            // This runtime has one thread, so the sync task has not run yet.
-            // The index catches up after the spawn reads its start height and
-            // before the task's re-read. Local 20 is not behind: 20 + 12 < 30
-            // is false. Only the re-read sees 20.
-            push_index_height(&service.block_index, 20);
-
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                assert!(
-                    controller.is_enabled(),
-                    "a caught-up index must not pause the VDF"
-                );
-                if !service.is_sync_task_spawned.load(Ordering::Acquire) {
-                    break;
+                got,
+                if exp_len == 0 {
+                    vec![]
+                } else {
+                    entries(MAIN_CHAIN, START as u64, (START + exp_len) as u64 - 1)
                 }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "sync task kept the spawn slot"
-                );
-                tokio::task::yield_now().await;
-            }
-            assert!(controller.is_enabled());
-        }
-
-        /// The same re-check still pauses when the live height is behind the
-        /// trusted tip the periodic check selected.
-        #[tokio::test]
-        async fn sync_task_pauses_when_the_live_index_is_still_behind() {
-            // Local 2 is behind trusted 100: 2 + 12 < 100.
-            let (_dir, service, controller) = service_at_index_height(2);
-            service.spawn_chain_sync_task(None, false, Some(100));
-
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while controller.is_enabled() {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "a node that is still behind must pause the VDF"
-                );
-                tokio::task::yield_now().await;
-            }
-            assert!(!controller.is_enabled());
+            );
         }
     }
 
-    /// A parent request that fails must not delete a block another path
-    /// already stored. The requested bit is still cleared.
+    #[rstest]
+    #[case::trusted_mode(true)]
+    #[case::full_mode(false)]
     #[tokio::test]
-    async fn failed_parent_request_keeps_a_block_another_path_stored() {
-        use crate::tests::util::data_handler_stub;
-        use irys_database::DatabaseProvider;
-        use irys_database::DatabaseProviderTestExt as _;
-        use irys_domain::PeerList;
-        use irys_domain::chain_sync_state::ChainSyncState;
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{BlockBody, Config, H256, NodeConfig, SealedBlock};
-        use irys_vdf::state::VdfController;
-        use std::sync::atomic::AtomicBool;
+    async fn sources_are_ranked_by_advertised_index_height(#[case] trusted_only: bool) {
+        let (_dir, index) = local_index();
+        let (low_h, r_low) = consistent_source(0x11, 100, START as u64 + 1);
+        let (high_h, _) = consistent_source(0x12, 1, START as u64 + 20);
+        let peers = vec![low_h, high_h];
+        let pl = if trusted_only {
+            trusted_peer_list(peers)
+        } else {
+            peer_list_with_trusted(peers, vec![]).1
+        };
+        assert_eq!(
+            fetch_index(&pl, &index, 1, trusted_only).await.unwrap(),
+            entries(MAIN_CHAIN, START as u64, START as u64 + LIMIT as u64 - 1)
+        );
+        assert_eq!(r_low.load(Ordering::SeqCst), 0);
+    }
+
+    #[rstest]
+    #[case::other_hash(index_source(0x11, 1, START as u64 + 8, entry_hash(OTHER_CHAIN, START as u64 + 8), chain_answer(MAIN_CHAIN, START as u64 + 8)))]
+    #[case::empty(index_source(0x11, 1, START as u64 + 8, entry_hash(MAIN_CHAIN, START as u64 + 8), |_| Vec::new()))]
+    #[case::too_short(index_source(0x11, 1, START as u64 + 8, entry_hash(MAIN_CHAIN, START as u64 + 8), chain_answer(MAIN_CHAIN, START as u64 + 6)))]
+    #[case::too_long(index_source(0x11, 1, START as u64 + 8, entry_hash(MAIN_CHAIN, START as u64 + 8), |q| entries(MAIN_CHAIN, q.height as u64, (q.height + q.limit) as u64)))]
+    #[tokio::test]
+    async fn answer_that_breaks_a_rule_is_rejected_and_lowers_the_score(
+        #[case] first: (PeerListItem, Arc<AtomicUsize>),
+    ) {
+        let (_dir, index) = local_index();
+        let (first, _) = first;
+        let (second, _) = consistent_source(0x12, 1, START as u64 + 2);
+        let pl = trusted_peer_list(vec![first.clone(), second.clone()]);
+        assert_eq!(
+            fetch_index(&pl, &index, 1, true).await.unwrap(),
+            entries(MAIN_CHAIN, START as u64, START as u64 + 2)
+        );
+        assert!(peer_score(&pl, &first) < 100 && peer_score(&pl, &second) == 100);
+    }
+
+    #[rstest]
+    #[case(20, LIMIT, true)]
+    #[case(20, LIMIT - 1, false)]
+    #[case(20, LIMIT + 1, false)]
+    #[case(7, 3, true)]
+    #[case(7, 2, false)]
+    #[case(7, 4, true)]
+    #[case(7, LIMIT, true)]
+    #[case(START as u64 - 1, 0, true)]
+    #[case(0, 0, true)]
+    #[case(START as u64, 0, false)]
+    fn answer_length_rule(#[case] h: u64, #[case] len: usize, #[case] matches: bool) {
+        assert_eq!(index_answer_length_matches(h, START, LIMIT, len), matches);
+    }
+
+    fn decides_to_start(status: &TrustedPeerIndexStatus, pl: &PeerList) -> bool {
+        should_start_periodic_sync(
+            status.behind,
+            has_active_not_syncing_trusted_peer(pl, &status.sync_source_peer_ids),
+        )
+    }
+
+    async fn check_single_trusted(
+        byte: u8,
+        online: bool,
+        score: u16,
+        height: u64,
+        syncing: bool,
+    ) -> (TrustedPeerIndexStatus, PeerList, SocketAddr, IrysPeerId) {
+        let addr = spawn_info(move || info_at_height(height, syncing));
+        let peer = peer_list_item(byte, addr, online, score);
+        let pid = peer.peer_id;
+        let (cfg, pl) = peer_list_with_trusted(vec![peer], vec![peer_addr(addr)]);
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let status = is_local_index_is_behind_trusted_peers(
+            &cfg,
+            &pl,
+            &gossip_client(),
+            &empty_index(dir.path()),
+        )
+        .await
+        .unwrap();
+        (status, pl, addr, pid)
+    }
+
+    #[tokio::test]
+    async fn behind_trusted_peers_filtering_errors_and_start_decisions() {
+        assert!(
+            !should_start_periodic_sync(true, false) && !should_start_periodic_sync(false, false)
+        );
+        assert!(should_start_periodic_sync(true, true) && !should_start_periodic_sync(false, true));
 
         let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let index = empty_index(dir.path());
 
-        let mut header = irys_testing_utils::new_mock_signed_header();
-        header.height = 1;
-        header.previous_block_hash = H256::random();
-        header.test_sign();
-        let block_hash = header.block_hash;
-        let sealed = Arc::new(
-            SealedBlock::new(
-                header,
-                BlockBody {
-                    block_hash,
-                    data_transactions: vec![],
-                    commitment_transactions: vec![],
-                },
-            )
-            .expect("sealed block"),
+        // 1. Offline trusted queried & stays offline, behind but does not start
+        let (st, pl, addr, pid) =
+            check_single_trusted(0x31, false, PeerScore::MAX, 100, false).await;
+        assert!(
+            st.behind && st.best_trusted_height == Some(100) && st.best_peer_address == Some(addr)
         );
+        assert_eq!(st.sync_source_peer_ids, vec![pid]);
+        assert!(
+            !pl.get_peer(&pid).unwrap().is_online
+                && !pl.get_peer(&pid).unwrap().is_active()
+                && !decides_to_start(&st, &pl)
+        );
+
+        // 2. Syncing trusted ahead: !behind, recorded in best_syncing, not usable
+        let (st, pl, addr, pid) = check_single_trusted(0x35, true, PeerScore::MAX, 100, true).await;
+        assert!(
+            !st.behind && st.best_trusted_height.is_none() && st.best_syncing_height == Some(100)
+        );
+        assert_eq!(st.best_syncing_peer_address, Some(addr));
+        assert!(
+            !st.sync_source_peer_ids.contains(&pid)
+                && pl.get_peer(&pid).unwrap().is_active()
+                && !decides_to_start(&st, &pl)
+        );
+
+        // 3. Online below reputation threshold: behind, !is_active, does not start
+        let (st, pl, addr, pid) =
+            check_single_trusted(0x39, true, PeerScore::ACTIVE_THRESHOLD - 1, 100, false).await;
+        let p = pl.get_peer(&pid).unwrap();
+        assert!(
+            p.is_online
+                && !p.is_active()
+                && st.behind
+                && st.best_peer_address == Some(addr)
+                && !decides_to_start(&st, &pl)
+        );
+
+        // 4. Untrusted peer ignored & never queried; empty trusted & rejecting trusted error
+        let t_addr = spawn_info(|| info_at_height(1, false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let u_addr = spawn_info(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+            info_at_height(10_000, false)
+        });
+        let (cfg, pl) = peer_list_with_trusted(
+            vec![
+                peer_list_item(0x32, t_addr, false, PeerScore::MAX),
+                peer_list_item(0x33, u_addr, true, PeerScore::MAX),
+            ],
+            vec![peer_addr(t_addr)],
+        );
+        assert!(
+            !is_local_index_is_behind_trusted_peers(&cfg, &pl, &gossip_client(), &index)
+                .await
+                .unwrap()
+                .behind
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let (cfg, pl) = peer_list_with_trusted(vec![], vec![]);
+        let msg = is_local_index_is_behind_trusted_peers(&cfg, &pl, &gossip_client(), &index)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("No trusted peers available") && !msg.contains("that are online"));
+
+        let r_addr = spawn_info(|| GossipResponse::Rejected(RejectionReason::GossipDisabled));
+        let (cfg, pl) = peer_list_with_trusted(
+            vec![peer_list_item(0x34, r_addr, false, PeerScore::MAX)],
+            vec![peer_addr(r_addr)],
+        );
+        let msg = is_local_index_is_behind_trusted_peers(&cfg, &pl, &gossip_client(), &index)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("Wasn't able to fetch node info from any of the trusted peers"));
+
+        // 5. Two-peer combinations: syncing+ready, error+ahead, offline-ahead+active-level
+        let s_addr = spawn_info(|| info_at_height(100, true));
+        let r_addr = spawn_info(|| info_at_height(5, false));
+        let (cfg, pl) = peer_list_with_trusted(
+            vec![
+                peer_list_item(0x3A, s_addr, true, PeerScore::MAX),
+                peer_list_item(0x3B, r_addr, true, PeerScore::MAX),
+            ],
+            vec![peer_addr(s_addr), peer_addr(r_addr)],
+        );
+        let st = is_local_index_is_behind_trusted_peers(&cfg, &pl, &gossip_client(), &index)
+            .await
+            .unwrap();
+        assert!(
+            !st.behind
+                && st.best_trusted_height == Some(5)
+                && st.best_syncing_height == Some(100)
+                && st.sync_source_peer_ids.is_empty()
+                && !decides_to_start(&st, &pl)
+        );
+
+        let e_addr = spawn_info(|| GossipResponse::Rejected(RejectionReason::GossipDisabled));
+        let a_addr = spawn_info(|| info_at_height(100, false));
+        let a_peer = peer_list_item(0x37, a_addr, true, PeerScore::MAX);
+        let a_id = a_peer.peer_id;
+        let (cfg, pl) = peer_list_with_trusted(
+            vec![peer_list_item(0x36, e_addr, true, PeerScore::MAX), a_peer],
+            vec![peer_addr(e_addr), peer_addr(a_addr)],
+        );
+        let st = is_local_index_is_behind_trusted_peers(&cfg, &pl, &gossip_client(), &index)
+            .await
+            .unwrap();
+        assert!(
+            st.behind
+                && st.best_trusted_height == Some(100)
+                && st.sync_source_peer_ids == vec![a_id]
+                && decides_to_start(&st, &pl)
+        );
+
+        let off_addr = spawn_info(|| info_at_height(100, false));
+        let lvl_addr = spawn_info(|| info_at_height(5, false));
+        let off_peer = peer_list_item(0x3C, off_addr, false, PeerScore::MAX);
+        let off_id = off_peer.peer_id;
+        let (cfg, pl) = peer_list_with_trusted(
+            vec![
+                off_peer,
+                peer_list_item(0x3D, lvl_addr, true, PeerScore::MAX),
+            ],
+            vec![peer_addr(off_addr), peer_addr(lvl_addr)],
+        );
+        let st = is_local_index_is_behind_trusted_peers(&cfg, &pl, &gossip_client(), &index)
+            .await
+            .unwrap();
+        assert!(
+            st.behind && st.sync_source_peer_ids == vec![off_id] && !decides_to_start(&st, &pl)
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_peer_tip_all_scenarios() {
+        let client = gossip_client();
+        let (_cfg, empty_pl) = peer_list_with_trusted(vec![], vec![]);
+
+        // 1. No peers -> returns immediately
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_peer_tip(&[], &empty_pl, &client, TEST_CHAIN_ID, U256::zero),
+        )
+        .await
+        .unwrap();
+
+        // 2. Waits for heaviest trusted tip; ignores foreign chain; uses active peers when untrusted
+        for (trusted, pl, below, finish) in [
+            (
+                vec![
+                    peer_addr(spawn_info(|| info_at_tip(6, false, TEST_CHAIN_ID))),
+                    peer_addr(spawn_info(|| info_at_tip(9, false, TEST_CHAIN_ID))),
+                ],
+                empty_pl.clone(),
+                vec![6_usize, 7, 8],
+                9_usize,
+            ),
+            (
+                vec![
+                    peer_addr(spawn_info(|| info_at_tip(20, false, TEST_CHAIN_ID + 1))),
+                    peer_addr(spawn_info(|| info_at_tip(4, false, TEST_CHAIN_ID))),
+                ],
+                empty_pl.clone(),
+                vec![3],
+                4,
+            ),
+            (
+                vec![],
+                peer_list_with_trusted(
+                    vec![peer_list_item(
+                        1,
+                        spawn_info(|| info_at_tip(9, false, TEST_CHAIN_ID)),
+                        true,
+                        100,
+                    )],
+                    vec![],
+                )
+                .1,
+                vec![8],
+                9,
+            ),
+        ] {
+            let local = AtomicUsize::new(below[0]);
+            let mut wait = std::pin::pin!(wait_for_peer_tip(
+                &trusted,
+                &pl,
+                &client,
+                TEST_CHAIN_ID,
+                || U256::from(local.load(Ordering::SeqCst))
+            ));
+            for d in below {
+                local.store(d, Ordering::SeqCst);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(300), &mut wait)
+                        .await
+                        .is_err()
+                );
+            }
+            local.store(finish, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .unwrap();
+        }
+
+        // 3. Follows a tip that moves while catching up
+        let reported = Arc::new(AtomicUsize::new(5));
+        let r_cb = Arc::clone(&reported);
+        let moving = [peer_addr(spawn_info(move || {
+            info_at_tip(r_cb.load(Ordering::SeqCst) as u64, false, TEST_CHAIN_ID)
+        }))];
+        let local = AtomicUsize::new(4);
+        let mut wait = std::pin::pin!(wait_for_peer_tip(
+            &moving,
+            &empty_pl,
+            &client,
+            TEST_CHAIN_ID,
+            || U256::from(local.load(Ordering::SeqCst))
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut wait)
+                .await
+                .is_err()
+        );
+        reported.store(8, Ordering::SeqCst);
+        local.store(5, Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut wait)
+                .await
+                .is_err()
+        );
+        local.store(8, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tip_wait_retries_syncing_peer_and_bounds_untrusted_false_tip() {
+        let client = gossip_client();
+        let (_cfg, empty_pl) = peer_list_with_trusted(vec![], vec![]);
+
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&reqs);
+        let trusted = [peer_addr(spawn_info(move || {
+            match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => info_at_tip(1, true, TEST_CHAIN_ID),
+                _ => info_at_tip(3, false, TEST_CHAIN_ID),
+            }
+        }))];
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            wait_for_peer_tip(&trusted, &empty_pl, &client, TEST_CHAIN_ID, || {
+                U256::from(3)
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reqs.load(Ordering::SeqCst), 3);
+
+        let pl = peer_list_with_trusted(
+            vec![peer_list_item(
+                1,
+                spawn_info(|| info_at_tip(u64::MAX, false, TEST_CHAIN_ID)),
+                true,
+                100,
+            )],
+            vec![],
+        )
+        .1;
+        let mut wait = std::pin::pin!(wait_for_peer_tip(&[], &pl, &client, TEST_CHAIN_ID, || {
+            U256::from(3)
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), &mut wait)
+                .await
+                .is_err()
+        );
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT.mul_f32(0.9), &mut wait)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT, wait)
+            .await
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::catches_up_within_gap(13, 1, false, 0)]
+    #[case::stays_behind_gap(100, 1, true, 1)]
+    #[tokio::test]
+    async fn index_advance_during_info_rechecks_live_height(
+        #[case] peer_height: u64,
+        #[case] advanced_local_height: u64,
+        #[case] expected_behind: bool,
+        #[case] expected_sources: usize,
+    ) {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let index = empty_index(dir.path());
+        let idx_cb = index.clone();
+        let addr = spawn_info(move || {
+            push_index_height(&idx_cb, advanced_local_height);
+            info_at_height(peer_height, false)
+        });
+        let (cfg, pl) = peer_list_with_trusted(
+            vec![peer_list_item(0x41, addr, true, PeerScore::MAX)],
+            vec![peer_addr(addr)],
+        );
+        let st = is_local_index_is_behind_trusted_peers(&cfg, &pl, &gossip_client(), &index)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                st.local_height,
+                st.best_trusted_height,
+                st.behind,
+                st.sync_source_peer_ids.len()
+            ),
+            (
+                advanced_local_height,
+                Some(peer_height),
+                expected_behind,
+                expected_sources
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_task_live_recheck_and_failed_parent_request_cleanup() {
+        // 1. Live index catches up before re-read -> VDF stays enabled; still behind -> VDF paused
+        let (_d1, _, svc1, c1) = service_at_index_height(2, true);
+        assert!(is_index_behind_trusted_height(2, 30, 6));
+        svc1.spawn_chain_sync_task(None, false, Some(30));
+        push_index_height(&svc1.block_index, 20);
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while svc1.is_sync_task_spawned.load(Ordering::Acquire) {
+            assert!(c1.is_enabled() && tokio::time::Instant::now() < dl);
+            tokio::task::yield_now().await;
+        }
+        assert!(c1.is_enabled());
+
+        let (_d2, _, svc2, c2) = service_at_index_height(2, true);
+        svc2.spawn_chain_sync_task(None, false, Some(100));
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while c2.is_enabled() {
+            assert!(tokio::time::Instant::now() < dl);
+            tokio::task::yield_now().await;
+        }
+        assert!(!c2.is_enabled());
+
+        // 2. Failed parent request keeps blocks stored before or during cleanup window
+        let mk_sealed = || {
+            let mut h = irys_testing_utils::new_mock_signed_header();
+            h.height = 1;
+            h.previous_block_hash = H256::random();
+            h.test_sign();
+            let hash = h.block_hash;
+            let body = BlockBody {
+                block_hash: hash,
+                data_transactions: vec![],
+                commitment_transactions: vec![],
+            };
+            (hash, Arc::new(SealedBlock::new(h, body).unwrap()))
+        };
+        let (_d3, handler, svc3, _) = service_at_index_height(0, false);
+        let (h1, s1) = mk_sealed();
         handler
             .block_pool
-            .test_insert_block_into_cache(sealed, false)
+            .test_insert_block_into_cache(s1, false)
             .await;
-
-        let service = ChainSyncServiceInner::new(
-            handler.sync_state.clone(),
-            handler.peer_list.clone(),
-            handler.config.clone(),
-            handler.block_index.clone(),
-            Arc::clone(&handler.block_pool),
-            Arc::clone(&handler),
-            VdfController::new(&Arc::new(AtomicBool::new(false))),
-            tokio::runtime::Handle::current(),
-        );
-
-        let err = service
-            .request_block_from_the_network(block_hash)
-            .await
-            .expect_err("a parent pull with no peers fails");
-        let _ = err;
+        assert!(svc3.request_block_from_the_network(h1).await.is_err());
         assert!(
-            !handler.block_pool.is_block_requested(&block_hash).await,
-            "a failed request clears the requested bit"
-        );
-        assert!(
-            handler.block_pool.contains_block(&block_hash).await,
-            "a failed parent request must not delete a block another path stored"
-        );
-    }
-
-    /// A block stored after the pull fails and before request cleanup
-    /// stays in the cache. The store is injected at the cleanup window,
-    /// not with a sleep.
-    #[tokio::test]
-    async fn failed_parent_request_keeps_a_block_stored_during_cleanup() {
-        use crate::tests::util::data_handler_stub;
-        use irys_database::DatabaseProvider;
-        use irys_database::DatabaseProviderTestExt as _;
-        use irys_domain::PeerList;
-        use irys_domain::chain_sync_state::ChainSyncState;
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{BlockBody, Config, H256, NodeConfig, SealedBlock};
-        use irys_vdf::state::VdfController;
-        use std::sync::atomic::AtomicBool;
-
-        let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
-
-        let mut header = irys_testing_utils::new_mock_signed_header();
-        header.height = 1;
-        header.previous_block_hash = H256::random();
-        header.test_sign();
-        let block_hash = header.block_hash;
-        let sealed = Arc::new(
-            SealedBlock::new(
-                header,
-                BlockBody {
-                    block_hash,
-                    data_transactions: vec![],
-                    commitment_transactions: vec![],
-                },
-            )
-            .expect("sealed block"),
+            !handler.block_pool.is_block_requested(&h1).await
+                && handler.block_pool.contains_block(&h1).await
         );
 
-        let service = ChainSyncServiceInner::new(
-            handler.sync_state.clone(),
-            handler.peer_list.clone(),
-            handler.config.clone(),
-            handler.block_index.clone(),
-            Arc::clone(&handler.block_pool),
-            Arc::clone(&handler),
-            VdfController::new(&Arc::new(AtomicBool::new(false))),
-            tokio::runtime::Handle::current(),
-        );
-
-        let (reached_tx, reached_rx) = oneshot::channel();
-        let (resume_tx, resume_rx) = oneshot::channel();
-        let request = PARENT_PULL_CLEANUP_WINDOW.scope(
+        let (h2, s2) = mk_sealed();
+        let ((reached_tx, reached_rx), (resume_tx, resume_rx)) =
+            (oneshot::channel(), oneshot::channel());
+        let req = PARENT_PULL_CLEANUP_WINDOW.scope(
             std::sync::Mutex::new(Some(ParentPullCleanupWindow {
                 reached: reached_tx,
                 resume: resume_rx,
             })),
-            service.request_block_from_the_network(block_hash),
+            svc3.request_block_from_the_network(h2),
         );
-
-        tokio::pin!(request);
+        tokio::pin!(req);
         tokio::select! {
             biased;
-            reached = reached_rx => {
-                reached.expect("cleanup window opened");
-                handler
-                    .block_pool
-                    .test_insert_block_into_cache(sealed, false)
-                    .await;
-                resume_tx.send(()).expect("resume cleanup");
+            r = reached_rx => {
+                r.unwrap();
+                handler.block_pool.test_insert_block_into_cache(s2, false).await;
+                resume_tx.send(()).unwrap();
             }
-            _ = &mut request => {
-                panic!("parent pull finished before the cleanup window");
-            }
+            _ = &mut req => panic!("parent pull finished before cleanup window"),
         }
-
-        let err = request
-            .await
-            .expect_err("a parent pull with no peers fails");
-        let _ = err;
+        assert!(req.await.is_err());
         assert!(
-            !handler.block_pool.is_block_requested(&block_hash).await,
-            "a failed request clears the requested bit"
-        );
-        assert!(
-            handler.block_pool.contains_block(&block_hash).await,
-            "request cleanup must leave a concurrently stored block in the cache"
+            !handler.block_pool.is_block_requested(&h2).await
+                && handler.block_pool.contains_block(&h2).await
         );
     }
 }

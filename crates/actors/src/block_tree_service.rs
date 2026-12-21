@@ -1023,20 +1023,12 @@ impl BlockTreeServiceInner {
             // The discard event went out before the tip moved. Services that wait for a
             // block they can build on read the tree when an event arrives, so send one
             // more event now that the new tip is in place.
-            let event = BlockStateUpdated {
-                block_hash: new_tip_hash,
-                height: new_tip_height,
-                state: ChainState::Onchain,
-                discarded: false,
-                validation_result: ValidationResult::Valid,
-            };
-            if let Err(e) = self.service_senders.block_state_events.send(event) {
-                tracing::trace!(
-                    block.hash = ?new_tip_hash,
-                    block.height = new_tip_height,
-                    "Failed to broadcast block state update event: {}", e
-                );
-            }
+            self.broadcast_valid_block_state_updated(
+                new_tip_hash,
+                new_tip_height,
+                ChainState::Onchain,
+                "after discard",
+            );
         }
         Ok(())
     }
@@ -2118,97 +2110,88 @@ pub fn get_block_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_validation::PreValidationError;
+    use crate::block_validation::{
+        ErrorClass, PreValidationError, ValidationCancelReason, ValidationError,
+    };
     use irys_database::DatabaseProviderTestExt as _;
-    use irys_types::BlockTransactions;
+    use irys_domain::{
+        BlockIndex, CommitmentSnapshot, EmaSnapshot, EpochSnapshot,
+        forkchoice_markers::{restore_cache_floor, stored_finalized_height},
+    };
+    use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
+    use irys_types::{BlockTransactions, ConsensusConfig, H256List, NodeConfig, U256};
     use rstest::rstest;
-    use std::sync::Mutex;
+    use std::{
+        collections::HashSet,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
-    /// A consensus-rejection error must convert to `ValidationResult::Invalid`.
+    /// Pins `From<ValidationError|PreValidationError> for ValidationResult`, coarse/granular
+    /// metric labels, `InternalFailureError::{err, is_node_fault}`, and real seed-data verification.
     #[test]
-    fn consensus_preval_error_converts_to_invalid() {
-        let result: ValidationResult = PreValidationError::BlockSignatureInvalid.into();
-        assert!(matches!(result, ValidationResult::Invalid(_)));
-        assert_eq!(result.metric_label(), "invalid");
-    }
+    fn validation_result_classification_labels_and_accessors() {
+        let invalid_pre: ValidationResult = PreValidationError::BlockSignatureInvalid.into();
+        assert!(matches!(invalid_pre, ValidationResult::Invalid(_)));
+        assert_eq!(invalid_pre.metric_label(), "invalid");
 
-    /// The seeds stage records its label through `granular_metric_label`. This
-    /// drives a real `irys_vdf::verify::is_seed_data_valid` failure and maps its
-    /// `eyre` error exactly as `block_validation_task` does, pinning that a
-    /// `SeedDataInvalid` rejection surfaces as `"invalid"` (not `"seed_data_invalid"`,
-    /// which is `metric_reason`).
-    #[test]
-    fn seed_data_invalid_dispatches_to_invalid_with_label() {
-        use irys_types::{BlockHash, H256, H256List, IrysBlockHeader};
-        let reset_frequency = 2;
+        let invalid_val: ValidationResult =
+            ValidationError::ShadowTransactionInvalid("bad".into()).into();
+        assert!(matches!(invalid_val, ValidationResult::Invalid(_)));
+
+        // Drive a real `is_seed_data_valid` failure so SeedDataInvalid -> Invalid ("invalid").
         let mut parent = IrysBlockHeader::new_mock_header();
         parent.block_hash = BlockHash::from_slice(&[4; 32]);
         parent.vdf_limiter_info.seed = BlockHash::from_slice(&[2; 32]);
         parent.vdf_limiter_info.next_seed = BlockHash::from_slice(&[3; 32]);
-
         let mut block = IrysBlockHeader::new_mock_header();
         block.vdf_limiter_info.global_step_number = 3;
         block.vdf_limiter_info.steps = H256List(vec![H256::zero(); 2]);
-        block.vdf_limiter_info.set_seeds(reset_frequency, &parent);
-        // Corrupt the embedded seeds so verification fails.
+        block.vdf_limiter_info.set_seeds(2, &parent);
         block.vdf_limiter_info.seed = BlockHash::from_slice(&[5; 32]);
         block.vdf_limiter_info.next_seed = BlockHash::from_slice(&[6; 32]);
-
-        let err = irys_vdf::verify::is_seed_data_valid(&block, &parent, reset_frequency)
+        let err = irys_vdf::verify::is_seed_data_valid(&block, &parent, 2)
             .expect_err("corrupted seeds must fail verification");
-        // Mirror the block_validation_task seeds-stage mapping of the eyre error.
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::SeedDataInvalid(err.to_string()).into();
-        assert!(matches!(result, ValidationResult::Invalid(_)));
-        assert_eq!(result.granular_metric_label(), "invalid");
-    }
+        let seed_res: ValidationResult = ValidationError::SeedDataInvalid(err.to_string()).into();
+        assert!(matches!(seed_res, ValidationResult::Invalid(_)));
+        assert_eq!(seed_res.granular_metric_label(), "invalid");
 
-    /// A local/runtime PreValidationError must convert to InternalFailure so
-    /// downstream consumers don't mark the block as consensus-invalid.
-    #[test]
-    fn internal_preval_error_converts_to_internal_failure() {
-        let result: ValidationResult = PreValidationError::InternalTaskJoin("panic".into()).into();
-        assert!(matches!(result, ValidationResult::InternalFailure(_)));
-        assert_eq!(result.metric_label(), "internal_error");
-    }
+        // Local/runtime errors route to InternalFailure and preserve `is_node_fault()`.
+        let int_pre: ValidationResult = PreValidationError::InternalTaskJoin("panic".into()).into();
+        assert!(matches!(int_pre, ValidationResult::InternalFailure(_)));
+        assert_eq!(int_pre.metric_label(), "internal_error");
 
-    /// ValidationError-level local failures must also dispatch to InternalFailure.
-    #[test]
-    fn internal_validation_error_converts_to_internal_failure() {
-        let result: ValidationResult = crate::block_validation::ValidationError::TaskPanicked {
+        let panic_res: ValidationResult = ValidationError::TaskPanicked {
             task: "poa".into(),
-            details: "x".into(),
+            details: "boom".into(),
         }
         .into();
-        assert!(matches!(result, ValidationResult::InternalFailure(_)));
-        assert_eq!(result.metric_label(), "internal_error");
+        let ValidationResult::InternalFailure(panic_inner) = panic_res else {
+            panic!("expected InternalFailure");
+        };
+        assert_eq!(
+            ValidationResult::InternalFailure(panic_inner.clone()).metric_label(),
+            "internal_error"
+        );
+        assert!(matches!(
+            panic_inner.err(),
+            ValidationError::TaskPanicked { .. }
+        ));
+        assert!(panic_inner.is_node_fault());
 
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::ParentBlockMissing {
-                block_hash: H256::zero(),
-            }
-            .into();
-        assert!(matches!(result, ValidationResult::InternalFailure(_)));
-    }
+        let missing_res: ValidationResult = ValidationError::ParentBlockMissing {
+            block_hash: H256::zero(),
+        }
+        .into();
+        let ValidationResult::InternalFailure(missing_inner) = missing_res else {
+            panic!("expected InternalFailure");
+        };
+        assert!(!missing_inner.is_node_fault());
 
-    /// A ValidationError-level consensus rejection stays Invalid.
-    #[test]
-    fn consensus_validation_error_converts_to_invalid() {
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::ShadowTransactionInvalid("bad".into()).into();
-        assert!(matches!(result, ValidationResult::Invalid(_)));
-    }
-
-    /// Every `ValidationCancelled` sub-reason routes to `InternalFailure`.
-    /// `HeightDifference` and `ChannelClosed` were historically `Invalid`
-    /// under the older "we moved on" rationale, but neither reflects the
-    /// peer's block — both are local-side events. They now route through
-    /// `is_internal() = true` → `InternalFailure` alongside `ParentMissing`.
-    /// Discard still happens in the block_tree service handler; the block
-    /// is just no longer peer-attributed.
-    #[test]
-    fn validation_cancelled_converts_per_reason() {
-        use crate::block_validation::ValidationCancelReason;
+        // Every ValidationCancelReason routes to soft InternalFailure.
         for reason in [
             ValidationCancelReason::HeightDifference,
             ValidationCancelReason::ChannelClosed,
@@ -2217,173 +2200,146 @@ mod tests {
             ValidationCancelReason::PoAAborted,
             ValidationCancelReason::BlockMissing,
         ] {
-            let result: ValidationResult =
-                crate::block_validation::ValidationError::ValidationCancelled { reason }.into();
-            assert!(
-                matches!(result, ValidationResult::InternalFailure(_)),
-                "reason {:?} should dispatch to InternalFailure",
-                reason
-            );
-            // Per-stage label collapses cancellations to "cancelled"; the
-            // overall `ValidationResult::metric_label` returns the underlying
-            // bucket ("internal_error" for `InternalFailure`).
-            assert_eq!(result.metric_label(), "internal_error");
+            let res: ValidationResult = ValidationError::ValidationCancelled { reason }.into();
+            let ValidationResult::InternalFailure(inner) = &res else {
+                panic!("reason {reason:?} should dispatch to InternalFailure");
+            };
+            assert!(!inner.is_node_fault());
+            assert_eq!(res.metric_label(), "internal_error");
         }
     }
 
-    /// `InternalFailureError::err()` exposes the underlying ValidationError
-    /// for inspection (e.g. sub-variant matching in metric labelling).
+    /// Every SoftInternal variant maps to a stable, non-legacy, distinct (for non-cancelled) tag.
     #[test]
-    fn internal_failure_error_exposes_inner() {
-        let result: ValidationResult = crate::block_validation::ValidationError::TaskPanicked {
-            task: "poa".into(),
-            details: "boom".into(),
+    fn soft_internal_reason_tags_are_stable_classified_and_unique() {
+        let distinct_cases: &[(ValidationError, &'static str)] = &[
+            (
+                ValidationError::ExecutionPayloadCacheEvicted {
+                    evm_block_hash: irys_types::EvmBlockHash::ZERO,
+                },
+                "execution_payload_cache_evicted",
+            ),
+            (
+                ValidationError::RecallRangeStepsUnavailable("steps unavailable".into()),
+                "recall_range_steps_unavailable",
+            ),
+            (
+                ValidationError::ParentBlockMissing {
+                    block_hash: H256::zero(),
+                },
+                "parent_block_missing",
+            ),
+            (
+                ValidationError::ParentCommitmentSnapshotMissing {
+                    block_hash: H256::zero(),
+                },
+                "parent_commitment_snapshot_missing",
+            ),
+            (
+                ValidationError::ParentEpochSnapshotMissing {
+                    block_hash: H256::zero(),
+                },
+                "parent_epoch_snapshot_missing",
+            ),
+            (
+                ValidationError::ParentEmaSnapshotMissing {
+                    block_hash: H256::zero(),
+                },
+                "parent_ema_snapshot_missing",
+            ),
+            (
+                ValidationError::PreValidation(PreValidationError::ParentNotInCache {
+                    parent_hash: H256::zero(),
+                    expected_height: 0,
+                }),
+                "parent_not_in_cache",
+            ),
+        ];
+
+        let mut seen = HashSet::with_capacity(distinct_cases.len());
+        for (err, expected) in distinct_cases {
+            let tag = err.metric_reason();
+            assert_eq!(tag, *expected);
+            assert_eq!(err.classify(), ErrorClass::SoftInternal);
+            assert_ne!(tag, "internal_error_other");
+            assert!(!tag.is_empty());
+            assert!(seen.insert(tag), "duplicate tag {tag:?} for {err:?}");
         }
-        .into();
-        let ValidationResult::InternalFailure(inner) = result else {
-            panic!("expected InternalFailure");
-        };
-        assert!(matches!(
-            inner.err(),
-            crate::block_validation::ValidationError::TaskPanicked { .. }
-        ));
+
+        for reason in [
+            ValidationCancelReason::ParentMissing,
+            ValidationCancelReason::HeightDifference,
+            ValidationCancelReason::ChannelClosed,
+            ValidationCancelReason::RepeatedCancellation,
+        ] {
+            let err = ValidationError::ValidationCancelled { reason };
+            assert_eq!(err.metric_reason(), "validation_cancelled");
+            assert_ne!(err.metric_reason(), "internal_error_other");
+        }
     }
 
-    /// Every SoftInternal `ValidationError` variant must map to a distinct,
-    /// stable, snake_case reason tag. The tag forms the `reason` label on the
-    /// `irys.block.soft_internal_discard_total` metric, so cardinality must
-    /// stay bounded and the values stay grep-stable across releases.
     #[rstest]
-    #[case::cache_evicted(
-        crate::block_validation::ValidationError::ExecutionPayloadCacheEvicted {
-            evm_block_hash: irys_types::EvmBlockHash::ZERO,
-        },
-        "execution_payload_cache_evicted",
-    )]
-    #[case::recall_range_steps_unavailable(
-        crate::block_validation::ValidationError::RecallRangeStepsUnavailable(
-            "steps unavailable".into(),
-        ),
-        "recall_range_steps_unavailable",
-    )]
-    #[case::parent_missing(
-        crate::block_validation::ValidationError::ParentBlockMissing { block_hash: H256::zero() },
-        "parent_block_missing",
-    )]
-    #[case::parent_commit(
-        crate::block_validation::ValidationError::ParentCommitmentSnapshotMissing {
-            block_hash: H256::zero(),
-        },
-        "parent_commitment_snapshot_missing",
-    )]
-    #[case::parent_epoch(
-        crate::block_validation::ValidationError::ParentEpochSnapshotMissing {
-            block_hash: H256::zero(),
-        },
-        "parent_epoch_snapshot_missing",
-    )]
-    #[case::parent_ema(
-        crate::block_validation::ValidationError::ParentEmaSnapshotMissing {
-            block_hash: H256::zero(),
-        },
-        "parent_ema_snapshot_missing",
-    )]
-    #[case::cancel_parent_missing(
-        crate::block_validation::ValidationError::ValidationCancelled {
-            reason: crate::block_validation::ValidationCancelReason::ParentMissing,
-        },
-        "validation_cancelled",
-    )]
-    #[case::cancel_height_difference(
-        crate::block_validation::ValidationError::ValidationCancelled {
-            reason: crate::block_validation::ValidationCancelReason::HeightDifference,
-        },
-        "validation_cancelled",
-    )]
-    #[case::cancel_channel_closed(
-        crate::block_validation::ValidationError::ValidationCancelled {
-            reason: crate::block_validation::ValidationCancelReason::ChannelClosed,
-        },
-        "validation_cancelled",
-    )]
-    #[case::cancel_repeated_cancellation(
-        crate::block_validation::ValidationError::ValidationCancelled {
-            reason: crate::block_validation::ValidationCancelReason::RepeatedCancellation,
-        },
-        "validation_cancelled",
-    )]
-    fn soft_internal_reason_tag_for_each_variant(
-        #[case] err: crate::block_validation::ValidationError,
-        #[case] expected_tag: &'static str,
+    #[case::fork_at_window_boundary(51, 100, 50, true)]
+    #[case::fork_just_below_tip(99, 100, 50, true)]
+    #[case::fork_at_tip(100, 100, 50, true)]
+    #[case::small_depth_boundary(98, 100, 3, true)]
+    #[case::window_covers_genesis(0, 5, 50, true)]
+    #[case::fork_one_below_window(50, 100, 50, false)]
+    #[case::deep_fork_small_window(10, 100, 50, false)]
+    #[case::small_depth_just_over(97, 100, 3, false)]
+    #[case::small_depth_well_over(80, 100, 3, false)]
+    fn validate_reorg_within_cache_window_boundaries(
+        #[case] fork_height: u64,
+        #[case] new_tip_height: u64,
+        #[case] block_tree_depth: u64,
+        #[case] expect_ok: bool,
     ) {
-        assert_eq!(err.metric_reason(), expected_tag);
+        let res = validate_reorg_within_cache_window(fork_height, new_tip_height, block_tree_depth);
+        if expect_ok {
+            res.expect("fork point inside post-prune window must pass");
+        } else {
+            let msg = res
+                .expect_err("fork point below post-prune window must fail")
+                .to_string();
+            assert!(msg.contains("reorg deeper than cache window"), "{msg}");
+            assert!(
+                msg.contains(&format!("fork point at height {fork_height}")),
+                "{msg}"
+            );
+        }
     }
 
-    /// Test harness for the soft-internal-discard LRU + recovery path.
-    ///
-    /// Drives `BlockTreeServiceInner::discard_and_broadcast` and
-    /// `on_block_validation_finished` against the real struct (no inlined
-    /// re-implementation of the discard gate). Only the four fields that
-    /// `discard_and_broadcast` and the Valid-recovery path actually touch
-    /// — `cache`, `chain_sync_state`, `service_senders`, and
-    /// `recent_soft_internal_discards` — are exercised; everything else is
-    /// a cheap testing default. The held `TempDir` keeps the MDBX env alive
-    /// for the duration of the test.
+    /// Real `BlockTreeServiceInner` test harness (temp MDBX + BlockIndex + BlockTree + channels).
     struct DiscardHarness {
         inner: BlockTreeServiceInner,
         block_state_rx: tokio::sync::broadcast::Receiver<BlockStateUpdated>,
-        /// Retained VDF re-anchor receiver so the gate tests can observe a queued
-        /// `ReanchorRequest`; unused by the discard/recovery tests.
         vdf_reanchor_rx: irys_vdf::ReanchorReceiver,
-        /// Subscribed before any test step runs, so the tip-change tests can observe
-        /// every broadcast `ReorgEvent`.
         reorg_rx: tokio::sync::broadcast::Receiver<ReorgEvent>,
-        /// Retained Reth service receiver; `answer_fork_choice_updates` takes it so a
-        /// tip change can complete its FCU round trip.
         reth_service_rx: Option<UnboundedReceiver<Traced<RethServiceMessage>>>,
-        /// Retained mempool receiver, so the tip-change tests can observe every
-        /// `BlockConfirmed`.
         mempool_rx: UnboundedReceiver<Traced<MempoolServiceMessage>>,
-        /// Retained storage module receiver: epoch block detection and block
-        /// migration send to it and fail when it is closed.
         storage_modules_rx: UnboundedReceiver<Traced<StorageModuleServiceMessage>>,
-        /// Hash of the synthetic genesis seeded into the cache by `new()`.
-        /// Use as `previous_block_hash` when inserting test blocks via
-        /// `insert_block_in_cache`.
         genesis_hash: H256,
-        /// MDBX env is mmap-backed: dropping the temp dir before the inner
-        /// service would unlink the underlying files. Hold both.
         _tempdir: irys_testing_utils::tempfile::TempDir,
     }
 
     impl DiscardHarness {
         fn new() -> Self {
-            Self::new_with_config(|_| {})
+            Self::new_with_config_and_live_step(|_| {}, 0)
         }
 
-        /// Like [`Self::new`] but lets the caller tweak the `NodeConfig` (e.g. the
-        /// VDF reset frequency) before the inner service is built. The live VDF
-        /// step starts at 0, so the re-anchor gate's `live_step` term is inert.
-        fn new_with_config(configure: impl FnOnce(&mut irys_types::NodeConfig)) -> Self {
+        fn new_with_config(configure: impl FnOnce(&mut NodeConfig)) -> Self {
             Self::new_with_config_and_live_step(configure, 0)
         }
 
-        /// Like [`Self::new_with_config`], additionally pinning the local VDF's
-        /// live step — the gate's third crossing term.
         fn new_with_config_and_live_step(
-            configure: impl FnOnce(&mut irys_types::NodeConfig),
+            configure: impl FnOnce(&mut NodeConfig),
             live_step: u64,
         ) -> Self {
-            use irys_domain::BlockIndex;
-            use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
-            use irys_types::{ConsensusConfig, NodeConfig};
-
             let tmp = TempDirBuilder::new().build();
             let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
                 .expect("open temp MDBX env");
-
-            let block_index = BlockIndex::new_for_testing(db.clone());
-            let block_index_guard = BlockIndexReadGuard::new(block_index);
+            let block_index_guard =
+                BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
 
             let mut genesis = IrysBlockHeader::new_mock_header();
             genesis.height = 0;
@@ -2395,26 +2351,15 @@ mod tests {
             )));
 
             let (service_senders, service_rx) = crate::test_helpers::build_test_service_senders();
-            // Subscribe BEFORE the discard path runs so the broadcast event is
-            // observable. Retain the VDF re-anchor receiver so gate tests can
-            // observe a queued request, and the Reth, mempool and storage module
-            // receivers for the tip-change tests; the rest of `service_rx` drops here.
             let block_state_rx = service_senders.subscribe_block_state_updates();
             let reorg_rx = service_senders.subscribe_reorgs();
-            let vdf_reanchor_rx = service_rx.vdf_reanchor;
-            let reth_service_rx = Some(service_rx.reth_service);
-            let mempool_rx = service_rx.mempool;
-            let storage_modules_rx = service_rx.storage_modules;
 
             let mut node_config = NodeConfig::testing();
             configure(&mut node_config);
             let miner_address = node_config.miner_address();
-            let config = irys_types::Config::new_with_random_peer_id(node_config);
-
+            let config = Config::new_with_random_peer_id(node_config);
             let chain_sync_state = ChainSyncState::new(false, false);
 
-            // A real migration service: the tip-change tests migrate blocks
-            // and roll back the block index through it.
             let block_migration_service = BlockMigrationService::new(
                 db.clone(),
                 block_index_guard.clone(),
@@ -2430,17 +2375,11 @@ mod tests {
                 cache.clone(),
                 service_senders.packing_sender(),
                 service_senders.storage_modules.clone(),
-                false, // tests do not seed stream de-dup
+                false,
             );
-
-            // Real (not mocked) VDF state pinned at `live_step`; the gate only
-            // reads the lock-free counter.
-            let vdf_state =
-                VdfStateReadonly::new(Arc::new(RwLock::new(irys_vdf::state::VdfState::new(
-                    64,
-                    live_step,
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                ))));
+            let vdf_state = VdfStateReadonly::new(Arc::new(RwLock::new(
+                irys_vdf::state::VdfState::new(64, live_step, Arc::new(AtomicBool::new(false))),
+            )));
 
             let inner = BlockTreeServiceInner {
                 db,
@@ -2463,43 +2402,39 @@ mod tests {
             Self {
                 inner,
                 block_state_rx,
-                vdf_reanchor_rx,
+                vdf_reanchor_rx: service_rx.vdf_reanchor,
                 reorg_rx,
-                reth_service_rx,
-                mempool_rx,
-                storage_modules_rx,
+                reth_service_rx: Some(service_rx.reth_service),
+                mempool_rx: service_rx.mempool,
+                storage_modules_rx: service_rx.storage_modules,
                 genesis_hash,
                 _tempdir: tmp,
             }
         }
 
-        /// Seed a block into the BlockTree cache so cache-presence-gated
-        /// production paths (e.g., `on_block_validation_finished`'s
-        /// recovery-LRU pop, which is ordered after the cache check) can
-        /// observe the hash. The block chains directly off the genesis
-        /// the harness was constructed with.
-        fn insert_block_in_cache(&mut self, block_hash: H256, height: u64) {
-            use irys_domain::{CommitmentSnapshot, EmaSnapshot, EpochSnapshot};
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        fn with_depths(migration_depth: u32, tree_depth: u64) -> Self {
+            Self::new_with_config(move |c| {
+                let cc = c.consensus.get_mut();
+                cc.block_migration_depth = migration_depth;
+                cc.block_tree_depth = tree_depth;
+            })
+        }
 
-            let mut header = IrysBlockHeader::new_mock_header();
-            header.height = height;
-            header.previous_block_hash = self.genesis_hash;
-            // `test_sign()` derives `block_hash` from the signature, so the
-            // explicit override must come AFTER signing. The signature is
-            // therefore not consistent with the stored hash — the cache
-            // doesn't validate signatures, only the recovery-pop path
-            // exercised here cares about the lookup key.
-            header.test_sign();
-            header.block_hash = block_hash;
+        fn set_empty_storage_modules(&mut self) {
+            self.inner
+                .block_migration_service
+                .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(
+                    vec![],
+                ))));
+        }
 
+        fn add_header_to_cache(&mut self, header: &IrysBlockHeader, schedule_validation: bool) {
             let sealed = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header),
+                Arc::new(header.clone()),
                 BlockTransactions::default(),
             ));
             let ema = EmaSnapshot::genesis(sealed.header());
-
-            let mut cache = self.inner.cache.write().expect("cache lock for seed");
+            let mut cache = self.inner.cache.write().expect("cache lock");
             cache
                 .add_block(
                     &sealed,
@@ -2507,182 +2442,136 @@ mod tests {
                     Arc::new(EpochSnapshot::default()),
                     ema,
                 )
-                .expect("seed cache with test block");
-            // Advance the block to ValidationScheduled so that
-            // `mark_block_as_valid` succeeds in `on_block_validation_finished`.
-            // Production flow: add_block → mark_block_as_validation_scheduled →
-            // submit to validation service → mark_block_as_valid on success.
-            cache
-                .mark_block_as_validation_scheduled(&block_hash)
-                .expect("mark ValidationScheduled for test block");
-        }
-
-        /// Drain pending broadcast events into a Vec. Used to assert the
-        /// `BlockStateUpdated` shape after a discard.
-        fn collect_broadcasts(&mut self) -> Vec<BlockStateUpdated> {
-            let mut out = Vec::new();
-            while let Ok(event) = self.block_state_rx.try_recv() {
-                out.push(event);
+                .expect("add block to cache");
+            if schedule_validation {
+                cache
+                    .mark_block_as_validation_scheduled(&header.block_hash)
+                    .expect("mark ValidationScheduled");
             }
-            out
         }
 
-        /// Answer every fork-choice update the service sends, as the Reth service does,
-        /// so a tip change runs to completion. Returns the recorded updates, in order.
-        fn answer_fork_choice_updates(&mut self) -> Arc<Mutex<Vec<ForkChoiceUpdateMessage>>> {
-            self.answer_fork_choice_updates_until_stopped().0
+        fn insert_block_in_cache(&mut self, block_hash: H256, height: u64) {
+            let mut header = IrysBlockHeader::new_mock_header();
+            header.height = height;
+            header.previous_block_hash = self.genesis_hash;
+            header.test_sign();
+            header.block_hash = block_hash;
+            self.add_header_to_cache(&header, true);
         }
 
-        /// Like [`Self::answer_fork_choice_updates`], but while the returned flag is set,
-        /// record each update as accepted and drop its ack, as a node that stops after
-        /// Reth applied the update. The service then returns before `migrate_block`.
-        fn answer_fork_choice_updates_until_stopped(
-            &mut self,
-        ) -> (
-            Arc<Mutex<Vec<ForkChoiceUpdateMessage>>>,
-            Arc<std::sync::atomic::AtomicBool>,
-        ) {
-            let mut reth_service_rx = self
-                .reth_service_rx
-                .take()
-                .expect("Reth service receiver not yet taken");
-            let accepted_updates = Arc::new(Mutex::new(Vec::new()));
-            let stop_before_ack = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let recorder = Arc::clone(&accepted_updates);
-            let stop = Arc::clone(&stop_before_ack);
-            tokio::spawn(async move {
-                while let Some(message) = reth_service_rx.recv().await {
-                    let (message, _span) = message.into_parts();
-                    if let RethServiceMessage::ForkChoice { update, response } = message {
-                        recorder.lock().expect("fork-choice recorder").push(update);
-                        if !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            let _ = response.send(());
-                        }
-                    }
-                }
-            });
-            (accepted_updates, stop_before_ack)
-        }
-
-        /// The last fork-choice update names the tip as head, and its confirmed and
-        /// finalized blocks are ancestors of the tip.
-        fn assert_last_fork_choice_follows_tip(
-            &self,
-            updates: &Arc<Mutex<Vec<ForkChoiceUpdateMessage>>>,
-        ) {
-            let updates = updates.lock().expect("fork-choice recorder");
-            let last = updates.last().expect("at least one fork-choice update");
-            let cache = self
-                .inner
-                .cache
-                .read()
-                .expect("cache lock for tip ancestry");
-            let tip = cache.tip;
-            assert_eq!(last.head_hash, tip, "the fork-choice head is the tip");
-
-            let mut tip_ancestry = vec![tip];
-            let mut current = tip;
-            while let Some(block) = cache.get_block(&current)
-                && block.height > 0
-            {
-                current = block.previous_block_hash;
-                tip_ancestry.push(current);
-            }
-            assert!(
-                tip_ancestry.contains(&last.confirmed_hash),
-                "the confirmed block is an ancestor of the tip"
-            );
-            assert!(
-                tip_ancestry.contains(&last.finalized_hash),
-                "the finalized block is an ancestor of the tip"
-            );
-        }
-
-        /// Add a child of `parent` with `cumulative_diff` to the cache. With
-        /// `schedule_validation` the block waits for its validation result, as a block
-        /// handed to the validation service does.
         fn add_child_block(
             &mut self,
             parent: &IrysBlockHeader,
             cumulative_diff: u64,
             schedule_validation: bool,
         ) -> IrysBlockHeader {
-            use irys_domain::{CommitmentSnapshot, EmaSnapshot, EpochSnapshot};
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-
             let mut header = IrysBlockHeader::new_mock_header();
             header.height = parent.height + 1;
             header.previous_block_hash = parent.block_hash;
-            header.cumulative_diff = irys_types::U256::from(cumulative_diff);
+            header.cumulative_diff = U256::from(cumulative_diff);
             header.test_sign();
-
-            let sealed = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header.clone()),
-                BlockTransactions::default(),
-            ));
-            let ema = EmaSnapshot::genesis(sealed.header());
-            let mut cache = self
-                .inner
-                .cache
-                .write()
-                .expect("cache lock for child block");
-            cache
-                .add_block(
-                    &sealed,
-                    Arc::new(CommitmentSnapshot::default()),
-                    Arc::new(EpochSnapshot::default()),
-                    ema,
-                )
-                .expect("add child block");
-            if schedule_validation {
-                cache
-                    .mark_block_as_validation_scheduled(&header.block_hash)
-                    .expect("mark ValidationScheduled for child block");
-            }
+            self.add_header_to_cache(&header, schedule_validation);
             header
         }
 
-        /// Record the genesis block as migrated, so a tip change can run block migration.
-        fn index_genesis(&self) {
+        fn make_cache_tip(
+            &mut self,
+            mut tip: IrysBlockHeader,
+            cumulative_diff: u64,
+        ) -> IrysBlockHeader {
+            tip.previous_block_hash = self.genesis_hash;
+            tip.height = 1;
+            tip.cumulative_diff = U256::from(cumulative_diff);
+            tip.test_sign();
+            self.add_header_to_cache(&tip, true);
+            let mut cache = self.inner.cache.write().expect("cache lock");
+            cache.mark_block_as_valid(&tip.block_hash).expect("valid");
+            assert!(cache.mark_tip(&tip.block_hash).expect("mark_tip"));
+            tip
+        }
+
+        fn set_epoch_snapshot_of(
+            &mut self,
+            block_hash: BlockHash,
+            epoch_height: u64,
+            epoch_block_hash: BlockHash,
+        ) {
+            let mut epoch_block = IrysBlockHeader::new_mock_header();
+            epoch_block.block_hash = epoch_block_hash;
+            self.inner
+                .cache
+                .write()
+                .expect("cache lock")
+                .blocks
+                .get_mut(&block_hash)
+                .expect("block in cache")
+                .epoch_snapshot = Arc::new(EpochSnapshot {
+                epoch_height,
+                epoch_block,
+                ..Default::default()
+            });
+        }
+
+        fn set_epoch_snapshot(&mut self, block_hash: BlockHash, epoch_height: u64) {
+            self.set_epoch_snapshot_of(block_hash, epoch_height, block_hash);
+        }
+
+        fn index_block(&self, block_hash: BlockHash, height: u64) {
             self.inner
                 .block_index_guard
                 .read()
                 .push_item(
                     &irys_types::BlockIndexItem {
-                        block_hash: self.genesis_hash,
+                        block_hash,
                         num_ledgers: 0,
                         ledgers: vec![],
                     },
-                    0,
+                    height,
                 )
-                .expect("index genesis");
+                .expect("index block");
+        }
+
+        fn index_genesis(&self) {
+            self.index_block(self.genesis_hash, 0);
         }
 
         fn genesis(&self) -> IrysBlockHeader {
-            let cache = self.inner.cache.read().expect("cache lock for genesis");
-            cache
+            self.inner
+                .cache
+                .read()
+                .expect("cache lock")
                 .get_block(&self.genesis_hash)
-                .expect("genesis in cache")
+                .expect("genesis")
                 .clone()
         }
 
         fn tip(&self) -> BlockHash {
-            self.inner.cache.read().expect("cache lock for tip").tip
+            self.inner.cache.read().expect("cache lock").tip
         }
 
-        /// Add a chain of blocks on `parent`, one block for each cumulative difficulty,
-        /// and give each block a `Valid` result before the next block is added.
+        async fn validate_valid(&mut self, block_hash: BlockHash) -> eyre::Result<()> {
+            self.inner
+                .on_block_validation_finished(block_hash, ValidationResult::Valid)
+                .await
+        }
+
+        async fn validate_invalid(&mut self, block_hash: BlockHash) -> eyre::Result<()> {
+            let res: ValidationResult =
+                ValidationError::ShadowTransactionInvalid("bad".into()).into();
+            self.inner
+                .on_block_validation_finished(block_hash, res)
+                .await
+        }
+
         async fn add_validated_chain(
             &mut self,
             parent: &IrysBlockHeader,
             cumulative_diffs: &[u64],
         ) -> Vec<IrysBlockHeader> {
-            let mut chain: Vec<IrysBlockHeader> = vec![];
-            for &cumulative_diff in cumulative_diffs {
-                let block =
-                    self.add_child_block(chain.last().unwrap_or(parent), cumulative_diff, true);
-                self.inner
-                    .on_block_validation_finished(block.block_hash, ValidationResult::Valid)
+            let mut chain = Vec::with_capacity(cumulative_diffs.len());
+            for &diff in cumulative_diffs {
+                let block = self.add_child_block(chain.last().unwrap_or(parent), diff, true);
+                self.validate_valid(block.block_hash)
                     .await
                     .expect("validation result handled");
                 chain.push(block);
@@ -2690,36 +2579,112 @@ mod tests {
             chain
         }
 
-        /// Hashes of the blocks sent to the mempool as `BlockConfirmed`, in send order.
+        fn collect_broadcasts(&mut self) -> Vec<BlockStateUpdated> {
+            std::iter::from_fn(|| self.block_state_rx.try_recv().ok()).collect()
+        }
+
         fn take_confirmed_blocks(&mut self) -> Vec<BlockHash> {
             let mut confirmed = vec![];
-            while let Ok(message) = self.mempool_rx.try_recv() {
-                if let (MempoolServiceMessage::BlockConfirmed(block), _span) = message.into_parts()
-                {
+            while let Ok(msg) = self.mempool_rx.try_recv() {
+                if let (MempoolServiceMessage::BlockConfirmed(block), _) = msg.into_parts() {
                     confirmed.push(block.header().block_hash);
                 }
             }
             confirmed
         }
 
-        /// Hashes of the migrated blocks, from height 0 up.
-        fn indexed_block_hashes(&self) -> Vec<BlockHash> {
-            let block_index = self.inner.block_index_guard.read();
-            (0..block_index.num_blocks())
-                .map(|height| {
-                    block_index
-                        .get_item(height)
-                        .expect("block index item below num_blocks")
-                        .block_hash
-                })
+        fn drain_assignment_epochs(&mut self) -> Vec<(u64, BlockHash)> {
+            let mut epochs = vec![];
+            while let Ok(msg) = self.storage_modules_rx.try_recv() {
+                match msg.into_parts().0 {
+                    StorageModuleServiceMessage::PartitionAssignmentsUpdated {
+                        epoch_height,
+                        epoch_block_hash,
+                        ..
+                    } => epochs.push((epoch_height, epoch_block_hash)),
+                    StorageModuleServiceMessage::BlockMigrated(..) => {}
+                    other => panic!("unexpected storage module message: {other:?}"),
+                }
+            }
+            epochs
+        }
+
+        fn drain_assignment_epoch_heights(&mut self) -> Vec<u64> {
+            self.drain_assignment_epochs()
+                .into_iter()
+                .map(|(h, _)| h)
                 .collect()
+        }
+
+        fn indexed_block_hashes(&self) -> Vec<BlockHash> {
+            let idx = self.inner.block_index_guard.read();
+            (0..idx.num_blocks())
+                .map(|h| idx.get_item(h).expect("item").block_hash)
+                .collect()
+        }
+
+        fn answer_fork_choice_updates(&mut self) -> Arc<Mutex<Vec<ForkChoiceUpdateMessage>>> {
+            self.answer_fork_choice_updates_until_stopped().0
+        }
+
+        fn answer_fork_choice_updates_until_stopped(
+            &mut self,
+        ) -> (Arc<Mutex<Vec<ForkChoiceUpdateMessage>>>, Arc<AtomicBool>) {
+            let mut rx = self.reth_service_rx.take().expect("reth rx");
+            let updates = Arc::new(Mutex::new(Vec::new()));
+            let stop_before_ack = Arc::new(AtomicBool::new(false));
+            let (rec, stop) = (Arc::clone(&updates), Arc::clone(&stop_before_ack));
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if let (RethServiceMessage::ForkChoice { update, response }, _) =
+                        msg.into_parts()
+                    {
+                        rec.lock().expect("recorder").push(update);
+                        if !stop.load(Ordering::SeqCst) {
+                            let _ = response.send(());
+                        }
+                    }
+                }
+            });
+            (updates, stop_before_ack)
+        }
+
+        fn assert_last_fork_choice_follows_tip(
+            &self,
+            updates: &Arc<Mutex<Vec<ForkChoiceUpdateMessage>>>,
+        ) {
+            let updates = updates.lock().expect("recorder");
+            let last = updates.last().expect("at least one FCU");
+            let cache = self.inner.cache.read().expect("cache lock");
+            assert_eq!(last.head_hash, cache.tip);
+            let mut ancestry = vec![cache.tip];
+            let mut cur = cache.tip;
+            while let Some(b) = cache.get_block(&cur)
+                && b.height > 0
+            {
+                cur = b.previous_block_hash;
+                ancestry.push(cur);
+            }
+            assert!(ancestry.contains(&last.confirmed_hash));
+            assert!(ancestry.contains(&last.finalized_hash));
         }
     }
 
-    /// `n` throwaway sealed blocks for a synthetic `ReorgEvent.old_fork` — only
-    /// its length is read by the re-anchor gate (deep-reorg guard).
-    fn sealed_fork(n: usize) -> Vec<Arc<SealedBlock>> {
-        (0..n)
+    fn block_hashes(blocks: &[Arc<SealedBlock>]) -> Vec<BlockHash> {
+        blocks.iter().map(|b| b.header().block_hash).collect()
+    }
+
+    fn canonical_tip(c_step: u64, next_seed: H256) -> (IrysBlockHeader, Vec<H256>) {
+        let steps: Vec<H256> = (1..=c_step).map(H256::from_low_u64_be).collect();
+        let mut tip = IrysBlockHeader::new_mock_header();
+        tip.vdf_limiter_info.global_step_number = c_step;
+        tip.vdf_limiter_info.steps = H256List(steps.clone());
+        tip.vdf_limiter_info.next_seed = next_seed;
+        (tip, steps)
+    }
+
+    fn reorg_from(lca_step: u64, old_fork_len: usize, new_tip: H256) -> ReorgEvent {
+        let old_fork = (0..old_fork_len)
             .map(|i| {
                 let mut hdr = IrysBlockHeader::new_mock_header();
                 hdr.height = i as u64 + 1;
@@ -2728,32 +2693,15 @@ mod tests {
                     BlockTransactions::default(),
                 ))
             })
-            .collect()
-    }
-
-    /// A canonical tip header carrying its own VDF steps `[1..=c_step]` (value ==
-    /// step number), so the gate's window build resolves entirely from this header
-    /// with no ancestry walk. Returns the tip and the expected window values.
-    fn canonical_tip(c_step: u64, next_seed: H256) -> (IrysBlockHeader, Vec<H256>) {
-        let steps: Vec<H256> = (1..=c_step).map(H256::from_low_u64_be).collect();
-        let mut tip = IrysBlockHeader::new_mock_header();
-        tip.vdf_limiter_info.global_step_number = c_step;
-        tip.vdf_limiter_info.steps = irys_types::H256List(steps.clone());
-        tip.vdf_limiter_info.next_seed = next_seed;
-        (tip, steps)
-    }
-
-    /// A synthetic `ReorgEvent` with the LCA at `lca_step` and an `old_fork` of
-    /// the given depth. Only the fields the gate reads are meaningful.
-    fn reorg_from(lca_step: u64, old_fork_len: usize, new_tip: H256) -> ReorgEvent {
+            .collect();
         let mut fork_parent = IrysBlockHeader::new_mock_header();
         fork_parent.vdf_limiter_info.global_step_number = lca_step;
         ReorgEvent {
-            old_fork: Arc::new(sealed_fork(old_fork_len)),
+            old_fork: Arc::new(old_fork),
             new_fork: Arc::new(vec![]),
             fork_parent: Arc::new(fork_parent),
             new_tip,
-            timestamp: std::time::UNIX_EPOCH,
+            timestamp: UNIX_EPOCH,
             db: None,
         }
     }
@@ -2761,67 +2709,59 @@ mod tests {
     fn reanchor_harness(
         migration_depth: u32,
         reset_frequency: usize,
-        live_step: Option<u64>,
+        live_step: u64,
     ) -> DiscardHarness {
-        let cfg = move |c: &mut irys_types::NodeConfig| {
-            let cc = c.consensus.get_mut();
-            cc.block_migration_depth = migration_depth;
-            cc.vdf.reset_frequency = reset_frequency;
-        };
-        match live_step {
-            Some(step) => DiscardHarness::new_with_config_and_live_step(cfg, step),
-            None => DiscardHarness::new_with_config(cfg),
-        }
+        DiscardHarness::new_with_config_and_live_step(
+            move |c| {
+                let cc = c.consensus.get_mut();
+                cc.block_migration_depth = migration_depth;
+                cc.vdf.reset_frequency = reset_frequency;
+            },
+            live_step,
+        )
     }
 
     #[test]
-    fn reorg_reanchor_gating_scenarios() {
-        // 1. Deep cross-boundary reorg (lca=5, rf=4 -> first_divergent_boundary=12, c_step=20):
-        //    queues ReanchorRequest with tip seed/next_seed/window and marks buffer suspect.
-        let mut h = reanchor_harness(1, 4, None);
+    fn reorg_reanchor_gating_and_window_clamping_scenarios() {
         let next_seed = H256::repeat_byte(0x99);
-        let (tip, steps) = canonical_tip(20, next_seed);
-        let reorg = reorg_from(5, 2, tip.block_hash);
-        h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
+        let seeds = |req: &ReanchorRequest| -> Vec<H256> {
+            req.canonical_seeds.iter().map(|s| s.0).collect()
+        };
+        let is_suspect = |h: &DiscardHarness| {
+            h.inner
+                .service_senders
+                .vdf_reanchor_signals
+                .is_buffer_suspect()
+        };
 
+        // 1. Deep cross-boundary reorg (lca=5, rf=4 -> boundary 12, c_step=20): queues + suspect.
+        let mut h = reanchor_harness(1, 4, 0);
+        let (tip, steps) = canonical_tip(20, next_seed);
+        h.inner
+            .maybe_reanchor_vdf_after_reorg(&tip, &reorg_from(5, 2, tip.block_hash));
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
             .clone()
-            .expect("a deep cross-boundary reorg must queue a ReanchorRequest");
-        assert_eq!(req.c_step, 20);
-        assert_eq!(req.seed, tip.vdf_limiter_info.seed);
-        assert_eq!(req.next_seed, next_seed);
+            .expect("queued");
         assert_eq!(
-            req.canonical_seeds.iter().map(|s| s.0).collect::<Vec<_>>(),
-            steps
+            (req.c_step, req.seed, req.next_seed),
+            (20, tip.vdf_limiter_info.seed, next_seed)
         );
-        assert!(
-            h.inner
-                .service_senders
-                .vdf_reanchor_signals
-                .is_buffer_suspect()
-        );
+        assert_eq!(seeds(&req), steps);
+        assert!(is_suspect(&h));
 
-        // 2. Shallow cross-boundary reorg (old_fork_len == block_migration_depth = 1):
-        //    queues immediately, marks suspect, and records handled generation + watchdog state.
-        let mut h = reanchor_harness(1, 4, None);
+        // 2. Shallow cross-boundary reorg (old_fork_len == migration_depth = 1): queues + dedupe armed.
+        let mut h = reanchor_harness(1, 4, 0);
         let (tip, _) = canonical_tip(20, next_seed);
-        let reorg = reorg_from(5, 1, tip.block_hash);
-        h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
-        assert!(h.vdf_reanchor_rx.borrow_and_update().is_some());
-        assert!(
-            h.inner
-                .service_senders
-                .vdf_reanchor_signals
-                .is_buffer_suspect()
-        );
+        h.inner
+            .maybe_reanchor_vdf_after_reorg(&tip, &reorg_from(5, 1, tip.block_hash));
+        assert!(h.vdf_reanchor_rx.borrow_and_update().is_some() && is_suspect(&h));
         assert_eq!(h.inner.handled_suspect_generation, Some(0));
         assert!(h.inner.vdf_reanchor_watchdog_last_sent.is_some());
 
-        // 3. Boundary-ending LCA (step 10, rf=10, seed != next_seed) with tip spanning 11..=20:
-        //    diverges at B + 1 and queues even though 20 < first_divergent_boundary(10, 10).
-        let mut h = reanchor_harness(4, 10, None);
+        // 3. Boundary-ending LCA (step 10, rf=10, seed != next_seed) spanning B + rf: queues.
+        let mut h = reanchor_harness(4, 10, 0);
         let (tip, _) = canonical_tip(20, H256::repeat_byte(0xAA));
         let mut reorg = reorg_from(10, 1, tip.block_hash);
         let mut lca = (*reorg.fork_parent).clone();
@@ -2829,158 +2769,68 @@ mod tests {
         lca.vdf_limiter_info.next_seed = H256::repeat_byte(0x22);
         reorg.fork_parent = Arc::new(lca);
         h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
-        assert!(
-            h.vdf_reanchor_rx.borrow_and_update().is_some(),
-            "boundary-ending LCA reorg spanning B + reset_frequency must queue a re-anchor"
-        );
-        assert!(
+        assert!(h.vdf_reanchor_rx.borrow_and_update().is_some() && is_suspect(&h));
+
+        // 4. Below divergent boundary (lca=5, rf=100 -> 200) with live=0 or live=150: stays quiet.
+        for live in [0, 150] {
+            let mut h = reanchor_harness(1, 100, live);
+            let (tip, _) = canonical_tip(20, next_seed);
             h.inner
-                .service_senders
-                .vdf_reanchor_signals
-                .is_buffer_suspect()
-        );
+                .maybe_reanchor_vdf_after_reorg(&tip, &reorg_from(5, 5, tip.block_hash));
+            assert!(h.vdf_reanchor_rx.borrow_and_update().is_none() && !is_suspect(&h));
+        }
 
-        // 4. Below divergent boundary (lca=5, rf=100 -> boundary=200, c_step=20): stays quiet.
-        let mut h = reanchor_harness(1, 100, None);
-        let (tip, _) = canonical_tip(20, next_seed);
-        let reorg = reorg_from(5, 5, tip.block_hash);
-        h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
-        assert!(h.vdf_reanchor_rx.borrow_and_update().is_none());
-
-        // 5. Crossed ONLY by live VDF step (live=250 >= 200, tip=20): queues anchored at c_step=20.
-        let mut h = reanchor_harness(1, 100, Some(250));
+        // 5. Crossed ONLY by live VDF step (live=250 >= 200, tip=20): queues anchored at 20.
+        let mut h = reanchor_harness(1, 100, 250);
         let (tip, steps) = canonical_tip(20, next_seed);
-        let reorg = reorg_from(5, 5, tip.block_hash);
-        h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
+        h.inner
+            .maybe_reanchor_vdf_after_reorg(&tip, &reorg_from(5, 5, tip.block_hash));
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
             .clone()
-            .expect("a live-VDF-only boundary crossing must queue a ReanchorRequest");
+            .expect("queued");
         assert_eq!(req.c_step, 20);
-        assert_eq!(
-            req.canonical_seeds.iter().map(|s| s.0).collect::<Vec<_>>(),
-            steps
-        );
-        assert!(
-            h.inner
-                .service_senders
-                .vdf_reanchor_signals
-                .is_buffer_suspect()
-        );
+        assert_eq!(seeds(&req), steps);
+        assert!(is_suspect(&h));
 
-        // 6. Companion bound: live VDF step below boundary (live=150 < 200): stays quiet & not suspect.
-        let mut h = reanchor_harness(1, 100, Some(150));
-        let (tip, _) = canonical_tip(20, next_seed);
-        let reorg = reorg_from(5, 5, tip.block_hash);
-        h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
-        assert!(h.vdf_reanchor_rx.borrow_and_update().is_none());
-        assert!(
-            !h.inner
-                .service_senders
-                .vdf_reanchor_signals
-                .is_buffer_suspect()
-        );
-    }
+        // 6. Direct `send_reanchor_request`: freshest wins, and window clamps to calc_capacity (=8).
+        let mut h = reanchor_harness(1, 4, 0);
+        let (older, _) = canonical_tip(20, next_seed);
+        let (fresh, fresh_steps) = canonical_tip(21, H256::repeat_byte(0x98));
+        h.inner.send_reanchor_request(&older);
+        h.inner.send_reanchor_request(&fresh);
+        let req = h.vdf_reanchor_rx.borrow_and_update().clone().expect("sent");
+        assert_eq!(req.c_step, 21);
+        assert_eq!(seeds(&req), fresh_steps);
 
-    #[test]
-    fn send_reanchor_request_publishes_and_clamps_window() {
-        // 1. Publishes without reorg gating; freshest request wins on watch channel.
-        let mut h = reanchor_harness(1, 4, None);
-        let (older_tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
-        let (fresh_tip, fresh_steps) = canonical_tip(21, H256::repeat_byte(0x98));
-        h.inner.send_reanchor_request(&older_tip);
-        h.inner.send_reanchor_request(&fresh_tip);
-
-        let req = h
-            .vdf_reanchor_rx
-            .borrow_and_update()
-            .clone()
-            .expect("the retry path must publish a request with no ReorgEvent");
-        assert_eq!(req.c_step, 21, "the freshest request wins");
-        assert_eq!(
-            req.canonical_seeds.iter().map(|s| s.0).collect::<Vec<_>>(),
-            fresh_steps
-        );
-
-        // 2. Clamps canonical window to calc_capacity = max(8/1, 8) = 8 ([13..=20]).
         let mut h = DiscardHarness::new_with_config(|c| {
             let cc = c.consensus.get_mut();
             cc.vdf.max_allowed_vdf_fork_steps = 8;
             cc.num_chunks_in_partition = 8;
             cc.num_chunks_in_recall_range = 1;
         });
-        let (tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
+        let (tip, _) = canonical_tip(20, next_seed);
         h.inner.send_reanchor_request(&tip);
-
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
             .clone()
-            .expect("send_reanchor_request must publish a request");
-        assert_eq!(req.c_step, 20);
-        let sent: Vec<H256> = req.canonical_seeds.iter().map(|s| s.0).collect();
-        let expected: Vec<H256> = (13..=20).map(H256::from_low_u64_be).collect();
-        assert_eq!(sent, expected);
-        assert_eq!(sent.len(), 8);
-    }
-
-    /// Insert `tip` as the canonical cache tip for the suspect-watchdog tests.
-    fn make_cache_tip(
-        h: &mut DiscardHarness,
-        mut tip: IrysBlockHeader,
-        cumulative_diff: u64,
-    ) -> IrysBlockHeader {
-        use irys_domain::{CommitmentSnapshot, EmaSnapshot, EpochSnapshot};
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-
-        tip.previous_block_hash = h.genesis_hash;
-        tip.height = 1;
-        tip.cumulative_diff = irys_types::U256::from(cumulative_diff);
-        // `test_sign()` derives `block_hash` from the header content; keep the
-        // signed hash so the watchdog's `(tip hash, live step)` dedupe key is a
-        // real, content-distinct value.
-        tip.test_sign();
-
-        let sealed = Arc::new(SealedBlock::new_unchecked(
-            Arc::new(tip.clone()),
-            BlockTransactions::default(),
-        ));
-        let ema = EmaSnapshot::genesis(sealed.header());
-
-        let mut cache = h.inner.cache.write().expect("cache lock for tip seed");
-        cache
-            .add_block(
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                ema,
-            )
-            .expect("seed cache with tip block");
-        // Production flow: add_block → mark_block_as_validation_scheduled →
-        // mark_block_as_valid → mark_tip.
-        cache
-            .mark_block_as_validation_scheduled(&tip.block_hash)
-            .expect("mark ValidationScheduled for tip block");
-        cache
-            .mark_block_as_valid(&tip.block_hash)
-            .expect("mark Valid for tip block");
-        assert!(
-            cache.mark_tip(&tip.block_hash).expect("mark_tip"),
-            "the seeded block must become the canonical tip"
+            .expect("clamped");
+        assert_eq!(
+            seeds(&req),
+            (13..=20).map(H256::from_low_u64_be).collect::<Vec<_>>()
         );
-        tip
     }
 
     #[test]
     fn watchdog_retry_and_suspect_dedupe_scenarios() {
-        // 1. Not-suspect tick does nothing and leaves dedupe disarmed.
-        let mut h = reanchor_harness(1, 4, None);
+        // 1. Not-suspect tick is a no-op; failed publish (genesis has no steps) does not arm dedupe.
+        let mut h = reanchor_harness(1, 4, 0);
         h.inner.retry_vdf_reanchor_if_suspect(true);
         assert!(h.vdf_reanchor_rx.borrow_and_update().is_none());
         assert!(h.inner.vdf_reanchor_watchdog_last_sent.is_none());
 
-        // 2. Failed publish (genesis tip has no steps) does not arm dedupe.
         let mut failed_h = DiscardHarness::new();
         failed_h
             .inner
@@ -2992,17 +2842,13 @@ mod tests {
         assert!(failed_h.vdf_reanchor_rx.borrow_and_update().is_none());
         assert!(failed_h.inner.vdf_reanchor_watchdog_last_sent.is_none());
 
-        // 3. Suspect tick publishes once per (gen, tip, live_step), suppresses duplicates,
-        //    re-fires on new tip, disarms on heal tick, and re-fires on next episode.
+        // 2. Suspect dedupe keyed by (generation, tip, live_step), new tip re-fires, heal disarms.
         let (tip1_hdr, tip1_steps) = canonical_tip(20, H256::repeat_byte(0x99));
-        let tip1 = make_cache_tip(&mut h, tip1_hdr, 6000);
+        let tip1 = h.make_cache_tip(tip1_hdr, 6000);
         let live_step = h.inner.vdf_state.current_step();
-        h.inner
-            .service_senders
-            .vdf_reanchor_signals
-            .mark_buffer_suspect();
+        let signals = h.inner.service_senders.vdf_reanchor_signals.clone();
+        signals.mark_buffer_suspect();
 
-        // Direct suspect reaction (non-watchdog): publishes and records gen 0.
         h.inner.retry_vdf_reanchor_if_suspect(false);
         assert_eq!(h.inner.handled_suspect_generation, Some(0));
         assert_eq!(
@@ -3013,1548 +2859,568 @@ mod tests {
             .vdf_reanchor_rx
             .borrow_and_update()
             .clone()
-            .expect("first suspect reaction must publish");
+            .expect("published");
         assert_eq!(req.c_step, 20);
         assert_eq!(
             req.canonical_seeds.iter().map(|s| s.0).collect::<Vec<_>>(),
             tip1_steps
         );
 
-        // Identical inputs suppressed on both direct and watchdog paths.
+        // Duplicate direct and watchdog retries are suppressed.
         h.inner.retry_vdf_reanchor_if_suspect(false);
         assert!(!h.vdf_reanchor_rx.has_changed().unwrap());
         h.inner.retry_vdf_reanchor_if_suspect(true);
         assert!(!h.vdf_reanchor_rx.has_changed().unwrap());
 
-        // Heal bumps generation to 1, then a new suspect episode occurs at the EXACT SAME
-        // (tip1, live_step) before any watchdog tick clears state -> must NOT be deduplicated.
-        h.inner
-            .service_senders
-            .vdf_reanchor_signals
-            .test_record_heal_applied();
-        h.inner
-            .service_senders
-            .vdf_reanchor_signals
-            .mark_buffer_suspect();
+        // Heal bumps generation -> new suspect episode with identical (tip1, live_step) fires.
+        signals.test_record_heal_applied();
+        signals.mark_buffer_suspect();
         h.inner.retry_vdf_reanchor_if_suspect(false);
         assert_eq!(h.inner.handled_suspect_generation, Some(1));
-        assert!(
-            h.vdf_reanchor_rx.has_changed().unwrap(),
-            "new suspect episode under generation 1 must publish even with identical (tip, live_step)"
-        );
+        assert!(h.vdf_reanchor_rx.has_changed().unwrap());
         let _ = h.vdf_reanchor_rx.borrow_and_update();
         assert_eq!(
             h.inner.vdf_reanchor_watchdog_last_sent,
             Some((1, tip1.block_hash, live_step))
         );
 
-        // Fresher canonical tip changes dedupe key -> watchdog re-fires.
-        let (tip2_hdr, _) = canonical_tip(21, H256::repeat_byte(0x98));
-        make_cache_tip(&mut h, tip2_hdr, 7000);
+        // Newer canonical tip re-fires watchdog.
+        h.make_cache_tip(canonical_tip(21, H256::repeat_byte(0x98)).0, 7000);
         h.inner.retry_vdf_reanchor_if_suspect(true);
-        let req = h
-            .vdf_reanchor_rx
-            .borrow_and_update()
-            .clone()
-            .expect("a changed tip must re-fire the watchdog");
-        assert_eq!(req.c_step, 21);
+        assert_eq!(
+            h.vdf_reanchor_rx
+                .borrow_and_update()
+                .clone()
+                .unwrap()
+                .c_step,
+            21
+        );
 
-        // Heal followed by not-suspect tick disarms dedupe; subsequent suspect re-fires.
-        h.inner
-            .service_senders
-            .vdf_reanchor_signals
-            .test_record_heal_applied();
+        // Heal + not-suspect tick disarms; next suspect re-fires even on identical inputs.
+        signals.test_record_heal_applied();
         h.inner.retry_vdf_reanchor_if_suspect(true);
         assert!(!h.vdf_reanchor_rx.has_changed().unwrap());
         assert!(h.inner.vdf_reanchor_watchdog_last_sent.is_none());
-
-        h.inner
-            .service_senders
-            .vdf_reanchor_signals
-            .mark_buffer_suspect();
+        signals.mark_buffer_suspect();
         h.inner.retry_vdf_reanchor_if_suspect(true);
-        let req = h
-            .vdf_reanchor_rx
-            .borrow_and_update()
-            .clone()
-            .expect("a fresh suspect episode must re-fire even with identical inputs");
-        assert_eq!(req.c_step, 21);
+        assert_eq!(
+            h.vdf_reanchor_rx
+                .borrow_and_update()
+                .clone()
+                .unwrap()
+                .c_step,
+            21
+        );
     }
 
-    /// SoftInternal discard path must record (block_hash, reason) into the
-    /// LRU so a subsequent Valid arrival can be counted as a gossip-driven
-    /// recovery. Drives `discard_and_broadcast` directly and asserts on the
-    /// observable side effects (LRU contents + broadcast event shape) — not
-    /// a syntactic mirror of the production gate.
     #[test]
-    fn soft_internal_discard_inserts_into_lru() {
+    fn discard_and_broadcast_lru_cancel_and_onchain_gates() {
         let mut h = DiscardHarness::new();
-        let block_hash = H256([0xAB; 32]);
-        // Cache must hold the block — post-finding-1, the discard side
-        // effects (LRU, metric, broadcast) are gated on the cache write
-        // actually happening.
-        h.insert_block_in_cache(block_hash, /*height=*/ 1);
 
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::ParentBlockMissing { block_hash }.into();
-
-        h.inner
-            .discard_and_broadcast(block_hash, result, DiscardKind::SoftInternal)
-            .expect("discard_and_broadcast must succeed for soft-internal");
-
-        // Observable side effect 1: LRU records (block_hash, reason_tag) so
-        // a subsequent Valid arrival can be counted as a recovery. The
-        // production gate at this same call site also fires
-        // `metrics::record_soft_internal_discard(reason)`; since both live
-        // in the same `if` block, the LRU state transitively confirms the
-        // counter increment.
-        assert_eq!(
-            h.inner.recent_soft_internal_discards.get(&block_hash),
-            Some(&"parent_block_missing"),
-            "SoftInternal discard must record the reason tag for soft-internal recovery accounting"
-        );
-
-        // Observable side effect 2: a discard broadcast carries the input
-        // ValidationResult so downstream subscribers can react.
-        let events = h.collect_broadcasts();
-        assert_eq!(events.len(), 1, "exactly one BlockStateUpdated must fire");
-        let event = &events[0];
-        assert_eq!(event.block_hash, block_hash);
-        assert!(event.discarded);
-        assert!(
-            matches!(
-                event.validation_result,
-                ValidationResult::InternalFailure(_)
-            ),
-            "discard broadcast must carry the InternalFailure verdict"
-        );
-    }
-
-    /// Cache-miss Valid invariant: a Valid result for a hash that is NOT in
-    /// the cache must (a) preserve the recovery LRU entry so a later
-    /// legitimate re-delivery can still be counted as a recovery, AND (b)
-    /// emit a `BlockStateUpdated` broadcast so downstream waiters
-    /// (read_block_from_state, wait_for_parent_validation) don't hang.
-    /// Drives the real `on_block_validation_finished`.
-    #[tokio::test]
-    async fn valid_result_with_cache_miss_preserves_lru() {
-        let mut h = DiscardHarness::new();
-        let block_hash = H256([0xCD; 32]);
-
-        // Seed the LRU as if a prior SoftInternal discard ran for this hash.
-        // Deliberately do NOT seed the cache — this is the spurious-arrival
-        // path the reorder is guarding.
-        h.inner
-            .recent_soft_internal_discards
-            .put(block_hash, "execution_payload_cache_evicted");
-
-        h.inner
-            .on_block_validation_finished(block_hash, ValidationResult::Valid)
-            .await
-            .expect("Valid on cache-miss returns early via warn path");
-
-        // (a) LRU entry must be preserved — the cache-miss is spurious, not a
-        // confirmed recovery. A later legitimate re-delivery still needs to be
-        // counted.
-        assert_eq!(
-            h.inner
-                .recent_soft_internal_discards
-                .get(&block_hash)
-                .copied(),
-            Some("execution_payload_cache_evicted"),
-            "cache-miss Valid must preserve the LRU entry — a later legitimate \
-             arrival still needs to be counted as a recovery"
-        );
-
-        // (b) BlockStateUpdated must still fire so downstream waiters
-        // don't hang. height = 0 and discarded = false are the sentinel
-        // values emitted on the cache-miss path.
-        let events = h.collect_broadcasts();
-        assert_eq!(
-            events.len(),
-            1,
-            "cache-miss Valid must emit exactly one BlockStateUpdated"
-        );
-        let event = &events[0];
-        assert_eq!(event.block_hash, block_hash);
-        assert!(!event.discarded, "cache-miss Valid must not set discarded");
-        assert_eq!(event.height, 0, "cache-miss Valid uses sentinel height = 0");
-        assert!(
-            matches!(event.validation_result, ValidationResult::Valid),
-            "cache-miss Valid must carry ValidationResult::Valid"
-        );
-    }
-
-    /// Companion to `valid_result_with_cache_miss_preserves_lru`: when the
-    /// block IS in the cache, a Valid result must pop the LRU (so a second
-    /// Valid for the same hash wouldn't double-count) and call
-    /// `metrics::record_soft_internal_recovered` against the original
-    /// reason tag. Drives `on_block_validation_finished` against a cache
-    /// seeded via the harness helper.
-    #[tokio::test]
-    async fn valid_result_with_cache_hit_pops_lru_and_records_recovery() {
-        let mut h = DiscardHarness::new();
-        let block_hash = H256([0xCE; 32]);
-
-        // Seed cache + LRU. Both must be present for the recovery path to
-        // fire — the order is cache-check → LRU-pop, so the LRU only
-        // releases its entry once the cache confirms the block is back.
-        h.insert_block_in_cache(block_hash, /*height=*/ 1);
-        h.inner
-            .recent_soft_internal_discards
-            .put(block_hash, "parent_block_missing");
-
-        h.inner
-            .on_block_validation_finished(block_hash, ValidationResult::Valid)
-            .await
-            .expect("Valid on cache-hit recovery completes without error");
-
-        assert!(
-            h.inner
-                .recent_soft_internal_discards
-                .get(&block_hash)
-                .is_none(),
-            "cache-hit Valid must pop the LRU entry to prevent double-count"
-        );
-
-        // Second Valid for the same hash is a no-op for the LRU (already
-        // empty); it must remain empty so duplicate Valid arrivals don't
-        // re-arm the recovery counter.
-        h.inner
-            .on_block_validation_finished(block_hash, ValidationResult::Valid)
-            .await
-            .expect("idempotent second Valid call must not error");
-        assert!(
-            h.inner
-                .recent_soft_internal_discards
-                .get(&block_hash)
-                .is_none(),
-            "second Valid arrival must remain a no-op for the LRU"
-        );
-    }
-
-    /// `Invalid` (peer-attributable) and node-fault `InternalFailure` paths
-    /// MUST NOT pollute the LRU. The LRU only tracks soft-internal discards
-    /// so recovery accounting is not contaminated by consensus rejections or
-    /// abort-causing local faults.
-    #[test]
-    fn non_soft_internal_paths_leave_lru_untouched() {
-        // 1. Consensus Invalid: dispatch produces ValidationResult::Invalid
-        //    and calls `discard_and_broadcast` with DiscardKind::Invalid.
-        //    The production gate short-circuits the LRU put for any non-
-        //    SoftInternal kind — we drive the real helper here.
-        let mut h = DiscardHarness::new();
-        let invalid_hash = H256([0x01; 32]);
-        h.insert_block_in_cache(invalid_hash, /*height=*/ 1);
-        let invalid_result: ValidationResult =
-            crate::block_validation::ValidationError::ShadowTransactionInvalid("bad".into()).into();
-        h.inner
-            .discard_and_broadcast(invalid_hash, invalid_result, DiscardKind::Invalid)
-            .expect("discard_and_broadcast must succeed for Invalid arm");
-        assert_eq!(
-            h.inner.recent_soft_internal_discards.len(),
-            0,
-            "Invalid path must not touch the LRU"
-        );
-        // The broadcast still fires — confirms we exercised the same code
-        // path (not an early-return that skipped the LRU by accident).
-        let events = h.collect_broadcasts();
-        assert!(
-            events
-                .iter()
-                .any(|e| e.block_hash == invalid_hash && e.discarded),
-            "Invalid arm must still broadcast the discard event"
-        );
-
-        // 2. Node-fault InternalFailure: the handler panics BEFORE
-        //    `discard_and_broadcast` runs (see
-        //    `on_block_validation_finished` lines 532-544). We assert the
-        //    classification gate (`is_node_fault`) catches the variant —
-        //    proving the panic-before-LRU-update ordering is preserved
-        //    structurally. Driving the panic in a unit test would crash
-        //    the runner, so we verify the precondition only.
-        let node_fault: ValidationResult = crate::block_validation::ValidationError::TaskPanicked {
-            task: "poa".into(),
-            details: "boom".into(),
+        // 1. Cache-hit SoftInternal records (hash, reason) in LRU and broadcasts discard.
+        let soft_hash = H256([0xAB; 32]);
+        h.insert_block_in_cache(soft_hash, 1);
+        let soft_res: ValidationResult = ValidationError::ParentBlockMissing {
+            block_hash: soft_hash,
         }
         .into();
-        let ValidationResult::InternalFailure(inner) = &node_fault else {
-            panic!("expected InternalFailure");
-        };
-        assert!(
-            inner.is_node_fault(),
-            "node-fault variant must be caught upstream of discard_and_broadcast"
-        );
-        assert_eq!(
-            h.inner.recent_soft_internal_discards.len(),
-            0,
-            "LRU still untouched after the node-fault precondition check"
-        );
-    }
-
-    /// A `ValidationCancelled` SoftInternal discard MUST NOT insert into
-    /// the recovery LRU and MUST NOT increment the
-    /// `soft_internal_discard_total` counter. Cancellations are local "we
-    /// moved on" events, not gossip-recoverable failures — recording them
-    /// would inflate the discard counter and leave the recovery counter
-    /// permanently behind (fresh gossip rarely re-triggers the same cancel
-    /// race for the same hash).
-    ///
-    /// The LRU assertion is the load-bearing one. In production the LRU put
-    /// and the `metrics::record_soft_internal_discard` call share the same
-    /// `if` block — observing an empty LRU after a SoftInternal +
-    /// ValidationCancelled discard transitively confirms the counter did
-    /// not increment. (OpenTelemetry counters don't expose a sync read API
-    /// for direct counter inspection.)
-    #[rstest]
-    #[case::height_difference(crate::block_validation::ValidationCancelReason::HeightDifference)]
-    #[case::channel_closed(crate::block_validation::ValidationCancelReason::ChannelClosed)]
-    #[case::parent_missing(crate::block_validation::ValidationCancelReason::ParentMissing)]
-    #[case::repeated_cancellation(
-        crate::block_validation::ValidationCancelReason::RepeatedCancellation
-    )]
-    #[case::poa_aborted(crate::block_validation::ValidationCancelReason::PoAAborted)]
-    #[case::block_missing(crate::block_validation::ValidationCancelReason::BlockMissing)]
-    fn validation_cancelled_softinternal_skips_lru_and_counter(
-        #[case] reason: crate::block_validation::ValidationCancelReason,
-    ) {
-        let mut h = DiscardHarness::new();
-        let block_hash = H256([0xEF; 32]);
-        h.insert_block_in_cache(block_hash, /*height=*/ 1);
-
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::ValidationCancelled { reason }.into();
-        // Sanity: every cancel reason routes to InternalFailure and is NOT
-        // a node fault, so `discard_and_broadcast` is actually reachable
-        // from `on_block_validation_finished` for this variant.
-        let ValidationResult::InternalFailure(inner) = &result else {
-            panic!("ValidationCancelled must dispatch to InternalFailure");
-        };
-        assert!(
-            !inner.is_node_fault(),
-            "ValidationCancelled is a soft InternalFailure, not a node fault"
-        );
-
         h.inner
-            .discard_and_broadcast(block_hash, result, DiscardKind::SoftInternal)
-            .expect("discard_and_broadcast must succeed for ValidationCancelled");
-
+            .discard_and_broadcast(soft_hash, soft_res, DiscardKind::SoftInternal)
+            .expect("soft discard");
         assert_eq!(
-            h.inner.recent_soft_internal_discards.len(),
-            0,
-            "ValidationCancelled (reason {:?}) must not touch the recovery LRU \
-             (and transitively must not increment soft_internal_discard_total)",
-            reason
+            h.inner.recent_soft_internal_discards.get(&soft_hash),
+            Some(&"parent_block_missing")
         );
+        let evs = h.collect_broadcasts();
+        assert_eq!(evs.len(), 1);
+        assert!(evs[0].discarded && evs[0].block_hash == soft_hash);
+        assert!(matches!(
+            evs[0].validation_result,
+            ValidationResult::InternalFailure(_)
+        ));
 
-        // The broadcast must still fire — confirms we drove the same code
-        // path (not a hidden early-return that left the LRU untouched for
-        // the wrong reason).
-        let events = h.collect_broadcasts();
-        assert!(
-            events
-                .iter()
-                .any(|e| e.block_hash == block_hash && e.discarded),
-            "ValidationCancelled discard must still broadcast a discard event"
-        );
-    }
-
-    /// When the block is no longer in the cache (or was never inserted —
-    /// e.g. a direct submission to `validation_service` via
-    /// `send_block_to_block_validation`), the soft-internal-recovery
-    /// metric and LRU must NOT be touched (an entry would later be popped
-    /// by a spurious cache-hit Valid and tick
-    /// `soft_internal_recovered_total` for a discard we didn't perform).
-    ///
-    /// The `BlockStateUpdated` broadcast, however, MUST still fire —
-    /// downstream observers (test harness `read_block_from_state`,
-    /// `block_validation_tracker`) treat it as a validation-finalization
-    /// signal independent of cache state. Suppressing it on the
-    /// cache-miss path would break tests like
-    /// `block_commitment_and_metadata_validation_rejections` (case 11) that
-    /// drive validation without going through block_tree.
-    #[test]
-    fn discard_on_cache_miss_skips_metrics_but_still_broadcasts() {
-        let mut h = DiscardHarness::new();
-        let block_hash = H256([0x77; 32]);
-        // Deliberately do NOT seed the cache.
-
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::ParentBlockMissing { block_hash }.into();
+        // 2. Cache-miss SoftInternal skips LRU but still emits finalization broadcast.
+        let miss_hash = H256([0x77; 32]);
+        let miss_res: ValidationResult = ValidationError::ParentBlockMissing {
+            block_hash: miss_hash,
+        }
+        .into();
         h.inner
-            .discard_and_broadcast(block_hash, result, DiscardKind::SoftInternal)
-            .expect("discard_and_broadcast must succeed even when cache is empty");
-
+            .discard_and_broadcast(miss_hash, miss_res, DiscardKind::SoftInternal)
+            .expect("cache-miss discard");
         assert!(
             h.inner
                 .recent_soft_internal_discards
-                .get(&block_hash)
-                .is_none(),
-            "cache-miss discard must not populate the soft-internal-recovery LRU"
+                .get(&miss_hash)
+                .is_none()
         );
-        let events = h.collect_broadcasts();
-        assert_eq!(
-            events.len(),
-            1,
-            "cache-miss discard must still emit a finalization broadcast"
-        );
-        let event = &events[0];
-        assert_eq!(event.block_hash, block_hash);
-        assert!(event.discarded);
+        let evs = h.collect_broadcasts();
+        assert_eq!(evs.len(), 1);
+        assert!(evs[0].discarded && evs[0].block_hash == miss_hash);
+        assert!(matches!(
+            evs[0].validation_result,
+            ValidationResult::InternalFailure(_)
+        ));
+
+        // 3. Consensus Invalid leaves LRU untouched and still broadcasts discard.
+        let inv_hash = H256([0x01; 32]);
+        h.insert_block_in_cache(inv_hash, 1);
+        let inv_res: ValidationResult =
+            ValidationError::ShadowTransactionInvalid("bad".into()).into();
+        h.inner
+            .discard_and_broadcast(inv_hash, inv_res, DiscardKind::Invalid)
+            .expect("invalid discard");
         assert!(
-            matches!(
-                event.validation_result,
-                ValidationResult::InternalFailure(_)
-            ),
-            "broadcast must carry the InternalFailure verdict even on cache-miss"
+            h.inner
+                .recent_soft_internal_discards
+                .get(&inv_hash)
+                .is_none()
         );
-    }
+        assert!(
+            h.collect_broadcasts()
+                .iter()
+                .any(|e| e.block_hash == inv_hash && e.discarded)
+        );
 
-    /// A discard of an `Onchain` block (here the tip) returns an error and leaves the
-    /// tip and the block in the tree: the block tree refuses to remove it, and the
-    /// service must not continue as if the block were gone.
-    #[test]
-    fn discard_of_onchain_block_returns_error() {
-        let mut h = DiscardHarness::new();
-        let tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
+        // 4. Every ValidationCancelReason skips LRU while still broadcasting discard.
+        for (i, reason) in [
+            ValidationCancelReason::HeightDifference,
+            ValidationCancelReason::ChannelClosed,
+            ValidationCancelReason::ParentMissing,
+            ValidationCancelReason::RepeatedCancellation,
+            ValidationCancelReason::PoAAborted,
+            ValidationCancelReason::BlockMissing,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let hash = H256([0xE0 + i as u8; 32]);
+            h.insert_block_in_cache(hash, 1);
+            let res: ValidationResult = ValidationError::ValidationCancelled { reason }.into();
+            h.inner
+                .discard_and_broadcast(hash, res, DiscardKind::SoftInternal)
+                .expect("cancel discard");
+            assert!(h.inner.recent_soft_internal_discards.get(&hash).is_none());
+            assert!(
+                h.collect_broadcasts()
+                    .iter()
+                    .any(|e| e.block_hash == hash && e.discarded)
+            );
+        }
 
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::ShadowTransactionInvalid("bad".into()).into();
+        // 5. Onchain block: Invalid errors and preserves tree; SoftInternal keeps block silently.
+        let tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let inv_res: ValidationResult =
+            ValidationError::ShadowTransactionInvalid("bad".into()).into();
         let err = h
             .inner
-            .discard_and_broadcast(tip.block_hash, result, DiscardKind::Invalid)
-            .expect_err("a discard of an Onchain block must return an error");
-        assert!(
-            format!("{err:#}").contains("Onchain"),
-            "error must name the Onchain block; got: {err:#}"
-        );
-
-        assert_eq!(h.tip(), tip.block_hash, "the tip does not change");
-        let cache = h.inner.cache.read().expect("cache lock after discard");
-        assert!(cache.get_block(&tip.block_hash).is_some());
+            .discard_and_broadcast(tip.block_hash, inv_res, DiscardKind::Invalid)
+            .expect_err("Invalid on Onchain tip must error");
+        assert!(format!("{err:#}").contains("Onchain"), "{err:#}");
+        assert_eq!(h.tip(), tip.block_hash);
         assert_eq!(
-            cache.get_latest_canonical_entry().block_hash(),
+            h.inner
+                .cache
+                .read()
+                .unwrap()
+                .get_latest_canonical_entry()
+                .block_hash(),
             tip.block_hash
         );
-    }
 
-    /// A soft result for an `Onchain` block (here the tip) does not contradict the
-    /// earlier `Valid` result: the block stays, the tip does not change, and no
-    /// discard is broadcast.
-    #[test]
-    fn soft_result_for_onchain_block_keeps_the_block() {
-        let mut h = DiscardHarness::new();
-        let tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_200);
-
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::ValidationCancelled {
-                reason: crate::block_validation::ValidationCancelReason::HeightDifference,
-            }
-            .into();
-        assert!(matches!(result, ValidationResult::InternalFailure(_)));
-        h.inner
-            .discard_and_broadcast(tip.block_hash, result, DiscardKind::SoftInternal)
-            .expect("a soft result for an Onchain block is not an error");
-
-        assert_eq!(h.tip(), tip.block_hash, "the tip does not change");
-        assert!(
-            h.collect_broadcasts().is_empty(),
-            "no discard is broadcast for a block that stays"
-        );
-        let cache = h.inner.cache.read().expect("cache lock after discard");
-        assert!(cache.get_block(&tip.block_hash).is_some());
-    }
-
-    /// The LRU is intentionally bounded so that an unbounded soft-internal
-    /// failure rate cannot cause memory growth. Beyond capacity, `put`
-    /// silently evicts the LRU-tail entry (a hash we no longer expect to
-    /// recover). No panic, no allocation explosion.
-    #[test]
-    fn lru_eviction_beyond_capacity_is_graceful() {
-        let capacity = 4_usize;
-        let mut lru: LruCache<BlockHash, &'static str> =
-            LruCache::new(NonZeroUsize::new(capacity).unwrap());
-
-        let hashes: Vec<H256> = (0_u8..(capacity as u8 + 2))
-            .map(|i| H256([i; 32]))
-            .collect();
-        for h in &hashes {
-            lru.put(*h, "execution_payload_cache_evicted");
-        }
-
-        assert_eq!(lru.len(), capacity);
-        // Oldest two entries must have been evicted; the most-recent
-        // `capacity` puts remain.
-        assert!(lru.get(&hashes[0]).is_none());
-        assert!(lru.get(&hashes[1]).is_none());
-        for h in &hashes[2..] {
-            assert!(lru.get(h).is_some());
-        }
-    }
-
-    /// `InternalFailureError::is_node_fault()` must reflect the wrapped
-    /// error's classification. The handler keys its abort-vs-passive
-    /// decision on this — a wrong answer here would either let a node fault
-    /// silently continue, or trip the abort path on a soft eviction race.
-    #[test]
-    fn internal_failure_error_node_fault_accessor() {
-        // TaskPanicked is a node fault.
-        let result: ValidationResult = crate::block_validation::ValidationError::TaskPanicked {
-            task: "poa".into(),
-            details: "boom".into(),
+        let soft_cancel: ValidationResult = ValidationError::ValidationCancelled {
+            reason: ValidationCancelReason::HeightDifference,
         }
         .into();
-        let ValidationResult::InternalFailure(inner) = result else {
-            panic!("expected InternalFailure for TaskPanicked");
-        };
-        assert!(inner.is_node_fault());
-
-        // ParentBlockMissing is an eviction race, not a node fault.
-        let result: ValidationResult =
-            crate::block_validation::ValidationError::ParentBlockMissing {
-                block_hash: H256::zero(),
-            }
-            .into();
-        let ValidationResult::InternalFailure(inner) = result else {
-            panic!("expected InternalFailure for ParentBlockMissing");
-        };
-        assert!(!inner.is_node_fault());
-    }
-
-    /// A reorg whose fork point stays within the post-prune cache window
-    /// (`new_tip - (block_tree_depth - 1)`) keeps every divergent block — and
-    /// the epoch/commitment snapshots keyed by their hashes — in the cache, so
-    /// downstream reorg consumers can re-read them. Boundary: a fork point at
-    /// exactly `min_keep_height` survives the prune.
-    #[rstest]
-    #[case::fork_at_window_boundary(51, 100, 50)]
-    #[case::fork_just_below_tip(99, 100, 50)]
-    #[case::fork_at_tip(100, 100, 50)]
-    #[case::small_depth_boundary(98, 100, 3)]
-    #[case::window_covers_genesis(0, 5, 50)]
-    fn validate_reorg_within_cache_window_passes_inside_window(
-        #[case] fork_height: u64,
-        #[case] new_tip_height: u64,
-        #[case] block_tree_depth: u64,
-    ) {
-        validate_reorg_within_cache_window(fork_height, new_tip_height, block_tree_depth)
-            .expect("reorg whose fork point survives the prune must be permitted");
-    }
-
-    /// A fork point one block below the window is evicted by `cache.prune()`,
-    /// cascading the divergent blocks (and their snapshots) out of the cache.
-    /// The gate must surface a typed error pre-prune so the caller triggers
-    /// controlled shutdown instead of crashing mid-reorg. The new-fork length at
-    /// the boundary equals `block_tree_depth` exactly.
-    #[rstest]
-    #[case::fork_one_below_window(50, 100, 50)]
-    #[case::deep_fork_small_window(10, 100, 50)]
-    #[case::small_depth_just_over(97, 100, 3)]
-    #[case::small_depth_well_over(80, 100, 3)]
-    fn validate_reorg_within_cache_window_returns_err_below_window(
-        #[case] fork_height: u64,
-        #[case] new_tip_height: u64,
-        #[case] block_tree_depth: u64,
-    ) {
-        let err = validate_reorg_within_cache_window(fork_height, new_tip_height, block_tree_depth)
-            .expect_err("fork point below the cache window must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("reorg deeper than cache window"),
-            "error must name the cache-window violation; got: {msg}"
-        );
-        assert!(
-            msg.contains(&format!("fork point at height {fork_height}")),
-            "error must include the fork height; got: {msg}"
-        );
-    }
-
-    /// `PreValidation` reaches the soft-internal discard counter whenever its
-    /// inner variant classifies as `SoftInternal` (`ParentNotInCache`).
-    /// The tag must come from the inner's `metric_reason()` so each one
-    /// gets a distinct, grep-stable label instead of collapsing into a
-    /// generic catch-all.
-    #[rstest]
-    #[case::preval_parent_not_in_cache(
-        crate::block_validation::ValidationError::PreValidation(
-            crate::block_validation::PreValidationError::ParentNotInCache {
-                parent_hash: H256::zero(),
-                expected_height: 0,
-            },
-        ),
-        "parent_not_in_cache",
-    )]
-    fn soft_internal_reason_tag_delegates_for_prevalidation_soft_variants(
-        #[case] err: crate::block_validation::ValidationError,
-        #[case] expected_tag: &'static str,
-    ) {
-        assert_eq!(err.metric_reason(), expected_tag);
-        // Belt-and-braces: confirm the error actually classifies as
-        // SoftInternal — if a future audit flips it, this test wedges the
-        // contract instead of silently testing nothing.
-        assert_eq!(
-            err.classify(),
-            crate::block_validation::ErrorClass::SoftInternal,
-            "test fixture must be SoftInternal-classified",
-        );
-    }
-
-    /// Every `SoftInternal`-classified `ValidationError` variant must map
-    /// to a label distinct from the legacy `"internal_error_other"`
-    /// sentinel (a prior catch-all that absorbed unhandled variants and
-    /// caused undercounting). Sanity-checks the exhaustive match.
-    #[test]
-    fn soft_internal_reason_tags_are_not_legacy_catch_all() {
-        let cases: Vec<crate::block_validation::ValidationError> = vec![
-            crate::block_validation::ValidationError::ExecutionPayloadCacheEvicted {
-                evm_block_hash: irys_types::EvmBlockHash::ZERO,
-            },
-            crate::block_validation::ValidationError::ParentBlockMissing {
-                block_hash: H256::zero(),
-            },
-            crate::block_validation::ValidationError::ParentCommitmentSnapshotMissing {
-                block_hash: H256::zero(),
-            },
-            crate::block_validation::ValidationError::ParentEpochSnapshotMissing {
-                block_hash: H256::zero(),
-            },
-            crate::block_validation::ValidationError::ParentEmaSnapshotMissing {
-                block_hash: H256::zero(),
-            },
-            crate::block_validation::ValidationError::PreValidation(
-                crate::block_validation::PreValidationError::ParentNotInCache {
-                    parent_hash: H256::zero(),
-                    expected_height: 0,
-                },
-            ),
-            crate::block_validation::ValidationError::ValidationCancelled {
-                reason: crate::block_validation::ValidationCancelReason::HeightDifference,
-            },
-        ];
-
-        for err in &cases {
-            let tag = err.metric_reason();
-            assert_ne!(
-                tag, "internal_error_other",
-                "variant {err:?} must have a real label, not the legacy catch-all",
-            );
-            assert!(!tag.is_empty(), "variant {err:?} mapped to an empty tag",);
-        }
-    }
-
-    /// Distinct `SoftInternal` variants (excluding the
-    /// `ValidationCancelled` defensive sentinel, which is filtered upstream
-    /// at the discard-site cancel gate and intentionally collapses to a
-    /// single tag) must map to distinct labels so the discard metric can
-    /// attribute root causes.
-    #[test]
-    fn soft_internal_reason_tags_are_unique_per_variant() {
-        use std::collections::HashSet;
-        let cases: Vec<crate::block_validation::ValidationError> = vec![
-            crate::block_validation::ValidationError::ExecutionPayloadCacheEvicted {
-                evm_block_hash: irys_types::EvmBlockHash::ZERO,
-            },
-            crate::block_validation::ValidationError::RecallRangeStepsUnavailable(
-                "steps unavailable".into(),
-            ),
-            crate::block_validation::ValidationError::ParentBlockMissing {
-                block_hash: H256::zero(),
-            },
-            crate::block_validation::ValidationError::ParentCommitmentSnapshotMissing {
-                block_hash: H256::zero(),
-            },
-            crate::block_validation::ValidationError::ParentEpochSnapshotMissing {
-                block_hash: H256::zero(),
-            },
-            crate::block_validation::ValidationError::ParentEmaSnapshotMissing {
-                block_hash: H256::zero(),
-            },
-            crate::block_validation::ValidationError::PreValidation(
-                crate::block_validation::PreValidationError::ParentNotInCache {
-                    parent_hash: H256::zero(),
-                    expected_height: 0,
-                },
-            ),
-        ];
-
-        let mut seen: HashSet<&'static str> = HashSet::with_capacity(cases.len());
-        for err in &cases {
-            let tag = err.metric_reason();
-            assert!(
-                seen.insert(tag),
-                "duplicate soft-internal reason tag {tag:?} from variant {err:?}",
-            );
-        }
-    }
-
-    // --- Recovery-ordering regression tests ---------------------------------
-    //
-    // The recovery path in `on_block_validation_finished` previously popped
-    // `recent_soft_internal_discards` and incremented
-    // `record_soft_internal_recovered` BEFORE confirming the block was still
-    // in the cache. A spurious `Valid` arrival for a hash no longer in cache
-    // (eviction race, duplicate gossip, etc.) therefore both lost the
-    // recovery marker that a legitimate later re-delivery would have matched,
-    // and overcounted the spurious path as a recovery.
-    //
-    // The fix moves the cache-presence check first; only on a confirmed cache
-    // hit does the LRU entry get popped and the recovery metric incremented.
-    // These tests replay the ordering invariant with a small in-test model
-    // (same style as the existing LRU tests above) since constructing a real
-    // `BlockTreeServiceInner` requires the full service-senders graph.
-
-    /// Helper modelling the post-fix ordering in
-    /// `on_block_validation_finished`. Returns whether the recovery metric
-    /// would have been incremented (and with which reason).
-    ///
-    /// `in_cache` simulates the result of the `cache.read().get_block(...)`
-    /// lookup. On `false`, the function returns without touching the LRU and
-    /// without recording a recovery — matching the production warn-and-return
-    /// branch.
-    fn simulate_recovery_ordering(
-        lru: &mut LruCache<BlockHash, &'static str>,
-        block_hash: BlockHash,
-        in_cache: bool,
-    ) -> Option<&'static str> {
-        if !in_cache {
-            // Cache miss: do not touch the LRU, do not record a recovery.
-            return None;
-        }
-        // Cache hit: pop the LRU and report the reason so the caller can
-        // record the recovery metric.
-        lru.pop(&block_hash)
-    }
-
-    /// Spurious `Valid` for a hash not in the cache MUST NOT pop the LRU
-    /// entry and MUST NOT increment the recovery metric. The LRU marker must
-    /// remain so a later, legitimate `Valid` arrival can still be counted as
-    /// a gossip-driven recovery.
-    #[test]
-    fn spurious_valid_with_cache_miss_preserves_lru_and_metric() {
-        let mut lru: LruCache<BlockHash, &'static str> =
-            LruCache::new(NonZeroUsize::new(SOFT_INTERNAL_DISCARD_LRU_CAPACITY).unwrap());
-        let block_hash = H256([0x6A; 32]);
-        lru.put(block_hash, "execution_payload_cache_evicted");
-
-        let recovered = simulate_recovery_ordering(&mut lru, block_hash, /*in_cache=*/ false);
-
-        assert!(
-            recovered.is_none(),
-            "cache-miss recovery path must not surface a reason (metric must not fire)"
-        );
-        assert_eq!(
-            lru.get(&block_hash),
-            Some(&"execution_payload_cache_evicted"),
-            "LRU entry must be preserved when the block is no longer in cache — \
-             a later legitimate re-delivery still needs it to be counted as a recovery"
-        );
-    }
-
-    /// Sequence: spurious cache-miss Valid arrives first (LRU must stay
-    /// intact), then a legitimate Valid arrives with the block back in cache
-    /// (LRU is finally consumed and the recovery is recorded). This
-    /// specifically guards against the regression mode where a pre-fix
-    /// LRU-before-cache-check order would have dropped the recovery on the
-    /// spurious arrival and left the legitimate arrival un-counted.
-    #[test]
-    fn spurious_then_legitimate_valid_counts_recovery_exactly_once() {
-        let mut lru: LruCache<BlockHash, &'static str> =
-            LruCache::new(NonZeroUsize::new(SOFT_INTERNAL_DISCARD_LRU_CAPACITY).unwrap());
-        let block_hash = H256([0x6C; 32]);
-        lru.put(block_hash, "shadow_tx_generation_failed");
-
-        // First arrival: spurious — block not in cache. No recovery.
-        let first = simulate_recovery_ordering(&mut lru, block_hash, /*in_cache=*/ false);
-        assert!(
-            first.is_none(),
-            "spurious arrival must not record a recovery"
-        );
-        assert!(
-            lru.get(&block_hash).is_some(),
-            "LRU must survive a spurious arrival"
-        );
-
-        // Second arrival: legitimate — block back in cache via re-gossip.
-        let second = simulate_recovery_ordering(&mut lru, block_hash, /*in_cache=*/ true);
-        assert_eq!(
-            second,
-            Some("shadow_tx_generation_failed"),
-            "legitimate arrival must surface the original discard reason"
-        );
-        assert!(
-            lru.get(&block_hash).is_none(),
-            "LRU must be drained by the legitimate recovery"
-        );
-
-        // Third arrival: any further duplicate Valid for the same hash is a
-        // no-op (matches existing valid_result_pops_from_lru_and_returns_reason
-        // semantics).
-        let third = simulate_recovery_ordering(&mut lru, block_hash, /*in_cache=*/ true);
-        assert!(
-            third.is_none(),
-            "duplicate Valid for already-recovered hash must not double-count"
-        );
-    }
-
-    fn block_hashes(blocks: &[Arc<SealedBlock>]) -> Vec<BlockHash> {
-        blocks
-            .iter()
-            .map(|block| block.header().block_hash)
-            .collect()
-    }
-
-    /// The validated block extends the tip while a heavier fork from below the tip waits
-    /// for validation. The tip moves without abandoning a block, so no `ReorgEvent`.
-    #[tokio::test]
-    async fn tip_extension_with_pending_heavier_fork_is_not_a_reorg() {
-        let mut h = DiscardHarness::new();
-        let fork_choice_updates = h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> old_tip (canonical tip)
-        //         -> pending_fork_start -> pending_fork_max (heaviest, not validated)
-        // old_tip -> new_tip (validated now)
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let pending_fork_start = h.add_child_block(&genesis, 5_050, true);
-        let _pending_fork_max = h.add_child_block(&pending_fork_start, 5_300, false);
-        let new_tip = h.add_child_block(&old_tip, 5_200, true);
-
         h.inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-
-        assert_eq!(
-            h.tip(),
-            new_tip.block_hash,
-            "the tip moves to the new block"
-        );
-        let event = h.reorg_rx.try_recv();
-        assert!(
-            event.is_err(),
-            "a tip extension abandons no block and must not broadcast a ReorgEvent, got {:?}",
-            event.map(|event| block_hashes(&event.old_fork))
-        );
-        h.assert_last_fork_choice_follows_tip(&fork_choice_updates);
-    }
-
-    /// The validated block is on a sibling fork of the tip, lighter than a pending fork
-    /// that extends the tip. The tip moves to the sibling fork and abandons the old tip,
-    /// so a `ReorgEvent` must report the old tip as orphaned.
-    #[tokio::test]
-    async fn tip_move_to_sibling_fork_below_pending_max_is_a_reorg() {
-        let mut h = DiscardHarness::new();
-        let fork_choice_updates = h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> old_tip (canonical tip) -> pending_start -> pending_max (heaviest)
-        //         -> new_tip (validated now, heavier than old_tip)
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let pending_start = h.add_child_block(&old_tip, 5_200, true);
-        let _pending_max = h.add_child_block(&pending_start, 5_400, false);
-        let new_tip = h.add_child_block(&genesis, 5_150, true);
-
-        h.inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-
-        assert_eq!(
-            h.tip(),
-            new_tip.block_hash,
-            "the tip moves to the sibling fork"
-        );
-        let event = h
-            .reorg_rx
-            .try_recv()
-            .expect("a tip move that abandons the old tip must broadcast a ReorgEvent");
-        assert_eq!(block_hashes(&event.old_fork), vec![old_tip.block_hash]);
-        assert_eq!(block_hashes(&event.new_fork), vec![new_tip.block_hash]);
-        assert_eq!(event.fork_parent.block_hash, genesis.block_hash);
-        assert_eq!(event.new_tip, new_tip.block_hash);
-        h.assert_last_fork_choice_follows_tip(&fork_choice_updates);
-    }
-
-    /// The tip moves two blocks at once: an exact cumulative difficulty tie with a
-    /// pending fork kept the tip when `first_new_block` was validated, and its child
-    /// is validated now. The tip move abandons no block, so no `ReorgEvent`, but both
-    /// new blocks join the canonical chain: each one is confirmed, and the epoch block
-    /// among them is detected.
-    #[tokio::test]
-    async fn tip_extension_by_two_blocks_confirms_each_new_block() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            c.consensus.get_mut().epoch.num_blocks_in_epoch = 2;
-        });
-        let fork_choice_updates = h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> old_tip (canonical tip) -> first_new_block (epoch block) -> new_tip
-        //         -> pending_fork_start -> pending_fork_max (heaviest, not validated)
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let pending_fork_start = h.add_child_block(&genesis, 5_200, true);
-        let first_new_block = h.add_child_block(&old_tip, 5_200, true);
-        set_epoch_snapshot(&mut h, first_new_block.block_hash, first_new_block.height);
-        h.inner
-            .on_block_validation_finished(first_new_block.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(
-            h.tip(),
-            old_tip.block_hash,
-            "a tie with the max cumulative difficulty block keeps the tip"
-        );
-
-        let _pending_fork_max = h.add_child_block(&pending_fork_start, 5_400, false);
-        let new_tip = h.add_child_block(&first_new_block, 5_300, true);
-        h.inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-
-        assert_eq!(
-            h.tip(),
-            new_tip.block_hash,
-            "the tip moves to the new block"
-        );
-        let event = h.reorg_rx.try_recv();
-        assert!(
-            event.is_err(),
-            "a tip extension abandons no block and must not broadcast a ReorgEvent, got {:?}",
-            event.map(|event| block_hashes(&event.old_fork))
-        );
-
-        let mut confirmed = vec![];
-        while let Ok(message) = h.mempool_rx.try_recv() {
-            if let (MempoolServiceMessage::BlockConfirmed(block), _span) = message.into_parts() {
-                confirmed.push(block.header().block_hash);
-            }
-        }
-        assert_eq!(
-            confirmed,
-            vec![first_new_block.block_hash, new_tip.block_hash],
-            "each new canonical block is confirmed, oldest first"
-        );
-
-        assert_eq!(
-            drain_assignment_epoch_heights(&mut h),
-            vec![first_new_block.height],
-            "the epoch block among the new canonical blocks is detected"
-        );
-        h.assert_last_fork_choice_follows_tip(&fork_choice_updates);
-    }
-
-    /// The snapshot epoch heights of the partition assignment updates the
-    /// storage modules received.
-    fn drain_assignment_epoch_heights(h: &mut DiscardHarness) -> Vec<u64> {
-        drain_assignment_epochs(h)
-            .into_iter()
-            .map(|(height, _)| height)
-            .collect()
-    }
-
-    /// The epoch height and epoch block hash of each assignment update sent.
-    fn drain_assignment_epochs(h: &mut DiscardHarness) -> Vec<(u64, BlockHash)> {
-        let mut epochs = vec![];
-        while let Ok(message) = h.storage_modules_rx.try_recv() {
-            match message.into_parts().0 {
-                StorageModuleServiceMessage::PartitionAssignmentsUpdated {
-                    epoch_height,
-                    epoch_block_hash,
-                    ..
-                } => epochs.push((epoch_height, epoch_block_hash)),
-                StorageModuleServiceMessage::BlockMigrated(..) => {}
-                other => panic!("unexpected storage module message from block tree: {other:?}"),
-            }
-        }
-        epochs
-    }
-
-    /// Give a cached epoch block its own epoch snapshot at `epoch_height`.
-    fn set_epoch_snapshot(h: &mut DiscardHarness, block_hash: BlockHash, epoch_height: u64) {
-        set_epoch_snapshot_of(h, block_hash, epoch_height, block_hash);
-    }
-
-    /// Give a cached block the epoch snapshot of the epoch block
-    /// `epoch_block_hash` at `epoch_height`.
-    fn set_epoch_snapshot_of(
-        h: &mut DiscardHarness,
-        block_hash: BlockHash,
-        epoch_height: u64,
-        epoch_block_hash: BlockHash,
-    ) {
-        let mut epoch_block = IrysBlockHeader::new_mock_header();
-        epoch_block.block_hash = epoch_block_hash;
-        h.inner
-            .cache
-            .write()
-            .expect("cache lock for epoch snapshot")
-            .blocks
-            .get_mut(&block_hash)
-            .expect("block in cache")
-            .epoch_snapshot = Arc::new(irys_domain::EpochSnapshot {
-            epoch_height,
-            epoch_block,
-            ..Default::default()
-        });
-    }
-
-    /// A reorg orphans the only epoch block on the old fork. The new fork is heavier
-    /// but does not reach the epoch height (a difficulty adjustment inside the fork
-    /// can make a shorter fork heavier). The tip move must resend the new tip's
-    /// canonical snapshot. A drive whose file records a higher height stays
-    /// parked until the canonical chain reaches that height.
-    #[tokio::test]
-    async fn reorg_orphaning_the_only_epoch_block_resends_canonical_assignments() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            c.consensus.get_mut().epoch.num_blocks_in_epoch = 2;
-        });
-        h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> old_tip (canonical tip) -> old_epoch_block (epoch block, height 2)
-        //         -> new_tip (height 1, heavier than old_epoch_block)
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let old_epoch_block = h.add_child_block(&old_tip, 5_200, true);
-        set_epoch_snapshot(&mut h, old_epoch_block.block_hash, old_epoch_block.height);
-        h.inner
-            .on_block_validation_finished(old_epoch_block.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(h.tip(), old_epoch_block.block_hash);
-        assert_eq!(
-            drain_assignment_epochs(&mut h),
-            vec![(old_epoch_block.height, old_epoch_block.block_hash)],
-            "the storage modules apply the old fork's epoch block"
-        );
-
-        let new_tip = h.add_child_block(&genesis, 5_300, true);
-        // The new fork has no epoch block: its tip's snapshot is genesis's.
-        set_epoch_snapshot_of(&mut h, new_tip.block_hash, 0, genesis.block_hash);
-        h.inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(
-            h.tip(),
-            new_tip.block_hash,
-            "the tip moves to the heavier fork"
-        );
-        let event = h
-            .reorg_rx
-            .try_recv()
-            .expect("the tip move abandons the old fork");
-        assert_eq!(
-            block_hashes(&event.old_fork),
-            vec![old_tip.block_hash, old_epoch_block.block_hash]
-        );
-
-        assert_eq!(
-            drain_assignment_epochs(&mut h),
-            vec![(0, genesis.block_hash)],
-            "a reorg that orphans the only epoch block must send the new tip's \
-             snapshot (its epoch height and epoch block) once"
-        );
-    }
-
-    /// A reorg onto a fork that crosses two epoch boundaries (test configs
-    /// allow epochs shorter than the block tree) sends each epoch block's
-    /// assignments, oldest first, so the storage modules end on the newest
-    /// epoch, as if the blocks had arrived one at a time.
-    #[tokio::test]
-    async fn reorg_across_two_epoch_boundaries_sends_each_epoch_oldest_first() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            c.consensus.get_mut().epoch.num_blocks_in_epoch = 2;
-        });
-        h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> old_tip (height 1, canonical)
-        //         -> a (1) -> first_epoch (2) -> c (3) -> second_epoch (4), heavier only at its tip
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let a = h.add_child_block(&genesis, 5_010, true);
-        let first_epoch = h.add_child_block(&a, 5_020, true);
-        let c = h.add_child_block(&first_epoch, 5_030, true);
-        let second_epoch = h.add_child_block(&c, 5_300, true);
-        set_epoch_snapshot(&mut h, first_epoch.block_hash, first_epoch.height);
-        set_epoch_snapshot(&mut h, second_epoch.block_hash, second_epoch.height);
-        // The lighter fork blocks are validated first; the tip stays put.
-        for block in [&a, &first_epoch, &c] {
-            h.inner
-                .on_block_validation_finished(block.block_hash, ValidationResult::Valid)
-                .await
-                .expect("validation result handled");
-        }
-        assert_eq!(
-            h.tip(),
-            old_tip.block_hash,
-            "the lighter fork does not move the tip"
-        );
-        assert_eq!(
-            drain_assignment_epoch_heights(&mut h),
-            Vec::<u64>::new(),
-            "a noncanonical epoch block sends no assignments"
-        );
-
-        h.inner
-            .on_block_validation_finished(second_epoch.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(
-            h.tip(),
-            second_epoch.block_hash,
-            "the tip moves to the heavier fork"
-        );
-        let event = h
-            .reorg_rx
-            .try_recv()
-            .expect("the tip move abandons the old fork");
-        assert_eq!(block_hashes(&event.old_fork), vec![old_tip.block_hash]);
-        assert_eq!(
-            drain_assignment_epoch_heights(&mut h),
-            vec![first_epoch.height, second_epoch.height],
-            "each crossed epoch block's assignments are sent, oldest first"
-        );
-    }
-
-    /// A plain extension (no reorg) that adds two epoch blocks at once sends
-    /// each one's assignments, oldest first. Blocks that tie the tip's
-    /// cumulative difficulty are validated without becoming the tip, so the
-    /// heavier block after them moves the tip by three blocks.
-    #[tokio::test]
-    async fn extension_across_two_epoch_boundaries_sends_each_epoch_oldest_first() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            c.consensus.get_mut().epoch.num_blocks_in_epoch = 2;
-        });
-        h.answer_fork_choice_updates();
-        h.index_genesis();
-
-        // tip (height 1) -> first_epoch (2, tie) -> b (3, tie) -> second_epoch (4, heavier)
-        let tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let first_epoch = h.add_child_block(&tip, 5_100, true);
-        let b = h.add_child_block(&first_epoch, 5_100, true);
-        let second_epoch = h.add_child_block(&b, 5_300, true);
-        set_epoch_snapshot(&mut h, first_epoch.block_hash, first_epoch.height);
-        set_epoch_snapshot(&mut h, second_epoch.block_hash, second_epoch.height);
-        for block in [&first_epoch, &b] {
-            h.inner
-                .on_block_validation_finished(block.block_hash, ValidationResult::Valid)
-                .await
-                .expect("validation result handled");
-        }
-        assert_eq!(
-            h.tip(),
-            tip.block_hash,
-            "a cumulative difficulty tie keeps the tip"
-        );
-        assert_eq!(
-            drain_assignment_epoch_heights(&mut h),
-            Vec::<u64>::new(),
-            "a tied epoch block that is not the tip sends no assignments"
-        );
-
-        h.inner
-            .on_block_validation_finished(second_epoch.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(
-            h.tip(),
-            second_epoch.block_hash,
-            "the tip extends by three blocks"
-        );
-        assert!(
-            h.reorg_rx.try_recv().is_err(),
-            "an extension is not a reorg"
-        );
-        assert_eq!(
-            drain_assignment_epoch_heights(&mut h),
-            vec![first_epoch.height, second_epoch.height],
-            "each epoch block the extension adds sends its assignments, oldest first"
-        );
-    }
-
-    /// A tip extension whose fork point is below the post-prune cache window aborts
-    /// before prune, as a deep reorg does: once `old_tip` is already in the block index
-    /// (as after a restart), `prune` drops blocks below `new_tip.height - (block_tree_depth - 1)`.
-    /// With `block_tree_depth = 2`, a two-block extension from an indexed `old_tip` is one
-    /// block too long.
-    #[tokio::test]
-    async fn tip_extension_past_cache_window_aborts_before_prune() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = 1;
-            consensus.block_tree_depth = 2;
-        });
-        h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> old_tip (canonical tip, already in the block index) -> first_new_block -> new_tip
-        //         -> pending_fork_start (ties first_new_block, added first)
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        h.inner
-            .block_index_guard
-            .read()
-            .push_item(
-                &irys_types::BlockIndexItem {
-                    block_hash: old_tip.block_hash,
-                    num_ledgers: 0,
-                    ledgers: vec![],
-                },
-                old_tip.height,
-            )
-            .expect("index old_tip");
-        let _pending_fork_start = h.add_child_block(&genesis, 5_200, true);
-        let first_new_block = h.add_child_block(&old_tip, 5_200, true);
-        h.inner
-            .on_block_validation_finished(first_new_block.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(
-            h.tip(),
-            old_tip.block_hash,
-            "a tie with the max cumulative difficulty block keeps the tip"
-        );
-
-        let new_tip = h.add_child_block(&first_new_block, 5_300, true);
-        let err = h
-            .inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
-            .await
-            .expect_err("a tip extension past the cache window must abort");
-        assert!(
-            err.to_string().contains("deeper than cache window"),
-            "error must name the cache-window violation; got: {err}"
-        );
-
-        let cache = h.inner.cache.read().expect("cache lock after abort");
-        assert!(
-            cache.get_block(&first_new_block.block_hash).is_some(),
-            "the abort happens before prune evicts the oldest new block"
-        );
-        assert_eq!(
-            cache.tip, old_tip.block_hash,
-            "the abort happens before the tip moves"
-        );
-        drop(cache);
-        while let Ok(message) = h.mempool_rx.try_recv() {
-            let (message, _span) = message.into_parts();
-            assert!(
-                !matches!(message, MempoolServiceMessage::BlockConfirmed(_)),
-                "no block is confirmed when the tip change aborts"
-            );
-        }
-        assert!(
-            h.reorg_rx.try_recv().is_err(),
-            "no ReorgEvent is sent when the tip change aborts"
-        );
-    }
-
-    /// Two children of the tip have the same cumulative difficulty. The child added
-    /// first is the max block, so the other child keeps the tip when it is validated.
-    /// When the max block is invalid, the validated child is the heaviest valid block.
-    /// It must become the tip and be confirmed, so that the block producer can build
-    /// on the max block.
-    #[tokio::test]
-    async fn invalid_max_block_after_refused_tie_moves_tip_to_valid_sibling() {
-        let mut h = DiscardHarness::new();
-        h.answer_fork_choice_updates();
-        h.index_genesis();
-
-        // genesis -> old_tip (canonical tip) -> invalid_max_block (added first)
-        //                                    -> valid_sibling (same cumulative difficulty)
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let invalid_max_block = h.add_child_block(&old_tip, 5_200, true);
-        let valid_sibling = h.add_child_block(&old_tip, 5_200, true);
-        h.inner
-            .on_block_validation_finished(valid_sibling.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(
-            h.tip(),
-            old_tip.block_hash,
-            "a tie with the max cumulative difficulty block keeps the tip"
-        );
-
-        let invalid_result: ValidationResult =
-            crate::block_validation::ValidationError::ShadowTransactionInvalid("bad".into()).into();
-        h.inner
-            .on_block_validation_finished(invalid_max_block.block_hash, invalid_result)
-            .await
-            .expect("validation result handled");
-
-        let cache = h.inner.cache.read().expect("cache lock after discard");
-        assert!(cache.get_block(&invalid_max_block.block_hash).is_none());
-        assert_eq!(
-            cache.get_max_cumulative_difficulty_block().1,
-            valid_sibling.block_hash,
-            "the validated sibling is the max block"
-        );
-        assert_eq!(
-            cache.tip, valid_sibling.block_hash,
-            "the heaviest valid block becomes the tip"
-        );
-        assert!(
-            cache.can_be_built_upon(&valid_sibling.block_hash),
-            "the block producer can build on the max block"
-        );
-        drop(cache);
-        assert_eq!(
-            h.take_confirmed_blocks(),
-            vec![valid_sibling.block_hash],
-            "the new tip is confirmed"
-        );
-
-        // The discard event goes out before the tip moves, so a last event after the
-        // move wakes the services that wait for a block they can build on.
-        let last_event = h
-            .collect_broadcasts()
-            .pop()
-            .expect("block state events are broadcast");
-        assert_eq!(last_event.block_hash, valid_sibling.block_hash);
-        assert!(!last_event.discarded);
-        assert_eq!(last_event.state, ChainState::Onchain);
-    }
-
-    /// Same start as `invalid_max_block_after_refused_tie_moves_tip_to_valid_sibling`,
-    /// with a third tied child added after the max block and before the validated
-    /// sibling. When the max block is invalid, the pending tie is the max block, so the
-    /// discard leaves the tip, sends no fork-choice update and confirms no block.
-    #[tokio::test]
-    async fn discard_with_pending_max_block_keeps_tip() {
-        let mut h = DiscardHarness::new();
-        let fork_choice_updates = h.answer_fork_choice_updates();
-        h.index_genesis();
-
-        // genesis -> old_tip (canonical tip) -> invalid_max_block (added first)
-        //                                    -> pending_tie (added second, not validated)
-        //                                    -> valid_sibling (validated)
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let invalid_max_block = h.add_child_block(&old_tip, 5_200, true);
-        let pending_tie = h.add_child_block(&old_tip, 5_200, true);
-        let valid_sibling = h.add_child_block(&old_tip, 5_200, true);
-        h.inner
-            .on_block_validation_finished(valid_sibling.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-
-        let invalid_result: ValidationResult =
-            crate::block_validation::ValidationError::ShadowTransactionInvalid("bad".into()).into();
-        h.inner
-            .on_block_validation_finished(invalid_max_block.block_hash, invalid_result)
-            .await
-            .expect("validation result handled");
-
-        let cache = h.inner.cache.read().expect("cache lock after discard");
-        assert_eq!(
-            cache.get_max_cumulative_difficulty_block().1,
-            pending_tie.block_hash,
-            "the pending tie is the max block"
-        );
-        assert_eq!(cache.tip, old_tip.block_hash, "the tip does not move");
-        drop(cache);
-        assert!(
-            fork_choice_updates
-                .lock()
-                .expect("fork-choice recorder")
-                .is_empty(),
-            "no fork-choice update is sent"
-        );
-        assert!(
-            h.take_confirmed_blocks().is_empty(),
-            "no block is confirmed"
-        );
-        assert!(h.reorg_rx.try_recv().is_err(), "no ReorgEvent is sent");
-    }
-
-    /// Same start as `invalid_max_block_after_refused_tie_moves_tip_to_valid_sibling`.
-    /// A child of the validated sibling that is validated after the discard moves the
-    /// tip by two blocks, and both new blocks are confirmed.
-    #[tokio::test]
-    async fn child_of_valid_sibling_moves_tip_after_invalid_max_block() {
-        let mut h = DiscardHarness::new();
-        h.answer_fork_choice_updates();
-        h.index_genesis();
-
-        // genesis -> old_tip (canonical tip) -> invalid_max_block (added first)
-        //                                    -> valid_sibling -> new_tip
-        let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
-        let invalid_max_block = h.add_child_block(&old_tip, 5_200, true);
-        let valid_sibling = h.add_child_block(&old_tip, 5_200, true);
-        h.inner
-            .on_block_validation_finished(valid_sibling.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        let invalid_result: ValidationResult =
-            crate::block_validation::ValidationError::ShadowTransactionInvalid("bad".into()).into();
-        h.inner
-            .on_block_validation_finished(invalid_max_block.block_hash, invalid_result)
-            .await
-            .expect("validation result handled");
-
-        let new_tip = h
-            .add_validated_chain(&valid_sibling, &[5_300])
-            .await
-            .remove(0);
-
-        assert_eq!(
-            h.tip(),
-            new_tip.block_hash,
-            "the tip moves to the new block"
-        );
+            .discard_and_broadcast(tip.block_hash, soft_cancel, DiscardKind::SoftInternal)
+            .expect("soft result on Onchain tip is non-fatal");
+        assert_eq!(h.tip(), tip.block_hash);
+        assert!(h.collect_broadcasts().is_empty());
         assert!(
             h.inner
                 .cache
                 .read()
-                .expect("cache lock for tip state")
-                .can_be_built_upon(&new_tip.block_hash),
-            "the block producer can build on the new tip"
+                .unwrap()
+                .get_block(&tip.block_hash)
+                .is_some()
         );
-        let event = h.reorg_rx.try_recv();
-        assert!(
-            event.is_err(),
-            "a tip extension abandons no block and must not broadcast a ReorgEvent, got {:?}",
-            event.map(|event| block_hashes(&event.old_fork))
+
+        // 6. Bounded LRU evicts oldest entries cleanly beyond capacity.
+        let mut lru: LruCache<BlockHash, &'static str> =
+            LruCache::new(NonZeroUsize::new(4).unwrap());
+        let hashes: Vec<H256> = (0_u8..6).map(|i| H256([i; 32])).collect();
+        for hash in &hashes {
+            lru.put(*hash, "execution_payload_cache_evicted");
+        }
+        assert_eq!(lru.len(), 4);
+        assert!(lru.get(&hashes[0]).is_none() && lru.get(&hashes[1]).is_none());
+        assert!(hashes[2..].iter().all(|hash| lru.get(hash).is_some()));
+    }
+
+    /// Cache-miss Valid preserves the recovery LRU and emits a sentinel broadcast;
+    /// subsequent cache-hit Valid pops the LRU once; duplicate Valid stays a no-op.
+    #[tokio::test]
+    async fn valid_cache_miss_preserves_lru_then_cache_hit_pops_once() {
+        let mut h = DiscardHarness::new();
+        let hash = H256([0xCD; 32]);
+        h.inner
+            .recent_soft_internal_discards
+            .put(hash, "execution_payload_cache_evicted");
+
+        // Spurious cache-miss Valid: LRU preserved + sentinel broadcast emitted.
+        h.validate_valid(hash).await.expect("cache-miss Valid");
+        assert_eq!(
+            h.inner.recent_soft_internal_discards.get(&hash).copied(),
+            Some("execution_payload_cache_evicted")
         );
+        let evs = h.collect_broadcasts();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(
+            (evs[0].block_hash, evs[0].height, evs[0].discarded),
+            (hash, 0, false)
+        );
+        assert!(matches!(evs[0].validation_result, ValidationResult::Valid));
+
+        // Legitimate cache-hit Valid: pops LRU; duplicate Valid stays a no-op.
+        h.insert_block_in_cache(hash, 1);
+        h.validate_valid(hash).await.expect("cache-hit Valid");
+        assert!(h.inner.recent_soft_internal_discards.get(&hash).is_none());
+        h.validate_valid(hash)
+            .await
+            .expect("idempotent second Valid");
+        assert!(h.inner.recent_soft_internal_discards.get(&hash).is_none());
+    }
+
+    /// Reorg classification with pending forks + multi-block tip extension confirming each block.
+    #[tokio::test]
+    async fn tip_move_reorg_classification_and_multi_block_extension() {
+        // 1. Tip extension while a heavier fork waits for validation: NOT a reorg.
+        let mut h = DiscardHarness::new();
+        let fcus = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+        let old_tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let pending_start = h.add_child_block(&genesis, 5_050, true);
+        let _pending_max = h.add_child_block(&pending_start, 5_300, false);
+        let new_tip = h.add_child_block(&old_tip, 5_200, true);
+        h.validate_valid(new_tip.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), new_tip.block_hash);
+        assert!(h.reorg_rx.try_recv().is_err());
+        h.assert_last_fork_choice_follows_tip(&fcus);
+
+        // 2. Tip move to sibling fork below a pending max on old_tip: IS a reorg.
+        let mut h = DiscardHarness::new();
+        let fcus = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+        let old_tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let pending_start = h.add_child_block(&old_tip, 5_200, true);
+        let _pending_max = h.add_child_block(&pending_start, 5_400, false);
+        let new_tip = h.add_child_block(&genesis, 5_150, true);
+        h.validate_valid(new_tip.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), new_tip.block_hash);
+        let ev = h.reorg_rx.try_recv().expect("reorg broadcast");
+        assert_eq!(block_hashes(&ev.old_fork), vec![old_tip.block_hash]);
+        assert_eq!(block_hashes(&ev.new_fork), vec![new_tip.block_hash]);
+        assert_eq!(
+            (ev.fork_parent.block_hash, ev.new_tip),
+            (genesis.block_hash, new_tip.block_hash)
+        );
+        h.assert_last_fork_choice_follows_tip(&fcus);
+
+        // 3. Two-block tip extension after tie: no reorg, both blocks confirmed, epoch detected.
+        let mut h = DiscardHarness::new_with_config(|c| {
+            c.consensus.get_mut().epoch.num_blocks_in_epoch = 2;
+        });
+        let fcus = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+        let old_tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let pending_start = h.add_child_block(&genesis, 5_200, true);
+        let first_new = h.add_child_block(&old_tip, 5_200, true);
+        h.set_epoch_snapshot(first_new.block_hash, first_new.height);
+        h.validate_valid(first_new.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), old_tip.block_hash, "tie keeps old tip");
+
+        let _pending_max = h.add_child_block(&pending_start, 5_400, false);
+        let new_tip = h.add_child_block(&first_new, 5_300, true);
+        h.validate_valid(new_tip.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), new_tip.block_hash);
+        assert!(h.reorg_rx.try_recv().is_err());
         assert_eq!(
             h.take_confirmed_blocks(),
-            vec![valid_sibling.block_hash, new_tip.block_hash],
-            "each new canonical block is confirmed, oldest first"
+            vec![first_new.block_hash, new_tip.block_hash]
+        );
+        assert_eq!(h.drain_assignment_epoch_heights(), vec![first_new.height]);
+        h.assert_last_fork_choice_follows_tip(&fcus);
+    }
+
+    /// Epoch assignment delivery across: (1) reorg orphaning the only epoch block,
+    /// (2) reorg crossing two epoch boundaries, and (3) extension crossing two epoch boundaries.
+    #[tokio::test]
+    async fn epoch_assignments_on_reorg_orphan_and_multi_epoch_moves() {
+        let epoch2_harness = || {
+            let mut h = DiscardHarness::new_with_config(|c| {
+                c.consensus.get_mut().epoch.num_blocks_in_epoch = 2;
+            });
+            h.answer_fork_choice_updates();
+            h.index_genesis();
+            h
+        };
+
+        // 1. Reorg orphans the only epoch block -> resends new tip's canonical snapshot once.
+        let mut h = epoch2_harness();
+        let genesis = h.genesis();
+        let old_tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let old_epoch = h.add_child_block(&old_tip, 5_200, true);
+        h.set_epoch_snapshot(old_epoch.block_hash, old_epoch.height);
+        h.validate_valid(old_epoch.block_hash).await.expect("valid");
+        assert_eq!(
+            h.drain_assignment_epochs(),
+            vec![(old_epoch.height, old_epoch.block_hash)]
+        );
+
+        let new_tip = h.add_child_block(&genesis, 5_300, true);
+        h.set_epoch_snapshot_of(new_tip.block_hash, 0, genesis.block_hash);
+        h.validate_valid(new_tip.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), new_tip.block_hash);
+        let ev = h.reorg_rx.try_recv().expect("reorg");
+        assert_eq!(
+            block_hashes(&ev.old_fork),
+            vec![old_tip.block_hash, old_epoch.block_hash]
+        );
+        assert_eq!(h.drain_assignment_epochs(), vec![(0, genesis.block_hash)]);
+
+        // 2. Reorg crossing two epoch boundaries -> sends each epoch oldest first.
+        let mut h = epoch2_harness();
+        let genesis = h.genesis();
+        let old_tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let a = h.add_child_block(&genesis, 5_010, true);
+        let ep1 = h.add_child_block(&a, 5_020, true);
+        let c = h.add_child_block(&ep1, 5_030, true);
+        let ep2 = h.add_child_block(&c, 5_300, true);
+        h.set_epoch_snapshot(ep1.block_hash, ep1.height);
+        h.set_epoch_snapshot(ep2.block_hash, ep2.height);
+        for blk in [&a, &ep1, &c] {
+            h.validate_valid(blk.block_hash).await.expect("valid");
+        }
+        assert_eq!(h.tip(), old_tip.block_hash);
+        assert!(h.drain_assignment_epoch_heights().is_empty());
+
+        h.validate_valid(ep2.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), ep2.block_hash);
+        assert_eq!(
+            block_hashes(&h.reorg_rx.try_recv().expect("reorg").old_fork),
+            vec![old_tip.block_hash]
+        );
+        assert_eq!(
+            h.drain_assignment_epoch_heights(),
+            vec![ep1.height, ep2.height]
+        );
+
+        // 3. Plain extension crossing two epoch boundaries -> sends each epoch oldest first.
+        let mut h = epoch2_harness();
+        let tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let ep1 = h.add_child_block(&tip, 5_100, true);
+        let b = h.add_child_block(&ep1, 5_100, true);
+        let ep2 = h.add_child_block(&b, 5_300, true);
+        h.set_epoch_snapshot(ep1.block_hash, ep1.height);
+        h.set_epoch_snapshot(ep2.block_hash, ep2.height);
+        for blk in [&ep1, &b] {
+            h.validate_valid(blk.block_hash).await.expect("valid");
+        }
+        assert_eq!(h.tip(), tip.block_hash);
+        assert!(h.drain_assignment_epoch_heights().is_empty());
+
+        h.validate_valid(ep2.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), ep2.block_hash);
+        assert!(h.reorg_rx.try_recv().is_err());
+        assert_eq!(
+            h.drain_assignment_epoch_heights(),
+            vec![ep1.height, ep2.height]
         );
     }
 
-    /// A reorg through the service with `block_tree_depth = 3`. The post-prune cache
-    /// window starts at `new_tip.height - (block_tree_depth - 1)`. A fork point at the
-    /// start of the window completes the reorg. A fork point one block below it aborts
-    /// before prune, so that no fork block is evicted and nothing is sent downstream.
+    /// Discard after a refused cumulative-difficulty tie:
+    /// (1) another pending tie remains max -> tip stays, no FCU/confirm/reorg;
+    /// (2) validated sibling becomes max -> tip advances, confirmed, broadcast wakes builders,
+    ///     and a subsequent child extends cleanly.
+    #[tokio::test]
+    async fn discard_after_refused_tie_tip_movement_scenarios() {
+        // 1. Third pending tie blocks tip move after invalid max discard.
+        let mut h = DiscardHarness::new();
+        let fcus = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let old_tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let invalid_max = h.add_child_block(&old_tip, 5_200, true);
+        let pending_tie = h.add_child_block(&old_tip, 5_200, true);
+        let valid_sib = h.add_child_block(&old_tip, 5_200, true);
+        h.validate_valid(valid_sib.block_hash).await.expect("valid");
+        h.validate_invalid(invalid_max.block_hash)
+            .await
+            .expect("invalid");
+        {
+            let cache = h.inner.cache.read().unwrap();
+            assert_eq!(
+                cache.get_max_cumulative_difficulty_block().1,
+                pending_tie.block_hash
+            );
+            assert_eq!(cache.tip, old_tip.block_hash);
+        }
+        assert!(fcus.lock().unwrap().is_empty());
+        assert!(h.take_confirmed_blocks().is_empty());
+        assert!(h.reorg_rx.try_recv().is_err());
+
+        // 2. No other tie: discarding invalid_max promotes valid_sib; child then extends cleanly.
+        let mut h = DiscardHarness::new();
+        h.answer_fork_choice_updates();
+        h.index_genesis();
+        let old_tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        let invalid_max = h.add_child_block(&old_tip, 5_200, true);
+        let valid_sib = h.add_child_block(&old_tip, 5_200, true);
+        h.validate_valid(valid_sib.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), old_tip.block_hash);
+
+        h.validate_invalid(invalid_max.block_hash)
+            .await
+            .expect("invalid");
+        {
+            let cache = h.inner.cache.read().unwrap();
+            assert!(cache.get_block(&invalid_max.block_hash).is_none());
+            assert_eq!(
+                cache.get_max_cumulative_difficulty_block().1,
+                valid_sib.block_hash
+            );
+            assert_eq!(cache.tip, valid_sib.block_hash);
+            assert!(cache.can_be_built_upon(&valid_sib.block_hash));
+        }
+        let last_ev = h.collect_broadcasts().pop().expect("wake event");
+        assert_eq!(
+            (last_ev.block_hash, last_ev.discarded, last_ev.state),
+            (valid_sib.block_hash, false, ChainState::Onchain)
+        );
+
+        let new_tip = h.add_validated_chain(&valid_sib, &[5_300]).await.remove(0);
+        assert_eq!(h.tip(), new_tip.block_hash);
+        assert!(
+            h.inner
+                .cache
+                .read()
+                .unwrap()
+                .can_be_built_upon(&new_tip.block_hash)
+        );
+        assert!(h.reorg_rx.try_recv().is_err());
+        assert_eq!(
+            h.take_confirmed_blocks(),
+            vec![valid_sib.block_hash, new_tip.block_hash]
+        );
+    }
+
     #[rstest]
-    #[case::fork_point_at_window_start(2, true)]
-    #[case::fork_point_one_below_window(3, false)]
+    #[case::reorg_at_window_start(2, true)]
+    #[case::reorg_one_below_window(3, false)]
     #[tokio::test]
     async fn reorg_fork_point_at_cache_window_boundary(
         #[case] new_fork_len: usize,
         #[case] reorg_completes: bool,
     ) {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = 1;
-            consensus.block_tree_depth = 3;
-        });
+        let mut h = DiscardHarness::with_depths(1, 3);
         h.answer_fork_choice_updates();
         h.index_genesis();
         let genesis = h.genesis();
-
-        // genesis -> fork_point (height 1) -> old_tip (canonical tip)
-        //                                  -> new fork, new_fork_len blocks
         let old_chain = h.add_validated_chain(&genesis, &[5_100, 5_200]).await;
         let (fork_point, old_tip) = (&old_chain[0], &old_chain[1]);
         h.take_confirmed_blocks();
 
-        // Each new block is lighter than the old tip, except the last one.
         let mut new_fork = h
             .add_validated_chain(fork_point, &vec![5_150; new_fork_len - 1])
             .await;
-        new_fork.push(h.add_child_block(new_fork.last().expect("new fork block"), 5_300, true));
-        let new_tip = new_fork.last().expect("new tip").clone();
-        let new_fork_hashes: Vec<BlockHash> =
-            new_fork.iter().map(|block| block.block_hash).collect();
-        let result = h
-            .inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
-            .await;
+        new_fork.push(h.add_child_block(new_fork.last().unwrap(), 5_300, true));
+        let new_tip = new_fork.last().unwrap().clone();
+        let new_hashes: Vec<_> = new_fork.iter().map(|b| b.block_hash).collect();
+        let result = h.validate_valid(new_tip.block_hash).await;
 
         if reorg_completes {
-            result.expect("a fork point at the start of the cache window must not abort");
-            assert_eq!(h.tip(), new_tip.block_hash, "the tip moves to the new fork");
-            let event = h
-                .reorg_rx
-                .try_recv()
-                .expect("a tip move that abandons the old tip must broadcast a ReorgEvent");
-            assert_eq!(block_hashes(&event.old_fork), vec![old_tip.block_hash]);
-            assert_eq!(block_hashes(&event.new_fork), new_fork_hashes);
-            assert_eq!(event.fork_parent.block_hash, fork_point.block_hash);
-            assert_eq!(
-                h.take_confirmed_blocks(),
-                new_fork_hashes,
-                "each new canonical block is confirmed, oldest first"
-            );
+            result.expect("fork point at window start must succeed");
+            assert_eq!(h.tip(), new_tip.block_hash);
+            let ev = h.reorg_rx.try_recv().expect("reorg");
+            assert_eq!(block_hashes(&ev.old_fork), vec![old_tip.block_hash]);
+            assert_eq!(block_hashes(&ev.new_fork), new_hashes);
+            assert_eq!(ev.fork_parent.block_hash, fork_point.block_hash);
+            assert_eq!(h.take_confirmed_blocks(), new_hashes);
         } else {
-            let err = result.expect_err("a fork point below the cache window must abort");
+            let err = result.expect_err("fork point below cache window must abort");
             assert!(
                 err.to_string().contains("deeper than cache window"),
-                "error must name the cache-window violation; got: {err}"
+                "{err}"
             );
-            let cache = h.inner.cache.read().expect("cache lock after abort");
-            for block in new_fork.iter().chain(&old_chain) {
-                assert!(
-                    cache.get_block(&block.block_hash).is_some(),
-                    "the abort happens before prune evicts block {}",
-                    block.height
-                );
+            let cache = h.inner.cache.read().unwrap();
+            for b in new_fork.iter().chain(&old_chain) {
+                assert!(cache.get_block(&b.block_hash).is_some());
             }
-            assert_eq!(
-                cache.tip, old_tip.block_hash,
-                "the abort happens before the tip moves"
-            );
+            assert_eq!(cache.tip, old_tip.block_hash);
             drop(cache);
-            assert!(
-                h.reorg_rx.try_recv().is_err(),
-                "no ReorgEvent is sent when the tip change aborts"
-            );
-            assert_eq!(
-                h.take_confirmed_blocks(),
-                Vec::<BlockHash>::new(),
-                "no block is confirmed when the tip change aborts"
-            );
+            assert!(h.reorg_rx.try_recv().is_err());
+            assert!(h.take_confirmed_blocks().is_empty());
         }
     }
 
-    /// A reorg through the service with `block_migration_depth = 2`. Migration keeps
-    /// the block index `block_migration_depth` blocks behind the tip, so only a reorg
-    /// deeper than `block_migration_depth` abandons a migrated block. That reorg rolls
-    /// the block index back to the fork point before the new fork is migrated. In each
-    /// case, after the reorg the block index holds only blocks of the new canonical
-    /// chain.
+    #[tokio::test]
+    async fn tip_extension_past_cache_window_aborts_before_prune() {
+        let mut h = DiscardHarness::with_depths(1, 2);
+        h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+        let old_tip = h.make_cache_tip(IrysBlockHeader::new_mock_header(), 5_100);
+        h.index_block(old_tip.block_hash, old_tip.height);
+        let _pending_fork = h.add_child_block(&genesis, 5_200, true);
+        let first_new = h.add_child_block(&old_tip, 5_200, true);
+        h.validate_valid(first_new.block_hash).await.expect("valid");
+        assert_eq!(h.tip(), old_tip.block_hash);
+
+        let new_tip = h.add_child_block(&first_new, 5_300, true);
+        let err = h
+            .validate_valid(new_tip.block_hash)
+            .await
+            .expect_err("extension past cache window must abort");
+        assert!(
+            err.to_string().contains("deeper than cache window"),
+            "{err}"
+        );
+        let cache = h.inner.cache.read().unwrap();
+        assert!(cache.get_block(&first_new.block_hash).is_some());
+        assert_eq!(cache.tip, old_tip.block_hash);
+        drop(cache);
+        assert!(h.take_confirmed_blocks().is_empty());
+        assert!(h.reorg_rx.try_recv().is_err());
+    }
+
     #[rstest]
     #[case::depth_equals_migration_depth(2)]
     #[case::depth_one_past_migration_depth(3)]
     #[tokio::test]
     async fn reorg_around_migration_depth_keeps_block_index_canonical(#[case] reorg_depth: usize) {
         const MIGRATION_DEPTH: usize = 2;
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
-            consensus.block_tree_depth = 10;
-        });
-        // The block index roll back reads the storage modules; this node has none.
-        h.inner
-            .block_migration_service
-            .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![]))));
+        let mut h = DiscardHarness::with_depths(MIGRATION_DEPTH as u32, 10);
+        h.set_empty_storage_modules();
         h.answer_fork_choice_updates();
         h.index_genesis();
         let genesis = h.genesis();
 
-        // genesis -> old_1 -> old_2 -> old_3 -> old_4 (canonical tip)
         let old_chain = h
             .add_validated_chain(&genesis, &[5_100, 5_200, 5_300, 5_400])
             .await;
         h.take_confirmed_blocks();
-        let mut canonical: Vec<BlockHash> = std::iter::once(&genesis)
+        let mut canonical: Vec<_> = std::iter::once(&genesis)
             .chain(&old_chain)
-            .map(|block| block.block_hash)
+            .map(|b| b.block_hash)
             .collect();
         assert_eq!(
             h.indexed_block_hashes(),
-            canonical[..=old_chain.len() - MIGRATION_DEPTH],
-            "migration keeps the block index block_migration_depth blocks behind the tip"
+            canonical[..=old_chain.len() - MIGRATION_DEPTH]
         );
 
-        // The new fork starts reorg_depth blocks below the old tip and ends one block
-        // above it. Each new block is lighter than the old tip, except the last one.
         let fork_height = old_chain.len() - reorg_depth;
         let fork_point = if fork_height == 0 {
             &genesis
@@ -4564,406 +3430,217 @@ mod tests {
         let mut new_fork = h
             .add_validated_chain(fork_point, &vec![5_150; reorg_depth])
             .await;
-        new_fork.push(h.add_child_block(new_fork.last().expect("new fork block"), 5_500, true));
-        let new_tip = new_fork.last().expect("new tip").clone();
-        h.inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
+        new_fork.push(h.add_child_block(new_fork.last().unwrap(), 5_500, true));
+        let new_tip = new_fork.last().unwrap().clone();
+        h.validate_valid(new_tip.block_hash)
             .await
-            .expect("a reorg within the cache window completes");
+            .expect("reorg completes");
 
-        let event = h
-            .reorg_rx
-            .try_recv()
-            .expect("a tip move that abandons the old tip must broadcast a ReorgEvent");
-        assert_eq!(
-            block_hashes(&event.old_fork),
-            canonical[fork_height + 1..],
-            "the old fork is reorg_depth blocks long"
-        );
+        let ev = h.reorg_rx.try_recv().expect("reorg");
+        assert_eq!(block_hashes(&ev.old_fork), canonical[fork_height + 1..]);
         canonical.truncate(fork_height + 1);
-        canonical.extend(new_fork.iter().map(|block| block.block_hash));
-        assert_eq!(block_hashes(&event.new_fork), canonical[fork_height + 1..]);
-
-        let new_migration_height = new_tip.height as usize - MIGRATION_DEPTH;
+        canonical.extend(new_fork.iter().map(|b| b.block_hash));
+        assert_eq!(block_hashes(&ev.new_fork), canonical[fork_height + 1..]);
         assert_eq!(
             h.indexed_block_hashes(),
-            canonical[..=new_migration_height],
-            "the block index holds only blocks of the new canonical chain"
+            canonical[..=(new_tip.height as usize - MIGRATION_DEPTH)]
         );
     }
 
-    /// The tip moves more than `block_tree_depth - migration_depth` blocks in one
-    /// fork-choice update, and the node stops before migration. `head -
-    /// block_tree_depth` is then above the block index tip. The stored finalized
-    /// block must still be a migrated block, so that the restart can start from it.
+    /// Large tip jumps when `migration_depth = 2, block_tree_depth = 4`:
+    /// (1) stop before FCU ack on 3-block jump keeps finalized block migrated for restart;
+    /// (2) normal ack on 3-block jump migrates all blocks up to `new_tip - migration_depth`;
+    /// (3) 4-block (`block_tree_depth`) jump succeeds while migration lags at height 6.
     #[tokio::test]
-    async fn finalized_block_is_migrated_after_stop_on_large_tip_jump() {
-        const MIGRATION_DEPTH: u64 = 2;
-        const BLOCK_TREE_DEPTH: u64 = 4;
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
-            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
-        });
-        let (accepted_updates, stop_before_ack) = h.answer_fork_choice_updates_until_stopped();
+    async fn large_tip_jump_migration_and_stop_before_ack() {
+        const MIG: u64 = 2;
+        const TREE: u64 = 4;
+        let diffs_8 = [5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800];
+
+        // Cases 1 & 2 share the 8-block chain + 2 stalled ties -> 3-block jump to height 11.
+        for stop_before_ack_flag in [true, false] {
+            let mut h = DiscardHarness::with_depths(MIG as u32, TREE);
+            let (accepted_updates, stop_before_ack) = h.answer_fork_choice_updates_until_stopped();
+            h.index_genesis();
+            let genesis = h.genesis();
+            let old_chain = h.add_validated_chain(&genesis, &diffs_8).await;
+            let old_tip = old_chain.last().unwrap().clone();
+            assert_eq!(h.inner.block_index_guard.read().latest_height(), 6);
+
+            let pending_first = h.add_child_block(&old_chain[6], 5_900, false);
+            let tie_first = h.add_child_block(&old_tip, 5_900, true);
+            h.validate_valid(tie_first.block_hash).await.expect("valid");
+            let _pending_second = h.add_child_block(&pending_first, 6_000, false);
+            let tie_second = h.add_child_block(&tie_first, 6_000, true);
+            h.validate_valid(tie_second.block_hash)
+                .await
+                .expect("valid");
+            assert_eq!(h.tip(), old_tip.block_hash);
+
+            let new_tip = h.add_child_block(&tie_second, 6_100, true);
+            if stop_before_ack_flag {
+                stop_before_ack.store(true, Ordering::SeqCst);
+                let err = h
+                    .validate_valid(new_tip.block_hash)
+                    .await
+                    .expect_err("no ack");
+                assert!(err.to_string().contains("FCU ack"), "{err}");
+                assert_eq!(h.tip(), new_tip.block_hash);
+                assert_eq!(h.inner.block_index_guard.read().latest_height(), 6);
+                let accepted_fin = accepted_updates
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .finalized_hash;
+                let restart = ForkChoiceMarkers::from_index(
+                    h.inner.block_index_guard.read(),
+                    &h.inner.db,
+                    MIG as usize,
+                    TREE as usize,
+                )
+                .expect("restart markers");
+                assert_eq!(restart.prune_block.block_hash, accepted_fin);
+            } else {
+                h.validate_valid(new_tip.block_hash)
+                    .await
+                    .expect("migrates all");
+                assert_eq!(h.tip(), new_tip.block_hash);
+                assert_eq!(
+                    h.inner.block_index_guard.read().latest_height(),
+                    new_tip.height - MIG
+                );
+            }
+        }
+
+        // Case 3: 4-block (`block_tree_depth`) jump while migration lags at height 6.
+        let mut h = DiscardHarness::with_depths(MIG as u32, TREE);
+        let _updates = h.answer_fork_choice_updates();
         h.index_genesis();
         let genesis = h.genesis();
-
-        // genesis -> 1 -> ... -> 8 (canonical tip). The block index holds 0..=6.
-        let old_chain = h
-            .add_validated_chain(
-                &genesis,
-                &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
-            )
-            .await;
-        let old_tip = old_chain.last().expect("old tip").clone();
-        let indexed_height_before_stop = h.inner.block_index_guard.read().latest_height();
-        assert_eq!(indexed_height_before_stop, 6);
-
-        // Each new block above the tip ties a pending block that was added first, so
-        // the tip stays. The third new block is heavier than every block, and the tip
-        // moves three heights at once.
-        let pending_first = h.add_child_block(&old_chain[6], 5_900, false);
-        let tie_first = h.add_child_block(&old_tip, 5_900, true);
-        h.inner
-            .on_block_validation_finished(tie_first.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        let _pending_second = h.add_child_block(&pending_first, 6_000, false);
-        let tie_second = h.add_child_block(&tie_first, 6_000, true);
-        h.inner
-            .on_block_validation_finished(tie_second.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(h.tip(), old_tip.block_hash, "each tie keeps the tip");
-
-        let new_tip = h.add_child_block(&tie_second, 6_100, true);
-        stop_before_ack.store(true, std::sync::atomic::Ordering::SeqCst);
-        let err = h
-            .inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
-            .await
-            .expect_err("the service returns when the fork-choice ack does not come");
-        assert!(
-            err.to_string().contains("FCU ack"),
-            "the service stops at the fork-choice ack; got: {err}"
-        );
-        assert_eq!(h.tip(), new_tip.block_hash, "the tip moved three heights");
-        assert_eq!(
-            h.inner.block_index_guard.read().latest_height(),
-            indexed_height_before_stop,
-            "migration did not run"
-        );
-
-        let accepted_finalized_hash = accepted_updates
-            .lock()
-            .expect("accepted updates")
-            .last()
-            .expect("Reth accepted the last fork-choice update")
-            .finalized_hash;
-        let block_index = h.inner.block_index_guard.read();
-        let restart_markers = ForkChoiceMarkers::from_index(
-            block_index,
-            &h.inner.db,
-            MIGRATION_DEPTH as usize,
-            BLOCK_TREE_DEPTH as usize,
-        )
-        .expect("the restart starts from the stored finalized block");
-        assert_eq!(
-            restart_markers.prune_block.block_hash, accepted_finalized_hash,
-            "the restart announces the finalized block that Reth accepted"
-        );
-    }
-
-    /// The tip moves more than `block_tree_depth - migration_depth` blocks (and fewer
-    /// than `block_tree_depth`) in one fork-choice update, and Reth acks it. The cache
-    /// prune after the tip move must keep every block that migration then reads, so
-    /// the move completes and the block index reaches `new tip - migration_depth`.
-    #[tokio::test]
-    async fn large_tip_jump_inside_cache_window_migrates_every_new_block() {
-        const MIGRATION_DEPTH: u64 = 2;
-        const BLOCK_TREE_DEPTH: u64 = 4;
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
-            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
-        });
-        h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> 1 -> ... -> 8 (canonical tip). The block index holds 0..=6.
-        let old_chain = h
-            .add_validated_chain(
-                &genesis,
-                &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
-            )
-            .await;
-        let old_tip = old_chain.last().expect("old tip").clone();
+        let chain = h.add_validated_chain(&genesis, &diffs_8).await;
         assert_eq!(h.inner.block_index_guard.read().latest_height(), 6);
+        let stalled = h
+            .add_validated_chain(chain.last().unwrap(), &[5_800, 5_800, 5_800])
+            .await;
+        assert_eq!(h.tip(), chain.last().unwrap().block_hash);
+        let jump_tip = h.add_child_block(stalled.last().unwrap(), 5_900, true);
+        h.validate_valid(jump_tip.block_hash)
+            .await
+            .expect("widened prune_depth retains fork_height and unmigrated blocks");
+        assert_eq!(h.tip(), jump_tip.block_hash);
+        assert_eq!(h.inner.block_index_guard.read().latest_height(), 10);
+    }
 
-        // Same tie stalls as `finalized_block_is_migrated_after_stop_on_large_tip_jump`:
-        // each new block above the tip ties a pending block that was added first.
-        let pending_first = h.add_child_block(&old_chain[6], 5_900, false);
-        let tie_first = h.add_child_block(&old_tip, 5_900, true);
-        h.inner
-            .on_block_validation_finished(tie_first.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        let _pending_second = h.add_child_block(&pending_first, 6_000, false);
-        let tie_second = h.add_child_block(&tie_first, 6_000, true);
-        h.inner
-            .on_block_validation_finished(tie_second.block_hash, ValidationResult::Valid)
-            .await
-            .expect("validation result handled");
-        assert_eq!(h.tip(), old_tip.block_hash, "each tie keeps the tip");
+    /// Partition recovery onto a shorter heavier fork + shallow reorgs after recovery or migrated tip.
+    #[tokio::test]
+    async fn recovery_onto_shorter_fork_and_migrated_tip_reorg() {
+        const MIG: u64 = 1;
+        const TREE: u64 = 5;
+        async fn chain_of_10() -> (
+            DiscardHarness,
+            Arc<Mutex<Vec<ForkChoiceUpdateMessage>>>,
+            Vec<IrysBlockHeader>,
+        ) {
+            let mut h = DiscardHarness::with_depths(MIG as u32, TREE);
+            h.set_empty_storage_modules();
+            let fcus = h.answer_fork_choice_updates();
+            h.index_genesis();
+            let genesis = h.genesis();
+            let chain = h
+                .add_validated_chain(
+                    &genesis,
+                    &[
+                        5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800, 5_900, 6_000,
+                    ],
+                )
+                .await;
+            (h, fcus, chain)
+        }
 
-        // The tip moves from height 8 to 11: 3 blocks, above
-        // BLOCK_TREE_DEPTH - MIGRATION_DEPTH = 2 and below BLOCK_TREE_DEPTH.
-        let new_tip = h.add_child_block(&tie_second, 6_100, true);
-        h.inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
+        // 1. Recovery onto shorter heavier fork keeps finalized block final across FCUs & restart.
+        let (mut h, fcus, old_chain) = chain_of_10().await;
+        let finalized_before = &old_chain[4];
+        let last_fin = || fcus.lock().unwrap().last().unwrap().finalized_hash;
+        assert_eq!(last_fin(), finalized_before.block_hash);
+
+        let recovery_tip = h.add_child_block(&old_chain[5], 6_100, true);
+        h.validate_valid(recovery_tip.block_hash)
             .await
-            .expect("a tip move inside the cache window must complete, including migration");
-        assert_eq!(h.tip(), new_tip.block_hash);
+            .expect("reorg");
+        assert_eq!(h.tip(), recovery_tip.block_hash);
         assert_eq!(
             h.inner.block_index_guard.read().latest_height(),
-            new_tip.height - MIGRATION_DEPTH,
-            "migration indexes every block up to new tip - migration_depth"
-        );
-    }
-
-    /// A partition recovery onto a heavier fork that is shorter than the old chain
-    /// moves the block index tip down. The finalized block sent to Reth before the
-    /// reorg must stay final: later fork-choice updates and a restart must not
-    /// announce a lower one, and the restored block tree must not hold a block
-    /// below it.
-    #[tokio::test]
-    async fn finalized_block_stays_final_after_recovery_onto_shorter_fork() {
-        use irys_domain::forkchoice_markers::{restore_cache_floor, stored_finalized_height};
-
-        const MIGRATION_DEPTH: u64 = 1;
-        const BLOCK_TREE_DEPTH: u64 = 5;
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
-            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
-        });
-        // The block index roll back reads the storage modules; this node has none.
-        h.inner
-            .block_migration_service
-            .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![]))));
-        let fork_choice_updates = h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> 1 -> ... -> 10 (canonical tip). Finalized is 10 - 5 = 5.
-        let old_chain = h
-            .add_validated_chain(
-                &genesis,
-                &[
-                    5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800, 5_900, 6_000,
-                ],
-            )
-            .await;
-        let finalized_before_reorg = &old_chain[4];
-        let last_finalized_hash = |updates: &Arc<Mutex<Vec<ForkChoiceUpdateMessage>>>| {
-            updates
-                .lock()
-                .expect("fork-choice recorder")
-                .last()
-                .expect("a fork-choice update")
-                .finalized_hash
-        };
-        assert_eq!(
-            last_finalized_hash(&fork_choice_updates),
-            finalized_before_reorg.block_hash
+            recovery_tip.height - MIG
         );
 
-        // A heavier one-block fork from block 6 abandons the migrated blocks 7..=9.
-        // Recovery truncates the block index to 6, which is `migration_depth` below
-        // the new tip, so migration does not move it.
-        let new_tip = h.add_child_block(&old_chain[5], 6_100, true);
-        h.inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
-            .await
-            .expect("the reorg completes");
-        assert_eq!(h.tip(), new_tip.block_hash);
-        let indexed_height = h.inner.block_index_guard.read().latest_height();
-        assert_eq!(
-            indexed_height,
-            new_tip.height - MIGRATION_DEPTH,
-            "recovery moved the index down to the fork point"
-        );
-
-        // The next tip move must keep the finalized block.
-        let next_tip = h.add_validated_chain(&new_tip, &[6_200]).await;
+        let next_tip = h.add_validated_chain(&recovery_tip, &[6_200]).await;
         assert_eq!(h.tip(), next_tip[0].block_hash);
-        assert_eq!(
-            last_finalized_hash(&fork_choice_updates),
-            finalized_before_reorg.block_hash,
-            "a fork-choice update after the recovery announces a lower finalized block"
-        );
+        assert_eq!(last_fin(), finalized_before.block_hash);
 
-        // Restart from the block index.
-        let block_index = h.inner.block_index_guard.read();
-        let restart_markers = ForkChoiceMarkers::from_index(
-            block_index,
-            &h.inner.db,
-            MIGRATION_DEPTH as usize,
-            BLOCK_TREE_DEPTH as usize,
-        )
-        .expect("fork-choice markers from the block index");
-        assert_eq!(
-            restart_markers.prune_block.block_hash, finalized_before_reorg.block_hash,
-            "the restart announces a lower finalized block"
+        let idx = h.inner.block_index_guard.read();
+        let restart = ForkChoiceMarkers::from_index(idx, &h.inner.db, MIG as usize, TREE as usize)
+            .expect("restart markers");
+        assert_eq!(restart.prune_block.block_hash, finalized_before.block_hash);
+        let floor = restore_cache_floor(
+            idx.latest_height(),
+            TREE,
+            MIG,
+            stored_finalized_height(&h.inner.db).expect("stored finalized"),
         );
-        let restored_tree_floor = restore_cache_floor(
-            block_index.latest_height(),
-            BLOCK_TREE_DEPTH,
-            MIGRATION_DEPTH,
-            stored_finalized_height(&h.inner.db).expect("stored finalized height"),
-        );
-        assert!(
-            restored_tree_floor >= finalized_before_reorg.height,
-            "restored tree floor {restored_tree_floor} lets a fork replace finalized block {}",
-            finalized_before_reorg.height,
-        );
-    }
+        assert!(floor >= finalized_before.height);
 
-    /// After a recovery onto a heavier fork that is shorter than the old chain, a
-    /// one-block reorg of the new tip must migrate the new chain. The recovery must
-    /// leave the block index `migration_depth` below the new tip, not at it.
-    #[tokio::test]
-    async fn shallow_reorg_after_recovery_onto_shorter_fork_migrates_the_new_chain() {
-        const MIGRATION_DEPTH: u64 = 1;
-        const BLOCK_TREE_DEPTH: u64 = 5;
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
-            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
-        });
-        // The block index roll back reads the storage modules; this node has none.
-        h.inner
-            .block_migration_service
-            .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![]))));
-        let _fork_choice_updates = h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> 1 -> ... -> 10 (canonical tip). The block index holds 0..=9.
-        let old_chain = h
-            .add_validated_chain(
-                &genesis,
-                &[
-                    5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800, 5_900, 6_000,
-                ],
-            )
-            .await;
-
-        // A heavier one-block fork from block 6 abandons the migrated blocks 7..=9.
+        // 2. Shallow reorg of the recovery tip migrates the new sibling chain.
+        let (mut h, _fcus, old_chain) = chain_of_10().await;
         let fork_point = &old_chain[5];
         let recovery_tip = h.add_child_block(fork_point, 6_100, true);
-        h.inner
-            .on_block_validation_finished(recovery_tip.block_hash, ValidationResult::Valid)
+        h.validate_valid(recovery_tip.block_hash)
             .await
-            .expect("the recovery completes");
-
-        // A heavier sibling of the recovery tip replaces it.
+            .expect("recovery");
         let sibling = h.add_child_block(fork_point, 6_150, true);
-        h.inner
-            .on_block_validation_finished(sibling.block_hash, ValidationResult::Valid)
+        h.validate_valid(sibling.block_hash)
             .await
-            .expect("the one-block reorg completes");
+            .expect("one-block reorg");
         assert_eq!(h.tip(), sibling.block_hash);
-
-        // The next block migrates the sibling.
         let next_tip = h.add_validated_chain(&sibling, &[6_250]).await;
         assert_eq!(h.tip(), next_tip[0].block_hash);
         let indexed = h.indexed_block_hashes();
-        assert_eq!(
-            indexed.last(),
-            Some(&sibling.block_hash),
-            "the block index ends at the sibling"
-        );
+        assert_eq!(indexed.last(), Some(&sibling.block_hash));
         assert_eq!(indexed[fork_point.height as usize], fork_point.block_hash);
-    }
 
-    /// The block index tip is at the tree tip, as after a restart (the head rolls back
-    /// to the index tip). A one-block reorg then orphans a migrated block, although the
-    /// old fork is not longer than `migration_depth`. The reorg must roll the block
-    /// index back to the fork point and migrate the new chain.
-    #[tokio::test]
-    async fn shallow_reorg_of_migrated_tip_rolls_back_the_block_index() {
-        const MIGRATION_DEPTH: u64 = 1;
-        const BLOCK_TREE_DEPTH: u64 = 5;
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
-            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
-        });
-        // The block index roll back reads the storage modules; this node has none.
-        h.inner
-            .block_migration_service
-            .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![]))));
-        let _fork_choice_updates = h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // genesis -> 1 -> ... -> 10 (canonical tip), then migrate the tip too.
-        let old_chain = h
-            .add_validated_chain(
-                &genesis,
-                &[
-                    5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800, 5_900, 6_000,
-                ],
-            )
-            .await;
+        // 3. Shallow reorg when block index tip equals tree tip (as after restart) rolls back index.
+        let (mut h, _fcus, old_chain) = chain_of_10().await;
         let old_tip = &old_chain[9];
         h.inner
             .migrate_block(&Arc::new(old_tip.clone()))
-            .expect("migrate the tip");
+            .expect("migrate tip");
         assert_eq!(
             h.inner.block_index_guard.read().latest_height(),
             old_tip.height
         );
 
-        // A heavier sibling of the tip orphans the migrated tip.
         let fork_point = &old_chain[8];
         let sibling = h.add_child_block(fork_point, 6_100, true);
-        h.inner
-            .on_block_validation_finished(sibling.block_hash, ValidationResult::Valid)
-            .await
-            .expect("the one-block reorg completes");
+        h.validate_valid(sibling.block_hash).await.expect("reorg");
         assert_eq!(h.tip(), sibling.block_hash);
         assert_eq!(
             h.indexed_block_hashes().last(),
-            Some(&fork_point.block_hash),
-            "the reorg rolled the block index back to the fork point"
+            Some(&fork_point.block_hash)
         );
-
-        // The next block migrates the sibling.
         let next_tip = h.add_validated_chain(&sibling, &[6_200]).await;
         assert_eq!(h.tip(), next_tip[0].block_hash);
-        assert_eq!(
-            h.indexed_block_hashes().last(),
-            Some(&sibling.block_hash),
-            "the block index ends at the sibling"
-        );
+        assert_eq!(h.indexed_block_hashes().last(), Some(&sibling.block_hash));
     }
 
-    /// Another service asks for a fork-choice update instead of sending one. The block
-    /// tree service sends the markers of its current tree, stores the finalized block
-    /// before the send, and answers after Reth applied the update.
     #[tokio::test]
     async fn fork_choice_update_request_sends_the_current_tree_markers() {
         let mut h = DiscardHarness::new();
-        let fork_choice_updates = h.answer_fork_choice_updates();
+        let fcus = h.answer_fork_choice_updates();
         h.index_genesis();
         let genesis = h.genesis();
         h.add_validated_chain(&genesis, &[5_100, 5_200, 5_300, 5_400, 5_500])
             .await;
-        let updates_before = fork_choice_updates.lock().expect("recorder").len();
+        let before = fcus.lock().unwrap().len();
 
         let (response, applied) = oneshot::channel();
         h.inner
@@ -4972,32 +3649,27 @@ mod tests {
                 tracing::Span::current(),
             )
             .await
-            .expect("the fork-choice update request is handled");
-        applied
-            .await
-            .expect("the requester gets an answer after Reth applied the update");
+            .expect("FCU request handled");
+        applied.await.expect("FCU ack");
 
-        let updates = fork_choice_updates.lock().expect("recorder").clone();
-        assert_eq!(updates.len(), updates_before + 1, "one update is sent");
-        let sent = updates.last().expect("the requested update");
-        let stored_finalized = h
+        let updates = fcus.lock().unwrap().clone();
+        assert_eq!(updates.len(), before + 1);
+        let stored_fin = h
             .inner
             .db
             .view_eyre(irys_database::finalized_block)
-            .expect("read the finalized block record")
-            .expect("a finalized block record");
+            .expect("read finalized")
+            .expect("finalized record");
         assert_eq!(
-            stored_finalized.block_hash, sent.finalized_hash,
-            "the finalized block is stored before the update is sent"
+            stored_fin.block_hash,
+            updates.last().unwrap().finalized_hash
         );
-        h.assert_last_fork_choice_follows_tip(&fork_choice_updates);
+        h.assert_last_fork_choice_follows_tip(&fcus);
     }
 
-    /// The node stops after Reth accepts a fork-choice update and before migration
-    /// moves the block index forward. The tip moved `tip_jump` blocks in that update.
-    /// After the restart, the finalized block that Reth accepted must stay final:
-    /// 1. no fork can replace it, because its parent is not in the restored block tree;
-    /// 2. the finalized height sent to Reth does not go down.
+    /// Stop after Reth accepts FCU and before migration: across restart, finalized block
+    /// stays non-replaceable (its parent is below the restored tree floor) and finalized
+    /// height never recedes.
     #[rstest]
     #[case::tip_jump_one(1)]
     #[case::tip_jump_two(2)]
@@ -5005,62 +3677,42 @@ mod tests {
     async fn finalized_block_stays_final_after_stop_between_fcu_and_migration(
         #[case] tip_jump: u64,
     ) {
-        use irys_domain::forkchoice_markers::{restore_cache_floor, stored_finalized_height};
-        use irys_domain::{CommitmentSnapshot, EmaSnapshot, EpochSnapshot};
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-
-        const MIGRATION_DEPTH: u64 = 1;
-        const BLOCK_TREE_DEPTH: u64 = 4;
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
-            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
-        });
-
+        const MIG: u64 = 1;
+        const TREE: u64 = 4;
+        let mut h = DiscardHarness::with_depths(MIG as u32, TREE);
         let (accepted_updates, stop_before_ack) = h.answer_fork_choice_updates_until_stopped();
         h.index_genesis();
         let genesis = h.genesis();
-
-        // genesis -> 1 -> ... -> 8 (canonical tip). The block index holds 0..=7.
         let old_chain = h
             .add_validated_chain(
                 &genesis,
                 &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
             )
             .await;
-        let indexed_height_before_stop = h.inner.block_index_guard.read().latest_height();
-        assert_eq!(indexed_height_before_stop, 7);
+        let indexed_before_stop = h.inner.block_index_guard.read().latest_height();
+        assert_eq!(indexed_before_stop, 7);
 
-        // A fork from block 7, `tip_jump + 1` blocks long. Each fork block is lighter
-        // than the old tip except the last one, so the tip moves `tip_jump` heights
-        // in one fork-choice update.
-        let fork_point = &old_chain[6];
         let fork = h
-            .add_validated_chain(fork_point, &vec![5_750; tip_jump as usize])
+            .add_validated_chain(&old_chain[6], &vec![5_750; tip_jump as usize])
             .await;
-        let new_tip = h.add_child_block(fork.last().expect("fork block"), 5_900, true);
-        stop_before_ack.store(true, std::sync::atomic::Ordering::SeqCst);
+        let new_tip = h.add_child_block(fork.last().unwrap(), 5_900, true);
+        stop_before_ack.store(true, Ordering::SeqCst);
         let err = h
-            .inner
-            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
+            .validate_valid(new_tip.block_hash)
             .await
-            .expect_err("the service returns when the fork-choice ack does not come");
-        assert!(
-            err.to_string().contains("FCU ack"),
-            "the service stops at the fork-choice ack; got: {err}"
-        );
-        assert_eq!(h.tip(), new_tip.block_hash, "the tip moved before the stop");
+            .expect_err("no ack");
+        assert!(err.to_string().contains("FCU ack"), "{err}");
+        assert_eq!(h.tip(), new_tip.block_hash);
         assert_eq!(
             h.inner.block_index_guard.read().latest_height(),
-            indexed_height_before_stop,
-            "migration did not run, so the block index did not move"
+            indexed_before_stop
         );
 
-        let accepted_finalized_hash = accepted_updates
+        let accepted_fin_hash = accepted_updates
             .lock()
-            .expect("accepted updates")
+            .unwrap()
             .last()
-            .expect("Reth accepted the last fork-choice update")
+            .unwrap()
             .finalized_hash;
         let header_from_db = |hash: BlockHash| {
             h.inner
@@ -5069,39 +3721,34 @@ mod tests {
                 .expect("DB read")
                 .expect("header in DB")
         };
-        let accepted_finalized = header_from_db(accepted_finalized_hash);
+        let accepted_fin = header_from_db(accepted_fin_hash);
 
-        // Restart: the fork-choice markers and the block tree come from the block index.
-        let restart_markers = ForkChoiceMarkers::from_index(
+        let restart = ForkChoiceMarkers::from_index(
             h.inner.block_index_guard.read(),
             &h.inner.db,
-            MIGRATION_DEPTH as usize,
-            BLOCK_TREE_DEPTH as usize,
+            MIG as usize,
+            TREE as usize,
         )
-        .expect("fork-choice markers from the block index");
-        // `BlockTree::restore_from_db` roots the restored tree at this height and adds
-        // each indexed block above it.
-        let restored_tree_floor = restore_cache_floor(
-            indexed_height_before_stop,
-            BLOCK_TREE_DEPTH,
-            MIGRATION_DEPTH,
-            stored_finalized_height(&h.inner.db).expect("stored finalized height"),
+        .expect("restart markers");
+        let floor = restore_cache_floor(
+            indexed_before_stop,
+            TREE,
+            MIG,
+            stored_finalized_height(&h.inner.db).expect("stored finalized"),
         );
         let indexed_header = |height: u64| {
-            let indexed_hash = h
+            let hash = h
                 .inner
                 .block_index_guard
                 .read()
                 .get_item(height)
-                .expect("block index item")
+                .unwrap()
                 .block_hash;
-            header_from_db(indexed_hash)
+            header_from_db(hash)
         };
-        let mut restored_tree = BlockTree::new(
-            &indexed_header(restored_tree_floor),
-            h.inner.config.consensus.clone(),
-        );
-        let add_to_restored_tree = |tree: &mut BlockTree, header: &IrysBlockHeader| {
+        let mut restored_tree =
+            BlockTree::new(&indexed_header(floor), h.inner.config.consensus.clone());
+        let add_to_restored = |tree: &mut BlockTree, header: &IrysBlockHeader| {
             let sealed = Arc::new(SealedBlock::new_unchecked(
                 Arc::new(header.clone()),
                 BlockTransactions::default(),
@@ -5113,105 +3760,37 @@ mod tests {
                 EmaSnapshot::genesis(sealed.header()),
             )
         };
-        for height in restored_tree_floor + 1..=indexed_height_before_stop {
-            add_to_restored_tree(&mut restored_tree, &indexed_header(height))
-                .expect("add indexed block to restored tree");
+        for height in floor + 1..=indexed_before_stop {
+            add_to_restored(&mut restored_tree, &indexed_header(height)).expect("restore");
         }
 
-        // A heavier sibling of the finalized block that Reth accepted.
         let mut finalized_sibling = IrysBlockHeader::new_mock_header();
-        finalized_sibling.height = accepted_finalized.height;
-        finalized_sibling.previous_block_hash = accepted_finalized.previous_block_hash;
-        finalized_sibling.cumulative_diff = irys_types::U256::from(10_000);
+        finalized_sibling.height = accepted_fin.height;
+        finalized_sibling.previous_block_hash = accepted_fin.previous_block_hash;
+        finalized_sibling.cumulative_diff = U256::from(10_000);
         finalized_sibling.test_sign();
-
-        tracing::info!(
-            tip_jump,
-            accepted_finalized_height = accepted_finalized.height,
-            restart_finalized_height = restart_markers.prune_block.height,
-            restored_tree_floor,
-            "state after restart"
-        );
-        assert!(
-            add_to_restored_tree(&mut restored_tree, &finalized_sibling).is_err(),
-            "a fork must not replace finalized block {} that Reth accepted; restored tree \
-             floor {restored_tree_floor} holds its parent",
-            accepted_finalized.height,
-        );
-        assert!(
-            restart_markers.prune_block.height >= accepted_finalized.height,
-            "finalized height went down across the restart: Reth accepted {}, restart sends {}",
-            accepted_finalized.height,
-            restart_markers.prune_block.height,
-        );
+        assert!(add_to_restored(&mut restored_tree, &finalized_sibling).is_err());
+        assert!(restart.prune_block.height >= accepted_fin.height);
     }
 
-    /// A tip jump of `block_tree_depth` heights while migration lags must pass
-    /// preflight when the widened `prune_depth` retains `fork_height` and all
-    /// unmigrated blocks above the block index tip.
-    #[tokio::test]
-    async fn tip_jump_of_block_tree_depth_succeeds_when_migration_lags() {
-        const MIGRATION_DEPTH: u64 = 2;
-        const BLOCK_TREE_DEPTH: u64 = 4;
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let consensus = c.consensus.get_mut();
-            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
-            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
-        });
-
-        let _updates = h.answer_fork_choice_updates();
-        h.index_genesis();
-        let genesis = h.genesis();
-
-        // Advance canonical tip to height 8; block index lags at height 6.
-        let chain = h
-            .add_validated_chain(
-                &genesis,
-                &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
-            )
-            .await;
-        assert_eq!(h.inner.block_index_guard.read().latest_height(), 6);
-
-        // Extend canonical tip (height 8) by `BLOCK_TREE_DEPTH` (4) blocks in
-        // one tip move: heights 9, 10, 11 tie the old tip's difficulty, then
-        // height 12 breaks the tie. `prune_depth` widens to keep 7..=12, which
-        // retains fork_height (8) and every unmigrated block (7..=10).
-        let stalled = h
-            .add_validated_chain(chain.last().expect("height 8"), &[5_800, 5_800, 5_800])
-            .await;
-        assert_eq!(h.tip(), chain.last().expect("height 8").block_hash);
-
-        let jump_tip = h.add_child_block(stalled.last().expect("height 11"), 5_900, true);
-        h.inner
-            .on_block_validation_finished(jump_tip.block_hash, ValidationResult::Valid)
-            .await
-            .expect("widened prune_depth retains fork_height and unmigrated blocks");
-
-        assert_eq!(h.tip(), jump_tip.block_hash);
-        assert_eq!(
-            h.inner.block_index_guard.read().latest_height(),
-            10,
-            "all unmigrated blocks up to new_tip - migration_depth migrated cleanly"
-        );
+    #[test]
+    fn lifecycle_timestamps_update_on_advance_and_reorg() {
+        let ts = Arc::new(BlockTreeLifecycleTimestamps::default());
+        assert_eq!((ts.last_block_at_ms(), ts.last_reorg_at_ms()), (0, 0));
+        ts.note_canonical_advance();
+        ts.note_reorg();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert!(ts.last_block_at_ms() > 0 && (now - ts.last_block_at_ms()).abs() < 5_000);
+        assert!(ts.last_reorg_at_ms() > 0);
     }
 
-    /// Regression coverage for the warn/error split in
-    /// `discard_and_broadcast`. Before the split, every discard arm logged
-    /// at `error!`, inflating alert noise on healthy nodes that hit eviction
-    /// races (SoftInternal is intentionally non-alarming — passive recovery
-    /// via the soft-internal LRU + re-gossip). Without these tests, a future
-    /// refactor that re-flattens both arms to a single level would silently
-    /// re-trigger that false-positive alert load.
-    ///
-    /// Tests bind to the level emitted by `emit_discard_log` (the helper
-    /// extracted from `discard_and_broadcast` so the split is unit-testable
-    /// without standing up the full block-tree service).
+    /// Regression coverage for the warn/error split in `emit_discard_log`.
     mod log_level_split_tests {
         use super::*;
 
-        /// SoftInternal discards MUST log at `WARN` and MUST NOT log at
-        /// `ERROR`. A regression that flattens the split to a single
-        /// `error!` will fail the second assertion.
         #[tracing_test::traced_test]
         #[test]
         fn soft_internal_discard_logs_at_warn() {
@@ -5221,22 +3800,10 @@ mod tests {
                 "execution payload cache evicted",
                 "block validation hit an internal failure (soft race); removing block from cache, fresh gossip can retry",
             );
-
-            assert!(
-                logs_contain("WARN"),
-                "SoftInternal discard must emit at WARN level"
-            );
-            assert!(
-                !logs_contain("ERROR"),
-                "SoftInternal discard must NOT emit at ERROR level — that would re-trigger the false-positive alert load that motivated the warn/error split"
-            );
+            assert!(logs_contain("WARN"));
+            assert!(!logs_contain("ERROR"));
         }
 
-        /// Invalid (consensus-rejected, peer-attributable) discards MUST log
-        /// at `ERROR` and MUST NOT log at `WARN`. A regression that flattens
-        /// the split to a single `warn!` will fail the second assertion;
-        /// downgrading genuine peer rejections to WARN would hide a real
-        /// peer-attribution signal from `error!`-rate alerts.
         #[tracing_test::traced_test]
         #[test]
         fn invalid_discard_logs_at_error() {
@@ -5246,49 +3813,8 @@ mod tests {
                 "shadow transaction invalid",
                 "block validation failed",
             );
-
-            assert!(
-                logs_contain("ERROR"),
-                "Invalid discard must emit at ERROR level"
-            );
-            assert!(
-                !logs_contain("WARN"),
-                "Invalid discard must NOT emit at WARN level — peer-attributable rejections need to fire ERROR alerts"
-            );
+            assert!(logs_contain("ERROR"));
+            assert!(!logs_contain("WARN"));
         }
-    }
-}
-
-#[cfg(test)]
-mod timestamp_tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn now_ms() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
-    }
-
-    #[test]
-    fn last_block_at_updates_on_canonical_advance() {
-        let ts = Arc::new(BlockTreeLifecycleTimestamps::default());
-        assert_eq!(ts.last_block_at_ms(), 0, "starts unset");
-        ts.note_canonical_advance();
-        let after = ts.last_block_at_ms();
-        let now = now_ms();
-        assert!(
-            after > 0 && (now - after).abs() < 5_000,
-            "should be ~now (got {after}, expected ~{now})"
-        );
-    }
-
-    #[test]
-    fn last_reorg_at_updates_on_reorg() {
-        let ts = Arc::new(BlockTreeLifecycleTimestamps::default());
-        assert_eq!(ts.last_reorg_at_ms(), 0);
-        ts.note_reorg();
-        assert!(ts.last_reorg_at_ms() > 0);
     }
 }

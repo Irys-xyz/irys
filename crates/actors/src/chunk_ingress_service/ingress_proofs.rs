@@ -1015,90 +1015,60 @@ pub(crate) fn min_signing_anchor_height(tip_height: u64, config: &Config) -> u64
 }
 
 #[cfg(test)]
-thread_local! {
-    static POST_STORE_SIGNING_FLOOR_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
+macro_rules! define_one_shot_hook {
+    ($slot:ident, $set:ident, $clear:ident, $guard:ident, $invoke_vis:vis fn $invoke:ident) => {
+        thread_local! {
+            static $slot: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+                const { std::cell::RefCell::new(None) };
+        }
 
-/// Installs a one-shot hook. The next post-store signing-floor read runs it, then clears it.
-#[cfg(test)]
-pub(crate) fn set_post_store_signing_floor_hook(hook: impl FnOnce() + 'static) {
-    POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(hook));
-    });
-}
+        pub(crate) fn $set(hook: impl FnOnce() + 'static) {
+            $slot.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(hook));
+            });
+        }
 
-/// Clears a hook that the post-store read did not run.
-#[cfg(test)]
-pub(crate) fn clear_post_store_signing_floor_hook() {
-    POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| {
-        slot.borrow_mut().take();
-    });
-}
+        pub(crate) fn $clear() {
+            $slot.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
 
-/// Drops a leftover post-store hook at the end of a test.
-#[cfg(test)]
-#[must_use = "the guard clears the post-store signing-floor hook"]
-pub(crate) struct PostStoreSigningFloorHookGuard;
+        #[must_use = "the guard clears the installed one-shot test hook"]
+        pub(crate) struct $guard;
 
-#[cfg(test)]
-impl Drop for PostStoreSigningFloorHookGuard {
-    fn drop(&mut self) {
-        clear_post_store_signing_floor_hook();
-    }
-}
+        impl Drop for $guard {
+            fn drop(&mut self) {
+                $clear();
+            }
+        }
 
-/// Runs once after a local proof store commits, before the signing-floor read.
-#[cfg(test)]
-fn invoke_post_store_signing_floor_hook() {
-    let hook = POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook {
-        hook();
-    }
+        $invoke_vis fn $invoke() {
+            let hook = $slot.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    };
 }
 
 #[cfg(test)]
-thread_local! {
-    static STORE_TIP_SAMPLE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Installs a one-shot hook. The next store-tip sample runs it, then clears it.
-#[cfg(test)]
-pub(crate) fn set_store_tip_sample_hook(hook: impl FnOnce() + 'static) {
-    STORE_TIP_SAMPLE_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(hook));
-    });
-}
-
-/// Clears a hook that the store-tip sample did not run.
-#[cfg(test)]
-pub(crate) fn clear_store_tip_sample_hook() {
-    STORE_TIP_SAMPLE_HOOK.with(|slot| {
-        slot.borrow_mut().take();
-    });
-}
-
-/// Drops a leftover store-tip sample hook at the end of a test.
-#[cfg(test)]
-#[must_use = "the guard clears the store-tip sample hook"]
-pub(crate) struct StoreTipSampleHookGuard;
+define_one_shot_hook!(
+    POST_STORE_SIGNING_FLOOR_HOOK,
+    set_post_store_signing_floor_hook,
+    clear_post_store_signing_floor_hook,
+    PostStoreSigningFloorHookGuard,
+    fn invoke_post_store_signing_floor_hook
+);
 
 #[cfg(test)]
-impl Drop for StoreTipSampleHookGuard {
-    fn drop(&mut self) {
-        clear_store_tip_sample_hook();
-    }
-}
-
-/// Runs once at the start of a store-tip sample, before that sample reads the tip.
-#[cfg(test)]
-pub(crate) fn invoke_store_tip_sample_hook() {
-    let hook = STORE_TIP_SAMPLE_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook {
-        hook();
-    }
-}
+define_one_shot_hook!(
+    STORE_TIP_SAMPLE_HOOK,
+    set_store_tip_sample_hook,
+    clear_store_tip_sample_hook,
+    StoreTipSampleHookGuard,
+    pub(crate) fn invoke_store_tip_sample_hook
+);
 
 #[cfg(test)]
 #[expect(clippy::too_many_arguments)]
@@ -1353,40 +1323,12 @@ impl<'a> ProofContext<'a> {
         generation_state: &IngressProofGenerationState,
         target: ProofTarget,
     ) -> eyre::Result<Option<IngressRoot>> {
-        if let Some(root) = generation_state.finished_ingress_root(target) {
-            return Ok(Some(root));
-        }
-        let signer = self.config.irys_signer().address();
-        self.db.view_cache_eyre(|tx| {
-            let Some(cached) = tx.get::<CachedDataRoots>(target.data_commitment)? else {
-                return Ok(None);
-            };
-            if !cached.txid_set.contains(&target.tx_id)
-                || cached.data_root != target.data_root
-                || cached.data_size != target.data_size
-            {
-                return Ok(None);
-            }
-            let mut tx_ids = cached.txid_set;
-            tx_ids.sort_unstable();
-            tx_ids.dedup();
-            for source_tx_id in tx_ids {
-                if source_tx_id == target.tx_id {
-                    continue;
-                }
-                for compact in ingress_proofs_by_tx_signer(tx, source_tx_id, signer)? {
-                    let source = &compact.proof;
-                    if source.data_root == target.data_root
-                        && source.data_size == target.data_size
-                        && source.chunk_start == target.chunk_start
-                        && source.chunk_end == target.chunk_end
-                    {
-                        return Ok(Some(source.ingress_root));
-                    }
-                }
-            }
-            Ok(None)
-        })
+        find_reusable_ingress_root(
+            generation_state,
+            self.db,
+            self.config.irys_signer().address(),
+            target,
+        )
     }
 
     /// True when this node already has a stored proof covering
@@ -1662,7 +1604,6 @@ impl<'a> ProofContext<'a> {
 
 /// Finds a finished or sibling-tx exact-range ingress root for `signer` so the
 /// caller can sign without re-reading leaves or chunk bodies.
-#[cfg(test)]
 pub(crate) fn find_reusable_ingress_root(
     generation_state: &IngressProofGenerationState,
     db: &DatabaseProvider,
@@ -2036,498 +1977,7 @@ fn cached_data_size(
 }
 
 #[cfg(test)]
-mod generation_state_tests {
-    use super::*;
-
-    #[test]
-    fn next_block_rejects_an_anchor_the_current_tip_still_accepts() {
-        assert!(!next_block_can_include_anchor(10, 7, 3));
-        assert!(next_block_can_include_anchor(10, 8, 3));
-        assert!(next_block_can_include_anchor(10, 10, 3));
-    }
-
-    #[test]
-    fn root_check_lease_keeps_an_arrival_after_the_last_pending_check() {
-        let state = IngressProofGenerationState::default();
-        let data_commitment = DataCommitment(H256::random());
-
-        let mut lease = state
-            .try_acquire_root_check(data_commitment)
-            .expect("first check takes the lease");
-        assert!(state.try_acquire_root_check(data_commitment).is_none());
-        assert!(
-            lease.take_pending_or_release(),
-            "the arrival needs a recheck"
-        );
-
-        assert!(!lease.take_pending_or_release(), "no arrival: release");
-        // An arrival after the release, before the lease is dropped, must
-        // take a new lease and run its own check.
-        let next = state
-            .try_acquire_root_check(data_commitment)
-            .expect("an arrival after the release takes a new lease");
-        drop(lease);
-        assert!(
-            state.try_acquire_root_check(data_commitment).is_none(),
-            "dropping the released lease must not free the new one"
-        );
-        drop(next);
-        assert!(state.try_acquire_root_check(data_commitment).is_some());
-    }
-
-    #[test]
-    fn generation_lease_is_atomic_and_released_on_drop() {
-        let state = IngressProofGenerationState::default();
-        let data_commitment = H256::random();
-        let tx_id = H256::random();
-
-        let lease = state
-            .try_acquire(tx_id, DataCommitment(data_commitment), 0, 8)
-            .expect("first acquisition");
-        assert!(state.is_generating(tx_id, 0, 8));
-        assert!(
-            state
-                .try_acquire(tx_id, DataCommitment(data_commitment), 4, 8)
-                .is_none()
-        );
-        let second_range = state
-            .try_acquire(tx_id, DataCommitment(data_commitment), 8, 12)
-            .expect("an adjacent range has a distinct lease");
-        let other_tx = state
-            .try_acquire(H256::random(), DataCommitment(data_commitment), 4, 8)
-            .expect("another transaction has an independent lease");
-
-        drop(lease);
-        assert!(!state.is_generating(tx_id, 0, 8));
-        assert!(
-            state
-                .try_acquire(tx_id, DataCommitment(data_commitment), 4, 8)
-                .is_some()
-        );
-        drop(second_range);
-        drop(other_tx);
-    }
-
-    #[test]
-    fn contended_upload_check_is_sent_when_the_lease_is_released() {
-        let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
-        let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
-        let data_commitment = DataCommitment(H256::random());
-        let tx_id = H256::random();
-
-        let lease = state
-            .try_acquire(tx_id, data_commitment, 0, 8)
-            .expect("first acquisition");
-        assert!(
-            state
-                .try_acquire_or_record_pending_check(tx_id, data_commitment, 4, 8)
-                .is_none()
-        );
-        drop(lease);
-
-        let (message, _) = receivers
-            .chunk_ingress
-            .try_recv()
-            .expect("lease release sends the pending check")
-            .into_parts();
-        assert!(matches!(
-            message,
-            ChunkIngressMessage::TryGenerateProofsForTxs(transactions)
-                if transactions == vec![(tx_id, data_commitment)]
-        ));
-        assert!(
-            receivers.chunk_ingress.try_recv().is_err(),
-            "one release sends one check"
-        );
-    }
-
-    #[test]
-    fn contended_upload_checks_are_deduplicated_per_range() {
-        let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
-        let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
-        let data_commitment = DataCommitment(H256::random());
-        let tx_id = H256::random();
-        let lease = state
-            .try_acquire(tx_id, data_commitment, 0, 8)
-            .expect("first acquisition");
-        for _ in 0..3 {
-            assert!(
-                state
-                    .try_acquire_or_record_pending_check(tx_id, data_commitment, 2, 6)
-                    .is_none()
-            );
-        }
-        assert_eq!(
-            state.inner.read().expect("state lock").pending_checks[&tx_id].len(),
-            1
-        );
-        drop(lease);
-        receivers
-            .chunk_ingress
-            .try_recv()
-            .expect("one pending check is sent");
-        assert!(receivers.chunk_ingress.try_recv().is_err());
-    }
-
-    #[test]
-    fn uncontended_lease_release_does_not_send_a_check() {
-        let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
-        let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
-        let data_commitment = DataCommitment(H256::random());
-        let tx_id = H256::random();
-
-        drop(
-            state
-                .try_acquire_or_record_pending_check(tx_id, data_commitment, 0, 8)
-                .expect("uncontended acquisition"),
-        );
-
-        assert!(receivers.chunk_ingress.try_recv().is_err());
-    }
-
-    #[test]
-    fn generation_retries_are_bounded_and_coalesced() {
-        let state = IngressProofGenerationState::default();
-        let tx_id = H256::random();
-
-        assert_eq!(state.reserve_retry(tx_id), Some(Duration::from_secs(1)));
-        assert_eq!(state.reserve_retry(tx_id), None, "one retry at a time");
-
-        for expected_secs in [2, 4, 8, 16, 32] {
-            state.mark_retry_dispatched(tx_id);
-            assert_eq!(
-                state.reserve_retry(tx_id),
-                Some(Duration::from_secs(expected_secs))
-            );
-        }
-        state.mark_retry_dispatched(tx_id);
-        assert_eq!(state.reserve_retry(tx_id), None, "retry cap");
-
-        state.clear_retries(tx_id);
-        assert_eq!(state.reserve_retry(tx_id), Some(Duration::from_secs(1)));
-    }
-}
-
-#[cfg(test)]
-mod unknown_anchor_tests {
-    use super::*;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::BlockTree;
-    use irys_testing_utils::IrysBlockHeaderTestExt as _;
-    use irys_types::{
-        CommitmentStatus, ConsensusConfig, DataRoot, DataTransactionHeader, IrysBlockHeader,
-        IrysSignature, NodeConfig, U256, ingress::IngressProofV2, irys::IrysSigner,
-    };
-    use reth::tasks::TaskExecutor;
-    use std::num::NonZeroUsize;
-    use std::sync::RwLock as StdRwLock;
-
-    fn signed_genesis() -> IrysBlockHeader {
-        let mut header = IrysBlockHeader::new_mock_header();
-        header.height = 0;
-        header.poa.chunk = Some(Default::default());
-        header.test_sign();
-        header
-    }
-
-    fn dummy_proof(anchor: H256) -> IngressProof {
-        IngressProof::V2(IngressProofV2 {
-            signature: IrysSignature::default(),
-            tx_id: H256::zero(),
-            data_root: irys_types::DataRoot(H256::zero()),
-            data_size: 1,
-            chunk_start: 0,
-            chunk_end: 1,
-            ingress_root: irys_types::IngressRoot(H256::zero()),
-            chain_id: 0,
-            anchor,
-        })
-    }
-
-    #[test]
-    fn unknown_anchor_is_distinct_from_a_known_valid_anchor() {
-        let genesis = signed_genesis();
-        let tree = BlockTree::new(&genesis, ConsensusConfig::testing());
-        let block_tree = BlockTreeReadGuard::new(Arc::new(StdRwLock::new(tree)));
-        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache")).unwrap();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-
-        let err = ChunkIngressServiceInner::validate_ingress_proof_anchor_static(
-            &block_tree,
-            &db,
-            &config,
-            &dummy_proof(H256::random()),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, IngressProofError::UnknownAnchor(_)),
-            "expected UnknownAnchor, got {err:?}"
-        );
-
-        ChunkIngressServiceInner::validate_ingress_proof_anchor_static(
-            &block_tree,
-            &db,
-            &config,
-            &dummy_proof(genesis.block_hash()),
-        )
-        .expect("genesis anchor is known and within expiry");
-    }
-
-    fn signed_proof(
-        signer: &IrysSigner,
-        data_root: DataRoot,
-        data_size: u64,
-        anchor: H256,
-        chain_id: u64,
-    ) -> IngressProof {
-        let mut proof = IngressProof::V2(IngressProofV2 {
-            signature: IrysSignature::default(),
-            tx_id: data_root.0,
-            data_root,
-            data_size,
-            chunk_start: 0,
-            chunk_end: 1,
-            ingress_root: irys_types::IngressRoot(H256::random()),
-            chain_id,
-            anchor,
-        });
-        signer.sign_ingress_proof(&mut proof).unwrap();
-        proof
-    }
-
-    #[test]
-    fn ingest_rejects_foreign_chain_ingress_proof_without_storage_or_gossip() {
-        use irys_database::{cache_data_root, ingress_proofs_by_tx};
-        use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
-
-        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = tmp.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let signer = IrysSigner::random_signer(&config.consensus);
-        let genesis = signed_genesis();
-        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
-        let genesis_entry = tree.blocks.get_mut(&genesis.block_hash()).unwrap();
-        let epoch_snapshot = Arc::make_mut(&mut genesis_entry.epoch_snapshot);
-        epoch_snapshot.commitment_state.stake_commitments.insert(
-            signer.address(),
-            irys_domain::StakeEntry {
-                id: H256::random(),
-                commitment_status: CommitmentStatus::Active,
-                signer: signer.address(),
-                amount: U256::from(1),
-                reward_address: signer.address(),
-            },
-        );
-        let block_tree_read_guard = BlockTreeReadGuard::new(Arc::new(StdRwLock::new(tree)));
-        let db =
-            DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("db/cache"))
-                .unwrap();
-        let geometry = config.data_tree_geometry();
-        let foreign_root = H256::repeat_byte(1);
-        let same_chain_root = H256::repeat_byte(2);
-        // The cache row and the proof share the commitment of (tree root, size).
-        // A raw tree-root hash is not that key.
-        db.update_cache_eyre(|tx| {
-            for data_root in [foreign_root, same_chain_root] {
-                let mut header = DataTransactionHeader::new(&config.consensus);
-                header.id = data_root;
-                header.data_root = DataRoot(data_root);
-                header.data_size = 1;
-                cache_data_root(tx, &header, None, &geometry)?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
-        let inner = ChunkIngressServiceInner {
-            block_tree_read_guard,
-            block_index_guard: BlockIndexReadGuard::new(irys_domain::BlockIndex::new_for_testing(
-                db.clone(),
-            )),
-            config: config.clone(),
-            exec: TaskExecutor::test(),
-            irys_db: db.clone(),
-            message_handler_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            control_plane_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            max_concurrent_tasks: 1,
-            max_control_plane_tasks: 1,
-            service_senders,
-            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(vec![]))),
-            recent_valid_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
-                NonZeroUsize::new(8).unwrap(),
-            )),
-            recent_placed_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
-                NonZeroUsize::new(8).unwrap(),
-            )),
-            pending_chunks: Arc::new(tokio::sync::RwLock::new(
-                super::super::PriorityPendingChunks::new(8, 8),
-            )),
-            pending_ingress_proofs: std::sync::Mutex::new(
-                super::super::pending_ingress_proofs::PendingIngressProofs::new(
-                    config.mempool.max_pending_ingress_proofs,
-                ),
-            ),
-            chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
-            ingress_proof_generation_state: IngressProofGenerationState::default(),
-            ingress_proof_readiness_scheduler:
-                super::super::chunks::IngressProofReadinessScheduler::closed_for_test(),
-            http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
-            ingress_address: config.irys_signer().address(),
-        };
-
-        let foreign = signed_proof(
-            &signer,
-            DataRoot(foreign_root),
-            1,
-            genesis.block_hash(),
-            config.consensus.chain_id + 1,
-        );
-        assert_eq!(
-            inner.handle_ingest_ingress_proof(foreign),
-            Err(IngressProofError::InvalidSignature)
-        );
-        let stored_foreign = db
-            .view_cache_eyre(|tx| ingress_proofs_by_tx(tx, foreign_root))
-            .unwrap();
-        assert!(stored_foreign.is_empty());
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-
-        let same_chain = signed_proof(
-            &signer,
-            DataRoot(same_chain_root),
-            1,
-            genesis.block_hash(),
-            config.consensus.chain_id,
-        );
-        inner
-            .handle_ingest_ingress_proof(same_chain.clone())
-            .expect("same-chain proof keeps the existing ingest behavior");
-        let stored_same_chain = db
-            .view_cache_eyre(|tx| ingress_proofs_by_tx(tx, same_chain_root))
-            .unwrap();
-        assert_eq!(stored_same_chain.len(), 1);
-        assert_eq!(stored_same_chain[0].1.proof, same_chain);
-        receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("same-chain proof is gossiped");
-    }
-
-    #[test]
-    fn ingest_rejects_old_rlp_signature_before_storage_or_gossip() {
-        use irys_database::{cache_data_root, ingress_proofs_by_tx};
-        use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
-
-        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = tmp.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let signer = IrysSigner::random_signer(&config.consensus);
-        let genesis = signed_genesis();
-        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
-        let genesis_entry = tree.blocks.get_mut(&genesis.block_hash()).unwrap();
-        let epoch_snapshot = Arc::make_mut(&mut genesis_entry.epoch_snapshot);
-        epoch_snapshot.commitment_state.stake_commitments.insert(
-            signer.address(),
-            irys_domain::StakeEntry {
-                id: H256::random(),
-                commitment_status: CommitmentStatus::Active,
-                signer: signer.address(),
-                amount: U256::from(1),
-                reward_address: signer.address(),
-            },
-        );
-        let block_tree_read_guard = BlockTreeReadGuard::new(Arc::new(StdRwLock::new(tree)));
-        let db =
-            DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("db/cache"))
-                .unwrap();
-        let geometry = config.data_tree_geometry();
-        let root = H256::repeat_byte(3);
-        db.update_cache_eyre(|tx| {
-            let mut header = DataTransactionHeader::new(&config.consensus);
-            header.id = root;
-            header.data_root = DataRoot(root);
-            header.data_size = 1;
-            cache_data_root(tx, &header, None, &geometry)?;
-            Ok(())
-        })
-        .unwrap();
-        let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
-        let inner = ChunkIngressServiceInner {
-            block_tree_read_guard,
-            block_index_guard: BlockIndexReadGuard::new(irys_domain::BlockIndex::new_for_testing(
-                db.clone(),
-            )),
-            config: config.clone(),
-            exec: TaskExecutor::test(),
-            irys_db: db.clone(),
-            message_handler_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            control_plane_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            max_concurrent_tasks: 1,
-            max_control_plane_tasks: 1,
-            service_senders,
-            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(vec![]))),
-            recent_valid_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
-                NonZeroUsize::new(8).unwrap(),
-            )),
-            recent_placed_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
-                NonZeroUsize::new(8).unwrap(),
-            )),
-            pending_chunks: Arc::new(tokio::sync::RwLock::new(
-                super::super::PriorityPendingChunks::new(8, 8),
-            )),
-            pending_ingress_proofs: std::sync::Mutex::new(
-                super::super::pending_ingress_proofs::PendingIngressProofs::new(
-                    config.mempool.max_pending_ingress_proofs,
-                ),
-            ),
-            chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
-            ingress_proof_generation_state: IngressProofGenerationState::default(),
-            ingress_proof_readiness_scheduler:
-                super::super::chunks::IngressProofReadinessScheduler::closed_for_test(),
-            http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
-            ingress_address: config.irys_signer().address(),
-        };
-
-        let valid = signed_proof(
-            &signer,
-            DataRoot(root),
-            1,
-            genesis.block_hash(),
-            config.consensus.chain_id,
-        );
-        inner
-            .handle_ingest_ingress_proof(valid.clone())
-            .expect("staked same-chain proof is accepted");
-        let stored = db
-            .view_cache_eyre(|tx| ingress_proofs_by_tx(tx, root))
-            .unwrap();
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].1.proof, valid);
-        receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("accepted proof is gossiped");
-
-        let mut old = valid.clone();
-        crate::test_helpers::replace_ingress_signature_with_old_rlp(&signer, &mut old);
-        assert_eq!(
-            inner.handle_ingest_ingress_proof(old),
-            Err(IngressProofError::UnstakedAddress)
-        );
-        let stored_after = db
-            .view_cache_eyre(|tx| ingress_proofs_by_tx(tx, root))
-            .unwrap();
-        assert_eq!(stored_after.len(), 1);
-        assert_eq!(stored_after[0].1.proof, valid);
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-    }
-}
-
-#[cfg(test)]
-mod ingest_tests {
+mod tests {
     use super::*;
     use irys_database::{
         DatabaseProviderTestExt as _, db_cache::CachedDataRoot, tables::CachedDataRoots,
@@ -2538,9 +1988,9 @@ mod ingest_tests {
     };
     use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
     use irys_types::{
-        BlockBody, CommitmentStatus, IrysBlockHeader, NodeConfig, SealedBlock, U256,
+        BlockBody, CommitmentStatus, IrysBlockHeader, IrysSignature, NodeConfig, SealedBlock, U256,
         gossip::v2::{GossipBroadcastDataV2, GossipDataV2},
-        ingress::generate_ingress_proof_from_root,
+        ingress::{IngressProofV2, generate_ingress_proof_from_root},
         partition::PartitionAssignment,
     };
     use lru::LruCache;
@@ -2549,989 +1999,550 @@ mod ingest_tests {
     use std::sync::RwLock as StdRwLock;
     use tokio::sync::RwLock;
 
-    fn ingest_test_context(
-        temp_dir: &std::path::Path,
-    ) -> (
-        ChunkIngressServiceInner,
-        crate::services::ServiceReceivers,
-        IrysSigner,
-        IrysBlockHeader,
-        IrysBlockHeader,
-        IrysBlockHeader,
-    ) {
-        ingest_test_context_with_submit_assignment(temp_dir, false)
+    struct IngestHarness {
+        _tmp: irys_testing_utils::tempfile::TempDir,
+        inner: ChunkIngressServiceInner,
+        receivers: crate::services::ServiceReceivers,
+        signer: IrysSigner,
+        genesis: IrysBlockHeader,
+        side_chain_block: IrysBlockHeader,
+        tip: IrysBlockHeader,
     }
 
-    fn ingest_test_context_with_submit_assignment(
-        temp_dir: &std::path::Path,
-        submit_assigned: bool,
-    ) -> (
-        ChunkIngressServiceInner,
-        crate::services::ServiceReceivers,
-        IrysSigner,
-        IrysBlockHeader,
-        IrysBlockHeader,
-        IrysBlockHeader,
-    ) {
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = temp_dir.to_path_buf();
-        {
-            let consensus = node_config.consensus.get_mut();
-            consensus.chunk_size = 32;
-            consensus.mempool.ingress_proof_anchor_expiry_depth = 4;
-        }
-        let config = Config::new_with_random_peer_id(node_config);
-        let signer = IrysSigner::random_signer(&config.consensus);
+    impl IngestHarness {
+        fn new(submit_assigned: bool) -> Self {
+            let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+                .prefix("ingress-proof-test")
+                .build();
+            let mut node_config = NodeConfig::testing();
+            node_config.base_directory = tmp.path().to_path_buf();
+            {
+                let consensus = node_config.consensus.get_mut();
+                consensus.chunk_size = 32;
+                consensus.mempool.ingress_proof_anchor_expiry_depth = 4;
+            }
+            let config = Config::new_with_random_peer_id(node_config);
+            let signer = IrysSigner::random_signer(&config.consensus);
 
-        let mut genesis = new_mock_signed_header();
-        genesis.height = 0;
-        genesis.cumulative_diff = 0_u64.into();
-        genesis.test_sign();
-        let mut tip = new_mock_signed_header();
-        tip.height = 1;
-        tip.previous_block_hash = genesis.block_hash;
-        tip.cumulative_diff = 1_u64.into();
-        tip.test_sign();
-        let mut side_chain_block = new_mock_signed_header();
-        side_chain_block.height = 1;
-        side_chain_block.previous_block_hash = genesis.block_hash;
-        side_chain_block.cumulative_diff = 1_u64.into();
-        side_chain_block.test_sign();
+            let make_hdr = |height: u64, prev: Option<H256>, diff: u64| {
+                let mut h = new_mock_signed_header();
+                h.height = height;
+                if let Some(prev) = prev {
+                    h.previous_block_hash = prev;
+                }
+                h.cumulative_diff = diff.into();
+                h.test_sign();
+                h
+            };
+            let seal = |h: &IrysBlockHeader| {
+                Arc::new(
+                    SealedBlock::new(
+                        h.clone(),
+                        BlockBody {
+                            block_hash: h.block_hash,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("seal block"),
+                )
+            };
 
-        let mut epoch_snapshot = EpochSnapshot::default();
-        epoch_snapshot.commitment_state.stake_commitments.insert(
-            signer.address(),
-            StakeEntry {
-                id: H256::random(),
-                commitment_status: CommitmentStatus::Active,
-                signer: signer.address(),
-                amount: U256::from(1),
-                reward_address: signer.address(),
-            },
-        );
-        if submit_assigned {
-            let partition_hash = H256::random();
-            epoch_snapshot.partition_assignments.data_partitions.insert(
-                partition_hash,
-                PartitionAssignment {
+            let genesis = make_hdr(0, None, 0);
+            let tip = make_hdr(1, Some(genesis.block_hash), 1);
+            let side_chain_block = make_hdr(1, Some(genesis.block_hash), 1);
+
+            let mut epoch_snapshot = EpochSnapshot::default();
+            epoch_snapshot.commitment_state.stake_commitments.insert(
+                signer.address(),
+                StakeEntry {
+                    id: H256::random(),
+                    commitment_status: CommitmentStatus::Active,
+                    signer: signer.address(),
+                    amount: U256::from(1),
+                    reward_address: signer.address(),
+                },
+            );
+            if submit_assigned {
+                let partition_hash = H256::random();
+                epoch_snapshot.partition_assignments.data_partitions.insert(
                     partition_hash,
-                    miner_address: signer.address(),
-                    ledger_id: Some(DataLedger::Submit.into()),
-                    slot_index: Some(0),
-                    packing: irys_types::partition_packing::PartitionPacking::legacy(
-                        &irys_types::ConsensusConfig::testing(),
-                    ),
-                },
-            );
-        }
-        let sealed_tip = Arc::new(
-            SealedBlock::new(
-                tip.clone(),
-                BlockBody {
-                    block_hash: tip.block_hash,
-                    ..Default::default()
-                },
-            )
-            .expect("seal test tip"),
-        );
-        let mut block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        block_tree
-            .add_common(
-                tip.block_hash,
-                &sealed_tip,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(epoch_snapshot),
-                dummy_ema_snapshot(),
-                ChainState::Onchain,
-            )
-            .expect("add test tip");
-        let sealed_side_chain_block = Arc::new(
-            SealedBlock::new(
-                side_chain_block.clone(),
-                BlockBody {
-                    block_hash: side_chain_block.block_hash,
-                    ..Default::default()
-                },
-            )
-            .expect("seal side-chain block"),
-        );
-        block_tree
-            .add_common(
-                side_chain_block.block_hash,
-                &sealed_side_chain_block,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                dummy_ema_snapshot(),
-                ChainState::Validated(BlockState::ValidBlock),
-            )
-            .expect("add side-chain block");
-        block_tree.mark_tip(&tip.block_hash).expect("mark test tip");
-
-        let irys_db =
-            DatabaseProvider::for_testing(&temp_dir.join("db"), &temp_dir.join("db/cache"))
-                .expect("open test database");
-        let (service_senders, receivers) = crate::test_helpers::build_test_service_senders();
-        let ingress_address = config.irys_signer().address();
-        let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
-        let inner = ChunkIngressServiceInner {
-            block_tree_read_guard: BlockTreeReadGuard::new(Arc::new(StdRwLock::new(block_tree))),
-            block_index_guard: BlockIndexReadGuard::new(irys_domain::BlockIndex::new_for_testing(
-                irys_db.clone(),
-            )),
-            config,
-            exec: TaskExecutor::test(),
-            irys_db,
-            message_handler_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            control_plane_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            max_concurrent_tasks: 1,
-            max_control_plane_tasks: 1,
-            service_senders,
-            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(
-                Vec::new(),
-            ))),
-            recent_valid_chunks: RwLock::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
-            recent_placed_chunks: RwLock::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
-            pending_chunks: Arc::new(RwLock::new(super::super::PriorityPendingChunks::new(8, 8))),
-            pending_ingress_proofs: std::sync::Mutex::new(
-                super::super::pending_ingress_proofs::PendingIngressProofs::new(
-                    max_pending_ingress_proofs,
-                ),
-            ),
-            chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
-            ingress_proof_generation_state: IngressProofGenerationState::default(),
-            ingress_proof_readiness_scheduler:
-                super::super::chunks::IngressProofReadinessScheduler::closed_for_test(),
-            http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
-            ingress_address,
-        };
-        (inner, receivers, signer, genesis, side_chain_block, tip)
-    }
-
-    fn signed_proof(
-        signer: &IrysSigner,
-        data_root: irys_types::DataRoot,
-        data_size: u64,
-        chunk_start: u32,
-        chunk_end: u32,
-        ingress_root: H256,
-        chain_id: u64,
-        anchor: H256,
-    ) -> IngressProof {
-        generate_ingress_proof_from_root(
-            signer,
-            data_root.0,
-            data_root,
-            data_size,
-            chunk_start,
-            chunk_end,
-            irys_types::IngressRoot(ingress_root),
-            chain_id,
-            anchor,
-        )
-        .expect("sign ingress proof")
-    }
-
-    fn cache_data_root(inner: &ChunkIngressServiceInner, proof: &IngressProof) -> DataCommitment {
-        let data_commitment = proof
-            .data_commitment(&inner.config.data_tree_geometry())
-            .expect("derive data commitment");
-        inner
-            .irys_db
-            .update_cache_eyre(|tx| {
-                tx.put::<CachedDataRoots>(
-                    data_commitment,
-                    CachedDataRoot {
-                        data_size: proof.data_size,
-                        data_root: proof.data_root,
-                        txid_set: vec![proof.tx_id],
-                        ..Default::default()
+                    PartitionAssignment {
+                        partition_hash,
+                        miner_address: signer.address(),
+                        ledger_id: Some(DataLedger::Submit.into()),
+                        slot_index: Some(0),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &irys_types::ConsensusConfig::testing(),
+                        ),
                     },
-                )?;
-                Ok(())
-            })
-            .expect("cache data root");
-        data_commitment
-    }
+                );
+            }
 
-    fn stored_proofs(
-        inner: &ChunkIngressServiceInner,
-        data_commitment: DataCommitment,
-        signer: &IrysSigner,
-    ) -> Vec<IngressProof> {
-        let tx_id = inner
-            .irys_db
-            .view_cache_eyre(|tx| {
-                Ok(tx
-                    .get::<CachedDataRoots>(data_commitment)?
-                    .expect("cached data root")
-                    .txid_set[0])
-            })
-            .expect("read cached tx id");
-        inner
-            .irys_db
-            .view_cache_eyre(|tx| {
-                irys_database::ingress_proofs_by_tx_signer(tx, tx_id, signer.address()).map(
-                    |proofs| {
-                        proofs
-                            .into_iter()
-                            .map(|proof| proof.proof.clone())
-                            .collect()
-                    },
-                )
-            })
-            .expect("read stored ingress proofs")
-    }
-
-    fn reorg_to_side_chain(inner: &ChunkIngressServiceInner, side_chain_block: &IrysBlockHeader) {
-        let mut side_tip = new_mock_signed_header();
-        side_tip.height = side_chain_block.height + 1;
-        side_tip.previous_block_hash = side_chain_block.block_hash;
-        side_tip.cumulative_diff = 2_u64.into();
-        side_tip.test_sign();
-        let sealed_side_tip = Arc::new(
-            SealedBlock::new(
-                side_tip.clone(),
-                BlockBody {
-                    block_hash: side_tip.block_hash,
-                    ..Default::default()
-                },
-            )
-            .expect("seal side-chain tip"),
-        );
-        let epoch_snapshot = inner
-            .block_tree_read_guard
-            .read()
-            .canonical_epoch_snapshot();
-        let mut block_tree = inner.block_tree_read_guard.write();
-        block_tree
-            .add_common(
-                side_tip.block_hash,
-                &sealed_side_tip,
-                Arc::new(CommitmentSnapshot::default()),
-                epoch_snapshot,
-                dummy_ema_snapshot(),
-                ChainState::Validated(BlockState::ValidBlock),
-            )
-            .expect("add side-chain tip");
-        assert!(
-            block_tree
-                .mark_tip(&side_tip.block_hash)
-                .expect("mark side-chain tip")
-        );
-    }
-
-    fn advance_canonical_tip(
-        inner: &ChunkIngressServiceInner,
-        mut tip: IrysBlockHeader,
-        block_count: u64,
-    ) -> IrysBlockHeader {
-        let epoch_snapshot = inner
-            .block_tree_read_guard
-            .read()
-            .canonical_epoch_snapshot();
-        let mut block_tree = inner.block_tree_read_guard.write();
-        for _ in 0..block_count {
-            let mut next = new_mock_signed_header();
-            next.height = tip.height + 1;
-            next.previous_block_hash = tip.block_hash;
-            next.cumulative_diff = tip.cumulative_diff + U256::from(1);
-            next.test_sign();
-            let sealed = Arc::new(
-                SealedBlock::new(
-                    next.clone(),
-                    BlockBody {
-                        block_hash: next.block_hash,
-                        ..Default::default()
-                    },
-                )
-                .expect("seal canonical extension"),
-            );
+            let mut block_tree = BlockTree::new(&genesis, config.consensus.clone());
             block_tree
                 .add_common(
-                    next.block_hash,
-                    &sealed,
+                    tip.block_hash,
+                    &seal(&tip),
                     Arc::new(CommitmentSnapshot::default()),
-                    Arc::clone(&epoch_snapshot),
+                    Arc::new(epoch_snapshot),
+                    dummy_ema_snapshot(),
+                    ChainState::Onchain,
+                )
+                .expect("add tip");
+            block_tree
+                .add_common(
+                    side_chain_block.block_hash,
+                    &seal(&side_chain_block),
+                    Arc::new(CommitmentSnapshot::default()),
+                    Arc::new(EpochSnapshot::default()),
                     dummy_ema_snapshot(),
                     ChainState::Validated(BlockState::ValidBlock),
                 )
-                .expect("add canonical extension");
-            assert!(
-                block_tree
-                    .mark_tip(&next.block_hash)
-                    .expect("mark canonical extension")
-            );
-            tip = next;
-        }
-        tip
-    }
+                .expect("add side-chain block");
+            block_tree.mark_tip(&tip.block_hash).expect("mark tip");
 
-    #[test]
-    fn proof_with_side_chain_anchor_is_parked_not_gossiped() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-side-chain-parked")
-            .build();
-        let (inner, mut receivers, signer, _genesis, side_chain_block, _tip) =
-            ingest_test_context(temp_dir.path());
-        let proof = signed_proof(
-            &signer,
-            irys_types::DataRoot(H256::random()),
-            64,
-            0,
-            2,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            side_chain_block.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &proof);
-
-        assert_eq!(inner.handle_ingest_ingress_proof(proof), Ok(false));
-        assert!(stored_proofs(&inner, data_commitment, &signer).is_empty());
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-        assert_eq!(
-            inner
-                .pending_ingress_proofs
-                .lock()
-                .expect("pending ingress proofs lock")
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn submit_assigned_signer_parks_beyond_staked_only_cap() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-submit-assigned-parked")
-            .build();
-        let (inner, _receivers, signer, _genesis, side_chain_block, _tip) =
-            ingest_test_context_with_submit_assignment(temp_dir.path(), true);
-        let staked_only_cap = inner.config.mempool.max_pending_ingress_proofs_per_signer;
-        let submit_cap = inner
-            .config
-            .mempool
-            .max_pending_ingress_proofs_per_submit_assigned_signer;
-        assert_eq!(staked_only_cap, 8);
-        assert_eq!(submit_cap, 64);
-
-        for _ in 0..=staked_only_cap {
-            let proof = signed_proof(
-                &signer,
-                irys_types::DataRoot(H256::random()),
-                32,
-                0,
-                1,
-                H256::random(),
-                inner.config.consensus.chain_id,
-                side_chain_block.block_hash,
-            );
-            cache_data_root(&inner, &proof);
-            assert_eq!(inner.handle_ingest_ingress_proof(proof), Ok(false));
-        }
-
-        let pending = inner
-            .pending_ingress_proofs
-            .lock()
-            .expect("pending ingress proofs lock");
-        assert_eq!(pending.len(), staked_only_cap + 1);
-        assert_eq!(pending.signer_count(signer.address()), staked_only_cap + 1);
-    }
-
-    #[test]
-    fn parked_proof_is_accepted_and_gossiped_after_reorg() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-side-chain-reorg")
-            .build();
-        let (inner, mut receivers, signer, _genesis, side_chain_block, _tip) =
-            ingest_test_context(temp_dir.path());
-        let proof = signed_proof(
-            &signer,
-            irys_types::DataRoot(H256::random()),
-            64,
-            0,
-            2,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            side_chain_block.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &proof);
-
-        assert_eq!(inner.handle_ingest_ingress_proof(proof.clone()), Ok(false));
-        reorg_to_side_chain(&inner, &side_chain_block);
-        inner.process_pending_ingress_proofs(side_chain_block.block_hash);
-
-        assert_eq!(stored_proofs(&inner, data_commitment, &signer), vec![proof]);
-        receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("proof is gossiped after its anchor becomes canonical");
-    }
-
-    #[test]
-    fn prevalidation_drain_leaves_a_noncanonical_anchor_parked() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-prevalidation-drain")
-            .build();
-        let (inner, mut receivers, signer, _genesis, side_chain_block, _tip) =
-            ingest_test_context(temp_dir.path());
-        let proof = signed_proof(
-            &signer,
-            irys_types::DataRoot(H256::random()),
-            64,
-            0,
-            2,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            side_chain_block.block_hash,
-        );
-        let proof_id = proof.id(&inner.config.data_tree_geometry());
-        let data_commitment = cache_data_root(&inner, &proof);
-
-        assert_eq!(inner.handle_ingest_ingress_proof(proof.clone()), Ok(false));
-        assert!(
-            inner
-                .drain_pending_ingress_proofs(
-                    PendingProofKey::Anchor(side_chain_block.block_hash),
-                    Some(proof_id),
-                )
-                .is_none(),
-            "a prevalidated but noncanonical anchor must not be drained"
-        );
-        assert_eq!(
-            inner
-                .pending_ingress_proofs
-                .lock()
-                .expect("pending ingress proofs lock")
-                .len(),
-            1
-        );
-        assert!(stored_proofs(&inner, data_commitment, &signer).is_empty());
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-
-        reorg_to_side_chain(&inner, &side_chain_block);
-        inner.process_pending_ingress_proofs(side_chain_block.block_hash);
-        assert_eq!(stored_proofs(&inner, data_commitment, &signer), vec![proof]);
-        receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("proof is accepted after the anchor becomes canonical");
-    }
-
-    #[test]
-    fn parked_side_chain_proofs_expire_and_free_the_signer_slots() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-side-chain-expiry")
-            .build();
-        let (inner, _receivers, signer, _genesis, side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let signer_cap = inner.config.mempool.max_pending_ingress_proofs_per_signer;
-
-        for _ in 0..signer_cap {
-            let proof = signed_proof(
-                &signer,
-                irys_types::DataRoot(H256::random()),
-                32,
-                0,
-                1,
-                H256::random(),
-                inner.config.consensus.chain_id,
-                side_chain_block.block_hash,
-            );
-            cache_data_root(&inner, &proof);
-            assert_eq!(inner.handle_ingest_ingress_proof(proof), Ok(false));
-        }
-        {
-            let pending = inner
-                .pending_ingress_proofs
-                .lock()
-                .expect("pending ingress proofs lock");
-            assert_eq!(pending.len(), signer_cap);
-            assert_eq!(pending.signer_count(signer.address()), signer_cap);
-        }
-
-        let expiry_depth = u64::from(
-            inner
-                .config
-                .consensus
-                .mempool
-                .ingress_proof_anchor_expiry_depth,
-        );
-        let new_tip = advance_canonical_tip(&inner, tip, expiry_depth + 1);
-        inner.process_pending_ingress_proofs(new_tip.block_hash);
-
-        {
-            let pending = inner
-                .pending_ingress_proofs
-                .lock()
-                .expect("pending ingress proofs lock");
-            assert_eq!(pending.len(), 0);
-            assert_eq!(pending.signer_count(signer.address()), 0);
-        }
-
-        let new_proof = signed_proof(
-            &signer,
-            irys_types::DataRoot(H256::random()),
-            32,
-            0,
-            1,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            H256::random(),
-        );
-        cache_data_root(&inner, &new_proof);
-        assert_eq!(inner.handle_ingest_ingress_proof(new_proof), Ok(false));
-        let pending = inner
-            .pending_ingress_proofs
-            .lock()
-            .expect("pending ingress proofs lock");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending.signer_count(signer.address()), 1);
-    }
-
-    #[test]
-    fn canonical_transition_between_lookup_and_park_is_processed() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-canonical-park-race")
-            .build();
-        let (inner, mut receivers, signer, _genesis, side_chain_block, _tip) =
-            ingest_test_context(temp_dir.path());
-        let proof = signed_proof(
-            &signer,
-            irys_types::DataRoot(H256::random()),
-            32,
-            0,
-            1,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            side_chain_block.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &proof);
-
-        assert_eq!(
-            inner.handle_ingest_ingress_proof_with_before_park(proof.clone(), None, || {
-                reorg_to_side_chain(&inner, &side_chain_block);
-            }),
-            Ok(true)
-        );
-
-        assert_eq!(stored_proofs(&inner, data_commitment, &signer), vec![proof]);
-        assert_eq!(
-            inner
-                .pending_ingress_proofs
-                .lock()
-                .expect("pending ingress proofs lock")
-                .len(),
-            0
-        );
-        receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("proof is gossiped without a later manual drain");
-    }
-
-    #[test]
-    fn reanchor_after_reorg_replaces_on_a_peer_that_reorgs_later() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-later-reorg")
-            .build();
-        let (inner, mut receivers, signer, _genesis, side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let data_root = irys_types::DataRoot(H256::random());
-        let old_proof = signed_proof(
-            &signer,
-            data_root,
-            64,
-            0,
-            2,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            tip.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &old_proof);
-        assert_eq!(
-            inner.handle_ingest_ingress_proof(old_proof.clone()),
-            Ok(true)
-        );
-        receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("initial canonical proof is gossiped");
-
-        let reanchored = signed_proof(
-            &signer,
-            data_root,
-            64,
-            0,
-            2,
-            old_proof.ingress_root.0,
-            inner.config.consensus.chain_id,
-            side_chain_block.block_hash,
-        );
-        assert_eq!(
-            inner.handle_ingest_ingress_proof(reanchored.clone()),
-            Ok(false)
-        );
-        assert_eq!(
-            stored_proofs(&inner, data_commitment, &signer),
-            vec![old_proof]
-        );
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-
-        reorg_to_side_chain(&inner, &side_chain_block);
-        inner.process_pending_ingress_proofs(side_chain_block.block_hash);
-
-        assert_eq!(
-            stored_proofs(&inner, data_commitment, &signer),
-            vec![reanchored.clone()]
-        );
-        let (broadcast, _) = receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("reanchored proof is gossiped after the peer reorgs")
-            .into_parts();
-        assert!(matches!(
-            broadcast.data,
-            GossipBroadcastDataV2::Data(GossipDataV2::IngressProof(gossiped)) if gossiped == reanchored
-        ));
-    }
-
-    #[test]
-    fn ingest_rejects_a_range_past_chunk_count() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-range")
-            .build();
-        let (inner, mut receivers, signer, _genesis, _side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let proof = signed_proof(
-            &signer,
-            irys_types::DataRoot(H256::random()),
-            64,
-            0,
-            3,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            tip.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &proof);
-
-        assert_eq!(
-            inner.handle_ingest_ingress_proof(proof),
-            Err(IngressProofError::InvalidSignature)
-        );
-        assert!(stored_proofs(&inner, data_commitment, &signer).is_empty());
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-    }
-
-    #[test]
-    fn ingest_drops_an_early_reanchor_and_does_not_gossip() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-reanchor")
-            .build();
-        let (inner, mut receivers, signer, genesis, _side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let data_root = irys_types::DataRoot(H256::random());
-        let first = signed_proof(
-            &signer,
-            data_root,
-            64,
-            0,
-            2,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            genesis.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &first);
-        inner
-            .handle_ingest_ingress_proof(first.clone())
-            .expect("store first proof");
-        receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("first proof is gossiped");
-
-        let reanchored = signed_proof(
-            &signer,
-            data_root,
-            64,
-            0,
-            2,
-            first.ingress_root.0,
-            inner.config.consensus.chain_id,
-            tip.block_hash,
-        );
-        inner
-            .handle_ingest_ingress_proof(reanchored)
-            .expect("early reanchor is a benign drop");
-
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-        assert_eq!(stored_proofs(&inner, data_commitment, &signer), vec![first]);
-    }
-
-    #[test]
-    fn canonical_proof_is_stored_while_side_chain_proof_waits() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-canonical-reanchor")
-            .build();
-        let (inner, mut receivers, signer, _genesis, side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let data_root = irys_types::DataRoot(H256::random());
-        let side_chain_proof = signed_proof(
-            &signer,
-            data_root,
-            64,
-            0,
-            2,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            side_chain_block.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &side_chain_proof);
-        assert_eq!(
-            inner.handle_ingest_ingress_proof(side_chain_proof),
-            Ok(false)
-        );
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-
-        let canonical_proof = signed_proof(
-            &signer,
-            data_root,
-            64,
-            0,
-            2,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            tip.block_hash,
-        );
-        inner
-            .handle_ingest_ingress_proof(canonical_proof.clone())
-            .expect("the canonical proof is stored while the side-chain proof waits");
-
-        let (broadcast, _) = receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("the replacing canonical proof is gossiped")
-            .into_parts();
-        match broadcast.data {
-            GossipBroadcastDataV2::Data(GossipDataV2::IngressProof(gossiped)) => {
-                assert_eq!(gossiped, canonical_proof)
-            }
-            other => panic!("expected ingress proof broadcast, got {other:?}"),
-        }
-        assert_eq!(
-            stored_proofs(&inner, data_commitment, &signer),
-            vec![canonical_proof]
-        );
-    }
-
-    #[test]
-    fn ingest_gossips_a_wider_range() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-wider")
-            .build();
-        let (inner, mut receivers, signer, genesis, _side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let data_root = irys_types::DataRoot(H256::random());
-        let narrow = signed_proof(
-            &signer,
-            data_root,
-            64,
-            0,
-            1,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            genesis.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &narrow);
-        inner
-            .handle_ingest_ingress_proof(narrow)
-            .expect("store narrow proof");
-        receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("narrow proof is gossiped");
-
-        let wider = signed_proof(
-            &signer,
-            data_root,
-            64,
-            0,
-            2,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            tip.block_hash,
-        );
-        inner
-            .handle_ingest_ingress_proof(wider.clone())
-            .expect("wider proof replaces narrow proof");
-
-        let (broadcast, _) = receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("wider proof is gossiped")
-            .into_parts();
-        match broadcast.data {
-            GossipBroadcastDataV2::Data(GossipDataV2::IngressProof(gossiped)) => {
-                assert_eq!(gossiped, wider)
-            }
-            other => panic!("expected ingress proof broadcast, got {other:?}"),
-        }
-        assert_eq!(stored_proofs(&inner, data_commitment, &signer), vec![wider]);
-    }
-
-    #[test]
-    fn ingest_rejects_a_foreign_chain_id() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-chain-id")
-            .build();
-        let (inner, mut receivers, signer, _genesis, _side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let mut proof = signed_proof(
-            &signer,
-            irys_types::DataRoot(H256::random()),
-            32,
-            0,
-            1,
-            H256::random(),
-            inner.config.consensus.chain_id + 1,
-            tip.block_hash,
-        );
-        proof.signature = Default::default();
-        // The root is not known here yet: the chain check must come before the
-        // cache read (which would report a local database error) and before
-        // signer recovery.
-        assert_eq!(
-            inner.handle_ingest_ingress_proof(proof.clone()),
-            Err(IngressProofError::InvalidSignature)
-        );
-        let data_commitment = cache_data_root(&inner, &proof);
-
-        assert_eq!(
-            inner.handle_ingest_ingress_proof(proof),
-            Err(IngressProofError::InvalidSignature)
-        );
-        assert!(stored_proofs(&inner, data_commitment, &signer).is_empty());
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-    }
-
-    #[test]
-    fn ingest_rejected_over_limit_is_benign_and_not_gossiped() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-over-limit")
-            .build();
-        let (inner, mut receivers, signer, _genesis, _side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let maximum_proofs = irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
-        let data_root = irys_types::DataRoot(H256::random());
-        let data_size = u64::from(maximum_proofs + 1) * inner.config.consensus.chunk_size;
-        let first = signed_proof(
-            &signer,
-            data_root,
-            data_size,
-            0,
-            1,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            tip.block_hash,
-        );
-        let data_commitment = cache_data_root(&inner, &first);
-
-        for chunk_start in 0..maximum_proofs {
-            let proof = if chunk_start == 0 {
-                first.clone()
-            } else {
-                signed_proof(
-                    &signer,
-                    data_root,
-                    data_size,
-                    u32::from(chunk_start),
-                    u32::from(chunk_start) + 1,
-                    H256::random(),
-                    inner.config.consensus.chain_id,
-                    tip.block_hash,
-                )
+            let irys_db =
+                DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("db/cache"))
+                    .expect("open test db");
+            let (service_senders, receivers) = crate::test_helpers::build_test_service_senders();
+            let ingress_address = config.irys_signer().address();
+            let max_pending = config.mempool.max_pending_ingress_proofs;
+            let inner = ChunkIngressServiceInner {
+                block_tree_read_guard: BlockTreeReadGuard::new(Arc::new(StdRwLock::new(
+                    block_tree,
+                ))),
+                block_index_guard: BlockIndexReadGuard::new(
+                    irys_domain::BlockIndex::new_for_testing(irys_db.clone()),
+                ),
+                config,
+                exec: TaskExecutor::test(),
+                irys_db,
+                message_handler_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+                control_plane_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+                max_concurrent_tasks: 1,
+                max_control_plane_tasks: 1,
+                service_senders,
+                storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(
+                    Vec::new(),
+                ))),
+                recent_valid_chunks: RwLock::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
+                recent_placed_chunks: RwLock::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
+                pending_chunks: Arc::new(RwLock::new(super::super::PriorityPendingChunks::new(
+                    8, 8,
+                ))),
+                pending_ingress_proofs: std::sync::Mutex::new(
+                    super::super::pending_ingress_proofs::PendingIngressProofs::new(max_pending),
+                ),
+                chunk_data_writer:
+                    super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
+                ingress_proof_generation_state: IngressProofGenerationState::default(),
+                ingress_proof_readiness_scheduler:
+                    super::super::chunks::IngressProofReadinessScheduler::closed_for_test(),
+                http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
+                ingress_address,
             };
-            inner
-                .handle_ingest_ingress_proof(proof)
-                .expect("store proof up to the signer limit");
-            receivers
+            Self {
+                _tmp: tmp,
+                inner,
+                receivers,
+                signer,
+                genesis,
+                side_chain_block,
+                tip,
+            }
+        }
+
+        fn proof_with(
+            &self,
+            data_root: DataRoot,
+            data_size: u64,
+            (chunk_start, chunk_end): (u32, u32),
+            ingress_root: H256,
+            chain_id: u64,
+            anchor: H256,
+        ) -> IngressProof {
+            generate_ingress_proof_from_root(
+                &self.signer,
+                data_root.0,
+                data_root,
+                data_size,
+                chunk_start,
+                chunk_end,
+                IngressRoot(ingress_root),
+                chain_id,
+                anchor,
+            )
+            .expect("sign ingress proof")
+        }
+
+        fn proof(
+            &self,
+            root: DataRoot,
+            size: u64,
+            range: (u32, u32),
+            anchor: H256,
+        ) -> IngressProof {
+            self.proof_with(
+                root,
+                size,
+                range,
+                H256::random(),
+                self.inner.config.consensus.chain_id,
+                anchor,
+            )
+        }
+
+        fn random_proof(&self, size: u64, range: (u32, u32), anchor: H256) -> IngressProof {
+            self.proof(DataRoot(H256::random()), size, range, anchor)
+        }
+
+        fn ingest(&self, p: IngressProof) -> Result<bool, IngressProofError> {
+            self.inner.handle_ingest_ingress_proof(p)
+        }
+
+        fn pending_counts(&self) -> (usize, usize) {
+            let p = self.inner.pending_ingress_proofs.lock().expect("lock");
+            (p.len(), p.signer_count(self.signer.address()))
+        }
+
+        fn cache_root(&self, proof: &IngressProof) -> DataCommitment {
+            let commitment = proof
+                .data_commitment(&self.inner.config.data_tree_geometry())
+                .expect("derive data commitment");
+            self.inner
+                .irys_db
+                .update_cache_eyre(|tx| {
+                    tx.put::<CachedDataRoots>(
+                        commitment,
+                        CachedDataRoot {
+                            data_size: proof.data_size,
+                            data_root: proof.data_root,
+                            txid_set: vec![proof.tx_id],
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(())
+                })
+                .expect("cache data root");
+            commitment
+        }
+
+        fn stored_proofs(&self, commitment: DataCommitment) -> Vec<IngressProof> {
+            let tx_id = self
+                .inner
+                .irys_db
+                .view_cache_eyre(|tx| {
+                    Ok(tx
+                        .get::<CachedDataRoots>(commitment)?
+                        .expect("cached data root")
+                        .txid_set[0])
+                })
+                .expect("read cached tx id");
+            self.inner
+                .irys_db
+                .view_cache_eyre(|tx| {
+                    ingress_proofs_by_tx_signer(tx, tx_id, self.signer.address())
+                        .map(|proofs| proofs.into_iter().map(|p| p.proof.clone()).collect())
+                })
+                .expect("read stored proofs")
+        }
+
+        fn expect_gossip_proof(&mut self) -> IngressProof {
+            let (broadcast, _) = self
+                .receivers
                 .gossip_broadcast
                 .try_recv()
-                .expect("each stored proof is gossiped");
+                .expect("expected gossip broadcast")
+                .into_parts();
+            match broadcast.data {
+                GossipBroadcastDataV2::Data(GossipDataV2::IngressProof(proof)) => proof,
+                other => panic!("expected ingress proof broadcast, got {other:?}"),
+            }
         }
 
-        let over_limit = signed_proof(
-            &signer,
-            data_root,
-            data_size,
-            u32::from(maximum_proofs),
-            u32::from(maximum_proofs) + 1,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            tip.block_hash,
-        );
-        assert_eq!(inner.handle_ingest_ingress_proof(over_limit), Ok(false));
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-        assert_eq!(
-            stored_proofs(&inner, data_commitment, &signer).len(),
-            usize::from(maximum_proofs)
-        );
+        fn assert_no_gossip(&mut self) {
+            assert!(self.receivers.gossip_broadcast.try_recv().is_err());
+        }
+
+        fn extend_and_mark_tip(
+            &self,
+            mut base: IrysBlockHeader,
+            count: u64,
+            cum_diff_step: u64,
+        ) -> IrysBlockHeader {
+            let snap = self
+                .inner
+                .block_tree_read_guard
+                .read()
+                .canonical_epoch_snapshot();
+            let mut tree = self.inner.block_tree_read_guard.write();
+            for _ in 0..count {
+                let mut next = new_mock_signed_header();
+                next.height = base.height + 1;
+                next.previous_block_hash = base.block_hash;
+                next.cumulative_diff = base.cumulative_diff + U256::from(cum_diff_step);
+                next.test_sign();
+                let sealed = Arc::new(
+                    SealedBlock::new(
+                        next.clone(),
+                        BlockBody {
+                            block_hash: next.block_hash,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("seal extension"),
+                );
+                tree.add_common(
+                    next.block_hash,
+                    &sealed,
+                    Arc::new(CommitmentSnapshot::default()),
+                    Arc::clone(&snap),
+                    dummy_ema_snapshot(),
+                    ChainState::Validated(BlockState::ValidBlock),
+                )
+                .expect("add extension");
+                assert!(tree.mark_tip(&next.block_hash).expect("mark tip"));
+                base = next;
+            }
+            base
+        }
+
+        fn reorg_to_side_chain(&self) {
+            self.extend_and_mark_tip(self.side_chain_block.clone(), 1, 1);
+        }
     }
 
     #[test]
-    fn ingest_validates_the_signature_before_parking_for_a_cached_data_root() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-cache-row")
-            .build();
-        let (inner, mut receivers, signer, _genesis, _side_chain_block, tip) =
-            ingest_test_context(temp_dir.path());
-        let mut proof = signed_proof(
-            &signer,
-            irys_types::DataRoot(H256::random()),
-            32,
-            0,
-            1,
-            H256::random(),
-            inner.config.consensus.chain_id,
-            tip.block_hash,
-        );
-        proof.signature = Default::default();
+    fn anchor_window_and_signing_floor_invariants() {
+        // 1. Next-block anchor inclusion rejects an anchor the current tip still accepts.
+        assert!(!next_block_can_include_anchor(10, 7, 3));
+        assert!(next_block_can_include_anchor(10, 8, 3));
+        assert!(next_block_can_include_anchor(10, 10, 3));
 
+        // 2. Migrated-anchor selection uses live tip + migration depth as signing floor.
+        let mut nc = NodeConfig::testing();
+        let c = nc.consensus.get_mut();
+        c.block_migration_depth = 2;
+        c.mempool.ingress_proof_anchor_expiry_depth = 5;
+        let cfg = Config::new_with_random_peer_id(nc);
+        let anchor = H256::repeat_byte(9);
+        assert!(matches!(
+            select_migrated_anchor(10, 6, anchor, &cfg).unwrap_err(),
+            IngressProofGenerationError::MigratedAnchorTooOld {
+                anchor_height: 6,
+                min_anchor_height: 7,
+            }
+        ));
+        assert_eq!(select_migrated_anchor(10, 7, anchor, &cfg).unwrap(), anchor);
+
+        // 3. Unknown anchor is distinct from a known valid anchor.
+        let h = IngestHarness::new(false);
+        let dummy = |anchor| {
+            IngressProof::V2(IngressProofV2 {
+                signature: IrysSignature::default(),
+                tx_id: H256::zero(),
+                data_root: DataRoot(H256::zero()),
+                data_size: 1,
+                chunk_start: 0,
+                chunk_end: 1,
+                ingress_root: IngressRoot(H256::zero()),
+                chain_id: 0,
+                anchor,
+            })
+        };
+        let err = ChunkIngressServiceInner::validate_ingress_proof_anchor_static(
+            &h.inner.block_tree_read_guard,
+            &h.inner.irys_db,
+            &h.inner.config,
+            &dummy(H256::random()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IngressProofError::UnknownAnchor(_)),
+            "{err:?}"
+        );
+        ChunkIngressServiceInner::validate_ingress_proof_anchor_static(
+            &h.inner.block_tree_read_guard,
+            &h.inner.irys_db,
+            &h.inner.config,
+            &dummy(h.genesis.block_hash()),
+        )
+        .expect("genesis anchor is known and within expiry");
+    }
+
+    #[test]
+    fn generation_state_leases_and_retries() {
+        let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
+        let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
+        let (comm, tx_id) = (DataCommitment(H256::random()), H256::random());
+
+        // 1. Root-check lease coalesces arrivals and keeps an arrival after release before drop.
+        let mut root_lease = state.try_acquire_root_check(comm).expect("first");
+        assert!(state.try_acquire_root_check(comm).is_none());
+        assert!(root_lease.take_pending_or_release());
+        assert!(!root_lease.take_pending_or_release());
+        let next_root = state.try_acquire_root_check(comm).expect("new lease");
+        drop(root_lease);
+        assert!(state.try_acquire_root_check(comm).is_none());
+        drop(next_root);
+        assert!(state.try_acquire_root_check(comm).is_some());
+
+        // 2. Generation lease atomicity: overlap rejected, adjacent & other tx allowed, drop frees.
+        let lease = state.try_acquire(tx_id, comm, 0, 8).expect("first");
+        assert!(state.is_generating(tx_id, 0, 8));
+        assert!(state.try_acquire(tx_id, comm, 4, 8).is_none());
+        let adj = state.try_acquire(tx_id, comm, 8, 12).expect("adjacent");
+        let other = state
+            .try_acquire(H256::random(), comm, 4, 8)
+            .expect("other tx");
+        drop(lease);
+        assert!(!state.is_generating(tx_id, 0, 8));
+        assert!(state.try_acquire(tx_id, comm, 4, 8).is_some());
+        drop((adj, other));
+
+        // 3. Contended upload checks deduplicate per range and send once on release; uncontended sends none.
+        let lease = state.try_acquire(tx_id, comm, 0, 8).expect("first");
+        for _ in 0..3 {
+            assert!(
+                state
+                    .try_acquire_or_record_pending_check(tx_id, comm, 2, 6)
+                    .is_none()
+            );
+        }
+        assert_eq!(state.read().pending_checks[&tx_id].len(), 1);
+        drop(lease);
+        let (msg, _) = receivers
+            .chunk_ingress
+            .try_recv()
+            .expect("pending check")
+            .into_parts();
+        assert!(
+            matches!(msg, ChunkIngressMessage::TryGenerateProofsForTxs(txs) if txs == vec![(tx_id, comm)])
+        );
+        assert!(receivers.chunk_ingress.try_recv().is_err());
+
+        drop(
+            state
+                .try_acquire_or_record_pending_check(tx_id, comm, 0, 8)
+                .expect("uncontended"),
+        );
+        assert!(receivers.chunk_ingress.try_recv().is_err());
+
+        // 4. Retries are bounded (1..=32s), coalesced while in-flight, and reset on clear.
+        assert_eq!(state.reserve_retry(tx_id), Some(Duration::from_secs(1)));
+        assert_eq!(state.reserve_retry(tx_id), None);
+        for secs in [2, 4, 8, 16, 32] {
+            state.mark_retry_dispatched(tx_id);
+            assert_eq!(state.reserve_retry(tx_id), Some(Duration::from_secs(secs)));
+        }
+        state.mark_retry_dispatched(tx_id);
+        assert_eq!(state.reserve_retry(tx_id), None);
+        state.clear_retries(tx_id);
+        assert_eq!(state.reserve_retry(tx_id), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn ingest_validation_rejections_and_tagged_digest() {
+        let mut h = IngestHarness::new(false);
+        let chain_id = h.inner.config.consensus.chain_id;
+
+        // 1. Foreign chain_id rejected before cache read & signer recovery, and after caching.
+        let mut foreign_bad = h.proof_with(
+            DataRoot(H256::repeat_byte(1)),
+            32,
+            (0, 1),
+            H256::random(),
+            chain_id + 1,
+            h.tip.block_hash,
+        );
+        foreign_bad.signature = Default::default();
         assert_eq!(
-            inner.handle_ingest_ingress_proof(proof),
+            h.ingest(foreign_bad.clone()),
             Err(IngressProofError::InvalidSignature)
         );
-        assert!(receivers.gossip_broadcast.try_recv().is_err());
-    }
+        let foreign_comm = h.cache_root(&foreign_bad);
+        assert_eq!(
+            h.ingest(foreign_bad),
+            Err(IngressProofError::InvalidSignature)
+        );
+        let foreign_ok_sig = h.proof_with(
+            DataRoot(H256::repeat_byte(1)),
+            32,
+            (0, 1),
+            H256::random(),
+            chain_id + 1,
+            h.genesis.block_hash,
+        );
+        assert_eq!(
+            h.ingest(foreign_ok_sig),
+            Err(IngressProofError::InvalidSignature)
+        );
+        assert!(h.stored_proofs(foreign_comm).is_empty());
+        h.assert_no_gossip();
 
-    #[test]
-    fn missing_cache_row_during_generation_is_retryable_generation_failed() {
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
-            .prefix("ingress-proof-missing-cdr")
-            .build();
-        let (inner, _receivers, signer, _genesis, _side_chain_block, _tip) =
-            ingest_test_context(temp_dir.path());
-        let mut node_config = inner.config.node_config.clone();
-        node_config.mining_key = signer.signer;
-        let staked_config = Config::new_with_random_peer_id(node_config);
-        let tx_id = H256::random();
-        let commitment = DataCommitment(H256::random());
-        let lease = inner
+        // 2. Valid same-chain tagged-digest proof is accepted, stored, and gossiped;
+        //    old-RLP signature (#1949) is rejected as UnstakedAddress without overwriting/gossip.
+        let valid = h.proof(
+            DataRoot(H256::repeat_byte(2)),
+            32,
+            (0, 1),
+            h.genesis.block_hash,
+        );
+        let valid_comm = h.cache_root(&valid);
+        assert_eq!(h.ingest(valid.clone()), Ok(true));
+        assert_eq!(h.stored_proofs(valid_comm), vec![valid.clone()]);
+        assert_eq!(h.expect_gossip_proof(), valid);
+
+        let mut old_rlp = valid.clone();
+        crate::test_helpers::replace_ingress_signature_with_old_rlp(&h.signer, &mut old_rlp);
+        assert_eq!(h.ingest(old_rlp), Err(IngressProofError::UnstakedAddress));
+        assert_eq!(h.stored_proofs(valid_comm), vec![valid]);
+        h.assert_no_gossip();
+
+        // 3. Range past chunk count (64B = 2 chunks, range [0, 3)) -> InvalidSignature.
+        let past_range = h.random_proof(64, (0, 3), h.tip.block_hash);
+        let range_comm = h.cache_root(&past_range);
+        assert_eq!(
+            h.ingest(past_range),
+            Err(IngressProofError::InvalidSignature)
+        );
+        assert!(h.stored_proofs(range_comm).is_empty());
+        h.assert_no_gossip();
+
+        // 4. Invalid signature is rejected before parking for an uncached data_root.
+        let mut uncached_bad = h.random_proof(32, (0, 1), h.tip.block_hash);
+        uncached_bad.signature = Default::default();
+        assert_eq!(
+            h.ingest(uncached_bad),
+            Err(IngressProofError::InvalidSignature)
+        );
+        assert_eq!(h.pending_counts().0, 0);
+        h.assert_no_gossip();
+
+        // 5. Missing CachedDataRoots row during local generation is retryable (non-benign).
+        let mut nc = h.inner.config.node_config.clone();
+        nc.mining_key = h.signer.signer;
+        let staked_cfg = Config::new_with_random_peer_id(nc);
+        let (tx_id, missing_comm) = (H256::random(), DataCommitment(H256::random()));
+        let lease = h
+            .inner
             .ingress_proof_generation_state
-            .try_acquire(tx_id, commitment, 0, 1)
-            .expect("acquire generation lease");
+            .try_acquire(tx_id, missing_comm, 0, 1)
+            .unwrap();
         let err = generate_and_store_ingress_proof_from_chunk_roots(
             ProofContext {
-                block_tree: &inner.block_tree_read_guard,
-                block_index: &inner.block_index_guard,
-                db: &inner.irys_db,
-                config: &staked_config,
+                block_tree: &h.inner.block_tree_read_guard,
+                block_index: &h.inner.block_index_guard,
+                db: &h.inner.irys_db,
+                config: &staked_cfg,
             },
             tx_id,
-            commitment,
+            missing_comm,
             0,
             1,
             None,
             vec![H256::random()],
-            &inner.service_senders.gossip_broadcast,
+            &h.inner.service_senders.gossip_broadcast,
             lease,
             || {},
             || Ok((0, ())),
@@ -3540,37 +2551,197 @@ mod ingest_tests {
         .expect_err("missing cache row must fail");
         assert!(
             matches!(err, IngressProofGenerationError::GenerationFailed(_)) && !err.is_benign(),
-            "expected retryable GenerationFailed, got {err:?}"
+            "{err:?}"
         );
     }
-}
-
-#[cfg(test)]
-mod migrated_anchor_tests {
-    use super::*;
-    use irys_types::NodeConfig;
 
     #[test]
-    fn select_migrated_anchor_uses_the_live_tip_as_the_signing_floor() {
-        let mut node_config = NodeConfig::testing();
-        {
-            let consensus = node_config.consensus.get_mut();
-            consensus.block_migration_depth = 2;
-            consensus.mempool.ingress_proof_anchor_expiry_depth = 5;
-        }
-        let config = Config::new_with_random_peer_id(node_config);
-        let anchor = H256::repeat_byte(9);
-        let too_old = select_migrated_anchor(10, 6, anchor, &config).unwrap_err();
-        assert!(matches!(
-            too_old,
-            IngressProofGenerationError::MigratedAnchorTooOld {
-                anchor_height: 6,
-                min_anchor_height: 7,
-            }
-        ));
-        assert_eq!(
-            select_migrated_anchor(10, 7, anchor, &config).unwrap(),
-            anchor
+    fn ingest_replacement_early_reanchor_wider_range_and_limit() {
+        let mut h = IngestHarness::new(false);
+        let chain_id = h.inner.config.consensus.chain_id;
+
+        // 1. Early reanchor is a benign drop (Ok(true)) and does not gossip or overwrite.
+        let r1 = DataRoot(H256::random());
+        let first = h.proof(r1, 64, (0, 2), h.genesis.block_hash);
+        let c1 = h.cache_root(&first);
+        assert_eq!(h.ingest(first.clone()), Ok(true));
+        assert_eq!(h.expect_gossip_proof(), first);
+        let early = h.proof_with(
+            r1,
+            64,
+            (0, 2),
+            first.ingress_root.0,
+            chain_id,
+            h.tip.block_hash,
         );
+        assert_eq!(h.ingest(early), Ok(true));
+        h.assert_no_gossip();
+        assert_eq!(h.stored_proofs(c1), vec![first]);
+
+        // 2. Wider range replaces narrow range and gossips the wider proof.
+        let r2 = DataRoot(H256::random());
+        let narrow = h.proof(r2, 64, (0, 1), h.genesis.block_hash);
+        let c2 = h.cache_root(&narrow);
+        assert_eq!(h.ingest(narrow), Ok(true));
+        h.expect_gossip_proof();
+        let wider = h.proof(r2, 64, (0, 2), h.tip.block_hash);
+        assert_eq!(h.ingest(wider.clone()), Ok(true));
+        assert_eq!(h.expect_gossip_proof(), wider);
+        assert_eq!(h.stored_proofs(c2), vec![wider]);
+
+        // 3. Over-limit per signer is benign (Ok(false)), not stored, and not gossiped.
+        let max_proofs = irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
+        let r3 = DataRoot(H256::random());
+        let data_size = u64::from(max_proofs + 1) * h.inner.config.consensus.chunk_size;
+        let mut c3 = None;
+        for s in 0..max_proofs {
+            let p = h.proof(
+                r3,
+                data_size,
+                (u32::from(s), u32::from(s) + 1),
+                h.tip.block_hash,
+            );
+            c3.get_or_insert_with(|| h.cache_root(&p));
+            assert_eq!(h.ingest(p), Ok(true));
+            h.expect_gossip_proof();
+        }
+        let over = h.proof(
+            r3,
+            data_size,
+            (u32::from(max_proofs), u32::from(max_proofs) + 1),
+            h.tip.block_hash,
+        );
+        assert_eq!(h.ingest(over), Ok(false));
+        h.assert_no_gossip();
+        assert_eq!(h.stored_proofs(c3.unwrap()).len(), usize::from(max_proofs));
+    }
+
+    #[test]
+    fn ingest_side_chain_parking_reorg_and_canonical_race() {
+        // 1. Side-chain parking, prevalidation drain refusal, concurrent canonical storage,
+        //    and reorg draining (including later-reorg reanchor replacement).
+        {
+            let mut h = IngestHarness::new(false);
+            let side_hash = h.side_chain_block.block_hash;
+            let chain_id = h.inner.config.consensus.chain_id;
+
+            let side_proof = h.random_proof(64, (0, 2), side_hash);
+            let side_id = side_proof.id(&h.inner.config.data_tree_geometry());
+            let side_comm = h.cache_root(&side_proof);
+            assert_eq!(h.ingest(side_proof.clone()), Ok(false));
+            assert!(h.stored_proofs(side_comm).is_empty());
+            h.assert_no_gossip();
+            assert_eq!(h.pending_counts().0, 1);
+            assert!(
+                h.inner
+                    .drain_pending_ingress_proofs(PendingProofKey::Anchor(side_hash), Some(side_id))
+                    .is_none()
+            );
+            assert_eq!(h.pending_counts().0, 1);
+            assert!(h.stored_proofs(side_comm).is_empty());
+
+            // Same-root canonical proof is stored & gossiped while a side-chain proof waits.
+            let r_dual = DataRoot(H256::random());
+            let waiting = h.proof(r_dual, 64, (0, 2), side_hash);
+            let dual_comm = h.cache_root(&waiting);
+            assert_eq!(h.ingest(waiting), Ok(false));
+            h.assert_no_gossip();
+            let canonical = h.proof(r_dual, 64, (0, 2), h.tip.block_hash);
+            assert_eq!(h.ingest(canonical.clone()), Ok(true));
+            assert_eq!(h.expect_gossip_proof(), canonical);
+            assert_eq!(h.stored_proofs(dual_comm), vec![canonical]);
+
+            // Canonical proof stored, then reanchored on side-chain -> replaces after reorg.
+            let r_reorg = DataRoot(H256::random());
+            let old = h.proof(r_reorg, 64, (0, 2), h.tip.block_hash);
+            let reorg_comm = h.cache_root(&old);
+            assert_eq!(h.ingest(old.clone()), Ok(true));
+            assert_eq!(h.expect_gossip_proof(), old);
+            let reanchored =
+                h.proof_with(r_reorg, 64, (0, 2), old.ingress_root.0, chain_id, side_hash);
+            assert_eq!(h.ingest(reanchored.clone()), Ok(false));
+            assert_eq!(h.stored_proofs(reorg_comm), vec![old]);
+            h.assert_no_gossip();
+
+            h.reorg_to_side_chain();
+            h.inner.process_pending_ingress_proofs(side_hash);
+            assert_eq!(h.stored_proofs(side_comm), vec![side_proof.clone()]);
+            assert_eq!(h.stored_proofs(reorg_comm), vec![reanchored.clone()]);
+            let mut gossiped = Vec::new();
+            while let Ok(msg) = h.receivers.gossip_broadcast.try_recv() {
+                if let GossipBroadcastDataV2::Data(GossipDataV2::IngressProof(p)) =
+                    msg.into_parts().0.data
+                {
+                    gossiped.push(p);
+                }
+            }
+            assert!(gossiped.contains(&side_proof) && gossiped.contains(&reanchored));
+        }
+
+        // 2. Canonical transition between lookup and park drains immediately without manual drain.
+        {
+            let mut h = IngestHarness::new(false);
+            let p = h.random_proof(32, (0, 1), h.side_chain_block.block_hash);
+            let comm = h.cache_root(&p);
+            assert_eq!(
+                h.inner
+                    .handle_ingest_ingress_proof_with_before_park(p.clone(), None, || h
+                        .reorg_to_side_chain()),
+                Ok(true)
+            );
+            assert_eq!(h.stored_proofs(comm), vec![p.clone()]);
+            assert_eq!(h.pending_counts().0, 0);
+            assert_eq!(h.expect_gossip_proof(), p);
+        }
+    }
+
+    #[test]
+    fn ingest_pending_signer_caps_and_expiry() {
+        // 1. Submit-assigned signer parks beyond the staked-only per-signer cap.
+        {
+            let h = IngestHarness::new(true);
+            let staked_cap = h.inner.config.mempool.max_pending_ingress_proofs_per_signer;
+            assert_eq!(staked_cap, 8);
+            assert_eq!(
+                h.inner
+                    .config
+                    .mempool
+                    .max_pending_ingress_proofs_per_submit_assigned_signer,
+                64
+            );
+            for _ in 0..=staked_cap {
+                let p = h.random_proof(32, (0, 1), h.side_chain_block.block_hash);
+                h.cache_root(&p);
+                assert_eq!(h.ingest(p), Ok(false));
+            }
+            assert_eq!(h.pending_counts(), (staked_cap + 1, staked_cap + 1));
+        }
+
+        // 2. Parked side-chain proofs expire once canonical tip advances past expiry_depth.
+        {
+            let h = IngestHarness::new(false);
+            let cap = h.inner.config.mempool.max_pending_ingress_proofs_per_signer;
+            for _ in 0..cap {
+                let p = h.random_proof(32, (0, 1), h.side_chain_block.block_hash);
+                h.cache_root(&p);
+                assert_eq!(h.ingest(p), Ok(false));
+            }
+            assert_eq!(h.pending_counts(), (cap, cap));
+            let expiry = u64::from(
+                h.inner
+                    .config
+                    .consensus
+                    .mempool
+                    .ingress_proof_anchor_expiry_depth,
+            );
+            let new_tip = h.extend_and_mark_tip(h.tip.clone(), expiry + 1, 1);
+            h.inner.process_pending_ingress_proofs(new_tip.block_hash);
+            assert_eq!(h.pending_counts(), (0, 0));
+
+            let fresh = h.random_proof(32, (0, 1), H256::random());
+            h.cache_root(&fresh);
+            assert_eq!(h.ingest(fresh), Ok(false));
+            assert_eq!(h.pending_counts(), (1, 1));
+        }
     }
 }

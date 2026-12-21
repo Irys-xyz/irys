@@ -626,11 +626,11 @@ impl GossipClient {
         })
     }
 
-    async fn send_client_gossip_request<T: serde::de::DeserializeOwned>(
+    async fn send_client_request<T: serde::de::DeserializeOwned>(
         &self,
         peer: SocketAddr,
         request: reqwest::RequestBuilder,
-    ) -> Result<GossipResponse<T>, GossipClientError> {
+    ) -> Result<T, GossipClientError> {
         let response = request
             .headers(traced_headers())
             .send()
@@ -763,7 +763,7 @@ impl GossipClient {
     pub async fn get_info(&self, peer: PeerAddress) -> Result<NodeInfo, GossipClientError> {
         let url = gossip_url(&peer.gossip, GossipRoutes::Info);
         let response: GossipResponse<wire_types::NodeInfoV2> = self
-            .send_client_gossip_request(peer.gossip, self.internal_client().get(&url))
+            .send_client_request(peer.gossip, self.internal_client().get(&url))
             .await?;
         Self::unwrap_accepted_gossip_response(peer.gossip, response).map(Into::into)
     }
@@ -774,7 +774,7 @@ impl GossipClient {
     ) -> Result<Vec<PeerAddress>, GossipClientError> {
         let url = gossip_url(&peer, GossipRoutes::PeerList);
         let response: GossipResponse<Vec<wire_types::PeerAddress>> = self
-            .send_client_gossip_request(peer, self.internal_client().get(&url))
+            .send_client_request(peer, self.internal_client().get(&url))
             .await?;
         Self::unwrap_accepted_gossip_response(peer, response)
             .map(|peers| peers.into_iter().map(Into::into).collect())
@@ -790,7 +790,7 @@ impl GossipClient {
         debug!("Posting V2 handshake to {}: {:?}", url, version);
         let wire_version: wire_types::HandshakeRequestV2 = version.into();
         let response: GossipResponse<wire_types::HandshakeResponseV2> = self
-            .send_client_gossip_request(peer, self.internal_client().post(&url).json(&wire_version))
+            .send_client_request(peer, self.internal_client().post(&url).json(&wire_version))
             .await?;
 
         match response {
@@ -806,7 +806,7 @@ impl GossipClient {
     ) -> Result<Vec<BlockIndexItem>, GossipClientError> {
         let url = gossip_url(&peer.gossip, GossipRoutes::BlockIndex);
         let response: GossipResponse<Vec<wire_types::BlockIndexItemV2>> = self
-            .send_client_gossip_request(peer.gossip, self.internal_client().get(&url).query(&query))
+            .send_client_request(peer.gossip, self.internal_client().get(&url).query(&query))
             .await?;
         let wire_items = Self::unwrap_accepted_gossip_response(peer.gossip, response)?;
         wire_items
@@ -825,24 +825,9 @@ impl GossipClient {
         peer: PeerAddress,
     ) -> Result<Vec<u32>, GossipClientError> {
         let url = gossip_url(&peer.gossip, GossipRoutes::ProtocolVersion);
-        let response = self
-            .internal_client()
-            .get(&url)
-            .headers(traced_headers())
-            .send()
-            .await
-            .map_err(|error| {
-                GossipClientError::GetRequest(peer.gossip.to_string(), reqwest_error_chain(&error))
-            })?;
-
-        if !response.status().is_success() {
-            return Err(GossipClientError::GetRequest(
-                peer.gossip.to_string(),
-                response.status().to_string(),
-            ));
-        }
-
-        let versions: Vec<u32> = self.read_capped_json(peer.gossip, response).await?;
+        let versions: Vec<u32> = self
+            .send_client_request(peer.gossip, self.internal_client().get(&url))
+            .await?;
 
         // Reject peers advertising too many versions to prevent DDoS attacks
         if versions.len() > MAX_PROTOCOL_VERSIONS {
@@ -2643,4012 +2628,1850 @@ impl GossipClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::util::{FakeGossipServer, peer_list_item};
+    use crate::types::{HandshakeRequirementReason, InternalGossipError, InvalidDataError};
     use core::time::Duration;
+    use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
+    use irys_types::irys::IrysSigner;
+    use irys_types::{
+        Base64, ConsensusConfig, DataTransactionHeader, PeerScore, ProtocolVersion, RethPeerInfo,
+        hash_sha256,
+    };
+    use irys_utils::circuit_breaker::{FailureThreshold, RecoveryAttempts};
+    use proptest::prelude::*;
     use reqwest::StatusCode;
-    use std::io::prelude::*;
-    use std::net::TcpListener;
+    use reth::primitives::Header;
+    use rstest::rstest;
+    use std::io::{Read as _, Write as _};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+    use std::num::NonZeroU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::thread;
+    use std::time::Instant;
+    use tokio::task::JoinSet;
 
-    // Test fixtures and utilities
-    struct TestFixture {
-        client: GossipClient,
-    }
+    const PUSH_TRIAL_COOLDOWN: Duration = Duration::from_millis(100);
 
-    impl TestFixture {
-        fn new() -> Self {
-            Self {
-                client: GossipClient::with_circuit_breaker_config(
-                    Duration::from_secs(1),
-                    IrysAddress::from([1_u8; 20]),
-                    IrysPeerId::from([1_u8; 20]),
-                    CircuitBreakerConfig::testing(),
-                    tokio::runtime::Handle::current(),
-                    irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                    irys_types::ConsensusConfig::CHUNK_SIZE,
-                ),
-            }
-        }
-
-        fn with_timeout(timeout: Duration) -> Self {
-            Self {
-                client: GossipClient::with_circuit_breaker_config(
-                    timeout,
-                    IrysAddress::from([1_u8; 20]),
-                    IrysPeerId::from([1_u8; 20]),
-                    CircuitBreakerConfig::testing(),
-                    tokio::runtime::Handle::current(),
-                    irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                    irys_types::ConsensusConfig::CHUNK_SIZE,
-                ),
-            }
-        }
-    }
-
-    fn client_with_cap(cap: u64) -> GossipClient {
+    fn client_with(timeout: Duration, cb: CircuitBreakerConfig, cap: u64) -> GossipClient {
         GossipClient::with_circuit_breaker_config(
-            Duration::from_secs(5),
+            timeout,
             IrysAddress::from([1_u8; 20]),
             IrysPeerId::from([1_u8; 20]),
-            CircuitBreakerConfig::testing(),
+            cb,
             tokio::runtime::Handle::current(),
             cap,
-            irys_types::ConsensusConfig::CHUNK_SIZE,
+            ConsensusConfig::CHUNK_SIZE,
         )
     }
 
-    fn spawn_raw(response_prefix: &'static [u8], then_body: &'static [u8]) -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut req = [0_u8; 2048];
-            let _ = stream.read(&mut req);
-            stream.write_all(response_prefix).expect("headers");
-            if !then_body.is_empty() {
-                stream.write_all(then_body).expect("body");
-            }
-            stream.flush().expect("flush");
-            let mut sink = [0_u8; 64];
-            let _ = stream.read(&mut sink);
-        });
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        port
+    fn test_client() -> GossipClient {
+        test_client_timeout(Duration::from_secs(1))
     }
 
-    #[tokio::test]
-    async fn get_peer_list_rejects_an_over_cap_content_length_before_the_timeout() {
-        let port = spawn_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", b"");
-        let client = client_with_cap(8);
-        let started = std::time::Instant::now();
-        let err = client
-            .get_peer_list(format!("127.0.0.1:{port}").parse().expect("addr"))
-            .await
-            .expect_err("over cap");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "waited {:?}",
-            started.elapsed()
-        );
-        assert!(err.to_string().contains("exceeds cap"), "{err}");
+    fn test_client_timeout(timeout: Duration) -> GossipClient {
+        client_with(
+            timeout,
+            CircuitBreakerConfig::testing(),
+            irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+        )
     }
 
-    #[tokio::test]
-    async fn capped_reader_rejects_the_chunk_past_the_cap_before_eof() {
-        let port = spawn_raw(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
-            b"8\r\n12345678\r\n1\r\nX\r\n",
-        );
-        let client = client_with_cap(8);
-        let response = client
-            .internal_client()
-            .get(format!("http://127.0.0.1:{port}/gossip"))
-            .send()
-            .await
-            .expect("headers");
-        let started = std::time::Instant::now();
-        let err = client
-            .read_capped_bytes(response)
-            .await
-            .expect_err("ninth byte");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "waited {:?}",
-            started.elapsed()
-        );
-        assert!(err.contains("exceeds cap"), "{err}");
-        assert!(!err.contains("12345678"), "{err}");
+    fn prod_client() -> GossipClient {
+        client_with(
+            Duration::from_secs(1),
+            CircuitBreakerConfig::p2p_defaults(),
+            irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+        )
+    }
+
+    fn five_sec_prod_client() -> GossipClient {
+        client_with(
+            Duration::from_secs(5),
+            CircuitBreakerConfig::p2p_defaults(),
+            irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+        )
+    }
+
+    fn client_with_trials(recovery_attempts: u32, cooldown: Duration) -> GossipClient {
+        let mut config = CircuitBreakerConfig::p2p_defaults();
+        config.failure_threshold = FailureThreshold::new(NonZeroU32::new(1).expect("1"));
+        config.recovery_attempts =
+            RecoveryAttempts::new(NonZeroU32::new(recovery_attempts).expect("nonzero"));
+        config.cooldown_duration = cooldown;
+        client_with(
+            Duration::from_secs(2),
+            config,
+            irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+        )
+        .with_push_backpressure_backoff(Duration::from_millis(5))
     }
 
     fn get_free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0")
-            .expect("Failed to bind to port")
+            .unwrap()
             .local_addr()
-            .expect("Failed to get local addr")
+            .unwrap()
             .port()
     }
 
-    fn create_peer_address(host: &str, port: u16) -> PeerAddress {
+    fn peer_addr(host: &str, port: u16) -> PeerAddress {
+        let addr: SocketAddr = format!("{host}:{port}").parse().unwrap();
         PeerAddress {
-            gossip: format!("{}:{}", host, port).parse().expect("Valid address"),
-            api: format!("{}:{}", host, port).parse().expect("Valid address"),
-            execution: Default::default(),
+            gossip: addr,
+            api: addr,
+            execution: RethPeerInfo::default(),
         }
     }
 
-    // Mock HTTP server for testing
+    fn make_peer(
+        id: u8,
+        addr: SocketAddr,
+        is_online: bool,
+        score: u16,
+    ) -> (IrysPeerId, PeerListItem) {
+        let mining_address = IrysAddress::from([id; 20]);
+        let peer_id = IrysPeerId::from(mining_address);
+        let item = PeerListItem {
+            peer_id,
+            mining_address,
+            address: PeerAddress {
+                gossip: addr,
+                api: addr,
+                execution: RethPeerInfo::default(),
+            },
+            reputation_score: PeerScore::new(score),
+            response_time: 100,
+            is_online,
+            protocol_version: ProtocolVersion::V2,
+            ..Default::default()
+        };
+        (peer_id, item)
+    }
+
+    fn add_peer(
+        pl: &PeerList,
+        id: u8,
+        addr: SocketAddr,
+        online: bool,
+        score: u16,
+    ) -> (IrysPeerId, PeerListItem) {
+        let (pid, item) = make_peer(id, addr, online, score);
+        pl.add_or_update_peer(item.clone(), true);
+        (pid, item)
+    }
+
+    fn default_peer(id: u8) -> (IrysPeerId, PeerListItem) {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000 + u16::from(id));
+        make_peer(id, addr, true, PeerScore::INITIAL)
+    }
+
+    /// Peer at RFC 5737 TEST-NET-1 so connects block until the client timeout fires.
+    fn unreachable_peer(id: u8, port: u16, online: bool) -> (IrysPeerId, PeerListItem) {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), port));
+        make_peer(id, addr, online, PeerScore::INITIAL)
+    }
+
+    fn score_and_online(pl: &PeerList, pid: &IrysPeerId) -> (u16, bool) {
+        let p = pl.get_peer(pid).expect("peer");
+        (p.reputation_score.get(), p.is_online)
+    }
+
+    fn json_body<T: Serialize>(value: &T) -> String {
+        serde_json::to_string(value).unwrap()
+    }
+
+    fn rejection_body(reason: RejectionReason) -> String {
+        json_body(&GossipResponse::<()>::Rejected(reason))
+    }
+
+    fn open_breaker(client: &GossipClient, peer_id: &IrysPeerId) {
+        for _ in 0..5 {
+            client.circuit_breaker.record_failure(peer_id);
+        }
+        assert!(!client.circuit_breaker.would_allow(peer_id));
+    }
+
+    fn enter_half_open(client: &GossipClient, peer_id: &IrysPeerId) {
+        open_breaker(client, peer_id);
+        assert!(client.circuit_breaker.begin_probe(peer_id));
+        assert_eq!(client.circuit_breaker.metrics().half_open_count, 1);
+    }
+
+    fn assert_breaker_closed(client: &GossipClient, peer_id: &IrysPeerId) {
+        let m = client.circuit_breaker.metrics();
+        assert_eq!((m.open_count, m.half_open_count), (0, 0));
+        assert!(client.circuit_breaker.is_available(peer_id));
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> std::io::Result<String> {
+        let (mut buf, mut tmp) = (Vec::with_capacity(1024), [0_u8; 1024]);
+        loop {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(String::new());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if buf.len() > 1024 * 1024 {
+                    return Ok(String::new());
+                }
+                continue;
+            };
+            let hdrs = std::str::from_utf8(&buf[..end]).unwrap_or("");
+            let cl = hdrs
+                .split("\r\n")
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            if buf.len() - (end + 4) >= cl {
+                return Ok(hdrs
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string());
+            }
+        }
+    }
+
     struct MockHttpServer {
-        port: u16,
+        addr: SocketAddr,
+        hits: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
     impl MockHttpServer {
-        fn new_with_response(status_code: u16, body: &str, content_type: &str) -> Self {
-            let port = get_free_port();
-            let body = body.to_string();
-            let content_type = content_type.to_string();
-
+        fn spawn_loop(
+            single_shot: bool,
+            delay_ms: u64,
+            handler: impl Fn(&str) -> (u16, String, &'static str) + Send + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (hits, stop) = (
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let (hits_t, stop_t) = (Arc::clone(&hits), Arc::clone(&stop));
             let handle = thread::spawn(move || {
-                let listener =
-                    TcpListener::bind(format!("127.0.0.1:{}", port)).expect("Failed to bind");
-
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buffer = [0; 1024];
-                    let _ = stream.read(&mut buffer);
-
-                    let response = format!(
-                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
-                        status_code,
-                        Self::status_text(status_code),
-                        content_type,
-                        body.len(),
-                        body
+                while !stop_t.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_t.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let Ok(path) = read_http_request(&mut stream) else {
+                        continue;
+                    };
+                    hits_t.fetch_add(1, Ordering::SeqCst);
+                    if delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    let (code, body, ct) = handler(&path);
+                    let reason = match code {
+                        200 => "OK",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Unknown",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
                     );
-                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    if single_shot {
+                        break;
+                    }
                 }
             });
-
-            std::thread::sleep(Duration::from_millis(50));
-
             Self {
-                port,
+                addr,
+                hits,
+                stop,
                 handle: Some(handle),
             }
         }
 
-        fn new_with_delay(status_code: u16, body: &str, content_type: &str, delay_ms: u64) -> Self {
-            let port = get_free_port();
+        fn once(code: u16, body: &str, ct: &'static str) -> Self {
             let body = body.to_string();
-            let content_type = content_type.to_string();
-
-            let handle = thread::spawn(move || {
-                let listener =
-                    TcpListener::bind(format!("127.0.0.1:{}", port)).expect("Failed to bind");
-
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buffer = [0; 1024];
-                    let _ = stream.read(&mut buffer);
-
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-
-                    let response = format!(
-                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
-                        status_code,
-                        Self::status_text(status_code),
-                        content_type,
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            });
-
-            std::thread::sleep(Duration::from_millis(50));
-
-            Self {
-                port,
-                handle: Some(handle),
-            }
+            Self::spawn_loop(true, 0, move |_| (code, body.clone(), ct))
         }
 
-        fn status_text(code: u16) -> &'static str {
-            match code {
-                200 => "OK",
-                404 => "Not Found",
-                500 => "Internal Server Error",
-                _ => "Unknown",
-            }
+        fn once_json<T: Serialize>(value: &T) -> Self {
+            Self::once(200, &json_body(value), "application/json")
+        }
+
+        fn with_delay(code: u16, body: &str, ct: &'static str, delay_ms: u64) -> Self {
+            let body = body.to_string();
+            Self::spawn_loop(true, delay_ms, move |_| (code, body.clone(), ct))
+        }
+
+        fn router(handler: impl Fn(&str) -> (u16, String, &'static str) + Send + 'static) -> Self {
+            Self::spawn_loop(false, 0, handler)
         }
 
         fn port(&self) -> u16 {
-            self.port
+            self.addr.port()
         }
     }
 
     impl Drop for MockHttpServer {
         fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
             }
         }
     }
 
-    mod pure_function_tests {
-        use super::*;
-        use crate::types::{InternalGossipError, InvalidDataError};
-        use rstest::rstest;
-        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    fn spawn_raw(prefix: &'static [u8], body: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0_u8; 2048]);
+            s.write_all(prefix).unwrap();
+            if !body.is_empty() {
+                s.write_all(body).unwrap();
+            }
+            s.flush().unwrap();
+            let _ = s.read(&mut [0_u8; 64]);
+        });
+        port
+    }
 
-        #[test]
-        fn base_url_format() {
-            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 8080));
-            assert_eq!(gossip_base_url(&addr), "http://127.0.0.1:8080/gossip/v2");
-            assert_eq!(
-                gossip_url(&addr, GossipRoutes::ProtocolVersion),
-                "http://127.0.0.1:8080/gossip/protocol_version"
-            );
+    #[tokio::test]
+    async fn capped_response_reading_rejects_over_cap_content_length_and_chunked_body() {
+        let client = client_with(Duration::from_secs(5), CircuitBreakerConfig::testing(), 8);
+
+        let port = spawn_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", b"");
+        let t0 = Instant::now();
+        let err = client
+            .get_peer_list(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .expect_err("over cap");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(err.to_string().contains("exceeds cap"), "{err}");
+
+        let port = spawn_raw(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"8\r\n12345678\r\n1\r\nX\r\n",
+        );
+        let resp = client
+            .internal_client()
+            .get(format!("http://127.0.0.1:{port}/gossip"))
+            .send()
+            .await
+            .unwrap();
+        let t1 = Instant::now();
+        let err = client.read_capped_bytes(resp).await.expect_err("9th byte");
+        assert!(t1.elapsed() < Duration::from_secs(2));
+        assert!(
+            err.contains("exceeds cap") && !err.contains("12345678"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn url_envelope_pull_labels_requeue_and_summary() {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
+        assert_eq!(gossip_base_url(&addr), "http://127.0.0.1:8080/gossip/v2");
+        assert_eq!(
+            gossip_url(&addr, GossipRoutes::ProtocolVersion),
+            "http://127.0.0.1:8080/gossip/protocol_version"
+        );
+
+        let (peer_id, miner_address, data) =
+            (IrysPeerId::random(), IrysAddress::from([0xAB; 20]), 42_u64);
+        assert_eq!(
+            serde_json::to_value(&GossipRequestV2Ref {
+                peer_id,
+                miner_address,
+                data: &data
+            })
+            .unwrap(),
+            serde_json::to_value(&wire_types::GossipRequestV2 {
+                peer_id,
+                miner_address,
+                data
+            })
+            .unwrap(),
+        );
+
+        for (req, expected) in [
+            (
+                GossipDataRequestV2::BlockHeader(BlockHash::zero()),
+                "header",
+            ),
+            (GossipDataRequestV2::BlockBody(BlockHash::zero()), "body"),
+            (GossipDataRequestV2::ExecutionPayload(B256::ZERO), "payload"),
+            (
+                GossipDataRequestV2::Chunk(irys_types::ChunkKey::default()),
+                "chunk",
+            ),
+            (
+                GossipDataRequestV2::Transaction(H256::zero()),
+                "transaction",
+            ),
+        ] {
+            assert_eq!(pull_kind_label(&req), expected);
         }
 
-        #[rstest]
-        #[case(GossipError::Network("x".into()), "network")]
-        #[case(GossipError::InvalidPeer("x".into()), "invalid_peer")]
-        #[case(GossipError::Internal(InternalGossipError::Unknown("x".into())), "internal")]
-        #[case(
-            GossipError::InvalidData(InvalidDataError::ChunkInvalidProof),
-            "invalid_data"
-        )]
-        #[case(GossipError::TransactionIsAlreadyHandled, "already_handled")]
-        #[case(GossipError::RateLimited, "rate_limited")]
-        #[case(GossipError::CircuitBreakerOpen(IrysPeerId::from([0_u8; 20])), "circuit_breaker_open")]
-        fn error_type_mapping(#[case] err: GossipError, #[case] expected: &str) {
-            assert_eq!(gossip_error_type(&err), expected);
+        let pid = IrysPeerId::from([0x99_u8; 20]);
+        for (err, expected) in [
+            (GossipError::CircuitBreakerOpen(pid), "circuit_breaker_open"),
+            (GossipError::Network("conn".into()), "network"),
+            (
+                GossipError::PeerNetwork(PeerNetworkError::NoPeersAvailable),
+                "no_peers_available",
+            ),
+            (
+                GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData("boom".into())),
+                "failed_to_request_data",
+            ),
+        ] {
+            assert_eq!(pull_failure_reason(&err), expected);
+        }
+        assert!(!should_requeue_peer_after_error(
+            &GossipError::CircuitBreakerOpen(pid)
+        ));
+        assert!(should_requeue_peer_after_error(&GossipError::Network(
+            "conn reset".into()
+        )));
+        for (k, r) in [
+            ("body", "circuit_breaker_open"),
+            ("body", "cb_filtered"),
+            ("body", "no_peers_available"),
+            ("header", "network"),
+        ] {
+            crate::metrics::record_gossip_pull_failure(k, r);
+        }
+
+        let (p1, p2, p3) = (
+            IrysPeerId::from([0x10; 20]),
+            IrysPeerId::from([0x20; 20]),
+            IrysPeerId::from([0x30; 20]),
+        );
+        let errors = BTreeMap::from([
+            (p1, GossipError::Network("conn refused".into())),
+            (p2, GossipError::CircuitBreakerOpen(p2)),
+            (p3, GossipError::InvalidPeer("bogus tx".into())),
+        ]);
+        let msg = format_pull_failure_summary("BlockBody(0x…)", &errors);
+        let lines: Vec<&str> = msg.lines().collect();
+        assert_eq!(lines.len(), 4, "{msg}");
+        assert!(lines[0].contains("after trying 3 peers"));
+        assert!(lines[1].contains(&format!("{p1}")) && lines[1].contains("conn refused"));
+        assert!(lines[2].contains(&format!("{p2}")) && lines[2].contains("Circuit breaker open"));
+        assert!(lines[3].contains(&format!("{p3}")) && lines[3].contains("bogus tx"));
+    }
+
+    #[rstest]
+    #[case(GossipError::Network("x".into()), "network")]
+    #[case(GossipError::InvalidPeer("x".into()), "invalid_peer")]
+    #[case(GossipError::Internal(InternalGossipError::Unknown("x".into())), "internal")]
+    #[case(
+        GossipError::InvalidData(InvalidDataError::ChunkInvalidProof),
+        "invalid_data"
+    )]
+    #[case(GossipError::TransactionIsAlreadyHandled, "already_handled")]
+    #[case(GossipError::RateLimited, "rate_limited")]
+    #[case(GossipError::CircuitBreakerOpen(IrysPeerId::from([0_u8; 20])), "circuit_breaker_open")]
+    fn error_type_mapping(#[case] err: GossipError, #[case] expected: &str) {
+        assert_eq!(gossip_error_type(&err), expected);
+    }
+
+    #[tokio::test]
+    async fn check_health_connection_refused_and_timeout() {
+        let pl = PeerList::test_mock().unwrap();
+        let pid = IrysPeerId::from([1_u8; 20]);
+
+        let refused = peer_addr("127.0.0.1", get_free_port());
+        match test_client()
+            .check_health(&pid, refused, &pl)
+            .await
+            .unwrap_err()
+        {
+            GossipClientError::GetRequest(addr, reason) => {
+                assert_eq!(addr, refused.gossip.to_string());
+                assert!(
+                    reason.to_lowercase().contains("connection refused"),
+                    "{reason}"
+                );
+            }
+            err => panic!("expected GetRequest, got {err:?}"),
+        }
+
+        let timeout_peer = peer_addr("192.0.2.1", 8080);
+        match test_client_timeout(Duration::from_millis(1))
+            .check_health(&pid, timeout_peer, &pl)
+            .await
+            .unwrap_err()
+        {
+            GossipClientError::GetRequest(addr, reason) => {
+                assert_eq!(addr, timeout_peer.gossip.to_string());
+                assert!(!reason.is_empty());
+            }
+            err => panic!("expected GetRequest for timeout, got {err:?}"),
         }
     }
 
-    mod connection_tests {
-        use super::*;
-
-        #[tokio::test]
-        async fn test_connection_refused() {
-            let fixture = TestFixture::new();
-            let unreachable_port = get_free_port();
-            let peer = create_peer_address("127.0.0.1", unreachable_port);
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(result.is_err());
-            match result.unwrap_err() {
-                GossipClientError::GetRequest(addr, reason) => {
-                    assert_eq!(addr, peer.gossip.to_string());
-                    assert!(
-                        reason.to_lowercase().contains("connection refused"),
-                        "Expected connection refused error, got: {}",
-                        reason
-                    );
+    #[rstest]
+    #[case::healthy(200, json_body(&GossipResponse::Accepted(true)), "application/json", Some(PeerHealth::Healthy), None)]
+    #[case::not_found(404, String::new(), "text/plain", None, Some(StatusCode::NOT_FOUND))]
+    #[case::internal_error(
+        500,
+        String::new(),
+        "text/plain",
+        None,
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    )]
+    #[case::invalid_json(200, "invalid json {".to_string(), "application/json", None, None)]
+    #[case::truncated_json(200, r#"{"status": "healthy", "version"#.to_string(), "application/json", None, None)]
+    #[tokio::test]
+    async fn check_health_http_responses(
+        #[case] status: u16,
+        #[case] body: String,
+        #[case] content_type: &'static str,
+        #[case] expected_ok: Option<PeerHealth>,
+        #[case] expected_http_err: Option<StatusCode>,
+    ) {
+        let srv = MockHttpServer::once(status, &body, content_type);
+        let peer = peer_addr("127.0.0.1", srv.port());
+        let pl = PeerList::test_mock().unwrap();
+        let result = test_client()
+            .check_health(&IrysPeerId::from([1_u8; 20]), peer, &pl)
+            .await;
+        match (expected_ok, expected_http_err) {
+            (Some(health), _) => assert_eq!(result.unwrap(), health),
+            (None, Some(code)) => match result.unwrap_err() {
+                GossipClientError::HealthCheck(addr, got) => {
+                    assert_eq!((addr, got), (peer.gossip.to_string(), code));
                 }
-                err => panic!("Expected GetRequest error, got: {:?}", err),
-            }
-        }
-
-        #[tokio::test]
-        async fn test_request_timeout() {
-            let fixture = TestFixture::with_timeout(Duration::from_millis(1));
-            // Use a non-routable IP address
-            let peer = create_peer_address("192.0.2.1", 8080);
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(result.is_err());
-            match result.unwrap_err() {
-                GossipClientError::GetRequest(addr, reason) => {
-                    assert_eq!(addr, peer.gossip.to_string());
-                    assert!(!reason.is_empty(), "Expected timeout error message");
-                }
-                err => panic!("Expected GetRequest error for timeout, got: {:?}", err),
-            }
-        }
-    }
-
-    mod health_check_error_tests {
-        use super::*;
-
-        async fn test_health_check_error_status(status_code: u16, expected_status: StatusCode) {
-            let server = MockHttpServer::new_with_response(status_code, "", "text/plain");
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(result.is_err());
-            match result.unwrap_err() {
-                GossipClientError::HealthCheck(addr, status) => {
-                    assert_eq!(addr, peer.gossip.to_string());
-                    assert_eq!(status, expected_status);
-                }
-                err => panic!(
-                    "Expected HealthCheck error for status {}, got: {:?}",
-                    status_code, err
-                ),
-            }
-        }
-
-        #[tokio::test]
-        async fn test_404_not_found() {
-            test_health_check_error_status(404, StatusCode::NOT_FOUND).await;
-        }
-
-        #[tokio::test]
-        async fn test_500_internal_server_error() {
-            test_health_check_error_status(500, StatusCode::INTERNAL_SERVER_ERROR).await;
-        }
-    }
-
-    mod handshake_rejection_tests {
-        use super::*;
-        use irys_types::HandshakeRequestV2;
-
-        fn rejection_body(reason: RejectionReason) -> String {
-            serde_json::to_string(&GossipResponse::<()>::Rejected(reason))
-                .expect("to serialize a rejection")
-        }
-
-        /// A rate limit is the peer applying backpressure, not a fault. It has
-        /// to be distinguishable from an unexpected rejection so the caller can
-        /// back off instead of recording an unexplained request failure.
-        #[tokio::test]
-        async fn v2_handshake_reports_a_rate_limit_as_a_rate_limit() {
-            let body = rejection_body(RejectionReason::RateLimited);
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let fixture = TestFixture::new();
-
-            let result = fixture
-                .client
-                .post_handshake_v2(
-                    format!("127.0.0.1:{}", server.port()).parse().unwrap(),
-                    HandshakeRequestV2::default(),
-                )
-                .await;
-
-            assert!(
-                matches!(result, Err(GossipClientError::RateLimited(_))),
-                "expected a rate-limit error, got {:?}",
-                result
-            );
-        }
-
-        /// The reasons we genuinely do not expect from a handshake must stay
-        /// distinct from backpressure, or splitting the rate limit out buys
-        /// nothing.
-        #[tokio::test]
-        async fn v2_handshake_still_reports_an_unexpected_reason_as_a_request_error() {
-            let body = rejection_body(RejectionReason::GossipDisabled);
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let fixture = TestFixture::new();
-
-            let result = fixture
-                .client
-                .post_handshake_v2(
-                    format!("127.0.0.1:{}", server.port()).parse().unwrap(),
-                    HandshakeRequestV2::default(),
-                )
-                .await;
-
-            assert!(
-                matches!(result, Err(GossipClientError::GetRequest(_, _))),
-                "expected an unexpected-rejection request error, got {:?}",
-                result
-            );
-        }
-    }
-
-    mod health_check_v2_tests {
-        use super::*;
-
-        #[tokio::test]
-        async fn test_v2_connection_refused() {
-            let fixture = TestFixture::new();
-            let unreachable_port = get_free_port();
-            let peer = create_peer_address("127.0.0.1", unreachable_port);
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(result.is_err());
-            match result.unwrap_err() {
-                GossipClientError::GetRequest(addr, reason) => {
-                    assert_eq!(addr, peer.gossip.to_string());
-                    assert!(
-                        reason.to_lowercase().contains("connection refused"),
-                        "Expected connection refused error, got: {}",
-                        reason
-                    );
-                }
-                err => panic!("Expected GetRequest error, got: {:?}", err),
-            }
-        }
-
-        #[tokio::test]
-        async fn test_v2_health_check_accepted() {
-            let body = serde_json::to_string(&GossipResponse::Accepted(true)).unwrap();
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(
-                result.is_ok(),
-                "V2 health check should succeed: {:?}",
-                result
-            );
-            assert_eq!(
-                result.unwrap(),
-                PeerHealth::Healthy,
-                "V2 health check should report the peer healthy"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_v2_404_not_found() {
-            let server = MockHttpServer::new_with_response(404, "", "text/plain");
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(result.is_err());
-            match result.unwrap_err() {
-                GossipClientError::HealthCheck(addr, status) => {
-                    assert_eq!(addr, peer.gossip.to_string());
-                    assert_eq!(status, StatusCode::NOT_FOUND);
-                }
-                err => panic!("Expected HealthCheck error, got: {:?}", err),
-            }
-        }
-
-        #[tokio::test]
-        async fn test_v2_invalid_json_response() {
-            let server =
-                MockHttpServer::new_with_response(200, "invalid json {", "application/json");
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(result.is_err());
-            assert!(matches!(
-                result.unwrap_err(),
-                GossipClientError::GetJsonResponsePayload(_, _)
-            ));
-        }
-    }
-
-    // Response parsing tests
-    mod response_parsing_tests {
-        use super::*;
-
-        #[tokio::test]
-        async fn test_invalid_json_response() {
-            let server =
-                MockHttpServer::new_with_response(200, "invalid json {", "application/json");
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(result.is_err());
-            match result.unwrap_err() {
+                err => panic!("expected HealthCheck({code}), got {err:?}"),
+            },
+            (None, None) => match result.unwrap_err() {
                 GossipClientError::GetJsonResponsePayload(addr, reason) => {
                     assert_eq!(addr, peer.gossip.to_string());
                     assert!(
                         reason.contains("expected")
                             || reason.contains("EOF")
                             || reason.contains("invalid"),
-                        "Expected JSON parsing error, got: {}",
-                        reason
+                        "{reason}"
                     );
                 }
-                err => panic!("Expected GetJsonResponsePayload error, got: {:?}", err),
-            }
-        }
-
-        // Additional test for malformed JSON
-        #[tokio::test]
-        async fn test_truncated_json_response() {
-            let server = MockHttpServer::new_with_response(
-                200,
-                r#"{"status": "healthy", "version"#,
-                "application/json",
-            );
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-            let mock_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
-            let result = fixture
-                .client
-                .check_health(&peer_id, peer, &mock_list)
-                .await;
-
-            assert!(result.is_err());
-            assert!(matches!(
-                result.unwrap_err(),
-                GossipClientError::GetJsonResponsePayload(_, _)
-            ));
+                err => panic!("expected GetJsonResponsePayload, got {err:?}"),
+            },
         }
     }
 
-    mod data_retrieval_scoring_tests {
-        use super::*;
-        use irys_types::IrysAddress;
-        use irys_types::{PeerAddress, PeerListItem, PeerScore, RethPeerInfo};
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        fn create_test_peer(id: u8) -> (IrysPeerId, IrysAddress, PeerListItem) {
-            let mining_addr = IrysAddress::from([id; 20]);
-            let peer_id = IrysPeerId::from(mining_addr); // For tests: peer_id = mining_addr for simplicity
-            let peer_address = PeerAddress {
-                gossip: SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, id)),
-                    8000 + id as u16,
-                ),
-                api: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, id)), 9000 + id as u16),
-                execution: RethPeerInfo::default(),
-            };
-            let peer = PeerListItem {
-                peer_id,
-                mining_address: mining_addr,
-                address: peer_address,
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 100,
-                is_online: true,
-                last_seen: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-                protocol_version: Default::default(),
-                ..Default::default()
-            };
-            (peer_id, mining_addr, peer)
+    /// RateLimited is backpressure (not a fault) and must stay distinct from
+    /// unexpected handshake rejections.
+    #[rstest]
+    #[case::rate_limited(RejectionReason::RateLimited, true)]
+    #[case::unexpected_gossip_disabled(RejectionReason::GossipDisabled, false)]
+    #[tokio::test]
+    async fn v2_handshake_rejection_classification(
+        #[case] reason: RejectionReason,
+        #[case] expect_rate_limited: bool,
+    ) {
+        let srv = MockHttpServer::once(200, &rejection_body(reason), "application/json");
+        let res = test_client()
+            .post_handshake_v2(srv.addr, HandshakeRequestV2::default())
+            .await;
+        if expect_rate_limited {
+            assert!(matches!(res, Err(GossipClientError::RateLimited(_))));
+        } else {
+            assert!(matches!(res, Err(GossipClientError::GetRequest(_, _))));
         }
+    }
 
-        #[tokio::test]
-        async fn test_handle_data_retrieval_score_success_cases() {
-            let test_cases = vec![
-                (Duration::from_millis(300), true),
-                (Duration::from_millis(499), true),
-                (Duration::from_millis(500), true),
-                (Duration::from_millis(1500), true),
-                (Duration::from_millis(1999), true),
-                (Duration::from_millis(2000), true),
-            ];
+    #[tokio::test]
+    async fn get_protocol_versions_and_mock_delay() {
+        let ok_srv = MockHttpServer::once(200, "[2]", "application/json");
+        assert_eq!(
+            test_client()
+                .get_protocol_versions(peer_addr("127.0.0.1", ok_srv.port()))
+                .await
+                .unwrap(),
+            vec![2]
+        );
+        let obj_srv = MockHttpServer::once(200, r#"{"version": 1}"#, "application/json");
+        assert!(
+            test_client()
+                .get_protocol_versions(peer_addr("127.0.0.1", obj_srv.port()))
+                .await
+                .is_err()
+        );
 
-            for (response_time, should_increase) in test_cases {
-                let peer_list = PeerList::test_mock().expect("to create peer list mock");
-                let fixture = TestFixture::new();
-                let (peer_id, _, peer) = create_test_peer(1);
-                peer_list.add_or_update_peer(peer, true);
+        let fast = MockHttpServer::with_delay(200, "test", "text/plain", 20);
+        let slow = MockHttpServer::with_delay(200, "test", "text/plain", 200);
+        let http = reqwest::Client::new();
+        let t0 = Instant::now();
+        assert!(
+            http.get(format!("http://{}/", fast.addr))
+                .send()
+                .await
+                .is_ok()
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_millis(20) && t0.elapsed() < Duration::from_millis(200)
+        );
+        let t1 = Instant::now();
+        assert!(
+            http.get(format!("http://{}/", slow.addr))
+                .send()
+                .await
+                .is_ok()
+        );
+        assert!(t1.elapsed() >= Duration::from_millis(200));
+    }
 
-                let initial_score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
+    fn setup_offline_open_peer(client: &GossipClient, id: u8) -> (PeerList, IrysPeerId, u16) {
+        let pl = PeerList::test_mock().unwrap();
+        let (pid, _) = add_peer(
+            &pl,
+            id,
+            SocketAddr::from(([127, 0, 0, 1], 8000 + u16::from(id))),
+            false,
+            PeerScore::INITIAL,
+        );
+        let initial = score_and_online(&pl, &pid).0;
+        open_breaker(client, &pid);
+        (pl, pid, initial)
+    }
 
-                GossipClient::handle_data_retrieval_score(
-                    &peer_list,
-                    &Ok(GossipResponse::Accepted(())),
-                    &peer_id,
-                    response_time,
-                    &fixture.client.circuit_breaker,
-                );
+    #[tokio::test]
+    async fn data_retrieval_scoring_delivery_rejections_and_concurrency() {
+        let client = test_client();
 
-                let updated_score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
-                if should_increase {
-                    assert!(
-                        updated_score > initial_score,
-                        "Response time {:?} should increase score from {} to {}",
-                        response_time,
-                        initial_score,
-                        updated_score
-                    );
-                }
-            }
-        }
-
-        #[tokio::test]
-        async fn accepted_pull_clears_not_gossiping() {
-            let peer_list = PeerList::test_mock().expect("peer list");
-            let fixture = TestFixture::new();
-            let (peer_id, _, peer) = create_test_peer(1);
-            peer_list.add_or_update_peer(peer, true);
-            peer_list.mark_not_gossiping(&peer_id);
-            assert!(peer_list.is_not_gossiping(&peer_id));
-
+        // Fast/normal increase score; sluggish decreases by 1
+        for (dt, expect_up) in [
+            (Duration::from_millis(300), true),
+            (Duration::from_millis(499), true),
+            (Duration::from_millis(500), true),
+            (Duration::from_millis(1500), true),
+            (Duration::from_millis(1999), true),
+            (Duration::from_millis(2000), true),
+            (Duration::from_secs(3), false),
+            (Duration::from_secs(5), false),
+            (Duration::from_secs(10), false),
+        ] {
+            let pl = PeerList::test_mock().unwrap();
+            let (pid, peer) = default_peer(1);
+            pl.add_or_update_peer(peer, true);
+            let initial = score_and_online(&pl, &pid).0;
             GossipClient::handle_data_retrieval_score(
-                &peer_list,
+                &pl,
                 &Ok(GossipResponse::Accepted(())),
-                &peer_id,
-                Duration::from_millis(100),
-                &fixture.client.circuit_breaker,
-            );
-
-            assert!(
-                !peer_list.is_not_gossiping(&peer_id),
-                "an accepted pull clears not_gossiping"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_handle_data_retrieval_score_sluggish_response() {
-            const EXPECTED_DECREASE_OF_ONE: u16 = 1;
-            let test_cases = vec![
-                (Duration::from_secs(3), EXPECTED_DECREASE_OF_ONE),
-                (Duration::from_secs(5), EXPECTED_DECREASE_OF_ONE),
-                (Duration::from_secs(10), EXPECTED_DECREASE_OF_ONE),
-            ];
-
-            for (response_time, expected_decrease) in test_cases {
-                let peer_list = PeerList::test_mock().expect("to create peer list mock");
-                let fixture = TestFixture::new();
-                let (peer_id, _, peer) = create_test_peer(1);
-                peer_list.add_or_update_peer(peer, true);
-
-                let initial_score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
-
-                GossipClient::handle_data_retrieval_score(
-                    &peer_list,
-                    &Ok(GossipResponse::Accepted(())),
-                    &peer_id,
-                    response_time,
-                    &fixture.client.circuit_breaker,
-                );
-
-                let updated_score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
-                assert_eq!(
-                    updated_score,
-                    initial_score - expected_decrease,
-                    "Slow response {:?} should decrease score by {}",
-                    response_time,
-                    expected_decrease
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn test_handle_data_retrieval_score_failed_response() {
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let fixture = TestFixture::new();
-            let (peer_id, _, peer) = create_test_peer(1);
-            peer_list.add_or_update_peer(peer, true);
-
-            let initial_score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
-            let response_time = Duration::from_millis(500);
-
-            GossipClient::handle_data_retrieval_score::<()>(
-                &peer_list,
-                &Err(GossipError::Network("timeout".to_string())),
-                &peer_id,
-                response_time,
-                &fixture.client.circuit_breaker,
-            );
-
-            let updated_score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
-            // NetworkError penalty is -1, not -3. A transient timeout against
-            // an overloaded-but-honest peer is not the same signal as an
-            // offline peer.
-            assert_eq!(
-                updated_score,
-                initial_score - 1,
-                "Failed response should decrease by 1 (NetworkError penalty)"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_multiple_score_updates_in_sequence() {
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let fixture = TestFixture::new();
-            let (peer_id, _, peer) = create_test_peer(1);
-            peer_list.add_or_update_peer(peer, true);
-
-            // Sequence: 50 (initial) → +1 (fast Ok) → +1 (normal Ok) → -1 (slow Ok)
-            // → -1 (NetworkError). NetworkError carries a smaller penalty than
-            // Offline since transient network errors are not the same signal as
-            // a peer being deliberately unreachable.
-            let operations = vec![
-                (Duration::from_millis(100), Ok(()), 51),
-                (Duration::from_millis(1500), Ok(()), 52),
-                (Duration::from_secs(3), Ok(()), 51),
-                (
-                    Duration::from_millis(500),
-                    Err(GossipError::Network("error".to_string())),
-                    50,
-                ),
-            ];
-
-            for (response_time, result, expected_score) in operations {
-                match result {
-                    Ok(()) => {
-                        GossipClient::handle_data_retrieval_score(
-                            &peer_list,
-                            &Ok(GossipResponse::Accepted(())),
-                            &peer_id,
-                            response_time,
-                            &fixture.client.circuit_breaker,
-                        );
-                    }
-                    Err(e) => {
-                        GossipClient::handle_data_retrieval_score::<()>(
-                            &peer_list,
-                            &Err(e),
-                            &peer_id,
-                            response_time,
-                            &fixture.client.circuit_breaker,
-                        );
-                    }
-                }
-
-                let current_score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
-                assert_eq!(
-                    current_score, expected_score,
-                    "After response time {:?}, score should be {}",
-                    response_time, expected_score
-                );
-            }
-        }
-
-        fn production_client() -> GossipClient {
-            GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(1),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([1_u8; 20]),
-                CircuitBreakerConfig::p2p_defaults(),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            )
-        }
-
-        /// Five failures is the production threshold. The breaker is open and
-        /// the cooldown has not elapsed.
-        fn open_breaker(client: &GossipClient, peer_id: &IrysPeerId) {
-            for _ in 0..5 {
-                client.circuit_breaker.record_failure(peer_id);
-            }
-            assert!(
-                !client.circuit_breaker.would_allow(peer_id),
-                "precondition: breaker is open"
-            );
-        }
-
-        fn offline_peer(id: u8) -> (PeerList, IrysPeerId, u16) {
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let (peer_id, _, mut peer) = create_test_peer(id);
-            peer.is_online = false;
-            peer_list.add_or_update_peer(peer, true);
-            let score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
-            (peer_list, peer_id, score)
-        }
-
-        fn score_and_online(peer_list: &PeerList, peer_id: &IrysPeerId) -> (u16, bool) {
-            let peer = peer_list.get_peer(peer_id).unwrap();
-            (peer.reputation_score.get(), peer.is_online)
-        }
-
-        /// An accepted pull scores by response time, marks the peer online,
-        /// and closes the breaker.
-        #[tokio::test]
-        async fn accepted_pull_scores_marks_online_and_closes_the_breaker() {
-            let client = production_client();
-            let (peer_list, peer_id, initial_score) = offline_peer(1);
-            open_breaker(&client, &peer_id);
-
-            GossipClient::handle_data_retrieval_score(
-                &peer_list,
-                &Ok(GossipResponse::Accepted(())),
-                &peer_id,
-                Duration::from_millis(100),
+                &pid,
+                dt,
                 &client.circuit_breaker,
             );
-
-            let (score, online) = score_and_online(&peer_list, &peer_id);
-            assert!(score > initial_score, "a fast accept must raise the score");
-            assert!(online, "an accepted pull marks the peer online");
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "an accepted pull closes the breaker"
-            );
+            let updated = score_and_online(&pl, &pid).0;
+            if expect_up {
+                assert!(updated > initial, "{dt:?}");
+            } else {
+                assert_eq!(updated, initial - 1, "{dt:?}");
+            }
         }
 
-        /// The peer answered. Record success so the half-open trial is not
-        /// wasted. Do not change the score and do not mark the peer online.
-        #[tokio::test]
-        async fn answered_pull_rejections_close_the_breaker_without_score_or_online() {
-            let reasons = [
-                RejectionReason::RateLimited,
-                RejectionReason::HandshakeRequired(None),
-                RejectionReason::GossipDisabled,
-            ];
-            for (index, reason) in reasons.into_iter().enumerate() {
-                let client = production_client();
-                let (peer_list, peer_id, initial_score) = offline_peer(index as u8 + 2);
-                open_breaker(&client, &peer_id);
+        // Sequence: 50 -> +1 (fast) -> +1 (normal) -> -1 (slow) -> -1 (NetworkError = -1, not -3)
+        let pl = PeerList::test_mock().unwrap();
+        let (pid, peer) = default_peer(2);
+        pl.add_or_update_peer(peer, true);
+        for (dt, res, expected) in [
+            (
+                Duration::from_millis(100),
+                Ok(GossipResponse::Accepted(())),
+                51_u16,
+            ),
+            (
+                Duration::from_millis(1500),
+                Ok(GossipResponse::Accepted(())),
+                52,
+            ),
+            (Duration::from_secs(3), Ok(GossipResponse::Accepted(())), 51),
+            (
+                Duration::from_millis(500),
+                Err(GossipError::Network("timeout".into())),
+                50,
+            ),
+        ] {
+            GossipClient::handle_data_retrieval_score(&pl, &res, &pid, dt, &client.circuit_breaker);
+            assert_eq!(score_and_online(&pl, &pid).0, expected);
+        }
 
-                GossipClient::handle_data_retrieval_score::<()>(
-                    &peer_list,
-                    &Ok(GossipResponse::Rejected(reason)),
-                    &peer_id,
+        // Accepted(()) & Accepted(Some(())): raise score, mark online, clear not_gossiping, close breaker
+        for use_option in [false, true] {
+            let c = prod_client();
+            let (pl, pid, initial) = setup_offline_open_peer(&c, if use_option { 12 } else { 1 });
+            pl.mark_not_gossiping(&pid);
+            if use_option {
+                GossipClient::handle_data_retrieval_score(
+                    &pl,
+                    &Ok(GossipResponse::Accepted(Some(()))),
+                    &pid,
                     Duration::from_millis(100),
-                    &client.circuit_breaker,
+                    &c.circuit_breaker,
                 );
-
-                let (score, online) = score_and_online(&peer_list, &peer_id);
-                assert_eq!(score, initial_score, "{reason:?} must not change the score");
-                assert!(!online, "{reason:?} must not mark the peer online");
-                assert!(
-                    client.circuit_breaker.would_allow(&peer_id),
-                    "{reason:?} is an answer and must close the breaker"
-                );
-            }
-        }
-
-        /// A rejection the push path treats as a failure records a failure
-        /// and does not raise the score.
-        #[tokio::test]
-        async fn other_pull_rejection_records_a_failure_and_does_not_raise_the_score() {
-            let client = production_client();
-            let (peer_list, peer_id, initial_score) = offline_peer(8);
-            open_breaker(&client, &peer_id);
-
-            GossipClient::handle_data_retrieval_score::<()>(
-                &peer_list,
-                &Ok(GossipResponse::Rejected(RejectionReason::ChainIdMismatch)),
-                &peer_id,
-                Duration::from_millis(100),
-                &client.circuit_breaker,
-            );
-
-            let (score, online) = score_and_online(&peer_list, &peer_id);
-            assert!(
-                score < initial_score,
-                "a hard pull rejection must not raise the score"
-            );
-            assert!(
-                !online,
-                "a hard pull rejection must not mark the peer online"
-            );
-            assert!(
-                !client.circuit_breaker.would_allow(&peer_id),
-                "a hard pull rejection records a failure"
-            );
-        }
-
-        /// A transport error records a failure, lowers the score, and does
-        /// not mark the peer online.
-        #[tokio::test]
-        async fn pull_error_records_a_failure_and_stays_offline() {
-            let client = production_client();
-            let (peer_list, peer_id, initial_score) = offline_peer(9);
-            open_breaker(&client, &peer_id);
-
-            GossipClient::handle_data_retrieval_score::<()>(
-                &peer_list,
-                &Err(GossipError::Network("timeout".to_string())),
-                &peer_id,
-                Duration::from_millis(100),
-                &client.circuit_breaker,
-            );
-
-            let (score, online) = score_and_online(&peer_list, &peer_id);
-            assert!(score < initial_score, "a pull error must lower the score");
-            assert!(!online, "a pull error must not mark the peer online");
-            assert!(
-                !client.circuit_breaker.would_allow(&peer_id),
-                "a pull error records a failure"
-            );
-        }
-
-        /// `Accepted(None)` is the chunk-fetch miss and a pull miss. It must
-        /// not raise the score, mark the peer online, or clear
-        /// `not_gossiping`. It must close the breaker.
-        #[tokio::test]
-        async fn empty_pull_is_an_answer_and_not_a_delivery() {
-            for response_time in [Duration::from_millis(100), Duration::from_secs(3)] {
-                let client = production_client();
-                let (peer_list, peer_id, initial_score) = offline_peer(11);
-                open_breaker(&client, &peer_id);
-                peer_list.mark_not_gossiping(&peer_id);
-
+            } else {
                 GossipClient::handle_data_retrieval_score(
-                    &peer_list,
-                    &Ok(GossipResponse::Accepted(None::<()>)),
-                    &peer_id,
-                    response_time,
-                    &client.circuit_breaker,
-                );
-
-                let (score, online) = score_and_online(&peer_list, &peer_id);
-                assert_eq!(
-                    score, initial_score,
-                    "an empty body at {response_time:?} must not change the score"
-                );
-                assert!(!online, "an empty body must not mark the peer online");
-                assert!(
-                    peer_list.is_not_gossiping(&peer_id),
-                    "an empty body must not clear not_gossiping"
-                );
-                assert!(
-                    client.circuit_breaker.would_allow(&peer_id),
-                    "an empty body is an answer and must close the breaker"
+                    &pl,
+                    &Ok(GossipResponse::Accepted(())),
+                    &pid,
+                    Duration::from_millis(100),
+                    &c.circuit_breaker,
                 );
             }
+            let (score, online) = score_and_online(&pl, &pid);
+            assert!(
+                score > initial
+                    && online
+                    && !pl.is_not_gossiping(&pid)
+                    && c.circuit_breaker.would_allow(&pid)
+            );
         }
 
-        /// `Accepted(Some)` stays a delivery, including the `not_gossiping` clear.
-        #[tokio::test]
-        async fn accepted_some_is_still_a_delivery() {
-            let client = production_client();
-            let (peer_list, peer_id, initial_score) = offline_peer(12);
-            open_breaker(&client, &peer_id);
-            peer_list.mark_not_gossiping(&peer_id);
-
+        // Accepted(None): answer, not a delivery — score/online/not_gossiping unchanged, breaker closes
+        for dt in [Duration::from_millis(100), Duration::from_secs(3)] {
+            let c = prod_client();
+            let (pl, pid, initial) = setup_offline_open_peer(&c, 11);
+            pl.mark_not_gossiping(&pid);
             GossipClient::handle_data_retrieval_score(
-                &peer_list,
-                &Ok(GossipResponse::Accepted(Some(()))),
-                &peer_id,
-                Duration::from_millis(100),
-                &client.circuit_breaker,
+                &pl,
+                &Ok(GossipResponse::Accepted(None::<()>)),
+                &pid,
+                dt,
+                &c.circuit_breaker,
             );
+            let (score, online) = score_and_online(&pl, &pid);
+            assert_eq!(score, initial);
+            assert!(!online && pl.is_not_gossiping(&pid) && c.circuit_breaker.would_allow(&pid));
+        }
 
-            let (score, online) = score_and_online(&peer_list, &peer_id);
-            assert!(score > initial_score, "a fast body must raise the score");
-            assert!(online, "a body marks the peer online");
-            assert!(
-                !peer_list.is_not_gossiping(&peer_id),
-                "a body clears not_gossiping"
+        // Soft rejections close breaker without score/online change; hard rejection & error lower score and keep breaker open
+        for (id, res, expect_close, expect_lower) in [
+            (
+                2,
+                Ok(GossipResponse::<()>::Rejected(RejectionReason::RateLimited)),
+                true,
+                false,
+            ),
+            (
+                3,
+                Ok(GossipResponse::Rejected(
+                    RejectionReason::HandshakeRequired(None),
+                )),
+                true,
+                false,
+            ),
+            (
+                4,
+                Ok(GossipResponse::Rejected(RejectionReason::GossipDisabled)),
+                true,
+                false,
+            ),
+            (
+                8,
+                Ok(GossipResponse::Rejected(RejectionReason::ChainIdMismatch)),
+                false,
+                true,
+            ),
+            (9, Err(GossipError::Network("timeout".into())), false, true),
+        ] {
+            let c = prod_client();
+            let (pl, pid, initial) = setup_offline_open_peer(&c, id);
+            GossipClient::handle_data_retrieval_score(
+                &pl,
+                &res,
+                &pid,
+                Duration::from_millis(100),
+                &c.circuit_breaker,
             );
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "a body closes the breaker"
-            );
+            let (score, online) = score_and_online(&pl, &pid);
+            assert_eq!(score < initial, expect_lower);
+            if !expect_lower {
+                assert_eq!(score, initial);
+            }
+            assert!(!online);
+            assert_eq!(c.circuit_breaker.would_allow(&pid), expect_close);
+        }
+
+        // Concurrent updates stay within PeerScore::MAX
+        let pl = Arc::new(PeerList::test_mock().unwrap());
+        let c = Arc::new(test_client());
+        let (pid, peer) = default_peer(1);
+        pl.add_or_update_peer(peer, true);
+        let mut set = JoinSet::new();
+        for i in 0..20 {
+            let (pl, c) = (Arc::clone(&pl), Arc::clone(&c));
+            set.spawn(async move {
+                let dt = [
+                    Duration::from_millis(300),
+                    Duration::from_millis(1500),
+                    Duration::from_secs(3),
+                ][i % 3];
+                let res = if i % 4 == 0 {
+                    Err(GossipError::Network("test".into()))
+                } else {
+                    Ok(GossipResponse::Accepted(()))
+                };
+                GossipClient::handle_data_retrieval_score(&pl, &res, &pid, dt, &c.circuit_breaker);
+            });
+        }
+        while set.join_next().await.is_some() {}
+        assert!(pl.get_peer(&pid).unwrap().reputation_score.get() <= PeerScore::MAX);
+    }
+
+    fn push_cache_key() -> GossipCacheKey {
+        GossipCacheKey::Block(H256::zero())
+    }
+
+    fn peer_has_data(cache: &GossipCache, peer_id: IrysPeerId) -> bool {
+        cache
+            .peers_that_have_seen(&push_cache_key())
+            .unwrap()
+            .contains(&peer_id)
+    }
+
+    fn sample_announcement() -> wire_types::ChunkAnnouncement {
+        wire_types::ChunkAnnouncement {
+            data_root: irys_types::DataRoot(H256::zero()),
+            data_size: 32,
+            tx_offset: irys_types::TxChunkOffset::from(0),
+            chunk_path_hash: H256::zero(),
         }
     }
 
-    mod push_delivery_tests {
-        use super::*;
-        use irys_types::{PeerAddress, PeerListItem, PeerScore, RethPeerInfo};
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-        use std::time::{SystemTime, UNIX_EPOCH};
+    fn finish_push(
+        client: &GossipClient,
+        pl: &PeerList,
+        pid: &IrysPeerId,
+        res: &GossipResult<GossipResponse<()>>,
+        cache: &GossipCache,
+    ) {
+        GossipClient::complete_push(
+            pl,
+            res,
+            pid,
+            &client.circuit_breaker,
+            cache,
+            push_cache_key(),
+            "test push",
+        );
+    }
 
-        fn create_test_peer(id: u8) -> (IrysPeerId, IrysAddress, PeerListItem) {
-            let mining_addr = IrysAddress::from([id; 20]);
-            let peer_id = IrysPeerId::from(mining_addr);
-            let peer_address = PeerAddress {
-                gossip: SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, id)),
-                    8000 + id as u16,
-                ),
-                api: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, id)), 9000 + id as u16),
-                execution: RethPeerInfo::default(),
-            };
-            let peer = PeerListItem {
-                peer_id,
-                mining_address: mining_addr,
-                address: peer_address,
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 100,
-                is_online: true,
-                last_seen: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-                protocol_version: Default::default(),
-                ..Default::default()
-            };
-            (peer_id, mining_addr, peer)
-        }
+    fn rate_limited_server() -> MockHttpServer {
+        let body = rejection_body(RejectionReason::RateLimited);
+        MockHttpServer::router(move |_| (200, body.clone(), "application/json"))
+    }
 
-        fn scored_peer() -> (PeerList, IrysPeerId, u16) {
-            let peer_list = PeerList::test_mock().expect("peer list");
-            let (peer_id, _, peer) = create_test_peer(1);
-            peer_list.add_or_update_peer(peer, true);
-            let score = peer_list
-                .get_peer(&peer_id)
-                .expect("peer")
-                .reputation_score
-                .get();
-            (peer_list, peer_id, score)
-        }
-
-        fn production_client() -> GossipClient {
-            GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(1),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([1_u8; 20]),
-                CircuitBreakerConfig::p2p_defaults(),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            )
-        }
-
-        fn cache_key() -> GossipCacheKey {
-            GossipCacheKey::Block(H256::zero())
-        }
-
-        fn peer_has_data(cache: &GossipCache, peer_id: IrysPeerId) -> bool {
-            cache
-                .peers_that_have_seen(&cache_key())
-                .expect("cache")
-                .contains(&peer_id)
-        }
-
-        fn finish_push(
-            client: &GossipClient,
-            peer_list: &PeerList,
-            peer_id: &IrysPeerId,
-            result: &GossipResult<GossipResponse<()>>,
-            cache: &GossipCache,
-        ) {
-            GossipClient::complete_push(
-                peer_list,
-                result,
-                peer_id,
-                &client.circuit_breaker,
-                cache,
-                cache_key(),
-                "test push",
-            );
-        }
-
-        /// Open the breaker, then spend one trial so the peer is half-open
-        /// with trials still left. A soft answer must close this state.
-        fn enter_half_open(client: &GossipClient, peer_id: &IrysPeerId) {
-            for _ in 0..5 {
-                client.circuit_breaker.record_failure(peer_id);
+    fn old_announce_server(a_hits: Arc<AtomicUsize>, c_hits: Arc<AtomicUsize>) -> MockHttpServer {
+        let accepted = json_body(&GossipResponse::<()>::Accepted(()));
+        MockHttpServer::router(move |path| {
+            if path.contains("/chunk_announce") {
+                a_hits.fetch_add(1, Ordering::SeqCst);
+                (404, String::new(), "text/plain")
+            } else {
+                c_hits.fetch_add(1, Ordering::SeqCst);
+                (200, accepted.clone(), "application/json")
             }
-            assert!(
-                !client.circuit_breaker.would_allow(peer_id),
-                "precondition: breaker is open and the cooldown has not elapsed"
-            );
-            assert!(
-                client.circuit_breaker.begin_probe(peer_id),
-                "precondition: breaker is half-open"
-            );
-            assert_eq!(client.circuit_breaker.metrics().half_open_count, 1);
-        }
+        })
+    }
 
-        fn assert_answer_closed_the_breaker(client: &GossipClient, peer_id: &IrysPeerId) {
-            let metrics = client.circuit_breaker.metrics();
-            assert_eq!(
-                metrics.open_count, 0,
-                "a peer that answers is reachable, so the breaker must not stay open"
-            );
-            assert_eq!(
-                metrics.half_open_count, 0,
-                "a peer that answers is reachable, so a half-open breaker closes"
-            );
-            assert!(
-                client.circuit_breaker.is_available(peer_id),
-                "a peer that answers stays reachable"
-            );
-        }
+    #[tokio::test]
+    async fn push_scoring_seen_cache_and_breaker_outcomes() {
+        // Accepted push raises score and records seen
+        let client = prod_client();
+        let pl = PeerList::test_mock().unwrap();
+        let (pid, peer) = default_peer(1);
+        pl.add_or_update_peer(peer, true);
+        let initial = score_and_online(&pl, &pid).0;
+        let cache = GossipCache::new();
+        let ok = Ok(GossipResponse::<()>::Accepted(()));
+        finish_push(&client, &pl, &pid, &ok, &cache);
+        assert!(score_and_online(&pl, &pid).0 > initial && push_response_accepted(&ok));
+        assert!(peer_has_data(&cache, pid) && client.circuit_breaker.is_available(&pid));
 
-        #[tokio::test]
-        async fn accepted_push_raises_score_and_counts_as_delivery() {
-            let client = production_client();
-            let (peer_list, peer_id, initial) = scored_peer();
-            let cache = GossipCache::new();
-            let result = Ok(GossipResponse::<()>::Accepted(()));
-
-            finish_push(&client, &peer_list, &peer_id, &result, &cache);
-
-            let updated = peer_list
-                .get_peer(&peer_id)
-                .expect("peer")
-                .reputation_score
-                .get();
-            assert!(updated > initial);
-            assert!(push_response_accepted(&result));
-            assert!(peer_has_data(&cache, peer_id));
-            assert!(client.circuit_breaker.is_available(&peer_id));
-        }
-
-        #[tokio::test]
-        async fn rate_limited_push_does_not_score_or_open_the_breaker() {
-            let cases = [
+        // Soft rejections & RateLimited close half-open breaker without score, online, or seen
+        for (res, repeat, expect_rl) in [
+            (
                 Ok(GossipResponse::<()>::Rejected(RejectionReason::RateLimited)),
-                Err(GossipError::RateLimited),
-            ];
-            for result in cases {
-                let client = production_client();
-                let (peer_list, peer_id, initial) = scored_peer();
-                let cache = GossipCache::new();
-                peer_list.set_is_online_by_peer_id(&peer_id, false);
-                enter_half_open(&client, &peer_id);
-
-                for _ in 0..5 {
-                    finish_push(&client, &peer_list, &peer_id, &result, &cache);
-                }
-
-                let updated = peer_list
-                    .get_peer(&peer_id)
-                    .expect("peer")
-                    .reputation_score
-                    .get();
-                assert_eq!(updated, initial);
-                assert!(
-                    !peer_list.get_peer(&peer_id).expect("peer").is_online,
-                    "a rate limit is not a delivery and must not mark the peer online"
-                );
-                assert!(!push_response_accepted(&result));
-                assert!(push_response_rate_limited(&result));
-                assert!(!peer_has_data(&cache, peer_id));
-                assert_answer_closed_the_breaker(&client, &peer_id);
-            }
-        }
-
-        #[tokio::test]
-        async fn gossip_disabled_push_does_not_score_or_open_the_breaker() {
-            let client = production_client();
-            let (peer_list, peer_id, initial) = scored_peer();
-            let cache = GossipCache::new();
-            let result = Ok(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-            peer_list.set_is_online_by_peer_id(&peer_id, false);
-            enter_half_open(&client, &peer_id);
-
-            for _ in 0..5 {
-                finish_push(&client, &peer_list, &peer_id, &result, &cache);
-            }
-
-            let updated = peer_list
-                .get_peer(&peer_id)
-                .expect("peer")
-                .reputation_score
-                .get();
-            assert_eq!(updated, initial);
-            assert!(
-                !peer_list.get_peer(&peer_id).expect("peer").is_online,
-                "gossip paused on purpose must not mark the peer online"
-            );
-            assert!(!push_response_accepted(&result));
-            assert!(!peer_has_data(&cache, peer_id));
-            assert_answer_closed_the_breaker(&client, &peer_id);
-        }
-
-        #[tokio::test]
-        async fn handshake_required_push_closes_half_open_breaker_without_score() {
-            let client = production_client();
-            let (peer_list, peer_id, initial) = scored_peer();
-            let cache = GossipCache::new();
-            let result = Ok(GossipResponse::<()>::Rejected(
-                RejectionReason::HandshakeRequired(None),
-            ));
-            peer_list.set_is_online_by_peer_id(&peer_id, false);
-            enter_half_open(&client, &peer_id);
-
-            finish_push(&client, &peer_list, &peer_id, &result, &cache);
-
-            let updated = peer_list
-                .get_peer(&peer_id)
-                .expect("peer")
-                .reputation_score
-                .get();
-            assert_eq!(updated, initial);
-            assert!(!peer_list.get_peer(&peer_id).expect("peer").is_online);
-            assert!(!push_response_accepted(&result));
-            assert!(!peer_has_data(&cache, peer_id));
-            assert_answer_closed_the_breaker(&client, &peer_id);
-        }
-
-        #[tokio::test]
-        async fn hard_rejection_is_not_a_delivery_and_trips_the_breaker() {
-            let client = production_client();
-            let (peer_list, peer_id, initial) = scored_peer();
-            let cache = GossipCache::new();
-            let result = Ok(GossipResponse::<()>::Rejected(RejectionReason::InvalidData));
-
-            for _ in 0..5 {
-                finish_push(&client, &peer_list, &peer_id, &result, &cache);
-            }
-
-            let updated = peer_list
-                .get_peer(&peer_id)
-                .expect("peer")
-                .reputation_score
-                .get();
-            assert!(updated < initial);
-            assert!(!push_response_accepted(&result));
-            assert!(!peer_has_data(&cache, peer_id));
-            assert!(!client.circuit_breaker.is_available(&peer_id));
-        }
-
-        /// Longer than the rate-limit backoff, so a push that takes the last
-        /// half-open trial cannot refill that window before the test checks.
-        const PUSH_TRIAL_COOLDOWN: Duration = Duration::from_millis(100);
-
-        /// Ordinary admission waits out the open cooldown. `begin_probe` does not.
-        async fn wait_out_open_cooldown() {
-            tokio::time::sleep(PUSH_TRIAL_COOLDOWN + Duration::from_millis(20)).await;
-        }
-
-        /// Two recovery trials. `begin_probe` spends the first after the open
-        /// cooldown, so the push has one left.
-        fn client_with_one_push_trial_left() -> GossipClient {
-            use irys_utils::circuit_breaker::{FailureThreshold, RecoveryAttempts};
-            use std::num::NonZeroU32;
-
-            let mut config = CircuitBreakerConfig::p2p_defaults();
-            config.failure_threshold = FailureThreshold::new(NonZeroU32::new(1).expect("1"));
-            config.recovery_attempts = RecoveryAttempts::new(NonZeroU32::new(2).expect("2"));
-            config.cooldown_duration = PUSH_TRIAL_COOLDOWN;
-            GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(2),
-                IrysAddress::from([3_u8; 20]),
-                IrysPeerId::from([4_u8; 20]),
-                config,
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            )
-            .with_push_backpressure_backoff(Duration::from_millis(5))
-        }
-
-        /// Answers every push with `RateLimited` and counts the requests.
-        struct RateLimitedPeer {
-            addr: SocketAddr,
-            hits: Arc<AtomicUsize>,
-            stop: Arc<std::sync::atomic::AtomicBool>,
-            handle: Option<std::thread::JoinHandle<()>>,
-        }
-
-        impl RateLimitedPeer {
-            fn spawn() -> Self {
-                use std::io::Write as _;
-
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                let hits = Arc::new(AtomicUsize::new(0));
-                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let hits_thread = Arc::clone(&hits);
-                let stop_thread = Arc::clone(&stop);
-                let body = serde_json::to_string(&GossipResponse::<()>::Rejected(
-                    RejectionReason::RateLimited,
-                ))
-                .expect("rate-limit body");
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let handle = std::thread::spawn(move || {
-                    while !stop_thread.load(Ordering::SeqCst) {
-                        let Ok((mut stream, _)) = listener.accept() else {
-                            break;
-                        };
-                        if stop_thread.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .expect("read timeout");
-                        stream
-                            .set_write_timeout(Some(Duration::from_secs(2)))
-                            .expect("write timeout");
-                        if read_http_request(&mut stream).is_err() {
-                            continue;
-                        }
-                        hits_thread.fetch_add(1, Ordering::SeqCst);
-                        if stream.write_all(response.as_bytes()).is_err() {
-                            continue;
-                        }
-                        let _ = stream.flush();
-                    }
-                });
-                std::thread::sleep(Duration::from_millis(50));
-                Self {
-                    addr,
-                    hits,
-                    stop,
-                    handle: Some(handle),
-                }
-            }
-        }
-
-        impl Drop for RateLimitedPeer {
-            fn drop(&mut self) {
-                self.stop.store(true, Ordering::SeqCst);
-                let _ = std::net::TcpStream::connect(self.addr);
-                if let Some(handle) = self.handle.take() {
-                    let _ = handle.join();
-                }
-            }
-        }
-
-        fn content_length_of(headers: &str) -> usize {
-            for line in headers.split("\r\n") {
-                let Some((name, value)) = line.split_once(':') else {
-                    continue;
-                };
-                if name.eq_ignore_ascii_case("content-length") {
-                    return value.trim().parse().unwrap_or(0);
-                }
-            }
-            0
-        }
-
-        fn read_http_request(stream: &mut std::net::TcpStream) -> std::io::Result<String> {
-            use std::io::Read as _;
-
-            let mut buf = Vec::with_capacity(1024);
-            let mut tmp = [0_u8; 1024];
-            loop {
-                let n = stream.read(&mut tmp)?;
-                if n == 0 {
-                    return Ok(String::new());
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n")
-                else {
-                    if buf.len() > 1024 * 1024 {
-                        return Ok(String::new());
-                    }
-                    continue;
-                };
-                let headers = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
-                let content_length = content_length_of(headers);
-                if buf.len() - (header_end + 4) >= content_length {
-                    let path = headers
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("")
-                        .to_string();
-                    return Ok(path);
-                }
-            }
-        }
-
-        fn peer_aimed_at(id: u8, addr: SocketAddr) -> (PeerList, IrysPeerId, PeerListItem, u16) {
-            let peer_list = PeerList::test_mock().expect("peer list");
-            let (peer_id, _, mut peer) = create_test_peer(id);
-            peer.address.gossip = addr;
-            peer.address.api = addr;
+                5,
+                true,
+            ),
+            (Err(GossipError::RateLimited), 5, true),
+            (
+                Ok(GossipResponse::Rejected(RejectionReason::GossipDisabled)),
+                5,
+                false,
+            ),
+            (
+                Ok(GossipResponse::Rejected(
+                    RejectionReason::HandshakeRequired(None),
+                )),
+                1,
+                false,
+            ),
+        ] {
+            let client = prod_client();
+            let pl = PeerList::test_mock().unwrap();
+            let (pid, mut peer) = default_peer(2);
             peer.is_online = false;
-            peer_list.add_or_update_peer(peer.clone(), true);
-            let score = peer_list
-                .get_peer(&peer_id)
-                .expect("peer")
-                .reputation_score
-                .get();
-            (peer_list, peer_id, peer, score)
-        }
-
-        /// The push has one half-open trial. Every rate-limit retry must use
-        /// that trial, and the answer must close the breaker.
-        fn assert_rate_limited_retries_take_one_trial(
-            client: &GossipClient,
-            peer_list: &PeerList,
-            peer_id: &IrysPeerId,
-            initial_score: u16,
-            hits: &AtomicUsize,
-            result: &GossipResult<GossipResponse<()>>,
-            cache: &GossipCache,
-        ) {
-            let expected_pushes = usize::try_from(PUSH_BACKPRESSURE_RETRIES + 1).expect("fits");
-            assert_eq!(
-                hits.load(Ordering::SeqCst),
-                expected_pushes,
-                "one admission must cover every rate-limit retry, got {result:?}"
-            );
-            assert!(
-                matches!(
-                    result,
-                    Ok(GossipResponse::Rejected(RejectionReason::RateLimited))
-                ),
-                "the push finishes on the rate limit, not on an open breaker: {result:?}"
-            );
-            assert!(
-                !client.circuit_breaker.begin_probe(peer_id),
-                "the push took the last half-open trial"
-            );
-            assert!(
-                !client.circuit_breaker.would_allow(peer_id),
-                "the trial is taken and not yet settled"
-            );
-            assert_eq!(client.circuit_breaker.metrics().half_open_count, 1);
-
-            finish_push(client, peer_list, peer_id, result, cache);
-
-            let peer = peer_list.get_peer(peer_id).expect("peer");
-            assert_eq!(peer.reputation_score.get(), initial_score);
-            assert!(
-                !peer.is_online,
-                "a rate limit is not a delivery and must not mark the peer online"
-            );
-            assert!(!peer_has_data(cache, *peer_id));
-            let metrics = client.circuit_breaker.metrics();
-            assert_eq!(metrics.open_count, 0);
-            assert_eq!(
-                metrics.half_open_count, 0,
-                "a rate-limited answer closes the half-open breaker"
-            );
-            assert!(
-                client.circuit_breaker.begin_probe(peer_id),
-                "the source-peer body pull is admitted once the answer closes the breaker"
-            );
-        }
-
-        #[tokio::test]
-        async fn preserialized_push_rate_limited_during_half_open_takes_one_trial() {
-            let server = RateLimitedPeer::spawn();
-            let client = client_with_one_push_trial_left();
-            let (peer_list, peer_id, _, initial_score) = peer_aimed_at(4, server.addr);
+            pl.add_or_update_peer(peer, true);
+            let initial = score_and_online(&pl, &pid).0;
             let cache = GossipCache::new();
-            client.circuit_breaker.record_failure(&peer_id);
-            wait_out_open_cooldown().await;
-            assert!(
-                client.circuit_breaker.begin_probe(&peer_id),
-                "precondition: half-open, one trial spent, one left"
-            );
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "precondition: one half-open trial remains"
-            );
+            enter_half_open(&client, &pid);
+            for _ in 0..repeat {
+                finish_push(&client, &pl, &pid, &res, &cache);
+            }
+            let (score, online) = score_and_online(&pl, &pid);
+            assert_eq!(score, initial);
+            assert!(!online && !push_response_accepted(&res) && !peer_has_data(&cache, pid));
+            assert_eq!(push_response_rate_limited(&res), expect_rl);
+            assert_breaker_closed(&client, &pid);
+        }
 
-            let result = client
+        // Hard rejection lowers score, is not a delivery, and trips breaker
+        let client = prod_client();
+        let pl = PeerList::test_mock().unwrap();
+        let (pid, peer) = default_peer(3);
+        pl.add_or_update_peer(peer, true);
+        let initial = score_and_online(&pl, &pid).0;
+        let cache = GossipCache::new();
+        let hard = Ok(GossipResponse::<()>::Rejected(RejectionReason::InvalidData));
+        for _ in 0..5 {
+            finish_push(&client, &pl, &pid, &hard, &cache);
+        }
+        assert!(score_and_online(&pl, &pid).0 < initial);
+        assert!(!push_response_accepted(&hard) && !peer_has_data(&cache, pid));
+        assert!(!client.circuit_breaker.is_available(&pid));
+    }
+
+    /// Push has one half-open trial; every rate-limit retry must reuse it and
+    /// the answer must close the breaker.
+    #[rstest]
+    #[case::preserialized(true)]
+    #[case::data(false)]
+    #[tokio::test]
+    async fn push_rate_limited_during_half_open_takes_one_trial(#[case] preserialized: bool) {
+        let srv = rate_limited_server();
+        let client = client_with_trials(2, PUSH_TRIAL_COOLDOWN);
+        let pl = PeerList::test_mock().unwrap();
+        let (pid, peer) = add_peer(&pl, 4, srv.addr, false, PeerScore::INITIAL);
+        let initial = score_and_online(&pl, &pid).0;
+        let cache = GossipCache::new();
+
+        client.circuit_breaker.record_failure(&pid);
+        tokio::time::sleep(PUSH_TRIAL_COOLDOWN + Duration::from_millis(20)).await;
+        assert!(
+            client.circuit_breaker.begin_probe(&pid) && client.circuit_breaker.would_allow(&pid)
+        );
+
+        let res = if preserialized {
+            client
                 .push_preserialized_with_backoff(
-                    &peer_id,
-                    &server.addr,
+                    &pid,
+                    &srv.addr,
                     GossipRoutes::Chunk,
                     bytes::Bytes::from_static(b"{}"),
                 )
-                .await;
-
-            assert_rate_limited_retries_take_one_trial(
-                &client,
-                &peer_list,
-                &peer_id,
-                initial_score,
-                &server.hits,
-                &result,
-                &cache,
-            );
-        }
-
-        #[tokio::test]
-        async fn data_push_rate_limited_during_half_open_takes_one_trial() {
-            let server = RateLimitedPeer::spawn();
-            let client = client_with_one_push_trial_left();
-            let (peer_list, peer_id, peer, initial_score) = peer_aimed_at(5, server.addr);
-            let cache = GossipCache::new();
-            client.circuit_breaker.record_failure(&peer_id);
-            wait_out_open_cooldown().await;
-            assert!(client.circuit_breaker.begin_probe(&peer_id));
-            assert!(client.circuit_breaker.would_allow(&peer_id));
-
+                .await
+        } else {
             let data = GossipDataV2::BlockBody(Arc::new(BlockBody {
                 block_hash: H256::zero(),
                 data_transactions: Vec::new(),
                 commitment_transactions: Vec::new(),
             }));
-            let result = client.push_data_with_backoff(&peer_id, &peer, &data).await;
-
-            assert_rate_limited_retries_take_one_trial(
-                &client,
-                &peer_list,
-                &peer_id,
-                initial_score,
-                &server.hits,
-                &result,
-                &cache,
-            );
-        }
-
-        #[tokio::test]
-        async fn accepted_announcement_does_not_record_delivery() -> eyre::Result<()> {
-            let body = serde_json::to_string(&GossipResponse::<()>::Accepted(()))?;
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let client = production_client();
-            let (peer_list, peer_id, peer, initial_score) =
-                peer_aimed_at(8, SocketAddr::from(([127, 0, 0, 1], server.port())));
-            let cache = Arc::new(GossipCache::new());
-            let key = GossipCacheKey::Chunk(irys_types::ChunkKey(H256::zero()));
-            let announcement = wire_types::ChunkAnnouncement {
-                data_root: irys_types::DataRoot(H256::zero()),
-                data_size: 32,
-                tx_offset: irys_types::TxChunkOffset::from(0),
-                chunk_path_hash: H256::zero(),
-            };
-
-            let lazy = LazyPreserialized::new(Arc::new(GossipDataV2::Chunk(Arc::new(
-                irys_types::UnpackedChunk::default(),
-            ))));
-            client.send_chunk_announcement_detached(
-                (&peer_id, &peer),
-                announcement,
-                Some(lazy.clone()),
-                &peer_list,
-                Arc::clone(&cache),
-                key,
-            );
-            crate::tests::util::poll_until(Duration::from_secs(5), "offer completed", || {
-                Arc::strong_count(&cache) == 1
-            })
-            .await?;
-
-            assert!(
-                !lazy.is_serialized(),
-                "accepted announcement must not serialize the fallback chunk body"
-            );
-
-            let scored = peer_list
-                .get_peer(&peer_id)
-                .ok_or_else(|| eyre::eyre!("peer missing"))?;
-            assert!(scored.is_online, "acceptance still settles peer health");
-            assert!(scored.reputation_score.get() > initial_score);
-            assert!(
-                !cache.peers_that_have_seen(&key)?.contains(&peer_id),
-                "an accepted announcement must leave the peer eligible for a later broadcast"
-            );
-            Ok(())
-        }
-
-        /// The announcement takes the last half-open trial. A 404 must still
-        /// push the body, and that trial must be settled so the peer is not
-        /// blocked for a cooldown.
-        #[tokio::test]
-        async fn announce_404_with_the_last_half_open_trial_still_pushes_the_body() {
-            use irys_utils::circuit_breaker::{FailureThreshold, RecoveryAttempts};
-            use std::num::NonZeroU32;
-
-            let announce_hits = Arc::new(AtomicUsize::new(0));
-            let chunk_hits = Arc::new(AtomicUsize::new(0));
-            let server =
-                OldAnnouncePeer::spawn(Arc::clone(&announce_hits), Arc::clone(&chunk_hits));
-
-            let mut config = CircuitBreakerConfig::p2p_defaults();
-            config.failure_threshold = FailureThreshold::new(NonZeroU32::new(1).expect("1"));
-            config.recovery_attempts = RecoveryAttempts::new(NonZeroU32::new(1).expect("1"));
-            config.cooldown_duration = Duration::from_millis(200);
-            let client = GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(2),
-                IrysAddress::from([6_u8; 20]),
-                IrysPeerId::from([7_u8; 20]),
-                config,
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            );
-            let (peer_list, peer_id, peer, _) = peer_aimed_at(6, server.addr);
-            let cache = Arc::new(GossipCache::new());
-            let key = GossipCacheKey::Chunk(irys_types::ChunkKey(H256::zero()));
-            client.circuit_breaker.record_failure(&peer_id);
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "precondition: the open cooldown has elapsed"
-            );
-            assert_eq!(client.circuit_breaker.metrics().half_open_count, 0);
-
-            let announcement = wire_types::ChunkAnnouncement {
-                data_root: irys_types::DataRoot(H256::zero()),
-                data_size: 32,
-                tx_offset: irys_types::TxChunkOffset::from(0),
-                chunk_path_hash: H256::zero(),
-            };
-            client.send_chunk_announcement_detached(
-                (&peer_id, &peer),
-                announcement,
-                Some(LazyPreserialized::from_preserialized(
-                    GossipRoutes::Chunk,
-                    bytes::Bytes::from_static(b"{}"),
-                )),
-                &peer_list,
-                Arc::clone(&cache),
-                key,
-            );
-
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let seen = cache.peers_that_have_seen(&key).expect("seen cache");
-                if seen.contains(&peer_id) {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "fallback push was not accepted; announce={} chunk={}",
-                    announce_hits.load(Ordering::SeqCst),
-                    chunk_hits.load(Ordering::SeqCst)
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-
-            assert_eq!(announce_hits.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                chunk_hits.load(Ordering::SeqCst),
-                1,
-                "the body must be pushed"
-            );
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "the 404 must settle the half-open trial"
-            );
-            assert_eq!(client.circuit_breaker.metrics().half_open_count, 0);
-            assert_eq!(client.circuit_breaker.metrics().open_count, 0);
-        }
-
-        /// The announcement takes the last half-open trial. Every rate-limit
-        /// retry must reuse it. The body is not pushed, and a 429 does not
-        /// mark the peer as unable to announce.
-        #[tokio::test]
-        async fn rate_limited_announcement_retries_on_one_trial_without_a_body_push() {
-            let server = RateLimitedPeer::spawn();
-            let client = client_with_one_push_trial_left();
-            let (peer_list, peer_id, peer, initial_score) = peer_aimed_at(7, server.addr);
-            let cache = Arc::new(GossipCache::new());
-            let key = GossipCacheKey::Chunk(irys_types::ChunkKey(H256::zero()));
-            client.circuit_breaker.record_failure(&peer_id);
-            wait_out_open_cooldown().await;
-            assert!(client.circuit_breaker.begin_probe(&peer_id));
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "precondition: one half-open trial remains"
-            );
-
-            let announcement = wire_types::ChunkAnnouncement {
-                data_root: irys_types::DataRoot(H256::zero()),
-                data_size: 32,
-                tx_offset: irys_types::TxChunkOffset::from(0),
-                chunk_path_hash: H256::zero(),
-            };
-            client.send_chunk_announcement_detached(
-                (&peer_id, &peer),
-                announcement,
-                Some(LazyPreserialized::from_preserialized(
-                    GossipRoutes::Chunk,
-                    bytes::Bytes::from_static(b"{}"),
-                )),
-                &peer_list,
-                Arc::clone(&cache),
-                key,
-            );
-
-            let expected = usize::try_from(PUSH_BACKPRESSURE_RETRIES + 1).expect("fits");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            loop {
-                let hits = server.hits.load(Ordering::SeqCst);
-                let settled = client.circuit_breaker.would_allow(&peer_id)
-                    && client.circuit_breaker.metrics().half_open_count == 0;
-                if hits == expected && settled {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "announcement retries did not finish: hits={hits} expected={expected}"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-
-            assert_eq!(
-                server.hits.load(Ordering::SeqCst),
-                expected,
-                "retries stay on the announcement; a body push would add more requests"
-            );
-            assert!(
-                !client.peer_lacks_announce(&peer_id),
-                "a rate limit is not a missing announce route"
-            );
-            assert!(
-                !peer_has_data(&cache, peer_id),
-                "a rate limit must not record the chunk as seen"
-            );
-            let scored = peer_list.get_peer(&peer_id).expect("peer");
-            assert_eq!(scored.reputation_score.get(), initial_score);
-            assert!(!scored.is_online);
-            assert_eq!(client.circuit_breaker.metrics().open_count, 0);
-        }
-
-        /// Without a fallback body, a 404 on `/chunk_announce` remembers the
-        /// peer as lacking the route, settles the breaker trial, and pushes
-        /// nothing. Re-announcement relies on this to stay small.
-        #[tokio::test]
-        async fn announce_404_without_a_fallback_pushes_nothing() -> eyre::Result<()> {
-            let announce_hits = Arc::new(AtomicUsize::new(0));
-            let chunk_hits = Arc::new(AtomicUsize::new(0));
-            let server =
-                OldAnnouncePeer::spawn(Arc::clone(&announce_hits), Arc::clone(&chunk_hits));
-            let client = production_client();
-            let (peer_list, peer_id, peer, _) = peer_aimed_at(9, server.addr);
-            let cache = Arc::new(GossipCache::new());
-            let key = GossipCacheKey::Chunk(irys_types::ChunkKey(H256::zero()));
-            let announcement = wire_types::ChunkAnnouncement {
-                data_root: irys_types::DataRoot(H256::zero()),
-                data_size: 32,
-                tx_offset: irys_types::TxChunkOffset::from(0),
-                chunk_path_hash: H256::zero(),
-            };
-
-            client.send_chunk_announcement_detached(
-                (&peer_id, &peer),
-                announcement,
-                None,
-                &peer_list,
-                Arc::clone(&cache),
-                key,
-            );
-            crate::tests::util::poll_until(
-                Duration::from_secs(5),
-                "the 404 marked the peer",
-                || client.peer_lacks_announce(&peer_id),
-            )
-            .await?;
-            crate::tests::util::poll_until(Duration::from_secs(5), "offer completed", || {
-                Arc::strong_count(&cache) == 1
-            })
-            .await?;
-
-            assert_eq!(announce_hits.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                chunk_hits.load(Ordering::SeqCst),
-                0,
-                "no body may follow the 404"
-            );
-            assert!(!cache.peers_that_have_seen(&key)?.contains(&peer_id));
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "the 404 settles the admission trial"
-            );
-            Ok(())
-        }
-
-        /// 404 on `/chunk_announce`, then accept the body push.
-        struct OldAnnouncePeer {
-            addr: SocketAddr,
-            stop: Arc<std::sync::atomic::AtomicBool>,
-            handle: Option<std::thread::JoinHandle<()>>,
-        }
-
-        impl OldAnnouncePeer {
-            fn spawn(announce_hits: Arc<AtomicUsize>, chunk_hits: Arc<AtomicUsize>) -> Self {
-                use std::io::Write as _;
-
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let stop_thread = Arc::clone(&stop);
-                let accepted = serde_json::to_string(&GossipResponse::<()>::Accepted(()))
-                    .expect("accepted body");
-                let accepted_response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    accepted.len(),
-                    accepted
-                );
-                let missing =
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let handle = std::thread::spawn(move || {
-                    while !stop_thread.load(Ordering::SeqCst) {
-                        let Ok((mut stream, _)) = listener.accept() else {
-                            break;
-                        };
-                        if stop_thread.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .expect("read timeout");
-                        stream
-                            .set_write_timeout(Some(Duration::from_secs(2)))
-                            .expect("write timeout");
-                        let path = match read_http_request(&mut stream) {
-                            Ok(path) => path,
-                            Err(_) => continue,
-                        };
-                        let response = if path.contains("/chunk_announce") {
-                            announce_hits.fetch_add(1, Ordering::SeqCst);
-                            missing
-                        } else {
-                            chunk_hits.fetch_add(1, Ordering::SeqCst);
-                            accepted_response.as_str()
-                        };
-                        if stream.write_all(response.as_bytes()).is_err() {
-                            continue;
-                        }
-                        if stream.flush().is_err() {
-                            continue;
-                        }
-                    }
-                });
-                std::thread::sleep(Duration::from_millis(50));
-                Self {
-                    addr,
-                    stop,
-                    handle: Some(handle),
-                }
-            }
-        }
-
-        impl Drop for OldAnnouncePeer {
-            fn drop(&mut self) {
-                self.stop.store(true, Ordering::SeqCst);
-                if let Err(error) = std::net::TcpStream::connect(self.addr) {
-                    debug!(%error, "old-announce test server was already stopped");
-                }
-                if let Some(handle) = self.handle.take()
-                    && handle.join().is_err()
-                {
-                    debug!("old-announce test server thread panicked");
-                }
-            }
-        }
-    }
-
-    mod integration_timing_tests {
-        use super::*;
-
-        #[tokio::test]
-        async fn test_mock_server_with_delay_functionality() {
-            // Test that new_with_delay creates servers with appropriate delays
-            let fast_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 20);
-            let slow_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 200);
-
-            let client = reqwest::Client::new();
-
-            // Test fast server
-            let start_time = std::time::Instant::now();
-            let fast_url = format!("http://127.0.0.1:{}/", fast_server.port());
-            let fast_response = client.get(&fast_url).send().await;
-            let fast_duration = start_time.elapsed();
-
-            assert!(fast_response.is_ok(), "Fast server should respond");
-            assert!(
-                fast_duration >= Duration::from_millis(20),
-                "Fast server should have at least 20ms delay"
-            );
-            assert!(
-                fast_duration < Duration::from_millis(200),
-                "Fast server should respond quickly"
-            );
-
-            // Test slow server
-            let start_time = std::time::Instant::now();
-            let slow_url = format!("http://127.0.0.1:{}/", slow_server.port());
-            let slow_response = client.get(&slow_url).send().await;
-            let slow_duration = start_time.elapsed();
-
-            assert!(slow_response.is_ok(), "Slow server should respond");
-            assert!(
-                slow_duration >= Duration::from_millis(200),
-                "Slow server should have at least 200ms delay"
-            );
-        }
-    }
-
-    mod pull_data_from_network_tests {
-        use super::*;
-        use irys_types::IrysPeerId;
-        use proptest::prelude::*;
-        use std::collections::BTreeMap;
-
-        fn make_test_peer(id_byte: u8) -> (IrysPeerId, irys_types::PeerListItem) {
-            use irys_types::{
-                IrysAddress, PeerAddress, PeerListItem, PeerScore, ProtocolVersion, RethPeerInfo,
-            };
-            use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-            let addr = IrysAddress::from([id_byte; 20]);
-            let peer_id = IrysPeerId::from(addr);
-            let port: u16 = 9000_u16.saturating_add(u16::from(id_byte));
-            let peer = PeerListItem {
-                peer_id,
-                mining_address: addr,
-                address: PeerAddress {
-                    gossip: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port)),
-                    api: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port + 1)),
-                    execution: RethPeerInfo::default(),
-                },
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                last_seen: 0,
-                is_online: true,
-                protocol_version: ProtocolVersion::default(),
-                ..Default::default()
-            };
-            (peer_id, peer)
-        }
-
-        proptest! {
-            #[test]
-            fn cb_open_peers_excluded_from_candidate_set(
-                cb_open_flags in proptest::collection::vec(any::<bool>(), 1..=10),
-            ) {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime");
-                runtime.block_on(async {
-                    let fixture = TestFixture::new();
-                    let peer_list = irys_domain::PeerList::test_mock()
-                        .expect("test peer list");
-                    let mut expected_available_count: usize = 0;
-                    let mut expected_filtered_count: usize = 0;
-
-                    for (i, is_cb_open) in cb_open_flags.iter().enumerate() {
-                        let id_byte = u8::try_from(i + 1)
-                            .expect("test peer index fits in u8");
-                        let (peer_id, peer) = make_test_peer(id_byte);
-                        peer_list.add_or_update_peer(peer, true);
-                        if *is_cb_open {
-                            // Force CB open: record failures past the testing-config threshold (100).
-                            for _ in 0..100 {
-                                fixture.client.circuit_breaker.record_failure(&peer_id);
-                            }
-                            prop_assert!(
-                                !fixture.client.circuit_breaker.would_allow(&peer_id),
-                                "CB should be open for peer {peer_id}"
-                            );
-                            expected_filtered_count += 1;
-                        } else {
-                            expected_available_count += 1;
-                        }
-                    }
-
-                    // use_trusted_peers_only = false: test_mock's NodeConfig has empty
-                    // trusted_peers, so online_trusted_peers() always returns empty.
-                    // The top_active_peers path exercises the same filter logic.
-                    let (candidates, cb_filtered) = fixture
-                        .client
-                        .select_candidates_for_pull(&peer_list, false);
-
-                    for (peer_id, _) in &candidates {
-                        prop_assert!(
-                            fixture.client.circuit_breaker.would_allow(peer_id),
-                            "candidate {peer_id} should not have CB open"
-                        );
-                    }
-                    prop_assert!(
-                        candidates.len() <= expected_available_count.min(5),
-                        "candidate count {} exceeds available count {} (capped at 5)",
-                        candidates.len(),
-                        expected_available_count
-                    );
-                    prop_assert_eq!(
-                        cb_filtered,
-                        expected_filtered_count,
-                        "cb_filtered count must match the number of CB-open peers"
-                    );
-                    Ok(())
-                })?;
-            }
-        }
-
-        /// Selection is a filter. A half-open window with one trial left must
-        /// still have that trial after repeated selection: `would_allow` does
-        /// not move Open to HalfOpen, and a later `is_available` still grants
-        /// the trial.
-        #[tokio::test]
-        async fn select_candidates_for_pull_does_not_consume_the_recovery_trial() {
-            use irys_utils::circuit_breaker::{FailureThreshold, RecoveryAttempts};
-            use std::num::NonZeroU32;
-
-            let mut breaker_config = CircuitBreakerConfig::p2p_defaults();
-            breaker_config.failure_threshold = FailureThreshold::new(NonZeroU32::new(1).unwrap());
-            breaker_config.recovery_attempts = RecoveryAttempts::new(NonZeroU32::new(1).unwrap());
-            // Elapsed immediately, so the open breaker is selectable. A zero
-            // cooldown also refills a consumed trial at once, so the lock is
-            // the state: selection must leave the breaker Open.
-            breaker_config.cooldown_duration = Duration::ZERO;
-            let client = GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(1),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([1_u8; 20]),
-                breaker_config,
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            );
-            let peer_list = PeerList::test_mock().expect("peer list");
-            let (peer_id, peer) = make_test_peer(7);
-            peer_list.add_or_update_peer(peer, true);
-
-            client.circuit_breaker.record_failure(&peer_id);
-            let before = client.circuit_breaker.metrics();
-            assert_eq!(before.open_count, 1);
-            assert_eq!(before.half_open_count, 0);
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "cooldown has elapsed, so the peer is selectable"
-            );
-
-            for _ in 0..5 {
-                let (candidates, filtered) = client.select_candidates_for_pull(&peer_list, false);
-                assert_eq!(filtered, 0, "a selectable peer must not be filtered");
-                assert!(
-                    candidates.iter().any(|(id, _)| id == &peer_id),
-                    "the peer must stay a candidate"
-                );
-            }
-
-            let after = client.circuit_breaker.metrics();
-            assert_eq!(
-                after.open_count, 1,
-                "selection must not move the breaker to half-open"
-            );
-            assert_eq!(after.half_open_count, 0);
-            assert!(
-                client.circuit_breaker.is_available(&peer_id),
-                "the recovery trial is still available after selection"
-            );
-            let granted = client.circuit_breaker.metrics();
-            assert_eq!(granted.half_open_count, 1);
-            assert_eq!(granted.open_count, 0);
-        }
-
-        const SELECTION_TRIALS: usize = 64;
-
-        /// Six online peers, five of them `not_gossiping`. A shuffle that
-        /// keeps five can drop the one serving peer. Ranking must not.
-        #[tokio::test]
-        async fn serving_peer_is_selected_ahead_of_not_gossiping_peers() {
-            let fixture = TestFixture::new();
-            let peer_list = PeerList::test_mock().expect("peer list");
-            let mut peer_ids = Vec::with_capacity(6);
-            for id in 1..=6_u8 {
-                let (peer_id, peer) = make_test_peer(id);
-                peer_list.add_or_update_peer(peer, true);
-                peer_ids.push(peer_id);
-            }
-            let serving = peer_ids[0];
-            for peer_id in peer_ids.iter().skip(1) {
-                peer_list.mark_not_gossiping(peer_id);
-            }
-
-            for _ in 0..SELECTION_TRIALS {
-                let (candidates, filtered) =
-                    fixture.client.select_candidates_for_pull(&peer_list, false);
-                assert_eq!(filtered, 0);
-                assert_eq!(candidates.len(), 5, "not_gossiping peers still fill slots");
-                assert!(
-                    candidates.iter().any(|(id, _)| *id == serving),
-                    "the serving peer must be in every sample of 5"
-                );
-                let first_demoted = candidates
-                    .iter()
-                    .position(|(id, _)| peer_list.is_not_gossiping(id));
-                if let Some(demoted_at) = first_demoted {
-                    assert!(
-                        candidates[..demoted_at]
-                            .iter()
-                            .all(|(id, _)| !peer_list.is_not_gossiping(id)),
-                        "peers that gossip come before not_gossiping peers"
-                    );
-                }
-            }
-        }
-
-        /// GossipDisabled marks the peer. A later Healthy reply clears it,
-        /// so the peer is ranked with peers that gossip.
-        #[tokio::test]
-        async fn healthy_reply_clears_not_gossiping_and_restores_pull_rank() {
-            let fixture = TestFixture::new();
-            let peer_list = PeerList::test_mock().expect("peer list");
-            let mut peer_ids = Vec::with_capacity(6);
-            for id in 1..=6_u8 {
-                let (peer_id, peer) = make_test_peer(id);
-                peer_list.add_or_update_peer(peer, true);
-                peer_ids.push(peer_id);
-            }
-            let serving = peer_ids[0];
-            let recovered = peer_ids[1];
-            for peer_id in peer_ids.iter().skip(2) {
-                peer_list.mark_not_gossiping(peer_id);
-            }
-
-            let disabled = serde_json::to_string(&GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ))
-            .expect("serialize GossipDisabled");
-            let disabled_server =
-                MockHttpServer::new_with_response(200, &disabled, "application/json");
-            let health = fixture
-                .client
-                .check_health(
-                    &recovered,
-                    create_peer_address("127.0.0.1", disabled_server.port()),
-                    &peer_list,
-                )
-                .await
-                .expect("GossipDisabled is a reply");
-            assert_eq!(health, PeerHealth::AnsweredNotServing);
-            assert!(
-                peer_list.is_not_gossiping(&recovered),
-                "a GossipDisabled health reply marks the peer not_gossiping"
-            );
-
-            let healthy_body =
-                serde_json::to_string(&GossipResponse::Accepted(true)).expect("serialize Healthy");
-            let healthy_server =
-                MockHttpServer::new_with_response(200, &healthy_body, "application/json");
-            let health = fixture
-                .client
-                .check_health(
-                    &recovered,
-                    create_peer_address("127.0.0.1", healthy_server.port()),
-                    &peer_list,
-                )
-                .await
-                .expect("Healthy is a reply");
-            assert_eq!(health, PeerHealth::Healthy);
-            assert!(
-                !peer_list.is_not_gossiping(&recovered),
-                "Healthy clears not_gossiping"
-            );
-
-            for _ in 0..SELECTION_TRIALS {
-                let (candidates, filtered) =
-                    fixture.client.select_candidates_for_pull(&peer_list, false);
-                assert_eq!(filtered, 0);
-                assert_eq!(candidates.len(), 5);
-                assert!(
-                    candidates.iter().any(|(id, _)| *id == serving),
-                    "the peer that already gossips stays selected"
-                );
-                assert!(
-                    candidates.iter().any(|(id, _)| *id == recovered),
-                    "a peer that answered Healthy is no longer deprioritised"
-                );
-            }
-        }
-
-        #[test]
-        fn pull_kind_label_covers_all_variants() {
-            use irys_types::v2::GossipDataRequestV2;
-            use irys_types::{BlockHash, ChunkKey, H256};
-            use reth::revm::primitives::B256;
-
-            assert_eq!(
-                pull_kind_label(&GossipDataRequestV2::BlockHeader(BlockHash::zero())),
-                "header"
-            );
-            assert_eq!(
-                pull_kind_label(&GossipDataRequestV2::BlockBody(BlockHash::zero())),
-                "body"
-            );
-            assert_eq!(
-                pull_kind_label(&GossipDataRequestV2::ExecutionPayload(B256::ZERO)),
-                "payload"
-            );
-            assert_eq!(
-                pull_kind_label(&GossipDataRequestV2::Chunk(ChunkKey::default())),
-                "chunk"
-            );
-            assert_eq!(
-                pull_kind_label(&GossipDataRequestV2::Transaction(H256::zero())),
-                "transaction"
-            );
-        }
-
-        #[test]
-        fn pull_failure_reason_distinguishes_cb_from_network() {
-            let peer_id = IrysPeerId::from([0x99_u8; 20]);
-            assert_eq!(
-                pull_failure_reason(&GossipError::CircuitBreakerOpen(peer_id)),
-                "circuit_breaker_open"
-            );
-            assert_eq!(
-                pull_failure_reason(&GossipError::Network("conn".to_string())),
-                "network"
-            );
-            assert_eq!(
-                pull_failure_reason(&GossipError::PeerNetwork(
-                    PeerNetworkError::NoPeersAvailable
-                )),
-                "no_peers_available"
-            );
-            assert_eq!(
-                pull_failure_reason(&GossipError::PeerNetwork(
-                    PeerNetworkError::FailedToRequestData("boom".to_string())
-                )),
-                "failed_to_request_data"
-            );
-        }
-
-        #[test]
-        fn record_gossip_pull_failure_does_not_panic() {
-            crate::metrics::record_gossip_pull_failure("body", "circuit_breaker_open");
-            crate::metrics::record_gossip_pull_failure("body", "cb_filtered");
-            crate::metrics::record_gossip_pull_failure("body", "no_peers_available");
-            crate::metrics::record_gossip_pull_failure("header", "network");
-        }
-
-        #[test]
-        fn cb_open_error_is_not_requeued() {
-            let peer_id = IrysPeerId::from([0x42_u8; 20]);
-            let cb_err = GossipError::CircuitBreakerOpen(peer_id);
-            assert!(
-                !should_requeue_peer_after_error(&cb_err),
-                "CB-open errors must not be re-queued for retry"
-            );
-        }
-
-        #[test]
-        fn transient_errors_are_requeued() {
-            let transient = GossipError::Network("conn reset".to_string());
-            assert!(
-                should_requeue_peer_after_error(&transient),
-                "transient errors must be re-queued for retry"
-            );
-        }
-
-        #[test]
-        fn pull_data_from_network_error_format_is_deterministic_per_peer() {
-            let p1 = IrysPeerId::from([0x10_u8; 20]);
-            let p2 = IrysPeerId::from([0x20_u8; 20]);
-            let p3 = IrysPeerId::from([0x30_u8; 20]);
-
-            let mut errors: BTreeMap<IrysPeerId, GossipError> = BTreeMap::new();
-            errors.insert(p1, GossipError::Network("conn refused".to_string()));
-            errors.insert(p2, GossipError::CircuitBreakerOpen(p2));
-            errors.insert(p3, GossipError::InvalidPeer("bogus tx".to_string()));
-
-            let msg = format_pull_failure_summary("BlockBody(0x…)", &errors);
-            let lines: Vec<&str> = msg.lines().collect();
-
-            assert_eq!(
-                lines.len(),
-                4,
-                "expected 4 lines (header + 3 peers), got: {msg}"
-            );
-            assert!(lines[0].contains("after trying 3 peers"));
-            // BTreeMap iteration is by key order — p1 < p2 < p3 by byte content.
-            assert!(
-                lines[1].contains(&format!("{p1}")),
-                "first peer line: {}",
-                lines[1]
-            );
-            assert!(
-                lines[2].contains(&format!("{p2}")),
-                "second peer line: {}",
-                lines[2]
-            );
-            assert!(
-                lines[3].contains(&format!("{p3}")),
-                "third peer line: {}",
-                lines[3]
-            );
-            assert!(lines[1].contains("conn refused"));
-            assert!(lines[2].contains("Circuit breaker open"));
-            assert!(lines[3].contains("bogus tx"));
-        }
-    }
-
-    mod circuit_breaker_tests {
-        use super::*;
-        use irys_types::IrysAddress;
-
-        /// Probe `probed_peer` `count` times, each against a fresh server that
-        /// answers with `reason`, asserting the health verdict every time.
-        async fn probe_repeatedly_with_rejection(
-            client: &GossipClient,
-            peer_list: &PeerList,
-            probed_peer: &IrysPeerId,
-            reason: RejectionReason,
-            count: u32,
-            expected: PeerHealth,
-        ) {
-            let body = serde_json::to_string(&GossipResponse::<()>::Rejected(reason))
-                .expect("to serialize a rejection");
-            for _ in 0..count {
-                let server = MockHttpServer::new_with_response(200, &body, "application/json");
-                let port = server.port();
-                let health = client
-                    .check_health(
-                        probed_peer,
-                        create_peer_address("127.0.0.1", port),
-                        peer_list,
-                    )
-                    .await;
-                match health {
-                    Ok(health) => assert_eq!(health, expected),
-                    Err(err) => {
-                        // The probe returned before this server answered.
-                        // Connect so the mock's accept thread can finish, or
-                        // its `Drop` joins forever and the failure surfaces
-                        // as a hang instead.
-                        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-                        panic!("probe did not reach the peer: {err:?}");
-                    }
-                }
-            }
-        }
-
-        fn client_with_production_breaker() -> GossipClient {
-            GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(1),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([1_u8; 20]),
-                CircuitBreakerConfig::p2p_defaults(),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            )
-        }
-
-        /// A handshake request is an answer, not a fault. Recording a failure
-        /// would open the breaker and block later pulls and pushes.
-        #[tokio::test]
-        async fn repeated_handshake_required_does_not_open_the_circuit_breaker() {
-            let client = client_with_production_breaker();
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let probed_peer = IrysPeerId::from(IrysAddress::from([9_u8; 20]));
-
-            // Well past the production failure threshold of 5.
-            probe_repeatedly_with_rejection(
-                &client,
-                &peer_list,
-                &probed_peer,
-                RejectionReason::HandshakeRequired(None),
-                8,
-                PeerHealth::AnsweredNotServing,
-            )
-            .await;
-
-            assert!(
-                client.circuit_breaker.is_available(&probed_peer),
-                "a peer awaiting a handshake must stay probeable"
-            );
-        }
-
-        /// An open breaker would outlast the rate limit that caused it.
-        #[tokio::test]
-        async fn repeated_rate_limits_do_not_open_the_circuit_breaker() {
-            let client = client_with_production_breaker();
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let probed_peer = IrysPeerId::from(IrysAddress::from([11_u8; 20]));
-
-            // Well past the production failure threshold of 5.
-            probe_repeatedly_with_rejection(
-                &client,
-                &peer_list,
-                &probed_peer,
-                RejectionReason::RateLimited,
-                8,
-                PeerHealth::AnsweredNotServing,
-            )
-            .await;
-
-            assert!(
-                client.circuit_breaker.is_available(&probed_peer),
-                "a peer asking us to back off must stay probeable"
-            );
-        }
-
-        /// The control: a rejection that means "I will not serve you" must still
-        /// trip the breaker, or moving the failure record buys nothing.
-        #[tokio::test]
-        async fn repeated_unhealthy_rejections_open_the_circuit_breaker() {
-            let client = client_with_production_breaker();
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let probed_peer = IrysPeerId::from(IrysAddress::from([10_u8; 20]));
-
-            probe_repeatedly_with_rejection(
-                &client,
-                &peer_list,
-                &probed_peer,
-                RejectionReason::ChainIdMismatch,
-                5,
-                PeerHealth::Unhealthy,
-            )
-            .await;
-
-            assert!(
-                !client.circuit_breaker.is_available(&probed_peer),
-                "a peer that will not serve us must trip the breaker"
-            );
-        }
-
-        /// The health GET is the recovery probe. An open breaker must not
-        /// stop it: nothing else will close the breaker while pulls stay refused.
-        #[tokio::test]
-        async fn open_breaker_health_check_still_reaches_the_server() {
-            let client = client_with_production_breaker();
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let peer_id = IrysPeerId::from(IrysAddress::from([40_u8; 20]));
-
-            for _ in 0..5 {
-                client.circuit_breaker.record_failure(&peer_id);
-            }
-            assert!(
-                !client.circuit_breaker.would_allow(&peer_id),
-                "breaker is open and the cooldown has not elapsed"
-            );
-
-            let body = serde_json::to_string(&GossipResponse::Accepted(true)).unwrap();
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let health = client
-                .check_health(
-                    &peer_id,
-                    create_peer_address("127.0.0.1", server.port()),
-                    &peer_list,
-                )
-                .await;
-
-            assert_eq!(
-                health.expect("the health GET must run while the breaker is open"),
-                PeerHealth::Healthy
-            );
-            let metrics = client.circuit_breaker.metrics();
-            assert_eq!(metrics.open_count, 0);
-            assert_eq!(metrics.half_open_count, 0);
-        }
-
-        /// GossipDisabled means the peer will not gossip to the rest of the
-        /// network. The peer answered, so the breaker closes and the verdict
-        /// is AnsweredNotServing. The peer is not offline, and its score is
-        /// left unchanged.
-        #[tokio::test]
-        async fn gossip_disabled_health_reply_closes_the_breaker() {
-            let client = client_with_production_breaker();
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let peer_id = IrysPeerId::from(IrysAddress::from([41_u8; 20]));
-
-            for _ in 0..5 {
-                client.circuit_breaker.record_failure(&peer_id);
-            }
-            assert!(!client.circuit_breaker.would_allow(&peer_id));
-
-            let body = serde_json::to_string(&GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ))
-            .unwrap();
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let health = client
-                .check_health(
-                    &peer_id,
-                    create_peer_address("127.0.0.1", server.port()),
-                    &peer_list,
-                )
-                .await;
-
-            assert_eq!(
-                health.expect("GossipDisabled is a reply, not a transport error"),
-                PeerHealth::AnsweredNotServing
-            );
-            let metrics = client.circuit_breaker.metrics();
-            assert_eq!(metrics.open_count, 0, "success must close the open breaker");
-            assert_eq!(metrics.half_open_count, 0);
-        }
-
-        /// RateLimited and HandshakeRequired are answers. An open breaker
-        /// closes, the verdict stays AnsweredNotServing, and a handshake
-        /// requirement still asks for a handshake.
-        #[tokio::test]
-        async fn answered_not_serving_health_replies_close_an_open_breaker() {
-            let reasons = [
-                RejectionReason::RateLimited,
-                RejectionReason::HandshakeRequired(None),
-            ];
-            for (index, reason) in reasons.into_iter().enumerate() {
-                let client = client_with_production_breaker();
-                let peer_list = PeerList::test_mock().expect("to create peer list mock");
-                let peer_id =
-                    IrysPeerId::from(IrysAddress::from([50 + u8::try_from(index).unwrap(); 20]));
-
-                for _ in 0..5 {
-                    client.circuit_breaker.record_failure(&peer_id);
-                }
-                assert!(
-                    !client.circuit_breaker.would_allow(&peer_id),
-                    "precondition: breaker is open"
-                );
-
-                let body = serde_json::to_string(&GossipResponse::<()>::Rejected(reason))
-                    .expect("serialize the rejection");
-                let server = MockHttpServer::new_with_response(200, &body, "application/json");
-                let health = client
-                    .check_health(
-                        &peer_id,
-                        create_peer_address("127.0.0.1", server.port()),
-                        &peer_list,
-                    )
-                    .await;
-
-                assert_eq!(
-                    health.expect("the peer answered"),
-                    PeerHealth::AnsweredNotServing,
-                    "{reason:?} stays AnsweredNotServing"
-                );
-                assert!(
-                    client.circuit_breaker.would_allow(&peer_id),
-                    "{reason:?} is an answer and must close the breaker"
-                );
-                assert_eq!(client.circuit_breaker.metrics().open_count, 0);
-                assert!(
-                    !peer_list.is_not_gossiping(&peer_id),
-                    "{reason:?} is not GossipDisabled and must not mark not_gossiping"
-                );
-            }
-        }
-
-        /// A chain-id mismatch is still a failure. Four recorded failures leave
-        /// the breaker closed; this reply is the one that opens it.
-        #[tokio::test]
-        async fn chain_id_mismatch_health_reply_records_a_failure() {
-            let client = client_with_production_breaker();
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-            let peer_id = IrysPeerId::from(IrysAddress::from([42_u8; 20]));
-
-            for _ in 0..4 {
-                client.circuit_breaker.record_failure(&peer_id);
-            }
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "four failures stay under the production threshold"
-            );
-
-            let body = serde_json::to_string(&GossipResponse::<()>::Rejected(
-                RejectionReason::ChainIdMismatch,
-            ))
-            .unwrap();
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let health = client
-                .check_health(
-                    &peer_id,
-                    create_peer_address("127.0.0.1", server.port()),
-                    &peer_list,
-                )
-                .await;
-
-            assert_eq!(health.expect("the peer answered"), PeerHealth::Unhealthy);
-            assert!(
-                !client.circuit_breaker.would_allow(&peer_id),
-                "ChainIdMismatch must record a failure and open the breaker"
-            );
-            assert_eq!(client.circuit_breaker.metrics().open_count, 1);
-        }
-
-        #[tokio::test]
-        async fn hydrate_marks_cb_open_peer_offline() {
-            use irys_types::{
-                IrysAddress, PeerAddress, PeerListItem, PeerScore, ProtocolVersion, RethPeerInfo,
-            };
-            use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-
-            let fixture = TestFixture::new();
-            let peer_list = PeerList::test_mock().expect("peer list");
-            let addr = IrysAddress::from([0x55_u8; 20]);
-            let peer_id = IrysPeerId::from(addr);
-            let peer = PeerListItem {
-                peer_id,
-                mining_address: addr,
-                address: PeerAddress {
-                    gossip: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 9_500)),
-                    api: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 9_501)),
-                    execution: RethPeerInfo::default(),
-                },
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                last_seen: 0,
-                is_online: true,
-                protocol_version: ProtocolVersion::default(),
-                ..Default::default()
-            };
-            peer_list.add_or_update_peer(peer, true);
-
-            assert!(
-                peer_list.get_peer(&peer_id).expect("peer exists").is_online,
-                "pre-condition: peer is online"
-            );
-
-            for _ in 0..100 {
-                fixture.client.circuit_breaker.record_failure(&peer_id);
-            }
-            assert!(!fixture.client.circuit_breaker.is_available(&peer_id));
-
-            fixture.client.hydrate_peers_online_status(&peer_list).await;
-
-            assert!(
-                !peer_list.get_peer(&peer_id).expect("peer exists").is_online,
-                "a failed health dial marks the peer offline"
-            );
-
-            // Recovery invariant 1: the offline peer must remain enumerable so
-            // subsequent hydrate cycles can revisit it. `hydrate_peers_online_status`
-            // iterates `all_peers_sorted_by_score()`, which includes offline peers;
-            // if a future change switched it to an online-only enumeration, an
-            // offline+CB-open peer would be stuck.
-            let all_peers = peer_list.all_peers_sorted_by_score();
-            assert!(
-                all_peers.iter().any(|(pid, _)| pid == &peer_id),
-                "offline peer must stay enumerable for hydrate to revisit it"
-            );
-
-            // Recovery invariant 2: once the breaker is closed, pulls and pushes
-            // are admitted again. Hydrate always sends the health GET; the
-            // offline flag above came from the failed dial, not from the breaker.
-            fixture.client.circuit_breaker.record_success(&peer_id);
-            assert!(
-                fixture.client.circuit_breaker.is_available(&peer_id),
-                "after CB recovery, peer must be eligible for re-onlining"
-            );
-        }
-    }
-
-    mod hydrate_concurrency_tests {
-        use super::*;
-        use irys_types::{
-            IrysAddress, PeerAddress, PeerListItem, PeerScore, ProtocolVersion, RethPeerInfo,
-        };
-        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-        use std::time::Instant;
-
-        /// Builds a peer pointed at an unroutable address (TEST-NET-1, RFC 5737),
-        /// which genuinely blocks the connect attempt until the client's request
-        /// timeout fires rather than failing fast — the same address class the
-        /// existing `test_request_timeout` test relies on.
-        fn unreachable_peer(id_byte: u8, port: u16, is_online: bool) -> (IrysPeerId, PeerListItem) {
-            let addr = IrysAddress::from([id_byte; 20]);
-            let peer_id = IrysPeerId::from(addr);
-            let peer = PeerListItem {
-                peer_id,
-                mining_address: addr,
-                address: PeerAddress {
-                    gossip: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), port)),
-                    api: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), port)),
-                    execution: RethPeerInfo::default(),
-                },
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                last_seen: 0,
-                is_online,
-                protocol_version: ProtocolVersion::default(),
-                ..Default::default()
-            };
-            (peer_id, peer)
-        }
-
-        /// A pass over many unreachable peers must cost roughly ONE request
-        /// timeout, not the sum of every peer's timeout. Before the fix,
-        /// `hydrate_peers_online_status` probed peers sequentially, so 20 peers
-        /// at a 300ms timeout would take ~6s; concurrent probing (capped at
-        /// `HYDRATE_HEALTH_CHECK_CONCURRENCY` = 16) finishes in about two
-        /// batches, well under 1.5s.
-        #[tokio::test]
-        async fn hydrate_probes_unreachable_peers_concurrently() {
-            let timeout = Duration::from_millis(300);
-            let fixture = TestFixture::with_timeout(timeout);
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-
-            const PEER_COUNT: u16 = 20;
-            for i in 0..PEER_COUNT {
-                let (_, peer) = unreachable_peer((i + 1) as u8, 8000 + i, true);
-                peer_list.add_or_update_peer(peer, true);
-            }
-
-            let start = Instant::now();
-            fixture.client.hydrate_peers_online_status(&peer_list).await;
-            let elapsed = start.elapsed();
-
-            // Sequential would cost PEER_COUNT * timeout = 6s. Concurrent
-            // (2 batches of <=16) should land close to 2 * timeout; the bound is
-            // 5 * timeout so a slow CI host cannot fail it, while still being
-            // four times under the sequential cost this test guards against.
-            assert!(
-                elapsed < timeout * 5,
-                "expected concurrent hydration well under {:?} (sequential bound would be {:?}), got {:?}",
-                timeout * 5,
-                timeout * u32::from(PEER_COUNT),
-                elapsed
-            );
-        }
-
-        /// When the pass budget expires before every peer resolves, peers that
-        /// already resolved must keep their fresh status, and peers still
-        /// in-flight must keep their PREVIOUS status rather than being forced
-        /// offline — and the call must not panic.
-        ///
-        /// Drives `hydrate_peers_online_status_within` with a short budget rather
-        /// than waiting out the shipped `HYDRATE_PASS_BUDGET`: the behaviour under
-        /// test is "the budget cut the pass short", which does not depend on the
-        /// budget's magnitude. The per-request timeout is set well above the test
-        /// budget so the unreachable peer is guaranteed still in-flight when the
-        /// budget fires.
-        #[tokio::test]
-        async fn hydrate_budget_expiry_keeps_resolved_peers_and_previous_status_for_the_rest() {
-            const TEST_BUDGET: Duration = Duration::from_millis(300);
-            let fixture = TestFixture::with_timeout(Duration::from_secs(11));
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-
-            // Fast peer: a real local server answering immediately, regardless
-            // of the 11s client timeout.
-            let fast_body = serde_json::to_string(&GossipResponse::Accepted(true)).unwrap();
-            let fast_server =
-                MockHttpServer::new_with_response(200, &fast_body, "application/json");
-            let fast_addr = IrysAddress::from([200_u8; 20]);
-            let fast_peer_id = IrysPeerId::from(fast_addr);
-            let fast_peer = PeerListItem {
-                peer_id: fast_peer_id,
-                mining_address: fast_addr,
-                address: create_peer_address("127.0.0.1", fast_server.port()),
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                last_seen: 0,
-                is_online: false,
-                protocol_version: ProtocolVersion::default(),
-                ..Default::default()
-            };
-            peer_list.add_or_update_peer(fast_peer, true);
-
-            // Slow peer: unroutable, so still in-flight when the budget fires
-            // (its own timeout is 11s). Pre-set online so we can tell whether the
-            // budget-expiry path left it alone.
-            let (slow_peer_id, slow_peer) = unreachable_peer(201, 9_000, true);
-            peer_list.add_or_update_peer(slow_peer, true);
-
-            let start = Instant::now();
-            fixture
-                .client
-                .hydrate_peers_online_status_within(&peer_list, TEST_BUDGET, Duration::ZERO)
-                .await;
-            let elapsed = start.elapsed();
-
-            // Lower bound: the budget, not an early return. Upper bound: well
-            // under the 11s per-request timeout, so it was the budget that cut
-            // the pass short and not the probe completing.
-            assert!(
-                elapsed >= TEST_BUDGET && elapsed < Duration::from_secs(5),
-                "expected the pass to be cut short by the {TEST_BUDGET:?} budget, got {elapsed:?}"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&fast_peer_id)
-                    .expect("fast peer exists")
-                    .is_online,
-                "resolved peer must keep its fresh status"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&slow_peer_id)
-                    .expect("slow peer exists")
-                    .is_online,
-                "unresolved peer must keep its previous status rather than being forced offline"
-            );
-        }
-
-        /// Charging a failed probe would charge every peer at once when this
-        /// node loses its own uplink, sinking the whole list below
-        /// `ACTIVE_THRESHOLD`. The credit is pinned too, so scoring cannot
-        /// creep back in on the other side.
-        #[tokio::test]
-        async fn hydrate_sets_online_flags_without_touching_reputation() {
-            let fixture = TestFixture::with_timeout(Duration::from_millis(200));
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let body = serde_json::to_string(&GossipResponse::Accepted(true)).unwrap();
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let healthy_addr = IrysAddress::from([220_u8; 20]);
-            let healthy_id = IrysPeerId::from(healthy_addr);
-            peer_list.add_or_update_peer(
-                PeerListItem {
-                    peer_id: healthy_id,
-                    mining_address: healthy_addr,
-                    address: create_peer_address("127.0.0.1", server.port()),
-                    reputation_score: PeerScore::new(PeerScore::INITIAL),
-                    response_time: 0,
-                    last_seen: 0,
-                    is_online: false,
-                    protocol_version: ProtocolVersion::default(),
-                    ..Default::default()
-                },
-                true,
-            );
-
-            // Unroutable, so the probe fails once the 200ms client timeout fires,
-            // well inside the pass budget.
-            let (failing_id, failing_peer) = unreachable_peer(221, 9_100, true);
-            peer_list.add_or_update_peer(failing_peer, true);
-
-            fixture
-                .client
-                .hydrate_peers_online_status_within(
-                    &peer_list,
-                    Duration::from_secs(5),
-                    Duration::ZERO,
-                )
-                .await;
-
-            let failing_score = peer_list
-                .get_peer(&failing_id)
-                .expect("failing peer still listed")
-                .reputation_score
-                .get();
-            let healthy_score = peer_list
-                .get_peer(&healthy_id)
-                .expect("healthy peer still listed")
-                .reputation_score
-                .get();
-
-            assert_eq!(
-                failing_score,
-                PeerScore::INITIAL,
-                "a failed probe must not charge the peer for a fault it may not own"
-            );
-            assert_eq!(
-                healthy_score,
-                PeerScore::INITIAL,
-                "a healthy probe must not credit the peer either"
-            );
-
-            // The flags still move — the pass does its actual job.
-            assert!(
-                peer_list
-                    .get_peer(&healthy_id)
-                    .expect("healthy peer still listed")
-                    .is_online,
-                "a peer that answered must be marked online"
-            );
-            assert!(
-                !peer_list
-                    .get_peer(&failing_id)
-                    .expect("failing peer still listed")
-                    .is_online,
-                "a peer that did not answer must be marked offline"
-            );
-        }
-
-        /// Adds a peer served by `body`, and returns its id.
-        fn peer_answering_with(
-            peer_list: &PeerList,
-            id_byte: u8,
-            body: &str,
-            is_online: bool,
-        ) -> (IrysPeerId, MockHttpServer) {
-            let server = MockHttpServer::new_with_response(200, body, "application/json");
-            let addr = IrysAddress::from([id_byte; 20]);
-            let peer_id = IrysPeerId::from(addr);
-            peer_list.add_or_update_peer(
-                PeerListItem {
-                    peer_id,
-                    mining_address: addr,
-                    address: create_peer_address("127.0.0.1", server.port()),
-                    reputation_score: PeerScore::new(PeerScore::INITIAL),
-                    response_time: 0,
-                    last_seen: 0,
-                    is_online,
-                    protocol_version: ProtocolVersion::V2,
-                    ..Default::default()
-                },
-                true,
-            );
-            (peer_id, server)
-        }
-
-        /// A peer that answers "handshake first" is alive, so it keeps its online
-        /// flag and stays enumerable — but it earns no credit while it is
-        /// refusing to serve us.
-        #[tokio::test]
-        async fn hydrate_keeps_a_handshake_pending_peer_online_without_crediting_it() {
-            let fixture = TestFixture::with_timeout(Duration::from_millis(200));
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let body = serde_json::to_string(&GossipResponse::<bool>::Rejected(
-                RejectionReason::HandshakeRequired(None),
-            ))
-            .unwrap();
-            let (peer_id, _server) = peer_answering_with(&peer_list, 230, &body, false);
-
-            fixture
-                .client
-                .hydrate_peers_online_status_within(
-                    &peer_list,
-                    Duration::from_secs(5),
-                    Duration::ZERO,
-                )
-                .await;
-
-            let peer = peer_list.get_peer(&peer_id).expect("peer still listed");
-            assert!(peer.is_online, "a peer that answered is still reachable");
-            assert_eq!(
-                peer.reputation_score.get(),
-                PeerScore::INITIAL,
-                "a peer refusing our probe must not earn credit"
-            );
-        }
-
-        /// Any other rejection means the peer will not serve us, so it is not
-        /// online. Before the rejection match was made exhaustive these reasons
-        /// fell through to the `HandshakeRequired` answer and marked the peer
-        /// online — feeding it to block and chunk pull selection.
-        #[tokio::test]
-        async fn hydrate_marks_a_peer_rejecting_us_offline() {
-            let fixture = TestFixture::with_timeout(Duration::from_millis(200));
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let body = serde_json::to_string(&GossipResponse::<bool>::Rejected(
-                RejectionReason::ChainIdMismatch,
-            ))
-            .unwrap();
-            let (peer_id, _server) = peer_answering_with(&peer_list, 231, &body, true);
-
-            fixture
-                .client
-                .hydrate_peers_online_status_within(
-                    &peer_list,
-                    Duration::from_secs(5),
-                    Duration::ZERO,
-                )
-                .await;
-
-            assert!(
-                !peer_list
-                    .get_peer(&peer_id)
-                    .expect("peer still listed")
-                    .is_online,
-                "a peer on another chain must not be left online"
-            );
-        }
-
-        /// The periodic sync check hydrates, then starts a sync task that would
-        /// hydrate again immediately — two sweeps of the same peers seconds
-        /// apart.
-        #[tokio::test]
-        async fn hydrate_skips_a_pass_that_follows_a_recent_one() {
-            let fixture = TestFixture::with_timeout(Duration::from_millis(200));
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-
-            // Answers every pass, unlike MockHttpServer which serves once and
-            // would make the skip below indistinguishable from a dead server.
-            let server = crate::tests::util::FakeGossipServer::new();
-            let address = server.spawn();
-            let addr = IrysAddress::from([240_u8; 20]);
-            let peer_id = IrysPeerId::from(addr);
-            peer_list.add_or_update_peer(
-                PeerListItem {
-                    peer_id,
-                    mining_address: addr,
-                    address: create_peer_address(&address.ip().to_string(), address.port()),
-                    reputation_score: PeerScore::new(PeerScore::INITIAL),
-                    response_time: 0,
-                    last_seen: 0,
-                    is_online: false,
-                    protocol_version: ProtocolVersion::V2,
-                    ..Default::default()
-                },
-                true,
-            );
-
-            let sweep = |min_interval| {
-                fixture.client.hydrate_peers_online_status_within(
-                    &peer_list,
-                    Duration::from_secs(5),
-                    min_interval,
-                )
-            };
-
-            sweep(Duration::ZERO).await;
-            assert!(
-                peer_list.get_peer(&peer_id).expect("listed").is_online,
-                "pre-condition: the first pass resolves the peer"
-            );
-
-            // Force the peer offline; a pass that runs would flip it back.
-            peer_list.set_is_online_by_peer_id(&peer_id, false);
-
-            sweep(Duration::from_secs(30)).await;
-            assert!(
-                !peer_list.get_peer(&peer_id).expect("listed").is_online,
-                "a pass inside the freshness window must not run"
-            );
-
-            // The control: the same sweep without the window does flip it back,
-            // so the assertion above pinned the skip and not a dead server.
-            sweep(Duration::ZERO).await;
-            assert!(
-                peer_list.get_peer(&peer_id).expect("listed").is_online,
-                "the peer was still answering; only the freshness window held the pass back"
-            );
-        }
-
-        /// Concurrent passes would sweep the same peers and fight over the
-        /// cursor, so the second skips instead of queueing behind the first.
-        #[tokio::test]
-        async fn hydrate_skips_a_pass_while_another_is_in_flight() {
-            // Long per-request timeout so the first pass is still in flight.
-            let fixture = TestFixture::with_timeout(Duration::from_secs(11));
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-
-            let (_, stalled_peer) = unreachable_peer(241, 9_200, true);
-            peer_list.add_or_update_peer(stalled_peer, true);
-
-            let first = fixture.client.hydrate_peers_online_status_within(
-                &peer_list,
-                Duration::from_millis(600),
-                Duration::ZERO,
-            );
-            let second = async {
-                // Let the first pass take the lock before this one tries.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let start = Instant::now();
-                fixture
-                    .client
-                    .hydrate_peers_online_status_within(
-                        &peer_list,
-                        Duration::from_millis(600),
-                        Duration::ZERO,
-                    )
-                    .await;
-                start.elapsed()
-            };
-
-            let (_, second_elapsed) = tokio::join!(first, second);
-
-            assert!(
-                second_elapsed < Duration::from_millis(100),
-                "the second pass must return at once rather than run or queue, took {second_elapsed:?}"
-            );
-        }
-
-        /// Consecutive budget-limited passes must reach peers the previous pass
-        /// did not. The stalled head never resolves, so no score changes can
-        /// reorder the list between the two passes: without the cursor the same
-        /// head would be retried forever, leaving the tail on a stale online flag
-        /// that block and chunk pull selection then acts on.
-        #[tokio::test]
-        async fn hydrate_passes_advance_past_peers_the_budget_cut_off() {
-            const TEST_BUDGET: Duration = Duration::from_millis(300);
-            const STALLED_PEERS: usize = HYDRATE_HEALTH_CHECK_CONCURRENCY;
-
-            // One client for both passes: the cursor lives on it. The request
-            // timeout is far above the budget so the stalled head is still in
-            // flight when the budget fires.
-            let fixture = TestFixture::with_timeout(Duration::from_secs(11));
-
-            let peer_list = PeerList::test_mock().expect("to create peer list mock");
-
-            // A full concurrency window of peers that accept a connection and
-            // never answer, so every one of them is still in flight when the
-            // budget fires. Bound listeners that are never accepted from: the
-            // kernel completes the handshake into the backlog, so the probe
-            // blocks on the response rather than on connect. Deliberately not
-            // unroutable addresses — whether those hang or fail fast depends on
-            // the host's routing, and one fast failure would pull an extra peer
-            // into the window and shift the cursor.
-            let mut stalled_listeners = Vec::with_capacity(STALLED_PEERS);
-            for i in 0..STALLED_PEERS {
-                let listener =
-                    std::net::TcpListener::bind("127.0.0.1:0").expect("to bind a stalled listener");
-                let address = listener.local_addr().expect("listener address");
-                let addr = IrysAddress::from([(i + 1) as u8; 20]);
-                peer_list.add_or_update_peer(
-                    PeerListItem {
-                        peer_id: IrysPeerId::from(addr),
-                        mining_address: addr,
-                        address: create_peer_address("127.0.0.1", address.port()),
-                        // Above the tail's score, so the stalled peers are
-                        // deterministically at the head of the pass.
-                        reputation_score: PeerScore::new(PeerScore::INITIAL + 10),
-                        response_time: 0,
-                        last_seen: 0,
-                        is_online: true,
-                        protocol_version: ProtocolVersion::V2,
-                        ..Default::default()
-                    },
-                    true,
-                );
-                stalled_listeners.push(listener);
-            }
-
-            // One healthy peer behind the stalled head, offline so that a
-            // successful probe is visible. Served by `FakeGossipServer` rather
-            // than `MockHttpServer`: the latter joins its accept thread on drop,
-            // so a server this test never reaches would hang instead of failing.
-            let tail_server = crate::tests::util::FakeGossipServer::new();
-            let tail_address = tail_server.spawn();
-            let tail_addr = IrysAddress::from([240_u8; 20]);
-            let tail_id = IrysPeerId::from(tail_addr);
-            peer_list.add_or_update_peer(
-                PeerListItem {
-                    peer_id: tail_id,
-                    mining_address: tail_addr,
-                    address: create_peer_address(
-                        &tail_address.ip().to_string(),
-                        tail_address.port(),
-                    ),
-                    reputation_score: PeerScore::new(PeerScore::INITIAL),
-                    response_time: 0,
-                    last_seen: 0,
-                    is_online: false,
-                    protocol_version: ProtocolVersion::V2,
-                    ..Default::default()
-                },
-                true,
-            );
-
-            // First pass: the stalled head fills the concurrency window and the
-            // budget fires before any of it resolves, so the tail is never probed.
-            fixture
-                .client
-                .hydrate_peers_online_status_within(&peer_list, TEST_BUDGET, Duration::ZERO)
-                .await;
-            assert!(
-                !peer_list
-                    .get_peer(&tail_id)
-                    .expect("tail peer listed")
-                    .is_online,
-                "pre-condition: the first pass cannot reach the tail"
-            );
-
-            // Second pass: starts where the first stopped, so the tail resolves.
-            fixture
-                .client
-                .hydrate_peers_online_status_within(&peer_list, TEST_BUDGET, Duration::ZERO)
-                .await;
-            assert!(
-                peer_list
-                    .get_peer(&tail_id)
-                    .expect("tail peer listed")
-                    .is_online,
-                "the next pass must reach the peer the budget cut off"
-            );
-        }
-    }
-
-    mod concurrent_scoring_tests {
-        use super::*;
-        use irys_types::IrysAddress;
-        use irys_types::{PeerAddress, PeerListItem, PeerScore, ProtocolVersion, RethPeerInfo};
-        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-        use std::sync::Arc;
-        use tokio::task::JoinSet;
-
-        #[tokio::test]
-        async fn test_concurrent_score_updates() {
-            let peer_list = Arc::new(PeerList::test_mock().expect("to create peer list mock"));
-            let fixture = Arc::new(TestFixture::new());
-            let mining_addr = IrysAddress::from([1_u8; 20]);
-            let peer_id = IrysPeerId::from(mining_addr);
-            let peer = PeerListItem {
-                peer_id,
-                mining_address: mining_addr,
-                address: PeerAddress {
-                    gossip: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 9000)),
-                    api: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 9001)),
-                    execution: RethPeerInfo::default(),
-                },
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                last_seen: 0,
-                is_online: true,
-                protocol_version: ProtocolVersion::default(),
-                ..Default::default()
-            };
-            peer_list.add_or_update_peer(peer, true);
-
-            let mut join_set = JoinSet::new();
-
-            for i in 0..20 {
-                let peer_list_clone = peer_list.clone();
-                let fixture_clone = fixture.clone();
-                let peer_id_copy = peer_id;
-
-                join_set.spawn(async move {
-                    let response_time = if i % 3 == 0 {
-                        Duration::from_millis(300)
-                    } else if i % 3 == 1 {
-                        Duration::from_millis(1500)
-                    } else {
-                        Duration::from_secs(3)
-                    };
-
-                    if i % 4 == 0 {
-                        GossipClient::handle_data_retrieval_score::<()>(
-                            &peer_list_clone,
-                            &Err(GossipError::Network("test".to_string())),
-                            &peer_id_copy,
-                            response_time,
-                            &fixture_clone.client.circuit_breaker,
-                        );
-                    } else {
-                        GossipClient::handle_data_retrieval_score(
-                            &peer_list_clone,
-                            &Ok(GossipResponse::Accepted(())),
-                            &peer_id_copy,
-                            response_time,
-                            &fixture_clone.client.circuit_breaker,
-                        );
-                    }
-                });
-            }
-
-            while (join_set.join_next().await).is_some() {}
-
-            let final_peer = peer_list.get_peer(&peer_id);
-            assert!(final_peer.is_some());
-            let final_score = final_peer.unwrap().reputation_score.get();
-            // Score should be within valid bounds
-            assert!(final_score <= PeerScore::MAX);
-        }
-    }
-
-    mod protocol_version_tests {
-        use super::*;
-
-        #[tokio::test]
-        async fn test_get_protocol_versions() {
-            let server = MockHttpServer::new_with_response(200, "[2]", "application/json");
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-
-            let versions = fixture
-                .client
-                .get_protocol_versions(peer)
-                .await
-                .expect("to get versions");
-            assert_eq!(versions, vec![2]);
-        }
-
-        #[tokio::test]
-        async fn test_get_protocol_versions_rejects_object_shape() {
-            let server =
-                MockHttpServer::new_with_response(200, r#"{"version": 1}"#, "application/json");
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-
-            let result = fixture.client.get_protocol_versions(peer).await;
-            assert!(
-                result.is_err(),
-                "object-shaped response must be rejected, got {result:?}",
-            );
-        }
-    }
-
-    mod requested_block_header_tests {
-        use super::*;
-        use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
-        use irys_types::{Base64, PeerScore, hash_sha256};
-
-        fn header_with_hash(byte: u8) -> Arc<IrysBlockHeader> {
-            let mut header = new_mock_signed_header();
-            header.height = u64::from(byte);
-            header.test_sign();
-            Arc::new(header)
-        }
-
-        fn signed_v2_header() -> Arc<IrysBlockHeader> {
-            let header = new_mock_signed_header();
-            let mut header = match header {
-                IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
-                IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
-            };
-            let chunk = vec![0xA5; 32];
-            header.chunk_hash = H256::from(hash_sha256(&chunk));
-            header.poa.chunk = Some(Base64(chunk));
-            header.test_sign();
-            Arc::new(header)
-        }
-
-        fn changed_chunk(header: &IrysBlockHeader) -> Arc<IrysBlockHeader> {
-            let mut changed = header.clone();
-            changed.poa.chunk = Some(Base64(vec![0x5A; 32]));
-            assert!(changed.is_signature_valid(), "the signature stays valid");
-            assert!(
-                !changed.is_signature_and_poa_chunk_valid(irys_types::ConsensusConfig::CHUNK_SIZE)
-            );
-            Arc::new(changed)
-        }
-
-        fn test_client() -> GossipClient {
-            GossipClient::new(
-                Duration::from_secs(5),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([2_u8; 20]),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            )
-        }
-
-        #[tokio::test]
-        async fn header_with_requested_hash_is_returned() {
-            let header = header_with_hash(1);
-            let result = test_client().requested_block_header(
-                header.block_hash,
-                GossipDataV2::BlockHeader(Arc::clone(&header)),
-            );
-            assert_eq!(result.expect("hash matches"), header);
-        }
-
-        #[tokio::test]
-        async fn header_with_other_hash_is_rejected() {
-            let requested = header_with_hash(1);
-            let result = test_client().requested_block_header(
-                requested.block_hash,
-                GossipDataV2::BlockHeader(header_with_hash(2)),
-            );
-            assert!(
-                matches!(result, Err(PeerNetworkError::UnexpectedData(_))),
-                "{result:?}"
-            );
-        }
-
-        #[test]
-        fn peer_check_rejects_other_hash_and_accepts_requested() {
-            let header = header_with_hash(1);
-            assert!(
-                GossipClient::ensure_requested_block_header(header.block_hash, &header).is_ok()
-            );
-            assert!(matches!(
-                GossipClient::ensure_requested_block_header(
-                    header_with_hash(2).block_hash,
-                    &header
-                ),
-                Err(PeerNetworkError::UnexpectedData(_))
-            ));
-        }
-
-        #[tokio::test]
-        async fn single_peer_pull_of_other_header_lowers_the_peer_score() {
-            use crate::tests::util::{FakeGossipServer, peer_list_item};
-
-            let server = FakeGossipServer::new();
-            let requested = header_with_hash(1);
-            server.set_on_pull_data_request(|_| {
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(header_with_hash(2))))
-            });
-            let peer = peer_list_item(0x71, server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-            let client = test_client();
-
-            let result = client
-                .pull_block_header_from_peer(
-                    requested.block_hash,
-                    &(peer.peer_id, peer.clone()),
-                    &peer_list,
-                )
-                .await;
-
-            assert!(
-                matches!(result, Err(PeerNetworkError::UnexpectedData(_))),
-                "{result:?}"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&peer.peer_id)
-                    .expect("peer in the list")
-                    .reputation_score
-                    .get()
-                    < PeerScore::INITIAL,
-                "a peer that sends another header is scored down"
-            );
-        }
-
-        #[tokio::test]
-        async fn single_peer_pull_rejects_a_changed_v2_poa_chunk() {
-            use crate::tests::util::{FakeGossipServer, peer_list_item};
-
-            let honest = signed_v2_header();
-            let changed = changed_chunk(&honest);
-            let server = FakeGossipServer::new();
-            server.set_on_pull_data_request(move |_| {
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
-            });
-            let peer = peer_list_item(0x72, server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-
-            let result = test_client()
-                .pull_block_header_from_peer(
-                    honest.block_hash,
-                    &(peer.peer_id, peer.clone()),
-                    &peer_list,
-                )
-                .await;
-
-            let err = result.expect_err("the changed PoA chunk must be rejected");
-            assert!(
-                err.to_string()
-                    .contains("Invalid block signature or PoA chunk"),
-                "{err}"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&peer.peer_id)
-                    .expect("peer in the list")
-                    .reputation_score
-                    .get()
-                    < PeerScore::INITIAL,
-                "the peer that changed the chunk is scored down"
-            );
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn network_pull_uses_an_honest_v2_header_after_a_changed_chunk() {
-            use crate::tests::util::{FakeGossipServer, peer_list_item};
-
-            let honest = signed_v2_header();
-            let changed = changed_chunk(&honest);
-
-            let bad_server = FakeGossipServer::new();
-            bad_server.set_on_pull_data_request(move |_| {
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
-            });
-            let bad_peer = peer_list_item(0x73, bad_server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(bad_peer.clone(), true);
-
-            let (bad_penalized_tx, bad_penalized_rx) = std::sync::mpsc::sync_channel(1);
-            let observed_peer_list = peer_list.clone();
-            let bad_peer_id = bad_peer.peer_id;
-            tokio::spawn(async move {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        let score = observed_peer_list
-                            .get_peer(&bad_peer_id)
-                            .expect("bad peer in the list")
-                            .reputation_score
-                            .get();
-                        if score < PeerScore::INITIAL {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("the changed chunk is penalized");
-                bad_penalized_tx
-                    .send(())
-                    .expect("the honest server waits for the penalty");
-            });
-
-            let served = Arc::clone(&honest);
-            let bad_penalized_rx = Arc::new(std::sync::Mutex::new(bad_penalized_rx));
-            let honest_server = FakeGossipServer::new();
-            honest_server.set_on_pull_data_request(move |_| {
-                bad_penalized_rx
-                    .lock()
-                    .expect("bad-penalty channel lock")
-                    .recv()
-                    .expect("the changed chunk is handled first");
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
-            });
-            let honest_peer = peer_list_item(0x74, honest_server.spawn(), true, PeerScore::INITIAL);
-
-            peer_list.add_or_update_peer(honest_peer.clone(), true);
-
-            let (source, pulled) = test_client()
-                .pull_block_header_from_network(honest.block_hash, false, &peer_list)
-                .await
-                .expect("the honest peer supplies the requested header");
-
-            assert_eq!(source, honest_peer.peer_id);
-            assert_eq!(pulled, honest);
-            assert!(
-                peer_list
-                    .get_peer(&bad_peer.peer_id)
-                    .expect("bad peer in the list")
-                    .reputation_score
-                    .get()
-                    < PeerScore::INITIAL,
-                "only the peer that changed the chunk is penalised"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&honest_peer.peer_id)
-                    .expect("honest peer in the list")
-                    .reputation_score
-                    .get()
-                    >= PeerScore::INITIAL,
-                "the honest peer is not penalised"
-            );
-        }
-    }
-
-    mod requested_transaction_tests {
-        use super::*;
-        use crate::tests::util::{FakeGossipServer, peer_list_item};
-        use irys_types::irys::IrysSigner;
-        use irys_types::{ConsensusConfig, DataTransactionHeader, PeerScore};
-
-        fn signed_data_transaction(anchor: H256) -> DataTransactionHeader {
-            let config = ConsensusConfig::testing();
-            let signer = IrysSigner::random_signer(&config);
-            let mut transaction = DataTransactionHeader::new(&config);
-            transaction.anchor = anchor;
-            transaction.sign(&signer).expect("sign data transaction")
-        }
-
-        fn test_client() -> GossipClient {
-            GossipClient::new(
-                Duration::from_secs(5),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([2_u8; 20]),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
-            )
-        }
-
-        #[tokio::test]
-        async fn transaction_with_other_id_is_rejected_and_lowers_peer_score() {
-            let requested = signed_data_transaction(H256::repeat_byte(1));
-            let returned = signed_data_transaction(H256::repeat_byte(2));
-            let server = FakeGossipServer::new();
-            server.set_on_pull_data_request(move |_| {
-                GossipResponse::Accepted(Some(GossipDataV2::Transaction(returned.clone())))
-            });
-            let peer = peer_list_item(0x72, server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-
-            let result = test_client()
-                .pull_transaction_from_peer(requested.id, &(peer.peer_id, peer.clone()), &peer_list)
-                .await;
-
-            assert!(
-                matches!(result, Err(PeerNetworkError::UnexpectedData(_))),
-                "{result:?}"
-            );
-            assert!(
-                peer_list
-                    .get_peer(&peer.peer_id)
-                    .expect("peer in the list")
-                    .reputation_score
-                    .get()
-                    < PeerScore::INITIAL,
-                "a peer that sends another transaction is scored down"
-            );
-        }
-
-        #[tokio::test]
-        async fn valid_transaction_is_accepted_and_invalid_signature_is_rejected() {
-            let valid = signed_data_transaction(H256::repeat_byte(3));
-            let mut invalid = signed_data_transaction(H256::repeat_byte(4));
-            invalid.anchor = H256::repeat_byte(5);
-            let valid_id = valid.id;
-            let invalid_id = invalid.id;
-            let server = FakeGossipServer::new();
-            server.set_on_pull_data_request(move |request| {
-                let transaction = match request {
-                    GossipDataRequestV2::Transaction(id) if id == valid_id => valid.clone(),
-                    GossipDataRequestV2::Transaction(id) if id == invalid_id => invalid.clone(),
-                    other => panic!("unexpected request: {other:?}"),
-                };
-                GossipResponse::Accepted(Some(GossipDataV2::Transaction(transaction)))
-            });
-            let peer = peer_list_item(0x73, server.spawn(), true, PeerScore::INITIAL);
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-            let client = test_client();
-
-            let valid_result = client
-                .pull_transaction_from_peer(valid_id, &(peer.peer_id, peer.clone()), &peer_list)
-                .await;
-            assert!(valid_result.is_ok(), "{valid_result:?}");
-
-            let invalid_result = client
-                .pull_transaction_from_peer(invalid_id, &(peer.peer_id, peer), &peer_list)
-                .await;
-            assert!(
-                matches!(invalid_result, Err(PeerNetworkError::UnexpectedData(_))),
-                "{invalid_result:?}"
-            );
-        }
-    }
-
-    mod requested_execution_payload_tests {
-        use super::*;
-        use reth::primitives::Header;
-
-        fn block_with_number(number: u64) -> Block {
-            Block {
-                header: Header {
-                    number,
-                    ..Default::default()
-                },
-                body: Default::default(),
-            }
-        }
-
-        #[test]
-        fn payload_with_requested_hash_is_returned() {
-            let block = block_with_number(1);
-            let result = GossipClient::requested_execution_payload(
-                block.hash_slow(),
-                GossipDataV2::ExecutionPayload(block.clone()),
-            );
-            assert_eq!(result.expect("hash matches"), block);
-        }
-
-        #[test]
-        fn payload_with_other_hash_is_rejected() {
-            let requested = block_with_number(1).hash_slow();
-            let result = GossipClient::requested_execution_payload(
-                requested,
-                GossipDataV2::ExecutionPayload(block_with_number(2)),
-            );
-            assert!(
-                matches!(result, Err(PeerNetworkError::UnexpectedData(_))),
-                "{result:?}"
-            );
-        }
-    }
-
-    mod handle_peer_pull_response_tests {
-        use super::*;
-        use crate::types::HandshakeRequirementReason;
-        use irys_types::PeerScore;
-
-        fn test_peer() -> (IrysPeerId, PeerListItem) {
-            let peer_id = IrysPeerId::from([2_u8; 20]);
-            let item = PeerListItem {
-                peer_id,
-                mining_address: IrysAddress::from([2_u8; 20]),
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                address: create_peer_address("127.0.0.1", 9999),
-                last_seen: 0,
-                is_online: true,
-                protocol_version: ProtocolVersion::V2,
-                ..Default::default()
-            };
-            (peer_id, item)
-        }
-
-        fn identity_block(data: GossipDataV2) -> Result<Arc<IrysBlockHeader>, PeerNetworkError> {
-            match data {
-                GossipDataV2::BlockHeader(h) => Ok(h),
-                _ => Err(PeerNetworkError::UnexpectedData(
-                    "expected block header".into(),
-                )),
-            }
-        }
-
-        #[tokio::test]
-        async fn accepted_some_returns_ok() {
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-            let header = Arc::new(IrysBlockHeader::default());
-            let result: GossipResult<GossipResponse<Option<GossipDataV2>>> = Ok(
-                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(header.clone()))),
-            );
-
-            let outcome = GossipClient::handle_peer_pull_response(
-                result,
-                &GossipDataRequestV2::BlockHeader(H256::zero()),
-                &peer,
-                &peer_list,
-                identity_block,
-                0,
-            )
-            .await;
-
-            match outcome {
-                PeerPullOutcome::Ok((id, _block)) => assert_eq!(id, peer.0),
-                other => panic!("expected Ok, got {:?}", other),
-            }
-        }
-
-        #[tokio::test]
-        async fn accepted_none_returns_err() {
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-            let result = Ok(GossipResponse::Accepted(None));
-
-            let outcome = GossipClient::handle_peer_pull_response(
-                result,
-                &GossipDataRequestV2::BlockHeader(H256::zero()),
-                &peer,
-                &peer_list,
-                identity_block,
-                0,
-            )
-            .await;
-
-            assert!(matches!(outcome, PeerPullOutcome::Err(_)));
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn handshake_required_on_first_attempt_returns_retry() {
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-            let result = Ok(GossipResponse::Rejected(
-                RejectionReason::HandshakeRequired(Some(
-                    HandshakeRequirementReason::RequestOriginIsNotInThePeerList,
-                )),
-            ));
-
-            let outcome = GossipClient::handle_peer_pull_response(
-                result,
-                &GossipDataRequestV2::BlockHeader(H256::zero()),
-                &peer,
-                &peer_list,
-                identity_block,
-                0,
-            )
-            .await;
-
-            assert!(matches!(outcome, PeerPullOutcome::RetryAfterHandshake));
-        }
-
-        #[tokio::test]
-        async fn handshake_required_on_second_attempt_returns_err() {
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-            let result = Ok(GossipResponse::Rejected(
-                RejectionReason::HandshakeRequired(Some(
-                    HandshakeRequirementReason::RequestOriginIsNotInThePeerList,
-                )),
-            ));
-
-            let outcome = GossipClient::handle_peer_pull_response(
-                result,
-                &GossipDataRequestV2::BlockHeader(H256::zero()),
-                &peer,
-                &peer_list,
-                identity_block,
-                1,
-            )
-            .await;
-
-            assert!(matches!(outcome, PeerPullOutcome::Err(_)));
-        }
-
-        /// GossipDisabled is a reply. The pull fails, and the peer stays
-        /// online: a peer that answered is reachable.
-        #[tokio::test]
-        async fn gossip_disabled_keeps_peer_online() {
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-            // Add the peer so set_is_online_by_peer_id can find it
-            peer_list.add_or_update_peer(peer.1.clone(), true);
-            let result = Ok(GossipResponse::Rejected(RejectionReason::GossipDisabled));
-
-            let outcome = GossipClient::handle_peer_pull_response(
-                result,
-                &GossipDataRequestV2::BlockHeader(H256::zero()),
-                &peer,
-                &peer_list,
-                identity_block,
-                0,
-            )
-            .await;
-
-            assert!(matches!(outcome, PeerPullOutcome::Err(_)));
-            let item = peer_list
-                .peer_by_id(&peer.0)
-                .expect("the peer stays in the list");
-            assert!(
-                item.is_online,
-                "GossipDisabled must not mark a reachable peer offline"
-            );
-        }
-
-        #[tokio::test]
-        async fn gossip_error_returns_err() {
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-            let result = Err(GossipError::Network("connection reset".into()));
-
-            let outcome = GossipClient::handle_peer_pull_response(
-                result,
-                &GossipDataRequestV2::BlockHeader(H256::zero()),
-                &peer,
-                &peer_list,
-                identity_block,
-                0,
-            )
-            .await;
-
-            assert!(matches!(outcome, PeerPullOutcome::Err(_)));
-        }
-    }
-
-    mod pull_with_handshake_retry_tests {
-        use super::*;
-        use crate::types::HandshakeRequirementReason;
-        use irys_types::PeerScore;
-        use std::sync::atomic::{AtomicU32, Ordering};
-
-        fn test_peer() -> (IrysPeerId, PeerListItem) {
-            let peer_id = IrysPeerId::from([3_u8; 20]);
-            let item = PeerListItem {
-                peer_id,
-                mining_address: IrysAddress::from([3_u8; 20]),
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                address: create_peer_address("127.0.0.1", 9998),
-                last_seen: 0,
-                is_online: true,
-                protocol_version: ProtocolVersion::V2,
-                ..Default::default()
-            };
-            (peer_id, item)
-        }
-
-        fn identity_block(data: GossipDataV2) -> Result<Arc<IrysBlockHeader>, PeerNetworkError> {
-            match data {
-                GossipDataV2::BlockHeader(h) => Ok(h),
-                _ => Err(PeerNetworkError::UnexpectedData(
-                    "expected block header".into(),
-                )),
-            }
-        }
-
-        #[tokio::test]
-        async fn immediate_success() {
-            let fixture = TestFixture::new();
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-            let header = Arc::new(IrysBlockHeader::default());
-            let header_clone = header.clone();
-
-            let result =
-                fixture
-                    .client
-                    .pull_with_handshake_retry(
-                        GossipDataRequestV2::BlockHeader(H256::zero()),
-                        &peer,
-                        &peer_list,
-                        identity_block,
-                        || {
-                            let h = header_clone.clone();
-                            async move {
-                                Ok(GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(h))))
-                            }
-                        },
-                    )
-                    .await;
-
-            assert!(result.is_ok());
-            let (peer_id, _block) = result.unwrap();
-            assert_eq!(peer_id, peer.0);
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn handshake_required_then_success_on_retry() {
-            let fixture = TestFixture::new();
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-            let header = Arc::new(IrysBlockHeader::default());
-            let header_clone = header.clone();
-            let call_count = Arc::new(AtomicU32::new(0));
-            let call_count_clone = call_count.clone();
-
-            let result = fixture
-                .client
-                .pull_with_handshake_retry(
-                    GossipDataRequestV2::BlockHeader(H256::zero()),
-                    &peer,
-                    &peer_list,
-                    identity_block,
-                    move || {
-                        let attempt = call_count_clone.fetch_add(1, Ordering::SeqCst);
-                        let h = header_clone.clone();
-                        async move {
-                            if attempt == 0 {
-                                Ok(GossipResponse::Rejected(
-                                    RejectionReason::HandshakeRequired(Some(
-                                        HandshakeRequirementReason::RequestOriginIsNotInThePeerList,
-                                    )),
-                                ))
-                            } else {
-                                Ok(GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(h))))
-                            }
-                        }
-                    },
-                )
-                .await;
-
-            assert!(result.is_ok());
-            assert_eq!(call_count.load(Ordering::SeqCst), 2);
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn handshake_required_both_attempts_returns_err() {
-            let fixture = TestFixture::new();
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-
-            let result = fixture
-                .client
-                .pull_with_handshake_retry(
-                    GossipDataRequestV2::BlockHeader(H256::zero()),
-                    &peer,
-                    &peer_list,
-                    identity_block,
-                    || async {
-                        Ok(GossipResponse::Rejected(
-                            RejectionReason::HandshakeRequired(Some(
-                                HandshakeRequirementReason::RequestOriginIsNotInThePeerList,
-                            )),
-                        ))
-                    },
-                )
-                .await;
-
-            assert!(result.is_err());
-        }
-
-        #[tokio::test]
-        async fn persistent_error_returns_err() {
-            let fixture = TestFixture::new();
-            let peer = test_peer();
-            let peer_list = PeerList::test_mock().unwrap();
-
-            let result = fixture
-                .client
-                .pull_with_handshake_retry(
-                    GossipDataRequestV2::BlockHeader(H256::zero()),
-                    &peer,
-                    &peer_list,
-                    identity_block,
-                    || async { Err(GossipError::Network("connection refused".into())) },
-                )
-                .await;
-
-            assert!(result.is_err());
-        }
-    }
-
-    #[test]
-    fn gossip_request_v2_ref_envelope_matches_v2_owned() {
-        let peer_id = IrysPeerId::random();
-        let miner_address = IrysAddress::from([0xAB; 20]);
-        let data = 42_u64;
-
-        let borrowed = GossipRequestV2Ref {
-            peer_id,
-            miner_address,
-            data: &data,
-        };
-        let owned = wire_types::GossipRequestV2 {
-            peer_id,
-            miner_address,
-            data,
+            client.push_data_with_backoff(&pid, &peer, &data).await
         };
 
         assert_eq!(
-            serde_json::to_value(&borrowed).unwrap(),
-            serde_json::to_value(&owned).unwrap(),
+            srv.hits.load(Ordering::SeqCst),
+            usize::try_from(PUSH_BACKPRESSURE_RETRIES + 1).unwrap()
+        );
+        assert!(matches!(
+            res,
+            Ok(GossipResponse::Rejected(RejectionReason::RateLimited))
+        ));
+        assert!(
+            !client.circuit_breaker.begin_probe(&pid) && !client.circuit_breaker.would_allow(&pid)
+        );
+        assert_eq!(client.circuit_breaker.metrics().half_open_count, 1);
+
+        finish_push(&client, &pl, &pid, &res, &cache);
+        let (score, online) = score_and_online(&pl, &pid);
+        assert_eq!(score, initial);
+        assert!(!online && !peer_has_data(&cache, pid));
+        assert_breaker_closed(&client, &pid);
+        assert!(client.circuit_breaker.begin_probe(&pid));
+    }
+
+    #[tokio::test]
+    async fn chunk_announcement_accepted_404_fallbacks_and_rate_limit() -> eyre::Result<()> {
+        let key = GossipCacheKey::Chunk(irys_types::ChunkKey(H256::zero()));
+        let ann = sample_announcement();
+
+        // 1. Accepted announcement does not serialize lazy fallback or mark seen
+        {
+            let srv = MockHttpServer::once_json(&GossipResponse::<()>::Accepted(()));
+            let client = prod_client();
+            let pl = PeerList::test_mock().unwrap();
+            let (pid, peer) = add_peer(&pl, 8, srv.addr, false, PeerScore::INITIAL);
+            let initial = score_and_online(&pl, &pid).0;
+            let cache = Arc::new(GossipCache::new());
+            let lazy = LazyPreserialized::new(Arc::new(GossipDataV2::Chunk(Arc::new(
+                UnpackedChunk::default(),
+            ))));
+            client.send_chunk_announcement_detached(
+                (&pid, &peer),
+                ann,
+                Some(lazy.clone()),
+                &pl,
+                Arc::clone(&cache),
+                key,
+            );
+            crate::tests::util::poll_until(Duration::from_secs(5), "done", || {
+                Arc::strong_count(&cache) == 1
+            })
+            .await?;
+            assert!(!lazy.is_serialized());
+            let (score, online) = score_and_online(&pl, &pid);
+            assert!(online && score > initial && !cache.peers_that_have_seen(&key)?.contains(&pid));
+        }
+
+        // 2. 404 on last half-open trial still pushes fallback body and settles breaker
+        {
+            let (a_hits, c_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let srv = old_announce_server(Arc::clone(&a_hits), Arc::clone(&c_hits));
+            let client = client_with_trials(1, Duration::from_millis(200));
+            let pl = PeerList::test_mock().unwrap();
+            let (pid, peer) = add_peer(&pl, 6, srv.addr, false, PeerScore::INITIAL);
+            let cache = Arc::new(GossipCache::new());
+            client.circuit_breaker.record_failure(&pid);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                client.circuit_breaker.would_allow(&pid)
+                    && client.circuit_breaker.metrics().half_open_count == 0
+            );
+            client.send_chunk_announcement_detached(
+                (&pid, &peer),
+                ann,
+                Some(LazyPreserialized::from_preserialized(
+                    GossipRoutes::Chunk,
+                    bytes::Bytes::from_static(b"{}"),
+                )),
+                &pl,
+                Arc::clone(&cache),
+                key,
+            );
+            crate::tests::util::poll_until(Duration::from_secs(2), "seen", || {
+                cache
+                    .peers_that_have_seen(&key)
+                    .is_ok_and(|s| s.contains(&pid))
+            })
+            .await?;
+            assert_eq!(
+                (a_hits.load(Ordering::SeqCst), c_hits.load(Ordering::SeqCst)),
+                (1, 1)
+            );
+            assert_breaker_closed(&client, &pid);
+        }
+
+        // 3. 404 without fallback marks peer_lacks_announce, settles breaker, pushes nothing
+        {
+            let (a_hits, c_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let srv = old_announce_server(Arc::clone(&a_hits), Arc::clone(&c_hits));
+            let client = prod_client();
+            let pl = PeerList::test_mock().unwrap();
+            let (pid, peer) = add_peer(&pl, 9, srv.addr, false, PeerScore::INITIAL);
+            let cache = Arc::new(GossipCache::new());
+            client.send_chunk_announcement_detached(
+                (&pid, &peer),
+                ann,
+                None,
+                &pl,
+                Arc::clone(&cache),
+                key,
+            );
+            crate::tests::util::poll_until(Duration::from_secs(5), "404 marked", || {
+                client.peer_lacks_announce(&pid) && Arc::strong_count(&cache) == 1
+            })
+            .await?;
+            assert_eq!(
+                (a_hits.load(Ordering::SeqCst), c_hits.load(Ordering::SeqCst)),
+                (1, 0)
+            );
+            assert!(
+                !cache.peers_that_have_seen(&key)?.contains(&pid)
+                    && client.circuit_breaker.would_allow(&pid)
+            );
+        }
+
+        // 4. Rate-limited announcement retries on single trial without pushing body or marking lacks_announce
+        {
+            let srv = rate_limited_server();
+            let client = client_with_trials(2, PUSH_TRIAL_COOLDOWN);
+            let pl = PeerList::test_mock().unwrap();
+            let (pid, peer) = add_peer(&pl, 7, srv.addr, false, PeerScore::INITIAL);
+            let initial = score_and_online(&pl, &pid).0;
+            let cache = Arc::new(GossipCache::new());
+            client.circuit_breaker.record_failure(&pid);
+            tokio::time::sleep(PUSH_TRIAL_COOLDOWN + Duration::from_millis(20)).await;
+            assert!(
+                client.circuit_breaker.begin_probe(&pid)
+                    && client.circuit_breaker.would_allow(&pid)
+            );
+            client.send_chunk_announcement_detached(
+                (&pid, &peer),
+                ann,
+                Some(LazyPreserialized::from_preserialized(
+                    GossipRoutes::Chunk,
+                    bytes::Bytes::from_static(b"{}"),
+                )),
+                &pl,
+                Arc::clone(&cache),
+                key,
+            );
+            let expected = usize::try_from(PUSH_BACKPRESSURE_RETRIES + 1).unwrap();
+            crate::tests::util::poll_until(Duration::from_secs(8), "retries done", || {
+                srv.hits.load(Ordering::SeqCst) == expected
+                    && client.circuit_breaker.would_allow(&pid)
+                    && client.circuit_breaker.metrics().half_open_count == 0
+            })
+            .await?;
+            assert_eq!(srv.hits.load(Ordering::SeqCst), expected);
+            assert!(!client.peer_lacks_announce(&pid) && !peer_has_data(&cache, pid));
+            assert_eq!(score_and_online(&pl, &pid), (initial, false));
+            assert_eq!(client.circuit_breaker.metrics().open_count, 0);
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn cb_open_peers_excluded_from_candidate_set(
+            cb_open_flags in proptest::collection::vec(any::<bool>(), 1..=10),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let client = test_client();
+                let pl = PeerList::test_mock().unwrap();
+                let (mut avail, mut filtered) = (0_usize, 0_usize);
+                for (i, is_open) in cb_open_flags.iter().enumerate() {
+                    let (pid, peer) = default_peer(u8::try_from(i + 1).unwrap());
+                    pl.add_or_update_peer(peer, true);
+                    if *is_open {
+                        for _ in 0..100 {
+                            client.circuit_breaker.record_failure(&pid);
+                        }
+                        prop_assert!(!client.circuit_breaker.would_allow(&pid));
+                        filtered += 1;
+                    } else {
+                        avail += 1;
+                    }
+                }
+                let (candidates, cb_filtered) = client.select_candidates_for_pull(&pl, false);
+                for (pid, _) in &candidates {
+                    prop_assert!(client.circuit_breaker.would_allow(pid));
+                }
+                prop_assert!(candidates.len() <= avail.min(5));
+                prop_assert_eq!(cb_filtered, filtered);
+                Ok(())
+            })?;
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_selection_preserves_recovery_trial_and_ranks_serving_peers_first() {
+        // 1. Selection must not consume recovery trial on elapsed open breaker
+        let client = client_with_trials(1, Duration::ZERO);
+        let pl = PeerList::test_mock().unwrap();
+        let (pid, peer) = default_peer(7);
+        pl.add_or_update_peer(peer, true);
+        client.circuit_breaker.record_failure(&pid);
+        assert_eq!(
+            (
+                client.circuit_breaker.metrics().open_count,
+                client.circuit_breaker.metrics().half_open_count
+            ),
+            (1, 0)
+        );
+        assert!(client.circuit_breaker.would_allow(&pid));
+        for _ in 0..5 {
+            let (cands, filtered) = client.select_candidates_for_pull(&pl, false);
+            assert_eq!(filtered, 0);
+            assert!(cands.iter().any(|(id, _)| id == &pid));
+        }
+        assert_eq!(
+            (
+                client.circuit_breaker.metrics().open_count,
+                client.circuit_breaker.metrics().half_open_count
+            ),
+            (1, 0)
+        );
+        assert!(client.circuit_breaker.is_available(&pid));
+        assert_eq!(
+            (
+                client.circuit_breaker.metrics().open_count,
+                client.circuit_breaker.metrics().half_open_count
+            ),
+            (0, 1)
+        );
+
+        // 2. Serving peers rank ahead of not_gossiping; GossipDisabled demotes, Healthy restores
+        const TRIALS: usize = 64;
+        let client = test_client();
+        let pl = PeerList::test_mock().unwrap();
+        let pids: Vec<_> = (1..=6_u8)
+            .map(|id| {
+                let (p, item) = default_peer(id);
+                pl.add_or_update_peer(item, true);
+                p
+            })
+            .collect();
+        let (serving, recovered) = (pids[0], pids[1]);
+        for p in &pids[2..] {
+            pl.mark_not_gossiping(p);
+        }
+
+        let dis_srv = MockHttpServer::once(
+            200,
+            &rejection_body(RejectionReason::GossipDisabled),
+            "application/json",
+        );
+        assert_eq!(
+            client
+                .check_health(&recovered, peer_addr("127.0.0.1", dis_srv.port()), &pl)
+                .await
+                .unwrap(),
+            PeerHealth::AnsweredNotServing
+        );
+        assert!(pl.is_not_gossiping(&recovered));
+        for _ in 0..TRIALS {
+            let (cands, filtered) = client.select_candidates_for_pull(&pl, false);
+            assert_eq!((filtered, cands.len()), (0, 5));
+            assert!(cands.iter().any(|(id, _)| *id == serving));
+            if let Some(pos) = cands.iter().position(|(id, _)| pl.is_not_gossiping(id)) {
+                assert!(cands[..pos].iter().all(|(id, _)| !pl.is_not_gossiping(id)));
+            }
+        }
+
+        let ok_srv = MockHttpServer::once_json(&GossipResponse::Accepted(true));
+        assert_eq!(
+            client
+                .check_health(&recovered, peer_addr("127.0.0.1", ok_srv.port()), &pl)
+                .await
+                .unwrap(),
+            PeerHealth::Healthy
+        );
+        assert!(!pl.is_not_gossiping(&recovered));
+        for _ in 0..TRIALS {
+            let (cands, filtered) = client.select_candidates_for_pull(&pl, false);
+            assert_eq!((filtered, cands.len()), (0, 5));
+            assert!(cands.iter().any(|(id, _)| *id == serving));
+            assert!(cands.iter().any(|(id, _)| *id == recovered));
+        }
+    }
+
+    #[rstest]
+    #[case::handshake_required(
+        RejectionReason::HandshakeRequired(None),
+        8,
+        PeerHealth::AnsweredNotServing,
+        true
+    )]
+    #[case::rate_limited(RejectionReason::RateLimited, 8, PeerHealth::AnsweredNotServing, true)]
+    #[case::chain_id_mismatch(RejectionReason::ChainIdMismatch, 5, PeerHealth::Unhealthy, false)]
+    #[tokio::test]
+    async fn repeated_health_rejections_breaker_behavior(
+        #[case] reason: RejectionReason,
+        #[case] count: u32,
+        #[case] expected_health: PeerHealth,
+        #[case] expect_available: bool,
+    ) {
+        let client = prod_client();
+        let pl = PeerList::test_mock().unwrap();
+        let pid = IrysPeerId::from([9_u8; 20]);
+        let body = rejection_body(reason);
+        let srv = MockHttpServer::router(move |_| (200, body.clone(), "application/json"));
+        let addr = peer_addr("127.0.0.1", srv.port());
+        for _ in 0..count {
+            assert_eq!(
+                client.check_health(&pid, addr, &pl).await.unwrap(),
+                expected_health
+            );
+        }
+        assert_eq!(client.circuit_breaker.is_available(&pid), expect_available);
+    }
+
+    #[tokio::test]
+    async fn open_breaker_health_recovery_threshold_and_hydrate_invariants() {
+        for (id, body, expected_health, expect_not_gossiping) in [
+            (
+                40_u8,
+                json_body(&GossipResponse::Accepted(true)),
+                PeerHealth::Healthy,
+                false,
+            ),
+            (
+                41,
+                rejection_body(RejectionReason::GossipDisabled),
+                PeerHealth::AnsweredNotServing,
+                true,
+            ),
+            (
+                50,
+                rejection_body(RejectionReason::RateLimited),
+                PeerHealth::AnsweredNotServing,
+                false,
+            ),
+            (
+                51,
+                rejection_body(RejectionReason::HandshakeRequired(None)),
+                PeerHealth::AnsweredNotServing,
+                false,
+            ),
+        ] {
+            let client = prod_client();
+            let pl = PeerList::test_mock().unwrap();
+            let pid = IrysPeerId::from([id; 20]);
+            open_breaker(&client, &pid);
+            let srv = MockHttpServer::once(200, &body, "application/json");
+            let health = client
+                .check_health(&pid, peer_addr("127.0.0.1", srv.port()), &pl)
+                .await
+                .unwrap();
+            assert_eq!(health, expected_health);
+            assert_eq!(pl.is_not_gossiping(&pid), expect_not_gossiping);
+            assert_breaker_closed(&client, &pid);
+        }
+
+        // 4 failures stay closed; 5th failure from ChainIdMismatch trips breaker
+        let client = prod_client();
+        let pl = PeerList::test_mock().unwrap();
+        let pid = IrysPeerId::from([42_u8; 20]);
+        for _ in 0..4 {
+            client.circuit_breaker.record_failure(&pid);
+        }
+        assert!(client.circuit_breaker.would_allow(&pid));
+        let srv = MockHttpServer::once(
+            200,
+            &rejection_body(RejectionReason::ChainIdMismatch),
+            "application/json",
+        );
+        assert_eq!(
+            client
+                .check_health(&pid, peer_addr("127.0.0.1", srv.port()), &pl)
+                .await
+                .unwrap(),
+            PeerHealth::Unhealthy
+        );
+        assert!(
+            !client.circuit_breaker.would_allow(&pid)
+                && client.circuit_breaker.metrics().open_count == 1
+        );
+
+        // Hydrate marks CB-open peer offline while preserving enumerability and recovery
+        let client = test_client();
+        let pl = PeerList::test_mock().unwrap();
+        let (pid, _) = add_peer(
+            &pl,
+            0x55,
+            SocketAddr::from(([127, 0, 0, 1], get_free_port())),
+            true,
+            PeerScore::INITIAL,
+        );
+        for _ in 0..100 {
+            client.circuit_breaker.record_failure(&pid);
+        }
+        assert!(!client.circuit_breaker.is_available(&pid));
+        client.hydrate_peers_online_status(&pl).await;
+        assert!(!pl.get_peer(&pid).unwrap().is_online);
+        assert!(
+            pl.all_peers_sorted_by_score()
+                .iter()
+                .any(|(id, _)| id == &pid)
+        );
+        client.circuit_breaker.record_success(&pid);
+        assert!(client.circuit_breaker.is_available(&pid));
+    }
+
+    #[tokio::test]
+    async fn hydrate_concurrency_budget_and_cursor_advancement() {
+        // 1. Concurrent probing of 20 unreachable peers finishes well under 5 * timeout
+        let timeout = Duration::from_millis(300);
+        let client = test_client_timeout(timeout);
+        let pl = PeerList::test_mock().unwrap();
+        for i in 0..20_u16 {
+            pl.add_or_update_peer(unreachable_peer((i + 1) as u8, 8000 + i, true).1, true);
+        }
+        let start = Instant::now();
+        client.hydrate_peers_online_status(&pl).await;
+        assert!(start.elapsed() < timeout * 5, "got {:?}", start.elapsed());
+
+        // 2. Budget expiry keeps resolved status and leaves unresolved peers at prior status
+        const TEST_BUDGET: Duration = Duration::from_millis(300);
+        let client = test_client_timeout(Duration::from_secs(11));
+        let pl = PeerList::test_mock().unwrap();
+        let fast_srv = MockHttpServer::once_json(&GossipResponse::Accepted(true));
+        let (fast_id, _) = add_peer(&pl, 200, fast_srv.addr, false, PeerScore::INITIAL);
+        let (slow_id, slow_peer) = unreachable_peer(201, 9_000, true);
+        pl.add_or_update_peer(slow_peer, true);
+        let t0 = Instant::now();
+        client
+            .hydrate_peers_online_status_within(&pl, TEST_BUDGET, Duration::ZERO)
+            .await;
+        assert!(t0.elapsed() >= TEST_BUDGET && t0.elapsed() < Duration::from_secs(5));
+        assert!(
+            pl.get_peer(&fast_id).unwrap().is_online && pl.get_peer(&slow_id).unwrap().is_online
+        );
+
+        // 3. Cursor advances past a full concurrency window of stalled listeners to reach tail peer
+        let client = test_client_timeout(Duration::from_secs(11));
+        let pl = PeerList::test_mock().unwrap();
+        let stalled: Vec<_> = (0..HYDRATE_HEALTH_CHECK_CONCURRENCY)
+            .map(|i| {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                add_peer(
+                    &pl,
+                    (i + 1) as u8,
+                    l.local_addr().unwrap(),
+                    true,
+                    PeerScore::INITIAL + 10,
+                );
+                l
+            })
+            .collect();
+        let (tail_id, _) = add_peer(
+            &pl,
+            240,
+            FakeGossipServer::new().spawn(),
+            false,
+            PeerScore::INITIAL,
+        );
+        client
+            .hydrate_peers_online_status_within(&pl, TEST_BUDGET, Duration::ZERO)
+            .await;
+        assert!(!pl.get_peer(&tail_id).unwrap().is_online);
+        client
+            .hydrate_peers_online_status_within(&pl, TEST_BUDGET, Duration::ZERO)
+            .await;
+        assert!(pl.get_peer(&tail_id).unwrap().is_online);
+        drop(stalled);
+    }
+
+    #[tokio::test]
+    async fn hydrate_flags_reputation_invariance_and_pass_skipping() {
+        // 1. Healthy, failing, HandshakeRequired, and ChainIdMismatch update online flags without touching score
+        let client = test_client_timeout(Duration::from_millis(200));
+        let pl = PeerList::test_mock().unwrap();
+        let ok_srv = MockHttpServer::once_json(&GossipResponse::Accepted(true));
+        let (ok_id, _) = add_peer(&pl, 220, ok_srv.addr, false, PeerScore::INITIAL);
+        let (fail_id, fail_peer) = unreachable_peer(221, 9_100, true);
+        pl.add_or_update_peer(fail_peer, true);
+        let hs_srv = MockHttpServer::once(
+            200,
+            &rejection_body(RejectionReason::HandshakeRequired(None)),
+            "application/json",
+        );
+        let (hs_id, _) = add_peer(&pl, 230, hs_srv.addr, false, PeerScore::INITIAL);
+        let rej_srv = MockHttpServer::once(
+            200,
+            &rejection_body(RejectionReason::ChainIdMismatch),
+            "application/json",
+        );
+        let (rej_id, _) = add_peer(&pl, 231, rej_srv.addr, true, PeerScore::INITIAL);
+
+        client
+            .hydrate_peers_online_status_within(&pl, Duration::from_secs(5), Duration::ZERO)
+            .await;
+        for (pid, expected_online) in [
+            (ok_id, true),
+            (fail_id, false),
+            (hs_id, true),
+            (rej_id, false),
+        ] {
+            assert_eq!(
+                score_and_online(&pl, &pid),
+                (PeerScore::INITIAL, expected_online)
+            );
+        }
+
+        // 2. Freshness window skip + control
+        let client = test_client_timeout(Duration::from_millis(200));
+        let pl = PeerList::test_mock().unwrap();
+        let (pid, _) = add_peer(
+            &pl,
+            240,
+            FakeGossipServer::new().spawn(),
+            false,
+            PeerScore::INITIAL,
+        );
+        client
+            .hydrate_peers_online_status_within(&pl, Duration::from_secs(5), Duration::ZERO)
+            .await;
+        assert!(pl.get_peer(&pid).unwrap().is_online);
+        pl.set_is_online_by_peer_id(&pid, false);
+        client
+            .hydrate_peers_online_status_within(
+                &pl,
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert!(!pl.get_peer(&pid).unwrap().is_online);
+        client
+            .hydrate_peers_online_status_within(&pl, Duration::from_secs(5), Duration::ZERO)
+            .await;
+        assert!(pl.get_peer(&pid).unwrap().is_online);
+
+        // 3. Concurrent in-flight pass is skipped immediately
+        let slow = test_client_timeout(Duration::from_secs(11));
+        let pl2 = PeerList::test_mock().unwrap();
+        pl2.add_or_update_peer(unreachable_peer(241, 9_200, true).1, true);
+        let first = slow.hydrate_peers_online_status_within(
+            &pl2,
+            Duration::from_millis(600),
+            Duration::ZERO,
+        );
+        let second = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let t0 = Instant::now();
+            slow.hydrate_peers_online_status_within(
+                &pl2,
+                Duration::from_millis(600),
+                Duration::ZERO,
+            )
+            .await;
+            t0.elapsed()
+        };
+        let (_, elapsed) = tokio::join!(first, second);
+        assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
+    }
+
+    fn signed_v2_header() -> Arc<IrysBlockHeader> {
+        let mut h = match new_mock_signed_header() {
+            IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+            IrysBlockHeader::V2(_) => unreachable!(),
+        };
+        let chunk = vec![0xA5; 32];
+        h.chunk_hash = H256::from(hash_sha256(&chunk));
+        h.poa.chunk = Some(Base64(chunk));
+        h.test_sign();
+        Arc::new(h)
+    }
+
+    fn changed_chunk(header: &IrysBlockHeader) -> Arc<IrysBlockHeader> {
+        let mut c = header.clone();
+        c.poa.chunk = Some(Base64(vec![0x5A; 32]));
+        assert!(
+            c.is_signature_valid()
+                && !c.is_signature_and_poa_chunk_valid(ConsensusConfig::CHUNK_SIZE)
+        );
+        Arc::new(c)
+    }
+
+    #[tokio::test]
+    async fn requested_header_transaction_and_payload_validation() {
+        let client = five_sec_prod_client();
+        let pl = PeerList::test_mock().unwrap();
+
+        let make_hdr = |n: u8| {
+            let mut h = new_mock_signed_header();
+            h.height = u64::from(n);
+            h.test_sign();
+            Arc::new(h)
+        };
+        let (h1, h2) = (make_hdr(1), make_hdr(2));
+        assert_eq!(
+            client
+                .requested_block_header(h1.block_hash, GossipDataV2::BlockHeader(Arc::clone(&h1)))
+                .unwrap(),
+            h1
+        );
+        assert!(matches!(
+            client
+                .requested_block_header(h1.block_hash, GossipDataV2::BlockHeader(Arc::clone(&h2))),
+            Err(PeerNetworkError::UnexpectedData(_))
+        ));
+        assert!(GossipClient::ensure_requested_block_header(h1.block_hash, &h1).is_ok());
+        assert!(matches!(
+            GossipClient::ensure_requested_block_header(h2.block_hash, &h1),
+            Err(PeerNetworkError::UnexpectedData(_))
+        ));
+
+        // Single-peer header pull: wrong hash & changed V2 PoA chunk both reject and lower score
+        let srv_wrong = FakeGossipServer::new();
+        let ret = Arc::clone(&h2);
+        srv_wrong.set_on_pull_data_request(move |_| {
+            GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&ret))))
+        });
+        let p1 = peer_list_item(0x71, srv_wrong.spawn(), true, PeerScore::INITIAL);
+        pl.add_or_update_peer(p1.clone(), true);
+        assert!(matches!(
+            client
+                .pull_block_header_from_peer(h1.block_hash, &(p1.peer_id, p1.clone()), &pl)
+                .await,
+            Err(PeerNetworkError::UnexpectedData(_))
+        ));
+        assert!(score_and_online(&pl, &p1.peer_id).0 < PeerScore::INITIAL);
+
+        let honest = signed_v2_header();
+        let changed = changed_chunk(&honest);
+        let srv_poa = FakeGossipServer::new();
+        srv_poa.set_on_pull_data_request(move |_| {
+            GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
+        });
+        let p2 = peer_list_item(0x72, srv_poa.spawn(), true, PeerScore::INITIAL);
+        pl.add_or_update_peer(p2.clone(), true);
+        let err = client
+            .pull_block_header_from_peer(honest.block_hash, &(p2.peer_id, p2.clone()), &pl)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid block signature or PoA chunk")
+        );
+        assert!(score_and_online(&pl, &p2.peer_id).0 < PeerScore::INITIAL);
+
+        // Transaction pull: wrong id lowers score; valid accepted; tampered sig rejected
+        let sign_tx = |b: u8| {
+            let cfg = ConsensusConfig::testing();
+            let mut tx = DataTransactionHeader::new(&cfg);
+            tx.anchor = H256::repeat_byte(b);
+            tx.sign(&IrysSigner::random_signer(&cfg)).unwrap()
+        };
+        let (req_tx, other_tx, valid_tx, mut bad_tx) =
+            (sign_tx(1), sign_tx(2), sign_tx(3), sign_tx(4));
+        bad_tx.anchor = H256::repeat_byte(5);
+        let (req_id, valid_id, bad_id) = (req_tx.id, valid_tx.id, bad_tx.id);
+        let srv_tx = FakeGossipServer::new();
+        srv_tx.set_on_pull_data_request(move |r| {
+            let tx = match r {
+                GossipDataRequestV2::Transaction(id) if id == req_id => other_tx.clone(),
+                GossipDataRequestV2::Transaction(id) if id == valid_id => valid_tx.clone(),
+                GossipDataRequestV2::Transaction(id) if id == bad_id => bad_tx.clone(),
+                other => panic!("unexpected: {other:?}"),
+            };
+            GossipResponse::Accepted(Some(GossipDataV2::Transaction(tx)))
+        });
+        let p3 = peer_list_item(0x73, srv_tx.spawn(), true, PeerScore::INITIAL);
+        pl.add_or_update_peer(p3.clone(), true);
+        assert!(matches!(
+            client
+                .pull_transaction_from_peer(req_id, &(p3.peer_id, p3.clone()), &pl)
+                .await,
+            Err(PeerNetworkError::UnexpectedData(_))
+        ));
+        assert!(score_and_online(&pl, &p3.peer_id).0 < PeerScore::INITIAL);
+        assert!(
+            client
+                .pull_transaction_from_peer(valid_id, &(p3.peer_id, p3.clone()), &pl)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            client
+                .pull_transaction_from_peer(bad_id, &(p3.peer_id, p3), &pl)
+                .await,
+            Err(PeerNetworkError::UnexpectedData(_))
+        ));
+
+        // Execution payload hash match / mismatch
+        let mk_evm = |number| Block {
+            header: Header {
+                number,
+                ..Default::default()
+            },
+            body: Default::default(),
+        };
+        let b1 = mk_evm(1);
+        assert_eq!(
+            GossipClient::requested_execution_payload(
+                b1.hash_slow(),
+                GossipDataV2::ExecutionPayload(b1.clone())
+            )
+            .unwrap(),
+            b1
+        );
+        assert!(matches!(
+            GossipClient::requested_execution_payload(
+                b1.hash_slow(),
+                GossipDataV2::ExecutionPayload(mk_evm(2))
+            ),
+            Err(PeerNetworkError::UnexpectedData(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn network_pull_uses_an_honest_v2_header_after_a_changed_chunk() {
+        let honest = signed_v2_header();
+        let changed = changed_chunk(&honest);
+        let pl = PeerList::test_mock().unwrap();
+
+        let bad_srv = FakeGossipServer::new();
+        bad_srv.set_on_pull_data_request(move |_| {
+            GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
+        });
+        let bad_peer = peer_list_item(0x73, bad_srv.spawn(), true, PeerScore::INITIAL);
+        pl.add_or_update_peer(bad_peer.clone(), true);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (obs, bad_id) = (pl.clone(), bad_peer.peer_id);
+        tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while score_and_online(&obs, &bad_id).0 >= PeerScore::INITIAL {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("penalized");
+            tx.send(()).unwrap();
+        });
+
+        let (served, rx) = (Arc::clone(&honest), Arc::new(std::sync::Mutex::new(rx)));
+        let good_srv = FakeGossipServer::new();
+        good_srv.set_on_pull_data_request(move |_| {
+            rx.lock().unwrap().recv().unwrap();
+            GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+        });
+        let good_peer = peer_list_item(0x74, good_srv.spawn(), true, PeerScore::INITIAL);
+        pl.add_or_update_peer(good_peer.clone(), true);
+
+        let (src, pulled) = five_sec_prod_client()
+            .pull_block_header_from_network(honest.block_hash, false, &pl)
+            .await
+            .unwrap();
+        assert_eq!((src, pulled), (good_peer.peer_id, honest));
+        assert!(score_and_online(&pl, &bad_peer.peer_id).0 < PeerScore::INITIAL);
+        assert!(score_and_online(&pl, &good_peer.peer_id).0 >= PeerScore::INITIAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_peer_pull_response_and_handshake_retry_scenarios() {
+        let identity = |data: GossipDataV2| match data {
+            GossipDataV2::BlockHeader(h) => Ok(h),
+            _ => Err(PeerNetworkError::UnexpectedData("expected header".into())),
+        };
+        let hs_req = || {
+            Ok(GossipResponse::Rejected(
+                RejectionReason::HandshakeRequired(Some(
+                    HandshakeRequirementReason::RequestOriginIsNotInThePeerList,
+                )),
+            ))
+        };
+
+        let peer = default_peer(2);
+        let pl = PeerList::test_mock().unwrap();
+        pl.add_or_update_peer(peer.1.clone(), true);
+        let req = GossipDataRequestV2::BlockHeader(H256::zero());
+        let header = Arc::new(IrysBlockHeader::default());
+
+        assert!(matches!(
+            GossipClient::handle_peer_pull_response(Ok(GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&header))))), &req, &peer, &pl, identity, 0).await,
+            PeerPullOutcome::Ok((id, _)) if id == peer.0
+        ));
+        assert!(matches!(
+            GossipClient::handle_peer_pull_response(
+                Ok(GossipResponse::Accepted(None)),
+                &req,
+                &peer,
+                &pl,
+                identity,
+                0
+            )
+            .await,
+            PeerPullOutcome::Err(_)
+        ));
+        assert!(matches!(
+            GossipClient::handle_peer_pull_response(hs_req(), &req, &peer, &pl, identity, 0).await,
+            PeerPullOutcome::RetryAfterHandshake
+        ));
+        assert!(matches!(
+            GossipClient::handle_peer_pull_response(hs_req(), &req, &peer, &pl, identity, 1).await,
+            PeerPullOutcome::Err(_)
+        ));
+        assert!(matches!(
+            GossipClient::handle_peer_pull_response(
+                Ok(GossipResponse::Rejected(RejectionReason::GossipDisabled)),
+                &req,
+                &peer,
+                &pl,
+                identity,
+                0
+            )
+            .await,
+            PeerPullOutcome::Err(_)
+        ));
+        assert!(pl.peer_by_id(&peer.0).unwrap().is_online);
+        assert!(matches!(
+            GossipClient::handle_peer_pull_response(
+                Err(GossipError::Network("reset".into())),
+                &req,
+                &peer,
+                &pl,
+                identity,
+                0
+            )
+            .await,
+            PeerPullOutcome::Err(_)
+        ));
+
+        let client = test_client();
+        let h = Arc::clone(&header);
+        let (pid, _) = client
+            .pull_with_handshake_retry(req.clone(), &peer, &pl, identity, || {
+                let h = Arc::clone(&h);
+                async move { Ok(GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(h)))) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(pid, peer.0);
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let (calls_cb, h) = (Arc::clone(&calls), Arc::clone(&header));
+        assert!(
+            client
+                .pull_with_handshake_retry(req.clone(), &peer, &pl, identity, move || {
+                    let (n, h) = (calls_cb.fetch_add(1, Ordering::SeqCst), Arc::clone(&h));
+                    async move {
+                        if n == 0 {
+                            hs_req()
+                        } else {
+                            Ok(GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(h))))
+                        }
+                    }
+                })
+                .await
+                .is_ok()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            client
+                .pull_with_handshake_retry(req.clone(), &peer, &pl, identity, || async { hs_req() })
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .pull_with_handshake_retry(req, &peer, &pl, identity, || async {
+                    Err(GossipError::Network("refused".into()))
+                })
+                .await
+                .is_err()
         );
     }
 }

@@ -399,20 +399,29 @@ impl IrysApiClient {
         Ok(results)
     }
 
+    async fn get_block_url(
+        &self,
+        url: &Url,
+        id: &str,
+        with_poa: bool,
+    ) -> Result<Option<CombinedBlockHeader>> {
+        let segments: &[&str] = if with_poa {
+            &["block", id, "full"]
+        } else {
+            &["block", id]
+        };
+        let url = extend_url(url, segments)?;
+        self.get_json_capped(url.as_str(), self.max_peer_response_bytes)
+            .await
+    }
+
     pub async fn get_block_by_hash_url(
         &self,
         url: &Url,
         block_hash: H256,
         with_poa: bool,
     ) -> Result<Option<CombinedBlockHeader>> {
-        let hash_str = block_hash.to_string();
-        let segments: &[&str] = if with_poa {
-            &["block", &hash_str, "full"]
-        } else {
-            &["block", &hash_str]
-        };
-        let url = extend_url(url, segments)?;
-        self.get_json_capped(url.as_str(), self.max_peer_response_bytes)
+        self.get_block_url(url, &block_hash.to_string(), with_poa)
             .await
     }
 
@@ -422,14 +431,7 @@ impl IrysApiClient {
         block_height: u64,
         with_poa: bool,
     ) -> Result<Option<CombinedBlockHeader>> {
-        let height_str = block_height.to_string();
-        let segments: &[&str] = if with_poa {
-            &["block", &height_str, "full"]
-        } else {
-            &["block", &height_str]
-        };
-        let url = extend_url(url, segments)?;
-        self.get_json_capped(url.as_str(), self.max_peer_response_bytes)
+        self.get_block_url(url, &block_height.to_string(), with_poa)
             .await
     }
 
@@ -563,6 +565,13 @@ impl ApiClient for IrysApiClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use rstest::rstest;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     #[derive(Default, Clone)]
     pub(crate) struct MockApiClient {
@@ -582,72 +591,57 @@ mod tests {
                 .ok_or(eyre::eyre!("Transaction isn't found: {}", tx_id))?
                 .clone())
         }
-
         async fn get_transactions(
             &self,
             peer: SocketAddr,
             tx_ids: &[H256],
         ) -> Result<Vec<IrysTransactionResponse>> {
             let mut results = Vec::with_capacity(tx_ids.len());
-
             for &tx_id in tx_ids {
-                let result = self.get_transaction(peer, tx_id).await?;
-                results.push(result);
+                results.push(self.get_transaction(peer, tx_id).await?);
             }
-
             Ok(results)
         }
-
-        async fn post_transaction(
+        async fn post_transaction(&self, _: SocketAddr, _: DataTransactionHeader) -> Result<()> {
+            Ok(())
+        }
+        async fn post_commitment_transaction(
             &self,
-            _peer: SocketAddr,
-            _tx: DataTransactionHeader,
+            _: SocketAddr,
+            _: CommitmentTransaction,
         ) -> Result<()> {
             Ok(())
         }
-
         async fn get_block_by_hash(
             &self,
-            _peer: SocketAddr,
-            _block_hash: H256,
-            _with_poa: bool,
+            _: SocketAddr,
+            _: H256,
+            _: bool,
         ) -> Result<Option<CombinedBlockHeader>> {
             Ok(None)
         }
-
+        async fn get_block_by_height(
+            &self,
+            _: SocketAddr,
+            _: u64,
+            _: bool,
+        ) -> Result<Option<CombinedBlockHeader>> {
+            Ok(None)
+        }
         async fn get_block_index(
             &self,
-            _peer: SocketAddr,
-            _block_index_query: BlockIndexQuery,
+            _: SocketAddr,
+            _: BlockIndexQuery,
         ) -> Result<Vec<BlockIndexItem>> {
             Ok(vec![])
         }
-
-        async fn node_info(&self, _peer: SocketAddr) -> Result<NodeInfo> {
+        async fn node_info(&self, _: SocketAddr) -> Result<NodeInfo> {
             Ok(NodeInfo::default())
         }
-
-        async fn post_commitment_transaction(
-            &self,
-            _peer: SocketAddr,
-            _transaction: CommitmentTransaction,
-        ) -> Result<()> {
-            Ok(())
-        }
-
-        async fn get_block_by_height(
-            &self,
-            _peer: SocketAddr,
-            _block_height: u64,
-            _with_poa: bool,
-        ) -> Result<Option<CombinedBlockHeader>> {
-            Ok(None)
-        }
-
         async fn get_transaction_status(
             &self,
-            _peer: SocketAddr,
-            _tx_id: H256,
+            _: SocketAddr,
+            _: H256,
         ) -> Result<Option<TransactionStatusResponse>> {
             Ok(None)
         }
@@ -660,90 +654,62 @@ mod tests {
         let tx_header = DataTransactionHeader::default();
         mock.expected_transactions
             .insert(tx_id, IrysTransactionResponse::Storage(tx_header.clone()));
-
-        let result = mock
+        let IrysTransactionResponse::Storage(header) = mock
             .get_transaction("127.0.0.1:8080".parse().unwrap(), tx_id)
             .await
-            .unwrap();
-
-        let result_header = match &result {
-            IrysTransactionResponse::Storage(header) => header,
-            _ => panic!("Expected storage transaction"),
+            .unwrap()
+        else {
+            panic!("Expected storage transaction");
         };
-        assert!(result_header.eq_tx(&tx_header));
+        assert!(header.eq_tx(&tx_header));
     }
-
-    use proptest::prelude::*;
 
     proptest! {
         #[test]
-        fn peer_base_url_format(
+        fn peer_base_url_and_extend_url_invariants(
             a in 0_u8..=255_u8,
             b in 0_u8..=255_u8,
             c in 0_u8..=255_u8,
             d in 0_u8..=255_u8,
             port in 1_u16..=65535_u16,
         ) {
-            let addr_str = format!("{}.{}.{}.{}:{}", a, b, c, d, port);
-            let addr: SocketAddr = addr_str.parse().unwrap();
-            let url = peer_base_url(addr).unwrap();
-            prop_assert_eq!(url.scheme(), "http");
-            // `Url::port()` returns `None` for scheme-default ports (80 for http),
-            // so use `port_or_known_default()` which reflects the effective port.
-            prop_assert_eq!(url.port_or_known_default(), Some(port));
-            prop_assert_eq!(url.path(), "/v1");
-        }
-
-        #[test]
-        fn extend_url_never_panics_and_no_double_slash(
-            a in 0_u8..=255_u8,
-            b in 0_u8..=255_u8,
-            c in 0_u8..=255_u8,
-            d in 0_u8..=255_u8,
-            port in 1_u16..=65535_u16,
-        ) {
-            let addr_str = format!("{}.{}.{}.{}:{}", a, b, c, d, port);
-            let addr: SocketAddr = addr_str.parse().unwrap();
+            let addr: SocketAddr = format!("{a}.{b}.{c}.{d}:{port}").parse().unwrap();
             let base = peer_base_url(addr).unwrap();
+            prop_assert_eq!(base.scheme(), "http");
+            // `Url::port()` returns `None` for scheme-default ports (80 for http).
+            prop_assert_eq!(base.port_or_known_default(), Some(port));
+            prop_assert_eq!(base.path(), "/v1");
 
             for segments in [
-                vec!["tx", "abc123"],
-                vec!["tx"],
-                vec!["block", "latest"],
-                vec!["block", "latest", "full"],
-                vec!["block-index"],
-                vec!["info"],
+                &["tx", "abc123"][..],
+                &["tx"],
+                &["block", "latest"],
+                &["block", "latest", "full"],
+                &["block-index"],
+                &["info"],
             ] {
-                let result = extend_url(&base, &segments);
-                prop_assert!(result.is_ok());
-                let url_str = result.unwrap().to_string();
+                let url_str = extend_url(&base, segments).unwrap().to_string();
                 prop_assert!(url_str.starts_with("http://"));
-                let after_scheme = &url_str["http://".len()..];
-                prop_assert!(!after_scheme.contains("//"), "double slash in {url_str}");
+                prop_assert!(!url_str["http://".len()..].contains("//"), "double slash in {url_str}");
             }
         }
     }
 
-    use rstest::rstest;
-
     #[rstest]
     #[case("[::1]:8080", "http://[::1]:8080/v1")]
     #[case("[2001:db8::1]:3000", "http://[2001:db8::1]:3000/v1")]
-    fn peer_base_url_ipv6(#[case] addr: &str, #[case] expected: &str) {
-        let addr: SocketAddr = addr.parse().unwrap();
-        let url = peer_base_url(addr).unwrap();
-        assert_eq!(url.as_str(), expected);
-    }
-
-    #[test]
-    fn peer_base_url_rejects_scoped_ipv6() {
-        let addr = SocketAddr::V6(std::net::SocketAddrV6::new(
+    fn peer_base_url_ipv6_and_scoped_rejection(#[case] addr: &str, #[case] expected: &str) {
+        assert_eq!(
+            peer_base_url(addr.parse().unwrap()).unwrap().as_str(),
+            expected
+        );
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
             std::net::Ipv6Addr::LOCALHOST,
             8080,
             0,
             1,
         ));
-        assert!(peer_base_url(addr).is_err());
+        assert!(peer_base_url(scoped).is_err());
     }
 
     #[rstest]
@@ -757,144 +723,12 @@ mod tests {
         #[case] segments: &[&str],
         #[case] expected: &str,
     ) {
-        let base = Url::parse(base).unwrap();
-        let result = extend_url(&base, segments).unwrap();
-        assert_eq!(result.as_str(), expected);
-    }
-}
-
-#[cfg(test)]
-mod cap_tests {
-    use super::*;
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-    use std::time::{Duration, Instant};
-
-    fn spawn_raw(response_prefix: &'static [u8], then_body: &'static [u8]) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut req = [0_u8; 2048];
-            let _ = stream.read(&mut req);
-            stream.write_all(response_prefix).expect("headers");
-            if !then_body.is_empty() {
-                stream.write_all(then_body).expect("body");
-            }
-            stream.flush().expect("flush");
-            let mut sink = [0_u8; 64];
-            let _ = stream.read(&mut sink);
-        });
-        port
-    }
-
-    #[tokio::test]
-    async fn content_length_over_cap_fails_before_the_timeout() {
-        let port = spawn_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", b"");
-        let client = IrysApiClient::new(8);
-        let started = Instant::now();
-        let err = client
-            .make_request_url::<serde_json::Value, ()>(
-                &format!("http://127.0.0.1:{port}/v1/x"),
-                Method::GET,
-                None,
-            )
-            .await
-            .expect_err("over-cap Content-Length");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "waited {:?} — the reader consumed the body or the timeout",
-            started.elapsed()
+        assert_eq!(
+            extend_url(&Url::parse(base).unwrap(), segments)
+                .unwrap()
+                .as_str(),
+            expected
         );
-        let msg = err.to_string();
-        assert!(msg.contains("exceeds cap"), "{msg}");
-    }
-
-    #[tokio::test]
-    async fn chunked_byte_past_the_cap_fails_before_eof() {
-        // Two complete chunks (8 bytes, then 1). The terminating 0-chunk is withheld.
-        let port = spawn_raw(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
-            b"8\r\n12345678\r\n1\r\nX\r\n",
-        );
-        let client = IrysApiClient::new(8);
-        let started = Instant::now();
-        let err = client
-            .make_request_url::<serde_json::Value, ()>(
-                &format!("http://127.0.0.1:{port}/v1/x"),
-                Method::GET,
-                None,
-            )
-            .await
-            .expect_err("ninth byte");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "waited {:?} for a withheld EOF",
-            started.elapsed()
-        );
-        let msg = err.to_string();
-        assert!(msg.contains("exceeds cap"), "{msg}");
-        assert!(
-            !msg.contains("12345678"),
-            "payload leaked into the error: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn exact_cap_json_is_parsed() {
-        let port = spawn_raw(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n",
-            b"{\"a\":1}",
-        );
-        let client = IrysApiClient::new(7);
-        let body = client
-            .make_request_url::<serde_json::Value, ()>(
-                &format!("http://127.0.0.1:{port}/v1/x"),
-                Method::GET,
-                None,
-            )
-            .await
-            .expect("exact cap")
-            .expect("body");
-        assert_eq!(body["a"], 1);
-    }
-
-    #[tokio::test]
-    async fn non_success_over_cap_keeps_the_diagnostic() {
-        let port = spawn_raw(
-            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 9\r\n\r\n",
-            b"",
-        );
-        let client = IrysApiClient::new(8);
-        let err = client
-            .make_request_url::<serde_json::Value, ()>(
-                &format!("http://127.0.0.1:{port}/v1/x"),
-                Method::GET,
-                None,
-            )
-            .await
-            .expect_err("500 over cap");
-        let msg = err.to_string();
-        assert!(msg.contains("exceeds cap"), "{msg}");
-        assert!(msg.contains("500"), "{msg}");
-    }
-
-    #[tokio::test]
-    async fn non_success_under_cap_still_includes_the_body() {
-        let port = spawn_raw(
-            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\n",
-            b"nope",
-        );
-        let client = IrysApiClient::new(8);
-        let err = client
-            .make_request_url::<serde_json::Value, ()>(
-                &format!("http://127.0.0.1:{port}/v1/x"),
-                Method::GET,
-                None,
-            )
-            .await
-            .expect_err("500 under cap");
-        assert!(err.to_string().contains("nope"), "{}", err);
     }
 
     fn spawn_response(raw: Vec<u8>) -> u16 {
@@ -912,268 +746,16 @@ mod cap_tests {
         port
     }
 
-    /// 511 ASCII bytes, then a 2-byte char, then a marker past byte 512.
-    fn oversized_error_body() -> String {
-        let mut body = "a".repeat(511);
-        body.push('é');
-        body.push_str("TAIL_MARKER");
-        body
-    }
-
     fn http_response(status: u16, body: &str) -> Vec<u8> {
-        let header = format!(
-            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
-        );
-        let mut raw = header.into_bytes();
-        raw.extend_from_slice(body.as_bytes());
-        raw
-    }
-
-    /// First server answers 302. The second server counts hits and serves a marker.
-    fn spawn_redirect_pair() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let secret_port = listener.local_addr().expect("addr").port();
-        let recorded = std::sync::Arc::clone(&hits);
-        std::thread::spawn(move || {
-            listener.set_nonblocking(true).expect("nonblocking");
-            let started = Instant::now();
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let mut req = [0_u8; 2048];
-                        let _ = stream.read(&mut req);
-                        let body = b"SECRET_MARKER";
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        stream.write_all(header.as_bytes()).expect("headers");
-                        stream.write_all(body).expect("body");
-                        break;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if started.elapsed() > Duration::from_secs(3) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("accept secret: {error}"),
-                }
-            }
-        });
-        let redirect = format!(
-            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        let port = spawn_response(redirect.into_bytes());
-        (port, hits)
-    }
-
-    #[tokio::test]
-    async fn redirect_is_not_followed() {
-        let (port, hits) = spawn_redirect_pair();
-        let client = IrysApiClient::default();
-        let err = client
-            .make_request_url::<serde_json::Value, ()>(
-                &format!("http://127.0.0.1:{port}/v1/tx/x/receipt"),
-                Method::GET,
-                None,
-            )
-            .await
-            .expect_err("a redirect is not a receipt");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("status: 302"),
-            "expected HTTP 302 from the first server: {msg}"
-        );
-        assert!(
-            msg.contains(&format!("http://127.0.0.1:{port}/")),
-            "error does not name the first server: {msg}"
-        );
-        assert!(
-            !msg.contains("SECRET_MARKER"),
-            "redirect target body leaked into the error: {msg}"
-        );
-        assert_eq!(
-            hits.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "the client followed the redirect"
-        );
-    }
-
-    /// Replacing the public client must not turn receipt redirects back on.
-    #[tokio::test]
-    async fn replaced_public_client_cannot_follow_a_receipt_redirect() {
-        let (port, hits) = spawn_redirect_pair();
-        // Default reqwest policy follows redirects. Timeouts match the
-        // built-in client so this test fails on the redirect, not on a hang.
-        // The private receipt client still comes from `default`.
-        let api_client = IrysApiClient {
-            client: Client::builder()
-                .timeout(CLIENT_TIMEOUT)
-                .read_timeout(CLIENT_TIMEOUT)
-                .build()
-                .expect("default redirect client"),
-            ..IrysApiClient::default()
-        };
-        let err = api_client
-            .get_tx_receipt(
-                format!("127.0.0.1:{port}").parse().expect("addr"),
-                H256([1_u8; 32]),
-                irys_types::DataLedger::Submit,
-            )
-            .await
-            .expect_err("a receipt redirect is not a receipt");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("status: 302"),
-            "expected HTTP 302 from the first server: {msg}"
-        );
-        assert!(
-            msg.contains(&format!("127.0.0.1:{port}")),
-            "error does not name the first server: {msg}"
-        );
-        assert!(
-            !msg.contains("SECRET_MARKER"),
-            "redirect target body leaked into the error: {msg}"
-        );
-        assert_eq!(
-            hits.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "the receipt client followed the redirect"
-        );
-
-        // Trusted chain lookups (geometry, headers, block index) must also
-        // stay on the no-redirect transport when the public client is replaced.
-        let (trusted_port, trusted_hits) = spawn_redirect_pair();
-        let trusted = HttpTrustedChain::new(
-            api_client,
-            format!("127.0.0.1:{trusted_port}").parse().expect("addr"),
-        );
-        let err = trusted
-            .geometry()
-            .await
-            .expect_err("a trusted geometry redirect must fail");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("status: 302"),
-            "expected HTTP 302 from the first server: {msg}"
-        );
-        assert!(
-            !msg.contains("SECRET_MARKER"),
-            "redirect target body leaked into the error: {msg}"
-        );
-        assert_eq!(
-            trusted_hits.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "the trusted chain client followed the redirect"
-        );
-    }
-
-    #[tokio::test]
-    async fn long_error_body_stops_before_a_split_char() {
-        let body = oversized_error_body();
-        let port = spawn_response(http_response(500, &body));
-        let client = IrysApiClient::new(8_192);
-        let err = client
-            .make_request_url::<serde_json::Value, ()>(
-                &format!("http://127.0.0.1:{port}/v1/x"),
-                Method::GET,
-                None,
-            )
-            .await
-            .expect_err("500");
-        let msg = err.to_string();
-        assert!(msg.contains(&"a".repeat(511)), "{msg}");
-        assert!(
-            !msg.contains('é'),
-            "preview split or passed the char: {msg}"
-        );
-        assert!(!msg.contains("TAIL_MARKER"), "error kept the tail: {msg}");
-    }
-
-    #[tokio::test]
-    async fn invalid_json_error_stops_before_a_split_char() {
-        let body = oversized_error_body();
-        let port = spawn_response(http_response(200, &body));
-        let client = IrysApiClient::new(8_192);
-        let err = client
-            .make_request_url::<serde_json::Value, ()>(
-                &format!("http://127.0.0.1:{port}/v1/x"),
-                Method::GET,
-                None,
-            )
-            .await
-            .expect_err("invalid json");
-        let msg = err.to_string();
-        assert!(msg.contains(&"a".repeat(511)), "{msg}");
-        assert!(
-            !msg.contains('é'),
-            "preview split or passed the char: {msg}"
-        );
-        assert!(
-            !msg.contains("TAIL_MARKER"),
-            "parse error kept the tail: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_enum_error_does_not_repeat_the_value() {
-        let invalid = format!("{}TAIL_MARKER", "n".repeat(4_000));
-        let body = format!(r#"{{"status":"{invalid}"}}"#);
-        let port = spawn_response(http_response(200, &body));
-        let client = IrysApiClient::new(64 * 1024);
-        let err = client
-            .get_tx_receipt(
-                format!("127.0.0.1:{port}").parse().expect("addr"),
-                H256([0_u8; 32]),
-                irys_types::DataLedger::Submit,
-            )
-            .await
-            .expect_err("invalid status");
-        let msg = err.to_string();
-        assert!(
-            msg.len() <= ERROR_BODY_PREVIEW_BYTES + 400,
-            "full error is {} bytes",
-            msg.len()
-        );
-        assert!(!msg.contains("TAIL_MARKER"), "{msg}");
-        assert!(msg.contains("(data)"), "{msg}");
-        assert!(msg.contains("line "), "{msg}");
-        assert!(msg.contains("column "), "{msg}");
-    }
-
-    #[tokio::test]
-    async fn receipt_body_over_64kib_is_rejected() {
-        let body = "x".repeat(64 * 1024 + 1);
-        let port = spawn_response(http_response(200, &body));
-        let client = IrysApiClient::default();
-        let err = client
-            .get_tx_receipt(
-                format!("127.0.0.1:{port}").parse().expect("addr"),
-                H256([0_u8; 32]),
-                irys_types::DataLedger::Submit,
-            )
-            .await
-            .expect_err("receipt larger than 64 KiB");
-        let msg = err.to_string();
-        assert!(msg.contains("exceeds cap"), "{msg}");
-        assert!(
-            !msg.contains(&"x".repeat(1024)),
-            "oversized receipt body leaked into the error: {msg}"
-        );
-    }
-
-    /// 321 bytes: under the 64 KiB receipt cap, over an 8-byte client limit.
-    fn receipt_body_over_a_small_cap() -> String {
-        "x".repeat(321)
+        )
+        .into_bytes()
     }
 
     fn http_chunked_response(body: &str) -> Vec<u8> {
-        let bytes = body.as_bytes();
-        let (first, rest) = bytes.split_at(5);
+        let (first, rest) = body.as_bytes().split_at(5);
         let mut raw =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
         for part in [first, rest] {
@@ -1185,34 +767,233 @@ mod cap_tests {
         raw
     }
 
-    async fn receipt_over_small_cap(raw: Vec<u8>) {
+    /// First server answers 302. The second server counts hits and serves a marker.
+    fn spawn_redirect_pair() -> (u16, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let secret_port = listener.local_addr().expect("addr").port();
+        let recorded = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nonblocking");
+            let started = Instant::now();
+            while started.elapsed() <= Duration::from_secs(3) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                        let mut req = [0_u8; 2048];
+                        let _ = stream.read(&mut req);
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nSECRET_MARKER")
+                            .expect("reply");
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept secret: {e}"),
+                }
+            }
+        });
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        (spawn_response(redirect.into_bytes()), hits)
+    }
+
+    async fn get_x(cap: u64, raw: Vec<u8>) -> Result<Option<serde_json::Value>> {
         let port = spawn_response(raw);
-        let client = IrysApiClient::new(8);
-        let err = client
+        IrysApiClient::new(cap)
+            .make_request_url(
+                &format!("http://127.0.0.1:{port}/v1/x"),
+                Method::GET,
+                None::<&()>,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn response_cap_enforcement_and_error_previews() {
+        // Content-Length over cap fails immediately without waiting for timeout.
+        let started = Instant::now();
+        let err = get_x(8, b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n".to_vec())
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2) && err.to_string().contains("exceeds cap")
+        );
+
+        // Chunked byte past cap fails before withheld 0-chunk and never leaks payload.
+        let started = Instant::now();
+        let msg = get_x(
+            8,
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n1\r\nX\r\n"
+                .to_vec(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(2)
+                && msg.contains("exceeds cap")
+                && !msg.contains("12345678")
+        );
+
+        // Exact cap JSON parses cleanly.
+        let body = get_x(
+            7,
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}".to_vec(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(body["a"], 1);
+
+        // Non-success over cap keeps status + cap diagnostic; under cap keeps body.
+        let msg = get_x(
+            8,
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 9\r\n\r\n".to_vec(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("exceeds cap") && msg.contains("500"));
+        let msg = get_x(
+            8,
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nnope".to_vec(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("nope"));
+
+        // 511 ASCII bytes + 2-byte char + tail marker past byte 512 truncates safely on UTF-8 boundary.
+        let oversized = format!("{}éTAIL_MARKER", "a".repeat(511));
+        for status in [500_u16, 200_u16] {
+            let msg = get_x(8_192, http_response(status, &oversized))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                msg.contains(&"a".repeat(511))
+                    && !msg.contains('é')
+                    && !msg.contains("TAIL_MARKER"),
+                "{msg}"
+            );
+        }
+
+        // Invalid enum value is not echoed in serde data error message.
+        let body = format!(r#"{{"status":"{}TAIL_MARKER"}}"#, "n".repeat(4_000));
+        let port = spawn_response(http_response(200, &body));
+        let msg = IrysApiClient::new(64 * 1024)
             .get_tx_receipt(
-                format!("127.0.0.1:{port}").parse().expect("addr"),
+                format!("127.0.0.1:{port}").parse().unwrap(),
                 H256([0_u8; 32]),
                 irys_types::DataLedger::Submit,
             )
             .await
-            .expect_err("321-byte receipt over an 8-byte cap");
-        let msg = err.to_string();
-        assert!(msg.contains("exceeds cap"), "{msg}");
+            .unwrap_err()
+            .to_string();
         assert!(
-            !msg.contains(&"x".repeat(64)),
-            "receipt body leaked into the error: {msg}"
+            msg.len() <= ERROR_BODY_PREVIEW_BYTES + 400
+                && !msg.contains("TAIL_MARKER")
+                && msg.contains("(data)")
+                && msg.contains("line ")
+                && msg.contains("column "),
+            "{msg}"
         );
     }
 
     #[tokio::test]
-    async fn smaller_cap_rejects_a_fixed_length_receipt() {
-        let body = receipt_body_over_a_small_cap();
-        receipt_over_small_cap(http_response(200, &body)).await;
+    async fn redirects_are_never_followed_even_when_public_client_is_replaced() {
+        let assert_blocked = |msg: &str, port: Option<u16>, hits: &AtomicUsize| {
+            assert!(msg.contains("status: 302"), "expected 302: {msg}");
+            if let Some(p) = port {
+                assert!(
+                    msg.contains(&format!("127.0.0.1:{p}")),
+                    "missing host: {msg}"
+                );
+            }
+            assert!(
+                !msg.contains("SECRET_MARKER"),
+                "leaked redirect body: {msg}"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "followed redirect");
+        };
+
+        let (port, hits) = spawn_redirect_pair();
+        let err = IrysApiClient::default()
+            .make_request_url::<serde_json::Value, ()>(
+                &format!("http://127.0.0.1:{port}/v1/tx/x/receipt"),
+                Method::GET,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_blocked(&err.to_string(), Some(port), &hits);
+
+        // Replacing the public client with a redirect-following one must not affect receipts or HttpTrustedChain.
+        let api_client = IrysApiClient {
+            client: Client::builder()
+                .timeout(CLIENT_TIMEOUT)
+                .read_timeout(CLIENT_TIMEOUT)
+                .build()
+                .unwrap(),
+            ..IrysApiClient::default()
+        };
+        let (port, hits) = spawn_redirect_pair();
+        let err = api_client
+            .get_tx_receipt(
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                H256([1_u8; 32]),
+                irys_types::DataLedger::Submit,
+            )
+            .await
+            .unwrap_err();
+        assert_blocked(&err.to_string(), Some(port), &hits);
+
+        let (trusted_port, trusted_hits) = spawn_redirect_pair();
+        let trusted = HttpTrustedChain::new(
+            api_client,
+            format!("127.0.0.1:{trusted_port}").parse().unwrap(),
+        );
+        assert_blocked(
+            &trusted.geometry().await.unwrap_err().to_string(),
+            None,
+            &trusted_hits,
+        );
     }
 
+    #[rstest]
+    #[case::over_64kib_default(None, 64 * 1024 + 1, false, 1024)]
+    #[case::small_cap_fixed(Some(8), 321, false, 64)]
+    #[case::small_cap_chunked(Some(8), 321, true, 64)]
     #[tokio::test]
-    async fn smaller_cap_rejects_a_chunked_receipt() {
-        let body = receipt_body_over_a_small_cap();
-        receipt_over_small_cap(http_chunked_response(&body)).await;
+    async fn receipt_response_caps_reject_oversized_bodies(
+        #[case] custom_cap: Option<u64>,
+        #[case] body_len: usize,
+        #[case] chunked: bool,
+        #[case] leak_probe_len: usize,
+    ) {
+        let body = "x".repeat(body_len);
+        let raw = if chunked {
+            http_chunked_response(&body)
+        } else {
+            http_response(200, &body)
+        };
+        let port = spawn_response(raw);
+        let client = custom_cap.map_or_else(IrysApiClient::default, IrysApiClient::new);
+        let msg = client
+            .get_tx_receipt(
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                H256([0_u8; 32]),
+                irys_types::DataLedger::Submit,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("exceeds cap") && !msg.contains(&"x".repeat(leak_probe_len)),
+            "{msg}"
+        );
     }
 }

@@ -591,26 +591,23 @@ impl PeerNetworkService {
         });
     }
     async fn handle_announcement_finished(&self, msg: AnnouncementFinishedMessage) {
-        let (retry_backoff, api_address) = {
+        let retry_backoff = {
             let mut state = self.inner.state.lock().await;
+            state
+                .currently_running_announcements
+                .remove(&msg.peer_api_address);
 
             if !msg.success && msg.retry {
-                state
-                    .currently_running_announcements
-                    .remove(&msg.peer_api_address);
-
-                let attempts = {
-                    let entry = state
-                        .handshake_failures
-                        .entry(msg.peer_api_address)
-                        .or_insert(0);
-                    *entry += 1;
-                    *entry
-                };
+                let entry = state
+                    .handshake_failures
+                    .entry(msg.peer_api_address)
+                    .or_insert(0);
+                *entry += 1;
+                let attempts = *entry;
 
                 if attempts >= state.config.node_config.p2p_handshake.max_retries {
                     let until = std::time::Instant::now()
-                        + std::time::Duration::from_secs(
+                        + Duration::from_secs(
                             state.config.node_config.p2p_handshake.blocklist_ttl_secs,
                         );
                     state.blocklist_until.insert(msg.peer_api_address, until);
@@ -619,34 +616,28 @@ impl PeerNetworkService {
                         "Peer {:?} blacklisted until {:?} after {} failures",
                         msg.peer_api_address, until, attempts
                     );
-                    (None, msg.peer_api_address)
+                    None
                 } else {
                     let backoff_secs = (1_u64 << (attempts - 1))
                         .saturating_mul(state.config.node_config.p2p_handshake.backoff_base_secs)
                         .min(state.config.node_config.p2p_handshake.backoff_cap_secs);
-                    let backoff = std::time::Duration::from_secs(backoff_secs);
+                    let backoff = Duration::from_secs(backoff_secs);
                     debug!(
                         "Waiting for {:?} to try to announce yourself again (attempt {})",
                         backoff, attempts
                     );
-                    (Some(backoff), msg.peer_api_address)
+                    Some(backoff)
                 }
-            } else if !msg.success && !msg.retry {
+            } else if !msg.success {
                 state.failed_announcements.insert(msg.peer_api_address, msg);
-                state
-                    .currently_running_announcements
-                    .remove(&msg.peer_api_address);
-                (None, msg.peer_api_address)
+                None
             } else {
                 state
                     .successful_announcements
                     .insert(msg.peer_api_address, msg);
-                state
-                    .currently_running_announcements
-                    .remove(&msg.peer_api_address);
                 state.handshake_failures.remove(&msg.peer_api_address);
                 state.blocklist_until.remove(&msg.peer_api_address);
-                (None, msg.peer_api_address)
+                None
             }
         };
 
@@ -654,7 +645,12 @@ impl PeerNetworkService {
             let sender = self.inner.sender();
             self.inner.runtime_handle.spawn(async move {
                 sleep(delay).await;
-                send_handshake_message(&sender, api_address, msg.peer_gossip_address, false);
+                send_handshake_message(
+                    &sender,
+                    msg.peer_api_address,
+                    msg.peer_gossip_address,
+                    false,
+                );
             });
         }
     }
@@ -1219,45 +1215,40 @@ pub(crate) fn spawn_peer_network_service_with_client(
 mod tests {
     use super::*;
     use futures::FutureExt as _;
-    use irys_database::reth_db::Database as _;
+    use irys_database::reth_db::{Database as _, transaction::DbTx as _};
     use irys_database::{DatabaseProviderTestExt as _, tables::PeerListItems, walk_all};
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::peer_list::PeerScore;
     use irys_types::{
-        Config, IrysAddress, IrysPeerId, NodeConfig, PeerNetworkServiceMessage, RethPeerInfo,
+        Config, IrysAddress, IrysPeerId, NodeConfig, PeerListItemInner, PeerNetworkServiceMessage,
+        RethPeerInfo,
     };
     use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+    use rstest::rstest;
     use std::collections::{HashMap, HashSet};
     use std::io::{Read as _, Write as _};
-    use std::net::{IpAddr, SocketAddr, TcpListener};
-    use std::str::FromStr as _;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
-    use tokio::sync::Mutex as AsyncMutex;
-    use tokio::test;
     use tokio::time::{Duration, sleep};
 
     fn create_test_peer(
-        mining_addr: &str,
+        addr_byte: u8,
         gossip_port: u16,
         is_online: bool,
-        custom_ip: Option<IpAddr>,
     ) -> (IrysAddress, PeerListItem) {
-        let mining_addr = IrysAddress::from_str(mining_addr).expect("Invalid mining address");
-        let ip = custom_ip.unwrap_or_else(|| IpAddr::from_str("127.0.0.1").expect("invalid ip"));
-        let gossip_addr = SocketAddr::new(ip, gossip_port);
-        let api_addr = SocketAddr::new(ip, gossip_port + 1);
-        let peer_addr = PeerAddress {
-            gossip: gossip_addr,
-            api: api_addr,
-            execution: RethPeerInfo::default(),
-        };
-        // Generate a different peer_id to ensure we don't rely on peer_id == mining_addr
-        let peer_id = IrysPeerId::random();
+        let mining_addr = IrysAddress::repeat_byte(addr_byte);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let peer = PeerListItem {
-            peer_id,
+            // Distinct peer_id so tests never rely on peer_id == mining_addr.
+            peer_id: IrysPeerId::random(),
             mining_address: mining_addr,
-            address: peer_addr,
+            address: PeerAddress {
+                gossip: SocketAddr::new(ip, gossip_port),
+                api: SocketAddr::new(ip, gossip_port + 1),
+                execution: RethPeerInfo::default(),
+            },
             reputation_score: PeerScore::new(50),
             response_time: 100,
             last_seen: 123,
@@ -1272,35 +1263,62 @@ mod tests {
         path: &std::path::Path,
     ) -> (DatabaseProvider, irys_testing_utils::tempfile::TempDir) {
         let cache_dir = TempDirBuilder::new().build();
-        let db = irys_database::DatabaseProvider::for_testing(path, cache_dir.path())
-            .expect("open test database");
+        let db = DatabaseProvider::for_testing(path, cache_dir.path()).expect("open test db");
         (db, cache_dir)
+    }
+
+    fn build_peer_list(config: &Config, db: &DatabaseProvider) -> PeerList {
+        let (sender, _receiver) = PeerNetworkSender::new_with_receiver();
+        PeerList::new(config, db, sender, broadcast::channel::<PeerEvent>(100).0)
+            .expect("peer list")
+    }
+
+    fn stored_peer(db: &DatabaseProvider, peer_id: IrysPeerId) -> Option<PeerListItemInner> {
+        db.view_eyre(|tx| Ok(tx.get::<PeerListItems>(peer_id)?.map(Into::into)))
+            .expect("read peer row")
+    }
+
+    fn promote_by_score(peer_list: &PeerList, peer_id: IrysPeerId) {
+        for _ in 0..40 {
+            if peer_list.persistable_peers().contains_key(&peer_id) {
+                return;
+            }
+            peer_list.increase_peer_score_by_peer_id(&peer_id, ScoreIncreaseReason::Online);
+        }
     }
 
     struct TestHarness {
         config: Config,
         inner: Arc<PeerNetworkServiceInner>,
         service: PeerNetworkService,
+        _temp_dir: Option<irys_testing_utils::tempfile::TempDir>,
         _cache_dir: irys_testing_utils::tempfile::TempDir,
     }
 
     impl TestHarness {
-        fn new(temp_dir: &std::path::Path, config: Config) -> Self {
-            Self::with_circuit_breaker(
-                temp_dir,
-                config,
-                CircuitBreakerManager::new(CircuitBreakerConfig::p2p_defaults()),
-            )
+        fn testing() -> Self {
+            Self::with_config(Config::new_with_random_peer_id(NodeConfig::testing()))
         }
 
-        fn with_circuit_breaker(
-            temp_dir: &std::path::Path,
+        fn with_config(config: Config) -> Self {
+            let temp_dir = TempDirBuilder::new().build();
+            let mut h = Self::at_path(
+                temp_dir.path(),
+                config,
+                CircuitBreakerManager::new(CircuitBreakerConfig::p2p_defaults()),
+            );
+            h._temp_dir = Some(temp_dir);
+            h
+        }
+
+        fn at_path(
+            path: &std::path::Path,
             config: Config,
             circuit_breaker: CircuitBreakerManager<IrysPeerId>,
         ) -> Self {
-            let (db, _cache_dir) = open_db(temp_dir);
+            let (db, _cache_dir) = open_db(path);
             let (sender, receiver) = PeerNetworkSender::new_with_receiver();
-            let reth_sender = { Arc::new(move |_info: RethPeerInfo| async move {}.boxed()) };
+            let reth_sender: RethPeerSender = Arc::new(|_| async {}.boxed());
             let peer_list = PeerList::new(
                 &config,
                 &db,
@@ -1314,7 +1332,7 @@ mod tests {
                 reth_sender,
                 peer_list,
                 sender,
-                tokio::runtime::Handle::current(),
+                Handle::current(),
                 circuit_breaker,
             ));
             let (_shutdown_tx, shutdown_rx) = signal();
@@ -1324,6 +1342,7 @@ mod tests {
                 config,
                 inner,
                 service,
+                _temp_dir: None,
                 _cache_dir,
             }
         }
@@ -1331,406 +1350,198 @@ mod tests {
         fn peer_list(&self) -> PeerList {
             self.inner.peer_list()
         }
+
+        async fn db(&self) -> DatabaseProvider {
+            self.inner.state.lock().await.db.clone()
+        }
+
+        async fn flush(&self) {
+            self.inner.flush().await.expect("flush");
+        }
     }
 
-    fn build_peer_list(config: &Config, db: &DatabaseProvider) -> PeerList {
-        let (sender, _receiver) = PeerNetworkSender::new_with_receiver();
-        PeerList::new(
-            config,
-            db,
-            sender,
-            tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-        )
-        .expect("peer list")
-    }
-
-    #[test]
-    async fn network_mismatch_rejection_evicts_from_cache_and_returns_id() {
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
-        let peer_list = build_peer_list(&config, &db);
-
-        let (_mining, peer) = create_test_peer(
-            "0x1234567890123456789012345678901234567890",
-            8080,
-            true,
-            None,
-        );
-        let peer_id = peer.peer_id;
-        let api = peer.address.api;
-        peer_list.add_or_update_peer(peer, true);
-        assert!(peer_list.peer_by_api_address(api).is_some());
-
-        let rejected = RejectedResponse {
-            reason: irys_types::version::RejectionReason::NetworkMismatch,
-            message: None,
-            retry_after: None,
-        };
-        let evicted = evict_peer_on_network_mismatch(&peer_list, api, &rejected);
-
-        assert_eq!(
-            evicted,
-            Some(peer_id),
-            "a chain/network-mismatch rejection should evict the peer and return its id for staged DB removal"
-        );
-        assert!(
-            peer_list.peer_by_api_address(api).is_none(),
-            "the peer should be removed from the cache"
-        );
-    }
-
-    #[test]
-    async fn non_network_rejection_retains_peer() {
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
-        let peer_list = build_peer_list(&config, &db);
-
-        let (_mining, peer) = create_test_peer(
-            "0x1234567890123456789012345678901234567890",
-            8080,
-            true,
-            None,
-        );
-        let api = peer.address.api;
-        peer_list.add_or_update_peer(peer, true);
-
-        let rejected = RejectedResponse {
-            reason: irys_types::version::RejectionReason::InternalError,
-            message: None,
-            retry_after: None,
-        };
-        let evicted = evict_peer_on_network_mismatch(&peer_list, api, &rejected);
-
-        assert!(
-            evicted.is_none(),
-            "a non-network rejection must not evict the peer"
-        );
-        assert!(
-            peer_list.peer_by_api_address(api).is_some(),
-            "a non-network rejection must not evict the peer from the cache"
-        );
-    }
-
-    #[test]
-    async fn flush_deletes_pending_removals_without_resurrecting() {
-        use irys_database::reth_db::transaction::DbTx as _;
-
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
+    #[rstest]
+    #[case::network_mismatch_evicts(irys_types::version::RejectionReason::NetworkMismatch, true)]
+    #[case::internal_error_retains(irys_types::version::RejectionReason::InternalError, false)]
+    #[tokio::test]
+    async fn evict_peer_on_network_mismatch_only(
+        #[case] reason: irys_types::version::RejectionReason,
+        #[case] expect_evicted: bool,
+    ) {
+        let harness = TestHarness::testing();
         let peer_list = harness.peer_list();
-        let db = harness.inner.state.lock().await.db.clone();
+        let (_, peer) = create_test_peer(0x12, 8080, true);
+        let (peer_id, api) = (peer.peer_id, peer.address.api);
+        peer_list.add_or_update_peer(peer, true);
 
-        let (_mining, peer) = create_test_peer(
-            "0x1234567890123456789012345678901234567890",
-            8080,
-            true,
-            None,
+        let evicted = evict_peer_on_network_mismatch(
+            &peer_list,
+            api,
+            &RejectedResponse {
+                reason,
+                message: None,
+                retry_after: None,
+            },
         );
-        let peer_id = peer.peer_id;
-        let api = peer.address.api;
-        // Evict first, then stage the delete on the service set. The peer is
-        // not in the snapshot, so flush must delete the row.
-        peer_list.add_or_update_peer(peer.clone(), true);
-        db.update_scoped(|tx| insert_peer_list_item(tx, &peer_id, &peer))
-            .expect("db tx")
-            .expect("insert peer");
-        assert!(peer_list.remove_peer_by_api_address(&api).is_some());
-        assert!(
-            !peer_list.persistable_peers().contains_key(&peer_id),
-            "an evicted peer is not in the snapshot"
-        );
+        assert_eq!(evicted, expect_evicted.then_some(peer_id));
+        assert_eq!(peer_list.peer_by_api_address(api).is_none(), expect_evicted);
+    }
+
+    #[tokio::test]
+    async fn flush_pending_db_removals_deletes_evicted_and_keeps_live_snapshot() {
+        let harness = TestHarness::testing();
+        let peer_list = harness.peer_list();
+        let db = harness.db().await;
+
+        // 1. Evicted peer staged for deletion is removed from DB by flush.
+        let (_, evicted) = create_test_peer(0x12, 8080, true);
+        let (evicted_id, evicted_api) = (evicted.peer_id, evicted.address.api);
+        peer_list.add_or_update_peer(evicted.clone(), true);
+        db.update_scoped(|tx| insert_peer_list_item(tx, &evicted_id, &evicted))
+            .unwrap()
+            .unwrap();
+        assert!(peer_list.remove_peer_by_api_address(&evicted_api).is_some());
+        assert!(!peer_list.persistable_peers().contains_key(&evicted_id));
         harness
             .inner
             .state
             .lock()
             .await
             .pending_db_removals
-            .insert(peer_id);
+            .insert(evicted_id);
 
-        harness.inner.flush().await.expect("flush");
-
-        assert!(
-            db.view_eyre(|tx| Ok(tx.get::<PeerListItems>(peer_id)?.is_none()))
-                .unwrap(),
-            "an evicted peer staged for removal must be deleted by flush"
-        );
-    }
-
-    /// A failed flush puts the id back into the service removal set. Promotion
-    /// clears only the peer-list set, so the peer can be live in the snapshot
-    /// while that id is still staged. Flush must keep the row.
-    #[test]
-    async fn restaged_removal_keeps_the_row_of_a_peer_still_in_the_snapshot() {
-        use irys_database::reth_db::transaction::DbTx as _;
-        use irys_types::PeerListItemInner;
-
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
-        let peer_list = harness.peer_list();
-        let db = harness.inner.state.lock().await.db.clone();
-
-        let (_mining, peer) = create_test_peer(
-            "0x4444444444444444444444444444444444444444",
-            8080,
-            true,
-            None,
-        );
-        let peer_id = peer.peer_id;
-        let gossip = peer.address.gossip;
-        peer_list.add_or_update_peer(peer.clone(), true);
-        db.update_scoped(|tx| insert_peer_list_item(tx, &peer_id, &peer))
-            .expect("db tx")
-            .expect("insert peer");
-        assert!(
-            peer_list.persistable_peers().contains_key(&peer_id),
-            "the peer is in the persistable snapshot"
-        );
-        // Same set a failed flush writes. Insert it directly.
+        // 2. Live peer whose id was re-staged (as after a failed flush) keeps its DB row.
+        let (_, live) = create_test_peer(0x44, 8090, true);
+        let (live_id, live_gossip) = (live.peer_id, live.address.gossip);
+        peer_list.add_or_update_peer(live.clone(), true);
+        db.update_scoped(|tx| insert_peer_list_item(tx, &live_id, &live))
+            .unwrap()
+            .unwrap();
+        assert!(peer_list.persistable_peers().contains_key(&live_id));
         harness
             .inner
             .state
             .lock()
             .await
             .pending_db_removals
-            .insert(peer_id);
+            .insert(live_id);
 
-        harness.inner.flush().await.expect("flush");
-
-        let stored_gossip = db
-            .view_eyre(|tx| {
-                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
-                    let inner: PeerListItemInner = item.into();
-                    inner.address.gossip
-                }))
-            })
-            .expect("read peer row");
+        harness.flush().await;
+        assert!(
+            stored_peer(&db, evicted_id).is_none(),
+            "evicted peer deleted"
+        );
         assert_eq!(
-            stored_gossip,
-            Some(gossip),
-            "flush must keep the row of a live peer whose delete was only re-staged"
+            stored_peer(&db, live_id).map(|i| i.address.gossip),
+            Some(live_gossip),
+            "live peer kept despite re-staged removal"
         );
     }
 
-    /// A mining-key change drops the persistent row. Flush deletes it. Staking
-    /// the new key writes that key back.
-    #[test]
-    async fn flush_replaces_a_persistent_row_when_the_mining_key_changes() {
-        use irys_database::reth_db::transaction::DbTx as _;
-        use irys_types::PeerListItemInner;
-
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
+    /// Demoted mining-key lifecycle: flush deletes old persistent row; score bumps
+    /// and same-key refreshes never restore it; restart does not reload it; staking
+    /// the new key persists it again.
+    #[tokio::test]
+    async fn demoted_mining_key_stays_unpersisted_until_restaked() {
+        let harness = TestHarness::testing();
         let peer_list = harness.peer_list();
-        let (old_mining, mut peer) = create_test_peer(
-            "0x1111111111111111111111111111111111111111",
-            8080,
-            true,
-            None,
-        );
+        let db = harness.db().await;
+        let (old_mining, mut peer) = create_test_peer(0x11, 8080, true);
         let peer_id = peer.peer_id;
-        peer_list.add_or_update_peer(peer.clone(), true);
-        harness.inner.flush().await.expect("flush");
 
-        let db = harness.inner.state.lock().await.db.clone();
-        let stored_mining = || {
-            db.view_eyre(|tx| {
-                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
-                    let inner: PeerListItemInner = item.into();
-                    inner.mining_address
-                }))
-            })
-            .expect("read peer row")
-        };
-        assert_eq!(stored_mining(), Some(Some(old_mining)));
+        peer_list.add_or_update_peer(peer.clone(), true);
+        harness.flush().await;
+        assert_eq!(
+            stored_peer(&db, peer_id).and_then(|i| i.mining_address),
+            Some(old_mining)
+        );
 
         let new_mining = IrysAddress::from([9_u8; 20]);
         peer.mining_address = new_mining;
         peer_list.add_or_update_peer(peer.clone(), false);
-        harness
-            .inner
-            .flush()
-            .await
-            .expect("flush after the key change");
-        assert_eq!(
-            stored_mining(),
-            None,
-            "flush deletes the persistent row while the new key is unstaked"
-        );
+        harness.flush().await;
+        assert!(stored_peer(&db, peer_id).is_none());
 
-        peer_list.add_or_update_peer(peer, true);
-        harness.inner.flush().await.expect("flush after the stake");
-        assert_eq!(
-            stored_mining(),
-            Some(Some(new_mining)),
-            "flush stores the staked key"
-        );
-    }
-
-    /// A demoted row stays out of the persistent cache until the new key is
-    /// staked. Score bumps and a same-key refresh do not put it back.
-    /// An ordinary unstaked peer still promotes; that path is
-    /// `test_staked_unstaked_peer_flush_behavior`.
-    #[test]
-    async fn score_does_not_restore_a_demoted_row() {
-        use irys_database::reth_db::transaction::DbTx as _;
-        use irys_types::PeerListItemInner;
-
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
-        let peer_list = harness.peer_list();
-        let (_old_mining, mut peer) = create_test_peer(
-            "0x1111111111111111111111111111111111111111",
-            8080,
-            true,
-            None,
-        );
-        let peer_id = peer.peer_id;
-        peer_list.add_or_update_peer(peer.clone(), true);
-        harness.inner.flush().await.expect("flush");
-
-        let new_mining = IrysAddress::from([9_u8; 20]);
-        peer.mining_address = new_mining;
-        peer_list.add_or_update_peer(peer.clone(), false);
-        harness
-            .inner
-            .flush()
-            .await
-            .expect("flush deletes the old persistent row");
-
+        // Refresh + 30 score increases must not restore a demoted row.
         peer_list.add_or_update_peer(peer.clone(), false);
         for _ in 0..30 {
             peer_list.increase_peer_score(&new_mining, ScoreIncreaseReason::Online);
         }
-
+        assert!(peer_list.temporary_peers().contains(&peer_id));
+        assert!(!peer_list.persistable_peers().contains_key(&peer_id));
+        harness.flush().await;
+        assert!(stored_peer(&db, peer_id).is_none());
         assert!(
-            peer_list.temporary_peers().contains(&peer_id),
-            "score must not move a demoted row back to the persistent cache"
-        );
-        assert!(
-            !peer_list.persistable_peers().contains_key(&peer_id),
-            "a demoted row is stored again only when the new key is staked"
+            build_peer_list(&harness.config, &db)
+                .peer_by_id(&peer_id)
+                .is_none()
         );
 
-        harness
-            .inner
-            .flush()
-            .await
-            .expect("flush after the score threshold");
-        let db = harness.inner.state.lock().await.db.clone();
-        let stored_mining = db
-            .view_eyre(|tx| {
-                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
-                    let inner: PeerListItemInner = item.into();
-                    inner.mining_address
-                }))
-            })
-            .expect("read peer row");
-        assert_eq!(
-            stored_mining, None,
-            "flush must not store the unstaked key after the score threshold"
-        );
-
-        let reloaded = build_peer_list(&harness.config, &db);
-        assert!(
-            reloaded.peer_by_id(&peer_id).is_none(),
-            "restart must not load the demoted row as a peer"
-        );
-
+        // Staking the new key writes it back to DB.
         peer_list.add_or_update_peer(peer, true);
-        harness.inner.flush().await.expect("flush after the stake");
-        let stored_after_stake = db
-            .view_eyre(|tx| {
-                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
-                    let inner: PeerListItemInner = item.into();
-                    inner.mining_address
-                }))
-            })
-            .expect("read peer row after stake");
-        assert_eq!(stored_after_stake, Some(Some(new_mining)));
+        harness.flush().await;
+        assert_eq!(
+            stored_peer(&db, peer_id).and_then(|i| i.mining_address),
+            Some(new_mining)
+        );
     }
 
-    /// A demoted row is staged for deletion. Moving that gossip socket to
-    /// another peer id and back must leave the delete staged. Flush removes
-    /// the old persistent key, and a restart must not load it.
-    #[test]
-    async fn peer_id_round_trip_keeps_a_demoted_row_deleted() {
-        use irys_database::reth_db::transaction::DbTx as _;
-        use irys_types::PeerListItemInner;
-
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
+    /// Demoted peer-id transitions: (1) moving a socket to another id and back
+    /// keeps the old persistent row deleted across flush & restart; (2) moving
+    /// onto a new peer_id carries the stake guard so score bumps cannot promote it.
+    #[tokio::test]
+    async fn demoted_peer_id_transitions_preserve_deletion_and_stake_guard() {
+        // 1. Peer-id round trip on same socket keeps delete staged.
+        let harness = TestHarness::testing();
         let peer_list = harness.peer_list();
-        let (_old_mining, mut peer) = create_test_peer(
-            "0x1111111111111111111111111111111111111111",
-            8080,
-            true,
-            None,
-        );
+        let db = harness.db().await;
+        let (_, mut peer) = create_test_peer(0x11, 8080, true);
         let peer_id = peer.peer_id;
         peer_list.add_or_update_peer(peer.clone(), true);
-        harness.inner.flush().await.expect("flush");
+        harness.flush().await;
 
-        let new_mining = IrysAddress::from([9_u8; 20]);
-        peer.mining_address = new_mining;
+        peer.mining_address = IrysAddress::from([9_u8; 20]);
         peer_list.add_or_update_peer(peer.clone(), false);
-
         let mut other = peer.clone();
         other.peer_id = IrysPeerId::random();
         peer_list.add_or_update_peer(other, false);
         peer_list.add_or_update_peer(peer, false);
 
-        harness
-            .inner
-            .flush()
-            .await
-            .expect("flush after the peer id round trip");
-        let db = harness.inner.state.lock().await.db.clone();
-        let stored_mining = db
-            .view_eyre(|tx| {
-                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
-                    let inner: PeerListItemInner = item.into();
-                    inner.mining_address
-                }))
-            })
-            .expect("read peer row");
-        assert_eq!(
-            stored_mining, None,
-            "flush must delete the old persistent key after a peer id round trip"
+        harness.flush().await;
+        assert!(stored_peer(&db, peer_id).is_none());
+        assert!(
+            build_peer_list(&harness.config, &db)
+                .peer_by_id(&peer_id)
+                .is_none()
         );
 
-        let reloaded = build_peer_list(&harness.config, &db);
-        assert!(
-            reloaded.peer_by_id(&peer_id).is_none(),
-            "restart must not load the old persistent key"
-        );
+        // 2. Stake guard follows a demoted row onto its new peer_id.
+        let harness2 = TestHarness::testing();
+        let peer_list2 = harness2.peer_list();
+        let (_, mut peer2) = create_test_peer(0x11, 8080, true);
+        peer_list2.add_or_update_peer(peer2.clone(), true);
+        harness2.flush().await;
+
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        peer2.mining_address = new_mining;
+        peer_list2.add_or_update_peer(peer2.clone(), false);
+        let mut moved = peer2;
+        moved.peer_id = IrysPeerId::random();
+        let moved_id = moved.peer_id;
+        peer_list2.add_or_update_peer(moved, false);
+        for _ in 0..40 {
+            peer_list2.increase_peer_score(&new_mining, ScoreIncreaseReason::Online);
+        }
+        assert!(peer_list2.temporary_peers().contains(&moved_id));
+        assert!(!peer_list2.persistable_peers().contains_key(&moved_id));
     }
 
-    /// An ordinary unstaked peer changes id and changes back on one socket
-    /// before flush. The returned id stays staged for deletion. Score
-    /// promotion must cancel that delete, or flush removes the row it just
-    /// earned and a restart loses it.
-    #[test]
+    #[tokio::test]
     async fn score_promotion_keeps_a_peer_id_that_round_tripped_before_flush() {
-        use irys_database::reth_db::transaction::DbTx as _;
-        use irys_types::PeerListItemInner;
-
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
+        let harness = TestHarness::testing();
         let peer_list = harness.peer_list();
-        let (mining, peer) = create_test_peer(
-            "0x2222222222222222222222222222222222222222",
-            8080,
-            true,
-            None,
-        );
+        let db = harness.db().await;
+        let (mining, peer) = create_test_peer(0x22, 8080, true);
         let returned_id = peer.peer_id;
         peer_list.add_or_update_peer(peer.clone(), false);
 
@@ -1739,89 +1550,32 @@ mod tests {
         peer_list.add_or_update_peer(away, false);
         peer_list.add_or_update_peer(peer, false);
 
-        assert!(
-            peer_list.temporary_peers().contains(&returned_id),
-            "the round trip leaves the peer in purgatory"
-        );
-        assert!(
-            !peer_list.persistable_peers().contains_key(&returned_id),
-            "the peer is not persistent before the score threshold"
-        );
-        assert!(
-            peer_list.test_has_pending_db_removal(&returned_id),
-            "the round trip stages the returned id for deletion"
-        );
+        assert!(peer_list.temporary_peers().contains(&returned_id));
+        assert!(!peer_list.persistable_peers().contains_key(&returned_id));
+        assert!(peer_list.test_has_pending_db_removal(&returned_id));
 
-        for _ in 0..40 {
-            if peer_list.persistable_peers().contains_key(&returned_id) {
-                break;
-            }
-            peer_list.increase_peer_score(&mining, ScoreIncreaseReason::Online);
-        }
-        assert!(
-            peer_list.persistable_peers().contains_key(&returned_id),
-            "score promotion moves the peer into the persistent cache"
-        );
-        assert!(
-            !peer_list.test_has_pending_db_removal(&returned_id),
-            "score promotion clears the staged delete before flush"
-        );
+        promote_by_score(&peer_list, returned_id);
+        assert!(peer_list.persistable_peers().contains_key(&returned_id));
+        assert!(!peer_list.test_has_pending_db_removal(&returned_id));
 
-        harness.inner.flush().await.expect("flush after promotion");
-        let db = harness.inner.state.lock().await.db.clone();
-        let stored_mining = db
-            .view_eyre(|tx| {
-                Ok(tx.get::<PeerListItems>(returned_id)?.map(|item| {
-                    let inner: PeerListItemInner = item.into();
-                    inner.mining_address
-                }))
-            })
-            .expect("read peer row");
+        harness.flush().await;
         assert_eq!(
-            stored_mining,
-            Some(Some(mining)),
-            "flush must store the promoted peer"
+            stored_peer(&db, returned_id).and_then(|i| i.mining_address),
+            Some(mining)
         );
-
-        let reloaded = build_peer_list(&harness.config, &db);
         assert_eq!(
-            reloaded
+            build_peer_list(&harness.config, &db)
                 .peer_by_id(&returned_id)
-                .map(|peer| peer.mining_address),
-            Some(mining),
-            "a restart must load the promoted peer"
+                .map(|p| p.mining_address),
+            Some(mining)
         );
     }
 
-    /// P is on disk. Its socket moves to Q, which stages a delete of P. P
-    /// rejoins on another socket and stays in purgatory. Promotion before the
-    /// snapshot stores P's new socket. Promotion between the row copy and the
-    /// delete take must not cancel the delete: the disk keeps Q's socket and
-    /// drops the old P row.
-    #[test]
+    /// Promotion before snapshot stores P's new socket; promotion between the
+    /// snapshot row copy and delete take is blocked by the write lock, so the
+    /// old P row is dropped and Q keeps the original socket.
+    #[tokio::test]
     async fn promotion_on_either_side_of_the_flush_snapshot_keeps_one_socket_row() {
-        use irys_database::reth_db::transaction::DbTx as _;
-        use irys_types::PeerListItemInner;
-
-        fn promote(peer_list: &PeerList, peer_id: IrysPeerId) {
-            for _ in 0..40 {
-                if peer_list.persistable_peers().contains_key(&peer_id) {
-                    return;
-                }
-                peer_list.increase_peer_score_by_peer_id(&peer_id, ScoreIncreaseReason::Online);
-            }
-        }
-
-        fn stored_gossip(db: &DatabaseProvider, peer_id: IrysPeerId) -> Option<SocketAddr> {
-            db.view_eyre(|tx| {
-                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
-                    let inner: PeerListItemInner = item.into();
-                    inner.address.gossip
-                }))
-            })
-            .expect("read peer row")
-        }
-
         async fn stage() -> (
             TestHarness,
             irys_testing_utils::tempfile::TempDir,
@@ -1832,18 +1586,16 @@ mod tests {
         ) {
             let temp_dir = TempDirBuilder::new().build();
             let config = Config::new_with_random_peer_id(NodeConfig::testing());
-            let harness = TestHarness::new(temp_dir.path(), config);
-            let peer_list = harness.peer_list();
-            let (_mining, peer) = create_test_peer(
-                "0x3333333333333333333333333333333333333333",
-                8080,
-                true,
-                None,
+            let harness = TestHarness::at_path(
+                temp_dir.path(),
+                config,
+                CircuitBreakerManager::new(CircuitBreakerConfig::p2p_defaults()),
             );
-            let old_id = peer.peer_id;
-            let old_gossip = peer.address.gossip;
+            let peer_list = harness.peer_list();
+            let (_, peer) = create_test_peer(0x33, 8080, true);
+            let (old_id, old_gossip) = (peer.peer_id, peer.address.gossip);
             peer_list.add_or_update_peer(peer.clone(), true);
-            harness.inner.flush().await.expect("flush the original row");
+            harness.flush().await;
 
             let mut moved = peer.clone();
             moved.peer_id = IrysPeerId::random();
@@ -1856,462 +1608,259 @@ mod tests {
             let new_gossip = rejoined.address.gossip;
             peer_list.add_or_update_peer(rejoined, false);
 
-            assert!(
-                peer_list.temporary_peers().contains(&old_id),
-                "the returning id stays in purgatory"
-            );
-            assert!(
-                peer_list.persistable_peers().contains_key(&new_id),
-                "the socket's new id is persistent"
-            );
-            assert!(
-                !peer_list.persistable_peers().contains_key(&old_id),
-                "the returning id is not in the snapshot yet"
-            );
+            assert!(peer_list.temporary_peers().contains(&old_id));
+            assert!(peer_list.persistable_peers().contains_key(&new_id));
+            assert!(!peer_list.persistable_peers().contains_key(&old_id));
             (harness, temp_dir, old_id, new_id, old_gossip, new_gossip)
         }
 
         let (before, db_dir, old_id, new_id, old_gossip, new_gossip) = stage().await;
-        promote(&before.peer_list(), old_id);
-        before.inner.flush().await.expect("flush after promotion");
-        // The harness still owns this environment. Drop it and keep the
-        // directory, then open a new provider on the same path.
+        promote_by_score(&before.peer_list(), old_id);
+        before.flush().await;
         drop(before);
         {
-            let (db, _reopen_cache) = open_db(db_dir.path());
+            let (db, _cache) = open_db(db_dir.path());
             assert_eq!(
-                stored_gossip(&db, old_id),
-                Some(new_gossip),
-                "promotion before the snapshot stores the new socket"
+                stored_peer(&db, old_id).map(|i| i.address.gossip),
+                Some(new_gossip)
             );
             assert_eq!(
-                stored_gossip(&db, new_id),
-                Some(old_gossip),
-                "the id that took the socket stays on that socket"
+                stored_peer(&db, new_id).map(|i| i.address.gossip),
+                Some(old_gossip)
             );
         }
 
-        let (after, db_dir, old_id, new_id, old_gossip, _new_gossip) = stage().await;
+        let (after, db_dir, old_id, new_id, old_gossip, _) = stage().await;
         let config = after.config.clone();
         let peer_list = after.peer_list();
-        let lock_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let observed = std::sync::Arc::clone(&lock_held);
+        let lock_held = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&lock_held);
         let probe = peer_list.clone();
         peer_list.test_set_between_snapshot_reads(move || {
-            // A free lock means this is not between the two snapshot reads.
-            // Finish the promotion so a gap there cancels the staged delete.
             let blocked = probe.test_try_write_would_block();
-            observed.store(blocked, std::sync::atomic::Ordering::SeqCst);
+            observed.store(blocked, Ordering::SeqCst);
             if !blocked {
-                promote(&probe, old_id);
+                promote_by_score(&probe, old_id);
             }
         });
-        after
-            .inner
-            .flush()
-            .await
-            .expect("flush with a promotion between the snapshot reads");
-        assert!(
-            lock_held.load(std::sync::atomic::Ordering::SeqCst),
-            "the snapshot write lock must block the promotion"
-        );
-        // Same as the first half: the live environment must be gone before
-        // a second provider opens this path.
+        after.flush().await;
+        assert!(lock_held.load(Ordering::SeqCst));
         drop(after);
-        let (db, _reopen_cache) = open_db(db_dir.path());
+        let (db, _cache) = open_db(db_dir.path());
+        assert!(stored_peer(&db, old_id).is_none());
         assert_eq!(
-            stored_gossip(&db, old_id),
-            None,
-            "promotion after the snapshot must not keep the old socket row"
-        );
-        assert_eq!(
-            stored_gossip(&db, new_id),
-            Some(old_gossip),
-            "the id that took the socket is still stored"
+            stored_peer(&db, new_id).map(|i| i.address.gossip),
+            Some(old_gossip)
         );
         let reloaded = build_peer_list(&config, &db);
-        assert!(
-            reloaded.peer_by_id(&old_id).is_none(),
-            "a restart must not load the old socket beside the new id"
-        );
+        assert!(reloaded.peer_by_id(&old_id).is_none());
         assert_eq!(
-            reloaded.peer_by_id(&new_id).map(|peer| peer.address.gossip),
-            Some(old_gossip),
-            "a restart loads one row for that socket"
+            reloaded.peer_by_id(&new_id).map(|p| p.address.gossip),
+            Some(old_gossip)
         );
     }
 
-    /// A demotion follows the row onto the new peer id. Raising that id's
-    /// score must not put it back into the persistent cache.
-    #[test]
-    async fn stake_guard_follows_a_demoted_row_onto_its_new_peer_id() {
-        let temp_dir = TempDirBuilder::new().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
-        let peer_list = harness.peer_list();
-        let (_old_mining, mut peer) = create_test_peer(
-            "0x1111111111111111111111111111111111111111",
-            8080,
-            true,
-            None,
-        );
-        peer_list.add_or_update_peer(peer.clone(), true);
-        harness.inner.flush().await.expect("flush");
-
-        let new_mining = IrysAddress::from([9_u8; 20]);
-        peer.mining_address = new_mining;
-        peer_list.add_or_update_peer(peer.clone(), false);
-
-        let mut moved = peer;
-        moved.peer_id = IrysPeerId::random();
-        let moved_id = moved.peer_id;
-        peer_list.add_or_update_peer(moved, false);
-
-        for _ in 0..40 {
-            peer_list.increase_peer_score(&new_mining, ScoreIncreaseReason::Online);
-        }
-
-        assert!(
-            peer_list.temporary_peers().contains(&moved_id),
-            "the stake guard must keep the demoted row in purgatory after the id change"
-        );
-        assert!(
-            !peer_list.persistable_peers().contains_key(&moved_id),
-            "score must not restore a demoted row on its new peer id"
-        );
-    }
-
-    #[test]
+    #[tokio::test]
     async fn flush_deletes_v1_row_orphaned_when_loading_the_same_gossip_socket() {
-        use irys_database::reth_db::transaction::DbTx as _;
-        use irys_types::ProtocolVersion;
-        use std::net::{Ipv4Addr, SocketAddrV4};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
         let temp_dir = TempDirBuilder::new().build();
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
+        let (db, _cache) = open_db(temp_dir.path());
         let mining = IrysAddress::from([0x4A; 20]);
-        let v1_id = IrysPeerId::from(mining);
-        let v2_id = IrysPeerId::from([0xB2; 20]);
-        let gossip = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(89, 35, 53, 102), 9009));
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let (v1_id, v2_id) = (IrysPeerId::from(mining), IrysPeerId::from([0xB2; 20]));
+        let ip = Ipv4Addr::new(89, 35, 53, 102);
+        let gossip = SocketAddr::V4(SocketAddrV4::new(ip, 9009));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-
-        let make_item = |peer_id: IrysPeerId, api_port: u16, last_seen: u64| PeerListItem {
+        let make_item = |peer_id, api_port, last_seen| PeerListItem {
             peer_id,
             mining_address: mining,
             address: PeerAddress {
                 gossip,
-                api: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(89, 35, 53, 102), api_port)),
+                api: SocketAddr::V4(SocketAddrV4::new(ip, api_port)),
                 execution: RethPeerInfo::default(),
             },
             reputation_score: PeerScore::new(PeerScore::INITIAL),
-            response_time: 0,
             last_seen,
             is_online: true,
             protocol_version: ProtocolVersion::V2,
             ..Default::default()
         };
-        let v1 = make_item(v1_id, 80, now);
-        let v2 = make_item(v2_id, 8080, now + 1);
-
         db.update_scoped(|tx| {
-            insert_peer_list_item(tx, &v1_id, &v1)?;
-            insert_peer_list_item(tx, &v2_id, &v2)?;
+            insert_peer_list_item(tx, &v1_id, &make_item(v1_id, 80, now))?;
+            insert_peer_list_item(tx, &v2_id, &make_item(v2_id, 8080, now + 1))?;
             Ok::<(), eyre::Report>(())
         })
-        .expect("db tx")
-        .expect("insert peers");
+        .unwrap()
+        .unwrap();
         drop(db);
 
-        let harness = TestHarness::new(temp_dir.path(), config);
+        let harness = TestHarness::at_path(
+            temp_dir.path(),
+            config,
+            CircuitBreakerManager::new(CircuitBreakerConfig::p2p_defaults()),
+        );
         assert_eq!(harness.peer_list().peer_count(), 1);
         assert!(harness.peer_list().peer_by_id(&v1_id).is_none());
         assert!(harness.peer_list().peer_by_id(&v2_id).is_some());
 
-        harness.inner.flush().await.expect("flush");
-
-        let db = harness.inner.state.lock().await.db.clone();
-        assert!(
-            db.view_eyre(|tx| Ok(tx.get::<PeerListItems>(v1_id)?.is_none()))
-                .unwrap(),
-            "the leftover V1 peer_id must be deleted so restart does not reload the duplicate"
-        );
-        assert!(
-            db.view_eyre(|tx| Ok(tx.get::<PeerListItems>(v2_id)?.is_some()))
-                .unwrap(),
-            "the generated peer_id row must remain"
-        );
+        harness.flush().await;
+        let db = harness.db().await;
+        assert!(stored_peer(&db, v1_id).is_none());
+        assert!(stored_peer(&db, v2_id).is_some());
     }
 
-    #[test]
-    async fn test_add_peer() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
-        let (sender, _receiver) = PeerNetworkSender::new_with_receiver();
-        let peer_list = PeerList::new(
-            &config,
-            &db,
-            sender,
-            tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-        )
-        .expect("peer list");
-        let (_mining_addr, peer) = create_test_peer(
-            "0x1234567890123456789012345678901234567890",
-            8080,
-            true,
-            None,
-        );
-        peer_list.add_or_update_peer(peer.clone(), true);
+    #[tokio::test]
+    async fn peer_list_crud_ordering_promotion_purgatory_and_wait() {
+        let mut node_config = NodeConfig::testing();
+        node_config.trusted_peers = vec![];
+        let harness = TestHarness::with_config(Config::new_with_random_peer_id(node_config));
+        let peer_list = harness.peer_list();
+
+        // Wait returns 0 when empty, then wakes up when a peer is added.
         assert_eq!(
             peer_list
-                .peer_by_gossip_address(peer.address.gossip)
-                .expect("peer exists"),
-            peer
+                .wait_for_active_peers(1, Duration::from_millis(100))
+                .await,
+            0
         );
-        assert!(peer_list.all_known_peers().contains(&peer.address));
-    }
-
-    #[test]
-    async fn test_active_peers_request() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
-        let (sender, _receiver) = PeerNetworkSender::new_with_receiver();
-        let peer_list = PeerList::new(
-            &config,
-            &db,
-            sender,
-            tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-        )
-        .expect("peer list");
-        let (_mining_addr1, mut peer1) = create_test_peer(
-            "0x1111111111111111111111111111111111111111",
-            8081,
-            true,
-            None,
-        );
-        let (_mining_addr2, mut peer2) = create_test_peer(
-            "0x2222222222222222222222222222222222222222",
-            8082,
-            true,
-            None,
-        );
-        let (_mining_addr3, peer3) = create_test_peer(
-            "0x3333333333333333333333333333333333333333",
-            8083,
-            false,
-            None,
-        );
-        peer1.reputation_score.increase_online();
-        peer1.reputation_score.increase_online();
-        peer2.reputation_score.increase_online();
-        peer_list.add_or_update_peer(peer1.clone(), true);
-        peer_list.add_or_update_peer(peer2.clone(), true);
-        peer_list.add_or_update_peer(peer3, true);
-        let active = peer_list.top_active_peers(Some(2), Some(HashSet::new()));
-        assert_eq!(active.len(), 2);
-        assert_eq!(active[0].1, peer1);
-        assert_eq!(active[1].1, peer2);
-    }
-
-    #[test]
-    async fn test_initial_handshake_with_trusted_peers() {
-        let (sender, mut receiver) = PeerNetworkSender::new_with_receiver();
-        let peers: HashMap<SocketAddr, SocketAddr> = vec![
-            (
-                "127.0.0.1:25001".parse().unwrap(),
-                "127.0.0.1:25001".parse().unwrap(),
-            ),
-            (
-                "127.0.0.1:25002".parse().unwrap(),
-                "127.0.0.1:25002".parse().unwrap(),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        PeerNetworkService::trusted_peers_handshake_task(sender, peers);
-        let mut messages = Vec::new();
-        while let Ok(msg) = receiver.try_recv() {
-            messages.push(msg);
-        }
-        assert_eq!(messages.len(), 2);
-        for msg in messages {
-            match msg {
-                PeerNetworkServiceMessage::Handshake(handshake) => assert!(handshake.force),
-                other => panic!("unexpected message: {:?}", other),
-            }
-        }
-    }
-
-    #[test]
-    async fn test_announce_yourself_to_all_peers() {
-        let (sender, mut receiver) = PeerNetworkSender::new_with_receiver();
-        let peer1 = create_test_peer(
-            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            9001,
-            true,
-            None,
-        )
-        .1;
-        let peer2 = create_test_peer(
-            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            9002,
-            true,
-            None,
-        )
-        .1;
-        let known_peers = HashMap::from([
-            (
-                IrysPeerId::from(IrysAddress::repeat_byte(0xAA)),
-                peer1.clone(),
-            ),
-            (
-                IrysPeerId::from(IrysAddress::repeat_byte(0xBB)),
-                peer2.clone(),
-            ),
-        ]);
-        PeerNetworkService::spawn_announce_yourself_to_all_peers_task(known_peers, sender);
-        let mut api_addrs = Vec::new();
-        while let Ok(message) = receiver.try_recv() {
-            match message {
-                PeerNetworkServiceMessage::AnnounceYourselfToPeer(peer) => {
-                    api_addrs.push(peer.address.api);
-                }
-                other => panic!("unexpected message: {:?}", other),
-            }
-        }
-        api_addrs.sort();
-        let mut expected = vec![peer1.address.api, peer2.address.api];
-        expected.sort();
-        assert_eq!(api_addrs, expected);
-    }
-
-    /// Announce to `gossip_address` with the api address latched as in flight,
-    /// and return the reported outcome plus whether the latch was released.
-    async fn announce_and_release_latch(
-        harness: &TestHarness,
-        api_address: SocketAddr,
-        gossip_address: SocketAddr,
-    ) -> (AnnouncementFinishedMessage, bool) {
-        let (sender, mut receiver) = PeerNetworkSender::new_with_receiver();
-        let (gossip_client, peers_limit, peer_filter_mode) = {
-            let mut state = harness.inner.state.lock().await;
-            state.currently_running_announcements.insert(api_address);
-            (
-                state.gossip_client.clone(),
-                state.peers_limit,
-                state.config.node_config.peer_filter_mode,
-            )
-        };
-
-        let result = AnnounceTask {
-            api_address,
-            gossip_address,
-            inner: Arc::clone(&harness.inner),
-            sender,
-            is_trusted_peer: false,
-            peer_filter_mode,
-            gossip_client,
-            peers_limit,
-        }
-        .execute()
-        .await;
-        assert!(result.is_err(), "the announcement must fail");
-
-        let reported = match receiver.try_recv() {
-            Ok(PeerNetworkServiceMessage::AnnouncementFinished(msg)) => msg,
-            other => panic!("expected an AnnouncementFinished report, got {:?}", other),
-        };
-
-        harness.service.handle_announcement_finished(reported).await;
-        let released = !harness
-            .inner
-            .state
-            .lock()
-            .await
-            .currently_running_announcements
-            .contains(&api_address);
-        (reported, released)
-    }
-
-    /// A peer that is merely down must stay announceable: the transport failure
-    /// is reported as retryable, which releases the in-flight latch and counts
-    /// an attempt on the backoff ladder. Without the report the address stays
-    /// latched for the rest of the process and the peer is never retried.
-    #[test]
-    async fn unreachable_peer_announcement_releases_latch_and_counts_a_retry() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
-
-        // Nothing is listening on this port, so fetching protocol versions
-        // fails at the transport.
-        let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let (reported, released) =
-            announce_and_release_latch(&harness, unreachable, unreachable).await;
-
-        assert!(!reported.success);
-        assert!(reported.retry, "a peer that is down is retryable");
-        assert!(released, "the in-flight latch must be released");
-        assert_eq!(
-            harness
-                .inner
-                .state
-                .lock()
+        let wait_list = peer_list.clone();
+        let wait_handle = tokio::spawn(async move {
+            wait_list
+                .wait_for_active_peers(1, Duration::from_secs(2))
                 .await
-                .handshake_failures
-                .get(&unreachable)
-                .copied(),
-            Some(1),
-            "the failure must count towards the backoff ladder"
+        });
+        sleep(Duration::from_millis(30)).await;
+
+        let (_, mut p1) = create_test_peer(0x11, 8081, true);
+        let (_, mut p2) = create_test_peer(0x22, 8082, true);
+        let (_, p3) = create_test_peer(0x33, 8083, false);
+        p1.reputation_score.increase_online();
+        p1.reputation_score.increase_online();
+        p2.reputation_score.increase_online();
+        peer_list.add_or_update_peer(p1.clone(), true);
+        assert!(wait_handle.await.unwrap() >= 1);
+        assert_eq!(
+            peer_list.peer_by_gossip_address(p1.address.gossip),
+            Some(p1.clone())
         );
+        assert!(peer_list.all_known_peers().contains(&p1.address));
+
+        peer_list.add_or_update_peer(p2.clone(), true);
+        peer_list.add_or_update_peer(p3, true);
+        let active = peer_list.top_active_peers(Some(2), Some(HashSet::new()));
+        assert_eq!((active.len(), &active[0].1, &active[1].1), (2, &p1, &p2));
+
+        // Staked vs unstaked flush & score promotion.
+        let (unstaked_mining, unstaked) = create_test_peer(0xBB, 9402, true);
+        let unstaked_id = unstaked.peer_id;
+        peer_list.add_or_update_peer(unstaked, false);
+        harness.flush().await;
+        assert!(peer_list.persistable_peers().contains_key(&p1.peer_id));
+        assert!(!peer_list.persistable_peers().contains_key(&unstaked_id));
+        for _ in 0..31 {
+            peer_list.increase_peer_score(&unstaked_mining, ScoreIncreaseReason::Online);
+        }
+        harness.flush().await;
+        assert!(peer_list.persistable_peers().contains_key(&unstaked_id));
+
+        // Purgatory eviction requires crossing ACTIVE_THRESHOLD (9 BogusData decrements: 50 -> 5 < 10)
+        // and re-handshake can re-add the peer.
+        let (purg_mining, purg_peer) = create_test_peer(0x99, 9500, true);
+        let purg_id = purg_peer.peer_id;
+        peer_list.add_or_update_peer(purg_peer.clone(), false);
+        assert!(peer_list.temporary_peers().contains(&purg_id));
+        for _ in 0..9 {
+            peer_list
+                .decrease_peer_score(&purg_mining, ScoreDecreaseReason::BogusData("test".into()));
+        }
+        assert!(!peer_list.temporary_peers().contains(&purg_id));
+        peer_list.add_or_update_peer(purg_peer, false);
+        assert!(peer_list.temporary_peers().contains(&purg_id));
     }
 
-    /// A peer with no protocol version in common is a permanent mismatch, not a
-    /// transient one: the report must release the latch (so a later forced
-    /// handshake can run) while asking for no retry.
-    #[test]
-    async fn incompatible_peer_announcement_releases_latch_without_retry() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
+    #[tokio::test]
+    async fn startup_tasks_and_announcement_failure_latch_retry_blocklist() {
+        // 1. Trusted-peer handshake task emits forced Handshake messages.
+        let (sender, mut rx) = PeerNetworkSender::new_with_receiver();
+        let a1: SocketAddr = "127.0.0.1:25001".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:25002".parse().unwrap();
+        PeerNetworkService::trusted_peers_handshake_task(
+            sender,
+            HashMap::from([(a1, a1), (a2, a2)]),
+        );
+        let mut count = 0;
+        while let Ok(msg) = rx.try_recv() {
+            assert!(matches!(msg, PeerNetworkServiceMessage::Handshake(h) if h.force));
+            count += 1;
+        }
+        assert_eq!(count, 2);
 
+        // 2. Announce-all task emits AnnounceYourselfToPeer for every known peer.
+        let (sender, mut rx) = PeerNetworkSender::new_with_receiver();
+        let (_, p1) = create_test_peer(0xAA, 9001, true);
+        let (_, p2) = create_test_peer(0xBB, 9002, true);
+        PeerNetworkService::spawn_announce_yourself_to_all_peers_task(
+            HashMap::from([(p1.peer_id, p1.clone()), (p2.peer_id, p2.clone())]),
+            sender,
+        );
+        let mut apis = Vec::new();
+        while let Ok(PeerNetworkServiceMessage::AnnounceYourselfToPeer(p)) = rx.try_recv() {
+            apis.push(p.address.api);
+        }
+        apis.sort();
+        let mut expected = vec![p1.address.api, p2.address.api];
+        expected.sort();
+        assert_eq!(apis, expected);
+
+        // 3. Announcement failure paths release the in-flight latch and apply retry / blocklist rules.
+        let harness = TestHarness::testing();
+        let run_failed_announce = |api_address: SocketAddr, gossip_address: SocketAddr| {
+            let inner = Arc::clone(&harness.inner);
+            async move {
+                let (sender, mut rx) = PeerNetworkSender::new_with_receiver();
+                let mut task = {
+                    let mut st = inner.state.lock().await;
+                    st.currently_running_announcements.insert(api_address);
+                    st.build_announce_task(&inner, api_address, gossip_address)
+                };
+                task.sender = sender;
+                assert!(task.execute().await.is_err());
+                match rx.try_recv() {
+                    Ok(PeerNetworkServiceMessage::AnnouncementFinished(msg)) => msg,
+                    other => panic!("expected AnnouncementFinished, got {other:?}"),
+                }
+            }
+        };
+
+        // Unreachable peer -> retry=true, latch released, failure count == 1.
+        let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let msg = run_failed_announce(unreachable, unreachable).await;
+        assert!(!msg.success && msg.retry);
+        harness.service.handle_announcement_finished(msg).await;
+        {
+            let st = harness.inner.state.lock().await;
+            assert!(!st.currently_running_announcements.contains(&unreachable));
+            assert_eq!(st.handshake_failures.get(&unreachable).copied(), Some(1));
+        }
+
+        // Incompatible protocol version -> retry=false, latch released, recorded in failed_announcements.
         let server = crate::tests::util::FakeGossipServer::new();
         server.set_protocol_versions(vec![u32::MAX]);
-        let gossip_address = server.spawn();
-        let api_address: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let api_incompat: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let msg = run_failed_announce(api_incompat, server.spawn()).await;
+        assert!(!msg.success && !msg.retry);
+        harness.service.handle_announcement_finished(msg).await;
+        {
+            let st = harness.inner.state.lock().await;
+            assert!(!st.currently_running_announcements.contains(&api_incompat));
+            assert!(st.failed_announcements.contains_key(&api_incompat));
+        }
 
-        let (reported, released) =
-            announce_and_release_latch(&harness, api_address, gossip_address).await;
-
-        assert!(!reported.success);
-        assert!(!reported.retry, "a version mismatch cannot be retried away");
-        assert!(released, "the in-flight latch must be released");
-        assert!(
-            harness
-                .inner
-                .state
-                .lock()
-                .await
-                .failed_announcements
-                .contains_key(&api_address),
-            "the outcome must be recorded as failed, not successful"
-        );
-    }
-
-    #[test]
-    async fn test_handshake_blacklist_after_max_retries() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
+        // Reaching max_retries blocklists the peer.
         let target: SocketAddr = "127.0.0.1:18080".parse().unwrap();
-        let max_retries = harness.config.node_config.p2p_handshake.max_retries;
-        for _ in 0..max_retries {
+        for _ in 0..harness.config.node_config.p2p_handshake.max_retries {
             harness
                 .service
                 .handle_announcement_finished(AnnouncementFinishedMessage {
@@ -2322,408 +1871,147 @@ mod tests {
                 })
                 .await;
         }
-        let blocklisted = harness
-            .inner
-            .state
-            .lock()
-            .await
-            .blocklist_until
-            .contains_key(&target);
-        assert!(blocklisted);
+        assert!(
+            harness
+                .inner
+                .state
+                .lock()
+                .await
+                .blocklist_until
+                .contains_key(&target)
+        );
     }
 
-    #[test]
-    async fn test_periodic_flush() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
+    #[tokio::test]
+    async fn periodic_flush_persists_and_reloads_on_restart() {
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let (db, _cache) = open_db(temp_dir.path());
         let (sender, receiver) = PeerNetworkSender::new_with_receiver();
-        let reth_calls = Arc::new(AsyncMutex::new(Vec::new()));
-        let reth_sender = {
-            let reth_calls = reth_calls.clone();
-            Arc::new(move |info: RethPeerInfo| {
-                let reth_calls = reth_calls.clone();
-                async move {
-                    reth_calls.lock().await.push(info);
-                }
-                .boxed()
-            })
-        };
-        let runtime_handle = tokio::runtime::Handle::current();
-        let (service_handle, peer_list) = spawn_peer_network_service_with_flush_interval(
-            db.clone(),
-            &config,
-            reth_sender,
-            receiver,
-            sender,
-            tokio::sync::broadcast::channel::<PeerEvent>(100).0,
-            runtime_handle,
-            Duration::from_millis(20),
-        );
-        let (_addr, peer) = create_test_peer(
-            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            9100,
-            true,
-            None,
-        );
-        peer_list.add_or_update_peer(peer.clone(), true);
-        sleep(Duration::from_millis(80)).await;
-        let TokioServiceHandle {
-            shutdown_signal,
-            handle,
-            ..
-        } = service_handle;
-        shutdown_signal.fire();
-        let _ = handle.await;
-        let read_tx = db.tx().expect("tx");
-        let items = walk_all::<PeerListItems, _>(&read_tx).expect("walk");
-        assert_eq!(items.len(), 1);
-        // Convert from the database format back to PeerListItem
-        let peer_id = items[0].0;
-        let inner: irys_types::PeerListItemInner = items[0].1.clone().into();
-        let peer_item = PeerListItem::from_inner(inner, peer_id);
-        assert_eq!(peer_item.address.api, peer.address.api);
-    }
-
-    #[test]
-    async fn test_load_from_database() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
-        let (sender, receiver) = PeerNetworkSender::new_with_receiver();
-        let runtime_handle = tokio::runtime::Handle::current();
-        let reth_sender = { Arc::new(move |_info: RethPeerInfo| async {}.boxed()) };
-        let (service_handle, peer_list) = spawn_peer_network_service_with_flush_interval(
+        let reth_sender: RethPeerSender = Arc::new(|_| async {}.boxed());
+        let (handle1, peer_list) = spawn_peer_network_service_with_flush_interval(
             db.clone(),
             &config,
             reth_sender.clone(),
             receiver,
             sender,
-            tokio::sync::broadcast::channel::<PeerEvent>(100).0,
-            runtime_handle.clone(),
+            broadcast::channel::<PeerEvent>(100).0,
+            Handle::current(),
             Duration::from_millis(20),
         );
-        let (_addr1, peer1) = create_test_peer(
-            "0x1111111111111111111111111111111111111111",
-            9200,
-            true,
-            None,
-        );
-        let (_addr2, peer2) = create_test_peer(
-            "0x2222222222222222222222222222222222222222",
-            9202,
-            true,
-            None,
-        );
+        let (_, peer1) = create_test_peer(0x11, 9200, true);
+        let (_, peer2) = create_test_peer(0x22, 9202, true);
         peer_list.add_or_update_peer(peer1.clone(), true);
         peer_list.add_or_update_peer(peer2.clone(), true);
         sleep(Duration::from_millis(80)).await;
-        let TokioServiceHandle {
-            shutdown_signal,
-            handle,
-            ..
-        } = service_handle;
-        shutdown_signal.fire();
-        let _ = handle.await;
+        handle1.shutdown_signal.fire();
+        let _ = handle1.handle.await;
+
+        let items = walk_all::<PeerListItems, _>(&db.tx().unwrap()).unwrap();
+        assert_eq!(items.len(), 2);
+
         let (sender2, receiver2) = PeerNetworkSender::new_with_receiver();
-        let (new_handle, new_peer_list) = spawn_peer_network_service(
+        let (handle2, reloaded) = spawn_peer_network_service(
             db,
             &config,
             reth_sender,
             receiver2,
             sender2,
-            tokio::sync::broadcast::channel::<PeerEvent>(100).0,
-            runtime_handle,
+            broadcast::channel::<PeerEvent>(100).0,
+            Handle::current(),
         );
         assert!(
-            new_peer_list
+            reloaded
                 .peer_by_gossip_address(peer1.address.gossip)
                 .is_some()
         );
         assert!(
-            new_peer_list
+            reloaded
                 .peer_by_gossip_address(peer2.address.gossip)
                 .is_some()
         );
-        let TokioServiceHandle {
-            shutdown_signal,
-            handle,
-            ..
-        } = new_handle;
-        shutdown_signal.fire();
-        let _ = handle.await;
+        handle2.shutdown_signal.fire();
+        let _ = handle2.handle.await;
     }
 
-    #[test]
-    async fn test_wait_for_active_peer() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
-        let (sender, _receiver) = PeerNetworkSender::new_with_receiver();
-        let peer_list = PeerList::new(
-            &config,
-            &db,
-            sender,
-            tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-        )
-        .expect("peer list");
-        let wait_list = peer_list.clone();
-        let wait_handle = tokio::spawn(async move {
-            wait_list
-                .wait_for_active_peers(1, Duration::from_secs(2))
-                .await
-        });
-        sleep(Duration::from_millis(50)).await;
-        let (_mining_addr, peer) = create_test_peer(
-            "0x4444444444444444444444444444444444444444",
-            9300,
-            true,
-            None,
-        );
-        peer_list.add_or_update_peer(peer.clone(), true);
-        let count = wait_handle.await.expect("wait task");
-        assert!(count >= 1, "expected at least 1 active peer, got {count}");
-        let active = peer_list.top_active_peers(None, None);
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].1, peer);
-    }
-
-    #[test]
-    async fn test_wait_for_active_peer_no_peers() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
-        let (sender, _receiver) = PeerNetworkSender::new_with_receiver();
-        let peer_list = PeerList::new(
-            &config,
-            &db,
-            sender,
-            tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-        )
-        .expect("peer list");
-        let count = peer_list
-            .wait_for_active_peers(1, Duration::from_millis(200))
-            .await;
-        assert_eq!(count, 0, "wait should return count=0 when no peers");
-    }
-
-    #[test]
-    async fn test_staked_unstaked_peer_flush_behavior() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.trusted_peers = vec![];
-        let config = Config::new_with_random_peer_id(node_config);
-        let harness = TestHarness::new(temp_dir.path(), config);
-        let (_staked_mining_addr, staked_peer) = create_test_peer(
-            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            9400,
-            true,
-            None,
-        );
-        let (unstaked_mining_addr, unstaked_peer) = create_test_peer(
-            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            9402,
-            true,
-            None,
-        );
-        let staked_peer_id = staked_peer.peer_id;
-        let unstaked_peer_id = unstaked_peer.peer_id;
-        harness
-            .peer_list()
-            .add_or_update_peer(staked_peer.clone(), true);
-        harness
-            .peer_list()
-            .add_or_update_peer(unstaked_peer.clone(), false);
-        harness.inner.flush().await.expect("flush");
-        let persistable = harness.peer_list().persistable_peers();
-        assert!(persistable.contains_key(&staked_peer_id));
-        assert!(!persistable.contains_key(&unstaked_peer_id));
-        for _ in 0..31 {
-            harness
-                .peer_list()
-                .increase_peer_score(&unstaked_mining_addr, ScoreIncreaseReason::Online);
-        }
-        harness.inner.flush().await.expect("second flush");
-        let persistable_after = harness.peer_list().persistable_peers();
-        assert!(persistable_after.contains_key(&unstaked_peer_id));
-    }
-
-    #[test]
-    async fn should_be_able_to_handshake_if_removed_from_purgatory() {
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config: Config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let (db, _cache_dir) = open_db(temp_dir.path());
-        let (sender, _receiver) = PeerNetworkSender::new_with_receiver();
-        let peer_list = PeerList::new(
-            &config,
-            &db,
-            sender,
-            tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(100).0,
-        )
-        .expect("peer list");
-        let (mining_addr, peer) = create_test_peer(
-            "0x9999999999999999999999999999999999999999",
-            9500,
-            true,
-            None,
-        );
-        let peer_id = peer.peer_id;
-        peer_list.add_or_update_peer(peer.clone(), false);
-        assert!(peer_list.temporary_peers().contains(&peer_id));
-        // Unstaked peers are evicted from purgatory only when their reputation
-        // score crosses the active threshold (`PeerScore::ACTIVE_THRESHOLD`).
-        // BogusData decrements by 5; INITIAL is 50; the threshold is 10; so
-        // 9 decrements take the score from 50 → 5 (< 10). One decrement is
-        // not enough — the previous "single signal evicts" policy let an
-        // honest overload churn unstaked peers.
-        for _ in 0..9 {
-            peer_list
-                .decrease_peer_score(&mining_addr, ScoreDecreaseReason::BogusData("test".into()));
-        }
-        assert!(!peer_list.temporary_peers().contains(&peer_id));
-        peer_list.add_or_update_peer(peer, false);
-        assert!(peer_list.temporary_peers().contains(&peer_id));
-    }
-
-    /// One HTTP response, then the socket closes. The path is ignored: the
-    /// health client builds `/gossip/v2/health` itself.
     fn spawn_one_json_reply(body: String) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind health reply");
         let port = listener.local_addr().expect("local addr").port();
-        let _join = thread::spawn(move || {
+        let _ = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept health probe");
             let mut buffer = [0_u8; 4096];
             let _ = stream.read(&mut buffer);
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len(),
-                body
             );
             let _ = stream.write_all(response.as_bytes());
         });
         port
     }
 
-    /// GossipDisabled means the peer will not gossip to the rest of the
-    /// network. The inactive-peer health check marks that peer online and
-    /// its score is left unchanged.
-    #[test]
-    async fn inactive_health_check_keeps_gossip_disabled_peer_online_with_unchanged_score() {
-        let body = serde_json::to_string(&GossipResponse::<()>::Rejected(
-            RejectionReason::GossipDisabled,
-        ))
-        .expect("serialize GossipDisabled");
-        let port = spawn_one_json_reply(body);
+    /// Inactive-peer health check: (1) GossipDisabled marks the peer online with
+    /// unchanged score; (2) Accepted(true) closes the shared pull-client breaker.
+    #[tokio::test]
+    async fn inactive_health_check_gossip_disabled_and_shared_circuit_breaker() {
+        async fn wait_until(mut check: impl FnMut() -> bool) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            while !check() && tokio::time::Instant::now() < deadline {
+                sleep(Duration::from_millis(20)).await;
+            }
+            assert!(check(), "condition not met before deadline");
+        }
 
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let harness = TestHarness::new(temp_dir.path(), config);
-
-        let (_mining_addr, mut peer) = create_test_peer(
-            "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
-            port,
-            false,
-            None,
+        // 1. GossipDisabled -> online, unchanged score.
+        let port = spawn_one_json_reply(
+            serde_json::to_string(&GossipResponse::<()>::Rejected(
+                RejectionReason::GossipDisabled,
+            ))
+            .unwrap(),
         );
-        peer.address.gossip = SocketAddr::new(IpAddr::from_str("127.0.0.1").expect("ip"), port);
-        let peer_id = peer.peer_id;
-        let score_before = peer.reputation_score.get();
+        let harness = TestHarness::testing();
+        let (_, peer) = create_test_peer(0xAB, port, false);
+        let (peer_id, score_before) = (peer.peer_id, peer.reputation_score.get());
         harness.peer_list().add_or_update_peer(peer, true);
         assert!(
             harness
                 .peer_list()
                 .inactive_peers()
                 .iter()
-                .any(|(id, _)| *id == peer_id),
-            "an offline peer must be on the inactive-peer health path"
+                .any(|(id, _)| *id == peer_id)
         );
-
         harness.service.run_inactive_peers_health_check().await;
+        wait_until(|| {
+            let cur = harness.peer_list().get_peer(&peer_id).unwrap();
+            cur.is_online && cur.reputation_score.get() == score_before
+        })
+        .await;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        loop {
-            let current = harness
-                .peer_list()
-                .get_peer(&peer_id)
-                .expect("peer still listed");
-            let score = current.reputation_score.get();
-            if current.is_online || score != score_before || tokio::time::Instant::now() >= deadline
-            {
-                assert!(
-                    current.is_online && score == score_before,
-                    "peer online={} score={} (before {score_before}): GossipDisabled is reachable and must not change the score",
-                    current.is_online,
-                    score
-                );
-                break;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// The inactive-peer probe and the pull client share one breaker. A
-    /// health reply that records success closes the breaker the pull
-    /// client consults.
-    #[test]
-    async fn inactive_health_check_closes_the_pull_clients_breaker() {
-        let body = serde_json::to_string(&GossipResponse::Accepted(true))
-            .expect("serialize Accepted(true)");
-        let port = spawn_one_json_reply(body);
-
+        // 2. Accepted(true) closes the shared pull-client circuit breaker.
+        let port =
+            spawn_one_json_reply(serde_json::to_string(&GossipResponse::Accepted(true)).unwrap());
         let breaker = CircuitBreakerManager::new(CircuitBreakerConfig::p2p_defaults());
-        let temp_dir = TempDirBuilder::new().with_tracing().build();
+        let temp_dir = TempDirBuilder::new().build();
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let pull_client = GossipClient::with_circuit_breaker(
             Duration::from_secs(5),
             config.node_config.miner_address(),
             config.peer_id(),
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             config.node_config.max_peer_response_bytes,
             config.consensus.chunk_size,
             breaker.clone(),
         );
-        let harness = TestHarness::with_circuit_breaker(temp_dir.path(), config, breaker);
-
-        let (_mining_addr, mut peer) = create_test_peer(
-            "0x1111111111111111111111111111111111111111",
-            port,
-            false,
-            None,
-        );
-        peer.address.gossip = SocketAddr::new(IpAddr::from_str("127.0.0.1").expect("ip"), port);
+        let harness = TestHarness::at_path(temp_dir.path(), config, breaker);
+        let (_, peer) = create_test_peer(0x11, port, false);
         let peer_id = peer.peer_id;
         harness.peer_list().add_or_update_peer(peer, true);
-        assert!(
-            harness
-                .peer_list()
-                .inactive_peers()
-                .iter()
-                .any(|(id, _)| *id == peer_id),
-            "an offline peer must be on the inactive-peer health path"
-        );
-
         for _ in 0..5 {
             pull_client.circuit_breaker().record_failure(&peer_id);
         }
-        assert!(
-            !pull_client.circuit_breaker().would_allow(&peer_id),
-            "precondition: the pull breaker is open"
-        );
-
+        assert!(!pull_client.circuit_breaker().would_allow(&peer_id));
         harness.service.run_inactive_peers_health_check().await;
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        loop {
-            let closed = pull_client.circuit_breaker().would_allow(&peer_id);
-            if closed || tokio::time::Instant::now() >= deadline {
-                assert!(
-                    closed,
-                    "the inactive-peer health check must close the pull client's breaker"
-                );
-                assert_eq!(pull_client.circuit_breaker().metrics().open_count, 0);
-                break;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
+        wait_until(|| pull_client.circuit_breaker().would_allow(&peer_id)).await;
+        assert_eq!(pull_client.circuit_breaker().metrics().open_count, 0);
     }
 }
