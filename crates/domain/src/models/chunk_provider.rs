@@ -984,6 +984,33 @@ mod tests {
         Ok(chunk.as_ref().map(served_size))
     }
 
+    /// Offset 1 is in both sizes. Offset 2 is only in the long size.
+    fn assert_size_isolation(
+        provider: &ChunkProvider,
+        ledger: DataLedger,
+        data_root: DataRoot,
+        short_size: u64,
+        long_size: u64,
+    ) -> eyre::Result<()> {
+        assert_eq!(
+            lookup_size(provider, ledger, data_root, short_size, 1)?,
+            Some(short_size)
+        );
+        assert_eq!(
+            lookup_size(provider, ledger, data_root, long_size, 1)?,
+            Some(long_size)
+        );
+        assert_eq!(
+            lookup_size(provider, ledger, data_root, long_size, 2)?,
+            Some(long_size)
+        );
+        assert_eq!(
+            lookup_size(provider, ledger, data_root, short_size, 2)?,
+            None
+        );
+        Ok(())
+    }
+
     /// Two sizes of one data tree root are two data commitments. From the
     /// cache: each commitment serves its own size and its own chunks only.
     #[test]
@@ -1035,16 +1062,8 @@ mod tests {
         })?;
         let provider = make_provider(config, Vec::new(), db);
         let ledger = DataLedger::Submit;
+        assert_size_isolation(&provider, ledger, data_root, short_size, long_size)?;
 
-        // An offset both sizes hold: each commitment serves its own size.
-        assert_eq!(
-            lookup_size(&provider, ledger, data_root, short_size, 1)?,
-            Some(short_size)
-        );
-        assert_eq!(
-            lookup_size(&provider, ledger, data_root, long_size, 1)?,
-            Some(long_size)
-        );
         let served = provider
             .get_chunk_by_commitment(
                 ledger,
@@ -1055,16 +1074,6 @@ mod tests {
         assert_eq!(
             served.as_unpacked().expect("cache serves unpacked"),
             short_chunks[1]
-        );
-
-        // An offset only the long size holds.
-        assert_eq!(
-            lookup_size(&provider, ledger, data_root, long_size, 2)?,
-            Some(long_size)
-        );
-        assert_eq!(
-            lookup_size(&provider, ledger, data_root, short_size, 2)?,
-            None
         );
         let served = provider
             .get_chunk_by_commitment(
@@ -1140,156 +1149,110 @@ mod tests {
         storage_module.sync_pending_chunks()?;
 
         let provider = provider(config, storage_module, &tmp_dir.path().join("irys_db"));
-        let ledger = DataLedger::Publish;
-
-        // An offset both placements hold: each commitment serves its own size.
-        assert_eq!(
-            lookup_size(&provider, ledger, data_root, short_size, 1)?,
-            Some(short_size)
-        );
-        assert_eq!(
-            lookup_size(&provider, ledger, data_root, long_size, 1)?,
-            Some(long_size)
-        );
-
-        // An offset only the long placement holds.
-        assert_eq!(
-            lookup_size(&provider, ledger, data_root, long_size, 2)?,
-            Some(long_size)
-        );
-        assert_eq!(
-            lookup_size(&provider, ledger, data_root, short_size, 2)?,
-            None
-        );
-        Ok(())
-    }
-
-    /// Two adjacent placements. `data_tx_offset == chunk_count` of the first tx
-    /// is the first byte of the next tx. That offset must not be served.
-    #[test]
-    fn out_of_range_data_tx_offset_does_not_serve_the_next_placement() -> eyre::Result<()> {
-        let (tmp_dir, config, storage_module) = opened_publish("data_root_next_placement")?;
-        let chunk_size = config.consensus.chunk_size as usize;
-
-        let bytes_a = patterned_bytes(0xA1, chunk_size * 2);
-        let bytes_b = patterned_bytes(0xB2, chunk_size * 2);
-        let tx_a = signed_tx(&config, bytes_a.clone());
-        let tx_b = signed_tx(&config, bytes_b);
-        assert_ne!(tx_a.header.data_root, tx_b.header.data_root);
-        assert_eq!(tx_a.data_chunks().unwrap().len(), 2);
-        assert_eq!(tx_a.header.data_size, bytes_a.len() as u64);
-
-        // First tx occupies ledger offsets 10..=11. The next tx starts at 12,
-        // which is `start_offset + chunk_count` for the first tx.
-        index_placement(&storage_module, &tx_a, 10)?;
-        index_placement(&storage_module, &tx_b, 12)?;
-        let chunks_a = tx_a.data_chunks().unwrap();
-        let chunks_b = tx_b.data_chunks().unwrap();
-        write_chunks(&storage_module, &chunks_a)?;
-        write_chunks(&storage_module, &chunks_b)?;
-        storage_module.sync_pending_chunks()?;
-
-        let provider = provider(
-            config.clone(),
-            storage_module,
-            &tmp_dir.path().join("irys_db"),
-        );
-
-        // Last valid chunk, and the neighbor's first chunk, are both stored.
-        assert_serves_packed(&provider, &config, &chunks_a[1])?;
-        assert_serves_packed(&provider, &config, &chunks_b[0])?;
-        // First invalid offset of the first tx must not return the neighbor.
-        assert_offset_absent(
+        assert_size_isolation(
             &provider,
-            tx_a.header.data_commitment(&config.data_tree_geometry()),
-            2,
+            DataLedger::Publish,
+            data_root,
+            short_size,
+            long_size,
         )?;
-
         Ok(())
     }
 
-    /// `data_size` is not a multiple of `chunk_size`. The short final chunk is
-    /// in range. The next offset is the following placement.
-    #[test]
-    fn partial_final_chunk_is_in_range_and_the_next_offset_is_not() -> eyre::Result<()> {
-        let (tmp_dir, config, storage_module) = opened_publish("data_root_partial_chunk")?;
+    /// An offset past `chunk_count` names the next placement. A short final
+    /// chunk is still in range. A second placement of the same root does not
+    /// extend `chunk_count`.
+    #[derive(Clone, Copy)]
+    enum PlacementBoundary {
+        ExactNeighbor,
+        PartialFinal,
+        SameRootTwice,
+    }
+
+    #[rstest::rstest]
+    #[case::exact_neighbor(PlacementBoundary::ExactNeighbor)]
+    #[case::partial_final(PlacementBoundary::PartialFinal)]
+    #[case::same_root_twice(PlacementBoundary::SameRootTwice)]
+    fn a_tx_offset_past_chunk_count_does_not_serve_the_next_placement(
+        #[case] kind: PlacementBoundary,
+    ) -> eyre::Result<()> {
+        let (prefix, pattern_a, pattern_b, start_a, start_b) = match kind {
+            PlacementBoundary::ExactNeighbor => {
+                ("data_root_next_placement", 0xA1_u8, 0xB2_u8, 10, 12)
+            }
+            PlacementBoundary::PartialFinal => ("data_root_partial_chunk", 0x11, 0x22, 20, 23),
+            PlacementBoundary::SameRootTwice => ("data_root_two_placements", 0x42, 0x42, 30, 32),
+        };
+        let (tmp_dir, config, storage_module) = opened_publish(prefix)?;
         let chunk_size = config.consensus.chunk_size as usize;
         let short_len = chunk_size / 2;
-        let bytes_a = patterned_bytes(0x11, chunk_size * 2 + short_len);
-        let bytes_b = patterned_bytes(0x22, chunk_size);
+        let len_a = match kind {
+            PlacementBoundary::PartialFinal => chunk_size * 2 + short_len,
+            _ => chunk_size * 2,
+        };
+        let bytes_a = patterned_bytes(pattern_a, len_a);
         let tx_a = signed_tx(&config, bytes_a.clone());
-        let tx_b = signed_tx(&config, bytes_b);
-        assert_eq!(tx_a.data_chunks().unwrap().len(), 3);
-        assert_eq!(tx_a.header.data_size, bytes_a.len() as u64);
-
-        // Offsets 20..=22 are the three chunks of A (the last is short).
-        // Offset 23 is B, which `start + chunk_count` names.
-        index_placement(&storage_module, &tx_a, 20)?;
-        index_placement(&storage_module, &tx_b, 23)?;
         let chunks_a = tx_a.data_chunks().unwrap();
-        let chunks_b = tx_b.data_chunks().unwrap();
-        assert_eq!(chunks_a[2].bytes.0.len(), short_len);
-        write_chunks(&storage_module, &chunks_a)?;
-        write_chunks(&storage_module, &chunks_b)?;
-        storage_module.sync_pending_chunks()?;
+        assert_eq!(tx_a.header.data_size, bytes_a.len() as u64);
+        index_placement(&storage_module, &tx_a, start_a)?;
 
+        let neighbor = if matches!(kind, PlacementBoundary::SameRootTwice) {
+            index_placement(&storage_module, &tx_a, start_b)?;
+            write_chunks(&storage_module, &chunks_a)?;
+            None
+        } else {
+            let len_b = match kind {
+                PlacementBoundary::ExactNeighbor => chunk_size * 2,
+                PlacementBoundary::PartialFinal => chunk_size,
+                PlacementBoundary::SameRootTwice => unreachable!(),
+            };
+            let tx_b = signed_tx(&config, patterned_bytes(pattern_b, len_b));
+            if matches!(kind, PlacementBoundary::ExactNeighbor) {
+                assert_ne!(tx_a.header.data_root, tx_b.header.data_root);
+                assert_eq!(chunks_a.len(), 2);
+            }
+            let chunks_b = tx_b.data_chunks().unwrap();
+            index_placement(&storage_module, &tx_b, start_b)?;
+            write_chunks(&storage_module, &chunks_a)?;
+            write_chunks(&storage_module, &chunks_b)?;
+            Some(chunks_b)
+        };
+        if matches!(kind, PlacementBoundary::PartialFinal) {
+            assert_eq!(chunks_a.len(), 3);
+            assert_eq!(chunks_a[2].bytes.0.len(), short_len);
+        }
+        if matches!(kind, PlacementBoundary::SameRootTwice) {
+            assert_eq!(chunks_a.len(), 2);
+        }
+        storage_module.sync_pending_chunks()?;
         let provider = provider(
             config.clone(),
             storage_module,
             &tmp_dir.path().join("irys_db"),
         );
 
-        assert_serves_packed(&provider, &config, &chunks_a[2])?;
-        assert_serves_packed(&provider, &config, &chunks_b[0])?;
-        assert_offset_absent(
-            &provider,
-            tx_a.header.data_commitment(&config.data_tree_geometry()),
-            3,
-        )?;
-
-        Ok(())
-    }
-
-    /// The same data commitment stored twice, back to back. An offset past
-    /// `chunk_count` names the second placement's first chunk and must not
-    /// be returned as if it were that offset.
-    #[test]
-    fn same_data_root_second_placement_does_not_extend_chunk_count() -> eyre::Result<()> {
-        let (tmp_dir, config, storage_module) = opened_publish("data_root_two_placements")?;
-        let chunk_size = config.consensus.chunk_size as usize;
-
-        let bytes = patterned_bytes(0x42, chunk_size * 2);
-        let tx = signed_tx(&config, bytes);
-        assert_eq!(tx.data_chunks().unwrap().len(), 2);
-
-        // Placements at 30..=31 and 32..=33. Offset 2 of the first placement
-        // is partition offset 32, the second placement's chunk 0.
-        index_placement(&storage_module, &tx, 30)?;
-        index_placement(&storage_module, &tx, 32)?;
-        let chunks = tx.data_chunks().unwrap();
-        write_chunks(&storage_module, &chunks)?;
-        storage_module.sync_pending_chunks()?;
-
-        let data_root = tx.header.data_root;
-        let provider = provider(
-            config.clone(),
-            storage_module,
-            &tmp_dir.path().join("irys_db"),
-        );
-
-        assert_serves_packed(&provider, &config, &chunks[0])?;
-        assert_serves_packed(&provider, &config, &chunks[1])?;
-        let second_placement = provider
-            .get_chunk_by_ledger_offset(DataLedger::Publish, LedgerChunkOffset::from(32_u64))?
-            .ok_or_else(|| eyre::eyre!("second placement was not stored"))?;
-        assert_eq!(second_placement.data_root, data_root);
-        assert_eq!(second_placement.tx_offset, TxChunkOffset::from(0_u32));
-        assert_offset_absent(
-            &provider,
-            tx.header.data_commitment(&config.data_tree_geometry()),
-            2,
-        )?;
-
+        if let Some(chunks_b) = neighbor {
+            assert_serves_packed(&provider, &config, &chunks_a[chunks_a.len() - 1])?;
+            assert_serves_packed(&provider, &config, &chunks_b[0])?;
+            assert_offset_absent(
+                &provider,
+                tx_a.header.data_commitment(&config.data_tree_geometry()),
+                u32::try_from(chunks_a.len()).expect("chunk count fits u32"),
+            )?;
+        } else {
+            assert_serves_packed(&provider, &config, &chunks_a[0])?;
+            assert_serves_packed(&provider, &config, &chunks_a[1])?;
+            let second_placement = provider
+                .get_chunk_by_ledger_offset(DataLedger::Publish, LedgerChunkOffset::from(32_u64))?
+                .ok_or_else(|| eyre::eyre!("second placement was not stored"))?;
+            assert_eq!(second_placement.data_root, tx_a.header.data_root);
+            assert_eq!(second_placement.tx_offset, TxChunkOffset::from(0_u32));
+            assert_offset_absent(
+                &provider,
+                tx_a.header.data_commitment(&config.data_tree_geometry()),
+                2,
+            )?;
+        }
         Ok(())
     }
 
@@ -2411,27 +2374,16 @@ mod tests {
         Ok(())
     }
 
-    /// The span translates the ledger range, then reads. A same-identity slot
-    /// move in that gap must not return the old slot's bytes under the old
-    /// ledger offset.
-    #[test]
-    fn a_slot_move_between_span_translation_and_the_read_returns_nothing() -> eyre::Result<()> {
-        let (tmp, config) = opened_span("span-slot-move", 8);
-        let sm = assigned(&config, 0, 0, "hdd0", 8);
-        let (tx, bytes) = one_chunk(&config, 1);
-        pack_entropy(&sm, &config, 0);
-        index_one(&sm, &tx, 0);
-        write_one(&sm, &tx, &bytes);
-        sm.sync_pending_chunks()?;
-        let sm = Arc::new(sm);
-        let before = sm.partition_assignment().expect("assigned");
-        sm.pause_next_sync_at(
-            crate::models::storage_module::SyncPausePoint::AfterLedgerTranslation,
-        );
-        let db = create_test_db(&tmp.path().join("db"));
-        let provider = make_provider(config, vec![Arc::clone(&sm)], db);
-        let reading = Arc::clone(&sm);
-        let span = std::thread::scope(|scope| {
+    /// Pause the span read at `point`, run `during`, then return the span.
+    /// The release runs before the join, including when `during` fails.
+    fn span_during_pause(
+        sm: &StorageModule,
+        provider: ChunkProvider,
+        point: crate::models::storage_module::SyncPausePoint,
+        during: impl FnOnce() -> eyre::Result<()> + Send,
+    ) -> eyre::Result<Vec<(LedgerChunkOffset, UnpackedChunk)>> {
+        sm.pause_next_sync_at(point);
+        std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
             scope.spawn(move || {
                 let span = provider.get_unpacked_chunks_by_ledger_span(
@@ -2447,20 +2399,51 @@ mod tests {
                     self.0.release_sync_pause();
                 }
             }
-            // The assert panics on timeout. Drop releases a reader that pauses during the join.
-            let _release = Release(&reading);
-            assert!(
-                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
-                "span did not pause after the ledger translation"
-            );
-            let mut moved = before;
-            moved.slot_index = Some(1);
-            assert_eq!(moved.entropy_identity(), before.entropy_identity());
-            reading.set_memory_assignment(Some(moved));
-            reading.release_sync_pause();
-            rx.recv_timeout(std::time::Duration::from_secs(5))
-                .expect("span finished")
-        })?;
+            let release = Release(sm);
+            let paused = sm.wait_for_sync_pause(std::time::Duration::from_secs(5));
+            let during_result = if paused {
+                during()
+            } else {
+                Err(eyre::eyre!("span did not pause at {point:?}"))
+            };
+            drop(release);
+            let span = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| eyre::eyre!("span did not finish"))?
+                .map_err(|error| eyre::eyre!("span failed: {error}"))?;
+            during_result?;
+            Ok(span)
+        })
+    }
+
+    /// The span translates the ledger range, then reads. A same-identity slot
+    /// move in that gap must not return the old slot's bytes under the old
+    /// ledger offset.
+    #[test]
+    fn a_slot_move_between_span_translation_and_the_read_returns_nothing() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("span-slot-move", 8);
+        let sm = assigned(&config, 0, 0, "hdd0", 8);
+        let (tx, bytes) = one_chunk(&config, 1);
+        pack_entropy(&sm, &config, 0);
+        index_one(&sm, &tx, 0);
+        write_one(&sm, &tx, &bytes);
+        sm.sync_pending_chunks()?;
+        let sm = Arc::new(sm);
+        let before = sm.partition_assignment().expect("assigned");
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::clone(&sm)], db);
+        let span = span_during_pause(
+            &sm,
+            provider,
+            crate::models::storage_module::SyncPausePoint::AfterLedgerTranslation,
+            || {
+                let mut moved = before;
+                moved.slot_index = Some(1);
+                assert_eq!(moved.entropy_identity(), before.entropy_identity());
+                sm.set_memory_assignment(Some(moved));
+                Ok(())
+            },
+        )?;
         eyre::ensure!(
             span.is_empty(),
             "a slot move between translation and the read returned {span:?}"
@@ -2480,66 +2463,42 @@ mod tests {
         index_one(&sm, &tx_a, 0);
         let sm = Arc::new(sm);
         let before = sm.partition_assignment().expect("assigned");
-        sm.pause_next_sync_at(
-            crate::models::storage_module::SyncPausePoint::AfterSpanPreCacheCheck,
-        );
-
         let db = create_test_db(&tmp.path().join("db"));
         cache_one(&db, &config, &tx_a, &bytes_a);
         cache_one(&db, &config, &tx_b, &bytes_b);
         let chunk_size = config.consensus.chunk_size;
         let provider = make_provider(config, vec![Arc::clone(&sm)], db);
-        let reading = Arc::clone(&sm);
-        let span = std::thread::scope(|scope| -> eyre::Result<_> {
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            scope.spawn(move || {
-                let span = provider.get_unpacked_chunks_by_ledger_span(
-                    DataLedger::Publish,
-                    LedgerChunkOffset::from(0),
-                    LedgerChunkOffset::from(0),
+        let span = span_during_pause(
+            &sm,
+            provider,
+            crate::models::storage_module::SyncPausePoint::AfterSpanPreCacheCheck,
+            || {
+                let mut moved = before;
+                moved.slot_index = Some(1);
+                eyre::ensure!(
+                    moved.entropy_identity() == before.entropy_identity(),
+                    "the slot move changed the entropy identity"
                 );
-                let _ = done_tx.send(span);
-            });
-            struct Release<'a>(&'a StorageModule);
-            impl Drop for Release<'_> {
-                fn drop(&mut self) {
-                    self.0.release_sync_pause();
-                }
-            }
-            let _release = Release(&reading);
-            eyre::ensure!(
-                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
-                "span did not pause before the cache lookup"
-            );
-            let mut moved = before;
-            moved.slot_index = Some(1);
-            eyre::ensure!(
-                moved.entropy_identity() == before.entropy_identity(),
-                "the slot move changed the entropy identity"
-            );
-            // The index refuses a second data commitment on the same partition
-            // offset. Wipe A's rows, then register B on slot 1. Partition
-            // offset 0 of that slot is ledger offset 4.
-            reading.reset()?;
-            reading.set_memory_assignment(Some(moved));
-            let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
-                DataLedger::Publish.get_id(),
-                std::slice::from_ref(&tx_b.header),
-                chunk_size,
-            )?;
-            reading.index_transaction_data(
-                &tx_b.header,
-                &proofs[0].proof,
-                LedgerChunkRange(ledger_chunk_offset_ii!(4, 4)),
-                0,
-                DataLedger::Publish,
-            )?;
-            reading.release_sync_pause();
-            done_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .map_err(|_| eyre::eyre!("span did not finish"))?
-                .map_err(|error| eyre::eyre!("span failed: {error}"))
-        })?;
+                // The index refuses a second data commitment on the same partition
+                // offset. Wipe A's rows, then register B on slot 1. Partition
+                // offset 0 of that slot is ledger offset 4.
+                sm.reset()?;
+                sm.set_memory_assignment(Some(moved));
+                let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                    DataLedger::Publish.get_id(),
+                    std::slice::from_ref(&tx_b.header),
+                    chunk_size,
+                )?;
+                sm.index_transaction_data(
+                    &tx_b.header,
+                    &proofs[0].proof,
+                    LedgerChunkRange(ledger_chunk_offset_ii!(4, 4)),
+                    0,
+                    DataLedger::Publish,
+                )?;
+                Ok(())
+            },
+        )?;
         eyre::ensure!(
             span.is_empty(),
             "a slot move before the cache lookup returned a body under slot A's ledger offset: {span:?}"
