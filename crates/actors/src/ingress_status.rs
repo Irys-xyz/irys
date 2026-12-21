@@ -406,6 +406,7 @@ mod tests {
         H256, H256List, IrysBlockHeader, NodeConfig, U256,
     };
     use reth_db::transaction::DbTxMut as _;
+    use rstest::rstest;
 
     const TS: u64 = 1_700_000_000;
 
@@ -1039,19 +1040,47 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ingress_status_later_valid_proof_replaces_an_expired_duplicate() -> eyre::Result<()> {
+    #[derive(Clone, Copy)]
+    enum StatusFilter {
+        ExpiredThenValid,
+        ForeignChain,
+        UnknownAnchor,
+    }
+
+    #[rstest]
+    #[case::expired_then_valid(StatusFilter::ExpiredThenValid)]
+    #[case::foreign_chain(StatusFilter::ForeignChain)]
+    #[case::unknown_anchor(StatusFilter::UnknownAnchor)]
+    fn ingress_status_filters_before_eligibility(#[case] kind: StatusFilter) -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
         let header = data_header(data_root);
         let signer = harness.signer();
         harness.stake(signer.address());
-        let expired = harness.proof(&signer, data_root, H256::random(), 1)?;
-        let valid = harness.proof(&signer, data_root, harness.anchor_at(0), 2)?;
-
-        let got = harness.assess(&header, &[expired, valid], TS)?;
-        assert_eq!(got.observed(), 1);
-        assert_eq!(got.eligible(), 1, "expiry runs before signer dedup");
+        match kind {
+            StatusFilter::ExpiredThenValid => {
+                let expired = harness.proof(&signer, data_root, H256::random(), 1)?;
+                let valid = harness.proof(&signer, data_root, harness.anchor_at(0), 2)?;
+                let got = harness.assess(&header, &[expired, valid], TS)?;
+                assert_eq!(got.observed(), 1);
+                assert_eq!(got.eligible(), 1, "expiry runs before signer dedup");
+            }
+            StatusFilter::ForeignChain => {
+                let mut proof = harness.proof(&signer, data_root, harness.anchor_at(0), 1)?;
+                proof.0.proof.chain_id += 1;
+                let got = harness.assess(&header, &[proof], TS)?;
+                assert_eq!(got.observed(), 0);
+                assert_eq!(got.eligible(), 0);
+            }
+            StatusFilter::UnknownAnchor => {
+                let proof = harness.proof(&signer, data_root, H256::random(), 1)?;
+                let got = harness.assess(&header, &[proof], TS)?;
+                assert_eq!(got.observed(), 1);
+                assert_eq!(got.eligible(), 0);
+                assert_eq!(got.unassigned(), 1);
+                assert_eq!(got.assigned(), 0);
+            }
+        }
         Ok(())
     }
 
@@ -1090,39 +1119,6 @@ mod tests {
         assert_eq!(got.observed(), 1);
         assert_eq!(got.eligible(), 1);
         assert_eq!(got.unassigned(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn ingress_status_foreign_chain_proof_is_not_observed() -> eyre::Result<()> {
-        let mut harness = Harness::testing()?;
-        let data_root = H256::random();
-        let header = data_header(data_root);
-        let signer = harness.signer();
-        harness.stake(signer.address());
-        let mut proof = harness.proof(&signer, data_root, harness.anchor_at(0), 1)?;
-        proof.0.proof.chain_id += 1;
-
-        let got = harness.assess(&header, &[proof], TS)?;
-        assert_eq!(got.observed(), 0);
-        assert_eq!(got.eligible(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn ingress_status_unknown_anchor_is_observed_not_eligible() -> eyre::Result<()> {
-        let mut harness = Harness::testing()?;
-        let data_root = H256::random();
-        let header = data_header(data_root);
-        let signer = harness.signer();
-        harness.stake(signer.address());
-        let proof = harness.proof(&signer, data_root, H256::random(), 1)?;
-
-        let got = harness.assess(&header, &[proof], TS)?;
-        assert_eq!(got.observed(), 1);
-        assert_eq!(got.eligible(), 0);
-        assert_eq!(got.unassigned(), 1);
-        assert_eq!(got.assigned(), 0);
         Ok(())
     }
 

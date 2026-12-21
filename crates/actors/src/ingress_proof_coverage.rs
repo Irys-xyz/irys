@@ -857,6 +857,7 @@ mod tests {
         partition_chunk_offset_ie,
     };
     use proptest::prelude::*;
+    use rstest::rstest;
 
     use super::{
         CoverageRequirement, CoverageRuleError, IngressProofGroup, SlotRange, check_group_order,
@@ -983,82 +984,59 @@ mod tests {
         touched_slot_ranges(25, 10, 10)
     }
 
-    #[test]
-    fn one_slot_tx() {
-        assert_eq!(
-            touched_slot_ranges(2, 3, 10),
-            vec![SlotRange {
-                slot_index: 0,
-                chunk_start: 0,
-                chunk_end: 3,
-            }]
-        );
+    #[derive(Clone, Copy)]
+    enum SplitCase {
+        RepeatedTx,
+        ProofNotInBlock,
+        MissingGroup,
+        OtherCommitment,
+        AtLimit,
+        OverLimit,
+        TwoTxsOneRoot,
     }
 
-    #[test]
-    fn tx_starting_on_a_slot_boundary_uses_the_next_slot() {
+    #[rstest]
+    #[case::one_slot(2, 3, 10, vec![SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 3 }])]
+    #[case::start_on_boundary(
+        10,
+        4,
+        10,
+        vec![SlotRange { slot_index: 1, chunk_start: 0, chunk_end: 4 }]
+    )]
+    #[case::two_slot_split(
+        8,
+        4,
+        10,
+        vec![
+            SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 2 },
+            SlotRange { slot_index: 1, chunk_start: 2, chunk_end: 4 },
+        ]
+    )]
+    #[case::three_slot_max(
+        3,
+        8,
+        4,
+        vec![
+            SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 1 },
+            SlotRange { slot_index: 1, chunk_start: 1, chunk_end: 5 },
+            SlotRange { slot_index: 2, chunk_start: 5, chunk_end: 8 },
+        ]
+    )]
+    #[case::end_on_boundary(
+        8,
+        2,
+        10,
+        vec![SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 2 }]
+    )]
+    fn touched_slot_ranges_follow_partition_geometry(
+        #[case] submit_start_offset: u64,
+        #[case] chunk_count: u32,
+        #[case] partition_chunks: u64,
+        #[case] expected: Vec<SlotRange>,
+    ) {
         assert_eq!(
-            touched_slot_ranges(10, 4, 10),
-            vec![SlotRange {
-                slot_index: 1,
-                chunk_start: 0,
-                chunk_end: 4,
-            }]
-        );
-    }
-
-    #[test]
-    fn two_slot_tx_split_at_the_boundary() {
-        assert_eq!(
-            touched_slot_ranges(8, 4, 10),
-            vec![
-                SlotRange {
-                    slot_index: 0,
-                    chunk_start: 0,
-                    chunk_end: 2,
-                },
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 2,
-                    chunk_end: 4,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn three_slot_tx_max_size() {
-        assert_eq!(
-            touched_slot_ranges(3, 8, 4),
-            vec![
-                SlotRange {
-                    slot_index: 0,
-                    chunk_start: 0,
-                    chunk_end: 1,
-                },
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 1,
-                    chunk_end: 5,
-                },
-                SlotRange {
-                    slot_index: 2,
-                    chunk_start: 5,
-                    chunk_end: 8,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn tx_ending_on_a_slot_boundary_touches_no_empty_slot() {
-        assert_eq!(
-            touched_slot_ranges(8, 2, 10),
-            vec![SlotRange {
-                slot_index: 0,
-                chunk_start: 0,
-                chunk_end: 2,
-            }]
+            touched_slot_ranges(submit_start_offset, chunk_count, partition_chunks),
+            expected
         );
     }
 
@@ -1550,114 +1528,94 @@ mod tests {
         assert_eq!(groups[2].tx_index, 2);
     }
 
-    #[test]
-    fn repeated_group_is_rejected() {
+    #[rstest]
+    #[case::repeated_tx_id(SplitCase::RepeatedTx)]
+    #[case::proof_not_in_block(SplitCase::ProofNotInBlock)]
+    #[case::missing_group(SplitCase::MissingGroup)]
+    #[case::other_commitment(SplitCase::OtherCommitment)]
+    #[case::at_limit(SplitCase::AtLimit)]
+    #[case::over_limit(SplitCase::OverLimit)]
+    #[case::two_txs_one_root(SplitCase::TwoTxsOneRoot)]
+    fn split_into_groups_accepts_or_rejects(#[case] kind: SplitCase) {
         let first_root = data_root(1);
         let second_root = data_root(2);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), second_root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
-        ];
-        assert_eq!(
-            split_test_groups(
-                &proofs,
-                &[
-                    (H256::repeat_byte(1), first_root, 10),
-                    (H256::repeat_byte(2), second_root, 10),
-                ],
-                80,
-            ),
-            Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
-        );
-    }
-
-    #[test]
-    fn missing_group_is_rejected() {
-        let first_root = data_root(1);
-        let second_root = data_root(2);
-        let proofs = vec![proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10)];
-        assert_eq!(
-            split_test_groups(
-                &proofs,
-                &[
-                    (H256::repeat_byte(1), first_root, 10),
-                    (H256::repeat_byte(2), second_root, 10),
-                ],
-                80,
-            ),
-            Err(CoverageRuleError::MissingGroup {
-                tx_id: H256::repeat_byte(2),
-            })
-        );
-    }
-
-    #[test]
-    fn proof_of_another_commitment_is_rejected() {
-        let proofs = vec![proof_for_tx(H256::repeat_byte(1), data_root(2), 10, 0, 10)];
-        assert_eq!(
-            split_test_groups(&proofs, &[(H256::repeat_byte(1), data_root(1), 10)], 80,),
-            Err(CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 })
-        );
-    }
-
-    #[test]
-    fn proofs_after_last_group_are_rejected() {
-        let root = data_root(1);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), data_root(2), 10, 0, 10),
-        ];
-        assert_eq!(
-            split_test_groups(&proofs, &[(H256::repeat_byte(1), root, 10)], 80,),
-            Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
-        );
-    }
-
-    #[test]
-    fn group_of_limit_accepted_one_more_rejected() {
-        let root = data_root(1);
-        let at_limit = (0..80)
-            .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            split_test_groups(&at_limit, &[(H256::repeat_byte(1), root, 10)], 80,).unwrap()[0]
-                .proofs
-                .len(),
-            80
-        );
-        let over_limit = (0..81)
-            .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            split_test_groups(&over_limit, &[(H256::repeat_byte(1), root, 10)], 80,),
-            Err(CoverageRuleError::GroupTooLarge {
-                group_index: 0,
-                actual: 81,
-                limit: 80,
-            })
-        );
-    }
-
-    #[test]
-    fn two_txs_with_one_commitment_have_independent_groups() {
-        let root = data_root(1);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), root, 10, 0, 10),
-        ];
-        let groups = split_test_groups(
-            &proofs,
-            &[
-                (H256::repeat_byte(1), root, 10),
-                (H256::repeat_byte(2), root, 10),
-            ],
-            80,
-        )
-        .unwrap();
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].tx_index, 0);
-        assert_eq!(groups[1].tx_index, 1);
+        let tx = |byte: u8, root: DataRoot| (H256::repeat_byte(byte), root, 10);
+        match kind {
+            SplitCase::RepeatedTx => {
+                let proofs = vec![
+                    proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
+                    proof_for_tx(H256::repeat_byte(2), second_root, 10, 0, 10),
+                    proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
+                ];
+                assert_eq!(
+                    split_test_groups(&proofs, &[tx(1, first_root), tx(2, second_root)], 80,),
+                    Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
+                );
+            }
+            SplitCase::ProofNotInBlock => {
+                let root = first_root;
+                let proofs = vec![
+                    proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
+                    proof_for_tx(H256::repeat_byte(2), second_root, 10, 0, 10),
+                ];
+                assert_eq!(
+                    split_test_groups(&proofs, &[tx(1, root)], 80),
+                    Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
+                );
+            }
+            SplitCase::MissingGroup => {
+                let proofs = vec![proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10)];
+                assert_eq!(
+                    split_test_groups(&proofs, &[tx(1, first_root), tx(2, second_root)], 80,),
+                    Err(CoverageRuleError::MissingGroup {
+                        tx_id: H256::repeat_byte(2),
+                    })
+                );
+            }
+            SplitCase::OtherCommitment => {
+                let proofs = vec![proof_for_tx(H256::repeat_byte(1), second_root, 10, 0, 10)];
+                assert_eq!(
+                    split_test_groups(&proofs, &[tx(1, first_root)], 80),
+                    Err(CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 })
+                );
+            }
+            SplitCase::AtLimit => {
+                let at_limit = (0..80)
+                    .map(|_| proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    split_test_groups(&at_limit, &[tx(1, first_root)], 80).unwrap()[0]
+                        .proofs
+                        .len(),
+                    80
+                );
+            }
+            SplitCase::OverLimit => {
+                let over_limit = (0..81)
+                    .map(|_| proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    split_test_groups(&over_limit, &[tx(1, first_root)], 80),
+                    Err(CoverageRuleError::GroupTooLarge {
+                        group_index: 0,
+                        actual: 81,
+                        limit: 80,
+                    })
+                );
+            }
+            SplitCase::TwoTxsOneRoot => {
+                let proofs = vec![
+                    proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
+                    proof_for_tx(H256::repeat_byte(2), first_root, 10, 0, 10),
+                ];
+                let groups =
+                    split_test_groups(&proofs, &[tx(1, first_root), tx(2, first_root)], 80)
+                        .unwrap();
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[0].tx_index, 0);
+                assert_eq!(groups[1].tx_index, 1);
+            }
+        }
     }
 
     #[test]
@@ -1700,32 +1658,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn signer_proof_cap_is_enforced_per_group() {
+    #[rstest]
+    #[case::at_limit(8)]
+    #[case::over_limit(9)]
+    fn signer_proof_cap_is_enforced_per_group(#[case] count: u32) {
         let signer = address(1);
-        let proofs = (0..9)
+        let proofs = (0..count)
             .map(|chunk_start| proof(data_root(1), 10, chunk_start, chunk_start + 1))
             .collect::<Vec<_>>();
-
-        assert_eq!(
-            check_group_order(0, &group(&proofs), &[signer; 9], 8),
-            Err(CoverageRuleError::TooManyProofsForSigner {
-                group_index: 0,
-                signer,
-                count: 9,
-                limit: 8,
-            })
-        );
-    }
-
-    #[test]
-    fn signer_proof_cap_accepts_exactly_the_limit() {
-        let signer = address(1);
-        let proofs = (0..8)
-            .map(|chunk_start| proof(data_root(1), 10, chunk_start, chunk_start + 1))
-            .collect::<Vec<_>>();
-
-        check_group_order(0, &group(&proofs), &[signer; 8], 8).unwrap();
+        let signers = vec![signer; count as usize];
+        let result = check_group_order(0, &group(&proofs), &signers, 8);
+        if count == 8 {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result,
+                Err(CoverageRuleError::TooManyProofsForSigner {
+                    group_index: 0,
+                    signer,
+                    count: count as usize,
+                    limit: 8,
+                })
+            );
+        }
     }
 
     #[test]

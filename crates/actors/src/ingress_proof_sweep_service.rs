@@ -2121,6 +2121,8 @@ mod tests {
         snapshot: Arc<EpochSnapshot>,
         anchor: H256,
         _temp: irys_testing_utils::utils::tempfile::TempDir,
+        // Last so the worker handle and the database files outlive `service`'s drop.
+        _runtime: Option<tokio::runtime::Runtime>,
     }
 
     impl SweepFixture {
@@ -2223,7 +2225,80 @@ mod tests {
                 snapshot,
                 anchor,
                 _temp: temp,
+                _runtime: None,
             })
+        }
+
+        fn enter_blocking(build: impl FnOnce() -> eyre::Result<Self>) -> eyre::Result<Self> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let mut fixture = runtime.block_on(async move { build() })?;
+            fixture._runtime = Some(runtime);
+            Ok(fixture)
+        }
+
+        fn new_blocking() -> eyre::Result<Self> {
+            Self::enter_blocking(Self::new)
+        }
+
+        fn new_with_anchor_window_blocking(
+            partition_chunks: u64,
+            ingress_proof_anchor_expiry_depth: u16,
+            block_migration_depth: Option<u32>,
+        ) -> eyre::Result<Self> {
+            Self::enter_blocking(move || {
+                Self::new_with_anchor_window(
+                    partition_chunks,
+                    ingress_proof_anchor_expiry_depth,
+                    block_migration_depth,
+                )
+            })
+        }
+
+        fn local_ranges(&self, tx_id: H256) -> eyre::Result<Vec<(u32, u32)>> {
+            let address = self.service.config.irys_signer().address();
+            self.service.db.view_cache_eyre(|tx| {
+                Ok(ingress_proofs_by_tx_signer(tx, tx_id, address)?
+                    .into_iter()
+                    .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+                    .collect())
+            })
+        }
+
+        async fn drive(
+            &mut self,
+            commitment: DataCommitment,
+            cached: &irys_database::db_cache::CachedDataRoot,
+            runs: &[(u64, u32)],
+            height: u64,
+            leaf_only: bool,
+            signatures: usize,
+            bodies: u32,
+            leaves: u32,
+        ) -> (ProcessResult, SweepStats, usize) {
+            let snapshot = Arc::clone(&self.snapshot);
+            let mut signatures_left = signatures;
+            let mut bodies_left = bodies;
+            let mut leaves_left = leaves;
+            let mut stats = SweepStats::default();
+            let result = self
+                .service
+                .process_commitment(
+                    commitment,
+                    cached,
+                    runs,
+                    height,
+                    UnixTimestamp::from_secs(0),
+                    &snapshot,
+                    leaf_only,
+                    &mut signatures_left,
+                    &mut bodies_left,
+                    &mut leaves_left,
+                    &mut stats,
+                )
+                .await;
+            (result, stats, signatures_left)
         }
 
         fn seed_cached_run(
@@ -2890,40 +2965,22 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(8, 2, 8)?;
         fixture.store_local_proof(&cached, 0, 6, H256::random())?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 8)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
         assert!(!result.unattempted_runs);
         assert_eq!(stats.stored, 1);
-        let ranges = fixture.service.db.view_cache_eyre(|tx| {
-            Ok(ingress_proofs_by_tx_signer(
-                tx,
-                commitment.0,
-                fixture.service.config.irys_signer().address(),
-            )?
-            .into_iter()
-            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
-            .collect::<Vec<_>>())
-        })?;
+        let ranges = fixture.local_ranges(commitment.0)?;
         assert_eq!(ranges, vec![(2, 8)]);
         Ok(())
     }
@@ -2932,25 +2989,16 @@ mod tests {
     async fn normal_range_over_remaining_budget_holds_the_commitment() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(8, 0, 8)?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = 7;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 8)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                7,
             )
             .await;
 
@@ -2981,25 +3029,16 @@ mod tests {
                 })
             }),
         });
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, chunk_count)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
@@ -3174,25 +3213,16 @@ mod tests {
         let mut offsets = (0..large_end).collect::<Vec<_>>();
         offsets.push(small_start);
         let (commitment, cached) = fixture.seed_cached_offsets(chunk_count, &offsets)?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, chunk_count)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
@@ -3205,16 +3235,7 @@ mod tests {
             Some((commitment, cached.txid_set[0]))
         );
         assert_eq!(stats.large_started, 1);
-        let ranges = fixture.service.db.view_cache_eyre(|tx| {
-            Ok(ingress_proofs_by_tx_signer(
-                tx,
-                commitment.0,
-                fixture.service.config.irys_signer().address(),
-            )?
-            .into_iter()
-            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
-            .collect::<Vec<_>>())
-        })?;
+        let ranges = fixture.local_ranges(commitment.0)?;
         assert!(ranges.contains(&(small_start, chunk_count)));
         let active = fixture.service.active_build.take().expect("large build");
         assert_eq!(active.resume_cursor, Some((previous, H256::zero())));
@@ -3231,39 +3252,23 @@ mod tests {
             tx.clear::<CachedChunks>()?;
             Ok(())
         })?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 2)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 true,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
         assert!(!result.unattempted_runs);
         assert_eq!(signatures, 4);
         assert_eq!(stats.stored + stats.reanchored, 0);
-        assert!(fixture.service.db.view_cache_eyre(|tx| {
-            Ok(ingress_proofs_by_tx_signer(
-                tx,
-                commitment.0,
-                fixture.service.config.irys_signer().address(),
-            )?
-            .is_empty())
-        })?);
+        assert!(fixture.local_ranges(commitment.0)?.is_empty());
         Ok(())
     }
 
@@ -3273,25 +3278,16 @@ mod tests {
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         fixture.service.shutdown.store(true, Ordering::Release);
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 2)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
@@ -3310,25 +3306,16 @@ mod tests {
             .generation_state
             .try_acquire(cached.txid_set[0], commitment, 0, 2)
             .expect("test owns the range");
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 2)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
@@ -3344,40 +3331,22 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 1, H256::random())?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 2)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
         assert!(!result.unattempted_runs);
         assert_eq!(stats.stored, 1);
-        let ranges = fixture.service.db.view_cache_eyre(|tx| {
-            Ok(ingress_proofs_by_tx_signer(
-                tx,
-                commitment.0,
-                fixture.service.config.irys_signer().address(),
-            )?
-            .into_iter()
-            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
-            .collect::<Vec<_>>())
-        })?;
+        let ranges = fixture.local_ranges(commitment.0)?;
         assert_eq!(ranges, vec![(0, 2)]);
         Ok(())
     }
@@ -3408,25 +3377,16 @@ mod tests {
         fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
             observed_batches.fetch_add(1, Ordering::SeqCst);
         }));
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 4)],
                 5,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
@@ -3471,16 +3431,7 @@ mod tests {
         assert!(!result.unattempted_runs);
         assert_eq!(signatures, 3);
         assert_eq!(stats.reanchored, 1);
-        let anchors = fixture.service.db.view_cache_eyre(|tx| {
-            Ok(ingress_proofs_by_tx_signer(
-                tx,
-                cached.txid_set[0],
-                fixture.service.config.irys_signer().address(),
-            )?
-            .into_iter()
-            .map(|compact| compact.proof.anchor)
-            .collect::<Vec<_>>())
-        })?;
+        let anchors = fixture.stored_local_anchors(cached.txid_set[0])?;
         assert_eq!(anchors, vec![indexed_hash]);
         assert_ne!(indexed_hash, latest_hash);
         Ok(())
@@ -3490,24 +3441,16 @@ mod tests {
     async fn final_run_exhausting_signature_budget_does_not_hold_cursor() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
-        let mut signatures = 1;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 2)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                1,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
         assert_eq!(signatures, 0);
@@ -3550,37 +3493,21 @@ mod tests {
             .collect::<Vec<_>>(),
             vec![(0, 2)]
         );
-        let mut signatures = 1;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(8, 10)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                1,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
         assert!(result.unattempted_runs);
-        let ranges = fixture.service.db.view_cache_eyre(|tx| {
-            Ok(
-                ingress_proofs_by_tx_signer(tx, commitment.0, local_address)?
-                    .into_iter()
-                    .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
-                    .collect::<Vec<_>>(),
-            )
-        })?;
+        let ranges = fixture.local_ranges(commitment.0)?;
         assert_eq!(ranges, vec![(0, 2)]);
         Ok(())
     }
@@ -3609,24 +3536,16 @@ mod tests {
                 2,
             )?
         );
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(9, 2)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 true,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
         assert!(!result.unattempted_runs);
@@ -3679,24 +3598,16 @@ mod tests {
         assert_eq!(body_chunks, 1);
         drop(request);
 
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(9, 2)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 true,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
         assert!(!result.unattempted_runs);
@@ -3773,46 +3684,24 @@ mod tests {
         let offsets = (0_u32..10).map(|index| index * 2).collect::<Vec<_>>();
         let (commitment, cached) = fixture.seed_cached_offsets(20, &offsets)?;
         for expected_total in [4_u64, 8, 8] {
-            let mut signatures = 4;
-            let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-            let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-            let mut stats = SweepStats::default();
-            fixture
-                .service
-                .process_commitment(
+            let (_result, _stats, _signatures) = fixture
+                .drive(
                     commitment,
                     &cached,
                     &[(0, 20)],
                     0,
-                    UnixTimestamp::from_secs(0),
-                    &fixture.snapshot,
                     false,
-                    &mut signatures,
-                    &mut bodies,
-                    &mut leaves,
-                    &mut stats,
+                    4,
+                    MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                    MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
                 )
                 .await;
-            let count = fixture.service.db.view_cache_eyre(|tx| {
-                Ok(ingress_proofs_by_tx_signer(
-                    tx,
-                    commitment.0,
-                    fixture.service.config.irys_signer().address(),
-                )?
-                .len())
-            })?;
-            assert_eq!(u64::try_from(count)?, expected_total);
+            assert_eq!(
+                u64::try_from(fixture.local_ranges(commitment.0)?.len())?,
+                expected_total
+            );
         }
-        let ranges = fixture.service.db.view_cache_eyre(|tx| {
-            Ok(ingress_proofs_by_tx_signer(
-                tx,
-                commitment.0,
-                fixture.service.config.irys_signer().address(),
-            )?
-            .into_iter()
-            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
-            .collect::<Vec<_>>())
-        })?;
+        let ranges = fixture.local_ranges(commitment.0)?;
         assert_eq!(
             ranges,
             offsets[..8]
@@ -3829,48 +3718,28 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         for placements in [vec![(0, 2), (10, 2)], vec![(20, 2)]] {
-            let mut signatures = 4;
-            let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-            let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-            let mut stats = SweepStats::default();
-            fixture
-                .service
-                .process_commitment(
+            let (_result, _stats, _signatures) = fixture
+                .drive(
                     commitment,
                     &cached,
                     &placements,
                     0,
-                    UnixTimestamp::from_secs(0),
-                    &fixture.snapshot,
                     false,
-                    &mut signatures,
-                    &mut bodies,
-                    &mut leaves,
-                    &mut stats,
+                    4,
+                    MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                    MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
                 )
                 .await;
         }
-        let proofs = fixture.service.db.view_cache_eyre(|tx| {
-            ingress_proofs_by_tx_signer(
-                tx,
-                commitment.0,
-                fixture.service.config.irys_signer().address(),
-            )
-        })?;
-        assert_eq!(proofs.len(), 1);
-        assert_eq!(
-            (proofs[0].proof.chunk_start, proofs[0].proof.chunk_end),
-            (0, 2)
-        );
+        let ranges = fixture.local_ranges(commitment.0)?;
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges, vec![(0, 2)]);
         Ok(())
     }
 
     #[test]
     fn build_range_skips_a_fresh_covering_proof_without_hashing() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         let remaining = Arc::new(AtomicU64::new(2));
@@ -3950,10 +3819,7 @@ mod tests {
 
     #[test]
     fn exact_root_copy_is_refused_when_the_range_is_not_held() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, mut cached) = fixture.seed_cached_run(2, 0, 0)?;
         let target_tx = H256::repeat_byte(0x74);
         cached.txid_set.push(target_tx);
@@ -3989,10 +3855,7 @@ mod tests {
 
     #[test]
     fn build_range_revalidates_eviction_before_signing() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let db = fixture.service.db.clone();
         let evicted = Arc::new(AtomicBool::new(false));
@@ -4027,10 +3890,7 @@ mod tests {
 
     #[test]
     fn harmless_tip_advance_keeps_the_finished_root() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let mut request = fixture.build_request(commitment, &cached, 0, 2);
         request.batch_observer = Some(fixture.tip_advance_hook(cached.txid_set[0], 2, false));
@@ -4057,10 +3917,7 @@ mod tests {
 
     #[test]
     fn tip_that_promotes_the_transaction_rejects_the_finished_root() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let mut request = fixture.build_request(commitment, &cached, 0, 2);
         request.batch_observer = Some(fixture.tip_advance_hook(cached.txid_set[0], 2, true));
@@ -4082,10 +3939,7 @@ mod tests {
 
     #[test]
     fn build_range_stops_on_shutdown_and_releases_the_lease() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.service.shutdown.store(true, Ordering::Release);
         assert!(build_range(fixture.build_request(commitment, &cached, 0, 2)).is_err());
@@ -4100,10 +3954,7 @@ mod tests {
 
     #[test]
     fn dropping_the_service_sets_the_worker_shutdown_flag() -> eyre::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let fixture = runtime.block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let shutdown = Arc::clone(&fixture.service.shutdown);
         drop(fixture);
         assert!(shutdown.load(Ordering::Acquire));
@@ -4203,25 +4054,16 @@ mod tests {
             Ok(())
         })?;
         fixture.service.shutdown.store(true, Ordering::Release);
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
-
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &[(0, 1)],
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 true,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
@@ -4245,25 +4087,17 @@ mod tests {
             assert_eq!(batches.fetch_add(1, Ordering::SeqCst), 0);
             shutdown.store(true, Ordering::Release);
         }));
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
-        let mut stats = SweepStats::default();
         let placements = [(0, chunk_count)];
-        let result = fixture
-            .service
-            .process_commitment(
+        let (result, stats, signatures) = fixture
+            .drive(
                 commitment,
                 &cached,
                 &placements,
                 0,
-                UnixTimestamp::from_secs(0),
-                &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
-                &mut stats,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
             )
             .await;
 
@@ -4276,10 +4110,7 @@ mod tests {
 
     #[test]
     fn reanchor_live_stale_proof_uses_the_latest_migrated_anchor() -> eyre::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let fixture = runtime.block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let (indexed_hash, _, tip_hash) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
@@ -4303,10 +4134,7 @@ mod tests {
 
     #[test]
     fn build_range_signs_at_the_latest_migrated_block() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let (indexed_hash, _, tip_hash) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
         let result = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
@@ -4321,10 +4149,7 @@ mod tests {
     /// the signing floor. The proof uses the index anchor selected after the fold.
     #[test]
     fn build_range_signs_the_index_anchor_selected_after_the_fold() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let batches = Arc::new(AtomicU64::new(0));
         let seen = Arc::clone(&batches);
@@ -4362,10 +4187,7 @@ mod tests {
     /// is signed on the next attempt. That attempt does not fold the leaves again.
     #[test]
     fn build_range_reuses_a_finished_root_when_the_index_lags_after_the_fold() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let batches = Arc::new(AtomicU64::new(0));
         let seen = Arc::clone(&batches);
@@ -4478,54 +4300,29 @@ mod tests {
         Ok(())
     }
 
-    /// Index lag returns before the leaf fold. A later tick must not repeat that fold.
-    #[test]
-    fn build_range_anchor_lag_reads_no_leaves() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
-        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
-        for _ in 0..4 {
-            fixture.push_child(None, 0);
-        }
-        fixture.push_child(Some(cached.txid_set[0]), 2);
-        let batches = Arc::new(AtomicU64::new(0));
-        let observed = Arc::clone(&batches);
-        let mut request = fixture.build_request(commitment, &cached, 0, 2);
-        request.batch_observer = Some(Arc::new(move |_, _| {
-            observed.fetch_add(1, Ordering::Relaxed);
-        }));
-
-        let lagged = build_range(request)?;
-
-        assert!(matches!(
-            lagged.disposition,
-            BuildDisposition::SkippedAnchorLag
-        ));
-        assert_eq!(lagged.body_chunks, 0);
-        assert_eq!(batches.load(Ordering::Relaxed), 0);
-        assert!(fixture.stored_local_anchors(cached.txid_set[0])?.is_empty());
-        Ok(())
-    }
-
+    /// Index lag returns before the leaf fold. Once the index meets the floor, the store uses that parent.
     #[test]
     fn build_range_skips_until_the_index_meets_the_signing_floor() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let mut parent = fixture.anchor;
         for _ in 0..4 {
             parent = fixture.push_child(None, 0);
         }
         let tip = fixture.push_child(Some(cached.txid_set[0]), 2);
-        let lagged = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
+        let batches = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&batches);
+        let mut request = fixture.build_request(commitment, &cached, 0, 2);
+        request.batch_observer = Some(Arc::new(move |_, _| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+        let lagged = build_range(request)?;
         assert!(matches!(
             lagged.disposition,
             BuildDisposition::SkippedAnchorLag
         ));
+        assert_eq!(lagged.body_chunks, 0);
+        assert_eq!(batches.load(Ordering::Relaxed), 0);
         assert!(fixture.stored_local_anchors(cached.txid_set[0])?.is_empty());
 
         fixture.index_block(parent, 4);
@@ -4543,10 +4340,7 @@ mod tests {
     #[test]
     fn build_range_keeps_the_proof_when_the_tip_passes_the_signing_floor_after_the_store()
     -> eyre::Result<()> {
-        let mut fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let mut fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let (gossip_tx, mut gossip_rx) = tokio::sync::mpsc::unbounded_channel();
         fixture.service.gossip = gossip_tx;
@@ -4583,10 +4377,7 @@ mod tests {
 
     #[test]
     fn fresh_sweep_anchor_stays_canonical_after_one_block_reorg() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let tip = fixture.push_child(Some(cached.txid_set[0]), 2);
         let result = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
@@ -4614,10 +4405,7 @@ mod tests {
 
     #[test]
     fn reanchor_skips_until_the_index_meets_the_signing_floor() -> eyre::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let fixture = runtime.block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let mut parent = fixture.anchor;
         // Height 5 is one past the re-anchor margin of a genesis anchor.
@@ -4672,10 +4460,7 @@ mod tests {
     #[test]
     fn reanchor_keeps_the_proof_when_the_tip_passes_the_signing_floor_after_the_store()
     -> eyre::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut fixture = runtime.block_on(async { SweepFixture::new() })?;
+        let mut fixture = SweepFixture::new_blocking()?;
         let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let (indexed_hash, _, _) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
@@ -4726,11 +4511,7 @@ mod tests {
 
     #[test]
     fn reanchor_refuses_promoted_or_unheld_ranges() -> eyre::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        let promoted = runtime.block_on(async { SweepFixture::new() })?;
+        let promoted = SweepFixture::new_blocking()?;
         let (_commitment, cached) = promoted.seed_cached_run(2, 0, 2)?;
         let proof = promoted.store_local_proof(&cached, 0, 2, promoted.anchor)?;
         promoted.tip_advance_hook(cached.txid_set[0], 2, true)(0, 2);
@@ -4749,7 +4530,7 @@ mod tests {
             "a promoted transaction cannot be reanchored"
         );
 
-        let unheld = runtime.block_on(async { SweepFixture::new() })?;
+        let unheld = SweepFixture::new_blocking()?;
         let (commitment, cached) = unheld.seed_cached_run(2, 0, 2)?;
         let proof = unheld.store_local_proof(&cached, 0, 2, unheld.anchor)?;
         unheld.tip_advance_hook(cached.txid_set[0], 2, false)(0, 2);
@@ -4776,11 +4557,7 @@ mod tests {
 
     #[test]
     fn index_tip_on_the_margin_stays_fresh_and_one_past_is_stored() -> eyre::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let fixture =
-            runtime.block_on(async { SweepFixture::new_with_anchor_window(10, 8, Some(3)) })?;
+        let fixture = SweepFixture::new_with_anchor_window_blocking(10, 8, Some(3))?;
         let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let tx_id = cached.txid_set[0];
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
@@ -4900,10 +4677,7 @@ mod tests {
 
     #[test]
     fn reanchor_boundary_is_strictly_after_the_margin() -> eyre::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let fixture = runtime.block_on(async { SweepFixture::new() })?;
+        let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         let address = fixture.service.config.irys_signer().address();
@@ -4944,10 +4718,7 @@ mod tests {
     /// block's inclusion floor. The index is at height 4, on the margin.
     #[test]
     fn next_block_floor_marks_tip_minus_expiry_dead_and_one_later_live() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new_with_anchor_window(10, 8, Some(1)) })?;
+        let fixture = SweepFixture::new_with_anchor_window_blocking(10, 8, Some(1))?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let mut hashes = vec![fixture.anchor];
         for height in 1..=8 {
@@ -5013,10 +4784,7 @@ mod tests {
     /// anchor replaces it even though it has not moved past the margin.
     #[test]
     fn reanchor_replaces_a_next_block_dead_proof_inside_the_margin() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new_with_anchor_window(10, 5, Some(2)) })?;
+        let fixture = SweepFixture::new_with_anchor_window_blocking(10, 5, Some(2))?;
         let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let mut hashes = vec![fixture.anchor];
         for height in 1..=10 {
@@ -5110,10 +4878,7 @@ mod tests {
     /// the new anchor stays inside the re-anchor margin.
     #[test]
     fn build_range_store_expiry_uses_the_tip_sampled_in_the_write() -> eyre::Result<()> {
-        let fixture = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async { SweepFixture::new_with_anchor_window(10, 8, Some(1)) })?;
+        let fixture = SweepFixture::new_with_anchor_window_blocking(10, 8, Some(1))?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let mut hashes = vec![fixture.anchor];
         for height in 1..=10 {
