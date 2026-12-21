@@ -2301,6 +2301,101 @@ mod tests {
             (result, stats, signatures_left)
         }
 
+        async fn drive_default(
+            &mut self,
+            commitment: DataCommitment,
+            cached: &irys_database::db_cache::CachedDataRoot,
+            runs: &[(u64, u32)],
+            height: u64,
+            leaf_only: bool,
+        ) -> (ProcessResult, SweepStats, usize) {
+            self.drive(
+                commitment,
+                cached,
+                runs,
+                height,
+                leaf_only,
+                4,
+                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
+            )
+            .await
+        }
+
+        async fn drive_zero(
+            &mut self,
+            commitment: DataCommitment,
+            cached: &irys_database::db_cache::CachedDataRoot,
+            runs: &[(u64, u32)],
+        ) -> (ProcessResult, SweepStats, usize) {
+            self.drive_default(commitment, cached, runs, 0, false).await
+        }
+
+        fn reanchor(
+            &self,
+            proof: &IngressProof,
+        ) -> Result<Option<(IngressProof, StoreOutcome)>, IngressProofGenerationError> {
+            reanchor_and_store_held_ingress_proof(
+                &self.service.block_tree,
+                &self.service.block_index,
+                &self.service.db,
+                &self.service.config,
+                &self.service.modules,
+                proof,
+                &self.service.gossip,
+                &self.service.generation_state,
+            )
+        }
+
+        fn arm_post_store_tip_advance(
+            &mut self,
+            steps: u64,
+        ) -> (
+            tokio::sync::mpsc::UnboundedReceiver<Traced<GossipBroadcastMessageV2>>,
+            Arc<AtomicBool>,
+            crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard,
+        ) {
+            let (gossip_tx, gossip_rx) = tokio::sync::mpsc::unbounded_channel();
+            self.service.gossip = gossip_tx;
+            let block_tree = self.service.block_tree.clone();
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let ran = Arc::clone(&hook_ran);
+            let guard =
+                crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard;
+            crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook(
+                move || {
+                    advance_canonical_tip(&block_tree, steps);
+                    ran.store(true, Ordering::Release);
+                },
+            );
+            (gossip_rx, hook_ran, guard)
+        }
+
+        fn build_request_advancing_tip(
+            &self,
+            commitment: DataCommitment,
+            cached: &irys_database::db_cache::CachedDataRoot,
+            index_children: bool,
+        ) -> (
+            BuildRequest,
+            Arc<AtomicU64>,
+            Arc<std::sync::Mutex<Vec<H256>>>,
+        ) {
+            let batches = Arc::new(AtomicU64::new(0));
+            let advanced = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut request = self.build_request(commitment, cached, 0, 2);
+            request.batch_observer = Some(advance_tip_once_during_batch(
+                self,
+                cached.txid_set[0],
+                2,
+                3,
+                index_children,
+                Arc::clone(&batches),
+                Arc::clone(&advanced),
+            ));
+            (request, batches, advanced)
+        }
+
         fn seed_cached_run(
             &self,
             chunk_count: u32,
@@ -2965,18 +3060,7 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(8, 2, 8)?;
         fixture.store_local_proof(&cached, 0, 6, H256::random())?;
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, 8)],
-                0,
-                false,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
-            .await;
+        let (result, stats, _signatures) = fixture.drive_zero(commitment, &cached, &[(0, 8)]).await;
 
         assert!(!result.unattempted_runs);
         assert_eq!(stats.stored, 1);
@@ -3030,16 +3114,7 @@ mod tests {
             }),
         });
         let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, chunk_count)],
-                0,
-                false,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
+            .drive_zero(commitment, &cached, &[(0, chunk_count)])
             .await;
 
         assert!(!result.unattempted_runs);
@@ -3213,17 +3288,8 @@ mod tests {
         let mut offsets = (0..large_end).collect::<Vec<_>>();
         offsets.push(small_start);
         let (commitment, cached) = fixture.seed_cached_offsets(chunk_count, &offsets)?;
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, chunk_count)],
-                0,
-                false,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
+        let (result, stats, _signatures) = fixture
+            .drive_zero(commitment, &cached, &[(0, chunk_count)])
             .await;
 
         assert!(!result.unattempted_runs);
@@ -3253,16 +3319,7 @@ mod tests {
             Ok(())
         })?;
         let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, 2)],
-                0,
-                true,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
+            .drive_default(commitment, &cached, &[(0, 2)], 0, true)
             .await;
 
         assert!(!result.unattempted_runs);
@@ -3278,18 +3335,7 @@ mod tests {
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         fixture.service.shutdown.store(true, Ordering::Release);
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, 2)],
-                0,
-                false,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
-            .await;
+        let (result, stats, signatures) = fixture.drive_zero(commitment, &cached, &[(0, 2)]).await;
 
         assert!(!result.unattempted_runs);
         assert_eq!(stats.skipped, 1);
@@ -3306,18 +3352,7 @@ mod tests {
             .generation_state
             .try_acquire(cached.txid_set[0], commitment, 0, 2)
             .expect("test owns the range");
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, 2)],
-                0,
-                false,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
-            .await;
+        let (result, stats, signatures) = fixture.drive_zero(commitment, &cached, &[(0, 2)]).await;
 
         assert!(!result.unattempted_runs);
         assert_eq!(stats.lease_deferred, 1);
@@ -3331,18 +3366,7 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 1, H256::random())?;
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, 2)],
-                0,
-                false,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
-            .await;
+        let (result, stats, _signatures) = fixture.drive_zero(commitment, &cached, &[(0, 2)]).await;
 
         assert!(!result.unattempted_runs);
         assert_eq!(stats.stored, 1);
@@ -3378,16 +3402,7 @@ mod tests {
             observed_batches.fetch_add(1, Ordering::SeqCst);
         }));
         let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, 4)],
-                5,
-                false,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
+            .drive_default(commitment, &cached, &[(0, 4)], 5, false)
             .await;
 
         assert!(!result.unattempted_runs);
@@ -3441,7 +3456,7 @@ mod tests {
     async fn final_run_exhausting_signature_budget_does_not_hold_cursor() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
-        let (result, stats, signatures) = fixture
+        let (result, _stats, signatures) = fixture
             .drive(
                 commitment,
                 &cached,
@@ -3493,7 +3508,7 @@ mod tests {
             .collect::<Vec<_>>(),
             vec![(0, 2)]
         );
-        let (result, stats, signatures) = fixture
+        let (result, _stats, _signatures) = fixture
             .drive(
                 commitment,
                 &cached,
@@ -3536,17 +3551,8 @@ mod tests {
                 2,
             )?
         );
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(9, 2)],
-                0,
-                true,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
+        let (result, stats, _signatures) = fixture
+            .drive_default(commitment, &cached, &[(9, 2)], 0, true)
             .await;
         assert!(!result.unattempted_runs);
         assert_eq!(stats.stored, 1);
@@ -3598,17 +3604,8 @@ mod tests {
         assert_eq!(body_chunks, 1);
         drop(request);
 
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(9, 2)],
-                0,
-                true,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
+        let (result, stats, _signatures) = fixture
+            .drive_default(commitment, &cached, &[(9, 2)], 0, true)
             .await;
         assert!(!result.unattempted_runs);
         assert_eq!(stats.failed, 1);
@@ -3684,18 +3681,7 @@ mod tests {
         let offsets = (0_u32..10).map(|index| index * 2).collect::<Vec<_>>();
         let (commitment, cached) = fixture.seed_cached_offsets(20, &offsets)?;
         for expected_total in [4_u64, 8, 8] {
-            let (_result, _stats, _signatures) = fixture
-                .drive(
-                    commitment,
-                    &cached,
-                    &[(0, 20)],
-                    0,
-                    false,
-                    4,
-                    MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                    MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-                )
-                .await;
+            fixture.drive_zero(commitment, &cached, &[(0, 20)]).await;
             assert_eq!(
                 u64::try_from(fixture.local_ranges(commitment.0)?.len())?,
                 expected_total
@@ -3718,18 +3704,7 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         for placements in [vec![(0, 2), (10, 2)], vec![(20, 2)]] {
-            let (_result, _stats, _signatures) = fixture
-                .drive(
-                    commitment,
-                    &cached,
-                    &placements,
-                    0,
-                    false,
-                    4,
-                    MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                    MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-                )
-                .await;
+            fixture.drive_zero(commitment, &cached, &placements).await;
         }
         let ranges = fixture.local_ranges(commitment.0)?;
         assert_eq!(ranges.len(), 1);
@@ -4054,17 +4029,8 @@ mod tests {
             Ok(())
         })?;
         fixture.service.shutdown.store(true, Ordering::Release);
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &[(0, 1)],
-                0,
-                true,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
+        let (result, stats, _signatures) = fixture
+            .drive_default(commitment, &cached, &[(0, 1)], 0, true)
             .await;
 
         assert!(result.unattempted_runs);
@@ -4088,18 +4054,8 @@ mod tests {
             shutdown.store(true, Ordering::Release);
         }));
         let placements = [(0, chunk_count)];
-        let (result, stats, signatures) = fixture
-            .drive(
-                commitment,
-                &cached,
-                &placements,
-                0,
-                false,
-                4,
-                MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
-                MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
-            )
-            .await;
+        let (result, stats, signatures) =
+            fixture.drive_zero(commitment, &cached, &placements).await;
 
         assert!(result.unattempted_runs);
         assert_eq!(observed_batches.load(Ordering::SeqCst), 1);
@@ -4114,18 +4070,10 @@ mod tests {
         let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let (indexed_hash, _, tip_hash) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
-        let refreshed = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
-            &fixture.service.modules,
-            &proof,
-            &fixture.service.gossip,
-            &fixture.service.generation_state,
-        )?
-        .expect("live proof past the refresh margin is reanchored")
-        .0;
+        let refreshed = fixture
+            .reanchor(&proof)?
+            .expect("live proof past the refresh margin is reanchored")
+            .0;
         assert_eq!(refreshed.anchor, indexed_hash);
         assert_ne!(refreshed.anchor, tip_hash);
         assert_eq!((refreshed.chunk_start, refreshed.chunk_end), (0, 2));
@@ -4151,20 +4099,8 @@ mod tests {
     fn build_range_signs_the_index_anchor_selected_after_the_fold() -> eyre::Result<()> {
         let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
-        let batches = Arc::new(AtomicU64::new(0));
-        let seen = Arc::clone(&batches);
-        let advanced = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&advanced);
-        let mut request = fixture.build_request(commitment, &cached, 0, 2);
-        request.batch_observer = Some(advance_tip_once_during_batch(
-            &fixture,
-            cached.txid_set[0],
-            2,
-            3,
-            true,
-            seen,
-            recorded,
-        ));
+        let (request, batches, advanced) =
+            fixture.build_request_advancing_tip(commitment, &cached, true);
 
         let result = build_range(request)?;
 
@@ -4189,20 +4125,8 @@ mod tests {
     fn build_range_reuses_a_finished_root_when_the_index_lags_after_the_fold() -> eyre::Result<()> {
         let fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
-        let batches = Arc::new(AtomicU64::new(0));
-        let seen = Arc::clone(&batches);
-        let advanced = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&advanced);
-        let mut request = fixture.build_request(commitment, &cached, 0, 2);
-        request.batch_observer = Some(advance_tip_once_during_batch(
-            &fixture,
-            cached.txid_set[0],
-            2,
-            3,
-            false,
-            seen,
-            recorded,
-        ));
+        let (request, batches, advanced) =
+            fixture.build_request_advancing_tip(commitment, &cached, false);
 
         let lagged = build_range(request)?;
 
@@ -4342,20 +4266,8 @@ mod tests {
     -> eyre::Result<()> {
         let mut fixture = SweepFixture::new_blocking()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
-        let (gossip_tx, mut gossip_rx) = tokio::sync::mpsc::unbounded_channel();
-        fixture.service.gossip = gossip_tx;
-        let block_tree = fixture.service.block_tree.clone();
-        let hook_ran = Arc::new(AtomicBool::new(false));
-        let ran = Arc::clone(&hook_ran);
-        let _hook_guard =
-            crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard;
-        crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook(
-            move || {
-                // Tip 0 accepts anchor height 0. Three more blocks put the floor at 1.
-                advance_canonical_tip(&block_tree, 3);
-                ran.store(true, Ordering::Release);
-            },
-        );
+        // Tip 0 accepts anchor height 0. Three more blocks put the floor at 1.
+        let (mut gossip_rx, hook_ran, _hook_guard) = fixture.arm_post_store_tip_advance(3);
 
         let result = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
 
@@ -4415,16 +4327,7 @@ mod tests {
         }
         let tip = fixture.push_child(Some(cached.txid_set[0]), 2);
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
-        let lagged = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
-            &fixture.service.modules,
-            &proof,
-            &fixture.service.gossip,
-            &fixture.service.generation_state,
-        );
+        let lagged = fixture.reanchor(&proof);
         assert!(matches!(
             lagged,
             Err(crate::chunk_ingress_service::ingress_proofs::IngressProofGenerationError::MigratedAnchorTooOld { .. })
@@ -4435,18 +4338,10 @@ mod tests {
         );
 
         fixture.index_block(parent, 5);
-        let refreshed = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
-            &fixture.service.modules,
-            &proof,
-            &fixture.service.gossip,
-            &fixture.service.generation_state,
-        )?
-        .expect("the next attempt signs once the index catches up")
-        .0;
+        let refreshed = fixture
+            .reanchor(&proof)?
+            .expect("the next attempt signs once the index catches up")
+            .0;
         assert_eq!(refreshed.anchor, parent);
         assert_ne!(refreshed.anchor, tip);
         assert_eq!(
@@ -4464,31 +4359,10 @@ mod tests {
         let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let (indexed_hash, _, _) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
-        let (gossip_tx, mut gossip_rx) = tokio::sync::mpsc::unbounded_channel();
-        fixture.service.gossip = gossip_tx;
-        let block_tree = fixture.service.block_tree.clone();
-        let hook_ran = Arc::new(AtomicBool::new(false));
-        let ran = Arc::clone(&hook_ran);
-        let _hook_guard =
-            crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard;
-        crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook(
-            move || {
-                // Tip 6 accepts anchor height 5. Two more blocks put the floor at 6.
-                advance_canonical_tip(&block_tree, 2);
-                ran.store(true, Ordering::Release);
-            },
-        );
+        // Tip 6 accepts anchor height 5. Two more blocks put the floor at 6.
+        let (mut gossip_rx, hook_ran, _hook_guard) = fixture.arm_post_store_tip_advance(2);
 
-        let lagged = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
-            &fixture.service.modules,
-            &proof,
-            &fixture.service.gossip,
-            &fixture.service.generation_state,
-        );
+        let lagged = fixture.reanchor(&proof);
 
         assert!(
             hook_ran.load(Ordering::Acquire),
@@ -4516,17 +4390,7 @@ mod tests {
         let proof = promoted.store_local_proof(&cached, 0, 2, promoted.anchor)?;
         promoted.tip_advance_hook(cached.txid_set[0], 2, true)(0, 2);
         assert!(
-            reanchor_and_store_held_ingress_proof(
-                &promoted.service.block_tree,
-                &promoted.service.block_index,
-                &promoted.service.db,
-                &promoted.service.config,
-                &promoted.service.modules,
-                &proof,
-                &promoted.service.gossip,
-                &promoted.service.generation_state,
-            )
-            .is_err(),
+            promoted.reanchor(&proof).is_err(),
             "a promoted transaction cannot be reanchored"
         );
 
@@ -4539,17 +4403,7 @@ mod tests {
             Ok(())
         })?;
         assert!(
-            reanchor_and_store_held_ingress_proof(
-                &unheld.service.block_tree,
-                &unheld.service.block_index,
-                &unheld.service.db,
-                &unheld.service.config,
-                &unheld.service.modules,
-                &proof,
-                &unheld.service.gossip,
-                &unheld.service.generation_state,
-            )
-            .is_err(),
+            unheld.reanchor(&proof).is_err(),
             "an unheld range cannot be reanchored"
         );
         Ok(())
@@ -4620,16 +4474,7 @@ mod tests {
             (1, 0, 0),
             "index tip at old + E/2 keeps the proof fresh"
         );
-        let unsigned = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
-            &fixture.service.modules,
-            &proof,
-            &fixture.service.gossip,
-            &fixture.service.generation_state,
-        )?;
+        let unsigned = fixture.reanchor(&proof)?;
         assert!(unsigned.is_none(), "a fresh proof is not signed again");
         assert_eq!(fixture.stored_local_anchors(tx_id)?, vec![fixture.anchor]);
 
@@ -4655,17 +4500,9 @@ mod tests {
             (0, 1, 0),
             "index tip at old + E/2 + 1 is live_stale"
         );
-        let (refreshed, outcome) = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
-            &fixture.service.modules,
-            &proof,
-            &fixture.service.gossip,
-            &fixture.service.generation_state,
-        )?
-        .expect("the re-anchored proof is signed");
+        let (refreshed, outcome) = fixture
+            .reanchor(&proof)?
+            .expect("the re-anchored proof is signed");
         assert!(
             matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced),
             "the store accepts the re-anchor, got {outcome:?}"
@@ -4750,16 +4587,7 @@ mod tests {
         );
 
         let live_proof = fixture.store_local_proof(&cached, 0, 2, hashes[1])?;
-        let kept = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
-            &fixture.service.modules,
-            &live_proof,
-            &fixture.service.gossip,
-            &fixture.service.generation_state,
-        )?;
+        let kept = fixture.reanchor(&live_proof)?;
         assert!(kept.is_none(), "a next-block-usable proof is kept");
         let mut live = fixture.build_request(commitment, &cached, 0, 2);
         assert!(fresh_covering_proof_at_height(&live, 8)?);
@@ -4796,17 +4624,9 @@ mod tests {
         }
         let old = fixture.store_local_proof(&cached, 0, 2, hashes[5])?;
 
-        let (refreshed, outcome) = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
-            &fixture.service.modules,
-            &old,
-            &fixture.service.gossip,
-            &fixture.service.generation_state,
-        )?
-        .expect("the next-block-dead proof is replaced");
+        let (refreshed, outcome) = fixture
+            .reanchor(&old)?
+            .expect("the next-block-dead proof is replaced");
 
         assert_eq!(outcome, StoreOutcome::Replaced);
         assert_eq!(refreshed.anchor, hashes[7]);
