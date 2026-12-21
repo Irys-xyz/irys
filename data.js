@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797860517331,
+  "lastUpdate": 1797864702769,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -28230,6 +28230,114 @@ window.BENCHMARK_DATA = {
           {
             "name": "apply_reset_seed",
             "value": 0.000092,
+            "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4dc34bcec486ba6391157db2936c1b1b016afd78",
+          "message": "feat(consensus)!: carry ingress proofs in blocks without the fields the block commits to (#1924)\n\n* feat(consensus)!: carry ingress proofs in blocks without the fields the block commits to\n\nA Publish ledger proof repeated the tx id, data tree root and data size of\nthe tx it belongs to, and the chain id. Validation already required each of\nthem to equal the tx header or the config, so the block paid for bytes it\ncould rebuild.\n\nThe block form is now BlockIngressProof::V2: signature, chunk range,\ningress root and anchor. It keeps a version tag, so later formats can be\nadded. IngressProofsList holds one inner list per Publish tx, in tx order;\nthe nesting replaces the tx id that marked group boundaries.\n\nValidation rebuilds each full proof from the tx at the same index and then\nruns the same checks as before. A proof signed for another chain, tx or\ndata now recovers an unstaked signer and fails. The full proof form, its\nsigning payload, signer recovery and id do not change, so gossip, the API\nand the proof cache keep their format.\n\nThis changes block header bytes and hashes.\n\n* fix(types): store the version of a block ingress proof in its Compact form\n\nThe derived encoding stores the variant index, so a stored block would change meaning when a version is added or removed. Write the version byte, as the block and transaction headers do.\n\nTest that the signature binds each field the block form omits.\n\n* fix(consensus): rebuild block ingress proofs with the node's chain id\n\nThe decoder took the chain id from the transaction before the transaction's chain id was checked. A foreign transaction with a matching proof passed signer recovery and was rejected only by the later check. Use the configured chain id, so recovery rejects it.\n\n- Reject a wrong number of proof groups before the proofs are counted: an empty group adds nothing to the proof cap.\n- Remove the second decode and the checks on rebuilt fields in prevalidation. They compared each value with its own source.\n- Keep the proof groups in the selector instead of flattening and splitting them.\n- Cover swapped groups, and add a proof to the gossip header fixture.\n\n* test(consensus): cover the range check on block ingress proofs\n\nThe decoder is the only consensus check that a proof's chunk range is not empty\nand ends inside its transaction.\n\n* fix(mempool): warn when reorg proof groups do not match the Publish txs\n\nThe reorg log printed every proof in the ledger as the count of one\ntransaction when the groups did not match. Validation rejects such a\nblock, so a mismatch is a bug: log a warning, not a wrong count.",
+          "timestamp": "2026-12-21T14:31:49Z",
+          "tree_id": "a611d60def518382e33bcbc94fa6c9cd8b99eea1",
+          "url": "https://github.com/Irys-xyz/irys/commit/4dc34bcec486ba6391157db2936c1b1b016afd78"
+        },
+        "date": 1797864701053,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008411,
+            "range": "± 0.000759",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.096654,
+            "range": "± 0.006595",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.841589,
+            "range": "± 0.076015",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.546856,
+            "range": "± 0.176097",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.066384,
+            "range": "± 0.001667",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 664.62411,
+            "range": "± 10.27687",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 896.940207,
+            "range": "± 49.417368",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090245,
+            "range": "± 0.00285",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 912.690726,
+            "range": "± 15.285447",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1188.290744,
+            "range": "± 7.048038",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027492,
+            "range": "± 0.000696",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.27333,
+            "range": "± 0.219315",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 177.131317,
+            "range": "± 0.231781",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
             "range": "± 0",
             "unit": "ms/iter"
           }
