@@ -207,6 +207,11 @@ impl BackgroundWriter {
         }
         match self.write_batch(batch) {
             Ok(outcomes) => {
+                debug_assert_eq!(
+                    outcomes.len(),
+                    batch.len(),
+                    "cache outcome count must match batch size"
+                );
                 for (pending, outcome) in batch.drain(..).zip(outcomes) {
                     let _ = pending.done.send(Ok(outcome));
                 }
@@ -259,8 +264,8 @@ impl BackgroundWriter {
             {
                 match cache_chunk_verified(tx, &pending.chunk, &self.geometry) {
                     Ok(CacheChunkOutcome::DataRootGone) => {
-                        warn!(
-                            "Dropping chunk {} of {} in write-behind batch: data commitment no longer cached",
+                        debug!(
+                            "Chunk {} of {} has no cache record; caller decides how to handle it",
                             chunk_key, pending.chunk.data_root
                         );
                         outcomes.push(CacheChunkOutcome::DataRootGone);
@@ -328,6 +333,7 @@ mod tests {
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataRoot;
     use irys_types::{Base64, H256, TxChunkOffset};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Queue identity includes the commitment and chunk index.
     /// The same dummy proof in this fixture does not merge two indices.
@@ -482,6 +488,82 @@ mod tests {
                     .expect("pre-existing leaf remains after rollback")
                     .signer_chunk_root,
                 H256::repeat_byte(9)
+            );
+            Ok(())
+        })
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn pruned_root_does_not_discard_other_writes_in_the_batch() -> eyre::Result<()> {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let db = DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
+        let geometry = Geometry::TESTING;
+        let address = IrysAddress::random();
+        let tx_offset = TxChunkOffset::from(0_u32);
+        let removed_chunk = Arc::new(UnpackedChunk {
+            data_root: DataRoot(H256::random()),
+            data_size: 8,
+            data_path: Base64::default(),
+            bytes: Base64(vec![7_u8; 8]),
+            tx_offset,
+        });
+        let retained_chunk = Arc::new(UnpackedChunk {
+            data_root: DataRoot(H256::random()),
+            data_size: 8,
+            data_path: Base64::default(),
+            bytes: Base64(vec![8_u8; 8]),
+            tx_offset,
+        });
+        let removed_key = removed_chunk.data_commitment(&geometry);
+        let retained_key = retained_chunk.data_commitment(&geometry);
+        db.update_cache_eyre(|tx| {
+            for data_key in [removed_key, retained_key] {
+                tx.put::<CachedDataRoots>(
+                    data_key,
+                    CachedDataRoot {
+                        data_size: 8,
+                        block_set: vec![H256::random()],
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_db = db.clone();
+        let hook_call_count = Arc::clone(&hook_calls);
+        let writer = ChunkDataWriter::spawn_with_before_write_for_test(
+            db.clone(),
+            address,
+            geometry,
+            8,
+            &tokio::runtime::Handle::current(),
+            Arc::new(move || {
+                hook_call_count.fetch_add(1, Ordering::SeqCst);
+                hook_db
+                    .update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(removed_key, None)?;
+                        Ok(())
+                    })
+                    .expect("remove cached data root before writer transaction");
+            }),
+        );
+
+        let removed = writer.queue_write(removed_chunk).await?;
+        let retained = writer.queue_write(retained_chunk).await?;
+        assert_eq!(removed.committed().await?, CacheChunkOutcome::DataRootGone);
+        assert_eq!(retained.committed().await?, CacheChunkOutcome::Written);
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            1,
+            "writes share one batch"
+        );
+
+        db.view_cache_eyre(|tx| {
+            assert!(cached_chunk_by_chunk_offset(tx, retained_key, tx_offset)?.is_some());
+            assert!(
+                cached_ingress_chunk_root(tx.inner(), retained_key, address, tx_offset)?.is_some()
             );
             Ok(())
         })

@@ -189,6 +189,118 @@ fn test_block_body_roundtrip() {
 // None/empty edge case tests
 // =============================================================================
 
+/// Gossip `termFee` and `permFee` reject an empty string. `"0"` still parses.
+#[test]
+fn empty_fee_strings_are_rejected() {
+    let wire_type: wire::DataTransactionHeader = canonical_data_tx_header().into();
+    let json = serde_json::to_value(&wire_type).unwrap();
+
+    for key in ["termFee", "permFee"] {
+        let mut zero = json.clone();
+        zero[key] = serde_json::json!("0");
+        let parsed: wire::DataTransactionHeader =
+            serde_json::from_value(zero).expect("explicit zero fee parses");
+        let roundtrip: DataTransactionHeader = parsed.into();
+        if key == "termFee" {
+            assert_eq!(roundtrip.term_fee, irys_types::BoundedFee::zero());
+        } else {
+            assert_eq!(roundtrip.perm_fee, Some(irys_types::BoundedFee::zero()));
+        }
+
+        let mut blank = json.clone();
+        blank[key] = serde_json::json!("");
+        let err = serde_json::from_value::<wire::DataTransactionHeader>(blank)
+            .expect_err("empty fee string must not become zero");
+        assert!(
+            err.to_string().contains("empty"),
+            "error should say the fee string is empty, got {err}"
+        );
+    }
+}
+
+/// Repeated keys are rejected on the raw gossip JSON. A later value must not
+/// hide an earlier one. `version` and a signed field (`termFee`) both count.
+#[test]
+fn duplicate_json_keys_are_rejected() {
+    let wire_type: wire::DataTransactionHeader = canonical_data_tx_header().into();
+    let json = serde_json::to_string(&wire_type).unwrap();
+    serde_json::from_str::<wire::DataTransactionHeader>(&json).expect("base header parses");
+
+    for key in ["version", "termFee"] {
+        let duplicated = duplicate_json_field(&json, key);
+        let err = serde_json::from_str::<wire::DataTransactionHeader>(&duplicated)
+            .expect_err("duplicate key must be an error");
+        assert!(
+            err.to_string().contains("duplicate"),
+            "error should name the duplicate, got {err} from {duplicated}"
+        );
+    }
+}
+
+fn duplicate_json_field(json: &str, key: &str) -> String {
+    let needle = format!("\"{key}\":");
+    let at = json
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing {key} in {json}"));
+    let value_at = at + needle.len();
+    let end = value_at + json_value_len(&json[value_at..]);
+    let mut out = String::with_capacity(json.len() + (end - at) + 1);
+    out.push_str(&json[..end]);
+    out.push(',');
+    out.push_str(&json[at..end]);
+    out.push_str(&json[end..]);
+    out
+}
+
+fn json_value_len(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    match bytes.first().copied() {
+        Some(b'"') => {
+            let mut index = 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == b'"' {
+                    return index + 1;
+                }
+                index += 1;
+            }
+            panic!("unterminated string in {input}");
+        }
+        Some(b'-' | b'0'..=b'9') => bytes
+            .iter()
+            .position(|byte| !matches!(byte, b'-' | b'0'..=b'9'))
+            .unwrap_or(bytes.len()),
+        other => panic!("unsupported JSON value {other:?} in {input}"),
+    }
+}
+
+/// Gossip must reject a storage header that omits `metadataFormat`.
+/// An explicit 0 still parses.
+#[test]
+fn omitted_metadata_format_is_an_error_and_explicit_zero_parses() {
+    let mut canonical = canonical_data_tx_header();
+    let DataTransactionHeader::V1(inner) = &mut canonical;
+    inner.tx.metadata_format = 0;
+    let wire_type: wire::DataTransactionHeader = canonical.into();
+
+    let mut json = serde_json::to_value(&wire_type).unwrap();
+    assert_eq!(json["metadataFormat"], 0);
+    let parsed: wire::DataTransactionHeader = serde_json::from_value(json.clone()).unwrap();
+    let roundtrip: DataTransactionHeader = parsed.into();
+    assert_eq!(roundtrip.metadata_format, 0);
+
+    json.as_object_mut().unwrap().remove("metadataFormat");
+    let err = serde_json::from_value::<wire::DataTransactionHeader>(json)
+        .expect_err("omitted metadataFormat must not default to 0");
+    assert!(
+        err.to_string().contains("metadataFormat"),
+        "error should name metadataFormat, got {err}"
+    );
+}
+
 #[test]
 fn test_data_tx_header_with_none_optional_fields() {
     let canonical = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {

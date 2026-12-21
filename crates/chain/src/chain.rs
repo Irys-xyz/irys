@@ -49,7 +49,7 @@ use irys_domain::{
 use irys_p2p::{
     BlockPool, BlockStatusProvider, ChainSyncService, ChainSyncServiceInner, GossipDataHandler,
     GossipServer, P2PService, ServiceHandleWithShutdownSignal, SyncChainServiceFacade,
-    SyncChainServiceMessage, spawn_peer_network_service_with_circuit_breaker,
+    SyncChainServiceMessage, spawn_peer_network_service_with_circuit_breaker, wait_for_peer_tip,
 };
 use irys_price_oracle::IrysPriceOracle;
 use irys_price_oracle::SingleOracle;
@@ -64,10 +64,10 @@ use irys_types::BlockHash;
 use irys_types::ToBase58 as _;
 use irys_types::chainspec::irys_chain_spec;
 use irys_types::{
-    BlockBody, CommitmentTransaction, Config, ConsensusOptions, CorePinning, H256, IrysBlockHeader,
-    IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender, PeerNetworkServiceMessage,
-    RethPeerInfo, SealedBlock, SendTraced as _, ServiceSet, SystemLedger, TokioServiceHandle,
-    Traced, U256, VdfFreeRun,
+    BlockBody, CommitmentTransaction, CommitmentTypeV2, Config, ConsensusOptions, CorePinning,
+    H256, IrysBlockHeader, IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender,
+    PeerNetworkServiceMessage, RethPeerInfo, SealedBlock, SendTraced as _, ServiceSet,
+    SystemLedger, TokioServiceHandle, Traced, U256, VdfFreeRun,
 };
 use irys_types::{NetworkConfigWithDefaults as _, ShutdownReason};
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
@@ -1135,15 +1135,6 @@ impl IrysNode {
             &node_config.reth.network.bind_port,
         );
 
-        // Subscribe before initial_sync so the receiver captures all block
-        // events produced during (and after) sync — prevents a race where
-        // events fire before we start listening.
-        let block_state_rx = ctx
-            .config
-            .node_config
-            .stake_pledge_drives
-            .then(|| ctx.service_senders.subscribe_block_state_updates());
-
         // This is going to resolve instantly for a genesis node with 0 blocks,
         //  going to wait for sync otherwise.
         if let Err(err) = ctx.sync_service_facade.initial_sync().await {
@@ -1174,21 +1165,38 @@ impl IrysNode {
             let storage_modules = ctx.storage_modules_guard.clone();
             let mempool_pledge_provider = ctx.mempool_pledge_provider.clone();
             let sync_state = ctx.sync_state.clone();
+            let gossip_client = ctx.gossip_data_handler.gossip_client.clone();
+            let peer_list = ctx.peer_list.clone();
+            let shutdown_token = ctx.shutdown_token.clone();
             // this is a task as we don't want to block startup, & it lets us gossip blocks to the peer in the auto_stake_pledge test so it syncs to the network tip
             runtime_handle.spawn(async move {
                 // wait for sync to complete so gossiped blocks are pre-validated
                 let _ = sync_state.wait_for_sync().await;
-                // Wait until block events quiesce (no events for 500 ms, max 10 s).
-                // The receiver was subscribed before initial_sync so no events
-                // were missed.
-                if let Some(mut rx) = block_state_rx {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                    irys_actors::services::wait_until_broadcast_idle(
-                        &mut rx,
-                        Duration::from_millis(500),
-                        deadline,
-                    )
-                    .await;
+                // The anchor and the pledge count come from the canonical chain. If
+                // blocks are still missing, the anchor can be too old and the count
+                // too low, and the network rejects the commitments.
+                // Operators can share one list of trusted peers, so it can contain this
+                // node. Its own tip proves nothing.
+                let own_address = config.node_config.peer_address();
+                let mut trusted_peers = config.node_config.trusted_peers.clone();
+                trusted_peers.retain(|peer| {
+ peer.gossip != own_address.gossip && peer.api != own_address.api });
+                let caught_up = wait_for_peer_tip(
+                    &trusted_peers,
+                    &peer_list,
+                    &gossip_client,
+                    config.consensus.chain_id,
+                    || {
+                        block_tree_guard
+                            .read()
+                            .get_latest_canonical_entry()
+                            .header()
+                            .cumulative_diff
+                    },
+                );
+                tokio::select! {
+                    () = shutdown_token.cancelled() => return,
+                    () = caught_up => {}
                 }
                 let mut validation_tracker =
                     BlockValidationTracker::new(block_tree_guard.clone(), service_senders);
@@ -3099,14 +3107,17 @@ pub fn get_or_create_peer_id(node_config: &NodeConfig) -> eyre::Result<irys_type
     Ok(peer_id)
 }
 
-/// This function is used by the node to automatically stake & pledge on startup, if the `node_config.stake_pledge_drives` option is `true`
-/// method:
-/// 1) check if we have an existing stake - historic (already in an epoch) or pending (ready to be rolled up at the end of the current epoch)
-/// 2) if we have no existing stake, submit a stake to the local mempool
-/// 3) check all local storage modules for partition assignments against all known partition pledges - historic or pending
-/// 4) post enough pledges so that there are enough pledges for all local storage modules
+/// Posts one stake for this address, when the canonical chain has none, and one pledge per local
+/// storage module that is not already counted.
+///
+/// The pledge count is the count stored on the transaction just built. A pledge whose count is
+/// at or above the number of storage modules is not posted.
+///
+/// Nothing is posted while an unstake or an unpledge for this address is pending.
+///
+/// `latest_block_hash` must be an anchor from a caught-up chain. An old anchor is rejected.
 #[instrument(skip_all)]
-async fn stake_and_pledge(
+pub async fn stake_and_pledge(
     config: &Config,
     block_tree_guard: BlockTreeReadGuard,
     storage_modules_guard: StorageModulesReadGuard,
@@ -3154,22 +3165,36 @@ async fn stake_and_pledge(
         Ok(())
     };
 
+    // The operator is removing the stake or a pledge: do not pay for it again.
+    if mempool_pledge_provider
+        .has_pending_unstake_or_unpledge(&address)
+        .await
+        .context("checking for a pending unstake or unpledge")?
+    {
+        warn!(
+            ?address,
+            "Unstake or unpledge is pending, not posting a stake or pledges"
+        );
+        return Ok(());
+    }
+
     // now check the canonical state
 
-    let (is_historically_staked, epoch_snapshot, commitment_snapshot) = {
+    let (is_historically_staked, commitment_snapshot) = {
         let block_tree_guard = block_tree_guard.read();
-        let epoch_snapshot = block_tree_guard.canonical_epoch_snapshot();
-        let is_historically_staked = epoch_snapshot.is_staked(address);
+        let is_historically_staked = block_tree_guard
+            .canonical_epoch_snapshot()
+            .is_staked(address);
         let commitment_snapshot = (*block_tree_guard.canonical_commitment_snapshot()).clone();
-        (is_historically_staked, epoch_snapshot, commitment_snapshot)
+        (is_historically_staked, commitment_snapshot)
     };
 
     // check the commitment snapshot (pending commitment txs for the next epoch rollup)
     // to see if we have pending stakes/commitments already
-    // if we do, don't submit any more than we need to (i.e if we have added some extra drives etc)
-    let pending_commitments = commitment_snapshot.commitments.get(&address);
-    let has_pending_stake =
-        pending_commitments.is_some_and(|commitments| commitments.stake.is_some());
+    let has_pending_stake = commitment_snapshot
+        .commitments
+        .get(&address)
+        .is_some_and(|commitments| commitments.stake.is_some());
 
     let mut total_cost = U256::zero();
 
@@ -3196,31 +3221,16 @@ async fn stake_and_pledge(
             &stake_tx.value(),
             &stake_tx.fee()
         );
-        stake_tx.id()
     } else {
         debug!("Local mining address {:?} is staked", &address);
-        // latest_block.previous_block_hash
-        latest_block_hash
-    };
+    }
 
-    // Determine how many NEW pledges are needed by comparing total storage
-    // module capacity against pledges that already exist (historic + pending).
-    // NOTE: we intentionally use the epoch snapshot and pending commitments as
-    // the source of truth rather than the in-memory StorageModule partition
-    // assignments, because the async StorageModuleService may not have processed
-    // the latest PartitionAssignmentsUpdated message yet.
-    let pending_pledge_count = pending_commitments.map(|pc| pc.pledges.len()).unwrap_or(0);
-    let historic_pledge_count = epoch_snapshot.get_partition_assignments(address).len();
-    let already_pledged = historic_pledge_count + pending_pledge_count;
-    let to_pledge_count = total_module_count.saturating_sub(already_pledged);
-
-    debug!(
-        "Pledge status: {} total SMs, {} historic pledges, {} pending pledges, {} new pledges needed",
-        total_module_count, historic_pledge_count, pending_pledge_count, to_pledge_count
-    );
-
-    for idx in 0..to_pledge_count {
-        // post a pledge tx
+    // Consensus accepts a pledge only if the count it carries is the miner's real pledge
+    // count. So a pledge posted here cannot raise the real count above the current number of
+    // storage modules, even if this node counted on an old chain. Read the count
+    // from the built transaction: a second query can give a different one.
+    let drive_count = total_module_count as u64;
+    for _ in 0..total_module_count {
         let mut pledge_tx = CommitmentTransaction::new_pledge(
             &config.consensus,
             latest_block_hash,
@@ -3229,21 +3239,34 @@ async fn stake_and_pledge(
         )
         .await;
 
+        let CommitmentTypeV2::Pledge {
+            pledge_count_before_executing,
+        } = pledge_tx.commitment_type()
+        else {
+            unreachable!("new_pledge builds a pledge");
+        };
+        if pledge_count_before_executing >= drive_count {
+            debug!(
+                pledge_count = pledge_count_before_executing,
+                total_module_count, "Pledge count covers the local storage modules"
+            );
+            break;
+        }
+
         signer.sign_commitment(&mut pledge_tx)?;
 
-        post_commitment_tx(&pledge_tx)
-            .await
-            .with_context(|| format!("posting pledge tx {}/{}", idx + 1, to_pledge_count))?;
+        post_commitment_tx(&pledge_tx).await.with_context(|| {
+            format!("posting pledge tx with count {pledge_count_before_executing}")
+        })?;
         total_cost += pledge_tx.total_cost();
         metrics::record_pledge_tx_posted();
 
         debug!(
-            "Posted pledge tx {}/{} {:?} (value: {}, fee {})",
-            idx + 1,
-            to_pledge_count,
-            &pledge_tx.id(),
-            &pledge_tx.value(),
-            &pledge_tx.fee()
+            pledge_count = pledge_count_before_executing,
+            tx.id = ?pledge_tx.id(),
+            value = %pledge_tx.value(),
+            fee = %pledge_tx.fee(),
+            "Posted pledge tx"
         );
     }
     debug!(
