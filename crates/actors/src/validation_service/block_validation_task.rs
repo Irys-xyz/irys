@@ -23,14 +23,14 @@
 
 use crate::block_tree_service::ValidationResult;
 use crate::block_validation::{
-    RecallRangeError, SubmitPayloadError, ValidationCancelReason, ValidationError,
+    RecallRangeError, SubmitPayloadError, V2CapacityLink, ValidationCancelReason, ValidationError,
     commitment_txs_are_valid, data_txs_are_valid, poa_is_valid, recover_validated_ingress_signers,
-    shadow_transactions_are_valid, submit_payload_to_reth,
+    shadow_transactions_are_valid, submit_payload_to_reth, v2_capacity_poa_is_valid,
 };
 use crate::metrics;
 use crate::validation_service::ValidationServiceInner;
 use irys_domain::{BlockState, BlockTreeReadGuard, ChainState};
-use irys_types::{BlockHash, SealedBlock, SystemLedger, UnixTimestampMs};
+use irys_types::{BlockHash, IrysBlockHeader, SealedBlock, SystemLedger, UnixTimestampMs};
 use irys_vdf::verify::is_seed_data_valid;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -764,39 +764,74 @@ impl BlockValidationTask {
                     block.hash = %block_hash,
                     block.height = %block_height
                 );
-                let handle = tokio::task::spawn_blocking(move || {
-                    let _guard = poa_span.enter();
-                    if skip_vdf_validation {
-                        debug!(block.hash = ?block_hash, "Skipping POA validation due to skip_vdf_validation flag");
-                        return Ok(ValidationResult::Valid);
+                let v2_capacity_link = {
+                    let header = self.sealed_block.header();
+                    match header.as_ref() {
+                        IrysBlockHeader::V1(_) => None,
+                        IrysBlockHeader::V2(_) => (header.poa.tx_path.is_none()
+                            && header.poa.data_path.is_none())
+                        .then(|| V2CapacityLink {
+                            chunk_hash: header.chunk_hash,
+                            solution_hash: header.solution_hash,
+                            vdf_output: header.vdf_limiter_info.output,
+                            delta: self
+                                .service_inner
+                                .config
+                                .consensus
+                                .hardforks
+                                .delta_for_block(header.timestamp_secs()),
+                        }),
                     }
-                    poa_is_valid(
-                        &poa,
-                        &block_index_guard,
-                        &block_tree_guard,
-                        &db,
-                        parent_block_hash,
-                        block_height.saturating_sub(1),
-                        &poa_epoch_snapshot,
-                        &consensus_config,
-                        &miner_address,
-                        block_height,
-                    )
-                    .map(|()| ValidationResult::Valid)
-                });
-                // Publish the abort handle so the cancel arm can mark the
-                // JoinHandle aborted. NOTE: `AbortHandle::abort()` on a
-                // `spawn_blocking` task does NOT stop the thread — the
-                // blocking work runs to completion, but its result (success,
-                // Invalid, or panic) is intentionally discarded once the
-                // validation is cancelled. Rationale: a cancelled validation
-                // has already been classified as throwaway; if its outcome
-                // was load-bearing, the block will be re-gossiped and
-                // re-validated freshly, where any persistent fault will
-                // reproduce. Observing cancelled-stage outcomes would also
-                // turn transient panics into false NodeFault crashes.
-                let _ = poa_abort_slot.set(handle.abort_handle());
-                handle
+                };
+                let poa_abort_slot = Arc::clone(&poa_abort_slot);
+                async move {
+                    let handle = tokio::task::spawn_blocking(move || {
+                        let _guard = poa_span.enter();
+                        if skip_vdf_validation {
+                            debug!(block.hash = ?block_hash, "Skipping POA validation due to skip_vdf_validation flag");
+                            return Ok(ValidationResult::Valid);
+                        }
+                        // A version 2 capacity header has no chunk. Check both
+                        // hashes from one entropy chunk.
+                        if let Some(link) = v2_capacity_link {
+                            return v2_capacity_poa_is_valid(
+                                &poa,
+                                &poa_epoch_snapshot,
+                                &consensus_config,
+                                &miner_address,
+                                block_height,
+                                &link,
+                            )
+                            .map(|()| ValidationResult::Valid);
+                        }
+                        poa_is_valid(
+                            &poa,
+                            &block_index_guard,
+                            &block_tree_guard,
+                            &db,
+                            parent_block_hash,
+                            block_height.saturating_sub(1),
+                            &poa_epoch_snapshot,
+                            &consensus_config,
+                            &miner_address,
+                            block_height,
+                        )
+                        .map(|()| ValidationResult::Valid)
+                    });
+                    // Publish the abort handle so the cancel arm can mark the
+                    // JoinHandle aborted. NOTE: `AbortHandle::abort()` on a
+                    // `spawn_blocking` task does NOT stop the thread — the
+                    // blocking work runs to completion, but its result (success,
+                    // Invalid, or panic) is intentionally discarded once the
+                    // validation is cancelled. Rationale: a cancelled validation
+                    // has already been classified as throwaway; if its outcome
+                    // was load-bearing, the block will be re-gossiped and
+                    // re-validated freshly, where any persistent fault will
+                    // reproduce. Observing cancelled-stage outcomes would also
+                    // turn transient panics into false NodeFault crashes.
+                    let _ = poa_abort_slot.set(handle.abort_handle());
+                    handle.await
+                }
             }
         };
 
@@ -1343,9 +1378,17 @@ impl BlockValidationTask {
                 let execution_data = execution_data
                     .expect("shadow_tx validation succeeded; execution_data must be present");
                 let reth_started = Instant::now();
+                #[cfg(test)]
+                let reth_node_adapter = self
+                    .service_inner
+                    .reth_node_adapter
+                    .as_ref()
+                    .expect("validation reached reth submission without an execution adapter");
+                #[cfg(not(test))]
+                let reth_node_adapter = &self.service_inner.reth_node_adapter;
                 let reth_result = submit_payload_to_reth(
                     self.sealed_block.header(),
-                    &self.service_inner.reth_node_adapter,
+                    reth_node_adapter,
                     execution_data,
                 )
                 .instrument(tracing::error_span!(

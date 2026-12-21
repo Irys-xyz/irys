@@ -194,6 +194,11 @@ jobs:
       - name: sm-bench python tests
         run: python3 -m unittest discover crates/tooling/sm-bench/scripts
 
+      # The script is the independent header-commitment generator. Check mode
+      # compares the checked-in vectors and writes nothing.
+      - name: header commitment reference
+        run: python3 crates/types/tests/python/header_commitment_ref.py --check
+
       - name: sccache stats
         if: always()
         continue-on-error: true

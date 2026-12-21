@@ -77,7 +77,11 @@ async fn oracle_price_bound_enforced(#[case] delta_active: bool) -> eyre::Result
 
         let mut tampered_body = block.to_block_body();
         tampered_body.block_hash = header.block_hash;
-        let tampered_block = Arc::new(SealedBlock::new(header, tampered_body)?);
+        let tampered_block = Arc::new(SealedBlock::new(
+            header,
+            tampered_body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         let result = block_discovery.handle_block(tampered_block, false).await;
         assert!(
@@ -118,7 +122,11 @@ async fn oracle_price_bound_enforced(#[case] delta_active: bool) -> eyre::Result
 
         let mut tampered_body = block.to_block_body();
         tampered_body.block_hash = header.block_hash;
-        let tampered_block = Arc::new(SealedBlock::new(header, tampered_body)?);
+        let tampered_block = Arc::new(SealedBlock::new(
+            header,
+            tampered_body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         let result = block_discovery.handle_block(tampered_block, false).await;
         if delta_active {

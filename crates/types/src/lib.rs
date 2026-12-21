@@ -23,6 +23,12 @@ pub mod data_tree;
 pub mod difficulty_adjustment_config;
 pub mod gossip;
 pub mod hardfork_config;
+mod header_commitment;
+#[cfg(feature = "test-utils")]
+pub use header_commitment::{
+    ingress_proof_group_hash_count, mining_hash_count, reset_ingress_proof_group_hash_count,
+    reset_mining_hash_count,
+};
 pub mod ingress;
 pub mod irys;
 pub mod ledger_expiry;

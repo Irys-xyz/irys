@@ -47,7 +47,14 @@ fn create_test_sealed_block(
     header: irys_types::IrysBlockHeader,
     body: BlockBody,
 ) -> Arc<SealedBlock> {
-    Arc::new(SealedBlock::new(header, body).expect("Failed to create SealedBlock"))
+    Arc::new(
+        SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )
+        .expect("Failed to create SealedBlock"),
+    )
 }
 
 struct MockedServices {

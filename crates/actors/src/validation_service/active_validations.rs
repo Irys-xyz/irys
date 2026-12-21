@@ -1254,6 +1254,7 @@ mod tests {
                         block_hash: header.block_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .expect("sealing block"),
             );
@@ -1314,6 +1315,7 @@ mod tests {
                             block_hash: header.block_hash,
                             ..Default::default()
                         },
+                        irys_types::ConsensusConfig::testing().chain_id,
                     )
                     .expect("sealing block"),
                 );
@@ -1372,6 +1374,7 @@ mod tests {
                             block_hash: header.block_hash,
                             ..Default::default()
                         },
+                        irys_types::ConsensusConfig::testing().chain_id,
                     )
                     .expect("sealing block"),
                 );
@@ -1479,6 +1482,7 @@ mod tests {
                     block_hash: hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("sealing block"),
         );
@@ -1790,6 +1794,7 @@ mod tests {
                     block_hash: hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("sealing block"),
         );
@@ -2071,6 +2076,7 @@ mod tests {
                         block_hash: header.block_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .expect("sealing block"),
             );
@@ -2130,6 +2136,7 @@ mod tests {
                             block_hash: header.block_hash,
                             ..Default::default()
                         },
+                        irys_types::ConsensusConfig::testing().chain_id,
                     )
                     .expect("sealing block"),
                 );
@@ -2271,6 +2278,7 @@ mod tests {
                         block_hash: header.block_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .expect("sealing block"),
             );
@@ -2309,6 +2317,7 @@ mod tests {
                         block_hash: ext_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .expect("sealing block"),
             ),
@@ -2742,6 +2751,7 @@ mod tests {
                         block_hash: header.block_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .expect("sealing block"),
             );

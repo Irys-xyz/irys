@@ -1,4 +1,4 @@
-use crate::genesis_utilities::save_genesis_block_to_disk;
+use crate::genesis_utilities::{ensure_genesis_header_version, save_genesis_block_to_disk};
 use crate::metrics;
 use crate::peer_utilities::{fetch_genesis_block, fetch_genesis_commitments};
 use crate::vdf_seed_source::DbVdfSeedSource;
@@ -38,6 +38,8 @@ use irys_config::submodules::StorageSubmodulesConfig;
 use irys_database::DatabaseProvider;
 use irys_database::database;
 use irys_database::db::{IrysDatabaseExt as _, RethDbWrapper};
+use irys_database::open_or_create_db;
+use irys_database::tables::{CacheTables, ConsensusTables};
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::forkchoice_markers::ForkChoiceMarkers;
 use irys_domain::{
@@ -57,9 +59,6 @@ use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reth_node_bridge::node::{NodeProvider, RethNode, RethNodeHandle};
 pub use irys_reth_node_bridge::node::{RethNodeAddOns, RethNodeProvider};
 use irys_reward_curve::HalvingCurve;
-use irys_storage::irys_consensus_data_db::{
-    open_or_create_irys_cache_data_db_with_args, open_or_create_irys_consensus_data_db_with_args,
-};
 use irys_types::BlockHash;
 use irys_types::ToBase58 as _;
 use irys_types::chainspec::irys_chain_spec;
@@ -679,6 +678,7 @@ impl IrysNode {
         let genesis_block = database::block_header_by_hash(&tx, &block_item.block_hash, false)
             .unwrap()
             .expect("Expect to find genesis block header in irys_db");
+        ensure_genesis_header_version(&genesis_block).expect("genesis header must be version 1");
 
         // Find commitment ledger in system ledgers
         let commitment_ledger = genesis_block
@@ -754,17 +754,10 @@ impl IrysNode {
         .await
         .expect("expected genesis block from http api");
 
-        // Fetch associated commitment transactions
-        let commitments = fetch_genesis_commitments(
-            trusted_peer,
-            &genesis_block,
-            self.config.node_config.max_peer_response_bytes,
-        )
-        .await
-        .expect("Must be able to read genesis commitment tx from trusted peer");
-
-        // Validate the fetched genesis block
-        if !genesis_block.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size) {
+        // Check the header before its transactions. A wrong version, signature
+        // or pinned hash must not start those requests.
+        ensure_genesis_header_version(&genesis_block).expect("genesis header must be version 1");
+        if !genesis_block.is_signature_and_poa_chunk_valid(&self.config.consensus) {
             panic!(
                 "FATAL: Invalid genesis block signature or PoA chunk from trusted peer. Block hash: {} miner: {}",
                 genesis_block.block_hash, genesis_block.miner_address
@@ -776,6 +769,14 @@ impl IrysNode {
                 expected_genesis_hash, genesis_block.block_hash
             );
         }
+
+        let commitments = fetch_genesis_commitments(
+            trusted_peer,
+            &genesis_block,
+            self.config.node_config.max_peer_response_bytes,
+        )
+        .await
+        .expect("Must be able to read genesis commitment tx from trusted peer");
 
         (genesis_block, commitments)
     }
@@ -823,7 +824,11 @@ impl IrysNode {
                 data_transactions: vec![],
                 commitment_transactions: genesis_commitments.to_vec(),
             };
-            let genesis_sealed = SealedBlock::new(genesis_block.clone(), genesis_body)?;
+            let genesis_sealed = SealedBlock::new(
+                genesis_block.clone(),
+                genesis_body,
+                self.config.consensus.chain_id,
+            )?;
             BlockIndex::push_block(write_tx, &genesis_sealed, self.config.consensus.chunk_size)?;
             Ok(())
         })?;
@@ -1813,10 +1818,10 @@ impl IrysNode {
         let p2p_service = P2PService::with_circuit_breaker(
             config.node_config.miner_address(),
             config.peer_id(),
+            &config.consensus,
             receivers.gossip_broadcast,
             runtime_handle.clone(),
             config.node_config.max_peer_response_bytes,
-            config.consensus.chunk_size,
             gossip_circuit_breaker.clone(),
         );
         let sync_state = p2p_service.sync_state.clone();
@@ -3044,17 +3049,29 @@ fn init_reth_db(
 
 #[tracing::instrument(level = "trace", skip_all)]
 fn init_irys_db(node_config: &NodeConfig) -> Result<DatabaseProvider, eyre::Error> {
-    let consensus = open_or_create_irys_consensus_data_db_with_args(
+    // Existing stores are checked before either environment is created.
+    // A missing database file must not become a directory.
+    let preflight = irys_database::migration::preflight_existing_store_pair(
+        &node_config.irys_consensus_data_dir(),
+        &node_config.irys_cache_data_dir(),
+        irys_database::consensus_db_args(&node_config.database)?,
+        irys_database::cache_db_args(&node_config.database)?,
+    )?;
+    // The pair was checked above. These opens must not scan the tables again.
+    // Callers that do not check a pair still use the storage openers.
+    let consensus = open_or_create_db(
         node_config.irys_consensus_data_dir(),
+        ConsensusTables::ALL,
         // Args (incl. the test geometry cap) derived from the node's DatabaseConfig.
         irys_database::consensus_db_args(&node_config.database)?,
     )?;
-    let cache = open_or_create_irys_cache_data_db_with_args(
+    let cache = open_or_create_db(
         node_config.irys_cache_data_dir(),
+        CacheTables::ALL,
         // Cache env: `cache_sync_mode` plus the same geometry cap.
         irys_database::cache_db_args(&node_config.database)?,
     )?;
-    irys_database::migration::ensure_db_version_compatible(&consensus, &cache)?;
+    preflight.ensure_db_version_compatible(&consensus, &cache)?;
     let db = DatabaseProvider::new(Arc::new(consensus), Arc::new(cache));
     debug!("Irys DB initialized (consensus + cache)");
     Ok(db)
@@ -3401,10 +3418,10 @@ mod tests {
         use irys_database::reth_db::transaction::DbTxMut as _;
         use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
         use irys_database::{
-            IrysDatabaseArgs as _, insert_block_header, open_or_create_db,
-            set_database_schema_version,
+            IrysDatabaseArgs as _, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::Compact;
         use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
 
         let dir = TempDirBuilder::new().build();
@@ -3419,7 +3436,13 @@ mod tests {
         let mut block = IrysBlockHeader::new_mock_header();
         block.block_hash = H256::zero();
         db.update_eyre(|tx| {
-            insert_block_header(tx, &block)?;
+            // The proof scan accepts only a version byte of 1. A new tag stops the scan.
+            let mut bytes = Vec::new();
+            Compact::to_compact(&block, &mut bytes);
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(block.block_hash),
+                RawValue::from_vec(bytes),
+            )?;
             tx.put::<RawTable<IrysBlockHeaders>>(
                 RawKey::new(H256::repeat_byte(0x22)),
                 RawValue::from_vec(
@@ -3445,6 +3468,632 @@ mod tests {
             !cache_dir.exists(),
             "refusing a V5 store with a legacy proof must not create the cache dir"
         );
+    }
+
+    #[test]
+    fn bad_v7_cache_without_consensus_does_not_create_the_consensus_dir() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        assert!(!consensus_dir.exists());
+        seed_bad_v7_cache(&config.irys_cache_data_dir());
+
+        let err = super::init_irys_db(&config).expect_err("a bad V7 cache must be refused");
+        assert!(err.to_string().contains("CachedDataRoots"), "{err}");
+        assert!(
+            !consensus_dir.exists(),
+            "refusing the cache must not create the consensus directory"
+        );
+    }
+
+    fn testing_config(dir: &std::path::Path) -> NodeConfig {
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.to_path_buf();
+        config
+    }
+
+    fn consensus_open_args() -> irys_database::reth_db::mdbx::DatabaseArguments {
+        irys_database::consensus_db_args(&NodeConfig::testing().database)
+            .expect("testing consensus args")
+            .with_log_level(None)
+            .with_exclusive(Some(false))
+    }
+
+    /// The child commits with `UtterlyNoSync` and exits without closing the
+    /// environment, so the next read-only open needs recovery.
+    fn leave_unsynced_consensus(path: &std::ffi::OsStr) -> ! {
+        use irys_database::reth_db::Database as _;
+
+        let path = std::path::Path::new(path);
+        let with_row = std::env::var_os("IRYS_UNSYNCED_MDBX_ROW").is_some();
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RW,
+            consensus_open_args(),
+        )
+        .expect("open env to leave unsynced");
+        // A commit with no page change does not leave an unsteady meta. A
+        // deleted row still commits, and the named table stays empty.
+        env.update(|tx| {
+            let db = tx
+                .inner()
+                .create_db(
+                    Some("IrysBlockHeaders"),
+                    irys_database::reth_db::mdbx::DatabaseFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("create table: {err}"))?;
+            tx.inner()
+                .put(
+                    db.dbi(),
+                    b"k",
+                    b"v",
+                    irys_database::reth_db::mdbx::WriteFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("put row: {err}"))?;
+            if !with_row {
+                tx.inner()
+                    .del(db.dbi(), b"k", None)
+                    .map_err(|err| eyre::eyre!("delete row: {err}"))?;
+            }
+            Ok::<(), eyre::Report>(())
+        })
+        .expect("commit")
+        .expect("seed");
+        std::fs::write(path.join("left-unsynced"), b"1").expect("marker");
+        std::mem::forget(env);
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        unsafe { _exit(0) }
+    }
+
+    fn spawn_unsynced_consensus(path: &std::path::Path, with_row: bool, test_name: &str) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
+        cmd.env("IRYS_UNSYNCED_MDBX_PATH", path);
+        if with_row {
+            cmd.env("IRYS_UNSYNCED_MDBX_ROW", "1");
+        } else {
+            cmd.env_remove("IRYS_UNSYNCED_MDBX_ROW");
+        }
+        cmd.args(["--exact", test_name, "--test-threads", "1"]);
+        let output = cmd.output().expect("spawn unsynced child");
+        assert!(
+            output.status.success(),
+            "unsynced child failed: status {} stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            path.join("left-unsynced").is_file(),
+            "child exited before the unsynced commit"
+        );
+    }
+
+    fn assert_consensus_wants_recovery(path: &std::path::Path) {
+        let err = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RO,
+            consensus_open_args(),
+        )
+        .expect_err("read-only open of an unsynced env");
+        assert!(
+            irys_database::migration::is_wanna_recovery(&err),
+            "expected MDBX recovery, got {err:?}"
+        );
+    }
+
+    fn seed_bad_v7_cache(path: &std::path::Path) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheTables, CachedDataRoots};
+        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
+        use irys_types::{DataCommitment, DatabaseVersion, H256};
+
+        let cache = open_or_create_db(
+            path,
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                tx.put::<RawTable<CachedDataRoots>>(
+                    RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
+                    RawValue::from_vec(vec![0, 0x80]),
+                )?;
+                Ok(())
+            })
+            .expect("seed a tagged V7 cache row");
+    }
+
+    #[test]
+    fn existing_v8_pair_opens_without_scanning_consensus() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::open_or_create_db;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheTables, ConsensusTables, IrysBlockHeaders};
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{DatabaseVersion, H256};
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            irys_database::consensus_db_args(&config.database).expect("consensus args"),
+        )
+        .expect("open consensus");
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            irys_database::cache_db_args(&config.database).expect("cache args"),
+        )
+        .expect("open cache");
+        consensus
+            .update_eyre(|tx| {
+                irys_database::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                // A corrupt row would fail a full-table scan; an already-V8 DB
+                // opens in O(1) without scanning tables.
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(H256::repeat_byte(0xAA)),
+                    RawValue::from_vec(vec![0xFF, 0x00]),
+                )?;
+                Ok(())
+            })
+            .expect("stamp consensus V8");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("stamp cache V8");
+        drop(cache);
+        drop(consensus);
+
+        let db = super::init_irys_db(&config).expect("open an existing V8 pair in O(1)");
+        assert_current_pair(&db);
+    }
+
+    #[test]
+    fn empty_env_without_named_tables_opens_through_init() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
+
+        super::init_irys_db(&config).expect("an empty store with no named tables must open");
+    }
+
+    #[test]
+    fn rows_without_a_metadata_table_are_refused_through_init() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        write_raw_row(&consensus_dir, "IrysBlockHeaders", consensus_open_args());
+
+        let err = super::init_irys_db(&config)
+            .expect_err("a named table with a row and no metadata table must be refused");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "got: {err}"
+        );
+        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
+    }
+
+    fn cache_open_args() -> irys_database::reth_db::mdbx::DatabaseArguments {
+        irys_database::cache_db_args(&NodeConfig::testing().database)
+            .expect("testing cache args")
+            .with_log_level(None)
+            .with_exclusive(Some(false))
+    }
+
+    fn create_bare_env(
+        path: &std::path::Path,
+        args: irys_database::reth_db::mdbx::DatabaseArguments,
+    ) {
+        std::fs::create_dir_all(path).expect("database directory");
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RW,
+            args,
+        )
+        .expect("create an env with no named tables");
+        drop(env);
+    }
+
+    fn write_raw_row(
+        path: &std::path::Path,
+        table: &str,
+        args: irys_database::reth_db::mdbx::DatabaseArguments,
+    ) {
+        use irys_database::reth_db::Database as _;
+
+        std::fs::create_dir_all(path).expect("database directory");
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RW,
+            args,
+        )
+        .expect("create env");
+        env.update(|tx| {
+            let db = tx
+                .inner()
+                .create_db(
+                    Some(table),
+                    irys_database::reth_db::mdbx::DatabaseFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("create table: {err}"))?;
+            tx.inner()
+                .put(
+                    db.dbi(),
+                    b"k",
+                    b"v",
+                    irys_database::reth_db::mdbx::WriteFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("put row: {err}"))?;
+            Ok::<(), eyre::Report>(())
+        })
+        .expect("write txn")
+        .expect("seed one row");
+        drop(env);
+    }
+
+    fn schema_table_is_missing(path: &std::path::Path, cache: bool) -> bool {
+        use irys_database::reth_db::Database as _;
+
+        let args = if cache {
+            cache_open_args()
+        } else {
+            consensus_open_args()
+        };
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RO,
+            args,
+        )
+        .expect("reopen the store");
+        let read = if cache {
+            env.view(irys_database::cache_database_schema_version)
+        } else {
+            env.view(irys_database::database_schema_version)
+        };
+        match read {
+            Ok(Ok(_)) => false,
+            Ok(Err(err)) | Err(err) => irys_database::migration::is_missing_named_table(&err),
+        }
+    }
+
+    fn stamp_opened_cache(path: &std::path::Path, version: irys_types::DatabaseVersion) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::open_or_create_db;
+        use irys_database::tables::CacheTables;
+
+        let cache = open_or_create_db(
+            path,
+            CacheTables::ALL,
+            irys_database::cache_db_args(&NodeConfig::testing().database).expect("cache args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, version)?;
+                Ok(())
+            })
+            .expect("stamp cache");
+    }
+
+    fn assert_current_pair(db: &irys_database::DatabaseProvider) {
+        use irys_database::reth_db::Database as _;
+        use irys_types::DatabaseVersion;
+
+        let consensus = db
+            .view(irys_database::database_schema_version)
+            .expect("consensus tx")
+            .expect("consensus stamp");
+        let cache = db
+            .cache()
+            .view(irys_database::cache_database_schema_version)
+            .expect("cache tx")
+            .expect("cache stamp");
+        assert_eq!(consensus, Some(u32::from(DatabaseVersion::CURRENT)));
+        assert_eq!(cache, Some(u32::from(DatabaseVersion::CURRENT)));
+    }
+
+    /// An empty consensus file has no `Metadata` table. A V7 or V8 cache must not
+    /// make that missing table a hard error.
+    #[rstest::rstest]
+    #[case::v7(irys_types::DatabaseVersion::V7)]
+    #[case::v8(irys_types::DatabaseVersion::CURRENT)]
+    fn empty_consensus_with_stamped_cache_opens_through_init(
+        #[case] cache_version: irys_types::DatabaseVersion,
+    ) {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
+        stamp_opened_cache(&config.irys_cache_data_dir(), cache_version);
+
+        let db = super::init_irys_db(&config)
+            .expect("an empty consensus store paired with a stamped cache must open");
+        assert_current_pair(&db);
+    }
+
+    /// A crash can leave the cache file before `CacheMetadata` exists.
+    /// A current consensus store must still open that empty cache.
+    #[test]
+    fn current_consensus_with_empty_cache_opens_through_init() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::open_or_create_db;
+        use irys_database::tables::ConsensusTables;
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::DatabaseVersion;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            irys_database::consensus_db_args(&config.database).expect("consensus args"),
+        )
+        .expect("open consensus");
+        consensus
+            .update_eyre(|tx| {
+                irys_database::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("stamp consensus");
+        drop(consensus);
+        create_bare_env(&config.irys_cache_data_dir(), cache_open_args());
+        assert!(
+            schema_table_is_missing(&config.irys_cache_data_dir(), true),
+            "the cache fixture must have no CacheMetadata table"
+        );
+
+        let db = super::init_irys_db(&config)
+            .expect("a current consensus store with an empty unstamped cache must open");
+        assert_current_pair(&db);
+    }
+
+    /// A cache row with no `CacheMetadata` table is refused before the
+    /// consensus directory is created.
+    #[test]
+    fn populated_cache_without_metadata_does_not_create_consensus() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!consensus_dir.exists());
+        write_raw_row(&cache_dir, "CachedDataRoots", cache_open_args());
+        assert!(schema_table_is_missing(&cache_dir, true));
+
+        let err = super::init_irys_db(&config)
+            .expect_err("a populated cache with no metadata table must be refused");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "got: {err}"
+        );
+        assert!(
+            !consensus_dir.exists(),
+            "refusal must not create the consensus directory"
+        );
+        assert!(
+            schema_table_is_missing(&cache_dir, true),
+            "refusal must not create CacheMetadata"
+        );
+    }
+
+    /// One row in a table outside the fixed name list, and no `Metadata` table.
+    /// Startup must refuse before it creates `Metadata` or the cache store.
+    #[test]
+    fn unknown_table_without_metadata_is_refused_before_init_writes() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        write_raw_row(&consensus_dir, "OutsideIrysTables", consensus_open_args());
+        assert!(schema_table_is_missing(&consensus_dir, false));
+
+        let err = super::init_irys_db(&config)
+            .expect_err("a row in an unknown table with no metadata table must be refused");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "got: {err}"
+        );
+        assert!(
+            schema_table_is_missing(&consensus_dir, false),
+            "refusal must not create Metadata"
+        );
+        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
+    }
+
+    #[test]
+    fn directory_at_the_cache_file_does_not_create_consensus() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_file = config.irys_cache_data_dir().join("mdbx.dat");
+        std::fs::create_dir_all(&cache_file).expect("directory where mdbx.dat would be");
+        assert!(!consensus_dir.exists());
+
+        let err = super::init_irys_db(&config).expect_err("a directory is not a database file");
+        assert!(
+            !consensus_dir.exists(),
+            "a directory at the cache file must not create the consensus dir, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("not a database file"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn corrupt_consensus_file_keeps_the_database_error() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        std::fs::write(consensus_dir.join("mdbx.dat"), b"not a database").expect("bad file");
+
+        let err = super::init_irys_db(&config).expect_err("a corrupt file must not open");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "the MDBX error code must survive preflight, got: {err}"
+        );
+        assert!(
+            !cache_dir.exists(),
+            "the failed open must not create the cache"
+        );
+    }
+
+    #[test]
+    fn unsynced_empty_consensus_opens_through_init() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+            leave_unsynced_consensus(&path);
+        }
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        spawn_unsynced_consensus(
+            &consensus_dir,
+            false,
+            "chain::tests::unsynced_empty_consensus_opens_through_init",
+        );
+        assert_consensus_wants_recovery(&consensus_dir);
+
+        super::init_irys_db(&config).expect("recovery of an empty unsynced env must open");
+    }
+
+    /// The second open does not repair the file. The caller still receives the
+    /// MDBX recovery code and the store path.
+    #[test]
+    fn unsynced_consensus_without_retry_returns_the_recovery_code() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+            leave_unsynced_consensus(&path);
+        }
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        spawn_unsynced_consensus(
+            &consensus_dir,
+            false,
+            "chain::tests::unsynced_consensus_without_retry_returns_the_recovery_code",
+        );
+        assert_consensus_wants_recovery(&consensus_dir);
+
+        let err = irys_database::migration::check_existing_store_pair_without_recovery(
+            &consensus_dir,
+            &cache_dir,
+            irys_database::consensus_db_args(&config.database).expect("consensus args"),
+            irys_database::cache_db_args(&config.database).expect("cache args"),
+        )
+        .expect_err("a no-retry open of an unsynced store must fail");
+        assert!(
+            err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<irys_database::reth_db::DatabaseError>()
+                    .is_some_and(irys_database::migration::is_wanna_recovery)
+            }),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&consensus_dir.display().to_string()),
+            "{err}"
+        );
+        assert!(
+            !cache_dir.exists(),
+            "the no-retry refusal must not create the cache"
+        );
+    }
+
+    #[test]
+    fn unsynced_rows_without_metadata_are_refused_after_recovery() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+            leave_unsynced_consensus(&path);
+        }
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        spawn_unsynced_consensus(
+            &consensus_dir,
+            true,
+            "chain::tests::unsynced_rows_without_metadata_are_refused_after_recovery",
+        );
+        assert_consensus_wants_recovery(&consensus_dir);
+
+        let err = super::init_irys_db(&config)
+            .expect_err("rows without metadata must still be refused after recovery");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "got: {err}"
+        );
+        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
+        irys_database::reth_db::DatabaseEnv::open(
+            &consensus_dir,
+            irys_database::reth_db::DatabaseEnvKind::RO,
+            consensus_open_args(),
+        )
+        .expect("recovery runs before the row refusal, so a later read-only open works");
+    }
+
+    #[test]
+    fn readable_bad_cache_is_refused_before_consensus_recovery() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+            leave_unsynced_consensus(&path);
+        }
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        spawn_unsynced_consensus(
+            &consensus_dir,
+            false,
+            "chain::tests::readable_bad_cache_is_refused_before_consensus_recovery",
+        );
+        assert_consensus_wants_recovery(&consensus_dir);
+        seed_bad_v7_cache(&config.irys_cache_data_dir());
+
+        let err = super::init_irys_db(&config).expect_err("a bad V7 cache must be refused");
+        assert!(err.to_string().contains("CachedDataRoots"), "{err}");
+        assert_consensus_wants_recovery(&consensus_dir);
     }
 
     mod vdf_free_run {
@@ -3687,6 +4336,225 @@ mod tests {
             assert!(
                 !chain.contains("lifecycle exited during init with reason"),
                 "iteration {iteration}: JoinHandle arm must not win when oneshot is also ready; got: {chain}"
+            );
+        }
+    }
+
+    /// `fetch_genesis_from_trusted_peer` checks the header, then requests
+    /// commitment transactions. Moving that fetch above the checks requests a
+    /// transaction for a header the node is about to reject.
+    mod genesis_header_before_commitments {
+        use super::*;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_testing_utils::{TempDirBuilder, mock_header_with_commitments};
+        use irys_types::{
+            BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader, NodeMode,
+            PeerAddress, RethPeerInfo,
+        };
+        use std::panic::AssertUnwindSafe;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy, Debug)]
+        enum HeaderFault {
+            Version2,
+            BadV1Signature,
+            WrongPin,
+        }
+
+        fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+            if let Some(message) = payload.downcast_ref::<String>() {
+                return message.clone();
+            }
+            if let Some(message) = payload.downcast_ref::<&str>() {
+                return (*message).to_string();
+            }
+            "panic payload was not text".to_string()
+        }
+
+        fn system_tx_id() -> H256 {
+            H256::repeat_byte(0x11)
+        }
+
+        /// A signed header with one commitment id, and the pin the node expects.
+        fn header_and_pin(fault: HeaderFault) -> (IrysBlockHeader, H256) {
+            let mut header = mock_header_with_commitments(0, vec![system_tx_id()]);
+            match fault {
+                HeaderFault::Version2 => {
+                    header = match header {
+                        IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+                        IrysBlockHeader::V2(inner) => IrysBlockHeader::V2(inner),
+                    };
+                    header.vdf_limiter_info.global_step_number = 1;
+                    header.vdf_limiter_info.steps = irys_types::H256List(vec![H256::zero()]);
+                    // A version 2 capacity header carries no chunk.
+                    header.poa.tx_path = None;
+                    header.poa.data_path = None;
+                    header.poa.ledger_id = None;
+                    header.poa.chunk = None;
+                    header.test_sign();
+                    let pin = H256::repeat_byte(0xAB);
+                    assert_ne!(pin, header.block_hash, "the pin must miss this header");
+                    assert!(
+                        header.is_signature_and_poa_chunk_valid(
+                            &irys_types::ConsensusConfig::testing()
+                        ),
+                        "a later version check would still pass the signature"
+                    );
+                    (header, pin)
+                }
+                HeaderFault::BadV1Signature => {
+                    header.test_sign();
+                    let pin = header.block_hash;
+                    // `reward_address` is in the version 1 signing preimage.
+                    // The stored id is the hash of the signature, so it stays.
+                    header.reward_address = irys_types::IrysAddress::repeat_byte(0x42);
+                    let chain_id = irys_types::ConsensusConfig::testing().chain_id;
+                    assert_eq!(header.block_hash, pin, "the stored id is unchanged");
+                    assert_eq!(
+                        header.compute_block_hash(chain_id),
+                        pin,
+                        "a version 1 id is the hash of the signature"
+                    );
+                    assert!(
+                        !header.is_signature_and_poa_chunk_valid(
+                            &irys_types::ConsensusConfig::testing()
+                        ),
+                        "a signed field no longer matches the signature"
+                    );
+                    (header, pin)
+                }
+                HeaderFault::WrongPin => {
+                    header.test_sign();
+                    let pin = H256::repeat_byte(0xAB);
+                    assert_ne!(pin, header.block_hash);
+                    assert!(
+                        header.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id),
+                        "the signature is valid, so only the pin rejects this header"
+                    );
+                    (header, pin)
+                }
+            }
+        }
+
+        fn expected_panic(fault: HeaderFault) -> &'static str {
+            match fault {
+                HeaderFault::Version2 => "genesis header must be version 1",
+                HeaderFault::BadV1Signature => "Invalid genesis block signature",
+                HeaderFault::WrongPin => "Genesis block hash mismatch",
+            }
+        }
+
+        /// Serves the block index and the header. A transaction route returns
+        /// 404 and counts the request.
+        fn serve(
+            index_json: String,
+            block_json: String,
+            tx_requests: Arc<AtomicUsize>,
+        ) -> (std::net::SocketAddr, actix_web::dev::ServerHandle) {
+            use actix_web::{App, HttpResponse, HttpServer, web};
+
+            let server = HttpServer::new(move || {
+                let index_json = index_json.clone();
+                let block_json = block_json.clone();
+                let tx_requests = Arc::clone(&tx_requests);
+                App::new()
+                    .route(
+                        "/v1/block-index",
+                        web::get().to(move || {
+                            let body = index_json.clone();
+                            async move {
+                                HttpResponse::Ok()
+                                    .content_type("application/json")
+                                    .body(body)
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/block/{tail:.*}",
+                        web::get().to(move || {
+                            let body = block_json.clone();
+                            async move {
+                                HttpResponse::Ok()
+                                    .content_type("application/json")
+                                    .body(body)
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/tx/{tail:.*}",
+                        web::get().to(move || {
+                            let tx_requests = Arc::clone(&tx_requests);
+                            async move {
+                                tx_requests.fetch_add(1, Ordering::SeqCst);
+                                HttpResponse::NotFound().finish()
+                            }
+                        }),
+                    )
+                    .default_service(web::to(|| async { HttpResponse::NotFound().finish() }))
+            })
+            .workers(1)
+            .disable_signals()
+            .bind(("127.0.0.1", 0))
+            .expect("bind the mock peer");
+
+            let addr = server.addrs()[0];
+            let server = server.run();
+            let handle = server.handle();
+            tokio::spawn(server);
+            (addr, handle)
+        }
+
+        #[rstest::rstest]
+        #[case::version_2(HeaderFault::Version2)]
+        #[case::bad_v1_signature(HeaderFault::BadV1Signature)]
+        #[case::wrong_pin(HeaderFault::WrongPin)]
+        #[tokio::test]
+        async fn genesis_header_is_rejected_before_commitment_requests(#[case] fault: HeaderFault) {
+            let (header, pin) = header_and_pin(fault);
+            let index_json = serde_json::to_string(&vec![BlockIndexItem {
+                block_hash: header.block_hash,
+                ..BlockIndexItem::default()
+            }])
+            .expect("index json");
+            let block_json = serde_json::to_string(&CombinedBlockHeader {
+                irys: header,
+                execution: ExecutionHeader::default(),
+            })
+            .expect("block json");
+            let tx_requests = Arc::new(AtomicUsize::new(0));
+            let (peer, server_handle) = serve(index_json, block_json, Arc::clone(&tx_requests));
+
+            let dir = TempDirBuilder::new().build();
+            let mut node_config = NodeConfig::testing();
+            node_config.base_directory = dir.path().to_path_buf();
+            node_config.node_mode = NodeMode::Miner;
+            node_config.trusted_peers = vec![PeerAddress {
+                api: peer,
+                gossip: peer,
+                execution: RethPeerInfo::default(),
+            }];
+            node_config.consensus.get_mut().expected_genesis_hash = Some(pin);
+            let (node_config, http_listener, gossip_listener) =
+                IrysNode::bind_listeners(node_config).expect("bind node listeners");
+            let node = IrysNode::new_with_listeners(node_config, http_listener, gossip_listener)
+                .expect("open the joining node");
+
+            let result = futures::FutureExt::catch_unwind(AssertUnwindSafe(
+                node.fetch_genesis_from_trusted_peer(pin),
+            ))
+            .await;
+            server_handle.stop(false).await;
+            let text = panic_text(result.expect_err("a bad genesis header panics"));
+            assert!(
+                text.contains(expected_panic(fault)),
+                "expected {}, got {text}",
+                expected_panic(fault)
+            );
+            assert_eq!(
+                tx_requests.load(Ordering::SeqCst),
+                0,
+                "a rejected header must not request its transactions"
             );
         }
     }

@@ -204,8 +204,8 @@ pub enum PreValidationError {
     },
     #[error("Missing PoA chunk to be pre validated")]
     PoAChunkMissing,
-    /// A PoA with `tx_path` or `data_path` set must name its ledger. The header
-    /// signature cannot tell `ledger_id = None` from `Some(0)`.
+    /// A PoA with `tx_path` or `data_path` set must name its ledger. A version 1
+    /// header signature cannot tell `ledger_id = None` from `Some(0)`.
     #[error("PoA carries a tx_path or data_path but no ledger_id")]
     PoALedgerIdMissing,
     /// A PoA carries `tx_path` and `data_path` both non-empty, or neither.
@@ -213,6 +213,19 @@ pub enum PreValidationError {
     /// other PoA would be unchecked bytes in the signed header.
     #[error("PoA must carry tx_path and data_path both non-empty, or neither")]
     PoAPathsNotCanonical,
+    /// A version 2 capacity PoA has no paths. A ledger id there is not read,
+    /// so it would be free bytes in the block hash. Version 1 still allows it:
+    /// its signature cannot tell `None` from `Some(0)`.
+    #[error("version 2 capacity PoA must not carry ledger_id")]
+    PoACapacityLedgerId,
+    /// A version 2 capacity PoA has no chunk. The entropy check reads
+    /// `chunk_hash` and `solution_hash`. A carried chunk is a second form.
+    #[error("version 2 capacity PoA must not carry a chunk")]
+    PoACapacityChunkPresent,
+    /// A version 2 system ledger entry with no transaction ids adds a hash
+    /// input that validation does not read.
+    #[error("system ledger {ledger_id} has no transaction ids")]
+    SystemLedgerEmpty { ledger_id: u32 },
     #[error(
         "PoA chunk length {got} exceeds packing limit {limit} (configured chunk size {chunk_size})"
     )]
@@ -469,7 +482,6 @@ pub enum PreValidationError {
         expected: u64,
         recomputed: u64,
     },
-
     /// Parent `total_chunks` plus this block's chunk counts does not fit in `u64`.
     /// A saturated header would disagree with the transaction root and with the
     /// block index, so the block is invalid. An exact fit at `u64::MAX` is not
@@ -713,6 +725,9 @@ impl PreValidationError {
             | Self::PoAChunkMissing
             | Self::PoALedgerIdMissing
             | Self::PoAPathsNotCanonical
+            | Self::PoACapacityLedgerId
+            | Self::PoACapacityChunkPresent
+            | Self::SystemLedgerEmpty { .. }
             | Self::PoAChunkTooLong { .. }
             | Self::PoAChunkTooShort { .. }
             | Self::PoAChunkPaddingNotZero { .. }
@@ -805,6 +820,9 @@ impl PreValidationError {
             Self::PoAChunkMissing => "poa_chunk_missing",
             Self::PoALedgerIdMissing => "poa_ledger_id_missing",
             Self::PoAPathsNotCanonical => "poa_paths_not_canonical",
+            Self::PoACapacityLedgerId => "poa_capacity_ledger_id",
+            Self::PoACapacityChunkPresent => "poa_capacity_chunk_present",
+            Self::SystemLedgerEmpty { .. } => "system_ledger_empty",
             Self::PoAChunkTooLong { .. } => "poa_chunk_too_long",
             Self::PoAChunkTooShort { .. } => "poa_chunk_too_short",
             Self::PoAChunkPaddingNotZero { .. } => "poa_chunk_padding_not_zero",
@@ -1675,27 +1693,63 @@ impl ValidationError {
 
 /// Require the canonical form of the header fields.
 ///
-/// The block signature covers the RLP encoding of the header. An absent
-/// `Option` field can share its encoding with a zero value, and a field that
-/// validation does not read would be unchecked bytes. A header therefore has
-/// one canonical form:
+/// The signature of a version 1 header covers its RLP encoding, where an absent
+/// `Option` field can share its encoding with a zero value. In every version, a
+/// field that validation does not read would be unchecked bytes. A header
+/// therefore has one canonical form:
 /// - the PoA fields are canonical (see [`poa_fields_are_canonical`]);
-/// - `vdf_difficulty` is not `Some(0)` when `next_vdf_difficulty` is set;
+/// - version 1: `vdf_difficulty` is not `Some(0)` when `next_vdf_difficulty` is set;
+/// - version 2: a capacity PoA has `ledger_id = None`; both VDF difficulty fields
+///   are `None`; a system ledger entry has at least one transaction id;
 /// - the Publish ledger has `expires = None` (see `validate_term_ledger_expiry`).
 /// - only the Publish ledger may carry ingress proofs or a required proof count.
 ///
 /// Cheap and independent of chain state, so it runs first in `prevalidate_block`,
-/// before any signature work.
+/// before any signature work. Empty `vdf.steps` is rejected later, after the
+/// block signature and before ingress-proof signature recovery.
 pub fn block_header_fields_are_canonical(
     block: &IrysBlockHeader,
 ) -> Result<(), PreValidationError> {
     poa_fields_are_canonical(&block.poa)?;
-    if block.vdf_limiter_info.vdf_difficulty == Some(0)
-        && block.vdf_limiter_info.next_vdf_difficulty.is_some()
-    {
-        return Err(PreValidationError::VDFCheckpointsInvalid(
-            "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
-        ));
+    match block {
+        IrysBlockHeader::V1(block) => {
+            if block.vdf_limiter_info.vdf_difficulty == Some(0)
+                && block.vdf_limiter_info.next_vdf_difficulty.is_some()
+            {
+                return Err(PreValidationError::VDFCheckpointsInvalid(
+                    "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+                ));
+            }
+        }
+        IrysBlockHeader::V2(block) => {
+            // Paths are both absent or both non-empty here. A data PoA reads its
+            // ledger id. A capacity PoA does not, so the id would be free bytes.
+            if block.poa.ledger_id.is_some() && !block.poa.is_data_poa() {
+                return Err(PreValidationError::PoACapacityLedgerId);
+            }
+            // A version 2 capacity PoA carries no chunk. The entropy check uses
+            // `chunk_hash` and `solution_hash`. Version 1 still carries the chunk.
+            if block.poa.chunk.is_some()
+                && block.poa.tx_path.is_none()
+                && block.poa.data_path.is_none()
+            {
+                return Err(PreValidationError::PoACapacityChunkPresent);
+            }
+            if block.vdf_limiter_info.vdf_difficulty.is_some()
+                || block.vdf_limiter_info.next_vdf_difficulty.is_some()
+            {
+                return Err(PreValidationError::VDFCheckpointsInvalid(
+                    "v2 header must leave vdf_difficulty and next_vdf_difficulty unset".to_owned(),
+                ));
+            }
+            for ledger in &block.system_ledgers {
+                if ledger.tx_ids.is_empty() {
+                    return Err(PreValidationError::SystemLedgerEmpty {
+                        ledger_id: ledger.ledger_id,
+                    });
+                }
+            }
+        }
     }
     for dl in &block.data_ledgers {
         if dl.ledger_id != DataLedger::Publish as u32
@@ -1718,8 +1772,8 @@ pub fn block_header_fields_are_canonical(
 
 /// Require the canonical form of the PoA fields.
 ///
-/// - A PoA with `tx_path` or `data_path` has `ledger_id = Some(_)`. The header
-///   signature cannot tell `ledger_id = None` from `Some(0)`: with
+/// - A PoA with `tx_path` or `data_path` has `ledger_id = Some(_)`. The signature
+///   of a version 1 header cannot tell `ledger_id = None` from `Some(0)`: with
 ///   `#[rlp(trailing)]`, both encode as an empty string when a path follows.
 ///   The producer takes `ledger_id` from the partition assignment in the parent
 ///   epoch snapshot, and drops a solution whose partition has no data ledger there.
@@ -1760,7 +1814,8 @@ fn vdf_step_count_is_consistent(
 /// parent frontier + chunks contributed by this block's included txs.
 ///
 /// The producer writes the same checked sum. Overflow is a consensus rejection.
-/// An exact fit at `u64::MAX` is accepted.
+/// An exact fit at `u64::MAX` is accepted. The sum must stay identical to the
+/// producer formula so an honest block passes and a changed frontier is rejected.
 fn expected_ledger_total_chunks(
     parent: &IrysBlockHeader,
     ledger: DataLedger,
@@ -2105,21 +2160,31 @@ pub async fn prevalidate_block(
         "Prevalidating block",
     );
 
-    let poa_chunk: &[u8] = match &block.poa.chunk {
-        Some(chunk) => chunk.as_ref(),
-        None => return Err(PreValidationError::PoAChunkMissing),
+    // A version 2 capacity header has no chunk. The blocking PoA check
+    // rebuilds the entropy once and checks both hashes. This stage does not.
+    let v2_capacity = match block.as_ref() {
+        IrysBlockHeader::V1(_) => false,
+        IrysBlockHeader::V2(block) => block.poa.tx_path.is_none() && block.poa.data_path.is_none(),
     };
-    poa_chunk_within_configured_len(poa_chunk, config.consensus.chunk_size)?;
-
-    let block_poa_hash: H256 = irys_types::hash_sha256(poa_chunk).into();
-    if block.chunk_hash != block_poa_hash {
-        return Err(PreValidationError::PoAChunkHashMismatch {
-            expected: block.chunk_hash,
-            got: block_poa_hash,
-            ledger_id: None,
-            ledger_chunk_offset: None,
-        });
-    }
+    let poa_chunk: Option<&[u8]> = if v2_capacity {
+        None
+    } else {
+        let Some(chunk) = &block.poa.chunk else {
+            return Err(PreValidationError::PoAChunkMissing);
+        };
+        let poa_chunk = chunk.as_ref();
+        poa_chunk_within_configured_len(poa_chunk, config.consensus.chunk_size)?;
+        let block_poa_hash: H256 = irys_types::hash_sha256(poa_chunk).into();
+        if block.chunk_hash != block_poa_hash {
+            return Err(PreValidationError::PoAChunkHashMismatch {
+                expected: block.chunk_hash,
+                got: block_poa_hash,
+                ledger_id: None,
+                ledger_chunk_offset: None,
+            });
+        }
+        Some(poa_chunk)
+    };
 
     // Check prev_output (vdf)
     if irys_vdf::verify::prev_output_is_valid(block, previous_block).is_err() {
@@ -2242,8 +2307,11 @@ pub async fn prevalidate_block(
         "solution_hash_is_valid",
     );
 
-    // Verify the solution_hash cryptographic link to PoA chunk, partition_chunk_offset and VDF seed
-    solution_hash_link_is_valid(block, poa_chunk, &config.consensus.hardforks)?;
+    // A version 2 capacity header has no chunk here. The blocking PoA check
+    // rebuilds the entropy and checks this link when VDF/PoA validation is enabled.
+    if let Some(poa_chunk) = poa_chunk {
+        solution_hash_link_is_valid(block, poa_chunk, &config.consensus.hardforks)?;
+    }
     debug!(
         block.hash = ?block.block_hash,
         block.height = ?block.height,
@@ -2260,8 +2328,17 @@ pub async fn prevalidate_block(
 
     // Authenticate the block before doing per-proof signature work. Signer recovery
     // is costly, so it still follows checks that require real PoA work.
-    if !block.is_signature_valid() {
+    if !block.is_signature_valid(config.consensus.chain_id) {
         return Err(PreValidationError::BlockSignatureInvalid);
+    }
+
+    // Reject an empty step list before ingress-proof signature recovery.
+    // `last_step_checkpoints_is_valid` rejects the same header later. This
+    // check does not change the accepted set.
+    if block.vdf_limiter_info.steps.is_empty() {
+        return Err(PreValidationError::VDFCheckpointsInvalid(
+            "No steps are found in the block".to_owned(),
+        ));
     }
 
     let validated_ingress_signers = recover_validated_ingress_signers(
@@ -3037,7 +3114,7 @@ mod prevalidation_error_classification_tests {
                 &[],
                 /*chunk_size*/ 32,
             )
-            .unwrap();
+            .expect("total fits");
             assert_eq!(expected, 42);
         }
 
@@ -3052,7 +3129,7 @@ mod prevalidation_error_classification_tests {
                 &txs,
                 /*chunk_size*/ 32,
             )
-            .unwrap();
+            .expect("total fits");
             assert_eq!(expected, 10 + 2 + 2);
         }
 
@@ -3068,7 +3145,7 @@ mod prevalidation_error_classification_tests {
                 &txs,
                 /*chunk_size*/ 32,
             )
-            .unwrap();
+            .expect("total fits");
             assert_eq!(expected, 1);
         }
 
@@ -3076,8 +3153,8 @@ mod prevalidation_error_classification_tests {
         fn mismatch_is_detectable() {
             let parent = parent_with_submit_total(5);
             let txs = vec![tx_with_data_size(32)];
-            let recomputed =
-                expected_ledger_total_chunks(&parent, DataLedger::Submit, &txs, 32).unwrap();
+            let recomputed = expected_ledger_total_chunks(&parent, DataLedger::Submit, &txs, 32)
+                .expect("total fits");
             // Honest header would claim 6; inflated claim must not equal recomputed.
             assert_ne!(recomputed, 100);
             assert_eq!(recomputed, 6);
@@ -3811,8 +3888,12 @@ mod c1_side_fork_regression_tests {
             ..Default::default()
         };
         let sealed = Arc::new(
-            SealedBlock::new(header.clone(), body)
-                .expect("synthetic side-fork block must seal successfully"),
+            SealedBlock::new(
+                header.clone(),
+                body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .expect("synthetic side-fork block must seal successfully"),
         );
         let entry = BlockMetadata {
             block: sealed,
@@ -4806,6 +4887,7 @@ mod fork_local_recall_window_tests {
                         block_hash: hdr.block_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .unwrap(),
             );
@@ -4822,7 +4904,13 @@ mod fork_local_recall_window_tests {
         if !db_blocks.is_empty() {
             db.update_eyre(|tx| {
                 for hdr in db_blocks {
-                    tx.put::<IrysBlockHeaders>(hdr.block_hash, hdr.clone().into())?;
+                    tx.put::<IrysBlockHeaders>(
+                        hdr.block_hash,
+                        irys_database::tables::CompactIrysBlockHeader::for_key(
+                            hdr.clone(),
+                            hdr.block_hash,
+                        )?,
+                    )?;
                 }
                 Ok(())
             })
@@ -5715,10 +5803,11 @@ pub fn poa_is_valid(
         // is invalid for every target. Reject it first, or a missing header
         // turns an empty path into a node fault. The same holds for the data path.
         // One 40-byte leaf step, then at most 32 sibling steps. The tx count is a u32.
-        const NOTED_STEP: usize = 40;
-        const MAX_NOTED_STEPS: usize = 33;
-        let steps = tx_path.len() / NOTED_STEP;
-        if !tx_path.len().is_multiple_of(NOTED_STEP) || !(1..=MAX_NOTED_STEPS).contains(&steps) {
+        const NOTED_STEP: usize = 32 + size_of::<u64>();
+        if tx_path.is_empty()
+            || !tx_path.len().is_multiple_of(NOTED_STEP)
+            || tx_path.len() > irys_types::max_tx_path_len()
+        {
             return Err(PreValidationError::MerkleProofInvalid(
                 "tx_path length is not 40 bytes times 1 to 33 noted steps".to_owned(),
             ));
@@ -5811,33 +5900,8 @@ pub fn poa_is_valid(
         )
         .map_err(|error| PreValidationError::MerkleProofInvalid(error.to_string()))?;
     } else {
-        let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        // Historical pre-Echo blocks stay valid with the legacy packing.
-        // After Echo a capacity PoA must name an assigned partition.
-        let packing = match epoch_snapshot
-            .partition_assignments
-            .get_assignment(poa.partition_hash)
-        {
-            Some(assignment) => assignment.packing,
-            None if !config.hardforks.is_echo_active_at_height(block_height) => {
-                PartitionPacking::legacy(config)
-            }
-            None => {
-                return Err(PreValidationError::PartitionAssignmentMissing {
-                    partition_hash: poa.partition_hash,
-                });
-            }
-        };
-        tracing::Span::current().record("packing", tracing::field::debug(&packing));
-        compute_entropy(
-            packing,
-            *miner_address,
-            poa.partition_chunk_offset as u64,
-            poa.partition_hash,
-            config.chunk_size as usize,
-            &mut entropy_chunk,
-            config.chain_id,
-        );
+        let entropy_chunk =
+            capacity_entropy_bytes(poa, epoch_snapshot, config, miner_address, block_height)?;
         if entropy_chunk != poa_chunk {
             return Err(PreValidationError::PoACapacityChunkMismatch {
                 entropy_first: entropy_chunk.first().copied(),
@@ -5846,6 +5910,109 @@ pub fn poa_is_valid(
         }
     }
     Ok(())
+}
+
+/// Header hashes a version 2 capacity check compares with one entropy chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct V2CapacityLink {
+    pub chunk_hash: H256,
+    pub solution_hash: H256,
+    pub vdf_output: H256,
+    pub delta: irys_types::hardfork_config::Activation<irys_types::hardfork_config::Delta>,
+}
+
+/// Check `chunk_hash` and `solution_hash` against one entropy chunk.
+pub fn v2_capacity_entropy_link_is_valid(
+    entropy: &[u8],
+    partition_chunk_offset: u32,
+    link: &V2CapacityLink,
+) -> Result<(), PreValidationError> {
+    let got: H256 = irys_types::hash_sha256(entropy).into();
+    if got != link.chunk_hash {
+        return Err(PreValidationError::PoAChunkHashMismatch {
+            expected: link.chunk_hash,
+            got,
+            ledger_id: None,
+            ledger_chunk_offset: None,
+        });
+    }
+    let expected = irys_types::compute_solution_hash(
+        entropy,
+        partition_chunk_offset,
+        &link.vdf_output,
+        link.delta,
+    );
+    if link.solution_hash == expected {
+        Ok(())
+    } else {
+        Err(PreValidationError::SolutionHashLinkInvalid {
+            expected,
+            got: link.solution_hash,
+        })
+    }
+}
+
+/// Entropy for a capacity PoA. One caller computes it once per check.
+fn capacity_entropy_bytes(
+    poa: &PoaData,
+    epoch_snapshot: &EpochSnapshot,
+    config: &ConsensusConfig,
+    miner_address: &IrysAddress,
+    block_height: u64,
+) -> Result<Vec<u8>, PreValidationError> {
+    let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
+    // Historical pre-Echo blocks stay valid with the legacy packing.
+    // After Echo a capacity PoA must name an assigned partition.
+    let packing = match epoch_snapshot
+        .partition_assignments
+        .get_assignment(poa.partition_hash)
+    {
+        Some(assignment) => assignment.packing,
+        None if !config.hardforks.is_echo_active_at_height(block_height) => {
+            PartitionPacking::legacy(config)
+        }
+        None => {
+            return Err(PreValidationError::PartitionAssignmentMissing {
+                partition_hash: poa.partition_hash,
+            });
+        }
+    };
+    tracing::Span::current().record("packing", tracing::field::debug(&packing));
+    compute_entropy(
+        packing,
+        *miner_address,
+        poa.partition_chunk_offset as u64,
+        poa.partition_hash,
+        config.chunk_size as usize,
+        &mut entropy_chunk,
+        config.chain_id,
+    );
+    Ok(entropy_chunk)
+}
+
+/// Version 2 capacity PoA. The header has no chunk. This computes entropy once
+/// and checks `chunk_hash` and `solution_hash` against those bytes.
+pub fn v2_capacity_poa_is_valid(
+    poa: &PoaData,
+    epoch_snapshot: &EpochSnapshot,
+    config: &ConsensusConfig,
+    miner_address: &IrysAddress,
+    block_height: u64,
+    link: &V2CapacityLink,
+) -> Result<(), PreValidationError> {
+    if poa.chunk.is_some() {
+        return Err(PreValidationError::PoACapacityChunkPresent);
+    }
+    let geometry = epoch_snapshot.geometry();
+    if u64::from(poa.partition_chunk_offset) >= geometry.partition_chunks {
+        return Err(PreValidationError::PoAChunkOffsetOutOfBlockBounds);
+    }
+    if config.hardforks.is_echo_active_at_height(block_height) {
+        poa_partition_is_owned_by_miner(poa.partition_hash, *miner_address, epoch_snapshot)?;
+        poa_ledger_matches_assignment(poa, epoch_snapshot)?;
+    }
+    let entropy = capacity_entropy_bytes(poa, epoch_snapshot, config, miner_address, block_height)?;
+    v2_capacity_entropy_link_is_valid(&entropy, poa.partition_chunk_offset, link)
 }
 
 /// Validates that the shadow transactions in the EVM block match the expected shadow transactions
@@ -10096,6 +10263,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prevalidation_accepts_a_version_2_capacity_header_with_no_chunk() {
+        let (block, snapshot, tx) = foreign_chain_ingress_proof_block(false);
+        let inner = match block {
+            IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
+        };
+        let mut block = IrysBlockHeader::V2(inner);
+        block.poa.tx_path = None;
+        block.poa.data_path = None;
+        block.poa.ledger_id = None;
+        block.poa.chunk = None;
+        let transactions = BlockTransactions {
+            data_txs: std::collections::HashMap::from([(DataLedger::Publish, vec![tx])]),
+            ..Default::default()
+        };
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let config = snapshot.config.clone();
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+        let sealed_block =
+            SealedBlock::new_unchecked(Arc::new(block.clone()), transactions.clone());
+        let result = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot.clone()),
+            config.clone(),
+            Arc::clone(&pool),
+            Arc::clone(&reward_curve),
+            &parent_ema_snapshot,
+        )
+        .await;
+        let error = result.expect_err("later checks still run");
+        assert!(
+            !matches!(
+                error,
+                PreValidationError::PoAChunkMissing | PreValidationError::PoACapacityChunkPresent
+            ),
+            "a chunk-less version 2 capacity header is not a missing chunk: {error:?}"
+        );
+
+        block.poa.chunk = Some(irys_types::Base64(vec![1]));
+        let sealed_block = SealedBlock::new_unchecked(Arc::new(block), transactions);
+        let result = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await;
+        let error = result.expect_err("a carried capacity chunk is refused");
+        assert!(
+            matches!(error, PreValidationError::PoACapacityChunkPresent),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn prevalidation_checks_block_signature_before_ingress_proof_signers() {
         let mut node_config = NodeConfig::testing();
         let consensus = node_config.consensus.get_mut();
@@ -10142,7 +10371,7 @@ mod tests {
         block.data_ledgers[DataLedger::Publish].proofs =
             Some(irys_types::IngressProofsList::from_full_proofs(&[proofs]));
         block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
-        assert!(!block.is_signature_valid());
+        assert!(!block.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id));
 
         let sealed_block = SealedBlock::new_unchecked(
             Arc::new(block),
@@ -10171,6 +10400,90 @@ mod tests {
 
         assert_eq!(error, PreValidationError::BlockSignatureInvalid);
         assert!(!error.is_node_fault());
+    }
+
+    /// The same header, once signed, still has no VDF steps. That reject must
+    /// win before ingress-proof signature recovery. The proofs in this header
+    /// would fail recovery if it ran.
+    #[tokio::test]
+    async fn prevalidation_rejects_empty_vdf_steps_before_ingress_proof_signers() {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.hardforks.aurora = None;
+        consensus.hardforks.borealis = None;
+        consensus.hardforks.cascade = None;
+        consensus.hardforks.delta = None;
+        consensus.hardforks.echo = None;
+        let config = Config::new_with_random_peer_id(node_config);
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx_id = H256::repeat_byte(81);
+        let root = DataRoot(H256::repeat_byte(82));
+        let tx = publish_tx_header(tx_id, root, config.consensus.chunk_size);
+        let proofs = (0..64)
+            .map(|_| signed_range_proof(&signer, tx_id, root, config.consensus.chunk_size, 0, 1))
+            .collect();
+
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = previous_block.height + 1;
+        block.timestamp = UnixTimestampMs::from_millis(previous_block.timestamp.as_millis() + 1);
+        block.previous_cumulative_diff = previous_block.cumulative_diff;
+        let consensus_context = snapshot.consensus_context();
+        block.diff = consensus_context
+            .child_difficulty(block.height, block.timestamp, &previous_block)
+            .0;
+        block.last_diff_timestamp = consensus_context.child_last_diff_timestamp(
+            block.height,
+            block.timestamp,
+            &previous_block,
+        );
+        block.cumulative_diff = consensus_context.child_cumulative_diff(
+            block.height,
+            block.timestamp,
+            &previous_block,
+            block.diff,
+        );
+        block.previous_solution_hash = previous_block.solution_hash;
+        block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx_id]);
+        block.data_ledgers[DataLedger::Publish].proofs =
+            Some(irys_types::IngressProofsList::from_full_proofs(&[proofs]));
+        block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
+        block.test_sign();
+        assert!(block.vdf_limiter_info.steps.is_empty());
+
+        let sealed_block = SealedBlock::new_unchecked(
+            Arc::new(block),
+            BlockTransactions {
+                data_txs: HashMap::from([(DataLedger::Publish, vec![tx])]),
+                ..Default::default()
+            },
+        );
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+
+        let error = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .expect_err("empty VDF steps must be rejected before proof recovery");
+
+        assert_eq!(
+            error,
+            PreValidationError::VDFCheckpointsInvalid("No steps are found in the block".to_owned())
+        );
     }
 
     fn submit_offset_test_header(
@@ -11168,7 +11481,7 @@ mod tests {
             ));
         block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
         block.test_sign();
-        assert!(block.is_signature_valid());
+        assert!(block.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id));
 
         let sealed_block = SealedBlock::new_unchecked(
             Arc::new(block),
@@ -11799,7 +12112,13 @@ mod tests {
 
         db.update(|tx| -> eyre::Result<()> {
             for h in [&genesis, &b1, &b2, &b3, &b4, &c] {
-                tx.put::<IrysBlockHeaders>(h.block_hash, h.clone().into())?;
+                tx.put::<IrysBlockHeaders>(
+                    h.block_hash,
+                    irys_database::tables::CompactIrysBlockHeader::for_key(
+                        h.clone(),
+                        h.block_hash,
+                    )?,
+                )?;
             }
             Ok(())
         })??;
@@ -15349,12 +15668,10 @@ mod ingress_proof_local_bytes_tests {
 #[cfg(test)]
 mod canonical_header_field_tests {
     use super::*;
-    use irys_types::{Base64, IngressProofsList, Signable as _};
+    use irys_types::{Base64, IngressProofsList, IrysBlockHeaderV1, SystemTransactionLedger};
 
-    fn signing_bytes(header: &IrysBlockHeader) -> Vec<u8> {
-        let mut buf = Vec::new();
-        header.encode_for_signing(&mut buf);
-        buf
+    fn signing_digest(header: &IrysBlockHeader) -> [u8; 32] {
+        header.signing_digest(irys_types::ConsensusConfig::testing().chain_id)
     }
 
     fn data_poa_header() -> IrysBlockHeader {
@@ -15435,12 +15752,12 @@ mod canonical_header_field_tests {
     }
 
     #[test]
-    fn data_poa_without_ledger_id_is_rejected_and_shares_signing_bytes() {
+    fn data_poa_without_ledger_id_is_rejected_and_shares_the_signing_digest() {
         let honest = data_poa_header();
         let mut twin = honest.clone();
         twin.poa.ledger_id = None;
 
-        assert_eq!(signing_bytes(&honest), signing_bytes(&twin));
+        assert_eq!(signing_digest(&honest), signing_digest(&twin));
         assert!(!twin.poa.is_data_poa());
         assert_eq!(
             block_header_fields_are_canonical(&twin),
@@ -15468,15 +15785,15 @@ mod canonical_header_field_tests {
         let mut empty_tx_path = honest.clone();
         empty_tx_path.poa.tx_path = Some(Base64(vec![]));
         assert_ne!(
-            signing_bytes(&absent_tx_path),
-            signing_bytes(&empty_tx_path)
+            signing_digest(&absent_tx_path),
+            signing_digest(&empty_tx_path)
         );
 
         let mut absent_chunk = honest.clone();
         absent_chunk.poa.chunk = None;
         let mut empty_chunk = honest;
         empty_chunk.poa.chunk = Some(Base64(vec![]));
-        assert_ne!(signing_bytes(&absent_chunk), signing_bytes(&empty_chunk));
+        assert_ne!(signing_digest(&absent_chunk), signing_digest(&empty_chunk));
     }
 
     /// Data PoA from `data_poa_header` with the given paths.
@@ -15558,7 +15875,7 @@ mod canonical_header_field_tests {
     }
 
     #[test]
-    fn publish_ledger_with_expires_is_rejected_and_shares_signing_bytes() {
+    fn publish_ledger_with_expires_is_rejected_and_shares_the_signing_digest() {
         let mut honest = IrysBlockHeader::new_mock_header();
         honest.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![]));
         assert_eq!(honest.data_ledgers[DataLedger::Publish].expires, None);
@@ -15566,7 +15883,7 @@ mod canonical_header_field_tests {
         twin.data_ledgers[DataLedger::Publish].expires = Some(0);
 
         assert!(block_header_fields_are_canonical(&honest).is_ok());
-        assert_eq!(signing_bytes(&honest), signing_bytes(&twin));
+        assert_eq!(signing_digest(&honest), signing_digest(&twin));
         assert_eq!(
             block_header_fields_are_canonical(&twin),
             Err(PreValidationError::TermLedgerExpiryMismatch {
@@ -15578,14 +15895,14 @@ mod canonical_header_field_tests {
     }
 
     #[test]
-    fn zero_vdf_difficulty_with_next_difficulty_is_rejected_and_shares_signing_bytes() {
+    fn zero_vdf_difficulty_with_next_difficulty_is_rejected_and_shares_the_signing_digest() {
         let mut honest = IrysBlockHeader::new_mock_header();
         honest.vdf_limiter_info.vdf_difficulty = None;
         honest.vdf_limiter_info.next_vdf_difficulty = Some(7);
         let mut twin = honest.clone();
         twin.vdf_limiter_info.vdf_difficulty = Some(0);
 
-        assert_eq!(signing_bytes(&honest), signing_bytes(&twin));
+        assert_eq!(signing_digest(&honest), signing_digest(&twin));
         assert!(block_header_fields_are_canonical(&honest).is_ok());
         assert_eq!(
             block_header_fields_are_canonical(&twin),
@@ -15593,6 +15910,193 @@ mod canonical_header_field_tests {
                 "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
             ))
         );
+    }
+
+    fn v2_header() -> IrysBlockHeader {
+        let mut header = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        // The mock body is a capacity PoA that still carries the version 1 chunk.
+        header.poa.chunk = None;
+        header
+    }
+
+    #[test]
+    fn v2_capacity_poa_with_a_chunk_is_rejected_and_v1_keeps_it() {
+        let mut v2 = v2_header();
+        assert!(block_header_fields_are_canonical(&v2).is_ok());
+        v2.poa.chunk = Some(Base64(vec![0xA5]));
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::PoACapacityChunkPresent)
+        );
+        assert_eq!(
+            PreValidationError::PoACapacityChunkPresent.metric_reason(),
+            "poa_capacity_chunk_present"
+        );
+
+        let v1 = IrysBlockHeader::new_mock_header();
+        assert!(v1.poa.chunk.is_some());
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[test]
+    fn v2_capacity_checks_both_hashes_from_one_entropy_chunk() {
+        let mut consensus = ConsensusConfig::testing();
+        consensus.chunk_size = 32;
+        consensus.entropy_packing_iterations = 1_000;
+        consensus.hardforks.echo = None;
+        let snapshot = EpochSnapshot::default();
+        let miner = IrysAddress::repeat_byte(7);
+        let partition_hash = H256::repeat_byte(9);
+        let packing = PartitionPacking::legacy(&consensus);
+        let mut entropy = Vec::new();
+        compute_entropy(
+            packing,
+            miner,
+            0,
+            partition_hash,
+            consensus.chunk_size as usize,
+            &mut entropy,
+            consensus.chain_id,
+        );
+        let chunk_hash = H256::from(irys_types::hash_sha256(&entropy));
+        let solution_hash =
+            irys_types::compute_solution_hash(&entropy, 0, &H256::zero(), Activation::Inactive);
+        let poa = PoaData {
+            partition_chunk_offset: 0,
+            partition_hash,
+            chunk: None,
+            ledger_id: None,
+            tx_path: None,
+            data_path: None,
+        };
+        let link = V2CapacityLink {
+            chunk_hash,
+            solution_hash,
+            vdf_output: H256::zero(),
+            delta: Activation::Inactive,
+        };
+
+        let ok = v2_capacity_poa_is_valid(&poa, &snapshot, &consensus, &miner, 1, &link);
+        assert!(matches!(ok, Ok(())), "{ok:?}");
+
+        let mut bad_chunk = link;
+        bad_chunk.chunk_hash = H256::repeat_byte(1);
+        let chunk_error =
+            v2_capacity_poa_is_valid(&poa, &snapshot, &consensus, &miner, 1, &bad_chunk);
+        assert!(
+            matches!(
+                chunk_error,
+                Err(PreValidationError::PoAChunkHashMismatch { .. })
+            ),
+            "{chunk_error:?}"
+        );
+
+        let mut bad_solution = link;
+        bad_solution.solution_hash = H256::repeat_byte(2);
+        let solution_error =
+            v2_capacity_poa_is_valid(&poa, &snapshot, &consensus, &miner, 1, &bad_solution);
+        assert!(
+            matches!(
+                solution_error,
+                Err(PreValidationError::SolutionHashLinkInvalid { .. })
+            ),
+            "{solution_error:?}"
+        );
+
+        let carried = PoaData {
+            chunk: Some(Base64(entropy)),
+            ..poa.clone()
+        };
+        let carried_error =
+            v2_capacity_poa_is_valid(&carried, &snapshot, &consensus, &miner, 1, &link);
+        assert!(
+            matches!(
+                carried_error,
+                Err(PreValidationError::PoACapacityChunkPresent)
+            ),
+            "{carried_error:?}"
+        );
+
+        consensus.hardforks.echo = ConsensusConfig::testing().hardforks.echo;
+        let unowned_error = v2_capacity_poa_is_valid(
+            &poa,
+            &snapshot,
+            &consensus,
+            &IrysAddress::repeat_byte(0xEE),
+            1,
+            &link,
+        );
+        assert!(
+            matches!(
+                unowned_error,
+                Err(PreValidationError::PoAPartitionNotOwned { .. })
+            ),
+            "{unowned_error:?}"
+        );
+    }
+
+    #[test]
+    fn v2_capacity_poa_with_a_ledger_id_is_rejected_and_v1_keeps_it() {
+        let mut v2 = v2_header();
+        v2.poa.ledger_id = Some(DataLedger::Submit.into());
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::PoACapacityLedgerId)
+        );
+        v2.poa.ledger_id = None;
+        assert!(block_header_fields_are_canonical(&v2).is_ok());
+        v2.poa.ledger_id = Some(0);
+        v2.poa.tx_path = Some(Base64(vec![1]));
+        v2.poa.data_path = Some(Base64(vec![2]));
+        assert!(
+            block_header_fields_are_canonical(&v2).is_ok(),
+            "Some(0) stays a valid Publish ledger id on a data PoA"
+        );
+
+        let mut v1 = IrysBlockHeader::new_mock_header();
+        v1.poa.ledger_id = Some(DataLedger::Submit.into());
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[test]
+    fn v2_rejects_either_vdf_difficulty_and_v1_keeps_its_rule() {
+        let mut v2 = v2_header();
+        v2.vdf_limiter_info.next_vdf_difficulty = Some(7);
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::VDFCheckpointsInvalid(
+                "v2 header must leave vdf_difficulty and next_vdf_difficulty unset".to_owned(),
+            ))
+        );
+        v2.vdf_limiter_info.next_vdf_difficulty = None;
+        v2.vdf_limiter_info.vdf_difficulty = Some(0);
+        assert!(block_header_fields_are_canonical(&v2).is_err());
+
+        let mut v1 = IrysBlockHeader::new_mock_header();
+        v1.vdf_limiter_info.next_vdf_difficulty = Some(7);
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[test]
+    fn v2_rejects_a_system_ledger_with_no_tx_ids() {
+        let mut v2 = v2_header();
+        v2.system_ledgers.push(SystemTransactionLedger {
+            ledger_id: SystemLedger::Commitment.into(),
+            tx_ids: H256List::new(),
+        });
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::SystemLedgerEmpty {
+                ledger_id: SystemLedger::Commitment.into(),
+            })
+        );
+
+        let mut v1 = IrysBlockHeader::new_mock_header();
+        v1.system_ledgers.push(SystemTransactionLedger {
+            ledger_id: SystemLedger::Commitment.into(),
+            tx_ids: H256List::new(),
+        });
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
     }
 }
 

@@ -98,14 +98,23 @@ pub enum DatabaseVersion {
     /// The header bytes change in JSON, the signing preimage, and Compact.
     /// This binary does not rewrite a V6 header. A V6 database with any data
     /// transaction is rejected. A V6 database with no data transaction is
-    /// stamped V7. That step also clears the cache data tables, the ingress
-    /// tables, and the ingress-proof sweep cursor.
+    /// stamped V7. V7 rows keep the previous storage layout. A cache below V7
+    /// is cleared, including the ingress tables and the ingress-proof sweep
+    /// cursor, when the cache stamp moves to V8.
     V7 = 7,
+
+    /// Storage tags for block headers, data transactions, commitments, and
+    /// cache roots.
+    ///
+    /// Old rows stay as they were written. A new row carries a storage tag.
+    /// This binary reads both layouts. The V7 to V8 step changes only the
+    /// schema stamp.
+    V8 = 8,
 }
 
 impl DatabaseVersion {
     /// The current schema version that this binary expects.
-    pub const CURRENT: Self = Self::V7;
+    pub const CURRENT: Self = Self::V8;
 
     /// Returns `Some(version)` if the raw value corresponds to a known variant,
     /// or `None` if the value was written by a newer binary.
@@ -119,6 +128,7 @@ impl DatabaseVersion {
             5 => Some(Self::V5),
             6 => Some(Self::V6),
             7 => Some(Self::V7),
+            8 => Some(Self::V8),
             _ => None,
         }
     }

@@ -9,8 +9,6 @@ use bytes::Buf as _;
 use derive_more::Deref;
 use eyre::Error;
 use eyre::eyre;
-#[cfg(feature = "arbitrary")]
-use rand::RngCore as _;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
 use reth_db::table::{Compress, Decompress};
@@ -199,12 +197,13 @@ mod u256_le_be_to_from_tests {
 // Manually implement Arbitrary for U256
 #[cfg(feature = "arbitrary")]
 impl<'a> arbitrary::Arbitrary<'a> for U256 {
-    fn arbitrary(_u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let mut rng = rand::thread_rng();
-        let mut bytes = [0_u8; 32]; // 32 bytes for 256 bits
-        rng.fill_bytes(&mut bytes);
-
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let bytes: [u8; 32] = u.arbitrary()?;
         Ok(Self::from_big_endian(&bytes))
+    }
+
+    fn size_hint(_depth: usize) -> (usize, Option<usize>) {
+        (32, Some(32))
     }
 }
 
@@ -283,8 +282,12 @@ impl H256 {
 // Manually implement Arbitrary for H256
 #[cfg(feature = "arbitrary")]
 impl<'a> arbitrary::Arbitrary<'a> for H256 {
-    fn arbitrary(_u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(Self::random())
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self(u.arbitrary()?))
+    }
+
+    fn size_hint(_depth: usize) -> (usize, Option<usize>) {
+        (32, Some(32))
     }
 }
 

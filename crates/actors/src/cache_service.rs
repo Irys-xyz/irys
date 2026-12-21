@@ -3229,9 +3229,21 @@ mod tests {
         }
         included.test_sign();
         db.update(|wtx| {
-            wtx.put::<IrysBlockHeaders>(genesis.block_hash, genesis.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                genesis.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    genesis.clone(),
+                    genesis.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(0, genesis.block_hash)?;
-            wtx.put::<IrysBlockHeaders>(included.block_hash, included.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                included.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    included.clone(),
+                    included.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(1, included.block_hash)?;
             eyre::Ok(())
         })??;
@@ -4076,9 +4088,21 @@ mod tests {
         included.test_sign();
 
         db.update(|wtx| {
-            wtx.put::<IrysBlockHeaders>(genesis.block_hash, genesis.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                genesis.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    genesis.clone(),
+                    genesis.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(0, genesis.block_hash)?;
-            wtx.put::<IrysBlockHeaders>(included.block_hash, included.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                included.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    included.clone(),
+                    included.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(1, included.block_hash)?;
             eyre::Ok(())
         })??;
@@ -5133,9 +5157,21 @@ mod tests {
         submit.tx_ids = H256List(vec![tx_header.id]);
         included.test_sign();
         db.update(|wtx| {
-            wtx.put::<IrysBlockHeaders>(genesis.block_hash, genesis.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                genesis.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    genesis.clone(),
+                    genesis.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(0, genesis.block_hash)?;
-            wtx.put::<IrysBlockHeaders>(included.block_hash, included.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                included.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    included.clone(),
+                    included.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(1, included.block_hash)?;
             eyre::Ok(())
         })??;
@@ -5346,9 +5382,21 @@ mod tests {
         submit.tx_ids = H256List(tx_ids);
         included.test_sign();
         db.update(|wtx| {
-            wtx.put::<IrysBlockHeaders>(genesis.block_hash, genesis.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                genesis.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    genesis.clone(),
+                    genesis.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(0, genesis.block_hash)?;
-            wtx.put::<IrysBlockHeaders>(included.block_hash, included.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                included.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    included.clone(),
+                    included.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(1, included.block_hash)?;
             eyre::Ok(())
         })??;
@@ -5758,9 +5806,21 @@ mod tests {
         submit.tx_ids = H256List(vec![tx_header.id]);
         included.test_sign();
         db.update(|wtx| {
-            wtx.put::<IrysBlockHeaders>(genesis.block_hash, genesis.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                genesis.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    genesis.clone(),
+                    genesis.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(0, genesis.block_hash)?;
-            wtx.put::<IrysBlockHeaders>(included.block_hash, included.clone().into())?;
+            wtx.put::<IrysBlockHeaders>(
+                included.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    included.clone(),
+                    included.block_hash,
+                )?,
+            )?;
             wtx.put::<MigratedBlockHashes>(1, included.block_hash)?;
             eyre::Ok(())
         })??;

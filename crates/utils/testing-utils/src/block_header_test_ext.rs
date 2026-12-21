@@ -23,7 +23,7 @@ impl IrysBlockHeaderTestExt for IrysBlockHeader {
     }
 
     fn ensure_test_signed(&mut self) {
-        if !self.is_signature_valid() {
+        if !self.is_signature_valid(ConsensusConfig::testing().chain_id) {
             self.test_sign();
         }
     }

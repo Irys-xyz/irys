@@ -126,7 +126,7 @@ tagged_hash(name, msg) = SHA-256(SHA-256(name) ‖ SHA-256(name) ‖ msg)
 
 Each `SHA-256(name)` hashes only the ASCII bytes of `name`, with no terminator, length, or other prefix. `name` is lowercase ASCII with `/`-separated segments that each match `[a-z0-9-]+`. Segment 1 is `irys`. Segment 2 is the owner prefix: `l1` for the node or `bundle` for the Bundle V2 codec. The product follows the owner. The next segment is `v` plus decimal digits. One optional part name can follow the version. Thus, the form is `irys/<owner>/<product>/v<N>[/<part>]`. The node owns `irys/l1/`. The Bundle V2 codec owns `irys/bundle/`. A name is never reused. A tag's version changes only when the bytes hashed under it change. Unchanged products keep their versions. The 2026-12-20 decision reuses the `tx_root` v2 leaf, node, and count names. The plain layouts of those names never appeared in a block, and an empty ledger root is 32 zero bytes either way.
 
-This table is the L1 name registry. `msg` excludes the 64-byte tagged-hash prefix.
+This table is the L1 data-tree name registry. The block header tags are in `docs/20-datachain/05-header-commitment.md`. `msg` excludes the 64-byte tagged-hash prefix.
 
 | Name | `msg` layout and length | Use |
 | --- | --- | --- |
@@ -173,7 +173,7 @@ Every message has fixed-width fields followed by at most one variable-length fie
 
 A segment hashes at its exact length. No padding is hashed. A segment leaf does not include its index; the fixed shape gives the position (§9). A chunk leaf includes its index, so a chunk root shown at another index fails (§6, §9).
 
-Tagged hashes are not domain-separated from untagged hashes over raw data, such as packed-chunk hashes, v1 Merkle hashes, VDF steps, block ids, and transaction ids. Never compare a tagged hash with an untagged raw-data hash. Every verifier rebuilds a leaf value from its complete named message. It never accepts an untyped 32-byte value as a leaf.
+Tagged hashes are not domain-separated from untagged hashes over raw data, such as packed-chunk hashes, v1 Merkle hashes, VDF steps, block ids, and transaction ids. The untagged block ids in that list are version 1 headers. Never compare a tagged hash with an untagged raw-data hash. Every verifier rebuilds a leaf value from its complete named message. It never accepts an untyped 32-byte value as a leaf.
 
 Implementation note: an implementation can hash `name` once, initialize a SHA-256 state with the repeated 64-byte tag hash, and clone that state for each message. This midstate cache is an optimization, not a protocol rule.
 

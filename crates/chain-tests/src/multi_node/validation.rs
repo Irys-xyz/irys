@@ -31,7 +31,10 @@ fn insert_block_header_for_gossip_test(
     // Since this block would be rejected by the validation of the producer itself, we need to
     // manually insert it into the db for gossiping block bodies
     node.node_ctx.db.update_eyre(move |tx| {
-        tx.put::<IrysBlockHeaders>(block_hash, header.into())?;
+        tx.put::<IrysBlockHeaders>(
+            block_hash,
+            irys_database::tables::CompactIrysBlockHeader::for_key(header, block_hash)?,
+        )?;
         Ok(())
     })
 }

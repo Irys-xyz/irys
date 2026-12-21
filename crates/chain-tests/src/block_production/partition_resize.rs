@@ -1,5 +1,5 @@
 //! Scaled partition-resize transition on actual node services. No data transaction spans slots.
-use crate::utils::IrysNodeTest;
+use crate::utils::{IrysNodeTest, TimeMode};
 use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::StatusCode;
@@ -243,7 +243,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     let stored_pre_fission = restarted.get_block_by_height_from_index(3, true)?;
     assert_eq!(stored_pre_fission.version(), 1);
     assert!(stored_pre_fission.poa.chunk.is_some());
-    assert!(stored_pre_fission.is_signature_valid());
+    assert!(stored_pre_fission.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id));
     // A historical entropy proof above the new bound remains reproducible
     // after its original disk suffix is gone. The same offset is invalid for children.
     let mut historical_poa = previous.poa.clone();
@@ -462,19 +462,17 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
     assert_eq!(mined.miner_address, peer_address);
     assert_eq!(mined.poa.partition_hash, peer_hash);
     assert!(u64::from(mined.poa.partition_chunk_offset) < partition_chunks);
-    // `PartitionAssignment.packing` stores the iteration count. A capacity
-    // PoA chunk is the entropy, so the bytes show which count produced them.
+    // A version 2 capacity header carries no chunk. `chunk_hash` and
+    // `solution_hash` still bind the entropy at the Fission iteration count.
+    assert_eq!(mined.version(), 2);
     assert!(
         !mined.poa.is_data_poa(),
-        "peer block is a data PoA, so poa.chunk is not entropy"
+        "peer block is a data PoA, so the hashes are not capacity entropy"
     );
-    let poa_chunk = mined
-        .poa
-        .chunk
-        .as_ref()
-        .expect("capacity PoA includes the chunk")
-        .0
-        .clone();
+    assert!(
+        mined.poa.chunk.is_none(),
+        "version 2 capacity PoA carries a chunk"
+    );
     let offset = u64::from(mined.poa.partition_chunk_offset);
     let mut fission_entropy = Vec::new();
     irys_packing::compute_entropy(
@@ -489,8 +487,25 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
         chain_id,
     );
     assert_eq!(
-        poa_chunk, fission_entropy,
-        "PoA chunk is not entropy at the Fission iteration count"
+        mined.chunk_hash,
+        H256(irys_types::hash_sha256(&fission_entropy)),
+        "chunk_hash is not entropy at the Fission iteration count"
+    );
+    let delta = genesis
+        .node_ctx
+        .config
+        .consensus
+        .hardforks
+        .delta_for_block(mined.timestamp_secs());
+    assert_eq!(
+        mined.solution_hash,
+        irys_types::compute_solution_hash(
+            &fission_entropy,
+            mined.poa.partition_chunk_offset,
+            &mined.vdf_limiter_info.output,
+            delta,
+        ),
+        "solution_hash is not the Fission entropy link"
     );
     let mut legacy_entropy = Vec::new();
     irys_packing::compute_entropy(
@@ -505,8 +520,9 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
         chain_id,
     );
     assert_ne!(
-        poa_chunk, legacy_entropy,
-        "PoA chunk matches entropy at the legacy iteration count"
+        mined.chunk_hash,
+        H256(irys_types::hash_sha256(&legacy_entropy)),
+        "chunk_hash matches entropy at the legacy iteration count"
     );
 
     let canonical_hash = genesis.wait_until_height(mined.height, 30).await?;
@@ -1188,6 +1204,92 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines(
         genesis_epoch.epoch_block.block_hash
     );
     assert_same_partition_state(&genesis_epoch, &peer_epoch);
+    peer.stop().await;
+    genesis.stop().await;
+    Ok(())
+}
+
+/// An epoch block mined before `activation_timestamp` does not activate.
+/// Its child stays version 1. A sibling mined at or after that timestamp
+/// activates, and that sibling's child is version 2. Both epoch blocks are
+/// version 1.
+///
+/// Each sibling is canonical on its own node. Production builds only on the
+/// canonical tip, and the later sibling cannot outweigh the earlier branch.
+#[test_log::test(tokio::test)]
+async fn epoch_sibling_before_activation_keeps_version_1_children() -> eyre::Result<()> {
+    let mut config = NodeConfig::testing_with_epochs(2);
+    let signer = config.new_random_signer();
+    config.fund_genesis_accounts(vec![&signer]);
+    let activation = {
+        let consensus = config.consensus.get_mut();
+        consensus.entropy_packing_iterations = 1;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_secs();
+        consensus.genesis.timestamp_millis = u128::from(now.saturating_sub(60)) * 1000;
+        let activation = UnixTimestamp::from_secs(now.saturating_add(24 * 60 * 60));
+        let fission = consensus
+            .hardforks
+            .fission
+            .as_mut()
+            .expect("testing schedules fission");
+        fission.activation_timestamp = activation;
+        fission.entropy_packing_iterations = 1;
+        activation
+    };
+    let genesis = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("SIBLING", 60)
+        .await;
+    // The assignment epoch is before activation. Share one more block, then
+    // split so the next block on each node is an epoch sibling.
+    let peer = genesis.testing_peer_with_assignments(&signer).await?;
+    let shared = genesis.mine_block().await?;
+    peer.wait_until_height(shared.height, 60).await?;
+    assert_eq!(shared.height % 2, 1, "the next block is an epoch");
+    genesis.gossip_disable();
+    peer.gossip_disable();
+
+    let early = genesis.mine_block().await?;
+    assert_eq!(early.height, shared.height + 1);
+    assert_eq!(early.previous_block_hash, shared.block_hash);
+    assert_eq!(early.version(), 1);
+    assert!(early.timestamp_secs() < activation);
+    assert!(
+        genesis
+            .node_ctx
+            .block_tree_guard
+            .read()
+            .get_epoch_snapshot(&early.block_hash)
+            .expect("early epoch snapshot")
+            .partition_resize
+            .is_none()
+    );
+    let early_child = genesis.mine_block().await?;
+    assert_eq!(early_child.previous_block_hash, early.block_hash);
+    assert_eq!(early_child.version(), 1);
+
+    genesis.advance_time(Duration::from_secs(24 * 60 * 60 + 120));
+    let late = peer.mine_block().await?;
+    assert_eq!(late.height, shared.height + 1);
+    assert_eq!(late.previous_block_hash, shared.block_hash);
+    assert_eq!(late.version(), 1);
+    assert!(late.timestamp_secs() >= activation);
+    assert!(
+        peer.node_ctx
+            .block_tree_guard
+            .read()
+            .get_epoch_snapshot(&late.block_hash)
+            .expect("late epoch snapshot")
+            .partition_resize
+            .is_some()
+    );
+    let late_child = peer.mine_block().await?;
+    assert_eq!(late_child.previous_block_hash, late.block_hash);
+    assert_eq!(late_child.version(), 2);
+
     peer.stop().await;
     genesis.stop().await;
     Ok(())
