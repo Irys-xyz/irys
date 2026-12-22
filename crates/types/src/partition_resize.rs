@@ -103,6 +103,9 @@ impl Fission {
             self.partition_chunks > 0 && self.partition_chunks <= config.num_chunks_in_partition,
             "partition resize must retain a nonempty prefix of the old partition"
         );
+        // Conservative chunk count ceiling matching `RelativeChunkOffset(i32)`
+        // and `chunk_index_in_placement`: leaves room for `0..=i32::MAX - 1`
+        // chunk offsets plus a one-past-the-end offset in `i32`.
         ensure!(
             self.partition_chunks <= u64::from(i32::MAX as u32),
             "partition offsets must fit RelativeChunkOffset (i32::MAX)"
@@ -148,14 +151,18 @@ impl Fission {
             "partition resize packing iterations must be nonzero"
         );
         self.reserve_chunks(config)?;
-        // `child_cumulative_diff` divides `U256::MAX - diff` by `factor` (and
-        // `next_cumulative_diff` divides by `U256::MAX - diff` when `factor == 1`).
-        // The difficulty adjustment clamps below this boundary; a fixed value does not.
+        // `child_cumulative_diff` divides `U256::MAX - diff` by `factor`,
+        // clamps `target` to at least 1, and adds `U256::MAX / target` (and
+        // `next_cumulative_diff` divides `U256::MAX` by `U256::MAX - diff`
+        // directly when `factor == 1`). Requiring `U256::MAX - diff >= 2 * factor`
+        // ensures `target >= 2`, preventing a fixed Fission genesis difficulty
+        // from saturating `cumulative_diff` to `U256::MAX` in a single increment.
         let factor = config.num_chunks_in_recall_range / self.recall_chunks;
+        let min_gap = U256::from(factor) * U256::from(2);
         if let Some(diff) = self.activation_difficulty {
             ensure!(
-                U256::MAX - diff >= U256::from(factor),
-                "activation_difficulty must be at least {factor} below U256::MAX"
+                U256::MAX.saturating_sub(diff) >= min_gap,
+                "activation_difficulty must be at least {min_gap} (2 * factor {factor}) below U256::MAX"
             );
         }
         Ok(())
@@ -440,33 +447,105 @@ mod tests {
 
     #[test]
     fn fission_activation_difficulty_saturation_boundary() {
-        let config = ConsensusConfig::mainnet();
+        let base_config = ConsensusConfig::mainnet();
         let base = Fission::proposed(UnixTimestamp::from_secs(0));
-        let factor = config.num_chunks_in_recall_range / base.recall_chunks;
-        assert!(factor > 1, "mainnet fission must test factor > 1");
+        assert_eq!(
+            base_config.num_chunks_in_recall_range / base.recall_chunks,
+            5,
+            "mainnet fission must test factor = 5"
+        );
 
-        for rejected in [
-            U256::MAX,
-            U256::MAX - U256::from(1),
-            U256::MAX - U256::from(factor - 1),
+        let mut previous = IrysBlockHeader::default();
+        previous.cumulative_diff = U256::zero();
+        let at_activation = crate::UnixTimestampMs::from_millis(0);
+
+        for (recall_chunks, expected_factor) in [
+            (base_config.num_chunks_in_recall_range, 1_u64),
+            (base.recall_chunks, 5_u64),
         ] {
-            let fission = Fission {
-                activation_difficulty: Some(rejected),
+            let factor = base_config.num_chunks_in_recall_range / recall_chunks;
+            assert_eq!(factor, expected_factor);
+
+            let fission_template = Fission {
+                recall_chunks,
                 ..base
             };
-            let err = fission
-                .validate(&config)
-                .expect_err("activation_difficulty within factor of U256::MAX must be rejected");
-            assert!(err.to_string().contains("activation_difficulty"), "{err}");
-        }
 
-        let accepted = Fission {
-            activation_difficulty: Some(U256::MAX - U256::from(factor)),
+            for gap in [0_u64, 1, factor, 2 * factor - 1] {
+                let fission = Fission {
+                    activation_difficulty: Some(U256::MAX - U256::from(gap)),
+                    ..fission_template
+                };
+                let err = fission.validate(&base_config).expect_err(
+                    "activation_difficulty within 2 * factor of U256::MAX must be rejected",
+                );
+                assert!(err.to_string().contains("activation_difficulty"), "{err}");
+            }
+
+            let boundary_rejected = U256::MAX - U256::from(2 * factor - 1);
+            let boundary_accepted = U256::MAX - U256::from(2 * factor);
+
+            let accepted = Fission {
+                activation_difficulty: Some(boundary_accepted),
+                ..fission_template
+            };
+            accepted
+                .validate(&base_config)
+                .expect("activation_difficulty at U256::MAX - 2 * factor must be accepted");
+
+            let mut config = base_config.clone();
+            config.hardforks.fission = Some(accepted);
+            let ctx = crate::consensus_context::EpochConsensusContext::new(&config, None);
+
+            // Gap 2f - 1 saturates cumulative_diff to U256::MAX in a single increment.
+            assert_eq!(
+                ctx.child_cumulative_diff(0, at_activation, &previous, boundary_rejected),
+                U256::MAX
+            );
+            // Gap 2f stays strictly below U256::MAX on the first increment.
+            assert!(
+                ctx.child_cumulative_diff(0, at_activation, &previous, boundary_accepted)
+                    < U256::MAX
+            );
+            if factor == 1 {
+                assert_eq!(
+                    crate::next_cumulative_diff(U256::zero(), boundary_rejected),
+                    U256::MAX
+                );
+                assert!(crate::next_cumulative_diff(U256::zero(), boundary_accepted) < U256::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn fission_partition_chunks_i32_max_boundary() {
+        let max_chunks = u64::from(i32::MAX as u32);
+        let base = Fission::proposed(UnixTimestamp::from_secs(0));
+
+        let mut ok_config = ConsensusConfig::mainnet();
+        ok_config.num_chunks_in_partition = max_chunks;
+        ok_config.num_chunks_in_recall_range = max_chunks;
+        let ok_fission = Fission {
+            partition_chunks: max_chunks,
+            recall_chunks: max_chunks,
             ..base
         };
-        accepted
-            .validate(&config)
-            .expect("activation_difficulty at U256::MAX - factor must be accepted");
+        ok_fission
+            .validate(&ok_config)
+            .expect("partition_chunks == i32::MAX must be accepted");
+
+        let mut err_config = ConsensusConfig::mainnet();
+        err_config.num_chunks_in_partition = max_chunks + 1;
+        err_config.num_chunks_in_recall_range = max_chunks + 1;
+        let err_fission = Fission {
+            partition_chunks: max_chunks + 1,
+            recall_chunks: max_chunks + 1,
+            ..base
+        };
+        let err = err_fission
+            .validate(&err_config)
+            .expect_err("partition_chunks == i32::MAX + 1 must be rejected");
+        assert!(err.to_string().contains("i32::MAX"), "{err}");
     }
 
     #[test]

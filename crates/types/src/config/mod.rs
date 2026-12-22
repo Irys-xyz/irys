@@ -462,9 +462,10 @@ impl Config {
             self.consensus.num_chunks_in_recall_range > 0,
             "num_chunks_in_recall_range must be > 0"
         );
-        // RocksDB `RelativeChunkOffset(i32)` and `chunk_index_in_placement` cap
-        // partition chunk offsets at `i32::MAX`; a larger partition would wrap
-        // or reject valid offsets.
+        // Conservative chunk count ceiling matching RocksDB
+        // `RelativeChunkOffset(i32)` and `chunk_index_in_placement`: leaves
+        // room for `0..=i32::MAX - 1` chunk offsets plus a one-past-the-end
+        // offset in `i32`.
         ensure!(
             self.consensus.num_chunks_in_partition <= u64::from(i32::MAX as u32),
             "num_chunks_in_partition ({}) must be <= {} (i32::MAX): RelativeChunkOffset is signed i32",
