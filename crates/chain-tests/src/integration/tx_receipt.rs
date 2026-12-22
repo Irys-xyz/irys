@@ -139,7 +139,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
 
     let cs = usize::try_from(g.chunk_size())?;
     let data: Vec<u8> = (0..(2 * cs + 13)).map(|i| (i % 251) as u8).collect();
-    let mut tx = genesis.create_signed_data_tx(&user, data).await?;
+    let mut tx = genesis.create_signed_data_tx(&user, data.clone()).await?;
     tx.header.prefix_size = 32;
     tx.header.metadata_format = 1;
     tx = user.sign_transaction(tx)?;
@@ -150,6 +150,20 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .await?;
 
     let client = IrysApiClient::default();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    // No chunk is uploaded yet: the two 404 answers must not be mixed up.
+    for (ledger, message) in [
+        ("submit", "this node does not store a chunk path"),
+        ("publish", "not included in the Publish ledger"),
+    ] {
+        let range = [("chunk_start", "0"), ("chunk_end", "3")];
+        let (status, body) =
+            receipt_http(&http, genesis.get_peer_addr(), tx.header.id, ledger, &range).await?;
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains(message), "{ledger}: {body}");
+    }
     client.upload_chunks(genesis.get_peer_addr(), &tx).await?;
     genesis
         .wait_for_ingress_proofs(vec![tx.header.id], WAIT_SECONDS)
@@ -165,6 +179,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     let testing_chunks = tx.header.data_size.div_ceil(g.chunk_size());
     let mainnet_chunks = tx.header.data_size.div_ceil(Geometry::MAINNET.chunk_size());
     let (mut paths, mut roots) = (Vec::new(), Vec::new());
+    let mut publish_state = None;
     for ledger in [DataLedger::Submit, DataLedger::Publish] {
         let receipt = fetch_receipt(&client, &genesis, tx.header.id, ledger).await?;
         let header = client
@@ -226,6 +241,9 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         );
         paths.push(path.to_vec());
         roots.push(anchor.tx_root);
+        if ledger == DataLedger::Publish {
+            publish_state = Some((anchor, v));
+        }
     }
 
     // A one-leaf noted proof contains the entry hash, so Submit and Publish differ.
@@ -235,9 +253,106 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         "ledger ID changes entry hash, leaf, and root"
     );
 
+    let (publish_anchor, publish_verified) = publish_state.expect("publish ledger verified");
+    let tree = irys_data_tree::DataTree::from_bytes(g, &data)?;
+    let addr = genesis.get_peer_addr();
+    let tx_id = tx.header.id;
+    let (status, plain) = receipt_http(&http, addr, tx_id, "publish", &[]).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{plain}");
+    assert!(
+        !plain.contains("chunkRange"),
+        "a receipt with no chunk query must omit chunkRange: {plain}"
+    );
+    for (start, end) in [(0_u32, 1_u32), (1, 2), (2, 3), (0, 3)] {
+        let (s, e) = (start.to_string(), end.to_string());
+        let (status, body) = receipt_http(
+            &http,
+            addr,
+            tx_id,
+            "publish",
+            &[("chunk_start", &s), ("chunk_end", &e)],
+        )
+        .await?;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        let with_chunks: irys_types::TxReceipt = serde_json::from_str(&body)?;
+        let part = with_chunks.chunk_range.as_ref().ok_or_else(|| {
+            eyre::eyre!("publish receipt has no chunk range for {start}..{end}: {body}")
+        })?;
+        let with_verified =
+            verify_tx_receipt_against_anchor(tx_id, &with_chunks, &publish_anchor, &g)?;
+        assert_eq!(with_verified, publish_verified);
+        let roots = irys_types::verify_chunk_range_proof(&with_verified, part, start, end, &g)?;
+        let expected: Vec<_> = (start..end)
+            .map(|i| irys_types::H256(*tree.chunk_root(i).unwrap().as_bytes()))
+            .collect();
+        assert_eq!(roots.roots(), expected.as_slice(), "range {start}..{end}");
+    }
+
+    let bad = reqwest::StatusCode::BAD_REQUEST;
+    let not_found = reqwest::StatusCode::NOT_FOUND;
+    for (query, status, message) in [
+        (
+            &[("chunk_start", "0")][..],
+            bad,
+            "chunk_start and chunk_end must both be set",
+        ),
+        (
+            &[("chunk_end", "1")],
+            bad,
+            "chunk_start and chunk_end must both be set",
+        ),
+        (
+            &[("chunk_start", "1"), ("chunk_end", "1")],
+            bad,
+            "chunk range is empty",
+        ),
+        (
+            &[("chunk_start", "0"), ("chunk_end", "257")],
+            bad,
+            "chunk range is longer than 256 chunks",
+        ),
+        (
+            &[("chunk_start", "3"), ("chunk_end", "4")],
+            not_found,
+            "chunk range is past the end of the transaction",
+        ),
+    ] {
+        let (got, body) = receipt_http(&http, addr, tx_id, "publish", query).await?;
+        assert_eq!(got, status, "{body}");
+        assert!(
+            body.contains(message),
+            "status {got} body {body} missing {message}"
+        );
+    }
+
     peer.stop().await;
     genesis.stop().await;
     Ok(())
+}
+
+async fn receipt_http(
+    client: &reqwest::Client,
+    peer: std::net::SocketAddr,
+    tx_id: irys_types::H256,
+    ledger: &str,
+    query: &[(&str, &str)],
+) -> eyre::Result<(reqwest::StatusCode, String)> {
+    let mut url = irys_api_client::peer_base_url(peer)?;
+    url.path_segments_mut()
+        .map_err(|()| eyre::eyre!("peer URL cannot be a base"))?
+        .pop_if_empty()
+        .extend(["tx", &tx_id.to_string(), "receipt"]);
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("ledger", ledger);
+        for (key, value) in query {
+            pairs.append_pair(key, value);
+        }
+    }
+    let response = client.get(url).send().await?;
+    let status = response.status();
+    let body = response.text().await?;
+    Ok((status, body))
 }
 
 /// Covers single-node receipt invariants on one node:
@@ -255,7 +370,8 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
     let client = IrysApiClient::default();
 
     // 1. Unmigrated Submit receipt verifies without a mempool or DB header.
-    let tx1 = node.create_signed_data_tx(&user, vec![7_u8; 64]).await?;
+    let data1 = vec![7_u8; 64];
+    let tx1 = node.create_signed_data_tx(&user, data1.clone()).await?;
     node.post_data_tx_raw(&tx1.header).await;
     let b1 = wait_for_ledger_block(&node, tx1.header.id, DataLedger::Submit).await?;
     eyre::ensure!(
@@ -266,7 +382,8 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
             .is_none(),
         "block already indexed"
     );
-    // Prune only the mempool copy; the resident sealed block must suffice before migration.
+    // The cache holds the path. Prune only the mempool copy; the resident sealed block must suffice before migration.
+    node.upload_chunks(&tx1).await?;
     node.node_ctx
         .mempool_guard
         .atomic_state()
@@ -315,6 +432,38 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
         v1
     );
     assert_eq!(v1.data_root(), tx1.header.data_root);
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let (status, body) = receipt_http(
+        &http,
+        node.get_peer_addr(),
+        tx1.header.id,
+        "submit",
+        &[("chunk_start", "0"), ("chunk_end", "1")],
+    )
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let with_chunks: irys_types::TxReceipt = serde_json::from_str(&body)?;
+    let part = with_chunks
+        .chunk_range
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("unmigrated submit receipt has no chunk range: {body}"))?;
+    let range_verified = verify_tx_receipt(
+        tx1.header.id,
+        DataLedger::Submit,
+        &with_chunks,
+        &b1,
+        prev1,
+        chain_id,
+        &g,
+    )?;
+    assert_eq!(range_verified, v1);
+    let roots = irys_types::verify_chunk_range_proof(&range_verified, part, 0, 1, &g)?;
+    assert_eq!(roots.roots().len(), 1);
+    let tree = irys_data_tree::DataTree::from_bytes(g, &data1)?;
+    assert_eq!(roots.roots()[0].0, *tree.chunk_root(0)?.as_bytes());
     let first_total = ledger_total(&b1, DataLedger::Submit)?;
     eyre::ensure!(first_total > 0, "first inclusion adds no chunks");
 

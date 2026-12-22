@@ -5,6 +5,7 @@
 
 mod ingress_independent;
 mod ingress_proof_signature;
+mod segment_receipt;
 mod spec_reference;
 mod vectors;
 mod vectors_schema;
@@ -81,7 +82,7 @@ fn verify_chunk_root_range(
         data_size,
         first_chunk,
         chunk_count,
-        &DataPath::from_untrusted_bytes(part.to_vec()),
+        DataPath::from_untrusted_bytes(part.to_vec()),
     )
 }
 

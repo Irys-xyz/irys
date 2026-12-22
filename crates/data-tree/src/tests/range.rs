@@ -16,7 +16,7 @@ use crate::shape::climb;
 use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, NodeHash};
 use crate::{
     DataPath, DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, chunk_root_range_proof, depth,
-    segment_range_proof_from_chunk_proofs,
+    segment_range_proof_from_chunk_proofs, segment_range_proof_from_chunk_range_part,
 };
 
 const RANGE_CASES: u32 = 512;
@@ -156,6 +156,163 @@ impl Fixture {
             "seg {global}: {range:?} vs {seg:?}"
         );
     }
+}
+
+#[test]
+fn chunk_range_part_makes_the_same_segment_range_proof() {
+    let f = Fixture::seq(117);
+    // One chunk, a range that crosses a chunk boundary, and the partial last segment.
+    for (first, count) in [(1, 2), (3, 3), (12, 3)] {
+        let (first_bytes, last_bytes) = f.range_chunks(first, count);
+        let first_chunk = u32::try_from(first / f.spc()).unwrap();
+        let last_chunk = u32::try_from((first + count - 1) / f.spc()).unwrap();
+        let part = f
+            .tree
+            .chunk_root_range_proof(first_chunk, last_chunk - first_chunk + 1)
+            .unwrap();
+        let from_part = segment_range_proof_from_chunk_range_part(
+            &f.g,
+            &f.com,
+            f.size(),
+            first,
+            count,
+            &part,
+            first_bytes,
+            last_bytes,
+        )
+        .unwrap();
+        let from_tree = f
+            .tree
+            .segment_range_proof(first, count, first_bytes, last_bytes)
+            .unwrap();
+        assert_eq!(from_part, from_tree, "first={first} count={count}");
+        let bytes = f.range_bytes(first, count);
+        assert!(f.verify_range(first, bytes, &from_part).is_ok());
+    }
+}
+
+#[test]
+fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part() {
+    let f = Fixture::seq(117);
+    let (first, count) = (3_u64, 3_u64);
+    let (first_bytes, last_bytes) = f.range_chunks(first, count);
+    let part = f.tree.chunk_root_range_proof(0, 2).unwrap();
+    let build = |part: &[u8], last: &[u8]| {
+        segment_range_proof_from_chunk_range_part(
+            &f.g,
+            &f.com,
+            f.size(),
+            first,
+            count,
+            part,
+            first_bytes,
+            last,
+        )
+    };
+    let mut wrong_last = last_bytes.to_vec();
+    wrong_last[0] ^= 1;
+    assert_eq!(
+        build(&part, &wrong_last),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+    let part = part.into_bytes();
+    let items = 2 * CHUNK_ROOT_ITEM_SIZE;
+    assert!(part.len() > items);
+    assert_eq!((part.len() - items) % HASH_SIZE, 0);
+    let mut changed = part.clone();
+    changed[part.len() - HASH_SIZE] ^= 1;
+    assert_eq!(
+        build(&changed, last_bytes),
+        Err(VerifyError::CommitmentMismatch)
+    );
+    let mut wider = part.clone();
+    wider.push(0);
+    assert_eq!(
+        build(&wider, last_bytes),
+        Err(VerifyError::InvalidProofLength {
+            expected: part.len(),
+            actual: wider.len(),
+        })
+    );
+}
+
+/// A successful build hashes one chunk once and two distinct endpoints twice.
+/// Both entry points do this. Equal but wrong slices of one chunk still fail.
+#[test]
+fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
+    let f = Fixture::seq(117);
+    let one_paths = f.stored_paths(0, 1);
+    let one_part = f.tree.chunk_root_range_proof(0, 1).unwrap();
+    let (one_first, one_last) = f.range_chunks(0, 4);
+    assert_eq!(one_first, one_last);
+    let two_paths = f.stored_paths(0, 2);
+    let two_part = f.tree.chunk_root_range_proof(0, 2).unwrap();
+    let (two_first, two_last) = f.range_chunks(0, 8);
+    assert_ne!(two_first, two_last);
+
+    let from_paths =
+        |count, paths: &[DataPath], first, last| f.range_from_paths(0, count, paths, first, last);
+    let from_part = |count, part: &[u8], first, last| {
+        segment_range_proof_from_chunk_range_part(
+            &f.g,
+            &f.com,
+            f.size(),
+            0,
+            count,
+            part,
+            first,
+            last,
+        )
+    };
+    let hashes = |build: &dyn Fn()| {
+        let _ = crate::chunk::take_chunk_root_calls();
+        build();
+        crate::chunk::take_chunk_root_calls()
+    };
+    assert_eq!(
+        hashes(&|| {
+            from_paths(4, &one_paths, one_first, one_last).expect("one chunk from paths");
+        }),
+        1,
+        "one chunk from paths is hashed once"
+    );
+    assert_eq!(
+        hashes(&|| {
+            from_part(4, &one_part, one_first, one_last).expect("one chunk from a part");
+        }),
+        1,
+        "one chunk from a part is hashed once"
+    );
+    assert_eq!(
+        hashes(&|| {
+            from_paths(8, &two_paths, two_first, two_last).expect("two chunks from paths");
+        }),
+        2,
+        "distinct endpoints from paths are hashed twice"
+    );
+    assert_eq!(
+        hashes(&|| {
+            from_part(8, &two_part, two_first, two_last).expect("two chunks from a part");
+        }),
+        2,
+        "distinct endpoints from a part are hashed twice"
+    );
+
+    let mut wrong = one_first.to_vec();
+    wrong[0] ^= 1;
+    assert_eq!(
+        from_part(4, &one_part, &wrong, &wrong),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+
+    let short = &one_first[..one_first.len() - 1];
+    assert_eq!(
+        from_part(4, &one_part, short, short),
+        Err(VerifyError::InvalidChunkLength {
+            expected: u64::try_from(one_first.len()).unwrap(),
+            actual: u64::try_from(short.len()).unwrap(),
+        })
+    );
 }
 
 /// Returns `first` on the first call and `second` on every later call.
@@ -557,7 +714,7 @@ fn chunk_path_builder_and_boundary_chunk_inputs_reject_tampering() {
         .is_err()
     );
 
-    // One-chunk range: unequal endpoint slices fail on both APIs, before a truncated path.
+    // One-chunk range: unequal endpoint slices fail on all three builders, before a truncated path.
     let f64 = Fixture::seq(64);
     let chunk = f64.chunk(0);
     let mut diff = chunk.to_vec();
@@ -575,6 +732,31 @@ fn chunk_path_builder_and_boundary_chunk_inputs_reject_tampering() {
             Err(VerifyError::ChunkRootMismatch)
         );
     }
+    let part = f64.tree.chunk_root_range_proof(0, 1).unwrap();
+    segment_range_proof_from_chunk_range_part(
+        &f64.g,
+        &f64.com,
+        f64.size(),
+        1,
+        2,
+        &part,
+        chunk,
+        chunk,
+    )
+    .expect("equal end slices");
+    assert_eq!(
+        segment_range_proof_from_chunk_range_part(
+            &f64.g,
+            &f64.com,
+            f64.size(),
+            1,
+            2,
+            &part,
+            chunk,
+            &diff,
+        ),
+        Err(VerifyError::ChunkRootMismatch)
+    );
 }
 
 #[test]

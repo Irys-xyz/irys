@@ -5,7 +5,7 @@ use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
 use crate::shape::depth;
 use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, HASH_SIZE};
-use crate::verify::verify_chunk_root_range;
+use crate::verify::{open_chunk_root_range, verify_chunk_root_range};
 
 /// A validated non-empty half-open range of chunk indexes.
 #[derive(Debug, Clone, Copy)]
@@ -204,7 +204,8 @@ pub(crate) fn assemble_segment_range_proof(
 /// `chunk_paths` holds exactly one path per covered chunk, in order from
 /// `first_chunk`. The count and the range are checked before any path is
 /// borrowed. Each path is borrowed once. The result is verified once against
-/// `commitment`. Each path contributes `be32(k) ‖ R_k`, and only the outer
+/// `commitment`, so a wrong chunk root, or a wrong sibling that the part uses,
+/// fails here. Each path contributes `be32(k) ‖ R_k`, and only the outer
 /// boundary siblings of the first and last path are read. Siblings that the
 /// part does not use are not checked. The bytes equal
 /// [`crate::DataTree::chunk_root_range_proof`].
@@ -307,6 +308,79 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
             actual: chunk_paths.len(),
         });
     }
+    validate_end_chunks(
+        geometry,
+        data_size,
+        chunks,
+        first_chunk_bytes,
+        last_chunk_bytes,
+    )?;
+    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
+    // The part was verified, so each `R_k` in it is the committed root.
+    // Compare the endpoint slices with that copy. Do not borrow the paths again.
+    let part_bytes = part.as_bytes();
+    let last_index = usize::try_from(covered - 1).expect("a covered chunk index fits usize");
+    finish_segment_range_proof(
+        geometry,
+        range,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        verified_chunk_root(part_bytes, 0),
+        (covered > 1).then(|| verified_chunk_root(part_bytes, last_index)),
+        part_bytes,
+    )
+}
+
+/// Build a segment range proof from a chunk-range part (spec §5).
+///
+/// `part` covers the exact chunk range of the segment range. A wider part is
+/// rejected. The caller supplies the complete bytes of the first and last
+/// covered chunks and does not supply the other chunk paths. A one-chunk range
+/// uses the same bytes for both ends. The output has the same bytes as
+/// [`crate::DataTree::segment_range_proof`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the helper needs both endpoint bytes and the chunk-range part"
+)]
+pub fn segment_range_proof_from_chunk_range_part(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    first_segment: u64,
+    segment_count: u64,
+    part: impl AsRef<[u8]>,
+    first_chunk_bytes: &[u8],
+    last_chunk_bytes: &[u8],
+) -> Result<DataPath, VerifyError> {
+    let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
+    let chunks = range.chunks(geometry);
+    validate_end_chunks(
+        geometry,
+        data_size,
+        chunks,
+        first_chunk_bytes,
+        last_chunk_bytes,
+    )?;
+    let part = part.as_ref();
+    let roots = open_chunk_root_range(geometry, commitment, data_size, chunks, part)?;
+    finish_segment_range_proof(
+        geometry,
+        range,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        roots[0].as_bytes(),
+        (roots.len() > 1).then(|| roots[roots.len() - 1].as_bytes().as_slice()),
+        part,
+    )
+}
+
+fn validate_end_chunks(
+    geometry: &Geometry,
+    data_size: u64,
+    chunks: ChunkRange,
+    first_chunk_bytes: &[u8],
+    last_chunk_bytes: &[u8],
+) -> Result<(), VerifyError> {
     for (chunk_index, bytes) in [
         (chunks.start, first_chunk_bytes),
         (chunks.end - 1, last_chunk_bytes),
@@ -317,22 +391,29 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
             return Err(VerifyError::InvalidChunkLength { expected, actual });
         }
     }
-    // One chunk is supplied twice. The slices must match, and that chunk is
-    // hashed once. This runs before any path is read, so a bad path cannot
-    // hide unequal bytes. Spec §5.
-    let one_chunk = chunks.start + 1 == chunks.end;
-    if one_chunk && first_chunk_bytes != last_chunk_bytes {
+    // One chunk is supplied twice. Check equality before any path or part is
+    // read so a bad proof cannot hide unequal slices, and hash it once. Spec §5.
+    if chunks.start + 1 == chunks.end && first_chunk_bytes != last_chunk_bytes {
         return Err(VerifyError::ChunkRootMismatch);
     }
-    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
-    // The part was verified, so each `R_k` in it is the committed root.
-    // Compare the endpoint slices with that copy. Do not borrow the paths again.
-    let last_index = usize::try_from(covered - 1).expect("a covered chunk index fits usize");
-    let both = [(0, first_chunk_bytes), (last_index, last_chunk_bytes)];
-    let endpoints = if one_chunk { &both[..1] } else { &both[..] };
-    for (index, bytes) in endpoints {
-        let root = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
-        if root.as_bytes() != verified_chunk_root(part.as_bytes(), *index) {
+    Ok(())
+}
+
+fn finish_segment_range_proof(
+    geometry: &Geometry,
+    range: SegmentRange,
+    first_chunk_bytes: &[u8],
+    last_chunk_bytes: &[u8],
+    first_root: &[u8],
+    // `None` for a one-chunk range: its two slices are already equal, so the
+    // chunk is hashed once.
+    last_root: Option<&[u8]>,
+    part: &[u8],
+) -> Result<DataPath, VerifyError> {
+    let last = last_root.map(|root| (last_chunk_bytes, root));
+    for (bytes, root) in std::iter::once((first_chunk_bytes, first_root)).chain(last) {
+        let hashed = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
+        if hashed.as_bytes() != root {
             return Err(VerifyError::ChunkRootMismatch);
         }
     }
@@ -341,7 +422,7 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
         range,
         first_chunk_bytes,
         last_chunk_bytes,
-        &part,
+        part,
     ))
 }
 

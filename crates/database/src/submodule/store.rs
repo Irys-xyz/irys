@@ -146,6 +146,29 @@ fn every_v2_chunk_proof_length_round_trips() -> eyre::Result<()> {
 }
 
 #[test]
+fn data_root_infos_bounded_truncates_at_limit() -> eyre::Result<()> {
+    let root = H256::repeat_byte(3);
+    let size = 32_u64;
+    let data_commitment = commitment(root, size);
+    open_rocks("data_root_bounded", |store| {
+        store.insert_data_root_copies(&data_commitment, &DataRoot(root), size, 2..4)?;
+
+        let one = store.data_root_infos_bounded(data_commitment, 1)?;
+        assert_eq!(one.rows.len(), 1, "{one:?}");
+        assert!(one.truncated);
+        assert!(one.error.is_none());
+        assert_eq!(one.data_root_rows_read, 1);
+
+        let two = store.data_root_infos_bounded(data_commitment, 2)?;
+        assert_eq!(two.rows.len(), 2, "{two:?}");
+        assert!(!two.truncated);
+        assert!(two.error.is_none());
+        assert_eq!(two.data_root_rows_read, 2);
+        Ok(())
+    })
+}
+
+#[test]
 fn placement_reads_follow_the_interval_and_the_leaf_binding() -> eyre::Result<()> {
     open_rocks("submodule_placement", |store| {
         let root_a = H256::repeat_byte(1);

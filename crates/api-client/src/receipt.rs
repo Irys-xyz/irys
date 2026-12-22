@@ -784,6 +784,7 @@ mod tests {
             metadata_format: tx.metadata_format,
             tx_path: irys_types::Base64(proofs[0].proof.clone()),
             status: TxReceiptStatus::Pending,
+            chunk_range: None,
         };
         let canonical = TrustedCanonicalBlock::Indexed {
             height,
