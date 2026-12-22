@@ -1975,4 +1975,247 @@ mod tests {
         assert_eq!(decoded, with_proof);
         assert_eq!(decoded.proof.header_proof, Some(header_proof));
     }
+
+    #[test]
+    fn four_layer_bytes_free_receipt_and_segment_verification() {
+        for geometry in [Geometry::TESTING, Geometry::MAINNET] {
+            let chunk_size = geometry.chunk_size() as usize;
+            let segment_size = geometry.segment_size() as usize;
+            let prefix_size = 32_u64;
+            let metadata_format = 1_u8;
+
+            // 1. Build a multi-tx V2 block where the target tx (leaf 1) has 3 chunks
+            //    ending in a partial last chunk whose final segment is also partial.
+            let target_data_len = 2 * chunk_size + segment_size + segment_size / 2;
+            let make_payload = |len: usize, seed: u8| -> Vec<u8> {
+                (0..len)
+                    .map(|i| u8::try_from((i + usize::from(seed)) % 251).unwrap())
+                    .collect()
+            };
+
+            let tx0_bytes = make_payload(chunk_size, 1);
+            let target_bytes = make_payload(target_data_len, 7);
+            // Same size as `target_bytes` so a spliced proof passes all length checks
+            // and fails specifically on `CommitmentMismatch`.
+            let other_bytes = make_payload(target_data_len, 42);
+
+            let tx0_tree = irys_data_tree::DataTree::from_bytes(geometry, &tx0_bytes).unwrap();
+            let target_tree =
+                irys_data_tree::DataTree::from_bytes(geometry, &target_bytes).unwrap();
+            let other_tree = irys_data_tree::DataTree::from_bytes(geometry, &other_bytes).unwrap();
+            let chunk_count = target_tree.chunk_count();
+            assert_eq!(chunk_count, 3);
+
+            let make_tx = |id_byte: u8, tree: &irys_data_tree::DataTree| {
+                let mut tx = DataTransactionHeader::default();
+                tx.id = H256::repeat_byte(id_byte);
+                tx.data_root = DataRoot(H256(*tree.data_root().as_bytes()));
+                tx.data_size = tree.data_size();
+                tx.prefix_size = prefix_size;
+                tx.metadata_format = metadata_format;
+                tx
+            };
+
+            let txs = vec![
+                make_tx(0x10, &tx0_tree),
+                make_tx(0x20, &target_tree),
+                make_tx(0x30, &other_tree),
+            ];
+            let target_idx = 1_usize;
+            let target_tx = &txs[target_idx];
+            let submit_id = u32::from(Submit);
+            let (tx_root, tx_proofs) =
+                DataTransactionLedger::merklize_tx_root(submit_id, &txs, geometry.chunk_size())
+                    .unwrap();
+            let block_chunks = u64::from(tx0_tree.chunk_count())
+                + u64::from(target_tree.chunk_count())
+                + u64::from(other_tree.chunk_count());
+            let submit_ledger = DataTransactionLedger {
+                ledger_id: submit_id,
+                tx_root,
+                tx_ids: H256List(txs.iter().map(|t| t.id).collect()),
+                total_chunks: PREV + block_chunks,
+                ..Default::default()
+            };
+            let (publish_ledger, _, _) = build_ledger(Publish, 0, &[1], &geometry, 0x55, 0x90);
+
+            let IrysBlockHeader::V1(inner) = IrysBlockHeader::new_mock_header() else {
+                unreachable!()
+            };
+            let mut header = IrysBlockHeader::V2(inner);
+            header.data_ledgers = vec![publish_ledger, submit_ledger];
+            IrysSigner::random_signer(&ConsensusConfig::testing())
+                .sign_block_header(&mut header)
+                .unwrap();
+            let trusted_block_hash = header.block_hash();
+
+            // Precompute only the requested segment slices + segment proofs (never passed as full chunks to verifier).
+            let interior_chunk = 1_u32;
+            let interior_seg = 2_u32;
+            let interior_chunk_slice = &target_bytes[chunk_size..2 * chunk_size];
+            let interior_seg_bytes = interior_chunk_slice
+                [interior_seg as usize * segment_size..(interior_seg as usize + 1) * segment_size]
+                .to_vec();
+            let interior_seg_proof = target_tree
+                .segment_proof(interior_chunk, interior_seg, interior_chunk_slice)
+                .unwrap();
+
+            let last_chunk = chunk_count - 1;
+            let last_chunk_segments = geometry
+                .chunk_segment_count(target_tree.data_size(), last_chunk)
+                .unwrap();
+            let final_seg = last_chunk_segments - 1;
+            let last_chunk_slice = &target_bytes[2 * chunk_size..];
+            let final_seg_bytes = last_chunk_slice[final_seg as usize * segment_size..].to_vec();
+            let final_seg_proof = target_tree
+                .segment_proof(last_chunk, final_seg, last_chunk_slice)
+                .unwrap();
+
+            // Valid segment proof from another tx in the same block (for splicing test).
+            let other_chunk_slice = &other_bytes[chunk_size..2 * chunk_size];
+            let spliced_seg_bytes = other_chunk_slice
+                [interior_seg as usize * segment_size..(interior_seg as usize + 1) * segment_size]
+                .to_vec();
+            let spliced_seg_proof = other_tree
+                .segment_proof(interior_chunk, interior_seg, other_chunk_slice)
+                .unwrap();
+
+            // Expected values for assertions, then drop all raw payload bytes.
+            let expected_tx_id = target_tx.id;
+            let expected_data_root = target_tx.data_root;
+            let expected_data_size = target_tx.data_size;
+            let expected_commitment = target_tree.data_commitment();
+            let expected_chunk_roots = tree_roots(&target_tree, 0, chunk_count);
+
+            // 2. Server / receipt-builder side: holds ZERO chunk bytes, only DataPath chunk paths.
+            let stored_chunk_paths: Vec<irys_data_tree::DataPath> = (0..chunk_count)
+                .map(|c| target_tree.chunk_proof(c).unwrap())
+                .collect();
+            drop((tx0_bytes, target_bytes, other_bytes));
+
+            let header_proof = BlockHeaderProof::from_header(&header, Submit, chain_id()).unwrap();
+            let inclusion_proof = TxInclusionProof {
+                block_hash: header.block_hash(),
+                ledger_id: submit_id,
+                tx_id: target_tx.id,
+                leaf_index: target_idx as u32,
+                leaf_count: txs.len() as u32,
+                data_root: target_tx.data_root,
+                data_size: target_tx.data_size,
+                prefix_size: target_tx.prefix_size,
+                metadata_format: target_tx.metadata_format,
+                tx_path: Base64(tx_proofs[target_idx].proof.clone()),
+                header_proof: Some(header_proof),
+            };
+            let chunk_range_proof = build_chunk_range_proof(
+                target_tx.data_root,
+                target_tx.data_size,
+                0,
+                chunk_count,
+                &stored_chunk_paths,
+                &geometry,
+            )
+            .unwrap();
+
+            // 3. Client / verifier side: starts from ONLY `(trusted_block_hash, geometry)`
+            //    and the requested segment bytes (never full chunk bytes).
+            let verified = verify_tx_receipt_with_header_proof(
+                expected_tx_id,
+                Submit,
+                &inclusion_proof,
+                inclusion_proof.header_proof.as_ref().unwrap(),
+                trusted_block_hash,
+                &geometry,
+            )
+            .unwrap();
+            assert_eq!(verified.block_hash(), trusted_block_hash);
+            assert_eq!(verified.ledger_id(), submit_id);
+            assert_eq!(verified.tx_id(), expected_tx_id);
+            assert_eq!(verified.data_root(), expected_data_root);
+            assert_eq!(verified.data_size(), expected_data_size);
+            assert_eq!(verified.prefix_size(), prefix_size);
+            assert_eq!(verified.metadata_format(), metadata_format);
+            assert_eq!(verified.block_chunk_range(), 1..4);
+            assert_eq!(verified.ledger_chunk_offset(), PREV + 1);
+
+            let commitment: irys_data_tree::DataCommitment = crate::data_tree::data_commitment(
+                &geometry,
+                verified.data_root(),
+                verified.data_size(),
+            )
+            .into();
+            assert_eq!(commitment, expected_commitment);
+
+            // Verify chunk roots with zero chunk bytes.
+            let verified_roots =
+                verify_chunk_range_proof(&verified, &chunk_range_proof, 0, chunk_count, &geometry)
+                    .unwrap();
+            assert_eq!(verified_roots.roots(), expected_chunk_roots.as_slice());
+
+            // Verify an interior segment and the final partial segment (never full chunk bytes).
+            assert_eq!(interior_seg_bytes.len(), segment_size);
+            assert_eq!(final_seg_bytes.len(), segment_size / 2);
+            irys_data_tree::verify_segment(
+                &geometry,
+                &commitment,
+                verified.data_size(),
+                interior_chunk,
+                interior_seg,
+                &interior_seg_bytes,
+                &interior_seg_proof,
+            )
+            .unwrap();
+            irys_data_tree::verify_segment(
+                &geometry,
+                &commitment,
+                verified.data_size(),
+                last_chunk,
+                final_seg,
+                &final_seg_bytes,
+                &final_seg_proof,
+            )
+            .unwrap();
+
+            // 4. Tampering cases.
+            // (a) Tampering a chunk root inside ChunkRangeProof fails before touching segment bytes.
+            let mut tampered_range = chunk_range_proof.clone();
+            tampered_range.proof.0[4] ^= 0x01;
+            assert_eq!(
+                verify_chunk_range_proof(&verified, &tampered_range, 0, chunk_count, &geometry),
+                Err(ChunkRangeProofError::InvalidProof(
+                    VerifyError::CommitmentMismatch
+                ))
+            );
+
+            // (b) Tampering a segment byte fails verify_segment.
+            let mut tampered_seg = interior_seg_bytes.clone();
+            tampered_seg[0] ^= 0x01;
+            assert_eq!(
+                irys_data_tree::verify_segment(
+                    &geometry,
+                    &commitment,
+                    verified.data_size(),
+                    interior_chunk,
+                    interior_seg,
+                    &tampered_seg,
+                    &interior_seg_proof,
+                ),
+                Err(VerifyError::ChunkRootMismatch)
+            );
+
+            // (c) Splicing a valid segment proof from another tx in the same block fails CommitmentMismatch.
+            assert_eq!(
+                irys_data_tree::verify_segment(
+                    &geometry,
+                    &commitment,
+                    verified.data_size(),
+                    interior_chunk,
+                    interior_seg,
+                    &spliced_seg_bytes,
+                    &spliced_seg_proof,
+                ),
+                Err(VerifyError::CommitmentMismatch)
+            );
+        }
+    }
 }
