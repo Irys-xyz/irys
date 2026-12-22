@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797947615535,
+  "lastUpdate": 1797951979533,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29310,6 +29310,110 @@ window.BENCHMARK_DATA = {
           {
             "name": "apply_reset_seed",
             "value": 0.000092,
+            "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Irys-xyz",
+            "username": "Irys-xyz"
+          },
+          "committer": {
+            "name": "Irys-xyz",
+            "username": "Irys-xyz"
+          },
+          "id": "9d0e41f72ad179a72d18aecb4a7c701760352b2d",
+          "message": "refactor!: commit total_width in tx_root NotedRoot and remove DataTransactionLedger.block_chunks",
+          "timestamp": "2026-12-09T20:33:15Z",
+          "url": "https://github.com/Irys-xyz/irys/pull/1999/commits/9d0e41f72ad179a72d18aecb4a7c701760352b2d"
+        },
+        "date": 1797951977900,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007918,
+            "range": "± 0.000014",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.094397,
+            "range": "± 0.000927",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.94025,
+            "range": "± 0.00214",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.209216,
+            "range": "± 0.024605",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065424,
+            "range": "± 0.000064",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 651.425689,
+            "range": "± 0.06773",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 846.984356,
+            "range": "± 0.215721",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.091668,
+            "range": "± 0.000188",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 915.77552,
+            "range": "± 0.093771",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1190.536706,
+            "range": "± 0.118691",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027076,
+            "range": "± 0.001132",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.273448,
+            "range": "± 0.190637",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 177.217648,
+            "range": "± 0.160908",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000089,
             "range": "± 0",
             "unit": "ms/iter"
           }
