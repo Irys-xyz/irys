@@ -285,10 +285,11 @@ fn vdf_steps_are_within_global_step(global_step_number: u64, step_count: usize) 
     u64::try_from(step_count).is_ok_and(|count| count > 0 && count <= global_step_number)
 }
 
-/// A noted transaction path is one 40-byte leaf step plus at most 32 sibling
-/// steps of 40 bytes (32-byte hash plus 8-byte `u64` note; tx count is a `u32`).
+/// A noted transaction path is at most 32 sibling steps of 40 bytes
+/// (32-byte sibling hash plus 8-byte `u64` subtree width; tx count is a `u32`).
+/// A single-transaction block has depth 0 (0 bytes).
 pub fn max_tx_path_len() -> usize {
-    33 * (32 + size_of::<u64>())
+    32 * (32 + size_of::<u64>())
 }
 
 impl IrysBlockHeader {
@@ -420,9 +421,9 @@ impl IrysBlockHeader {
             return Ok(());
         }
         // The mining hash reads every path byte. Validation rejects a
-        // transaction path above `max_tx_path_len()` (one 40-byte leaf step
-        // plus at most 32 40-byte sibling steps), and a data path above the
-        // longest chunk path, before it uses the bytes.
+        // transaction path above `max_tx_path_len()` (at most 32 40-byte
+        // sibling steps), and a data path above the longest chunk path, before
+        // it uses the bytes.
         if let Some(path) = &self.poa.tx_path
             && path.len() > max_tx_path_len()
         {
@@ -1001,16 +1002,15 @@ pub struct TxRootProof {
 
 /// Verify one transaction-root proof against its complete entry.
 ///
-/// Returns the block-relative chunk range the proof opens.
+/// Returns `(block_chunk_range, total_width)` derived from the Merkle sum tree proof.
 pub fn verify_tx_root_proof(
     tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
-    total_width: u64,
     tx_path: &NotedProof<TxRootDomain>,
     entry: &TxRootEntry,
-) -> Result<std::ops::Range<u64>, NotedVerifyError> {
-    verify_noted_path(tx_root, leaf_index, leaf_count, total_width, tx_path, entry)
+) -> Result<(std::ops::Range<u64>, u64), NotedVerifyError> {
+    verify_noted_path(tx_root, leaf_index, leaf_count, tx_path, entry)
 }
 
 /// Verify one transaction-root proof and require its range to start at a trusted offset.
@@ -1018,20 +1018,19 @@ pub fn verify_tx_root_proof_at_offset(
     tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
-    total_width: u64,
     tx_path: &NotedProof<TxRootDomain>,
     entry: &TxRootEntry,
     block_chunk_offset: u64,
-) -> Result<std::ops::Range<u64>, NotedVerifyError> {
-    let opened =
-        verify_tx_root_proof(tx_root, leaf_index, leaf_count, total_width, tx_path, entry)?;
+) -> Result<(std::ops::Range<u64>, u64), NotedVerifyError> {
+    let (opened, total_width) =
+        verify_tx_root_proof(tx_root, leaf_index, leaf_count, tx_path, entry)?;
     if opened.start != block_chunk_offset {
         return Err(NotedVerifyError::StartMismatch {
             expected: block_chunk_offset,
             actual: opened.start,
         });
     }
-    Ok(opened)
+    Ok((opened, total_width))
 }
 
 #[derive(
@@ -2587,7 +2586,7 @@ mod tests {
         let cfg = Config::new_with_random_peer_id(NodeConfig::testing());
         let c = &cfg.consensus;
         let (max_tx, max_data) = (max_tx_path_len(), irys_data_tree::max_chunk_path_len());
-        assert_eq!(max_tx, 1_320);
+        assert_eq!(max_tx, 1_280);
         let cp = c.vdf.num_checkpoints_in_vdf_step;
         let (per_blk, epoch_len) = (
             c.mempool.max_commitment_txs_per_block,
@@ -2904,10 +2903,10 @@ mod tests {
         for (i, proof) in proofs.into_iter().enumerate() {
             let e = Dtl::tx_root_entry(0, &ten[i], CHUNK_SZ);
             let p = NotedProof::from_block(proof.proof);
-            let opened =
-                verify_tx_root_proof_at_offset(&root, i, ten.len(), total_width, &p, &e, off)
-                    .unwrap();
+            let (opened, verified_total) =
+                verify_tx_root_proof_at_offset(&root, i, ten.len(), &p, &e, off).unwrap();
             assert_eq!(opened.start, off);
+            assert_eq!(verified_total, total_width);
             off = opened.end;
         }
         assert_eq!(off, total_width);

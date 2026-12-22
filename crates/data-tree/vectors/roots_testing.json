@@ -10,39 +10,39 @@
       "data_size": 1,
       "chunk_count": 1,
       "chunk_roots": [
-        "af13705b737995c9433bc7e05c8abfccdacc0ca7ae3a08ce01dc7d50d60df81a"
+        "c0cf9399edcdf3e2f108be64696a6b5537ef993957ffb8ff56ba653e48958f0a"
       ],
       "chunk_leaves": [
-        "f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382"
+        "dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5"
       ],
-      "data_root": "f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382",
-      "data_commitment": "fe1e836ac9a2462f1165f1dffd55281f6b835bed57692a6ba605f1c573cfa679"
+      "data_root": "dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5",
+      "data_commitment": "d7db6cb5dbd8f18ef7909908f608c4527f1ac38314a11f3b4a2f06726e284d4a"
     },
     {
       "pattern": "mod251",
       "data_size": 8,
       "chunk_count": 1,
       "chunk_roots": [
-        "717dbbd6be5e6e2f8255a1822d2a7558f53e86f16c6ddb592f1c521d3d34e85e"
+        "f8e19e00d42d01ff937628921a14bf3aef1badb3e833e733af5e314334efc7c2"
       ],
       "chunk_leaves": [
-        "7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c"
+        "7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49"
       ],
-      "data_root": "7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c",
-      "data_commitment": "d5dfed24f995792ff09f38d684c71f3a95f7d58f85552948d10db8b4a10b6fd4"
+      "data_root": "7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49",
+      "data_commitment": "a1968637b883542680d8e3ea89860693dc174ecd3a54d7a0d7f68642f29cb3c4"
     },
     {
       "pattern": "mod251",
       "data_size": 9,
       "chunk_count": 1,
       "chunk_roots": [
-        "fc951dfc5ae1589ac7bc6425e18503c990363668e2025631a7d6ee9bc375b52e"
+        "4b258dfa9b043ce17e628bf27344135952a57c430411b7e04d8f1098c6bdb003"
       ],
       "chunk_leaves": [
-        "64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e"
+        "d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3"
       ],
-      "data_root": "64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e",
-      "data_commitment": "06b9ce11cff4f92e38466cc26f076b2195f5c04260552d2651393e5ffd604036"
+      "data_root": "d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3",
+      "data_commitment": "ff10ee1796e0879d3810532318b91751c2eee2b9fedb982d73d5c21a281dbe52"
     },
     {
       "pattern": "mod251",
@@ -63,14 +63,14 @@
       "chunk_count": 2,
       "chunk_roots": [
         "9bc1d6b14cb04a4acda3312b111b693759b2105d04fd85f0c4a42a12b8157fe0",
-        "8150a181a277f9f0eaa0c662b34754cb24837016f177832cc422216e22cde79c"
+        "8474200d1dfd488ef2491b2ef3442a6a3b7a62b0b8c097ecedb70b814fe92ee2"
       ],
       "chunk_leaves": [
         "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
-        "064ba0f341c791e0aed921211e6f07850ddcee3af61aa5da0a7a2740e71ca383"
+        "a6de7c550625fa4809f167086ec74cc0246eba95efa45dbc647bc94ff415dadb"
       ],
-      "data_root": "92e460157dc6ff6b6932a47d88072910ebf513dc7936158f800cdc15c508be2d",
-      "data_commitment": "0e32792f72d73cfa263ab6c5dfdec20018f994c1bd439f486c4cb9c128465912"
+      "data_root": "7a30db5bcdad151f8fb0d45628ad38e5cac50045d6ae4ced02756d9a934e6755",
+      "data_commitment": "fcf4a2f5fae927bbfabcb757ac7e468295589b819ce6b7c5dd09258560bbf787"
     },
     {
       "pattern": "mod251",
@@ -80,16 +80,16 @@
         "9bc1d6b14cb04a4acda3312b111b693759b2105d04fd85f0c4a42a12b8157fe0",
         "ecdeaa653c2ebfbe69840880cd8698c6b7fd34990d80674d7eacd1adca35e3dc",
         "7405ba8c3e47f4e6801ebe82f359b2ef77c686214b57faac553e185f5042edab",
-        "0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2"
+        "3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7c"
       ],
       "chunk_leaves": [
         "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
         "6c8bd4c4c53188a25235b9b7aa7f587c3d1fbd80da983379561eeb3f9b10e816",
         "9f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd3972",
-        "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742"
+        "0171795a70e762f8faf1d79ca15438c7846419c3f5611e240182b1c1279c953a"
       ],
-      "data_root": "fbe819b8e5a6a056cfd8d4b8243d5c5c6693afea2912bab29f2f7de68729e29b",
-      "data_commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05"
+      "data_root": "a6f282feab927c626bb97531beaaff8fa33eaaf7ca42a0a0d2b33f5f96d3ae82",
+      "data_commitment": "75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b"
     },
     {
       "pattern": "mod251",

@@ -2,7 +2,6 @@ mod builder;
 mod builder_props;
 mod depth;
 mod differential;
-mod empty_siblings;
 mod geometry;
 mod geometry_binding;
 mod geometry_props;
@@ -20,9 +19,7 @@ mod tags;
 mod vectors;
 
 use crate::types::{DataCommitment, DataPath, DataRoot, IngressPath, IngressRoot, NodeHash};
-use crate::{
-    Geometry, NotedError, NotedTreeDomain, SubtreeHeight, TaggedHashDomain, VerifyError, empty,
-};
+use crate::{Geometry, NotedError, NotedTreeDomain, TaggedHashDomain, VerifyError};
 
 /// `be32(c) ‖ R_c`, the start of a chunk path (spec §5).
 fn chunk_root_item(chunk_index: u32, chunk_root: &NodeHash) -> Vec<u8> {
@@ -108,6 +105,7 @@ fn verify_segment_range(
     commitment: &DataCommitment,
     data_size: u64,
     first_segment: u64,
+    segment_count: u64,
     bytes: &[u8],
     proof: &[u8],
 ) -> Result<(), VerifyError> {
@@ -116,6 +114,7 @@ fn verify_segment_range(
         commitment,
         data_size,
         first_segment,
+        segment_count,
         bytes,
         &DataPath::from_untrusted_bytes(proof.to_vec()),
     )
@@ -254,9 +253,4 @@ fn pattern(byte_length: usize) -> Vec<u8> {
 fn assert_hex(actual: &[u8], hex_str: &str) {
     let expected = hex::decode(hex_str).unwrap_or_else(|err| panic!("hex {hex_str}: {err}"));
     assert_eq!(actual, expected.as_slice(), "{hex_str}");
-}
-
-/// `empty(k)` at a height the test knows is at most `MAX_SUBTREE_HEIGHT`.
-fn empty_at_height(height: u32) -> NodeHash {
-    empty(SubtreeHeight::new(height).expect("test height is at most MAX_SUBTREE_HEIGHT"))
 }

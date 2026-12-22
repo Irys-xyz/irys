@@ -2,9 +2,10 @@
 //! The node has chunk paths and no bytes. The holder has only the two end chunks.
 
 use irys_data_tree::{
-    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, NotedProof, NotedRoot,
-    NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry, VerifyError, chunk_root_range_proof,
-    data_commitment, segment_range_proof_from_chunk_range_part, verify_noted_path,
+    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, NotedError, NotedProof,
+    NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry, VerifyError,
+    chunk_root_range_proof, data_commitment, segment_range_proof_from_chunk_range_part,
+    verify_noted_path,
 };
 
 use super::{verify_segment, verify_segment_range};
@@ -188,21 +189,22 @@ fn reader(
     // geometry the caller trusts, not from the answer.
     let mut entry = answer.entry;
     entry.chunk_size = trusted.geometry.chunk_size();
-    let _opened = verify_noted_path::<TxRootDomain>(
+    let (_opened, total_width) = verify_noted_path::<TxRootDomain>(
         trusted.tx_root,
         answer.index,
         answer.tx_count,
-        trusted.block_total,
         &NotedProof::from_receipt(answer.tx_path.clone()),
         &entry,
     )
     .map_err(Reject::TxPath)?;
+    assert_eq!(total_width, trusted.block_total);
     let commitment = commitment(trusted.geometry, &entry);
     verify_segment_range(
         trusted.geometry,
         &commitment,
         entry.data_size,
         trusted.first,
+        trusted.count,
         bytes,
         proof,
     )
@@ -330,12 +332,12 @@ fn check_cross_layer_binding(
     // Chunk size is not in the entry hash. The reader takes the width from the
     // trusted geometry. Testing data is 99 bytes (width 4 in testing, 1 in
     // mainnet); mainnet data is 786,435 bytes (width 4 in mainnet, 24,577 in
-    // testing). The noted path opens [1, 5), so the other geometry fails the
-    // range-width check.
-    let (other_geometry, expected_width) = if *geometry == Geometry::TESTING {
-        (Geometry::MAINNET, 1)
+    // testing). The Merkle sum tree hashes leaf width directly into the leaf,
+    // so the wrong geometry fails root verification.
+    let other_geometry = if *geometry == Geometry::TESTING {
+        Geometry::MAINNET
     } else {
-        (Geometry::TESTING, 24_577)
+        Geometry::TESTING
     };
     assert_eq!(
         reader(
@@ -347,12 +349,9 @@ fn check_cross_layer_binding(
             bytes,
             proof,
         ),
-        Err(Reject::TxPath(NotedVerifyError::RangeWidthMismatch {
-            expected: expected_width,
-            actual: 4,
-            actual_start: 1,
-            actual_end: 5,
-        }))
+        Err(Reject::TxPath(NotedVerifyError::Noted(
+            NotedError::RootMismatch
+        )))
     );
 }
 

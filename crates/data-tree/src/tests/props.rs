@@ -63,7 +63,10 @@ fn check_chunk(
             flipped_proof,
         )
     })?;
-    for segment_index in 0..geometry.segments_per_chunk() {
+    for segment_index in 0..geometry
+        .chunk_segment_count(data_size, chunk_index)
+        .unwrap()
+    {
         check_segment(
             geometry,
             commitment,
@@ -140,7 +143,11 @@ fn check_segment(
         .unwrap_err();
         prop_assert_eq!(err, VerifyError::ChunkRootMismatch);
     }
-    let in_chunk_bytes = usize::try_from(geometry.height()).unwrap() * HASH_SIZE;
+    let data_segments = geometry
+        .chunk_segment_count(data_size, chunk_index)
+        .unwrap();
+    let in_chunk_bytes =
+        usize::try_from(crate::depth(segment_index, data_segments).unwrap()).unwrap() * HASH_SIZE;
     check_proof_mutation(
         proof.into_bytes(),
         crate::SEGMENT_INDEX_LEN,

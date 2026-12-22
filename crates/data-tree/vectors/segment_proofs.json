@@ -1,5 +1,5 @@
 {
-  "description": "Segment proofs: be16(segment_index), the in-chunk siblings, then the chunk proof, one hex string (spec §5, §10). Mainnet geometry, mod251: every segment of every chunk for chunk count 1 and 2 (full uploads); segments (3, 5), (3, 31), (3, 32), and (3, 63) of the 917504-byte upload; and segment (0, 1) of 4097 bytes, which is 1 byte. Testing geometry, mod251: the printed proof at data_size 112, chunk 3, segment 1. Testing geometry, n = 20: segments 0 and 1 verify against the commitment whose leaf 3 is 32 bytes of 0xAB instead of empty(0) (spec §5). replaced_leaf names that leaf. size_proof is true when (chunk_index, segment_index) is rightmost_segment(data_size), computed from data_size (spec §5, §9). Every honest upload here has that case.",
+  "description": "Segment proofs: be16(segment_index), the in-chunk siblings, then the chunk proof, one hex string (spec §5, §10). Mainnet geometry, mod251: every segment of every chunk for chunk count 1 and 2 (full uploads); segments (3, 5) and (3, 31) of the 917504-byte upload; and segment (0, 1) of 4097 bytes, which is 1 byte. Testing geometry, mod251: the printed proof at data_size 112, chunk 3, segment 1. size_proof is true when (chunk_index, segment_index) is rightmost_segment(data_size), computed from data_size (spec §5, §9). Every honest upload here has that case.",
   "cases": [
     {
       "geometry": {
@@ -2892,8 +2892,8 @@
       "segment_index": 5,
       "segment_length": 4096,
       "chunk_count": 4,
-      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
-      "proof": "00054040ed7e90fe000fa9cd20920f4f46ac466508c132e54ef12594fc124d476173baef85b42fe7c9658516345b357680c31b8701c8dd0fa7d58542a3a45d00a26f8a61b914833538138b37e68604d16791451e3e9fd5cc72b258f42c79953fe66fe0fcdeb592f7848b31c279c16cf48404f241f82a57cf8a31f941a59213efa7acab6073bc9801e449195256ae1afeca1828c20d7839be7a3ac8e01d9c3793a21c1adbc145f9ef503c46250864defa434a631838af0ad033af90165efbec2fb4ee00000003dc7711f2d7d522f705e134ab339d48d21736122ae9fd54c087a706d2b101fef210d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
+      "data_commitment": "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42",
+      "proof": "00054040ed7e90fe000fa9cd20920f4f46ac466508c132e54ef12594fc124d476173baef85b42fe7c9658516345b357680c31b8701c8dd0fa7d58542a3a45d00a26f8a61b914833538138b37e68604d16791451e3e9fd5cc72b258f42c79953fe66fe0fcdeb592f7848b31c279c16cf48404f241f82a57cf8a31f941a59213efa7acab6073bc9801e449195256ae1afeca1828c20d7839be7a3ac8e01d9c3793a21c00000003b73369b798ee7b51c1f3809d5364088e086bf49be135ecbb68c4791a05d0482f10d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
       "size_proof": false
     },
     {
@@ -2907,39 +2907,9 @@
       "segment_index": 31,
       "segment_length": 4096,
       "chunk_count": 4,
-      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
-      "proof": "001fe33ae479784290dd6a07dbc73f222f8de8b977745ef2b5f8893f66fbbc8d9db4ee088b6b0170ae14b982c1974f33de420cb3708342fa2d127fb06315dd2c9203ec4756e427c36117492955628e0520fc6e050455ab83d7cc6cd012e643480d9093fa7ac9f7319b1bff53fd53a94ff687319123c20398e49a48d14d6cc149b837ce1f79a3d8e12939bbf334c2a2da10f9e3a10ec6127520f1065646ba2309982f1adbc145f9ef503c46250864defa434a631838af0ad033af90165efbec2fb4ee00000003dc7711f2d7d522f705e134ab339d48d21736122ae9fd54c087a706d2b101fef210d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
+      "data_commitment": "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42",
+      "proof": "001fe33ae479784290dd6a07dbc73f222f8de8b977745ef2b5f8893f66fbbc8d9db4ee088b6b0170ae14b982c1974f33de420cb3708342fa2d127fb06315dd2c9203ec4756e427c36117492955628e0520fc6e050455ab83d7cc6cd012e643480d9093fa7ac9f7319b1bff53fd53a94ff687319123c20398e49a48d14d6cc149b837ce1f79a3d8e12939bbf334c2a2da10f9e3a10ec6127520f1065646ba2309982f00000003b73369b798ee7b51c1f3809d5364088e086bf49be135ecbb68c4791a05d0482f10d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
       "size_proof": true
-    },
-    {
-      "geometry": {
-        "chunk_size": 262144,
-        "segments_per_chunk": 64
-      },
-      "pattern": "mod251",
-      "data_size": 917504,
-      "chunk_index": 3,
-      "segment_index": 32,
-      "segment_length": 0,
-      "chunk_count": 4,
-      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
-      "proof": "00208eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf1060b71a917aef39dec55cb01eaec8ed007d0998faec230687cafe206d931795c7c27231da09af16b952e2ee4ea83b3ac1f013374587722fb59181c7edbccae704e60cfd6af90371ca4361fb7265793e4894f4da850ca7f1982e15855f7d74a9bdb73369b798ee7b51c1f3809d5364088e086bf49be135ecbb68c4791a05d0482f00000003dc7711f2d7d522f705e134ab339d48d21736122ae9fd54c087a706d2b101fef210d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
-      "size_proof": false
-    },
-    {
-      "geometry": {
-        "chunk_size": 262144,
-        "segments_per_chunk": 64
-      },
-      "pattern": "mod251",
-      "data_size": 917504,
-      "chunk_index": 3,
-      "segment_index": 63,
-      "segment_length": 0,
-      "chunk_count": 4,
-      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
-      "proof": "003f8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf1060b71a917aef39dec55cb01eaec8ed007d0998faec230687cafe206d931795c7c27231da09af16b952e2ee4ea83b3ac1f013374587722fb59181c7edbccae704e60cfd6af90371ca4361fb7265793e4894f4da850ca7f1982e15855f7d74a9bdb73369b798ee7b51c1f3809d5364088e086bf49be135ecbb68c4791a05d0482f00000003dc7711f2d7d522f705e134ab339d48d21736122ae9fd54c087a706d2b101fef210d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
-      "size_proof": false
     },
     {
       "geometry": {
@@ -2952,8 +2922,8 @@
       "segment_index": 1,
       "segment_length": 1,
       "chunk_count": 1,
-      "data_commitment": "5d9844ccb285f0e8a4b4f2012d54f4aa32daf1a3cce1e5a3e2ede14992f6c8c4",
-      "proof": "0001564da59c36c50735b4b65d1e531157a2ba70b491fa189f26b58d4d83d9921d8da642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf1060b71a917aef39dec55cb01eaec8ed007d0998faec230687cafe206d931795c7c27231da09af16b952e2ee4ea83b3ac1f013374587722fb59181c7edbccae704e60cfd6af90371ca4361fb7265793e4894f4da850ca7f1982e15855f7d74a9bd1adbc145f9ef503c46250864defa434a631838af0ad033af90165efbec2fb4ee000000002db985bf524fbe22f952925a5de149e3d56a405a0b8f9e1cc1ec1fd3e2db7a3f",
+      "data_commitment": "e74a0e53f333dd859f61eb121e215971b03812eb726c578834cc7ef8305026aa",
+      "proof": "0001564da59c36c50735b4b65d1e531157a2ba70b491fa189f26b58d4d83d9921d8d00000000b56662d27449c7b926f7c059b761da32f0eefd90cd765dd9c22941ade1db18ba",
       "size_proof": true
     },
     {
@@ -2967,47 +2937,9 @@
       "segment_index": 1,
       "segment_length": 8,
       "chunk_count": 4,
-      "data_commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
-      "proof": "0001c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10000000030fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c29f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
+      "data_commitment": "75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b",
+      "proof": "0001c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31000000033a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7c9f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
       "size_proof": true
-    },
-    {
-      "geometry": {
-        "chunk_size": 32,
-        "segments_per_chunk": 4
-      },
-      "pattern": "mod251",
-      "data_size": 20,
-      "chunk_index": 0,
-      "segment_index": 0,
-      "segment_length": 8,
-      "chunk_count": 1,
-      "data_commitment": "31879e94c53720b0cb0bc506bbe99a0b74083b98688a3bf213541f6b7decbb76",
-      "proof": "00002c6700c48e14494fde32d5b7a10de5a25fa1e0d59176cda8de85520b66f84c2240e3fb96845df4a629c5e04050a061b30ca4636a1930b1b689ea1bab4471a493000000002382068b47aceab9d4b4dbec42615ffbe6d1064df2cf1b82f68d33f8ed8e645e",
-      "size_proof": false,
-      "replaced_leaf": {
-        "leaf_index": 3,
-        "hash": "abababababababababababababababababababababababababababababababab"
-      }
-    },
-    {
-      "geometry": {
-        "chunk_size": 32,
-        "segments_per_chunk": 4
-      },
-      "pattern": "mod251",
-      "data_size": 20,
-      "chunk_index": 0,
-      "segment_index": 1,
-      "segment_length": 8,
-      "chunk_count": 1,
-      "data_commitment": "31879e94c53720b0cb0bc506bbe99a0b74083b98688a3bf213541f6b7decbb76",
-      "proof": "0001f8e19e00d42d01ff937628921a14bf3aef1badb3e833e733af5e314334efc7c240e3fb96845df4a629c5e04050a061b30ca4636a1930b1b689ea1bab4471a493000000002382068b47aceab9d4b4dbec42615ffbe6d1064df2cf1b82f68d33f8ed8e645e",
-      "size_proof": false,
-      "replaced_leaf": {
-        "leaf_index": 3,
-        "hash": "abababababababababababababababababababababababababababababababab"
-      }
     }
   ]
 }

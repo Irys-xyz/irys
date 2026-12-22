@@ -3291,7 +3291,7 @@ mod tests {
         0x67,
         |h: &mut IrysBlockHeader| {
             h.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
-            h.poa.tx_path = Some(Base64(vec![]));
+            h.poa.data_path = Some(Base64(vec![]));
         },
         "PoA must carry tx_path and data_path both non-empty, or neither"
     )]

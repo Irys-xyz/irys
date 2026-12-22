@@ -20,7 +20,7 @@
 
 use rstest::rstest;
 
-use super::{chunk_root_item, empty_at_height, pattern};
+use super::{chunk_root_item, pattern};
 use super::{verify_chunk, verify_segment};
 use crate::DataTree;
 use crate::error::VerifyError;
@@ -359,17 +359,10 @@ impl<'a> Claim<'a> {
         ) == Some(honest_root)
     }
 
-    /// Every in-chunk sibling at or past the claimed data-segment count is `empty(ℓ)` (spec §5).
-    fn pins_hold(&self, in_chunk_siblings: &[u8]) -> bool {
-        let data_segment_count = self.segment_index + 1;
-        in_chunk_siblings
-            .chunks_exact(HASH_SIZE)
-            .enumerate()
-            .all(|(level, sibling)| {
-                let level = u32::try_from(level).unwrap();
-                let start = ((self.segment_index >> level) ^ 1) << level;
-                start < data_segment_count || sibling == empty_at_height(level).as_bytes()
-            })
+    /// Unpadded RFC 9162 has no empty-sibling pin; every sibling in the
+    /// in-chunk proof is real.
+    fn pins_hold(&self, _in_chunk_siblings: &[u8]) -> bool {
+        true
     }
 
     fn label(&self) -> String {
@@ -428,20 +421,25 @@ fn honest_chunk_proofs(geometry: &Geometry, data: &[u8], tree: &DataTree) -> Vec
 }
 
 fn honest_segment_proofs(geometry: &Geometry, data: &[u8], tree: &DataTree) -> Vec<HonestProof> {
+    let data_size = tree.data_size();
     let mut proofs = Vec::new();
     for chunk_index in 0..tree.chunk_count() {
         let chunk = chunk_bytes(geometry, data, chunk_index);
-        for segment_index in 0..geometry.segments_per_chunk() {
+        let segment_count = geometry
+            .chunk_segment_count(data_size, chunk_index)
+            .unwrap();
+        for segment_index in 0..segment_count {
             let proof = tree
                 .segment_proof(chunk_index, segment_index, &chunk)
                 .unwrap();
+            let in_chunk_depth = crate::depth(segment_index, segment_count).unwrap();
             proofs.push(HonestProof::split(
                 chunk_index,
                 segment_index,
                 segment_bytes(geometry, &chunk, segment_index),
                 &proof,
                 SEGMENT_INDEX_LEN,
-                usize::try_from(geometry.height()).unwrap() * HASH_SIZE,
+                usize::try_from(in_chunk_depth).unwrap() * HASH_SIZE,
             ));
         }
     }

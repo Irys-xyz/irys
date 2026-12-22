@@ -193,10 +193,9 @@ impl TxLeafBinding {
     pub fn check_stored_path(&self, path_hash: H256, tx_path: &[u8]) -> eyre::Result<()> {
         const NOTED_STEP: usize = 32 + size_of::<u64>();
         eyre::ensure!(
-            !tx_path.is_empty()
-                && tx_path.len().is_multiple_of(NOTED_STEP)
+            tx_path.len().is_multiple_of(NOTED_STEP)
                 && tx_path.len() <= irys_types::max_tx_path_len(),
-            "stored tx_path length is not 40 bytes times 1 to 33 noted steps"
+            "stored tx_path length is not 40 bytes times 0 to 32 noted steps"
         );
         eyre::ensure!(
             crate::tx_path_derive::tx_path_hash(self.tx_entry_hash(), tx_path) == path_hash,

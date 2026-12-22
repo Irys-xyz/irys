@@ -52,12 +52,10 @@ pub enum SizeError {
         /// Chunk count for the data size.
         chunk_count: u32,
     },
-    /// Segment index `j` is not strictly below the applicable segment count.
+    /// Segment index `j` is not strictly below the chunk's real segment count.
     ///
-    /// For ingress segment openings this is the chunk's real, non-empty
-    /// segment count. Other APIs use the geometry's `segments_per_chunk`.
     /// A single-segment proof whose embedded `be16(s)` is not strictly below
-    /// `segments_per_chunk` uses this error as well.
+    /// that count uses this error as well.
     #[error("segment index {segment_index} is outside 0..{segments_per_chunk}")]
     SegmentIndexOutOfRange {
         /// Rejected segment index (`j`).
@@ -196,10 +194,10 @@ pub enum VerifyError {
         /// Length of the supplied slice.
         actual: u64,
     },
-    /// `bytes` does not end on the boundary of the derived segment range.
+    /// `bytes` does not have the exact byte length of the requested segment range.
     #[error("segment range length {actual} does not match {expected}")]
     InvalidSegmentRangeLength {
-        /// Byte length required by the derived range.
+        /// Byte length required by the requested range.
         expected: u64,
         /// Length of the supplied slice.
         actual: u64,
@@ -245,9 +243,8 @@ pub enum VerifyError {
     },
     /// The proof does not open the anchored commitment or ingress root (spec §5, §12).
     ///
-    /// A bad climb, a climbed root that does not match the commitment, an
-    /// in-chunk sibling that must be empty but is not, and an index outside a
-    /// valid ingress range all fail here.
+    /// A bad climb, a climbed root that does not match the commitment, and an
+    /// index outside a valid ingress range all fail here.
     #[error("commitment does not match")]
     CommitmentMismatch,
 }
@@ -287,14 +284,6 @@ pub enum NotedError {
         /// Supplied leaf count.
         leaf_count: usize,
     },
-    /// The total width is inconsistent with the leaf count (non-zero for an empty tree, or below the leaf count for a non-empty tree).
-    #[error("noted total width {total_width} is invalid for leaf count {leaf_count}")]
-    InvalidTotalWidth {
-        /// Supplied total width.
-        total_width: u64,
-        /// Supplied leaf count.
-        leaf_count: usize,
-    },
     /// The leaf index and count do not identify a leaf.
     #[error("noted leaf index {leaf_index} is outside 0..{leaf_count}")]
     LeafIndexOutOfRange {
@@ -303,7 +292,7 @@ pub enum NotedError {
         /// Supplied leaf count.
         leaf_count: usize,
     },
-    /// The proof is not exactly one 40-byte leaf step and one 40-byte step per level.
+    /// The proof is not exactly `depth` 40-byte sibling steps.
     #[error("noted proof length {actual} does not match {expected}")]
     InvalidProofLength {
         /// Byte length required by `(leaf_index, leaf_count)`.
@@ -311,62 +300,23 @@ pub enum NotedError {
         /// Supplied byte length.
         actual: usize,
     },
-    /// The leaf end is 0, or its derived start is not below its end.
-    #[error("noted leaf range is not positive")]
-    InvalidLeafNote,
-    /// The leaf end exceeds the tree's total width.
-    #[error("noted leaf end {end} exceeds total width {total_width}")]
-    EndExceedsTotalWidth {
-        /// Opened leaf end.
-        end: u64,
-        /// Committed tree total width.
-        total_width: u64,
-    },
-    /// The last leaf's end does not equal the tree's total width.
-    #[error("last noted leaf end {end} does not match total width {total_width}")]
-    LastLeafEndMismatch {
-        /// Opened last leaf end.
-        end: u64,
-        /// Committed tree total width.
-        total_width: u64,
-    },
-    /// A pivot for a current right child is not positive and strictly decreasing.
-    #[error("noted right-child pivot is not valid")]
-    InvalidRightPivot,
-    /// A pivot for a current left child does not start at the leaf end and increase.
-    #[error("noted left-child pivot is not valid")]
-    InvalidLeftPivot,
+    /// A sibling step in a noted proof has width 0.
+    #[error("noted sibling width must be greater than 0")]
+    ZeroSiblingWidth,
+    /// Accumulated subtree width in a noted proof overflows `u64`.
+    #[error("noted subtree width overflows u64")]
+    WidthOverflow,
     /// The proof does not open the supplied root.
     #[error("noted root does not match")]
     RootMismatch,
 }
 
-/// A typed noted proof did not open the expected entry and range width.
+/// A typed noted proof did not open the expected entry and range offset.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NotedVerifyError {
-    /// The noted tree rejected the proof structure or entry size.
+    /// The noted tree rejected the proof structure, entry, or width.
     #[error(transparent)]
     Noted(#[from] NotedError),
-    /// The proof opened another entry value.
-    #[error("noted proof opened entry {actual:?} instead of {expected:?}")]
-    EntryMismatch {
-        /// Value derived from the expected entry.
-        expected: [u8; 32],
-        /// Value opened by the proof.
-        actual: [u8; 32],
-    },
-    /// The opened range width differs from the entry size.
-    #[error("noted proof range width {actual} does not match entry size {expected}")]
-    RangeWidthMismatch {
-        /// Size derived from the expected entry.
-        expected: u64,
-        /// Width opened by the proof.
-        actual: u64,
-        /// Opened range start.
-        actual_start: u64,
-        /// Opened range end.
-        actual_end: u64,
-    },
     /// The opened range does not start at the trusted offset.
     #[error("transaction starts at {actual}, expected trusted offset {expected}")]
     StartMismatch {

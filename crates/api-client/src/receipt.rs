@@ -92,7 +92,8 @@ pub enum TrustedCanonicalBlock {
     ///
     /// The caller's trusted `block_hash` must already be canonical for this
     /// `chain_id`. Requires a version 2 receipt with `header_proof` present;
-    /// `previous_total_chunks` is derived from `total_chunks - receipt.block_chunks`.
+    /// `previous_total_chunks` is derived from `total_chunks - total_width`
+    /// where `total_width` is opened from the Merkle sum tree `tx_path`.
     HeaderProof { block_hash: H256 },
 }
 
@@ -241,16 +242,18 @@ impl IrysApiClient {
             .map_err(ReceiptClientError::Fetch)?
             .ok_or(ReceiptClientError::NotFound)?;
 
-        let canonical = if receipt.header_proof.is_some() {
+        let canonical = if receipt.proof.header_proof.is_some() {
             trust
-                .canonical_block_for_header_proof(receipt.block_hash, ledger)
+                .canonical_block_for_header_proof(receipt.proof.block_hash, ledger)
                 .await?
         } else {
-            trust.canonical_block(receipt.block_hash, ledger).await?
+            trust
+                .canonical_block(receipt.proof.block_hash, ledger)
+                .await?
         };
         let Some(canonical) = canonical else {
             return Err(ReceiptClientError::BlockNotCanonical {
-                block_hash: receipt.block_hash,
+                block_hash: receipt.proof.block_hash,
             });
         };
         let geometry = trust.geometry().await?;
@@ -262,21 +265,22 @@ impl IrysApiClient {
                         anchor.ledger_id
                     )));
                 }
-                verify_tx_receipt_against_anchor(tx_id, &receipt, &anchor, &geometry)?
+                verify_tx_receipt_against_anchor(tx_id, &receipt.proof, &anchor, &geometry)?
             }
             TrustedCanonicalBlock::Live { header, .. } => {
                 let chain_id = trust.chain_id().await?;
-                verify_tx_receipt(tx_id, ledger, &receipt, &header, chain_id, &geometry)?
+                verify_tx_receipt(tx_id, ledger, &receipt.proof, &header, chain_id, &geometry)?
             }
             TrustedCanonicalBlock::HeaderProof { block_hash } => {
                 let header_proof = receipt
+                    .proof
                     .header_proof
                     .as_ref()
                     .ok_or(TxReceiptError::Version2HeaderRequired)?;
                 verify_tx_receipt_with_header_proof(
                     tx_id,
                     ledger,
-                    &receipt,
+                    &receipt.proof,
                     header_proof,
                     block_hash,
                     &geometry,
@@ -320,6 +324,7 @@ impl IrysApiClient {
             .ok_or(ReceiptClientError::NotFound)?;
 
         let header_proof = receipt
+            .proof
             .header_proof
             .as_ref()
             .ok_or(TxReceiptError::Version2HeaderRequired)?;
@@ -327,7 +332,7 @@ impl IrysApiClient {
         verify_tx_receipt_with_header_proof(
             tx_id,
             ledger,
-            &receipt,
+            &receipt.proof,
             header_proof,
             trusted_block_hash,
             geometry,
@@ -558,15 +563,15 @@ impl TrustedChain for HttpTrustedChain {
         };
         // The route fills both fields from the request. A reply that names
         // another transaction or ledger is not this inclusion.
-        if receipt.tx_id != tx_id || receipt.ledger_id != u32::from(ledger) {
+        if receipt.proof.tx_id != tx_id || receipt.proof.ledger_id != u32::from(ledger) {
             return Err(missing(eyre!(
                 "trusted receipt names tx {} ledger {} but the request was tx {tx_id} ledger {ledger}",
-                receipt.tx_id,
-                receipt.ledger_id
+                receipt.proof.tx_id,
+                receipt.proof.ledger_id
             )));
         }
         Ok(Some(TrustedReceipt {
-            block_hash: receipt.block_hash,
+            block_hash: receipt.proof.block_hash,
             status: receipt.status,
         }))
     }
@@ -765,20 +770,21 @@ mod tests {
         .unwrap();
         let block_hash = H256::repeat_byte(0x44);
         let receipt = TxReceipt {
-            block_hash,
-            ledger_id,
-            tx_id: tx.id,
-            leaf_index: 0,
-            leaf_count: 1,
-            block_chunks: 1,
-            data_root: tx.data_root,
-            data_size: tx.data_size,
-            prefix_size: tx.prefix_size,
-            metadata_format: tx.metadata_format,
-            tx_path: irys_types::Base64(proofs[0].proof.clone()),
+            proof: irys_types::TxInclusionProof {
+                block_hash,
+                ledger_id,
+                tx_id: tx.id,
+                leaf_index: 0,
+                leaf_count: 1,
+                data_root: tx.data_root,
+                data_size: tx.data_size,
+                prefix_size: tx.prefix_size,
+                metadata_format: tx.metadata_format,
+                tx_path: irys_types::Base64(proofs[0].proof.clone()),
+                header_proof: None,
+            },
             status: TxReceiptStatus::Pending,
             chunk_range: None,
-            header_proof: None,
         };
         let canonical = TrustedCanonicalBlock::Indexed {
             height,
@@ -919,25 +925,25 @@ mod tests {
         let (receipt, _, _) = receipt_fixture(DataLedger::Submit, Geometry::MAINNET, 32, 11);
         let srv = serve_json(&receipt);
         let trusted = HttpTrustedChain::new(IrysApiClient::default(), srv.addr())
-            .trusted_receipt(receipt.tx_id, DataLedger::Submit)
+            .trusted_receipt(receipt.proof.tx_id, DataLedger::Submit)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
             (trusted.block_hash, trusted.status),
-            (receipt.block_hash, TxReceiptStatus::Pending)
+            (receipt.proof.block_hash, TxReceiptStatus::Pending)
         );
         srv.shutdown();
 
         for mutate in [
-            |r: &mut TxReceipt| r.tx_id = H256::repeat_byte(0x02),
-            |r: &mut TxReceipt| r.ledger_id = DataLedger::Publish.get_id(),
+            |r: &mut TxReceipt| r.proof.tx_id = H256::repeat_byte(0x02),
+            |r: &mut TxReceipt| r.proof.ledger_id = DataLedger::Publish.get_id(),
         ] {
             let mut tampered = receipt.clone();
             mutate(&mut tampered);
             let srv = serve_json(&tampered);
             let got = HttpTrustedChain::new(IrysApiClient::default(), srv.addr())
-                .trusted_receipt(receipt.tx_id, DataLedger::Submit)
+                .trusted_receipt(receipt.proof.tx_id, DataLedger::Submit)
                 .await;
             srv.shutdown();
             assert!(matches!(
@@ -989,7 +995,7 @@ mod tests {
                 block_hash: if hide {
                     H256::repeat_byte(0x11)
                 } else {
-                    receipt.block_hash
+                    receipt.proof.block_hash
                 },
                 canonical,
                 trusted_block_hash: trusted_hash,
@@ -997,7 +1003,7 @@ mod tests {
             };
             let srv = serve_json(&receipt);
             let got = IrysApiClient::default()
-                .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.tx_id, req_l)
+                .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.proof.tx_id, req_l)
                 .await;
             srv.shutdown();
             match expect {
@@ -1005,12 +1011,17 @@ mod tests {
                     let v = got.expect(label);
                     assert_eq!(
                         (v.status(), v.block_hash(), v.tx_id(), v.ledger_id()),
-                        (st, receipt.block_hash, receipt.tx_id, u32::from(req_l)),
+                        (
+                            st,
+                            receipt.proof.block_hash,
+                            receipt.proof.tx_id,
+                            u32::from(req_l)
+                        ),
                         "{label}"
                     );
                 }
                 Exp::NotCanonical => assert!(
-                    matches!(got, Err(ReceiptClientError::BlockNotCanonical { block_hash }) if block_hash == receipt.block_hash),
+                    matches!(got, Err(ReceiptClientError::BlockNotCanonical { block_hash }) if block_hash == receipt.proof.block_hash),
                     "{label}: {got:?}"
                 ),
                 Exp::Missing => assert!(
@@ -1033,7 +1044,7 @@ mod tests {
                 .fetch_verified_tx_receipt(
                     srv.addr(),
                     &MockTrust::MustNotBeCalled,
-                    receipt.tx_id,
+                    receipt.proof.tx_id,
                     S,
                 )
                 .await;
@@ -1051,7 +1062,7 @@ mod tests {
         // Trusted chain failure is classified as MissingTrustedData.
         let srv = serve_json(&receipt);
         let got = IrysApiClient::default()
-            .fetch_verified_tx_receipt(srv.addr(), &MockTrust::Failing, receipt.tx_id, S)
+            .fetch_verified_tx_receipt(srv.addr(), &MockTrust::Failing, receipt.proof.tx_id, S)
             .await;
         srv.shutdown();
         assert!(matches!(
@@ -1315,7 +1326,7 @@ mod tests {
     #[tokio::test]
     async fn failed_proof_reads_config_once_and_skips_trusted_receipt() {
         let (receipt, _, _) = receipt_fixture(DataLedger::Submit, Geometry::MAINNET, 32, 8);
-        let (hash, prev) = (receipt.block_hash, H256::repeat_byte(0x11));
+        let (hash, prev) = (receipt.proof.block_hash, H256::repeat_byte(0x11));
         let child_hdr = header_json(false, 8, hash, prev, None);
         let parent_hdr = header_json(false, 7, prev, H256::repeat_byte(0x10), None);
         let index = serde_json::to_vec(&vec![index_item(
@@ -1343,7 +1354,12 @@ mod tests {
         let serving = serve_json(&receipt);
         let trust = HttpTrustedChain::new(IrysApiClient::default(), trusted_srv.addr());
         let got = IrysApiClient::default()
-            .fetch_verified_tx_receipt(serving.addr(), &trust, receipt.tx_id, DataLedger::Submit)
+            .fetch_verified_tx_receipt(
+                serving.addr(),
+                &trust,
+                receipt.proof.tx_id,
+                DataLedger::Submit,
+            )
             .await;
         serving.shutdown();
         let paths = trusted_srv.shutdown();
@@ -1399,11 +1415,16 @@ mod tests {
         let geometry = ConsensusConfig::testing().data_tree_geometry().unwrap();
         let (receipt, _, tx_root) = receipt_fixture(ledger, geometry, 0, 11);
         let prev = H256::repeat_byte(0x11);
-        let child_hdr = header_json(false, 11, receipt.block_hash, prev, None);
-        let page =
-            serde_json::to_vec(&vec![index_item(receipt.block_hash, ledger, tx_root, 1)]).unwrap();
+        let child_hdr = header_json(false, 11, receipt.proof.block_hash, prev, None);
+        let page = serde_json::to_vec(&vec![index_item(
+            receipt.proof.block_hash,
+            ledger,
+            tx_root,
+            1,
+        )])
+        .unwrap();
         let receipt_body = serde_json::to_vec(&receipt).unwrap();
-        let h_str = receipt.block_hash.to_string();
+        let h_str = receipt.proof.block_hash.to_string();
         let (cfg_n, info_n) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let trusted_srv = serve_recorded(move |target| {
             let seg = request_segment(target);
@@ -1454,7 +1475,7 @@ mod tests {
         let serving = serve_json(&receipt);
         let trust = HttpTrustedChain::new(IrysApiClient::default(), trusted_srv.addr());
         let got = IrysApiClient::default()
-            .fetch_verified_tx_receipt(serving.addr(), &trust, receipt.tx_id, ledger)
+            .fetch_verified_tx_receipt(serving.addr(), &trust, receipt.proof.tx_id, ledger)
             .await;
         let (serving_paths, trusted_paths) = (serving.shutdown(), trusted_srv.shutdown());
 
@@ -1473,7 +1494,10 @@ mod tests {
             1
         );
         assert!(trusted_paths.iter().all(|p| request_segment(p) != "info"));
-        let expected_url = format!("/v1/tx/{}/receipt?ledger={ledger_param}", receipt.tx_id);
+        let expected_url = format!(
+            "/v1/tx/{}/receipt?ledger={ledger_param}",
+            receipt.proof.tx_id
+        );
         for paths in [&serving_paths, &trusted_paths] {
             let receipts: Vec<_> = paths
                 .iter()
@@ -1530,19 +1554,20 @@ mod tests {
             None
         };
         let receipt = TxReceipt {
-            block_hash: header.block_hash(),
-            ledger_id,
-            tx_id: tx.id,
-            leaf_index: 0,
-            leaf_count: 1,
-            block_chunks: 1,
-            data_root: tx.data_root,
-            data_size: tx.data_size,
-            prefix_size: tx.prefix_size,
-            metadata_format: tx.metadata_format,
-            tx_path: irys_types::Base64(proofs[0].proof.clone()),
+            proof: irys_types::TxInclusionProof {
+                block_hash: header.block_hash(),
+                ledger_id,
+                tx_id: tx.id,
+                leaf_index: 0,
+                leaf_count: 1,
+                data_root: tx.data_root,
+                data_size: tx.data_size,
+                prefix_size: tx.prefix_size,
+                metadata_format: tx.metadata_format,
+                tx_path: irys_types::Base64(proofs[0].proof.clone()),
+                header_proof,
+            },
             chunk_range: None,
-            header_proof,
             status: TxReceiptStatus::Pending,
         };
         (receipt, header, geometry, previous_total_chunks)
@@ -1627,13 +1652,13 @@ mod tests {
         };
         let srv = serve_json(&receipt);
         let verified = IrysApiClient::default()
-            .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.tx_id, DataLedger::Submit)
+            .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.proof.tx_id, DataLedger::Submit)
             .await
             .expect("v2 receipt verifies via header proof");
         srv.shutdown();
 
-        assert_eq!(verified.block_hash(), receipt.block_hash);
-        assert_eq!(verified.tx_id(), receipt.tx_id);
+        assert_eq!(verified.block_hash(), receipt.proof.block_hash);
+        assert_eq!(verified.tx_id(), receipt.proof.tx_id);
         assert_eq!(verified.ledger_chunk_offset(), previous_total_chunks);
         assert_eq!(verified.status(), TxReceiptStatus::Final);
         assert_eq!(trust.header_proof_calls.load(Ordering::SeqCst), 1);
@@ -1653,7 +1678,7 @@ mod tests {
     #[tokio::test]
     async fn v1_receipt_falls_back_to_full_header_without_header_proof() {
         let (receipt, header, geometry, previous_total_chunks) = signed_receipt_fixture(false);
-        assert!(receipt.header_proof.is_none());
+        assert!(receipt.proof.header_proof.is_none());
         let trust = LightCapableTrust {
             geometry,
             chain_id: ConsensusConfig::testing().chain_id,
@@ -1665,13 +1690,13 @@ mod tests {
         };
         let srv = serve_json(&receipt);
         let verified = IrysApiClient::default()
-            .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.tx_id, DataLedger::Submit)
+            .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.proof.tx_id, DataLedger::Submit)
             .await
             .expect("v1 receipt falls back to full header");
         srv.shutdown();
 
-        assert_eq!(verified.block_hash(), receipt.block_hash);
-        assert_eq!(verified.tx_id(), receipt.tx_id);
+        assert_eq!(verified.block_hash(), receipt.proof.block_hash);
+        assert_eq!(verified.tx_id(), receipt.proof.tx_id);
         assert_eq!(verified.ledger_chunk_offset(), previous_total_chunks);
         assert_eq!(verified.status(), TxReceiptStatus::Final);
         assert_eq!(trust.header_proof_calls.load(Ordering::SeqCst), 0);
@@ -1683,16 +1708,16 @@ mod tests {
     async fn v1_receipt_against_header_proof_only_trust_is_rejected() {
         let (receipt, _, _, _) = signed_receipt_fixture(false);
         let trust = MockTrust::Scripted {
-            block_hash: receipt.block_hash,
+            block_hash: receipt.proof.block_hash,
             canonical: TrustedCanonicalBlock::HeaderProof {
-                block_hash: receipt.block_hash,
+                block_hash: receipt.proof.block_hash,
             },
-            trusted_block_hash: Some(receipt.block_hash),
+            trusted_block_hash: Some(receipt.proof.block_hash),
             trusted_status: TxReceiptStatus::Final,
         };
         let srv = serve_json(&receipt);
         let result = IrysApiClient::default()
-            .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.tx_id, DataLedger::Submit)
+            .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.proof.tx_id, DataLedger::Submit)
             .await;
         srv.shutdown();
         assert!(
@@ -1710,6 +1735,7 @@ mod tests {
     async fn tampered_header_proof_fails_without_querying_trusted_receipt() {
         let (mut receipt, header, geometry, _) = signed_receipt_fixture(true);
         receipt
+            .proof
             .header_proof
             .as_mut()
             .expect("v2 header proof")
@@ -1725,7 +1751,7 @@ mod tests {
         };
         let srv = serve_json(&receipt);
         let result = IrysApiClient::default()
-            .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.tx_id, DataLedger::Submit)
+            .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.proof.tx_id, DataLedger::Submit)
             .await;
         srv.shutdown();
         assert!(
@@ -1751,16 +1777,16 @@ mod tests {
         let verified = IrysApiClient::default()
             .fetch_verified_tx_receipt_with_header_proof(
                 srv.addr(),
-                v2_receipt.tx_id,
+                v2_receipt.proof.tx_id,
                 DataLedger::Submit,
-                v2_receipt.block_hash,
+                v2_receipt.proof.block_hash,
                 &geometry,
             )
             .await
             .expect("direct header-proof verification succeeds for V2");
         srv.shutdown();
-        assert_eq!(verified.block_hash(), v2_receipt.block_hash);
-        assert_eq!(verified.tx_id(), v2_receipt.tx_id);
+        assert_eq!(verified.block_hash(), v2_receipt.proof.block_hash);
+        assert_eq!(verified.tx_id(), v2_receipt.proof.tx_id);
         assert_eq!(verified.ledger_chunk_offset(), previous_total_chunks);
 
         let (v1_receipt, _, geometry, _) = signed_receipt_fixture(false);
@@ -1768,9 +1794,9 @@ mod tests {
         let err = IrysApiClient::default()
             .fetch_verified_tx_receipt_with_header_proof(
                 srv.addr(),
-                v1_receipt.tx_id,
+                v1_receipt.proof.tx_id,
                 DataLedger::Submit,
-                v1_receipt.block_hash,
+                v1_receipt.proof.block_hash,
                 &geometry,
             )
             .await

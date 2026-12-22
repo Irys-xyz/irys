@@ -1,5 +1,5 @@
 {
-  "description": "Domain-separated hashes (spec §3, §10). Leaves hash mod251 bytes of length 0, 1, 4095, and 4096. node hashes the 0-byte leaf with the 1-byte leaf. data_commitment is mainnet geometry and data root 0x11 repeated 32 times, at sizes 1, 4096, 262144, 917504, 2^40, and 5 TiB. empty covers heights 0 through 8. chunk_key uses the testing-geometry commitment of 112 mod251 bytes. Chunk indexes are 0, 1, and 2^24, plus 3 so the printed chunk_key is in this file. 2^24 is an input of the hash, not a chunk of that 112-byte tree. chunk_leaf hashes (chunk_index, chunk_root): (0, leaf(\"\")), (1, empty(6)), (2^24, empty(6)), (20971519, empty(6)), the last chunk index of a 5 TiB upload, and (3, R_3) of the testing-geometry 112-byte mod251 upload, the printed chunk leaf.",
+  "description": "Domain-separated hashes (spec §3, §10). Leaves hash mod251 bytes of length 0, 1, 4095, and 4096. node hashes the 0-byte leaf with the 1-byte leaf. data_commitment is mainnet geometry and data root 0x11 repeated 32 times, at sizes 1, 4096, 262144, 917504, 2^40, and 5 TiB. chunk_key uses the testing-geometry commitment of 112 mod251 bytes. Chunk indexes are 0, 1, and 2^24, plus 3 so the printed chunk_key is in this file. 2^24 is an input of the hash, not a chunk of that 112-byte tree. chunk_leaf hashes (chunk_index, chunk_root): (0, leaf(\"\")), (1, leaf([0])), (2^24, leaf([0])), (20971519, leaf([0])), the last chunk index of a 5 TiB upload, and (3, R_3) of the testing-geometry 112-byte mod251 upload, the printed chunk leaf.",
   "cases": [
     {
       "kind": "leaf",
@@ -98,51 +98,6 @@
       "hash": "9af00f2892adb9eee71f30c7b6b5add5692302caf38337c4b182a336e8ee70e2"
     },
     {
-      "kind": "empty",
-      "empty_height": 0,
-      "hash": "8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1"
-    },
-    {
-      "kind": "empty",
-      "empty_height": 1,
-      "hash": "a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10"
-    },
-    {
-      "kind": "empty",
-      "empty_height": 2,
-      "hash": "60b71a917aef39dec55cb01eaec8ed007d0998faec230687cafe206d931795c7"
-    },
-    {
-      "kind": "empty",
-      "empty_height": 3,
-      "hash": "c27231da09af16b952e2ee4ea83b3ac1f013374587722fb59181c7edbccae704"
-    },
-    {
-      "kind": "empty",
-      "empty_height": 4,
-      "hash": "e60cfd6af90371ca4361fb7265793e4894f4da850ca7f1982e15855f7d74a9bd"
-    },
-    {
-      "kind": "empty",
-      "empty_height": 5,
-      "hash": "1adbc145f9ef503c46250864defa434a631838af0ad033af90165efbec2fb4ee"
-    },
-    {
-      "kind": "empty",
-      "empty_height": 6,
-      "hash": "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a"
-    },
-    {
-      "kind": "empty",
-      "empty_height": 7,
-      "hash": "e64e2682e889544cf327b3d8cf1861a2f7204fd2ca8829cf7a2382fe0559d048"
-    },
-    {
-      "kind": "empty",
-      "empty_height": 8,
-      "hash": "c53e90f377a617dfc5715ba59b8bd441a876110d032b8537e4ef7de2729d12bd"
-    },
-    {
       "kind": "chunk_key",
       "pattern": "mod251",
       "data_size": 112,
@@ -151,8 +106,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 0,
-      "commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
-      "hash": "6a4304dce3f692e8c49993298c6e5c97704b4bb3b2e929823218e6c3ad53644c"
+      "commitment": "75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b",
+      "hash": "9811bc4b7133bdae5774f49ae48aeffe93fc96276c65daa60c30c534e048fe2f"
     },
     {
       "kind": "chunk_key",
@@ -163,8 +118,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 1,
-      "commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
-      "hash": "1a579ebe8d5004acdfa3d28922a2daedfabee5d8982865589dcd60703069d279"
+      "commitment": "75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b",
+      "hash": "ef4ee0fd834afafb388bdf197cdd3126b6a3c7a6cad9be0e159387d5413d8293"
     },
     {
       "kind": "chunk_key",
@@ -175,8 +130,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 16777216,
-      "commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
-      "hash": "8613f1e4a416fc5e0f6ffb54284aea27583113704621bb7ada116cfa88dee0cd"
+      "commitment": "75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b",
+      "hash": "c90ae68e34aa2c7e76032d1e6ff4bb54edb97bc74217d5a57afc5b3b5027fc19"
     },
     {
       "kind": "chunk_key",
@@ -187,8 +142,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 3,
-      "commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
-      "hash": "6b0af64cce2dc3f09364703da84bb1b901e517a632b0e0759ee814bd2ee26ae1"
+      "commitment": "75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b",
+      "hash": "be3531d844030083439cf3e3e8f9b72c5248c7c77e0b97e9353c0a57748cc388"
     },
     {
       "kind": "chunk_leaf",
@@ -199,26 +154,26 @@
     {
       "kind": "chunk_leaf",
       "chunk_index": 1,
-      "chunk_root": "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a",
-      "hash": "1f9d209a1aebb0de2fbd0ae0527efe5729d57c4efe7bf66bab8ea67fb86383ca"
+      "chunk_root": "c0cf9399edcdf3e2f108be64696a6b5537ef993957ffb8ff56ba653e48958f0a",
+      "hash": "51e43c281633b7f958b05822814cd618fda92bd9f1bc58ab77382a192bc25169"
     },
     {
       "kind": "chunk_leaf",
       "chunk_index": 16777216,
-      "chunk_root": "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a",
-      "hash": "94707e8ad5494b7494b6556940846459e5a1646398c9d7d1ad65dab4849fd207"
+      "chunk_root": "c0cf9399edcdf3e2f108be64696a6b5537ef993957ffb8ff56ba653e48958f0a",
+      "hash": "58dfbe5fd8d56051e14d6ab0792ce532e1171095fd47f479b964492bcd93441c"
     },
     {
       "kind": "chunk_leaf",
       "chunk_index": 20971519,
-      "chunk_root": "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a",
-      "hash": "b4720ce94fa95d41b0cbc3aec5ec695d0ef8d7c3d392699474e099c41af9c724"
+      "chunk_root": "c0cf9399edcdf3e2f108be64696a6b5537ef993957ffb8ff56ba653e48958f0a",
+      "hash": "0b5621d4e525c9f5e1f0973d8010cbde0988fa30f42ab069f2a15e5606983ed3"
     },
     {
       "kind": "chunk_leaf",
       "chunk_index": 3,
-      "chunk_root": "0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2",
-      "hash": "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742"
+      "chunk_root": "3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7c",
+      "hash": "0171795a70e762f8faf1d79ca15438c7846419c3f5611e240182b1c1279c953a"
     }
   ]
 }

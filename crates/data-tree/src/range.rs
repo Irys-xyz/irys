@@ -158,13 +158,21 @@ pub(crate) fn chunk_range_part_len(tree_chunk_count: u32, range: ChunkRange) -> 
 /// Byte length of the in-chunk boundary hashes in a segment range proof.
 ///
 /// Only the two end chunks can be partly covered (spec §5), so the work does not
-/// grow with the range.
-pub(crate) fn in_chunk_boundary_len(geometry: &Geometry, range: SegmentRange) -> usize {
+/// grow with the range. Each end chunk uses its real segment count `s` (unpadded
+/// RFC 9162).
+pub(crate) fn in_chunk_boundary_len(
+    geometry: &Geometry,
+    data_size: u64,
+    range: SegmentRange,
+) -> usize {
     let first_chunk = range.first_chunk(geometry);
     let last_chunk = range.last_chunk(geometry);
     let count = |chunk_index| {
         let (start, end) = range.in_chunk(geometry, chunk_index);
-        boundary_hash_count(start, end, geometry.segments_per_chunk())
+        let segment_count = geometry
+            .chunk_segment_count(data_size, chunk_index)
+            .expect("a validated segment range covers only valid chunks");
+        boundary_hash_count(start, end, segment_count)
     };
     let hashes = if first_chunk == last_chunk {
         count(first_chunk)
@@ -179,6 +187,7 @@ pub(crate) fn in_chunk_boundary_len(geometry: &Geometry, range: SegmentRange) ->
 /// The caller checked that the bytes hash to the chunk roots in `part`.
 pub(crate) fn assemble_segment_range_proof(
     geometry: &Geometry,
+    data_size: u64,
     range: SegmentRange,
     first_chunk_bytes: &[u8],
     last_chunk_bytes: &[u8],
@@ -186,7 +195,7 @@ pub(crate) fn assemble_segment_range_proof(
 ) -> DataPath {
     let first_chunk = range.first_chunk(geometry);
     let last_chunk = range.last_chunk(geometry);
-    let in_chunk_bytes = in_chunk_boundary_len(geometry, range);
+    let in_chunk_bytes = in_chunk_boundary_len(geometry, data_size, range);
     let mut proof = Vec::with_capacity(in_chunk_bytes.saturating_add(part.len()));
     let (start, end) = range.in_chunk(geometry, first_chunk);
     append_in_chunk_boundaries(geometry, first_chunk_bytes, start, end, &mut proof);
@@ -322,6 +331,7 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
     let last_index = usize::try_from(covered - 1).expect("a covered chunk index fits usize");
     finish_segment_range_proof(
         geometry,
+        data_size,
         range,
         first_chunk_bytes,
         last_chunk_bytes,
@@ -365,6 +375,7 @@ pub fn segment_range_proof_from_chunk_range_part(
     let roots = open_chunk_root_range(geometry, commitment, data_size, chunks, part)?;
     finish_segment_range_proof(
         geometry,
+        data_size,
         range,
         first_chunk_bytes,
         last_chunk_bytes,
@@ -401,6 +412,7 @@ fn validate_end_chunks(
 
 fn finish_segment_range_proof(
     geometry: &Geometry,
+    data_size: u64,
     range: SegmentRange,
     first_chunk_bytes: &[u8],
     last_chunk_bytes: &[u8],
@@ -419,6 +431,7 @@ fn finish_segment_range_proof(
     }
     Ok(assemble_segment_range_proof(
         geometry,
+        data_size,
         range,
         first_chunk_bytes,
         last_chunk_bytes,

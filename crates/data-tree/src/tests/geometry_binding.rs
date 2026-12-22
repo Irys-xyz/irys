@@ -197,7 +197,7 @@ fn assert_equal_proofs_need_their_own_geometry(
         assert_eq!(result.is_ok(), *accepted, "{geometry:?}: {result:?}");
     }
 
-    for segment_index in 0..coarse.segments_per_chunk() {
+    for segment_index in 0..coarse.chunk_segment_count(data_size, 0).unwrap() {
         let segment_length = coarse
             .segment_len(data_size, 0, segment_index)
             .expect("segment index is inside the chunk");

@@ -139,15 +139,17 @@ proptest! {
     fn noted_verifier_never_panics(
         root in any::<[u8; 32]>(),
         (leaf_index, leaf_count) in strategies::noted_leaf_index_and_count(),
-        total_width in any::<u64>(),
+        entry_hash in any::<[u8; 32]>(),
+        leaf_width in any::<u64>(),
         proof in prop::collection::vec(any::<u8>(), 0..2048),
     ) {
         let _ = validate_noted_path::<TestNotedDomain>(
             &NodeHash::from(root),
             leaf_index,
             leaf_count,
-            total_width,
             &proof,
+            &entry_hash,
+            leaf_width,
         );
     }
 }
@@ -372,6 +374,7 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
         &input.commitment,
         input.data_size,
         first_segment,
+        u64::from(input.segment_index),
         &input.bytes,
         &input.proof,
     );

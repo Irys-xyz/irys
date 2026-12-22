@@ -1303,9 +1303,9 @@ pub fn poa_fields_are_canonical(poa: &PoaData) -> Result<(), PreValidationError>
     }
     match (&poa.tx_path, &poa.data_path) {
         (None, None) => Ok(()),
-        (Some(tx_path), Some(data_path)) if !tx_path.0.is_empty() && !data_path.0.is_empty() => {
-            Ok(())
-        }
+        // A 1-tx block has a 0-byte noted tx_path (depth 0, no sibling steps),
+        // so `Some(vec![])` is canonical for `tx_path`; `data_path` is always at least 36 bytes.
+        (Some(_tx_path), Some(data_path)) if !data_path.0.is_empty() => Ok(()),
         _ => Err(PreValidationError::PoAPathsNotCanonical),
     }
 }
@@ -3029,11 +3029,10 @@ fn validate_poa_tx_path(
     let root = irys_types::data_tree::NotedRoot::<irys_types::data_tree::TxRootDomain>::from_header(
         tx_root.0,
     );
-    let _opened = irys_types::verify_tx_root_proof_at_offset(
+    let (_opened, total_width) = irys_types::verify_tx_root_proof_at_offset(
         &root,
         leaf_index,
         leaf_count,
-        trusted_block_total,
         &irys_types::data_tree::NotedProof::from_block(tx_path.to_vec()),
         &tx_entry,
         block_chunk_start,
@@ -3044,6 +3043,11 @@ fn validate_poa_tx_path(
         }
         error => PreValidationError::MerkleProofInvalid(error.to_string()),
     })?;
+    if total_width != trusted_block_total {
+        return Err(PreValidationError::MerkleProofInvalid(format!(
+            "tx_path total width {total_width} does not match block total {trusted_block_total}"
+        )));
+    }
     Ok(())
 }
 
@@ -3475,14 +3479,13 @@ pub fn poa_is_valid(
         // full path check follows that lookup. A buffer that cannot be a proof
         // is invalid for every target. Reject it first, or a missing header
         // turns an empty path into a node fault. The same holds for the data path.
-        // One 40-byte leaf step, then at most 32 sibling steps. The tx count is a u32.
+        // Up to 32 sibling steps (0 steps for a 1-tx block). The tx count is a u32.
         const NOTED_STEP: usize = 32 + size_of::<u64>();
-        if tx_path.is_empty()
-            || !tx_path.len().is_multiple_of(NOTED_STEP)
+        if !tx_path.len().is_multiple_of(NOTED_STEP)
             || tx_path.len() > irys_types::max_tx_path_len()
         {
             return Err(PreValidationError::MerkleProofInvalid(
-                "tx_path length is not 40 bytes times 1 to 33 noted steps".to_owned(),
+                "tx_path length is not 40 bytes times 0 to 32 noted steps".to_owned(),
             ));
         }
         let data_tree_geometry = config
@@ -7566,13 +7569,12 @@ mod tests {
     #[rstest]
     #[case::only_tx_path(Some(vec![1, 2, 3]), None, false)]
     #[case::only_data_path(None, Some(vec![4, 5, 6]), true)]
-    #[case::empty_tx_path(Some(vec![]), Some(vec![4, 5, 6]), true)]
     #[case::empty_data_path(Some(vec![1, 2, 3]), Some(vec![]), false)]
     #[case::both_paths_empty(Some(vec![]), Some(vec![]), false)]
     #[case::only_empty_tx_path(Some(vec![]), None, false)]
     #[case::only_empty_data_path(None, Some(vec![]), false)]
     #[tokio::test]
-    async fn poa_paths_must_be_both_non_empty_or_both_absent(
+    async fn poa_paths_must_be_canonical_or_both_absent(
         #[case] tx_path: Option<Vec<u8>>,
         #[case] data_path: Option<Vec<u8>>,
         #[case] check_prevalidate: bool,
@@ -11154,7 +11156,6 @@ mod tests {
                     &irys_types::data_tree::NotedRoot::from_header(root.0),
                     1,
                     3,
-                    3,
                     &irys_types::data_tree::NotedProof::from_block(p1.clone()),
                     &DataTransactionLedger::tx_root_entry(lid, &headers[1], cs),
                     2,
@@ -11300,7 +11301,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            for len in [0, 17, 39, 34 * 40] {
+            for len in [17, 39, 33 * 40] {
                 let mut m = built.poas[0].clone();
                 m.poa.tx_path = Some(Base64(vec![0_u8; len]));
                 let err = validate_indexed_poa(&ctx, &built, &m).unwrap_err();
@@ -11308,7 +11309,7 @@ mod tests {
                     matches!(err, PreValidationError::MerkleProofInvalid(_))
                         && err
                             .to_string()
-                            .contains("40 bytes times 1 to 33 noted steps")
+                            .contains("40 bytes times 0 to 32 noted steps")
                         && !err.is_node_fault()
                 );
             }

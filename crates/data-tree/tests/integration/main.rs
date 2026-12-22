@@ -91,6 +91,7 @@ fn verify_segment_range(
     commitment: &DataCommitment,
     data_size: u64,
     first_segment: u64,
+    segment_count: u64,
     bytes: &[u8],
     proof: &[u8],
 ) -> Result<(), VerifyError> {
@@ -99,6 +100,7 @@ fn verify_segment_range(
         commitment,
         data_size,
         first_segment,
+        segment_count,
         bytes,
         &DataPath::from_untrusted_bytes(proof.to_vec()),
     )

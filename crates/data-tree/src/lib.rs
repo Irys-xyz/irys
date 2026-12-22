@@ -25,20 +25,18 @@ pub mod verify;
 
 mod range;
 
-pub use builder::{DataTree, DataTreeBuilder};
+pub use builder::{DataRootBuilder, DataTree, DataTreeBuilder};
 pub use chunk::{chunk_root, segment_in_chunk_siblings};
 pub use error::{
     BuildError, ChunkLengthError, GeometryError, NotedError, NotedVerifyError, ProofError,
     SizeError, VerifyError,
 };
-pub use geometry::{
-    Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK, MAX_SUBTREE_HEIGHT, SubtreeHeight,
-};
+pub use geometry::{Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK};
 pub use hash::{
     NotedTreeDomain, TaggedHashDomain, TreeDomainTag, TxRootDomain, TxRootEntry,
-    checked_tx_chunk_count, chunk_key, chunk_leaf, data_commitment, empty, ingress_chunk_leaf,
-    ingress_empty, ingress_node, ingress_proof_signing_digest, ingress_root, ingress_segment_leaf,
-    leaf, node, tx_entry_hash, tx_entry_hash_fields,
+    checked_tx_chunk_count, chunk_key, chunk_leaf, data_commitment, ingress_chunk_leaf,
+    ingress_node, ingress_proof_signing_digest, ingress_root, ingress_segment_leaf, leaf, node,
+    tx_entry_hash, tx_entry_hash_fields,
 };
 pub use ingress::{IngressTreeBuilder, ingress_path_from_chunk_roots, signer_chunk_root};
 pub use noted::{NotedProof, NotedRoot, NotedTree, verify_noted_path};

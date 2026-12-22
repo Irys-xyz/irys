@@ -173,7 +173,10 @@ header, is 27 or 28. It leaves `r` and `s` unchanged.
 
 Validation rejects a version 2 header that has one of these values:
 
-- A PoA path that is present and empty, or one PoA path without the other.
+- A `poa.data_path` that is present and empty, or one PoA path without the
+  other. (A 1-transaction block has a 0-byte Merkle sum tree `poa.tx_path`, so
+  `Some(vec![])` is canonical for `poa.tx_path` whenever `poa.data_path` is
+  present and non-empty.)
 - `poa.ledger_id` without PoA paths. A capacity PoA names no ledger, also when
   its partition is in a data ledger.
 - A `poa.chunk` on a capacity PoA. A capacity PoA has no ledger id, no paths,
@@ -225,8 +228,10 @@ the block hash:
 - `chain`, `detail` and `system_ledgers`.
 
 [Ledger transaction root](04-transaction-root.md) gives the steps of the
-receipt verifier. A version 1 block hash is the hash of a signature, so a
-version 1 header has no block header proof.
+receipt verifier, and `crates/data-tree/docs/spec.md` §15 records the
+single-source-of-truth design decisions and constraints across the data tree,
+`tx_root`, and receipt structures. A version 1 block hash is the hash of a
+signature, so a version 1 header has no block header proof.
 
 The proof binds the ledger to a block hash that consensus already trusts.
 It does not bind the ledger to a standalone signature. A miner signature does

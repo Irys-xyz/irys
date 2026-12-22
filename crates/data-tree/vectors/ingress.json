@@ -1,5 +1,5 @@
 {
-  "description": "Signer-bound ingress roots (spec §10, §12). Testing and mainnet geometry each use mod251 bytes of length chunk_size + 1, signer 0x31 repeated 20 times, and range [0, 2). The second chunk is one byte and uses signer-bound empty tail subtrees. The case holds the signer chunk roots, the range root, and the ingress root.",
+  "description": "Signer-bound ingress roots (spec §10, §12). Testing and mainnet geometry each use mod251 bytes of length chunk_size + 1, signer 0x31 repeated 20 times, and range [0, 2). The second chunk is one byte and uses an unpadded single-segment subtree. The case holds the signer chunk roots, the range root, and the ingress root.",
   "cases": [
     {
       "geometry": {
@@ -11,13 +11,13 @@
       "signer": "3131313131313131313131313131313131313131",
       "chunk_start": 0,
       "chunk_end": 2,
-      "data_commitment": "0e32792f72d73cfa263ab6c5dfdec20018f994c1bd439f486c4cb9c128465912",
+      "data_commitment": "fcf4a2f5fae927bbfabcb757ac7e468295589b819ce6b7c5dd09258560bbf787",
       "signer_chunk_roots": [
         "374e99fb9bf2191c93b8a3d2694da40542a1a694ed885fed97059ef15941639d",
-        "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc"
+        "6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180"
       ],
-      "range_root": "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
-      "ingress_root": "91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6"
+      "range_root": "d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c",
+      "ingress_root": "f81de01ab520ad68b9de19b70163fcc92fcdcc4f6244d83ae21ef1806606ad54"
     },
     {
       "geometry": {
@@ -29,13 +29,13 @@
       "signer": "3131313131313131313131313131313131313131",
       "chunk_start": 0,
       "chunk_end": 2,
-      "data_commitment": "3a089acbceda165f29756272929c07c80cb098af61aaa895ae9b9cab4e753534",
+      "data_commitment": "7b2e4b28860a46083e0d9cb42a778b3b44c73a74c32c3033b472d2a2a70f6102",
       "signer_chunk_roots": [
         "367d08c067882f305aeea3720d34b32bd4e14935e270f053dca126ab238c8c58",
-        "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004"
+        "53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89"
       ],
-      "range_root": "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
-      "ingress_root": "c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40"
+      "range_root": "4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b",
+      "ingress_root": "36cb831e1942a7aecaa0a076ff3428f2e4cd4a04e5d55dc32e6c8e1890f3a6cc"
     }
   ]
 }

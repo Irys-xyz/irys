@@ -10,7 +10,7 @@
 //! take plain values so a later fuzzer can call them.
 
 use super::strategies::{self, HonestUpload};
-use super::{empty_at_height, verify_chunk, verify_segment};
+use super::{verify_chunk, verify_segment};
 use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
 use crate::shape::climb;
@@ -205,7 +205,10 @@ fn check_segment(
     segment_index: u32,
     probe: u64,
 ) {
-    if segment_index >= geometry.segments_per_chunk() {
+    let data_segments = geometry
+        .chunk_segment_count(data_size, chunk_index)
+        .expect("chunk_index is in range");
+    if segment_index >= data_segments {
         return;
     }
     let segment = segment_bytes(data, geometry, data_size, chunk_index, segment_index);
@@ -394,6 +397,16 @@ fn expected_segment_rejection(
     bytes: &[u8],
     proof: &[u8],
 ) -> VerifyError {
+    let data_segments = match geometry.chunk_segment_count(data_size, chunk_index) {
+        Err(error) => return VerifyError::Size(error),
+        Ok(count) => count,
+    };
+    if segment_index >= data_segments {
+        return VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index,
+            segments_per_chunk: data_segments,
+        });
+    }
     let segment_length = match geometry.segment_len(data_size, chunk_index, segment_index) {
         Err(error) => return VerifyError::Size(error),
         Ok(segment_length) => segment_length,
@@ -405,7 +418,9 @@ fn expected_segment_rejection(
             actual,
         };
     }
-    let in_chunk_bytes = usize::try_from(geometry.height()).expect("height fits usize") * HASH_SIZE;
+    let in_chunk_depth =
+        depth(segment_index, data_segments).expect("segment_index < data_segments");
+    let in_chunk_bytes = usize::try_from(in_chunk_depth).expect("depth fits usize") * HASH_SIZE;
     let chunk_count = geometry
         .chunk_count(data_size)
         .expect("the length check proved data_size is in range");
@@ -423,11 +438,10 @@ fn expected_segment_rejection(
     let embedded = u32::from(u16::from_be_bytes(
         proof[..SEGMENT_INDEX_LEN].try_into().expect("be16(s)"),
     ));
-    let segments_per_chunk = geometry.segments_per_chunk();
-    if embedded >= segments_per_chunk {
+    if embedded >= data_segments {
         return VerifyError::Size(SizeError::SegmentIndexOutOfRange {
             segment_index: embedded,
-            segments_per_chunk,
+            segments_per_chunk: data_segments,
         });
     }
     if embedded != segment_index {
@@ -446,21 +460,7 @@ fn expected_segment_rejection(
     ) {
         return error;
     }
-    let all_pins_hold = (0..geometry.height())
-        .zip(proof[SEGMENT_INDEX_LEN..SEGMENT_INDEX_LEN + in_chunk_bytes].chunks_exact(HASH_SIZE))
-        .all(|(level, sibling)| {
-            let first_segment = ((segment_index >> level) ^ 1) << level;
-            let holds_data = geometry
-                .segment_len(data_size, chunk_index, first_segment)
-                .expect("a sibling starts inside the chunk")
-                > 0;
-            holds_data || sibling == empty_at_height(level).as_bytes()
-        });
-    if all_pins_hold {
-        VerifyError::ChunkRootMismatch
-    } else {
-        VerifyError::CommitmentMismatch
-    }
+    VerifyError::ChunkRootMismatch
 }
 
 /// The error of the chunk path that starts at `path_start`, if the path is bad.

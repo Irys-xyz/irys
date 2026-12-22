@@ -295,6 +295,122 @@ impl DataTreeBuilder {
     }
 }
 
+/// Root-only streaming builder for [`DataRoot`] with `O(log chunk_count)` memory.
+///
+/// Keeps only the RFC 9162 binary-carry frontier (at most 32 `NodeHash`es, ~1 KiB
+/// even at 5 TiB) with no per-chunk proof cache. Produces the exact same
+/// [`DataRoot`] as [`DataTreeBuilder`] and [`DataTree::from_bytes`].
+#[derive(Debug, Clone)]
+pub struct DataRootBuilder {
+    geometry: Geometry,
+    frontier: Vec<Option<NodeHash>>,
+    pushed: u32,
+    data_size: u64,
+    last_chunk_short: bool,
+}
+
+impl DataRootBuilder {
+    /// An empty streaming root builder. `finish` fails until at least one chunk is pushed.
+    pub fn new(geometry: Geometry) -> Self {
+        Self {
+            geometry,
+            frontier: Vec::new(),
+            pushed: 0,
+            data_size: 0,
+            last_chunk_short: false,
+        }
+    }
+
+    /// Hash `bytes` with [`chunk_root`] and fold into the streaming frontier.
+    pub fn push_chunk(&mut self, bytes: &[u8]) -> Result<(), BuildError> {
+        let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
+        self.prepare_push(chunk_length)?;
+        let root = chunk_root(&self.geometry, bytes)?;
+        self.commit_push(root, chunk_length);
+        Ok(())
+    }
+
+    /// Fold a caller-computed chunk root with its exact chunk byte length.
+    pub fn push_chunk_root(&mut self, root: NodeHash, chunk_length: u64) -> Result<(), BuildError> {
+        self.prepare_push(chunk_length)?;
+        self.commit_push(root, chunk_length);
+        Ok(())
+    }
+
+    /// Total byte length pushed so far.
+    pub fn data_size(&self) -> u64 {
+        self.data_size
+    }
+
+    /// Total number of chunks pushed so far.
+    pub fn chunk_count(&self) -> u32 {
+        self.pushed
+    }
+
+    /// Fold the remaining RFC 9162 frontier peaks and return the [`DataRoot`].
+    pub fn finish(self) -> Result<DataRoot, BuildError> {
+        if self.pushed == 0 {
+            return Err(BuildError::Empty);
+        }
+        let mut root = None;
+        for peak in self.frontier.into_iter().flatten() {
+            root = Some(match root {
+                Some(right) => node(&peak, &right),
+                None => peak,
+            });
+        }
+        Ok(DataRoot::from_hash(
+            root.expect("a non-empty stream has a frontier root"),
+        ))
+    }
+
+    fn prepare_push(&self, chunk_length: u64) -> Result<(), BuildError> {
+        if self.last_chunk_short {
+            return Err(BuildError::AfterShortChunk);
+        }
+        if chunk_length == 0 {
+            return Err(BuildError::ChunkLength(ChunkLengthError::Empty));
+        }
+        if chunk_length > self.geometry.chunk_size() {
+            return Err(BuildError::ChunkLength(ChunkLengthError::TooLong {
+                chunk_length,
+                chunk_size: self.geometry.chunk_size(),
+            }));
+        }
+        if self.pushed == crate::MAX_CHUNK_COUNT {
+            return Err(BuildError::TooManyChunks);
+        }
+        Ok(())
+    }
+
+    fn commit_push(&mut self, chunk_root: NodeHash, chunk_length: u64) {
+        let mut current = chunk_leaf(self.pushed, &chunk_root);
+        let mut level = 0_usize;
+        loop {
+            if level == self.frontier.len() {
+                self.frontier.push(Some(current));
+                break;
+            }
+            match self.frontier[level].take() {
+                Some(left) => {
+                    current = node(&left, &current);
+                    level += 1;
+                }
+                None => {
+                    self.frontier[level] = Some(current);
+                    break;
+                }
+            }
+        }
+        self.pushed = self.pushed.checked_add(1).expect("chunk count fits u32");
+        self.data_size = self
+            .data_size
+            .checked_add(chunk_length)
+            .expect("data_size fits u64");
+        self.last_chunk_short = chunk_length < self.geometry.chunk_size();
+    }
+}
+
 /// A finished data tree: chunk roots, internal nodes, and `data_size`.
 #[derive(Debug, Clone)]
 pub struct DataTree {
@@ -319,6 +435,10 @@ impl DataTree {
         builder.push_chunks_parallel(data)?;
         #[cfg(not(feature = "parallel"))]
         {
+            let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            if data_len > geometry.max_data_size() {
+                return Err(BuildError::TooManyChunks);
+            }
             let mut offset = 0_usize;
             while offset < data.len() {
                 let remaining = data.len() - offset;
@@ -449,10 +569,13 @@ impl DataTree {
         chunk_bytes: &[u8],
     ) -> Result<DataPath, ProofError> {
         self.ensure_chunk(chunk_index)?;
-        if segment_index >= self.geometry.segments_per_chunk() {
+        let segment_count = self
+            .geometry
+            .chunk_segment_count(self.data_size, chunk_index)?;
+        if segment_index >= segment_count {
             return Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
                 segment_index,
-                segments_per_chunk: self.geometry.segments_per_chunk(),
+                segments_per_chunk: segment_count,
             }));
         }
         self.validate_chunk_length(chunk_index, chunk_bytes)?;
@@ -520,6 +643,7 @@ impl DataTree {
         let part = self.chunk_root_range_proof(chunks.start, chunks.end - chunks.start)?;
         Ok(assemble_segment_range_proof(
             &self.geometry,
+            self.data_size,
             range,
             first_chunk_bytes,
             last_chunk_bytes,
@@ -718,5 +842,33 @@ mod tests {
             sibling_at(&layers, high_chunk_index, highest_valid_level),
             Some(left)
         );
+    }
+
+    #[test]
+    fn data_root_builder_matches_data_tree_across_chunk_counts() {
+        let geometry = crate::Geometry::TESTING;
+        let cs = usize::try_from(geometry.chunk_size()).unwrap();
+        assert_eq!(
+            super::DataRootBuilder::new(geometry).finish(),
+            Err(crate::BuildError::Empty)
+        );
+        for chunks in 1..=20 {
+            for tail in [0, 1, 7, 17, cs - 1] {
+                let len = (chunks - 1) * cs + if tail == 0 { cs } else { tail };
+                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let tree = super::DataTree::from_bytes(geometry, &data).unwrap();
+                let mut streaming = super::DataRootBuilder::new(geometry);
+                let mut prehashed = super::DataRootBuilder::new(geometry);
+                for chunk in data.chunks(cs) {
+                    streaming.push_chunk(chunk).unwrap();
+                    let root = crate::chunk_root(&geometry, chunk).unwrap();
+                    prehashed.push_chunk_root(root, chunk.len() as u64).unwrap();
+                }
+                assert_eq!(streaming.data_size(), tree.data_size());
+                assert_eq!(streaming.chunk_count(), tree.chunk_count());
+                assert_eq!(streaming.finish().unwrap(), tree.data_root());
+                assert_eq!(prehashed.finish().unwrap(), tree.data_root());
+            }
+        }
     }
 }

@@ -3,10 +3,13 @@
 Each data-ledger entry has a `tx_root`. It commits to the ordered transactions
 in that block ledger. An empty ledger has a root of 32 zero bytes.
 
-The tree is the noted tree from the data-tree spec. Each leaf note is the
-cumulative exclusive chunk end. Each internal node carries the left child's
-end as a pivot. The count root binds the transaction count. The block
-validator still rebuilds the root and the ledger total from the ordered
+The tree is the noted Merkle sum tree from the data-tree spec
+(`crates/data-tree/docs/spec.md` §13; see §15 for the rationale behind the
+Merkle sum tree, zero empty root, and `TxInclusionProof` split). Each leaf
+commits to `(entry_hash, leaf_width)` and each internal node commits to
+`(left_hash, left_width, right_hash, right_width)` with subtree width
+`left_width + right_width`. The count root binds the transaction count. The
+block validator still rebuilds the root and the ledger total from the ordered
 transaction list.
 
 The node uses this format for every block, with no fork switch. This is safe
@@ -65,69 +68,62 @@ Let `N` be the transaction count. For each transaction in ledger order:
 
 ```text
 width = ceil(data_size / chunk_size)
-end = sum of widths through this transaction
 
-leaf = tagged_hash("irys/l1/tx-root/v2/leaf", entry || be64(end))
-node = tagged_hash("irys/l1/tx-root/v2/node",
-  left || right || be64(pivot))
+leaf = tagged_hash("irys/l1/tx-root/v3/leaf", entry || be64(width))
+node = tagged_hash("irys/l1/tx-root/v3/node",
+  left_hash || be64(left_width) || right_hash || be64(right_width))
 ```
 
-`pivot` is the left child's end. The builder rejects a zero chunk size, zero
-data size, a count above `u32::MAX`, and an offset overflow. It combines
-leaves with the RFC 9162 split. For a non-empty tree:
+Each internal node's subtree width is `left_width + right_width` (checked
+`u64` addition). The builder rejects a zero chunk size, zero data size, a count
+above `u32::MAX`, and a total width overflow. It combines leaves with the
+RFC 9162 split. For a non-empty tree:
 
 ```text
 tx_root = tagged_hash("irys/l1/tx-root/v3/count",
-  inner_root || be32(N) || be64(total_width))
+  inner_root || be32(N))
 ```
 
-For `N == 0`, `tx_root` is 32 zero bytes (`total_width == 0`) and the node does
-not hash a count message. Block validation must still recompute `total_chunks`
-as `parent.total_chunks + tree.total_width()`. The zero root does not bind an
-empty block total. For a non-empty tree, the count root binds both `N` and
-`total_width` (the rightmost leaf's exclusive end, i.e., the block's chunk
-contribution), so any receipt verifier can authenticate `blockChunks` directly
-against `tx_root` and derive `previous_total_chunks = total_chunks - blockChunks`
-without reading the parent block.
+For `N == 0`, `tx_root` is 32 zero bytes (`H256::zero()`, `total_width == 0`)
+and the node does not hash a count message, preserving the V1 genesis
+`tx_root: H256::zero()` and pinned mainnet genesis digest. Block validation must
+still recompute `total_chunks` as `parent.total_chunks + tree.total_width()`.
+For a non-empty tree, the inner Merkle sum tree already binds `total_width`, so
+opening any `tx_path` against `tx_root` directly yields both the transaction's
+block-relative chunk range `[start, start + leaf_width)` and the block's
+`total_width`, allowing any receipt verifier to derive
+`previous_total_chunks = total_chunks - total_width` without reading the parent
+block or carrying a separate `blockChunks` hint.
 
 ## Path format
 
-A transaction path is leaf to root. The first step is the leaf:
+A transaction path is leaf to root and contains only the sibling steps (no leaf
+step):
 
 ```text
-value[32] || be64(end)
-```
-
-Each later step is one sibling and its pivot:
-
-```text
-sibling[32] || be64(pivot)
+sibling_hash[32] || be64(sibling_width)
 ```
 
 Each step is 40 bytes. The exact length is:
 
 ```text
-40 + 40 * depth(leaf_index, N)
+40 * depth(leaf_index, N)
 ```
 
-That is 40 bytes times 1 to 33 steps. A one-leaf proof is 40 bytes. The
-maximum depth is 32.
+That is 40 bytes times 0 to 32 steps. A one-leaf proof (`N == 1`, `depth == 0`)
+is 0 bytes. The maximum depth is 32.
 
 `leaf_index` and `N` are verifier inputs. They are not path fields. The
-verifier derives every direction from only `(leaf_index, N)`. A pivot does
-not select a direction.
+verifier derives every direction from only `(leaf_index, N)`.
 
 The verifier checks the count and index, then the exact path length before it
-hashes. It checks trusted geometry and uses overflow-safe ceiling division.
-It opens `[start, end)` from the notes. It requires `end - start` to equal
-`ceil(data_size / chunk_size)`. The at-offset form also requires `start` to
-equal the trusted block-relative offset. Both forms return `[start, end)`.
-They do not return a separate block total.
-
-A receipt or a PoA check that knows the trusted block total
-(`total_chunks - previous_total_chunks`) rejects an opened `end` above that
-total. When the leaf is the last leaf, it also requires `end` to equal that
-total.
+hashes. It computes `entry_hash` and `leaf_width = ceil(data_size / chunk_size)`
+from the trusted geometry, enforces `leaf_width > 0` and `sibling_width > 0` at
+every step, sums `start += sibling_width` when the sibling is on the left and
+`total_width += sibling_width` at every step using checked `u64` addition,
+recomputes `noted_count_root(inner_root, N) == tx_root`, and returns
+`([start, start + leaf_width), total_width)`. The at-offset form also requires
+`start` to equal the trusted block-relative offset.
 
 Geometry always comes from a trusted source. A proof does not select the
 chunk size.
@@ -169,7 +165,7 @@ header. The record does not store `data_commitment`,
 
 The stored value is `wire_path`. A reader rebuilds the transaction entry from
 the stored binding, recomputes this key, and requires a path length of
-40 bytes times 1 to 33 noted steps. This local check binds the path record to
+40 bytes times 0 to 32 noted steps. This local check binds the path record to
 the transaction entry. It does not walk the path to a root. The path does not
 contain trusted directions. PoA validation gets the directions and the root
 from the block data and checks the full path.
@@ -203,9 +199,10 @@ block. It has three verification paths:
   hash that the caller trusts. This path is for a version 2 block. It uses no
   signature, no full header, and no parent-block lookup.
 
-In all three paths, `receipt.blockChunks` is authenticated inside `tx_root`,
-and the verifier derives `previous_total_chunks = total_chunks - blockChunks`
-without a caller-supplied previous ledger total.
+In all three paths, opening `tx_path` against `tx_root` yields both the
+transaction's `block_chunk_range` and the block's `total_width` directly,
+and the verifier derives `previous_total_chunks = total_chunks - total_width`
+without a caller-supplied previous ledger total or a `blockChunks` field.
 
 The header path, the anchor path, and the header-proof path require the
 transaction id the caller requested. The header path and the header-proof
@@ -225,29 +222,32 @@ its signed PoA chunk while a version 2 header stays verifiable with
 `poa.chunk = None`, see
 [Version 2 block header commitment](05-header-commitment.md).
 
-The receipt has these fields:
+`TxReceipt` separates the immutable inclusion proof (`proof: TxInclusionProof`,
+decoded with `deny_unknown_fields`) from mutable serving-node metadata
+(`chunkRange` and `status`):
 
-- `blockHash`: The base58 block hash.
-- `ledgerId`: The numeric data ledger ID.
-- `txId`: The base58 transaction ID.
-- `leafIndex`: The transaction position in the block ledger entry, as a JSON
-  number in the `u32` range.
-- `leafCount`: The transaction count in the block ledger entry, as a JSON
-  number in the `u32` range.
-- `blockChunks`: The total number of chunks contributed by all transactions in
-  this block's ledger entry (`total_width` committed in `tx_root`), as a
-  decimal JSON string.
-- `dataRoot`: The base58 data-tree root.
-- `dataSize`: The raw data size as a decimal JSON string.
-- `prefixSize`: The prefix size as a decimal JSON string.
-- `metadataFormat`: The metadata format as a JSON number.
-- `txPath`: The base64url, unpadded (no `=`) path bytes described above.
-- `headerProof`: Optional version 2 block header proof. Present when the
-  inclusion block is a version 2 header and omitted for version 1 blocks; see
-  [Block header proof](05-header-commitment.md#block-header-proof).
-- `status`: `final` or `pending`. The verifiers do not read this field. It is
-  the serving node's view, not part of the proof. To decide finality, check
-  the block against a chain that you trust.
+- `proof`:
+  - `blockHash`: The base58 block hash.
+  - `ledgerId`: The raw numeric `u32` data ledger ID.
+  - `txId`: The base58 transaction ID.
+  - `leafIndex`: The transaction position in the block ledger entry, as a JSON
+    number in the `u32` range.
+  - `leafCount`: The transaction count in the block ledger entry, as a JSON
+    number in the `u32` range.
+  - `dataRoot`: The base58 data-tree root.
+  - `dataSize`: The raw data size as a decimal JSON string.
+  - `prefixSize`: The prefix size as a decimal JSON string.
+  - `metadataFormat`: The metadata format as a JSON number.
+  - `txPath`: The base64url, unpadded (no `=`) path bytes described above
+    (`depth * 40` bytes; empty string `""` for a 1-tx block).
+  - `headerProof`: Optional version 2 block header proof. Present when the
+    inclusion block is a version 2 header and omitted for version 1 blocks; see
+    [Block header proof](05-header-commitment.md#block-header-proof).
+- `chunkRange`: Optional chunk-range proof (omitted when not requested).
+- `status`: `final` or `pending`. The verifiers accept `&TxInclusionProof`
+  directly and do not read this field. It is the serving node's view, not part
+  of the proof. To decide finality, check the block against a chain that you
+  trust.
 
 The header verifier does these steps in this order:
 
@@ -260,70 +260,64 @@ The header verifier does these steps in this order:
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
    length from the signed header.
-3. Open `txPath` with the trusted root, position, count, and
-   `receipt.blockChunks`, and with the entry rebuilt from the receipt fields
-   and the trusted geometry's chunk size. The noted-tree verifier binds
-   `blockChunks` inside `tx_root` and enforces `end <= blockChunks` (and
-   `end == blockChunks` for the last leaf). The opened range is `[start, end)`.
-   The block chunk range is the opened range. It does not come from a receipt
-   field.
-4. Derive `previous_total_chunks = total_chunks - receipt.blockChunks` with
-   checked subtraction (`BlockChunksExceedTotal` if
-   `receipt.blockChunks > total_chunks`).
-5. Add `previous_total_chunks` to the range start with checked addition. The
-   result is the absolute ledger chunk offset.
+3. Open `txPath` with the trusted root, position, and count, and with the entry
+   rebuilt from the proof fields and the trusted geometry's chunk size. The
+   Merkle sum tree verifier returns `(block_chunk_range, total_width)`.
+4. Derive `previous_total_chunks = total_chunks - total_width` with checked
+   subtraction (`BlockChunksExceedTotal` if `total_width > total_chunks`).
+5. Add `previous_total_chunks` to `block_chunk_range.start` with checked
+   addition. The result is the absolute ledger chunk offset.
 
-The anchor verifier takes the transaction id the caller requested and a
-`TxRootAnchor` with `block_hash`, `ledger_id`, `tx_root`, and `total_chunks`.
-Every anchor field must come from the caller's trusted block index. It first
-requires `txId` to equal the requested transaction id. The anchor fixes the
-ledger. It then checks that the block hash and ledger ID match the receipt. It
-requires `leafIndex < leafCount`. Both values come from the receipt. Both are
-in the `u32` range. It opens `txPath` with the anchor root, the receipt
-position, count, and `blockChunks`, the receipt fields, and the trusted
-geometry's chunk size. It derives
-`previous_total_chunks = total_chunks - receipt.blockChunks` with checked
-subtraction and adds `previous_total_chunks` to the range start. The result is
+The anchor verifier takes the transaction id the caller requested, a
+`&TxInclusionProof`, and a `TxRootAnchor` with `block_hash`, `ledger_id`,
+`tx_root`, and `total_chunks`. Every anchor field must come from the caller's
+trusted block index. It first requires `txId` to equal the requested
+transaction id. The anchor fixes the ledger. It then checks that the block hash
+and ledger ID match the proof. It requires `leafIndex < leafCount`. Both values
+come from the proof. Both are in the `u32` range. It opens `txPath` with the
+anchor root, the proof position, count, transaction fields, and the trusted
+geometry's chunk size to obtain `(block_chunk_range, total_width)`. It derives
+`previous_total_chunks = total_chunks - total_width` with checked subtraction
+and adds `previous_total_chunks` to `block_chunk_range.start`. The result is
 the absolute ledger chunk offset.
 
 The header-proof verifier takes the transaction id the caller requested, the
-ledger the caller requested, the receipt, a `BlockHeaderProof` (defined in
-[Block header proof](05-header-commitment.md#block-header-proof)), the
-trusted block hash, and the configured geometry of the chain. The ledger count
-(`other_data_ledger_hashes.len() + 1`) cannot exceed the protocol's data-ledger
-count, and `ledger_position` must be within that count. The verifier does these
-steps:
+ledger the caller requested, a `&TxInclusionProof`, a `BlockHeaderProof`
+(defined in [Block header proof](05-header-commitment.md#block-header-proof)),
+the trusted block hash, and the configured geometry of the chain. The ledger
+count (`other_data_ledger_hashes.len() + 1`) cannot exceed the protocol's
+data-ledger count, and `ledger_position` must be within that count. The
+verifier does these steps:
 
-0. Require `receipt.txId` to equal the requested transaction id. Require
-   `receipt.ledgerId` to equal the requested ledger. These two checks come
-   before the block hash.
-1. Require `receipt.blockHash` to equal the trusted block hash.
-2. Rebuild the data-ledger leaf from the receipt's `ledgerId` and the proof's
-   `tx_root`, `total_chunks`, and `ledger_detail_hash`. Insert the leaf at
-   `ledger_position`. Hash that data-ledger list with `chain`, `detail`, and
+0. Require `proof.txId` to equal the requested transaction id. Require
+   `proof.ledgerId` to equal the requested ledger. These two checks come before
+   the block hash.
+1. Require `proof.blockHash` to equal the trusted block hash.
+2. Rebuild the data-ledger leaf from the proof's `ledgerId` and the header
+   proof's `tx_root`, `total_chunks`, and `ledger_detail_hash`. Insert the leaf
+   at `ledger_position`. Hash that data-ledger list with `chain`, `detail`, and
    `system_ledgers` to rebuild the block hash. Require it to equal the trusted
    block hash.
-3. Open `txPath` against `tx_root` with the receipt's `leafIndex`, `leafCount`,
-   `blockChunks`, transaction fields, and the trusted geometry's chunk size.
-   The opened range is `[start, end)`.
-4. Derive `previous_total_chunks = total_chunks - receipt.blockChunks` with
-   checked subtraction (`BlockChunksExceedTotal` if
-   `receipt.blockChunks > total_chunks`). The absolute ledger chunk offset is
-   `previous_total_chunks + start`, with checked addition.
+3. Open `txPath` against `tx_root` with the proof's `leafIndex`, `leafCount`,
+   transaction fields, and the trusted geometry's chunk size to obtain
+   `(block_chunk_range, total_width)`.
+4. Derive `previous_total_chunks = total_chunks - total_width` with checked
+   subtraction (`BlockChunksExceedTotal` if `total_width > total_chunks`). The
+   absolute ledger chunk offset is `previous_total_chunks + start`, with
+   checked addition.
 
 The header-proof verifier checks no signature. It uses no keccak, no full
 header, and no caller-supplied previous total. A version 1 block hash is the
 hash of a signature, so a version 1 header has no block header proof.
 
-On the anchor path and the header-proof path, the receipt position, count, and
-`blockChunks` are safe hints. The count root binds both `leafCount` and
-`blockChunks`, so another count or width cannot verify against the trusted
-`tx_root`. `leafIndex` selects the opened leaf. Another
-index either makes the path fail or opens another transaction entry. That
-entry cannot equal this receipt's entry because the entry binds `txId`. The
-anchor path stays sound without a uniqueness rule: a second leaf for the same
-transaction would contain the same true entry. Consensus block admission also
-ensures that one transaction ID appears at most once in one ledger.
+On the anchor path and the header-proof path, `leafIndex` and `leafCount` are
+safe hints. The count root binds `leafCount`, so another count cannot verify
+against the trusted `tx_root`. `leafIndex` selects the opened leaf. Another
+index either makes the path fail or opens another transaction entry, which
+fails root verification because the entry binds `txId`. The anchor path stays
+sound without a uniqueness rule: a second leaf for the same transaction would
+contain the same true entry. Consensus block admission also ensures that one
+transaction ID appears at most once in one ledger.
 `SealedBlock::order_transactions` in `crates/types/src/block.rs` inserts every
 transaction ID into `seen_in_ledger` and rejects a repeated ID. This rule gives
 each transaction a unique position and makes every verification path return

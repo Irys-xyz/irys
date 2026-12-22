@@ -1,7 +1,11 @@
-//! Offset-annotated Merkle tree (spec §13).
+//! Merkle sum tree (spec §13).
 //!
-//! Each leaf has a positive size and a cumulative exclusive end. A proof opens
-//! the leaf value and proves its half-open range. The caller defines the unit.
+//! Each leaf commits to `(value, width)` with a positive width, and each
+//! internal node commits to `(left_hash, left_width, right_hash, right_width)`
+//! with subtree width `left_width + right_width`. A proof contains only the
+//! `depth` 40-byte sibling steps `(sibling_hash, be64(sibling_width))` and
+//! yields both the leaf's half-open range and the tree's total width. The
+//! caller defines the unit.
 
 use crate::error::{NotedError, NotedVerifyError};
 use std::marker::PhantomData;
@@ -13,10 +17,10 @@ use crate::hash::{
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
 
-/// One proof step: a 32-byte value or sibling and one big-endian `u64` note.
+/// One proof step: a 32-byte sibling hash and its big-endian `u64` subtree width.
 const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
 
-/// A built noted tree. Its root binds the inner root, leaf count, and total width.
+/// A built noted tree. Its root binds the inner Merkle sum tree root and leaf count.
 /// An empty tree has no inner node. Its root is 32 zero bytes and its total width is 0.
 #[derive(Debug)]
 pub struct NotedTree<D: NotedTreeDomain> {
@@ -168,30 +172,28 @@ impl NotedProof<TxRootDomain> {
     }
 }
 
-/// The leaf and half-open range opened by a noted proof.
+/// The half-open range and tree total width opened by a noted proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotedPath {
-    /// The 32-byte leaf value.
-    pub value: [u8; HASH_SIZE],
     /// The leaf's first offset in the caller-defined unit.
     pub start: u64,
-    /// The cumulative exclusive end of the leaf.
+    /// The exclusive end of the leaf (`start + leaf_width`).
     pub end: u64,
+    /// The total width of all leaves in the tree.
+    pub total_width: u64,
 }
 
 #[derive(Debug)]
 struct TreeNode {
     hash: NodeHash,
-    end: u64,
+    width: u64,
     leaf_count: usize,
     kind: TreeNodeKind,
 }
 
 #[derive(Debug)]
 enum TreeNodeKind {
-    Leaf {
-        value: [u8; HASH_SIZE],
-    },
+    Leaf,
     Branch {
         left: Box<TreeNode>,
         right: Box<TreeNode>,
@@ -203,7 +205,7 @@ impl<D: NotedTreeDomain> NotedTree<D> {
     ///
     /// An empty list has a root of 32 zero bytes. The count wrapper is not
     /// applied. The builder rejects a size of 0 at any position, a leaf count
-    /// above `u32::MAX`, and a cumulative end that does not fit in `u64`
+    /// above `u32::MAX`, and a total width that does not fit in `u64`
     /// (spec §13).
     pub fn from_entries(entries: &[D::Entry]) -> Result<Self, NotedError> {
         if entries.is_empty() {
@@ -212,39 +214,36 @@ impl<D: NotedTreeDomain> NotedTree<D> {
                 count_root: NotedRoot::from_hash(noted_count_root::<D>(
                     &NodeHash::from([0; HASH_SIZE]),
                     0,
-                    0,
                 )?),
                 domain: PhantomData,
             });
         }
         checked_noted_leaf_count(entries.len())?;
-        let mut end = 0_u64;
+        let mut total_width = 0_u64;
         let mut nodes = Vec::with_capacity(entries.len());
         for (leaf_index, entry) in entries.iter().enumerate() {
             let value = D::leaf_value(entry);
-            let size = D::leaf_size(entry)?;
-            if size == 0 {
+            let width = D::leaf_size(entry)?;
+            if width == 0 {
                 return Err(NotedError::ZeroSizeLeaf { leaf_index });
             }
-            end = end
-                .checked_add(size)
+            total_width = total_width
+                .checked_add(width)
                 .ok_or(NotedError::OffsetOverflow { leaf_index })?;
             nodes.push(TreeNode {
-                hash: noted_leaf::<D>(&value, end),
-                end,
+                hash: noted_leaf::<D>(&value, width),
+                width,
                 leaf_count: 1,
-                kind: TreeNodeKind::Leaf { value },
+                kind: TreeNodeKind::Leaf,
             });
         }
         while nodes.len() > 1 {
             nodes = build_layer::<D>(nodes);
         }
         let inner = nodes.pop().expect("the input has at least one leaf");
-        let count_root = NotedRoot::from_hash(noted_count_root::<D>(
-            &inner.hash,
-            inner.leaf_count,
-            inner.end,
-        )?);
+        debug_assert_eq!(inner.width, total_width);
+        let count_root =
+            NotedRoot::from_hash(noted_count_root::<D>(&inner.hash, inner.leaf_count)?);
         Ok(Self {
             inner: Some(inner),
             count_root,
@@ -267,10 +266,13 @@ impl<D: NotedTreeDomain> NotedTree<D> {
 
     /// Return the total width of all leaves in the tree (0 for an empty tree).
     pub fn total_width(&self) -> u64 {
-        self.inner.as_ref().map(|inner| inner.end).unwrap_or(0)
+        self.inner.as_ref().map(|inner| inner.width).unwrap_or(0)
     }
 
     /// Return the leaf-to-root proof for `leaf_index` (spec §13).
+    ///
+    /// Contains only the `depth` 40-byte sibling steps `(sibling_hash, be64(sibling_width))`.
+    /// For a single-leaf tree (`leaf_count == 1`), `depth == 0` and the proof is 0 bytes.
     pub fn proof(&self, leaf_index: usize) -> Result<NotedProof<D>, NotedError> {
         let Some(inner) = &self.inner else {
             return Err(NotedError::LeafIndexOutOfRange {
@@ -287,7 +289,7 @@ impl<D: NotedTreeDomain> NotedTree<D> {
         let depth = path_steps(leaf_index, inner.leaf_count)
             .expect("the index is below the non-zero leaf count")
             .count();
-        let capacity = (depth + 1)
+        let capacity = depth
             .checked_mul(STEP_SIZE)
             .expect("a proof for a materialized tree fits usize");
         let mut proof = Vec::with_capacity(capacity);
@@ -302,54 +304,42 @@ impl<D: NotedTreeDomain> NotedTree<D> {
 /// The domain is inferred from `root`, `proof`, and `entry`; callers cannot
 /// select a different hash domain while keeping those values typed.
 ///
+/// Returns `(leaf_range, total_width)` derived directly from the Merkle sum
+/// tree proof.
 pub fn verify_noted_path<D: NotedTreeDomain>(
     root: &NotedRoot<D>,
     leaf_index: usize,
     leaf_count: usize,
-    total_width: u64,
     proof: &NotedProof<D>,
     entry: &D::Entry,
-) -> Result<std::ops::Range<u64>, NotedVerifyError> {
+) -> Result<(std::ops::Range<u64>, u64), NotedVerifyError> {
+    let entry_hash = D::leaf_value(entry);
+    let leaf_width = D::leaf_size(entry)?;
     let opened = validate_noted_path::<D>(
         &root.hash,
         leaf_index,
         leaf_count,
-        total_width,
         proof.as_bytes(),
+        &entry_hash,
+        leaf_width,
     )?;
-    let expected = D::leaf_value(entry);
-    if opened.value != expected {
-        return Err(NotedVerifyError::EntryMismatch {
-            expected,
-            actual: opened.value,
-        });
-    }
-    let expected = D::leaf_size(entry)?;
-    let actual = opened.end - opened.start;
-    if actual != expected {
-        return Err(NotedVerifyError::RangeWidthMismatch {
-            expected,
-            actual,
-            actual_start: opened.start,
-            actual_end: opened.end,
-        });
-    }
-    Ok(opened.start..opened.end)
+    Ok((opened.start..opened.end, opened.total_width))
 }
 
 /// Check a leaf-to-root noted proof against `root` (spec §13).
 ///
-/// Directions come only from `leaf_index` and `leaf_count`. Pivots are checked
-/// as range notes. They never select a direction.
+/// Directions come only from `leaf_index` and `leaf_count`. Subtree widths
+/// are summed with checked arithmetic and bound into every internal node hash.
 pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
     root: &NodeHash,
     leaf_index: usize,
     leaf_count: usize,
-    total_width: u64,
     proof: &[u8],
+    entry_hash: &[u8; HASH_SIZE],
+    leaf_width: u64,
 ) -> Result<NotedPath, NotedError> {
     if leaf_count == 0 {
-        let empty_root = noted_count_root::<D>(&NodeHash::from([0; HASH_SIZE]), 0, total_width)?;
+        let empty_root = noted_count_root::<D>(&NodeHash::from([0; HASH_SIZE]), 0)?;
         if *root != empty_root {
             return Err(NotedError::RootMismatch);
         }
@@ -358,22 +348,16 @@ pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
             leaf_count,
         });
     }
-    let checked_leaf_count = checked_noted_leaf_count(leaf_count)?;
-    if total_width < u64::from(checked_leaf_count) {
-        return Err(NotedError::InvalidTotalWidth {
-            total_width,
-            leaf_count,
-        });
-    }
+    checked_noted_leaf_count(leaf_count)?;
     let mut steps = path_steps(leaf_index, leaf_count).ok_or(NotedError::LeafIndexOutOfRange {
         leaf_index,
         leaf_count,
     })?;
+    if leaf_width == 0 {
+        return Err(NotedError::ZeroSizeLeaf { leaf_index });
+    }
     let depth = steps.clone().count();
-    let expected = depth
-        .checked_add(1)
-        .and_then(|count| count.checked_mul(STEP_SIZE))
-        .unwrap_or(usize::MAX);
+    let expected = depth.saturating_mul(STEP_SIZE);
     if proof.len() != expected {
         return Err(NotedError::InvalidProofLength {
             expected,
@@ -381,56 +365,46 @@ pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
         });
     }
 
-    let (leaf, siblings) = proof.split_at(STEP_SIZE);
-    let (value, end) = decode_step(leaf);
-    if end == 0 {
-        return Err(NotedError::InvalidLeafNote);
-    }
-    if end > total_width {
-        return Err(NotedError::EndExceedsTotalWidth { end, total_width });
-    }
-    if leaf_index + 1 == leaf_count && end != total_width {
-        return Err(NotedError::LastLeafEndMismatch { end, total_width });
-    }
-    let mut running_hash = noted_leaf::<D>(&value, end);
-    let mut start = None;
-    let mut previous_right_pivot = None;
-    let mut previous_left_pivot = None;
+    let mut running_hash = noted_leaf::<D>(entry_hash, leaf_width);
+    let mut total_width = leaf_width;
+    let mut start = 0_u64;
 
-    for (step, side) in siblings.chunks_exact(STEP_SIZE).zip(&mut steps) {
-        let (sibling, pivot) = decode_step(step);
-        let sibling = NodeHash::from(sibling);
+    for (step, side) in proof.chunks_exact(STEP_SIZE).zip(&mut steps) {
+        let (sibling_bytes, sibling_width) = decode_step(step);
+        if sibling_width == 0 {
+            return Err(NotedError::ZeroSiblingWidth);
+        }
+        let sibling_hash = NodeHash::from(sibling_bytes);
         match side {
             SiblingSide::Left => {
-                if pivot == 0 || previous_right_pivot.is_some_and(|previous| pivot >= previous) {
-                    return Err(NotedError::InvalidRightPivot);
-                }
-                start.get_or_insert(pivot);
-                previous_right_pivot = Some(pivot);
-                running_hash = noted_node::<D>(&sibling, &running_hash, pivot);
+                start = start
+                    .checked_add(sibling_width)
+                    .ok_or(NotedError::WidthOverflow)?;
+                running_hash =
+                    noted_node::<D>(&sibling_hash, sibling_width, &running_hash, total_width);
             }
             SiblingSide::Right => {
-                let valid = match previous_left_pivot {
-                    None => pivot == end,
-                    Some(previous) => pivot > previous,
-                };
-                if !valid || pivot >= total_width || pivot == u64::MAX {
-                    return Err(NotedError::InvalidLeftPivot);
-                }
-                previous_left_pivot = Some(pivot);
-                running_hash = noted_node::<D>(&running_hash, &sibling, pivot);
+                running_hash =
+                    noted_node::<D>(&running_hash, total_width, &sibling_hash, sibling_width);
             }
         }
+        total_width = total_width
+            .checked_add(sibling_width)
+            .ok_or(NotedError::WidthOverflow)?;
     }
 
-    let start = start.unwrap_or(0);
-    if start >= end {
-        return Err(NotedError::InvalidLeafNote);
-    }
-    if noted_count_root::<D>(&running_hash, leaf_count, total_width)? != *root {
+    let end = start
+        .checked_add(leaf_width)
+        .ok_or(NotedError::WidthOverflow)?;
+    debug_assert!(end <= total_width);
+    if noted_count_root::<D>(&running_hash, leaf_count)? != *root {
         return Err(NotedError::RootMismatch);
     }
-    Ok(NotedPath { value, start, end })
+    Ok(NotedPath {
+        start,
+        end,
+        total_width,
+    })
 }
 
 fn build_layer<D: NotedTreeDomain>(nodes: Vec<TreeNode>) -> Vec<TreeNode> {
@@ -447,15 +421,18 @@ fn build_layer<D: NotedTreeDomain>(nodes: Vec<TreeNode>) -> Vec<TreeNode> {
 }
 
 fn branch<D: NotedTreeDomain>(left: TreeNode, right: TreeNode) -> TreeNode {
-    let hash = noted_node::<D>(&left.hash, &right.hash, left.end);
-    let end = right.end;
+    let hash = noted_node::<D>(&left.hash, left.width, &right.hash, right.width);
+    let width = left
+        .width
+        .checked_add(right.width)
+        .expect("total width was already checked in from_entries");
     let leaf_count = left
         .leaf_count
         .checked_add(right.leaf_count)
         .expect("the leaf count is the input slice length");
     TreeNode {
         hash,
-        end,
+        width,
         leaf_count,
         kind: TreeNodeKind::Branch {
             left: Box::new(left),
@@ -466,19 +443,17 @@ fn branch<D: NotedTreeDomain>(left: TreeNode, right: TreeNode) -> TreeNode {
 
 fn append_proof(node: &TreeNode, leaf_index: usize, proof: &mut Vec<u8>) {
     match &node.kind {
-        TreeNodeKind::Leaf { value } => {
-            proof.extend_from_slice(value);
-            proof.extend_from_slice(&node.end.to_be_bytes());
-        }
+        TreeNodeKind::Leaf => {}
         TreeNodeKind::Branch { left, right } => {
             if leaf_index < left.leaf_count {
                 append_proof(left, leaf_index, proof);
                 proof.extend_from_slice(right.hash.as_bytes());
+                proof.extend_from_slice(&right.width.to_be_bytes());
             } else {
                 append_proof(right, leaf_index - left.leaf_count, proof);
                 proof.extend_from_slice(left.hash.as_bytes());
+                proof.extend_from_slice(&left.width.to_be_bytes());
             }
-            proof.extend_from_slice(&left.end.to_be_bytes());
         }
     }
 }

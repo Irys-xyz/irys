@@ -203,44 +203,53 @@ The receipt can be verified against a signed block header, a version 2
 [Block header commitment](../20-datachain/05-header-commitment.md) for version
 1 vs. version 2 header and `poa.chunk` rules).
 
-The response fields are:
+The response separates the immutable L1 inclusion proof (`proof`) from mutable
+serving-node metadata (`status`, optional `chunkRange`):
 
-- `blockHash`, `txId`, and `dataRoot`: Base58 strings.
-- `ledgerId`, `leafIndex`, `leafCount`, and `metadataFormat`: JSON numbers.
-  The leaf fields are in the `u32` range.
-- `blockChunks`, `dataSize`, and `prefixSize`: Decimal JSON strings.
-  `blockChunks` is the total number of chunks contributed by this block's
-  ledger entry, bound inside `tx_root`.
-- `txPath`: A Base64url, unpadded (no `=`), string.
-- `headerProof`: Present when the inclusion block is a version 2 header;
-  omitted (not `null`) for version 1 blocks. Contains `ledgerPosition` (JSON
-  number), `totalChunks` (decimal JSON string), `txRoot`, `ledgerDetailHash`,
-  `otherDataLedgerHashes` (array of Base58 strings), `chain`, `detail`, and
-  `systemLedgers` (all Base58 strings). Allows a client with only a trusted
-  block hash and static chain geometry to verify the receipt with
-  `verify_tx_receipt_with_header_proof` without fetching the full block header
-  or parent ledger total.
+- `proof` (`TxInclusionProof`, `deny_unknown_fields` on decode):
+  - `blockHash`, `txId`, and `dataRoot`: Base58 strings.
+  - `ledgerId`, `leafIndex`, `leafCount`, and `metadataFormat`: JSON numbers.
+    `ledgerId` is a raw `u32` committed inside `tx_root`; the leaf fields are in
+    the `u32` range.
+  - `dataSize` and `prefixSize`: Decimal JSON strings.
+  - `txPath`: A Base64url, unpadded (no `=`), string encoding `depth * 40` bytes
+    of Merkle sum tree sibling steps (`""` for a single-transaction block).
+    Opening `txPath` against `tx_root` yields both the transaction's
+    `block_chunk_range` and the block's `total_width` directly, so no separate
+    `blockChunks` field is needed.
+  - `headerProof`: Present when the inclusion block is a version 2 header;
+    omitted (not `null`) for version 1 blocks. Contains `ledgerPosition` (JSON
+    number), `totalChunks` (decimal JSON string), `txRoot`, `ledgerDetailHash`,
+    `otherDataLedgerHashes` (array of Base58 strings), `chain`, `detail`, and
+    `systemLedgers` (all Base58 strings). Allows a client with only a trusted
+    block hash and static chain geometry to verify `proof` with
+    `verify_tx_receipt_with_header_proof` without fetching the full block header
+    or parent ledger total.
+- `chunkRange`: Optional chunk-range proof (omitted when no chunk query is
+  present).
 - `status`: `final` or `pending`. This is the serving node's view of whether
   the inclusion height was at or below its stored finalized height when it
   started the request. A block that becomes final during the request stays
-  `pending`. The verifiers do not read `status`. It is not part of the proof.
-  To decide finality, check the block against your own trusted chain.
+  `pending`. The verifiers accept `&TxInclusionProof` directly and do not read
+  `status`. It is not part of the proof. To decide finality, check the block
+  against your own trusted chain.
 
 Example (version 1 receipt body; `headerProof` is omitted for version 1 blocks):
 
 ```json
 {
-  "blockHash": "base58-block-hash",
-  "ledgerId": 1,
-  "txId": "base58-transaction-id",
-  "leafIndex": 0,
-  "leafCount": 3,
-  "blockChunks": "7",
-  "dataRoot": "base58-data-tree-root",
-  "dataSize": "524289",
-  "prefixSize": "32",
-  "metadataFormat": 1,
-  "txPath": "base64url-noted-proof",
+  "proof": {
+    "blockHash": "base58-block-hash",
+    "ledgerId": 1,
+    "txId": "base58-transaction-id",
+    "leafIndex": 0,
+    "leafCount": 3,
+    "dataRoot": "base58-data-tree-root",
+    "dataSize": "524289",
+    "prefixSize": "32",
+    "metadataFormat": 1,
+    "txPath": "base64url-noted-proof"
+  },
   "status": "pending"
 }
 ```

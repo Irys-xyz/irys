@@ -3045,15 +3045,11 @@ mod tests {
             (None, None, None, Ok(())),
             (None, None, Some(1), Ok(())),
             (Some(vec![1]), Some(vec![2]), Some(1), Ok(())),
+            // A 1-tx block has a 0-byte noted tx_path (depth 0, no sibling steps).
+            (Some(vec![]), Some(vec![2]), Some(1), Ok(())),
             (Some(vec![1]), Some(vec![2]), None, Err(PoALedgerIdMissing)),
             (Some(vec![1]), None, Some(1), Err(PoAPathsNotCanonical)),
             (None, Some(vec![2]), Some(1), Err(PoAPathsNotCanonical)),
-            (
-                Some(vec![]),
-                Some(vec![2]),
-                Some(1),
-                Err(PoAPathsNotCanonical),
-            ),
             (
                 Some(vec![1]),
                 Some(vec![]),

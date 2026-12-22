@@ -176,15 +176,15 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     for ledger in [DataLedger::Submit, DataLedger::Publish] {
         let receipt = fetch_receipt(&client, &genesis, tx.header.id, ledger).await?;
         let header = client
-            .get_block_by_hash(peer.get_peer_addr(), receipt.block_hash, true)
+            .get_block_by_hash(peer.get_peer_addr(), receipt.proof.block_hash, true)
             .await?
             .ok_or_else(|| eyre::eyre!("peer has no {ledger:?} header"))?
             .irys;
         let anchor = anchor_from_block_index(&peer, &header, ledger)?;
         let prev = previous_ledger_total(&peer, &header, ledger)?;
-        let v = verify_tx_receipt(tx.header.id, ledger, &receipt, &header, chain_id, &g)?;
+        let v = verify_tx_receipt(tx.header.id, ledger, &receipt.proof, &header, chain_id, &g)?;
         assert_eq!(
-            verify_tx_receipt_against_anchor(tx.header.id, &receipt, &anchor, &g)?,
+            verify_tx_receipt_against_anchor(tx.header.id, &receipt.proof, &anchor, &g)?,
             v
         );
         // Testing fission is active at timestamp 0, so a mined block is version 2.
@@ -192,9 +192,9 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         let header_proof = BlockHeaderProof::from_header(&header, ledger, chain_id)?;
         assert_eq!(
             verify_tx_receipt_with_header_proof(
-                receipt.tx_id,
+                receipt.proof.tx_id,
                 ledger,
-                &receipt,
+                &receipt.proof,
                 &header_proof,
                 anchor.block_hash,
                 &g,
@@ -205,31 +205,36 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         assert_eq!(v.prefix_size(), 32);
         assert_eq!(v.block_chunk_range(), 0..testing_chunks);
         assert_eq!(v.ledger_chunk_offset(), prev);
-        let path = receipt.tx_path.as_ref();
-        assert_eq!(path.len(), 40);
-        assert_eq!(u64::from_be_bytes(path[32..40].try_into()?), testing_chunks);
+        // Single-transaction block has depth 0, so tx_path is 0 bytes.
+        let path = receipt.proof.tx_path.as_ref();
+        assert_eq!(path.len(), 0);
 
-        // Mainnet's chunk is larger, so the opened width does not match the entry width.
+        // Mainnet's chunk is larger, so leaf width differs and fails root verification.
         let wrong_geo = if ledger == DataLedger::Submit {
             verify_tx_receipt(
                 tx.header.id,
                 ledger,
-                &receipt,
+                &receipt.proof,
                 &header,
                 chain_id,
                 &Geometry::MAINNET,
             )
         } else {
-            verify_tx_receipt_against_anchor(tx.header.id, &receipt, &anchor, &Geometry::MAINNET)
+            verify_tx_receipt_against_anchor(
+                tx.header.id,
+                &receipt.proof,
+                &anchor,
+                &Geometry::MAINNET,
+            )
         };
-        assert!(
-            matches!(
-                wrong_geo,
-                Err(TxReceiptError::TransactionPath(NotedVerifyError::RangeWidthMismatch { expected, actual, .. }))
-                    if expected == mainnet_chunks && actual == testing_chunks
-            ),
+        assert_eq!(
+            wrong_geo,
+            Err(TxReceiptError::TransactionPath(NotedVerifyError::Noted(
+                irys_data_tree::NotedError::RootMismatch
+            ))),
             "{wrong_geo:?}"
         );
+        let _ = mainnet_chunks;
         paths.push(path.to_vec());
         roots.push(anchor.tx_root);
         if ledger == DataLedger::Publish {
@@ -237,8 +242,6 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         }
     }
 
-    // A one-leaf noted proof contains the entry hash, so Submit and Publish differ.
-    assert_ne!(paths[0], paths[1]);
     assert_ne!(
         roots[0], roots[1],
         "ledger ID changes entry hash, leaf, and root"
@@ -269,17 +272,17 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         let part = with_chunks.chunk_range.as_ref().ok_or_else(|| {
             eyre::eyre!("publish receipt has no chunk range for {start}..{end}: {body}")
         })?;
-        let header_proof = with_chunks.header_proof.as_ref().ok_or_else(|| {
+        let header_proof = with_chunks.proof.header_proof.as_ref().ok_or_else(|| {
             eyre::eyre!("publish receipt has no header proof for {start}..{end}: {body}")
         })?;
         let with_verified =
-            verify_tx_receipt_against_anchor(tx_id, &with_chunks, &publish_anchor, &g)?;
+            verify_tx_receipt_against_anchor(tx_id, &with_chunks.proof, &publish_anchor, &g)?;
         assert_eq!(with_verified, publish_verified);
         assert_eq!(
             verify_tx_receipt_with_header_proof(
                 tx_id,
                 DataLedger::Publish,
-                &with_chunks,
+                &with_chunks.proof,
                 header_proof,
                 publish_anchor.block_hash,
                 &g,
@@ -410,7 +413,14 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
 
     let chain_id = node.node_ctx.config.consensus.chain_id;
     let r1 = fetch_receipt(&client, &node, tx1.header.id, DataLedger::Submit).await?;
-    let v1 = verify_tx_receipt(tx1.header.id, DataLedger::Submit, &r1, &b1, chain_id, &g)?;
+    let v1 = verify_tx_receipt(
+        tx1.header.id,
+        DataLedger::Submit,
+        &r1.proof,
+        &b1,
+        chain_id,
+        &g,
+    )?;
     let e1 = b1
         .data_ledgers
         .iter()
@@ -423,7 +433,7 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
         total_chunks: e1.total_chunks,
     };
     assert_eq!(
-        verify_tx_receipt_against_anchor(tx1.header.id, &r1, &a1, &g)?,
+        verify_tx_receipt_against_anchor(tx1.header.id, &r1.proof, &a1, &g)?,
         v1
     );
     assert_eq!(v1.data_root(), tx1.header.data_root);
@@ -448,7 +458,7 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
     let range_verified = verify_tx_receipt(
         tx1.header.id,
         DataLedger::Submit,
-        &with_chunks,
+        &with_chunks.proof,
         &b1,
         chain_id,
         &g,
@@ -476,20 +486,18 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
     let v2 = verify_tx_receipt(
         tx2.header.id,
         DataLedger::Submit,
-        &pending2,
+        &pending2.proof,
         &b2,
         chain_id,
         &g,
     )?;
-    let p2 = pending2.tx_path.as_ref();
+    let p2 = pending2.proof.tx_path.as_ref();
     eyre::ensure!(
-        p2.len() >= 40 && p2.len().is_multiple_of(40),
+        p2.len().is_multiple_of(40),
         "tx path not 40-byte noted steps"
     );
-    // The first noted step is the leaf: entry hash, then the exclusive end.
-    let leaf_end = u64::from_be_bytes(p2[32..40].try_into()?);
-    assert_eq!(v2.block_chunk_range(), 0..leaf_end);
-    assert_eq!(leaf_end, ledger_total(&b2, DataLedger::Submit)? - prev2);
+    let expected_chunks = ledger_total(&b2, DataLedger::Submit)? - prev2;
+    assert_eq!(v2.block_chunk_range(), 0..expected_chunks);
     assert_eq!(v2.ledger_chunk_offset(), prev2);
 
     // 3. Receipt becomes Final once stored finalized height reaches the inclusion block.
@@ -509,14 +517,11 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
     );
     let final2 = fetch_receipt(&client, &node, tx2.header.id, DataLedger::Submit).await?;
     assert_eq!(final2.status, TxReceiptStatus::Final);
-    assert_eq!(
-        (final2.block_hash, &final2.tx_path),
-        (pending2.block_hash, &pending2.tx_path)
-    );
+    assert_eq!(final2.proof, pending2.proof);
     verify_tx_receipt(
         tx2.header.id,
         DataLedger::Submit,
-        &final2,
+        &final2.proof,
         &b2,
         chain_id,
         &g,

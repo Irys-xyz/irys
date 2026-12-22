@@ -1,9 +1,7 @@
 //! Checked-in hashes and roots from spec §10. The numbers in the rows are the
 //! vector inputs; the hex strings are the expected digests.
 
-use super::{assert_hex, empty_at_height};
-use crate::MAX_SUBTREE_HEIGHT;
-use crate::SubtreeHeight;
+use super::assert_hex;
 use crate::geometry::Geometry;
 use crate::hash::{self, leaf};
 use crate::types::DataRoot;
@@ -16,20 +14,6 @@ fn primitive_vectors() {
         leaf(b"").as_bytes(),
         "8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1",
     );
-    assert_eq!(empty_at_height(0), leaf(b""));
-    assert_hex(
-        empty_at_height(6).as_bytes(),
-        "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a",
-    );
-    for empty_height in 1..=MAX_SUBTREE_HEIGHT {
-        assert_eq!(
-            empty_at_height(empty_height),
-            hash::node(
-                &empty_at_height(empty_height - 1),
-                &empty_at_height(empty_height - 1)
-            )
-        );
-    }
     let mainnet = Geometry::MAINNET;
     // The commitment has its own tag, so it does not have the form of an internal node (spec §4).
     // Any filler byte. This check is for the commitment formula, not the filler value.
@@ -48,13 +32,4 @@ fn primitive_vectors() {
         hash::data_commitment(&mainnet, &root, data_size).as_bytes(),
         &expected
     );
-}
-
-#[test]
-fn subtree_height_stops_at_8() {
-    assert_eq!(
-        SubtreeHeight::new(MAX_SUBTREE_HEIGHT).map(SubtreeHeight::get),
-        Some(MAX_SUBTREE_HEIGHT)
-    );
-    assert_eq!(SubtreeHeight::new(MAX_SUBTREE_HEIGHT + 1), None);
 }

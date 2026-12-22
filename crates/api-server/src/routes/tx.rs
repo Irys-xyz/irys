@@ -20,8 +20,9 @@ use irys_database::{
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
     Base64, BlockHeaderProof, DataLedger, DataRoot, DataTransactionHeader, H256, IrysBlockHeader,
-    IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus, UnixTimestamp,
-    build_chunk_range_proof, data_tree::Geometry, option_u64_stringify, u64_stringify,
+    IrysTransactionResponse, SealedBlock, TxInclusionProof, TxReceipt, TxReceiptStatus,
+    UnixTimestamp, build_chunk_range_proof, data_tree::Geometry, option_u64_stringify,
+    u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -398,8 +399,8 @@ fn build_admitted_receipt(
     if let Some((range, paths, _path_permit)) = range_paths {
         receipt.chunk_range = Some(
             build_chunk_range_proof(
-                receipt.data_root,
-                receipt.data_size,
+                receipt.proof.data_root,
+                receipt.proof.data_size,
                 range.start,
                 range.end,
                 &paths,
@@ -494,19 +495,20 @@ fn build_tx_receipt(
     };
 
     let receipt = TxReceipt {
-        block_hash: source.header.block_hash(),
-        ledger_id: u32::from(ledger),
-        tx_id,
-        leaf_index: receipt_leaf_index,
-        leaf_count: receipt_leaf_count,
-        block_chunks: chunk_total,
-        data_root: tx.data_root,
-        data_size: tx.data_size,
-        prefix_size: tx.prefix_size,
-        metadata_format: tx.metadata_format,
-        tx_path: Base64(tx_proof.proof),
+        proof: TxInclusionProof {
+            block_hash: source.header.block_hash(),
+            ledger_id: u32::from(ledger),
+            tx_id,
+            leaf_index: receipt_leaf_index,
+            leaf_count: receipt_leaf_count,
+            data_root: tx.data_root,
+            data_size: tx.data_size,
+            prefix_size: tx.prefix_size,
+            metadata_format: tx.metadata_format,
+            tx_path: Base64(tx_proof.proof),
+            header_proof,
+        },
         chunk_range: None,
-        header_proof,
         status,
     };
     Ok(receipt)
@@ -1524,17 +1526,16 @@ mod tests {
         assert_eq!(found.ledger_txs.len(), 1);
         assert_eq!(found.ledger_txs[0].id, tx_id);
 
-        // Matching header total builds a Pending receipt with a non-empty path and block_chunks.
+        // Matching header total builds a Pending receipt (1-tx block has depth 0, empty tx_path).
         let ok_tx = H256::repeat_byte(0x77);
         let (db_ok, _tmp_ok) = setup_migrated_submit_receipt(ok_tx, 1);
         let route_ok = receipt_route(one_receipt_permit(), tree_at_height(2), db_ok, None, None);
         let receipt = super::build_admitted_receipt(&route_ok, DataLedger::Submit, ok_tx, None)
             .expect("receipt");
         assert_eq!(receipt.status, TxReceiptStatus::Pending);
-        assert_eq!(receipt.data_size, 32);
-        assert_eq!(receipt.block_chunks, 1);
-        assert_eq!(receipt.tx_id, ok_tx);
-        assert!(!receipt.tx_path.0.is_empty());
+        assert_eq!(receipt.proof.data_size, 32);
+        assert_eq!(receipt.proof.tx_id, ok_tx);
+        assert!(receipt.proof.tx_path.0.is_empty());
 
         // Header total smaller than rebuilt chunk total (0 vs 1-chunk path) is rejected.
         let bad_tx = H256::repeat_byte(0x78);
@@ -1849,10 +1850,10 @@ mod tests {
             serde_json::from_slice(&actix_web::test::read_body(first).await).expect("json");
         assert_eq!(
             (
-                &receipt["dataSize"],
+                &receipt["proof"]["dataSize"],
                 &receipt["status"],
-                &receipt["leafCount"],
-                &receipt["txId"]
+                &receipt["proof"]["leafCount"],
+                &receipt["proof"]["txId"]
             ),
             (
                 &"32".into(),
@@ -2319,11 +2320,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
         assert!(
-            json.get("headerProof").is_none(),
+            json["proof"].get("headerProof").is_none(),
             "V1 receipt must omit headerProof: {body}"
         );
         let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
-        assert!(receipt.header_proof.is_none());
+        assert!(receipt.proof.header_proof.is_none());
     }
 
     #[actix_web::test]
@@ -2388,15 +2389,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
         assert!(
-            json.get("headerProof").is_some(),
+            json["proof"].get("headerProof").is_some(),
             "V2 migrated receipt must include headerProof: {body}"
         );
         let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
-        let header_proof = receipt.header_proof.as_ref().expect("header proof present");
+        let header_proof = receipt
+            .proof
+            .header_proof
+            .as_ref()
+            .expect("header proof present");
         let from_proof = irys_types::verify_tx_receipt_with_header_proof(
             tx_id,
             DataLedger::Submit,
-            &receipt,
+            &receipt.proof,
             header_proof,
             inclusion.block_hash(),
             &Geometry::TESTING,
@@ -2405,7 +2410,7 @@ mod tests {
         let from_header = irys_types::verify_tx_receipt(
             tx_id,
             DataLedger::Submit,
-            &receipt,
+            &receipt.proof,
             &inclusion,
             chain_id,
             &Geometry::TESTING,
@@ -2496,15 +2501,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
         assert!(
-            json.get("headerProof").is_some(),
+            json["proof"].get("headerProof").is_some(),
             "V2 live receipt must include headerProof: {body}"
         );
         let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
-        let header_proof = receipt.header_proof.as_ref().expect("header proof present");
+        let header_proof = receipt
+            .proof
+            .header_proof
+            .as_ref()
+            .expect("header proof present");
         let from_proof = irys_types::verify_tx_receipt_with_header_proof(
             tx_id,
             DataLedger::Submit,
-            &receipt,
+            &receipt.proof,
             header_proof,
             inclusion.block_hash(),
             &Geometry::TESTING,
@@ -2513,7 +2522,7 @@ mod tests {
         let from_header = irys_types::verify_tx_receipt(
             tx_id,
             DataLedger::Submit,
-            &receipt,
+            &receipt.proof,
             &inclusion,
             chain_id,
             &Geometry::TESTING,
