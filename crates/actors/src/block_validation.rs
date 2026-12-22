@@ -1236,8 +1236,10 @@ pub fn block_header_fields_are_canonical(
             }
         }
         IrysBlockHeader::V2(block) => {
-            // Paths are both absent or both non-empty here. A data PoA reads its
-            // ledger id. A capacity PoA does not, so the id would be free bytes.
+            // Paths are both absent (capacity) or both present with a non-empty
+            // data_path (data; tx_path may be 0 bytes for a 1-tx block). A data
+            // PoA reads its ledger id; a capacity PoA does not, so the id would
+            // be free bytes.
             if block.poa.ledger_id.is_some() && !block.poa.is_data_poa() {
                 return Err(PreValidationError::PoACapacityLedgerId);
             }
