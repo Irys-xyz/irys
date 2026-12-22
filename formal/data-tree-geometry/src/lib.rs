@@ -56,7 +56,7 @@ mod proofs {
                 assert!(data_size >= 1);
                 assert!(data_size <= geometry.max_data_size());
                 assert!(count >= 1);
-                assert!(count <= geometry.max_data_tx_chunks());
+                assert!(count <= irys_data_tree::MAX_CHUNK_COUNT);
                 assert_eq!(u64::from(count), data_size.div_ceil(geometry.chunk_size()));
             }
             Err(_) => {
@@ -75,7 +75,7 @@ mod proofs {
                 let chunk_size = geometry.chunk_size();
                 let start = u64::from(chunk_index)
                     .checked_mul(chunk_size)
-                    .expect("c < count and max_data_tx_chunks * chunk_size fits");
+                    .expect("c < count and MAX_CHUNK_COUNT * chunk_size fits");
                 assert!(start < data_size);
                 let remain = data_size - start;
                 let expected = if remain < chunk_size {
@@ -114,7 +114,7 @@ mod proofs {
                 let segment_size = geometry.segment_size();
                 let chunk_start = u64::from(chunk_index)
                     .checked_mul(chunk_size)
-                    .expect("c < count and max_data_tx_chunks * chunk_size fits");
+                    .expect("c < count and MAX_CHUNK_COUNT * chunk_size fits");
                 let segment_offset = u64::from(segment_index)
                     .checked_mul(segment_size)
                     .expect("j < segments_per_chunk");

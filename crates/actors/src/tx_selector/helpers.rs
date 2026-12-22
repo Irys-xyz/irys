@@ -99,8 +99,10 @@ pub(crate) fn check_funding<T: IrysTransactionCommon>(
 
 /// Lowest anchor height that may be included in a block at `next_block_height`.
 pub(crate) fn min_ingress_proof_anchor_height(next_block_height: u64, config: &Config) -> u64 {
-    next_block_height
-        .saturating_sub(config.consensus.mempool.ingress_proof_anchor_expiry_depth as u64)
+    irys_fission_math::min_ingress_proof_anchor_height(
+        next_block_height,
+        u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth),
+    )
 }
 
 pub(super) fn same_chain_ingress_proofs(

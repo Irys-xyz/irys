@@ -78,6 +78,8 @@ futures.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 irys-data-tree.workspace = true
+irys-fission-math.workspace = true
+irys-rlp-version.workspace = true
 proptest = { workspace = true, optional = true }
 chrono.workspace = true
 

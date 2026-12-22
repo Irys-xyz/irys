@@ -1317,16 +1317,15 @@ pub fn block_header_fields_are_canonical(
 ///
 /// The producer applies the same rule before it signs.
 pub fn poa_fields_are_canonical(poa: &PoaData) -> Result<(), PreValidationError> {
-    if (poa.tx_path.is_some() || poa.data_path.is_some()) && poa.ledger_id.is_none() {
-        return Err(PreValidationError::PoALedgerIdMissing);
-    }
-    match (&poa.tx_path, &poa.data_path) {
-        (None, None) => Ok(()),
-        // A 1-tx block has a 0-byte tx_root tx_path (depth 0, no sibling steps),
-        // so `Some(vec![])` is canonical for `tx_path`; `data_path` is always at least 36 bytes.
-        (Some(_tx_path), Some(data_path)) if !data_path.0.is_empty() => Ok(()),
-        _ => Err(PreValidationError::PoAPathsNotCanonical),
-    }
+    irys_fission_math::poa_fields_are_canonical(
+        poa.tx_path.as_ref().map(|path| path.0.len()),
+        poa.data_path.as_ref().map(|path| path.0.len()),
+        poa.ledger_id.is_some(),
+    )
+    .map_err(|error| match error {
+        irys_fission_math::PoaError::MissingLedger => PreValidationError::PoALedgerIdMissing,
+        irys_fission_math::PoaError::NonCanonicalPaths => PreValidationError::PoAPathsNotCanonical,
+    })
 }
 
 /// Reject step counts that would underflow [`VDFLimiterInfo::first_step_number`].

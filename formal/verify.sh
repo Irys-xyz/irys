@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run every formal verification suite. Each suite is formal/<name>/verify.sh.
-# Does not install tools. About 10 minutes for the current suite when warm.
+# Allow about 90 minutes with a warm cache. Requires cargo-kani, gcc, bitwuzla and Lake.
 set -euo pipefail
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -13,6 +13,9 @@ if ((${#found[@]} == 0)); then
 fi
 
 mapfile -t scripts < <(printf '%s\n' "${found[@]}" | LC_ALL=C sort)
+
+# Detect a missing or incompatible Lean runtime before the long Kani suites.
+lake --version
 
 for script in "${scripts[@]}"; do
   name=${script#"$root"/}

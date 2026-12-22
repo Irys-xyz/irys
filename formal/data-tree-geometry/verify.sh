@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the Kani proofs. About 10 minutes when the build cache is warm.
+# Run the Kani proofs. About 20 minutes when the build cache is warm.
 # See README.md. Does not install Kani.
 set -euo pipefail
 
