@@ -1506,7 +1506,7 @@ mod tests {
 
     #[test]
     fn migrated_receipt_parent_hash_build_and_chunk_growth_check() {
-        // Parent total must come from previous_block_hash, not a canonical decoy at height-1.
+        // Migrated inclusion inside the DB cap resolves the canonical block and ledger txs.
         let (db, _tmp) = open_db();
         let tx_id = H256::repeat_byte(0x66);
         let parent = signed_block(8, H256::zero(), DataLedger::Submit, 17, Vec::new());
@@ -1529,6 +1529,10 @@ mod tests {
         // Matching header total builds a Pending receipt (1-tx block has depth 0, empty tx_path).
         let ok_tx = H256::repeat_byte(0x77);
         let (db_ok, _tmp_ok) = setup_migrated_submit_receipt(ok_tx, 1);
+        let mut mismatched_source =
+            load_canonical_receipt_source(&tree_at_height(2), &db_ok, DataLedger::Submit, ok_tx)
+                .expect("receipt source")
+                .expect("migrated inclusion");
         let route_ok = receipt_route(one_receipt_permit(), tree_at_height(2), db_ok, None, None);
         let receipt = super::build_admitted_receipt(&route_ok, DataLedger::Submit, ok_tx, None)
             .expect("receipt");
@@ -1536,6 +1540,27 @@ mod tests {
         assert_eq!(receipt.proof.data_size, 32);
         assert_eq!(receipt.proof.tx_id, ok_tx);
         assert!(receipt.proof.tx_path.0.is_empty());
+
+        // Rebuilt tx_root mismatch against the block header is rejected independently of totals.
+        mismatched_source.ledger_txs[0].data_root = irys_types::DataRoot(H256::repeat_byte(0x99));
+        let root_err = super::build_tx_receipt(
+            irys_types::data_tree::Geometry::TESTING,
+            ConsensusConfig::testing().chain_id,
+            DataLedger::Submit,
+            ok_tx,
+            0,
+            &mismatched_source,
+            TxReceiptStatus::Pending,
+        )
+        .expect_err("rebuilt tx_root mismatch must be rejected");
+        assert!(
+            matches!(
+                &root_err,
+                ApiError::Internal { err }
+                    if err.contains("rebuilt transaction root does not match the block header")
+            ),
+            "got: {root_err:?}"
+        );
 
         // Header total smaller than rebuilt chunk total (0 vs 1-chunk path) is rejected.
         let bad_tx = H256::repeat_byte(0x78);

@@ -1774,7 +1774,8 @@ mod tests {
     async fn fetch_verified_tx_receipt_with_header_proof_verifies_v2_and_rejects_v1() {
         let (v2_receipt, _, geometry, previous_total_chunks) = signed_receipt_fixture(true);
         let srv = serve_json(&v2_receipt);
-        let verified = IrysApiClient::default()
+        let client = IrysApiClient::default();
+        let verified = client
             .fetch_verified_tx_receipt_with_header_proof(
                 srv.addr(),
                 v2_receipt.proof.tx_id,
@@ -1784,10 +1785,51 @@ mod tests {
             )
             .await
             .expect("direct header-proof verification succeeds for V2");
-        srv.shutdown();
         assert_eq!(verified.block_hash(), v2_receipt.proof.block_hash);
         assert_eq!(verified.tx_id(), v2_receipt.proof.tx_id);
         assert_eq!(verified.ledger_chunk_offset(), previous_total_chunks);
+
+        let wrong_block_hash = H256::repeat_byte(0xee);
+        assert_ne!(wrong_block_hash, v2_receipt.proof.block_hash);
+        let hash_err = client
+            .fetch_verified_tx_receipt_with_header_proof(
+                srv.addr(),
+                v2_receipt.proof.tx_id,
+                DataLedger::Submit,
+                wrong_block_hash,
+                &geometry,
+            )
+            .await
+            .expect_err("caller trusted block hash mismatch must fail");
+        assert!(
+            matches!(
+                hash_err,
+                ReceiptClientError::Verify(TxReceiptError::BlockHashMismatch)
+            ),
+            "expected BlockHashMismatch, got: {hash_err:?}"
+        );
+
+        let wrong_tx_id = H256::repeat_byte(0xdd);
+        assert_ne!(wrong_tx_id, v2_receipt.proof.tx_id);
+        let tx_err = client
+            .fetch_verified_tx_receipt_with_header_proof(
+                srv.addr(),
+                wrong_tx_id,
+                DataLedger::Submit,
+                v2_receipt.proof.block_hash,
+                &geometry,
+            )
+            .await
+            .expect_err("requested tx_id mismatch must fail");
+        assert!(
+            matches!(
+                tx_err,
+                ReceiptClientError::Verify(TxReceiptError::TxIdMismatch { expected, actual })
+                    if expected == wrong_tx_id && actual == v2_receipt.proof.tx_id
+            ),
+            "expected TxIdMismatch, got: {tx_err:?}"
+        );
+        srv.shutdown();
 
         let (v1_receipt, _, geometry, _) = signed_receipt_fixture(false);
         let srv = serve_json(&v1_receipt);

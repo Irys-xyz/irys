@@ -409,7 +409,7 @@ fn one_segment_range_proof_matches_segment_proof_and_verifier_acceptance() {
 }
 
 #[test]
-fn ranges_cover_boundaries_prehashed_builder_and_padding_empty_subtree() {
+fn ranges_cover_boundaries_prehashed_builder_and_short_last_chunk() {
     let f = Fixture::seq(117);
     for (first, count) in [
         (0, 1),  // first segment
@@ -547,12 +547,15 @@ fn invalid_ranges_mutations_and_swapped_boundaries_are_rejected() {
         assert!(f.verify_range(shifted, count, bytes, &proof).is_err());
     }
 
-    let mut flipped_b = bytes.to_vec();
-    flipped_b[0] ^= 1;
-    assert_eq!(
-        f.verify_range(first, count, &flipped_b, &proof),
-        Err(VerifyError::ChunkRootMismatch)
-    );
+    for byte_offset in [0, to_usize(f.g.segment_size()), bytes.len() - 1] {
+        let mut flipped_b = bytes.to_vec();
+        flipped_b[byte_offset] ^= 1;
+        assert_eq!(
+            f.verify_range(first, count, &flipped_b, &proof),
+            Err(VerifyError::ChunkRootMismatch),
+            "byte offset {byte_offset}"
+        );
+    }
     for i in 0..proof.len() {
         let mut flipped = proof.clone().into_bytes();
         flipped[i] ^= 1;
@@ -946,7 +949,7 @@ fn segment_in_chunk_openings_and_rejections() {
         }
     }
 
-    // 20 bytes in testing geometry: one chunk, three data segments, one empty leaf.
+    // 20 bytes in testing geometry: one chunk, three real data segments (unpadded).
     let p = Fixture::pattern(20);
     assert_eq!((p.size(), p.g.chunk_count(p.size()).unwrap()), (20, 1));
     let spc = p.g.segments_per_chunk();

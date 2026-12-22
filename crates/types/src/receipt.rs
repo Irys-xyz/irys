@@ -1409,7 +1409,7 @@ mod tests {
 
     #[rstest]
     #[case::data_root(|r: &mut TxReceipt| r.proof.data_root = DataRoot(H256::repeat_byte(9)))]
-    #[case::data_size(|r: &mut TxReceipt| r.proof.data_size += 1)]
+    #[case::data_size(|r: &mut TxReceipt| r.proof.data_size -= 1)]
     #[case::prefix_size(|r: &mut TxReceipt| r.proof.prefix_size += 1)]
     #[case::metadata_format(|r: &mut TxReceipt| r.proof.metadata_format += 1)]
     fn tampered_leaf_fields_fail_root_mismatch(#[case] mutate: fn(&mut TxReceipt)) {
@@ -1480,7 +1480,7 @@ mod tests {
     #[test]
     fn receipt_json_encoding_bounds_and_status_independence() {
         let f = Fixture::two();
-        let mut json = serde_json::to_value(&f.receipt).unwrap();
+        let json = serde_json::to_value(&f.receipt).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 2);
         assert_eq!(json["status"], "pending");
         let proof_json = json["proof"].as_object().unwrap();
@@ -1512,9 +1512,30 @@ mod tests {
         with_extra["proof"]["blockChunks"] = serde_json::json!("2");
         assert!(serde_json::from_value::<TxReceipt>(with_extra).is_err());
 
-        // Rejects leaf values above u32.
-        json["proof"]["leafCount"] = serde_json::json!(u64::from(u32::MAX) + 1);
-        assert!(serde_json::from_value::<TxReceipt>(json).is_err());
+        // Raw u32 ledgerId round-trips through JSON and is rejected by a mismatched anchor.
+        let mut raw_ledger_json = json.clone();
+        raw_ledger_json["proof"]["ledgerId"] = serde_json::json!(u32::MAX);
+        let decoded_raw_ledger: TxReceipt = serde_json::from_value(raw_ledger_json).unwrap();
+        assert_eq!(decoded_raw_ledger.proof.ledger_id, u32::MAX);
+        let reencoded = serde_json::to_value(&decoded_raw_ledger).unwrap();
+        assert_eq!(reencoded["proof"]["ledgerId"], u32::MAX);
+        assert_eq!(
+            v_anchor(&decoded_raw_ledger, &f.anchor()),
+            Err(E::LedgerIdMismatch {
+                receipt: u32::MAX,
+                anchor: u32::from(Submit),
+            })
+        );
+
+        // Rejects u32 proof fields above u32::MAX.
+        for field in ["ledgerId", "leafIndex", "leafCount"] {
+            let mut oob = json.clone();
+            oob["proof"][field] = serde_json::json!(u64::from(u32::MAX) + 1);
+            assert!(
+                serde_json::from_value::<TxReceipt>(oob).is_err(),
+                "{field} above u32::MAX must fail deserialization"
+            );
+        }
 
         // Verifiers ignore receipt.status (Final vs Pending produce identical VerifiedTxReceipt).
         let final_r = with_r(&f.receipt, |r| r.status = TxReceiptStatus::Final);

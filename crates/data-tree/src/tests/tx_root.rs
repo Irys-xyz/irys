@@ -280,6 +280,27 @@ fn verifier_enforces_positive_widths_and_checked_addition() {
         ),
         Err(TxRootError::WidthOverflow)
     );
+
+    // Exact u64::MAX total width succeeds and opens the second leaf at (u64::MAX - 1)..u64::MAX.
+    let max_entries = leaves(&[u64::MAX - 1, 1]);
+    let max_tree = TestTxRootTree::from_entries(&max_entries).unwrap();
+    assert_eq!(max_tree.total_width(), u64::MAX);
+    let max_proof = max_tree.proof(1).unwrap();
+    assert_eq!(
+        validate_tx_root_path(
+            &raw_root(max_tree.root()),
+            1,
+            2,
+            &max_proof,
+            &max_entries[1].0,
+            max_entries[1].1,
+        ),
+        Ok(TxRootOpening {
+            start: u64::MAX - 1,
+            end: u64::MAX,
+            total_width: u64::MAX,
+        })
+    );
 }
 
 fn set_width(proof: &mut [u8], step: usize, value: u64) {
@@ -339,13 +360,14 @@ proptest! {
     #[test]
     fn one_changed_proof_byte_fails(
         leaves in prop::collection::vec((any::<[u8; HASH_SIZE]>(), 1_u64..=1_000_000), 2..=24),
-        selector in any::<usize>(),
+        leaf_selector in any::<usize>(),
+        byte_selector in any::<usize>(),
         replacement in any::<u8>(),
     ) {
         let tree = TestTxRootTree::from_entries(&leaves).unwrap();
-        let leaf_index = selector % leaves.len();
+        let leaf_index = leaf_selector % leaves.len();
         let mut proof = tree.proof(leaf_index).unwrap().into_bytes();
-        let byte_index = selector % proof.len();
+        let byte_index = byte_selector % proof.len();
         let original = proof[byte_index];
         proof[byte_index] = if replacement == original { original ^ 1 } else { replacement };
         prop_assert!(validate_tx_root_path(
