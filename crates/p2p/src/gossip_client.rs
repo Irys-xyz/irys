@@ -4189,6 +4189,9 @@ mod tests {
         h.poa.chunk = Some(Base64(chunk));
         h.vdf_limiter_info.global_step_number = 1;
         h.vdf_limiter_info.steps = irys_types::H256List(vec![H256::zero()]);
+        for dl in &mut h.data_ledgers {
+            dl.block_chunks = Some(0);
+        }
         h.test_sign();
         Arc::new(h)
     }

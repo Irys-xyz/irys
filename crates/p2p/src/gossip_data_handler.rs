@@ -2184,6 +2184,9 @@ mod tests {
         h.poa.tx_path = None;
         h.poa.data_path = None;
         h.poa.chunk = None;
+        for dl in &mut h.data_ledgers {
+            dl.block_chunks = Some(0);
+        }
         h.test_sign();
         h
     }
@@ -3309,6 +3312,7 @@ mod tests {
         |h: &mut IrysBlockHeader| {
             h.data_ledgers = vec![irys_types::DataTransactionLedger {
                 ledger_id: 99,
+                block_chunks: Some(0),
                 ..Default::default()
             }];
         },

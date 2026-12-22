@@ -1366,6 +1366,7 @@ fn vdf_step_count_is_consistent(
 /// The producer writes the same checked sum. Overflow is a consensus rejection.
 /// An exact fit at `u64::MAX` is accepted. The sum must stay identical to the
 /// producer formula so an honest block passes and a changed frontier is rejected.
+#[cfg(test)]
 fn expected_ledger_total_chunks(
     parent: &IrysBlockHeader,
     ledger: DataLedger,
@@ -2190,8 +2191,14 @@ pub async fn prevalidate_block(
                 Some(_) => {}
             },
         }
-        let recomputed_total_chunks =
-            expected_ledger_total_chunks(previous_block, ledger, ledger_txs, chunk_size)?;
+        let parent_total = previous_block.ledger_total_chunks(ledger);
+        let recomputed_total_chunks = parent_total.checked_add(recomputed_block_chunks).ok_or(
+            PreValidationError::LedgerChunkTotalOverflow {
+                ledger_id: dl.ledger_id,
+                start: parent_total,
+                added: recomputed_block_chunks,
+            },
+        )?;
         if recomputed_total_chunks != dl.total_chunks {
             return Err(PreValidationError::TotalChunksMismatch {
                 ledger_id: dl.ledger_id,

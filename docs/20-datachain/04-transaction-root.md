@@ -249,9 +249,11 @@ The header verifier does these steps in this order:
    signature. Check that `blockHash` equals the header block hash. The caller
    must also check that the header is on a chain that the caller trusts.
    Receipt verification does not check chain membership.
-2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
-   `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
-   length from the signed header.
+2. Find the header data-ledger entry with `ledgerId`. Require `block_chunks`
+   to be absent on a version 1 header (`V1LedgerHasBlockChunks`) and present
+   on a version 2 header (`MissingBlockChunks`). Find `txId` in its `txIds`.
+   Require `leafIndex` and `leafCount` to equal the position and list length
+   from the signed header.
 3. Open `txPath` with the trusted root, position, and count, and with the entry
    rebuilt from the receipt fields and the trusted geometry's chunk size. The
    opened range is `[start, end)`. A malformed path is reported before the
@@ -263,7 +265,11 @@ The header verifier does these steps in this order:
    current total below the previous total is `TotalChunksUnderflow`. Reject an
    `end` above the trusted block total (`PastLedgerTotal`). When this leaf is
    the last leaf, also require `end` to equal that total
-   (`LastLeafTotalMismatch`).
+   (`LastLeafTotalMismatch`). On a version 2 header, also require the header's
+   committed `block_chunks` to not exceed `total_chunks`
+   (`BlockChunksExceedTotal`) and to equal the trusted block total
+   (`BlockChunksMismatch`), so a stale caller-supplied previous total cannot
+   shift a non-final leaf's absolute offset.
 5. Add the trusted previous ledger total to the range start. The result is the
    absolute ledger chunk offset.
 
@@ -302,7 +308,7 @@ steps:
    `system_ledgers` to rebuild the block hash. Require it to equal the trusted
    block hash.
 3. Derive `previous_total_chunks = total_chunks - block_chunks` with checked
-   subtraction (`TotalChunksUnderflow` if `block_chunks > total_chunks`).
+   subtraction (`BlockChunksExceedTotal` if `block_chunks > total_chunks`).
 4. Open `txPath` against `tx_root` with the receipt fields and the trusted
    geometry's chunk size. The opened range is `[start, end)`. Reject an `end`
    above `block_chunks`. When this leaf is the last leaf, also require `end` to

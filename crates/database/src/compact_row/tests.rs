@@ -241,7 +241,12 @@ fn compact_db_legacy_rows_decode_to_frozen_objects() {
 #[test]
 fn compact_db_new_rows_round_trip_and_are_shorter() {
     let rows = rows();
-    for (name, header) in legacy_block_cases() {
+    for (name, mut header) in legacy_block_cases() {
+        if let IrysBlockHeader::V2(inner) = &mut header {
+            for dl in &mut inner.data_ledgers {
+                dl.block_chunks = Some(0);
+            }
+        }
         assert_new_keyed_row(&header, Some(row(&rows, name).len()));
     }
     for (name, tx) in legacy_data_tx_cases() {
@@ -329,18 +334,30 @@ fn compact_db_edge_cases_selectors_proofs_and_hash_lists() {
     let group = encode_block(&header_with_proofs(Some(IngressProofsList(vec![vec![]]))));
     assert!(none != empty && empty != group && none != group);
 
-    // V8 data ledger `block_chunks` round-trips for None, Some(0), small, and u64::MAX,
-    // and None vs Some(0) produce distinct encoded rows.
-    let make_with_block_chunks = |block_chunks: Option<u64>| {
+    // V8 data ledger `block_chunks` round-trips for V2 Some(0), small, and u64::MAX,
+    // while V2 None and V1 Some(_) are rejected by `decode_block`.
+    let make_v2_with_block_chunks = |block_chunks: Option<u64>| {
         let mut h = header_with_proofs(None);
         h.data_ledgers[0].block_chunks = block_chunks;
         IrysBlockHeader::V2(match h {
             IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
         })
     };
+    let v2_none_bytes = encode_block(&make_v2_with_block_chunks(None));
+    assert_eq!(
+        decode_block(&v2_none_bytes).expect_err("v2 none").reason,
+        "v2 block_chunks"
+    );
+    let mut v1_some = header_with_proofs(None);
+    v1_some.data_ledgers[0].block_chunks = Some(0);
+    let v1_some_bytes = encode_block(&v1_some);
+    assert_eq!(
+        decode_block(&v1_some_bytes).expect_err("v1 some").reason,
+        "v1 block_chunks"
+    );
     let mut encoded_rows = Vec::new();
-    for bc in [None, Some(0), Some(42), Some(u64::MAX)] {
-        let header = make_with_block_chunks(bc);
+    for bc in [Some(0), Some(42), Some(u64::MAX)] {
+        let header = make_v2_with_block_chunks(bc);
         let bytes = encode_block(&header);
         let bound =
             bind_block(decode_block(&bytes).expect("decode"), header.block_hash).expect("bind");
@@ -349,7 +366,7 @@ fn compact_db_edge_cases_selectors_proofs_and_hash_lists() {
         assert_eq!(encode_block(&bound), bytes);
         encoded_rows.push(bytes);
     }
-    assert_ne!(encoded_rows[0], encoded_rows[1], "None != Some(0)");
+    assert_ne!(v2_none_bytes, encoded_rows[0], "None != Some(0)");
 }
 
 #[test]
@@ -616,10 +633,23 @@ mod prop_tests {
             let val = R::decoded_val(&decoded);
             let re = val.encode();
             if let Some(stored) = R::stored_key(&decoded) {
-                let re_dec = R::decode(&re).expect("re-decode");
-                assert_eq!(R::stored_key(&re_dec), None);
-                let bound = R::bind(re_dec, stored).expect("bind");
-                assert!(bound.eq_row(val) && bound.encode() == re);
+                match R::decode(&re) {
+                    Ok(re_dec) => {
+                        assert_eq!(R::stored_key(&re_dec), None);
+                        let bound = R::bind(re_dec, stored).expect("bind");
+                        assert!(bound.eq_row(val) && bound.encode() == re);
+                    }
+                    Err(err) => {
+                        // Legacy V2 rows predate `block_chunks`; re-encoding them as
+                        // New-layout V2 is intentionally rejected by `decode_block`.
+                        assert_eq!(
+                            err,
+                            RowError {
+                                reason: "v2 block_chunks"
+                            }
+                        );
+                    }
+                }
             } else {
                 // New-layout encodings are strictly canonical: decode then re-encode matches input.
                 assert_eq!(re, bytes);
@@ -796,7 +826,17 @@ mod prop_tests {
             body.miner_address = miner_address;
             body.timestamp = timestamp;
             body.system_ledgers = system_ledgers;
-            body.data_ledgers = data_ledgers;
+            body.data_ledgers = data_ledgers
+                .into_iter()
+                .map(|mut dl| {
+                    dl.block_chunks = if is_v2 {
+                        Some(dl.block_chunks.unwrap_or(0))
+                    } else {
+                        None
+                    };
+                    dl
+                })
+                .collect();
             body.evm_block_hash = evm_block_hash;
             body.vdf_limiter_info = vdf;
             body.oracle_irys_price = oracle;

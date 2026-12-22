@@ -187,10 +187,29 @@ impl VDFLimiterInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Display)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum IrysBlockHeader {
     V1(IrysBlockHeaderV1),
     V2(IrysBlockHeaderV1),
+}
+
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for IrysBlockHeader {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let is_v2 = bool::arbitrary(u)?;
+        let mut inner = IrysBlockHeaderV1::arbitrary(u)?;
+        for dl in &mut inner.data_ledgers {
+            dl.block_chunks = if is_v2 {
+                Some(dl.block_chunks.unwrap_or(0))
+            } else {
+                None
+            };
+        }
+        Ok(if is_v2 {
+            Self::V2(inner)
+        } else {
+            Self::V1(inner)
+        })
+    }
 }
 
 impl_integer_tagged!(IrysBlockHeader, tag = "version", {
