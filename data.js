@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797939214720,
+  "lastUpdate": 1797947615535,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29203,6 +29203,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000002",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e73f6b361d0ac4f45b4a7c1c5a6ae32612961fe8",
+          "message": "feat: commit block_chunks in V2 data_ledger_hash and BlockHeaderProof (#1997)\n\n* feat: commit block_chunks in V2 data_ledger_hash and BlockHeaderProof\n\n* fix: address Codex and Grok review findings for V2 block_chunks",
+          "timestamp": "2026-12-22T13:34:18Z",
+          "tree_id": "472dd6bd239098687e15a69740571a1b41dc3eca",
+          "url": "https://github.com/Irys-xyz/irys/commit/e73f6b361d0ac4f45b4a7c1c5a6ae32612961fe8"
+        },
+        "date": 1797947613938,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.009567,
+            "range": "± 0.000655",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.094921,
+            "range": "± 0.005782",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.973221,
+            "range": "± 0.006158",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.485557,
+            "range": "± 0.133993",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065777,
+            "range": "± 0.000823",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 657.138858,
+            "range": "± 2.63479",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 894.087672,
+            "range": "± 33.94561",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.10179,
+            "range": "± 0.009401",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 948.539798,
+            "range": "± 19.274832",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1186.572913,
+            "range": "± 21.751395",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027536,
+            "range": "± 0.001203",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.653792,
+            "range": "± 0.615119",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 177.150842,
+            "range": "± 0.220894",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000092,
+            "range": "± 0",
             "unit": "ms/iter"
           }
         ]
