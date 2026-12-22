@@ -1620,6 +1620,7 @@ mod tests {
                     expires: Some(10),
                     proofs: None,
                     required_proof_count: None,
+                    block_chunks: None,
                 });
             }
         }

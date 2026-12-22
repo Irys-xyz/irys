@@ -109,15 +109,19 @@ def data_ledger_detail(ledger: dict) -> bytes:
 
 def data_ledger_hash(ledger: dict) -> bytes:
     detail = data_ledger_detail(ledger)
+    block_chunks = (
+        None if ledger["block_chunks"] is None else be(ledger["block_chunks"], 8)
+    )
     message = b"".join(
         [
             be(ledger["ledger_id"], 4),
             bytes.fromhex(ledger["tx_root_hex"]),
             be(ledger["total_chunks"], 8),
+            opt(block_chunks, 8),
             detail,
         ]
     )
-    if len(message) != 76:
+    if len(message) != 85:
         raise ValueError(f"data ledger message {len(message)}")
     return tagged("irys/l1/header/v2/data-ledger", message)
 
@@ -243,6 +247,7 @@ def empty_ledger(ledger_id: int) -> dict:
         "ledger_id": ledger_id,
         "tx_root_hex": h(0),
         "total_chunks": 0,
+        "block_chunks": None,
         "expires": None,
         "required_proof_count": None,
         "tx_ids_hex": [],
@@ -301,6 +306,7 @@ def some_zero_header() -> dict:
     header["vdf"]["vdf_difficulty"] = 0
     header["vdf"]["next_vdf_difficulty"] = 0
     ledger = empty_ledger(0)
+    ledger["block_chunks"] = 0
     ledger["expires"] = 0
     ledger["required_proof_count"] = 0
     ledger["proofs"] = [[]]
@@ -318,7 +324,9 @@ def build_sample_header(
     last_diff_ts: int,
     timestamp: int,
     publish_chunks: int,
+    publish_block_chunks: int,
     submit_chunks: int,
+    submit_block_chunks: int,
     submit_expires: int,
     poa_offset: int,
     tx_path_hex: str,
@@ -328,12 +336,14 @@ def build_sample_header(
     publish = empty_ledger(0)
     publish["tx_root_hex"] = f32(6)
     publish["total_chunks"] = publish_chunks
+    publish["block_chunks"] = publish_block_chunks
     publish["required_proof_count"] = 1
     publish["tx_ids_hex"] = [f32(7)]
     publish["proofs"] = [[proof]]
     submit = empty_ledger(1)
     submit["tx_root_hex"] = f32(8)
     submit["total_chunks"] = submit_chunks
+    submit["block_chunks"] = submit_block_chunks
     submit["expires"] = submit_expires
     submit["tx_ids_hex"] = [f32(9), f32(10)]
     header = empty_header()
@@ -413,7 +423,9 @@ def asymmetric_header() -> dict:
         last_diff_ts=0x010203040506,
         timestamp=0x0708090A0B0C,
         publish_chunks=0x010203,
+        publish_block_chunks=0x000203,
         submit_chunks=0x040506,
+        submit_block_chunks=0x000506,
         submit_expires=0x070809,
         poa_offset=0x01020304,
         tx_path_hex="0102",

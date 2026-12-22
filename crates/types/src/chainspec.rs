@@ -192,6 +192,7 @@ pub fn build_unsigned_irys_genesis_block(
             expires: None,
             proofs: None,
             required_proof_count: Some(number_of_ingress_proofs_total),
+            block_chunks: None,
         },
         DataTransactionLedger {
             ledger_id: DataLedger::Submit.into(),
@@ -201,6 +202,7 @@ pub fn build_unsigned_irys_genesis_block(
             expires: None,
             proofs: None,
             required_proof_count: None,
+            block_chunks: None,
         },
     ];
     // Include OneYear/ThirtyDay ledgers when Cascade is active at genesis.
@@ -215,6 +217,7 @@ pub fn build_unsigned_irys_genesis_block(
             expires: Some(cascade.one_year_epoch_length),
             proofs: None,
             required_proof_count: None,
+            block_chunks: None,
         });
         data_ledgers.push(DataTransactionLedger {
             ledger_id: DataLedger::ThirtyDay.into(),
@@ -224,6 +227,7 @@ pub fn build_unsigned_irys_genesis_block(
             expires: Some(cascade.thirty_day_epoch_length),
             proofs: None,
             required_proof_count: None,
+            block_chunks: None,
         });
     }
     Ok(IrysBlockHeader::V1(IrysBlockHeaderV1 {

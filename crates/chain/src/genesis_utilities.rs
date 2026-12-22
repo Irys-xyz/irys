@@ -13,6 +13,13 @@ pub fn ensure_genesis_header_version(header: &IrysBlockHeader) -> eyre::Result<(
         version == 1,
         "genesis header must be version 1, found version {version}"
     );
+    for ledger in &header.data_ledgers {
+        eyre::ensure!(
+            ledger.block_chunks.is_none(),
+            "version 1 genesis header data ledger {} must omit block_chunks",
+            ledger.ledger_id
+        );
+    }
     Ok(())
 }
 
@@ -85,5 +92,10 @@ mod tests {
         let version_2 = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
         let error = ensure_genesis_header_version(&version_2).unwrap_err();
         assert!(error.to_string().contains("version 1"), "{error}");
+
+        let mut v1_with_block_chunks = IrysBlockHeader::new_mock_header();
+        v1_with_block_chunks.data_ledgers[0].block_chunks = Some(0);
+        let error = ensure_genesis_header_version(&v1_with_block_chunks).unwrap_err();
+        assert!(error.to_string().contains("block_chunks"), "{error}");
     }
 }

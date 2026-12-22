@@ -1587,6 +1587,7 @@ mod data_tx_lookup_tests {
                 proofs: Some(IngressProofsList(vec![vec![proof.to_block_proof()]])),
                 expires: None,
                 required_proof_count: Some(1),
+                block_chunks: None,
             },
             DataTransactionLedger {
                 ledger_id: DataLedger::Submit as u32,
@@ -1596,6 +1597,7 @@ mod data_tx_lookup_tests {
                 proofs: None,
                 expires: None,
                 required_proof_count: None,
+                block_chunks: None,
             },
         ];
         header.test_sign();

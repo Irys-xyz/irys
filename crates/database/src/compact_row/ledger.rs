@@ -73,6 +73,7 @@ fn decode_data_ledger(
     let expires_present = flags.take(1) != 0;
     let proofs_present = flags.take(1) != 0;
     let required_present = flags.take(1) != 0;
+    let block_chunks_present = flags.take(1) != 0;
     flags.expect_clear()?;
     let canonical = layout.is_new();
     let ledger_id = reader.u32_len(ledger_len, canonical)?;
@@ -100,6 +101,7 @@ fn decode_data_ledger(
         (None, false)
     };
     let required_proof_count = reader.opt_u8(required_present, canonical)?;
+    let block_chunks = reader.opt_u64(block_chunks_present, canonical)?;
     reader.finish()?;
     Ok((
         DataTransactionLedger {
@@ -110,6 +112,7 @@ fn decode_data_ledger(
             expires,
             proofs,
             required_proof_count,
+            block_chunks,
         },
         saw_proofs,
     ))
@@ -133,6 +136,7 @@ fn encode_data_ledger(ledger: &DataTransactionLedger) -> Vec<u8> {
     write_opt_u64(&mut payload, &mut flags, ledger.expires);
     write_opt_proofs(&mut payload, &mut flags, ledger.proofs.as_ref());
     write_opt_u8(&mut payload, &mut flags, ledger.required_proof_count);
+    write_opt_u64(&mut payload, &mut flags, ledger.block_chunks);
     pack(flags, 2, payload)
 }
 

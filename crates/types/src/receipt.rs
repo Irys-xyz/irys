@@ -140,7 +140,9 @@ pub struct TxRootAnchor {
 /// Values that prove one data ledger inside a version 2 block hash.
 ///
 /// The caller supplies a block hash and a geometry that it trusts. The proof
-/// does not carry a signature, a full header, or a previous total.
+/// carries `block_chunks` alongside `total_chunks`, so the verifier derives
+/// `previous_total_chunks = total_chunks - block_chunks` without a
+/// caller-supplied previous total, a signature, or a full header.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockHeaderProof {
@@ -148,6 +150,9 @@ pub struct BlockHeaderProof {
     pub ledger_position: u32,
     #[serde(with = "string_u64")]
     pub total_chunks: u64,
+    /// Number of chunks contributed by this block's transactions in this ledger.
+    #[serde(with = "string_u64")]
+    pub block_chunks: u64,
     pub tx_root: H256,
     /// `tagged("irys/l1/header/v2/data-ledger-detail", ...)`.
     pub ledger_detail_hash: H256,
@@ -184,14 +189,18 @@ impl BlockHeaderProof {
             .iter()
             .position(|entry| entry.ledger_id == ledger_id)
             .ok_or(TxReceiptError::LedgerNotFound { ledger_id })?;
-        let commitment = HeaderCommitment::new(inner, chain_id);
         let entry = &inner.data_ledgers[position];
+        let block_chunks = entry
+            .block_chunks
+            .ok_or(TxReceiptError::MissingBlockChunks { ledger_id })?;
+        let commitment = HeaderCommitment::new(inner, chain_id);
         let ledger_detail_hash = commitment.data_ledger_detail_hashes[position];
         let mut other_data_ledger_hashes = commitment.data_ledger_hashes;
         other_data_ledger_hashes.remove(position);
         Ok(Self {
             ledger_position: u32::try_from(position).expect("a data ledger index fits in u32"),
             total_chunks: entry.total_chunks,
+            block_chunks,
             tx_root: entry.tx_root,
             ledger_detail_hash,
             other_data_ledger_hashes,
@@ -284,6 +293,22 @@ pub enum TxReceiptError {
     LedgerNotFound { ledger_id: u32 },
     #[error("a block header proof requires a version 2 header")]
     Version2HeaderRequired,
+    #[error("data ledger {ledger_id} is missing block_chunks")]
+    MissingBlockChunks { ledger_id: u32 },
+    #[error("version 1 header data ledger {ledger_id} must omit block_chunks")]
+    V1LedgerHasBlockChunks { ledger_id: u32 },
+    #[error("block_chunks {block_chunks} exceeds total_chunks {total_chunks}")]
+    BlockChunksExceedTotal {
+        total_chunks: u64,
+        block_chunks: u64,
+    },
+    #[error(
+        "header block_chunks {header_block_chunks} does not match expected block total {expected}"
+    )]
+    BlockChunksMismatch {
+        expected: u64,
+        header_block_chunks: u64,
+    },
     #[error("transaction {tx_id} is not in data ledger {ledger_id}")]
     TransactionNotFound { ledger_id: u32, tx_id: H256 },
     #[error("trusted transaction count {leaf_count} exceeds the u32 receipt limit")]
@@ -377,6 +402,24 @@ pub fn verify_tx_receipt(
         .ok_or(TxReceiptError::LedgerNotFound {
             ledger_id: receipt.ledger_id,
         })?;
+    // 2. Enforce canonical block_chunks presence for the header version.
+    let v2_block_chunks = match block_header {
+        IrysBlockHeader::V1(_) => {
+            if ledger.block_chunks.is_some() {
+                return Err(TxReceiptError::V1LedgerHasBlockChunks {
+                    ledger_id: ledger.ledger_id,
+                });
+            }
+            None
+        }
+        IrysBlockHeader::V2(_) => Some(ledger.block_chunks.ok_or(
+            TxReceiptError::MissingBlockChunks {
+                ledger_id: ledger.ledger_id,
+            },
+        )?),
+    };
+
+    // 3. The signed transaction list supplies the proof position and count.
     let leaf_index = ledger
         .tx_ids
         .iter()
@@ -399,7 +442,7 @@ pub fn verify_tx_receipt(
         });
     }
 
-    verify_tx_receipt_with_trusted_values(
+    let verified = verify_tx_receipt_with_trusted_values(
         receipt,
         &NotedRoot::<TxRootDomain>::from_header(ledger.tx_root.0),
         leaf_index,
@@ -407,7 +450,28 @@ pub fn verify_tx_receipt(
         trusted_previous_total_chunks,
         ledger.total_chunks,
         geometry,
-    )
+    )?;
+
+    // 4. On a version 2 header, bind the caller-supplied previous total to the
+    // header's committed `block_chunks` so a stale previous total cannot shift
+    // a non-final leaf's absolute offset.
+    if let Some(header_block_chunks) = v2_block_chunks {
+        if header_block_chunks > ledger.total_chunks {
+            return Err(TxReceiptError::BlockChunksExceedTotal {
+                total_chunks: ledger.total_chunks,
+                block_chunks: header_block_chunks,
+            });
+        }
+        let trusted_block_total = ledger.total_chunks - trusted_previous_total_chunks;
+        if header_block_chunks != trusted_block_total {
+            return Err(TxReceiptError::BlockChunksMismatch {
+                expected: trusted_block_total,
+                header_block_chunks,
+            });
+        }
+    }
+
+    Ok(verified)
 }
 
 /// Verify a transaction receipt against a trusted block-index anchor.
@@ -458,21 +522,19 @@ pub fn verify_tx_receipt_against_anchor(
 ///
 /// `expected_tx_id` and `expected_ledger` are the transaction and ledger the
 /// caller asked for. The function checks those two values before the block
-/// hash. `trusted_block_hash` and `geometry` come from the caller. The function
-/// then checks that the receipt names that block hash, rebuilds the block hash
-/// from the proof, and opens the transaction path.
-/// `trusted_previous_total_chunks` comes from the caller. A missing predecessor
-/// ledger entry has cumulative total 0. The function does not check a signature
-/// and does not check `chunk_range` (use [`verify_chunk_range_proof`] for
-/// that). The ledger count cannot exceed the number of data ledgers the
-/// protocol defines.
+/// hash. `trusted_block_hash` and `geometry` are the only trusted inputs from
+/// the caller. The function checks that the receipt names that block hash,
+/// rebuilds the block hash from the proof (including `block_chunks`), derives
+/// `previous_total_chunks = total_chunks - block_chunks`, and opens the
+/// transaction path. The function does not check a signature and does not check
+/// `chunk_range` (use [`verify_chunk_range_proof`] for that). The ledger count
+/// cannot exceed the number of data ledgers the protocol defines.
 pub fn verify_tx_receipt_with_header_proof(
     expected_tx_id: H256,
     expected_ledger: DataLedger,
     receipt: &TxReceipt,
     header_proof: &BlockHeaderProof,
     trusted_block_hash: H256,
-    trusted_previous_total_chunks: u64,
     geometry: &Geometry,
 ) -> Result<VerifiedTxReceipt, TxReceiptError> {
     if receipt.tx_id != expected_tx_id {
@@ -512,6 +574,7 @@ pub fn verify_tx_receipt_with_header_proof(
         receipt.ledger_id,
         &header_proof.tx_root,
         header_proof.total_chunks,
+        Some(header_proof.block_chunks),
         &header_proof.ledger_detail_hash,
     );
     let mut hashes = Vec::with_capacity(ledger_count);
@@ -527,12 +590,19 @@ pub fn verify_tx_receipt_with_header_proof(
     if computed != trusted_block_hash {
         return Err(TxReceiptError::BlockHashMismatch);
     }
+    let previous_total_chunks = header_proof
+        .total_chunks
+        .checked_sub(header_proof.block_chunks)
+        .ok_or(TxReceiptError::BlockChunksExceedTotal {
+            total_chunks: header_proof.total_chunks,
+            block_chunks: header_proof.block_chunks,
+        })?;
     verify_tx_receipt_with_trusted_values(
         receipt,
         &NotedRoot::<TxRootDomain>::from_header(header_proof.tx_root.0),
         receipt.leaf_index,
         receipt.leaf_count,
-        trusted_previous_total_chunks,
+        previous_total_chunks,
         header_proof.total_chunks,
         geometry,
     )
@@ -837,9 +907,10 @@ mod tests {
 
         fn v2() -> Self {
             let mut f = Self::build(32, &[1, 3, 2], Submit, &GEO);
-            let IrysBlockHeader::V1(inner) = f.header.clone() else {
+            let IrysBlockHeader::V1(mut inner) = f.header.clone() else {
                 unreachable!()
             };
+            inner.data_ledgers[0].block_chunks = Some(6);
             f.header = IrysBlockHeader::V2(inner);
             f.signer.sign_block_header(&mut f.header).unwrap();
             f.receipt.block_hash = f.header.block_hash();
@@ -892,7 +963,7 @@ mod tests {
 
     fn v_proof(r: &TxReceipt, p: &BlockHeaderProof, h: H256) -> Result<VerifiedTxReceipt, E> {
         let l = DataLedger::try_from(r.ledger_id).unwrap();
-        verify_tx_receipt_with_header_proof(r.tx_id, l, r, p, h, PREV, &GEO)
+        verify_tx_receipt_with_header_proof(r.tx_id, l, r, p, h, &GEO)
     }
 
     fn proof_at(header: &IrysBlockHeader, pos: usize) -> BlockHeaderProof {
@@ -934,7 +1005,14 @@ mod tests {
             unreachable!()
         };
         let mut header = IrysBlockHeader::V2(inner);
-        header.data_ledgers = built.iter().map(|(l, _, _)| l.clone()).collect();
+        header.data_ledgers = built
+            .iter()
+            .map(|(l, _, _)| {
+                let mut dtl = l.clone();
+                dtl.block_chunks = Some(1);
+                dtl
+            })
+            .collect();
         IrysSigner::random_signer(&ConsensusConfig::testing())
             .sign_block_header(&mut header)
             .unwrap();
@@ -1234,9 +1312,10 @@ mod tests {
         }
 
         // V2 header verifies with poa.chunk = None.
-        let IrysBlockHeader::V1(inner) = f.header.clone() else {
+        let IrysBlockHeader::V1(mut inner) = f.header.clone() else {
             unreachable!()
         };
+        inner.data_ledgers[0].block_chunks = Some(2);
         let mut v2 = IrysBlockHeader::V2(inner);
         f.signer.sign_block_header(&mut v2).unwrap();
         f.receipt.block_hash = v2.block_hash();
@@ -1312,7 +1391,6 @@ mod tests {
                 r,
                 &header_proof,
                 v2.receipt.block_hash,
-                PREV,
                 &GEO,
             )
         };
@@ -1400,6 +1478,7 @@ mod tests {
             |p: &mut BlockHeaderProof| p.ledger_position = 1,
             |p: &mut BlockHeaderProof| p.other_data_ledger_hashes.swap(0, 1),
             |p: &mut BlockHeaderProof| p.total_chunks = p.total_chunks.wrapping_add(1),
+            |p: &mut BlockHeaderProof| p.block_chunks = p.block_chunks.wrapping_add(1),
             |p: &mut BlockHeaderProof| p.tx_root = H256::repeat_byte(9),
             |p: &mut BlockHeaderProof| p.ledger_detail_hash = H256::repeat_byte(9),
             |p: &mut BlockHeaderProof| p.chain = H256::repeat_byte(9),
@@ -1431,7 +1510,6 @@ mod tests {
                 r0,
                 &header_proof,
                 trusted,
-                PREV,
                 &Geometry::TESTING
             )
             .is_err()
@@ -1956,6 +2034,7 @@ mod tests {
             ledger_position: 1,
             // Above 2^53 so a JSON number would lose precision.
             total_chunks: (1_u64 << 53) + 7,
+            block_chunks: (1_u64 << 53) + 3,
             tx_root: H256::repeat_byte(0x11),
             ledger_detail_hash: H256::repeat_byte(0x22),
             other_data_ledger_hashes: vec![H256::repeat_byte(0x33), H256::repeat_byte(0x44)],
@@ -1970,6 +2049,10 @@ mod tests {
             object.get("totalChunks"),
             Some(&serde_json::json!(((1_u64 << 53) + 7).to_string()))
         );
+        assert_eq!(
+            object.get("blockChunks"),
+            Some(&serde_json::json!(((1_u64 << 53) + 3).to_string()))
+        );
         assert!(object.contains_key("txRoot"));
         assert!(object.contains_key("ledgerDetailHash"));
         assert!(object.contains_key("otherDataLedgerHashes"));
@@ -1980,6 +2063,109 @@ mod tests {
         let decoded: BlockHeaderProof =
             serde_json::from_value(value).expect("deserialize block header proof");
         assert_eq!(decoded, header_proof);
+    }
+
+    #[test]
+    fn header_proof_rejects_missing_block_chunks_and_underflow() {
+        let v2 = Fixture::v2();
+        let cid = chain_id();
+
+        // Missing block_chunks on a V2 header is rejected by from_header.
+        let mut missing = v2.header.clone();
+        missing.data_ledgers[0].block_chunks = None;
+        assert_eq!(
+            BlockHeaderProof::from_header(&missing, Submit, cid),
+            Err(E::MissingBlockChunks {
+                ledger_id: u32::from(Submit),
+            })
+        );
+
+        // total_chunks < block_chunks is rejected as BlockChunksExceedTotal even
+        // when the header hash matches the proof.
+        let (underflow_hdr, underflow_receipt) = v2.resigned(v2.receipt.clone(), |h| {
+            h.data_ledgers[0].total_chunks = 5;
+            h.data_ledgers[0].block_chunks = Some(6);
+        });
+        let underflow_proof = BlockHeaderProof::from_header(&underflow_hdr, Submit, cid).unwrap();
+        assert_eq!(
+            v_proof(
+                &underflow_receipt,
+                &underflow_proof,
+                underflow_receipt.block_hash
+            ),
+            Err(E::BlockChunksExceedTotal {
+                total_chunks: 5,
+                block_chunks: 6,
+            })
+        );
+    }
+
+    #[test]
+    fn full_header_v2_enforces_block_chunks_against_previous_total_and_v1_forbids_it() {
+        let v2 = Fixture::v2();
+        let cid = chain_id();
+        // Middle leaf (index 1 of [1, 3, 2], total_chunks = PREV + 6, block_chunks = 6).
+        let middle = v2.at(1);
+        assert!(
+            verify_tx_receipt(middle.tx_id, Submit, &middle, &v2.header, PREV, cid, &GEO).is_ok()
+        );
+
+        // A smaller caller-supplied previous total (total - block_chunks - 1) would
+        // otherwise shift the middle leaf's absolute offset; V2 must reject it.
+        assert_eq!(
+            verify_tx_receipt(
+                middle.tx_id,
+                Submit,
+                &middle,
+                &v2.header,
+                PREV - 1,
+                cid,
+                &GEO,
+            ),
+            Err(E::BlockChunksMismatch {
+                expected: 7,
+                header_block_chunks: 6,
+            })
+        );
+
+        // V2 header with missing block_chunks is rejected by verify_tx_receipt.
+        let (no_bc_hdr, no_bc_receipt) = v2.resigned(middle, |h| {
+            h.data_ledgers[0].block_chunks = None;
+        });
+        assert_eq!(
+            verify_tx_receipt(
+                no_bc_receipt.tx_id,
+                Submit,
+                &no_bc_receipt,
+                &no_bc_hdr,
+                PREV,
+                cid,
+                &GEO,
+            ),
+            Err(E::MissingBlockChunks {
+                ledger_id: u32::from(Submit),
+            })
+        );
+
+        // V1 header with block_chunks = Some(_) is rejected by verify_tx_receipt.
+        let v1 = Fixture::two();
+        let (bad_v1_hdr, bad_v1_receipt) = v1.resigned(v1.receipt.clone(), |h| {
+            h.data_ledgers[0].block_chunks = Some(2);
+        });
+        assert_eq!(
+            verify_tx_receipt(
+                bad_v1_receipt.tx_id,
+                Submit,
+                &bad_v1_receipt,
+                &bad_v1_hdr,
+                PREV,
+                cid,
+                &GEO,
+            ),
+            Err(E::V1LedgerHasBlockChunks {
+                ledger_id: u32::from(Submit),
+            })
+        );
     }
 
     #[test]

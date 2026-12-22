@@ -212,12 +212,12 @@ The response fields are:
 - `txPath`: A Base64url, unpadded (no `=`), string.
 - `headerProof`: Present when the inclusion block is a version 2 header;
   omitted (not `null`) for version 1 blocks. Contains `ledgerPosition` (JSON
-  number), `totalChunks` (decimal JSON string), `txRoot`, `ledgerDetailHash`,
-  `otherDataLedgerHashes` (array of Base58 strings), `chain`, `detail`, and
-  `systemLedgers` (all Base58 strings). Allows a client with a trusted block
-  hash and previous ledger chunk total to verify the receipt with
-  `verify_tx_receipt_with_header_proof` without fetching the full block
-  header.
+  number), `totalChunks` and `blockChunks` (decimal JSON strings), `txRoot`,
+  `ledgerDetailHash`, `otherDataLedgerHashes` (array of Base58 strings),
+  `chain`, `detail`, and `systemLedgers` (all Base58 strings). Allows a client
+  with only a trusted block hash and static chain geometry to verify the
+  receipt with `verify_tx_receipt_with_header_proof` without fetching the full
+  block header or parent ledger total.
 - `status`: `final` or `pending`. This is the serving node's view of whether
   the inclusion height was at or below its stored finalized height when it
   started the request. A block that becomes final during the request stays

@@ -59,8 +59,20 @@ pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<DecodedBlock> {
     let (selector, rest) = read_selector(bytes)?;
     let (body, stored_hash, _) = decode_body(rest, selector.layout, false)?;
     let header = match selector.version {
-        1 => IrysBlockHeader::V1(body),
-        2 => IrysBlockHeader::V2(body),
+        1 => {
+            if body.data_ledgers.iter().any(|l| l.block_chunks.is_some()) {
+                return err("v1 block_chunks");
+            }
+            IrysBlockHeader::V1(body)
+        }
+        2 => {
+            if selector.layout.is_new()
+                && body.data_ledgers.iter().any(|l| l.block_chunks.is_none())
+            {
+                return err("v2 block_chunks");
+            }
+            IrysBlockHeader::V2(body)
+        }
         _ => return err("bad selector"),
     };
     Ok(DecodedBlock {
