@@ -1147,7 +1147,7 @@ impl DataTransactionLedger {
 
     /// Compute a ledger `tx_root` and all transaction paths.
     ///
-    /// Leaves use transaction order and cumulative chunk ends. An empty
+    /// Leaves use transaction order and positive subtree chunk widths. An empty
     /// ledger keeps the protocol value `H256::zero()`. Geometry is checked per
     /// entry, so an empty list accepts `chunk_size` 0.
     pub fn merklize_tx_root(

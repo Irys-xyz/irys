@@ -397,10 +397,11 @@ pub enum PreValidationError {
     /// header signature cannot tell `ledger_id = None` from `Some(0)`.
     #[error("PoA carries a tx_path or data_path but no ledger_id")]
     PoALedgerIdMissing => (Consensus, LocalFault, "poa_ledger_id_missing"),
-    /// A PoA carries `tx_path` and `data_path` both non-empty, or neither.
-    /// PoA validation checks the paths of a data PoA only, so a path on any
-    /// other PoA would be unchecked bytes in the signed header.
-    #[error("PoA must carry tx_path and data_path both non-empty, or neither")]
+    /// A PoA carries `tx_path` and a non-empty `data_path` (data PoA; `tx_path`
+    /// is 0 bytes for a 1-tx block), or neither (capacity PoA). PoA validation
+    /// checks the paths of a data PoA only, so a path on any other PoA would be
+    /// unchecked bytes in the signed header.
+    #[error("PoA must carry tx_path and a non-empty data_path, or neither")]
     PoAPathsNotCanonical => (Consensus, LocalFault, "poa_paths_not_canonical"),
     /// A version 2 capacity PoA has no paths. A ledger id there is not read,
     /// so it would be free bytes in the block hash. Version 1 still allows it:
@@ -1290,11 +1291,12 @@ pub fn block_header_fields_are_canonical(
 ///   `#[rlp(trailing)]`, both encode as an empty string when a path follows.
 ///   The producer takes `ledger_id` from the partition assignment in the parent
 ///   epoch snapshot, and drops a solution whose partition has no data ledger there.
-/// - `tx_path` and `data_path` are both present and non-empty (a data PoA), or
-///   both absent (a capacity PoA, with or without `ledger_id`). `poa_is_valid`
-///   checks the paths only when it reads a data PoA ([`PoaData::is_data_poa`]),
-///   and checks any other PoA against entropy alone. So a path on a capacity
-///   PoA would be unchecked bytes in the signed header.
+/// - `tx_path` and a non-empty `data_path` are both present (a data PoA; a
+///   1-tx block has a 0-byte `tx_path`), or both are absent (a capacity PoA,
+///   with or without `ledger_id`). `poa_is_valid` checks the paths only when it
+///   reads a data PoA ([`PoaData::is_data_poa`]), and checks any other PoA
+///   against entropy alone. So a path on a capacity PoA would be unchecked
+///   bytes in the signed header.
 ///
 /// The producer applies the same rule before it signs.
 pub fn poa_fields_are_canonical(poa: &PoaData) -> Result<(), PreValidationError> {
@@ -3044,8 +3046,11 @@ fn validate_poa_tx_path(
         error => PreValidationError::MerkleProofInvalid(error.to_string()),
     })?;
     if total_width != trusted_block_total {
-        return Err(PreValidationError::MerkleProofInvalid(format!(
-            "tx_path total width {total_width} does not match block total {trusted_block_total}"
+        // The path already opened cleanly against the owning block's local
+        // `tx_root`. Any mismatch with the local block-index span is a local
+        // index discrepancy, not a consensus proof failure.
+        return Err(PreValidationError::BlockBoundsLookupError(format!(
+            "tx_path total width {total_width} does not match local block span {trusted_block_total}"
         )));
     }
     Ok(())
@@ -11143,14 +11148,23 @@ mod tests {
             let (root, paths) = DataTransactionLedger::merklize_tx_root(lid, &headers, cs).unwrap();
             let p1 = &paths[1].proof;
             validate_poa_tx_path(root, p1, 1, 3, 1, 3, lid, &headers[1], cs).unwrap();
-            assert_merkle_rejected(
-                validate_poa_tx_path(root, p1, 1, 3, 1, 1, lid, &headers[1], cs),
-                "total width below leaf end",
-            );
-            assert_merkle_rejected(
-                validate_poa_tx_path(root, &paths[2].proof, 2, 3, 2, 4, lid, &headers[2], cs),
-                "last leaf end != total width",
-            );
+            for (label, res) in [
+                (
+                    "total width below leaf end",
+                    validate_poa_tx_path(root, p1, 1, 3, 1, 1, lid, &headers[1], cs),
+                ),
+                (
+                    "last leaf end != total width",
+                    validate_poa_tx_path(root, &paths[2].proof, 2, 3, 2, 4, lid, &headers[2], cs),
+                ),
+            ] {
+                let err = res.expect_err(label);
+                assert!(
+                    matches!(err, PreValidationError::BlockBoundsLookupError(_))
+                        && err.is_node_fault(),
+                    "{label}: expected node-fault BlockBoundsLookupError, got {err:?}"
+                );
+            }
             assert_eq!(
                 irys_types::verify_tx_root_proof_at_offset(
                     &irys_types::data_tree::NotedRoot::from_header(root.0),

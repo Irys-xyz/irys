@@ -56,10 +56,7 @@ pub struct TxInclusionProof {
     pub metadata_format: u8,
     pub tx_path: Base64,
     /// Block header proof for a version 2 inclusion block. Absent for version 1
-    /// blocks.
-    ///
-    /// Omitted from JSON when `None`, so version 1 receipts keep their
-    /// previous encoding.
+    /// blocks, and omitted from JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_proof: Option<BlockHeaderProof>,
 }
@@ -70,10 +67,8 @@ pub struct TxInclusionProof {
 #[serde(rename_all = "camelCase")]
 pub struct TxReceipt {
     pub proof: TxInclusionProof,
-    /// Chunk-range proof. Absent when the caller did not ask for chunks.
-    ///
-    /// Omitted from JSON when `None`, so a receipt with no chunk query keeps
-    /// its previous encoding.
+    /// Chunk-range proof. Absent when the caller did not ask for chunks, and
+    /// omitted from JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_range: Option<ChunkRangeProof>,
     /// The serving node's view. Not part of the proof.

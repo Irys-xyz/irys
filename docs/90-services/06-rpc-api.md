@@ -287,9 +287,11 @@ order. A proof for another range is rejected before the bytes are opened.
 This proves that those chunk roots belong to the transaction. It does not prove
 that the node stores those chunks now. A later read can miss.
 
-Verification requires the requested `tx_id`, `ledger`, trusted previous ledger
-total, and trusted chain geometry (never taken from the receipt or serving
-node). For the full verification steps, `txPath` layout, and trust rules, see
+Verification requires the requested `tx_id`, `ledger`, and trusted chain
+geometry (never taken from the receipt or serving node); the verifiers derive
+the previous ledger total from `total_chunks - total_width` using the
+authenticated Merkle sum tree total width in `txPath`. For the full
+verification steps, `txPath` layout, and trust rules, see
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt)
 and [Block header proof](../20-datachain/05-header-commitment.md#block-header-proof).
 

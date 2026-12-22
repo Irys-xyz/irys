@@ -127,10 +127,7 @@ fn ledger_tx_count(block: &IrysBlockHeader, ledger: DataLedger) -> usize {
 }
 
 fn is_data_poa(poa: &PoaData, ledger: DataLedger) -> bool {
-    poa.ledger_id == Some(u32::from(ledger))
-        && poa.data_path.is_some()
-        && poa.tx_path.as_ref().is_some_and(|path| !path.0.is_empty())
-        && poa.chunk.is_some()
+    poa.is_data_poa() && poa.ledger_id == Some(u32::from(ledger)) && poa.chunk.is_some()
 }
 
 fn assigned_partition(
@@ -367,9 +364,17 @@ async fn test_rocks_v1_term_ledger_data_poa() -> eyre::Result<()> {
     let (mut seen_1y, mut seen_30d) = (false, false);
     mine_until(&node, "one-year and thirty-day data poa", |block| {
         if is_data_poa(&block.poa, DataLedger::OneYear) {
+            assert!(
+                block.poa.tx_path.as_ref().is_some_and(|p| p.0.is_empty()),
+                "single-tx OneYear block must have a 0-byte noted tx_path"
+            );
             seen_1y = true;
         }
         if is_data_poa(&block.poa, DataLedger::ThirtyDay) {
+            assert!(
+                block.poa.tx_path.as_ref().is_some_and(|p| p.0.is_empty()),
+                "single-tx ThirtyDay block must have a 0-byte noted tx_path"
+            );
             seen_30d = true;
         }
         seen_1y && seen_30d

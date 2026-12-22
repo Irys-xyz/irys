@@ -175,58 +175,26 @@ def ingress_audit_path(index, hashes):
     ]
 
 
-# Perfect in-chunk subtree: pair adjacent leaves left to right at every level.
-def perfect_levels(leaves, node_hash=node):
-    levels = [list(leaves)]
-    while len(levels[-1]) > 1:
-        below = levels[-1]
-        levels.append([node_hash(below[i], below[i + 1]) for i in range(0, len(below), 2)])
-    return levels
-
-
-def perfect_root(leaves, node_hash=node):
-    return perfect_levels(leaves, node_hash)[-1][0]
-
-
-def perfect_siblings(leaves, index, node_hash=node):
-    levels = perfect_levels(leaves, node_hash)
-    siblings = []
-    for level in levels[:-1]:
-        siblings.append(level[index ^ 1])
-        index >>= 1
-    return siblings
-
-
 def chunk_segments(geometry, data, data_size, chunk_index):
-    """Exact segment bytes for each of the SPC positions; None past the data."""
+    """Exact segment bytes for each real segment of `chunk_index` (no empty padding)."""
+    real_count = geometry.real_segment_count(data_size, chunk_index)
     segments = []
-    for segment_index in range(geometry.segments_per_chunk):
+    for segment_index in range(real_count):
         length = geometry.segment_len(data_size, chunk_index, segment_index)
-        if length == 0:
-            segments.append(None)
-            continue
+        assert length > 0
         start = chunk_index * geometry.chunk_size + segment_index * geometry.segment_size
         segments.append(data[start:start + length])
     return segments
 
 
 def data_segment_leaves(segments):
-    # §4: a segment past the data is leaf("") = empty(0).
-    return [leaf(b"" if s is None else s) for s in segments]
+    # §4: unpadded RFC 9162 over real segments only.
+    return [leaf(s) for s in segments]
 
 
 def ingress_segment_leaves(signer, segments):
-    # §12.2: unused trailing positions use
-    # ingress_empty(S, 0) = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S).
-    empty_leaf = tagged_hash(NAME_INGRESS_SEGMENT_LEAF, signer)
-    return [empty_leaf if s is None else ingress_segment_leaf(signer, s) for s in segments]
-
-
-def ingress_empty(signer, height):
-    value = tagged_hash(NAME_INGRESS_SEGMENT_LEAF, signer)
-    for _ in range(height):
-        value = ingress_node(value, value)
-    return value
+    # §12.2: unpadded RFC 9162 over real signer-bound segments only.
+    return [ingress_segment_leaf(signer, s) for s in segments]
 
 
 def ingress_root(range_root, commitment, signer, chunk_start, chunk_count):
@@ -272,7 +240,7 @@ def boundary_hashes(start, end, width, subtree):
 def in_chunk_boundary(segment_leaves, start, end):
     return boundary_hashes(
         start, end, len(segment_leaves),
-        lambda first, count: perfect_root(segment_leaves[first:first + count]),
+        lambda first, count: tree_root(segment_leaves[first:first + count]),
     )
 
 
@@ -315,14 +283,14 @@ def compute_case(case):
     chunk_total = geometry.chunk_count(data_size)
 
     all_segments = [chunk_segments(geometry, data, data_size, c) for c in range(chunk_total)]
-    chunk_roots = [perfect_root(data_segment_leaves(all_segments[c])) for c in range(chunk_total)]
+    chunk_roots = [tree_root(data_segment_leaves(all_segments[c])) for c in range(chunk_total)]
     chunk_leaves = [chunk_leaf(c, root) for c, root in enumerate(chunk_roots)]
     data_root = tree_root(chunk_leaves)
     commitment = data_commitment(geometry, data_root, data_size)
 
     assert chunk_start < chunk_end <= chunk_total
     signer_roots = {
-        c: perfect_root(ingress_segment_leaves(signer, all_segments[c]), ingress_node)
+        c: ingress_tree_root(ingress_segment_leaves(signer, all_segments[c]))
         for c in range(chunk_start, chunk_end)
     }
     range_leaves = [ingress_chunk_leaf(c, signer_roots[c]) for c in range(chunk_start, chunk_end)]
@@ -344,19 +312,13 @@ def compute_case(case):
         assert chunk_start <= c < chunk_end
         assert j < geometry.real_segment_count(data_size, c)  # §12.7 sampling rule
         segments = all_segments[c]
-        # §5: single-segment proof = be16(s), h in-chunk siblings, then the chunk path.
+        # §5: single-segment proof = be16(s), d in-chunk siblings, then the chunk path.
         # The ingress path below has no be16(s).
-        data_path = be16(j) + b"".join(perfect_siblings(data_segment_leaves(segments), j)) + chunk_path(
+        data_path = be16(j) + b"".join(audit_path(j, data_segment_leaves(segments))) + chunk_path(
             c, chunk_roots, chunk_leaves
         )
-        # §12.4: h signer-bound in-chunk siblings, be32(c), R_c^(S), range siblings of r.
-        ingress_in_chunk = perfect_siblings(
-            ingress_segment_leaves(signer, segments), j, ingress_node
-        )
-        real_count = geometry.real_segment_count(data_size, c)
-        for level, sibling in enumerate(ingress_in_chunk):
-            if ((j >> level) ^ 1) << level >= real_count:
-                assert sibling == ingress_empty(signer, level)
+        # §12.4: d signer-bound in-chunk siblings, be32(c), R_c^(S), range siblings of r.
+        ingress_in_chunk = ingress_audit_path(j, ingress_segment_leaves(signer, segments))
         ingress_path = (
             b"".join(ingress_in_chunk)
             + be32(c)
@@ -384,17 +346,14 @@ def spec_section_10_self_check():
     testing = Geometry(32, 4)
     mainnet = Geometry(262144, 64)
     expect("leaf('')", leaf(b""), "8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1")
-    empty = leaf(b"")
-    for _ in range(6):
-        empty = node(empty, empty)
-    expect("empty(6)", empty, "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a")
+
     def plain_data(data_size):
         return bytes(i % 251 for i in range(data_size))
 
     def roots(geometry, data):
         n = len(data)
         chunk_roots = [
-            perfect_root(data_segment_leaves(chunk_segments(geometry, data, n, c)))
+            tree_root(data_segment_leaves(chunk_segments(geometry, data, n, c)))
             for c in range(geometry.chunk_count(n))
         ]
         leaves = [chunk_leaf(c, chunk_root) for c, chunk_root in enumerate(chunk_roots)]
@@ -402,18 +361,18 @@ def spec_section_10_self_check():
         return chunk_roots, leaves, root, data_commitment(geometry, root, n)
 
     printed_testing = {
-        1: ("f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382",
-            "fe1e836ac9a2462f1165f1dffd55281f6b835bed57692a6ba605f1c573cfa679"),
-        8: ("7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c",
-            "d5dfed24f995792ff09f38d684c71f3a95f7d58f85552948d10db8b4a10b6fd4"),
-        9: ("64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e",
-            "06b9ce11cff4f92e38466cc26f076b2195f5c04260552d2651393e5ffd604036"),
+        1: ("dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5",
+            "d7db6cb5dbd8f18ef7909908f608c4527f1ac38314a11f3b4a2f06726e284d4a"),
+        8: ("7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49",
+            "a1968637b883542680d8e3ea89860693dc174ecd3a54d7a0d7f68642f29cb3c4"),
+        9: ("d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3",
+            "ff10ee1796e0879d3810532318b91751c2eee2b9fedb982d73d5c21a281dbe52"),
         32: ("4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
              "69a78b2153f6e91a3e66f8176d6334f273510355a1ee5e94933588c1505b5be2"),
-        33: ("92e460157dc6ff6b6932a47d88072910ebf513dc7936158f800cdc15c508be2d",
-             "0e32792f72d73cfa263ab6c5dfdec20018f994c1bd439f486c4cb9c128465912"),
-        112: ("fbe819b8e5a6a056cfd8d4b8243d5c5c6693afea2912bab29f2f7de68729e29b",
-              "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05"),
+        33: ("7a30db5bcdad151f8fb0d45628ad38e5cac50045d6ae4ced02756d9a934e6755",
+             "fcf4a2f5fae927bbfabcb757ac7e468295589b819ce6b7c5dd09258560bbf787"),
+        112: ("a6f282feab927c626bb97531beaaff8fa33eaaf7ca42a0a0d2b33f5f96d3ae82",
+              "75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b"),
         157: ("5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903",
               "7e6fe027aaa70f9d22ad518fd42a8fd9d97e649f2772f6c9996392f75a91f885"),
     }
@@ -422,22 +381,22 @@ def spec_section_10_self_check():
         expect(f"testing root n={n}", root, want_root)
         expect(f"testing commitment n={n}", commitment, want_commitment)
     printed_mainnet = {
-        1: ("7232f1b5d5fa7d49cc2ea4ebf5399bc9f4ca5282d5127295dcc9b40d309e700b",
-            "80cdbef8e8f5fd198597b71b82c620446026da22b16b31af390bfbdfc12ae1be"),
-        4095: ("ed96c8f7d57d511c8e617b3de0398fc27ee58d7123cefc8029f0a1ac44127328",
-               "e81c93cfc9d0f79879c83040b3a941fbb3e8aa9013694507ec20b548c7e4e6c9"),
-        4096: ("348af6752f79447afc7328d6a3f7c16a5a1117bfac1a45f4eba2ccd346d4a1b8",
-               "1102e429ac735a2e14862366d910b49a1a3ea0980ee9945453bfd8f190249e4d"),
-        4097: ("ced9b1beb0e51841ad80ab8bc7d2e494655d4bb0f8443b0249d886c095f2caf0",
-               "5d9844ccb285f0e8a4b4f2012d54f4aa32daf1a3cce1e5a3e2ede14992f6c8c4"),
+        1: ("dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5",
+            "178c2278fa0445dc236f5af15b7012e3252da7dbfaa3d62e543708ae48ca7512"),
+        4095: ("d2ca8e20e74b080cfec5dab1d520269af4bcbd85b777de33359aed64254b27dc",
+               "2b5731733dacb7cbc3c14b3f2562343bddabfc219d16be4f7a76d495ac1c999f"),
+        4096: ("f55095c26b395c04fe3f93bf3ff648564770b0f3b787dc66f89d22f9eca1c2e3",
+               "0c896726c5613aa5b210cadc9c0fcee78dea7fa1b97ade4cea8c10524919e330"),
+        4097: ("a4d17438d154b815ff1f526f73ff67b5a03fc7670e1bedc8d23d2974b6869f16",
+               "e74a0e53f333dd859f61eb121e215971b03812eb726c578834cc7ef8305026aa"),
         262143: ("c843ec0da8fa1c48315f51fdc55dae90e48a9663cbd879448bcc0648ba7f3d22",
                  "1f5a47b9fb23910a0ce1344e9b7c643c7c605ec6a54a29004ae0bceb851f1366"),
         262144: ("d775a5ca8d6b94197bfa1217233194c3edbba1984c8571383947228a6fd0c3ef",
                  "700064c0b96561131e090315d2f4bfcb2658e14935a6f179116103ce3517d054"),
-        262145: ("9129ad6cb023e604714a761d3a3a768cfec298e546f2adbd104dfd4eb561da0b",
-                 "3a089acbceda165f29756272929c07c80cb098af61aaa895ae9b9cab4e753534"),
-        917504: ("bae320586048e4ae1bae0348fd6a584e81592fbf7c511a6dead603c12ed0e5b6",
-                 "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8"),
+        262145: ("2b44582c7a324f0af64da58a0745107bfa00e442bd984ff21e321180f15e6cf2",
+                 "7b2e4b28860a46083e0d9cb42a778b3b44c73a74c32c3033b472d2a2a70f6102"),
+        917504: ("4f8056329fd6acfddfe3b0d676dfacecac76ce3b6fca403e91f31993e932baa7",
+                 "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42"),
         1310720: ("ce139d506bd3d9486a2bad5f5a3dd44465d6aa00a0ceabbef60e1deb4552b71c",
                   "5563822a608ed6e6e0b0b507c19ea60a191e96f663fa4204419d605347bea06a"),
     }
@@ -450,23 +409,22 @@ def spec_section_10_self_check():
     data = plain_data(112)
     chunk_roots, leaves, _, _ = roots(testing, data)
     chunk_3_leaves = data_segment_leaves(chunk_segments(testing, data, 112, 3))
-    expect("n=112 R_3", perfect_root(chunk_3_leaves),
-           "0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2")
+    expect("n=112 R_3", tree_root(chunk_3_leaves),
+           "3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7c")
     expect("n=112 chunk_leaf(3,R_3)", leaves[3],
-           "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742")
+           "0171795a70e762f8faf1d79ca15438c7846419c3f5611e240182b1c1279c953a")
     expect("n=112 chunk proof c=2", chunk_path(2, chunk_roots, leaves), "".join([
         "00000002",
         "7405ba8c3e47f4e6801ebe82f359b2ef77c686214b57faac553e185f5042edab",
-        "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742",
+        "0171795a70e762f8faf1d79ca15438c7846419c3f5611e240182b1c1279c953a",
         "8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
     ]))
-    proof = be16(1) + b"".join(perfect_siblings(chunk_3_leaves, 1)) + chunk_path(3, chunk_roots, leaves)
+    proof = be16(1) + b"".join(audit_path(1, chunk_3_leaves)) + chunk_path(3, chunk_roots, leaves)
     expect("n=112 segment proof (3,1)", proof, "".join([
         "0001",
         "c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31",
-        "a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10",
         "00000003",
-        "0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2",
+        "3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7c",
         "9f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd3972",
         "8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
     ]))
@@ -475,28 +433,24 @@ def spec_section_10_self_check():
     signer = b"\x31" * 20
     expect("ingress_segment_leaf(S,'segment')", ingress_segment_leaf(signer, b"segment"),
            "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002")
-    expect("ingress_empty(S,0)", ingress_empty(signer, 0),
-           "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d")
     printed_ingress = [
-        (testing, "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
-         "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
-         "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
-         "91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6"),
-        (mainnet, "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
-         "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
-         "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
-         "c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40"),
+        (testing,
+         "6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180",
+         "d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c",
+         "f81de01ab520ad68b9de19b70163fcc92fcdcc4f6244d83ae21ef1806606ad54"),
+        (mainnet,
+         "53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89",
+         "4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b",
+         "36cb831e1942a7aecaa0a076ff3428f2e4cd4a04e5d55dc32e6c8e1890f3a6cc"),
     ]
-    for geometry, want_empty, want_final_root, want_range_root, want_ingress_root in printed_ingress:
+    for geometry, want_final_root, want_range_root, want_ingress_root in printed_ingress:
         n = geometry.chunk_size + 1
         data = plain_data(n)
         label = f"ingress cs={geometry.chunk_size}"
-        expect(label + " ingress_empty(S,h)", ingress_empty(signer, geometry.height), want_empty)
         _, _, _, commitment = roots(geometry, data)
         signer_roots = [
-            perfect_root(
-                ingress_segment_leaves(signer, chunk_segments(geometry, data, n, c)),
-                ingress_node,
+            ingress_tree_root(
+                ingress_segment_leaves(signer, chunk_segments(geometry, data, n, c))
             )
             for c in range(2)
         ]
@@ -515,12 +469,11 @@ class Upload:
 
     PERIOD = bytes(range(251))
 
-    def __init__(self, geometry, data_size, replaced_leaf):
+    def __init__(self, geometry, data_size):
         self.geometry = geometry
         self.data_size = data_size
-        self.replaced_leaf = replaced_leaf
         self.chunk_roots = [
-            perfect_root(self.segment_leaves(c)) for c in range(geometry.chunk_count(data_size))
+            tree_root(self.segment_leaves(c)) for c in range(geometry.chunk_count(data_size))
         ]
         self.chunk_leaves = [chunk_leaf(c, root) for c, root in enumerate(self.chunk_roots)]
         self.commitment = data_commitment(geometry, tree_root(self.chunk_leaves), data_size)
@@ -531,14 +484,8 @@ class Upload:
         repeats = (offset + length) // 251 + 1
         chunk = (self.PERIOD * repeats)[offset:offset + length]
         size = self.geometry.segment_size
-        leaves = [
-            leaf(chunk[j * size:(j + 1) * size]) for j in range(self.geometry.segments_per_chunk)
-        ]
-        if self.replaced_leaf is not None:
-            # §5: a one-chunk tree whose builder did not use empty(0) at one leaf.
-            assert len(range(0, self.data_size, self.geometry.chunk_size)) == 1
-            leaves[self.replaced_leaf[0]] = self.replaced_leaf[1]
-        return leaves
+        real_count = self.geometry.real_segment_count(self.data_size, chunk_index)
+        return [leaf(chunk[j * size:(j + 1) * size]) for j in range(real_count)]
 
 
 def check_data_vectors(directory):
@@ -547,20 +494,17 @@ def check_data_vectors(directory):
 
     def upload_of(case, geometry):
         assert case["pattern"] == "mod251"
-        replaced = case.get("replaced_leaf")
-        if replaced is not None:
-            replaced = (replaced["leaf_index"], bytes.fromhex(replaced["hash"]))
-        key = (geometry["chunk_size"], geometry["segments_per_chunk"], case["data_size"], replaced)
+        key = (geometry["chunk_size"], geometry["segments_per_chunk"], case["data_size"])
         if key not in uploads:
-            uploads[key] = Upload(Geometry(key[0], key[1]), key[2], replaced)
+            uploads[key] = Upload(Geometry(key[0], key[1]), key[2])
         return uploads[key]
 
     def chunk_case(upload, case):
         return chunk_path(case["chunk_index"], upload.chunk_roots, upload.chunk_leaves)
 
     def segment_case(upload, case):
-        siblings = perfect_siblings(
-            upload.segment_leaves(case["chunk_index"]), case["segment_index"]
+        siblings = audit_path(
+            case["segment_index"], upload.segment_leaves(case["chunk_index"])
         )
         return be16(case["segment_index"]) + b"".join(siblings) + chunk_case(upload, case)
 

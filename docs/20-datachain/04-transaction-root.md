@@ -130,12 +130,12 @@ chunk size.
 
 ## Range guarantee
 
-A noted path proves one leaf and its half-open range. The pivot rules show
-that the opened ranges under one root do not overlap and leave no gap between
-a leaf and its siblings. `[start, end)` is block-relative. Under a validated
-root, a transaction owns absolute ledger offset `X` when
-`X.checked_sub(previous_total)` succeeds and the result lies in `[start, end)`.
-Previous total 17 and range `[1, 4)` own ledger offsets `[18, 21)`.
+A noted path proves one leaf and its half-open range. The Merkle sum tree
+subtree-width rules show that the opened ranges under one root do not overlap
+and leave no gap between a leaf and its siblings. `[start, end)` is
+block-relative. Under a validated root, a transaction owns absolute ledger
+offset `X` when `X.checked_sub(previous_total)` succeeds and the result lies in
+`[start, end)`. Previous total 17 and range `[1, 4)` own ledger offsets `[18, 21)`.
 
 Ranges count chunks, not raw bytes. A path does not prove the raw byte offset
 of a transaction in the block or the raw byte total of the block. Those values

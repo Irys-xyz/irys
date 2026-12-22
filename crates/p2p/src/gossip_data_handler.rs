@@ -3293,7 +3293,7 @@ mod tests {
             h.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
             h.poa.data_path = Some(Base64(vec![]));
         },
-        "PoA must carry tx_path and data_path both non-empty, or neither"
+        "PoA must carry tx_path and a non-empty data_path, or neither"
     )]
     #[case::admission_bound(
         0x69,
