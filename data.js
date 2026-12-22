@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797902206564,
+  "lastUpdate": 1797939214720,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29095,6 +29095,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000001",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "45b9c3277289655fe652146bbbd1f6876206a510",
+          "message": "feat: serve BlockHeaderProof (headerProof) on tx receipt endpoint and verify in api-client (#1995)\n\n* feat: serve ReceiptHeaderOpening on tx receipt endpoint and verify in api-client\n\n* refactor: rename ReceiptHeaderOpening to BlockHeaderProof and headerProof",
+          "timestamp": "2026-12-22T11:14:12Z",
+          "tree_id": "d36a0923950bc4978310253cf328556be37826b6",
+          "url": "https://github.com/Irys-xyz/irys/commit/45b9c3277289655fe652146bbbd1f6876206a510"
+        },
+        "date": 1797939212975,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.00958,
+            "range": "± 0.000574",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.096837,
+            "range": "± 0.002195",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.946587,
+            "range": "± 0.008054",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.507287,
+            "range": "± 0.268617",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065722,
+            "range": "± 0.000846",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 655.996545,
+            "range": "± 6.278449",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 897.372792,
+            "range": "± 47.015176",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090782,
+            "range": "± 0.00128",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 906.392213,
+            "range": "± 9.79799",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1179.705684,
+            "range": "± 13.518254",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027002,
+            "range": "± 0.000819",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.742124,
+            "range": "± 0.651617",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.588551,
+            "range": "± 0.890017",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000002",
             "unit": "ms/iter"
           }
         ]
