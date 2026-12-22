@@ -199,7 +199,7 @@ promotion block. Receipts are available only for the Submit and Publish
 ledgers. Term-ledger receipts are not supported.
 
 The receipt can be verified against a signed block header, a version 2
-`ReceiptHeaderOpening`, or a trusted block-index anchor (see
+`BlockHeaderProof`, or a trusted block-index anchor (see
 [Block header commitment](../20-datachain/05-header-commitment.md) for version
 1 vs. version 2 header and `poa.chunk` rules).
 
@@ -210,13 +210,13 @@ The response fields are:
   The leaf fields are in the `u32` range.
 - `dataSize` and `prefixSize`: Decimal JSON strings.
 - `txPath`: A Base64url, unpadded (no `=`), string.
-- `headerOpening`: Present when the inclusion block is a version 2 header;
+- `headerProof`: Present when the inclusion block is a version 2 header;
   omitted (not `null`) for version 1 blocks. Contains `ledgerPosition` (JSON
   number), `totalChunks` (decimal JSON string), `txRoot`, `ledgerDetailHash`,
   `otherDataLedgerHashes` (array of Base58 strings), `chain`, `detail`, and
   `systemLedgers` (all Base58 strings). Allows a client with a trusted block
   hash and previous ledger chunk total to verify the receipt with
-  `verify_tx_receipt_with_header_opening` without fetching the full block
+  `verify_tx_receipt_with_header_proof` without fetching the full block
   header.
 - `status`: `final` or `pending`. This is the serving node's view of whether
   the inclusion height was at or below its stored finalized height when it
@@ -224,7 +224,7 @@ The response fields are:
   `pending`. The verifiers do not read `status`. It is not part of the proof.
   To decide finality, check the block against your own trusted chain.
 
-Example (version 1 receipt body; `headerOpening` is omitted for version 1 blocks):
+Example (version 1 receipt body; `headerProof` is omitted for version 1 blocks):
 
 ```json
 {
@@ -265,8 +265,8 @@ When both bounds are set, the response adds `chunkRange`:
 has no chunk bounds, `chunkRange` is absent. It is not `null`.
 
 Verify the transaction receipt first, against a signed header, a trusted
-block-index anchor, or a version 2 header opening. `verify_tx_receipt`,
-`verify_tx_receipt_against_anchor`, and `verify_tx_receipt_with_header_opening`
+block-index anchor, or a version 2 block header proof. `verify_tx_receipt`,
+`verify_tx_receipt_against_anchor`, and `verify_tx_receipt_with_header_proof`
 do not check `chunkRange`. After that check, open `proof` for the same
 `[chunk_start, chunk_end)` with `verify_chunk_range_proof`, under the verified
 data root, data size, and the caller's geometry. It returns the chunk roots in
@@ -279,7 +279,7 @@ Verification requires the requested `tx_id`, `ledger`, trusted previous ledger
 total, and trusted chain geometry (never taken from the receipt or serving
 node). For the full verification steps, `txPath` layout, and trust rules, see
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt)
-and [Receipt header opening](../20-datachain/05-header-commitment.md#receipt-header-opening).
+and [Block header proof](../20-datachain/05-header-commitment.md#block-header-proof).
 
 A transaction receipt proves inclusion only. The chunk-range proof is a
 separate check, described above. To prove data content, fetch the chunks in a

@@ -13,7 +13,7 @@ use irys_types::data_tree::Geometry;
 use irys_types::{
     BlockIndexItem, BlockIndexQuery, ConsensusConfig, DataLedger, H256, IrysBlockHeader,
     LedgerIndexItem, TxReceiptError, TxReceiptStatus, TxRootAnchor, VerifiedTxReceipt,
-    verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_opening,
+    verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_proof,
 };
 use std::fmt;
 use std::net::SocketAddr;
@@ -43,13 +43,13 @@ pub trait TrustedChain: Send + Sync {
     ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError>;
 
     /// Light canonical view of `block_hash` for `ledger` when the receipt
-    /// carries a version 2 [`irys_types::ReceiptHeaderOpening`].
+    /// carries a version 2 [`irys_types::BlockHeaderProof`].
     ///
     /// Implementations that track trusted canonical block hashes and previous
     /// ledger chunk totals without fetching full headers can override this to
-    /// return `Ok(Some(TrustedCanonicalBlock::HeaderOpening { .. }))`.
+    /// return `Ok(Some(TrustedCanonicalBlock::HeaderProof { .. }))`.
     /// The default delegates to [`Self::canonical_block`].
-    async fn canonical_block_for_opening(
+    async fn canonical_block_for_header_proof(
         &self,
         block_hash: H256,
         ledger: DataLedger,
@@ -95,8 +95,8 @@ pub enum TrustedCanonicalBlock {
     ///
     /// The caller's trusted `block_hash` must already be canonical for this
     /// `chain_id`, and `previous_total_chunks` is trusted from the caller.
-    /// Requires a version 2 receipt with `header_opening` present.
-    HeaderOpening {
+    /// Requires a version 2 receipt with `header_proof` present.
+    HeaderProof {
         block_hash: H256,
         previous_total_chunks: u64,
     },
@@ -247,9 +247,9 @@ impl IrysApiClient {
             .map_err(ReceiptClientError::Fetch)?
             .ok_or(ReceiptClientError::NotFound)?;
 
-        let canonical = if receipt.header_opening.is_some() {
+        let canonical = if receipt.header_proof.is_some() {
             trust
-                .canonical_block_for_opening(receipt.block_hash, ledger)
+                .canonical_block_for_header_proof(receipt.block_hash, ledger)
                 .await?
         } else {
             trust.canonical_block(receipt.block_hash, ledger).await?
@@ -286,19 +286,19 @@ impl IrysApiClient {
                     &geometry,
                 )?
             }
-            TrustedCanonicalBlock::HeaderOpening {
+            TrustedCanonicalBlock::HeaderProof {
                 block_hash,
                 previous_total_chunks,
             } => {
-                let opening = receipt
-                    .header_opening
+                let header_proof = receipt
+                    .header_proof
                     .as_ref()
                     .ok_or(TxReceiptError::Version2HeaderRequired)?;
-                verify_tx_receipt_with_header_opening(
+                verify_tx_receipt_with_header_proof(
                     tx_id,
                     ledger,
                     &receipt,
-                    opening,
+                    header_proof,
                     block_hash,
                     previous_total_chunks,
                     &geometry,
@@ -316,12 +316,12 @@ impl IrysApiClient {
 
     /// Fetch a receipt from `server` and verify it against a trusted version 2
     /// block hash, previous ledger chunk total, and geometry using the
-    /// receipt's `header_opening` (without fetching a full block header).
+    /// receipt's `header_proof` (without fetching a full block header).
     ///
     /// Returns a [`VerifiedTxReceipt`] on success, or an error. Does not query
     /// a trusted node for finality; callers that also need trusted finality
     /// should use [`Self::fetch_verified_tx_receipt`].
-    pub async fn fetch_verified_tx_receipt_with_header_opening(
+    pub async fn fetch_verified_tx_receipt_with_header_proof(
         &self,
         server: SocketAddr,
         tx_id: H256,
@@ -342,16 +342,16 @@ impl IrysApiClient {
             .map_err(ReceiptClientError::Fetch)?
             .ok_or(ReceiptClientError::NotFound)?;
 
-        let opening = receipt
-            .header_opening
+        let header_proof = receipt
+            .header_proof
             .as_ref()
             .ok_or(TxReceiptError::Version2HeaderRequired)?;
 
-        verify_tx_receipt_with_header_opening(
+        verify_tx_receipt_with_header_proof(
             tx_id,
             ledger,
             &receipt,
-            opening,
+            header_proof,
             trusted_block_hash,
             trusted_previous_total_chunks,
             geometry,
@@ -880,7 +880,7 @@ mod tests {
             tx_path: irys_types::Base64(proofs[0].proof.clone()),
             status: TxReceiptStatus::Pending,
             chunk_range: None,
-            header_opening: None,
+            header_proof: None,
         };
         let canonical = TrustedCanonicalBlock::Indexed {
             height,
@@ -1686,10 +1686,10 @@ mod tests {
             .sign_block_header(&mut header)
             .expect("sign block header");
 
-        let header_opening = if v2 {
+        let header_proof = if v2 {
             Some(
-                irys_types::ReceiptHeaderOpening::from_header(&header, ledger, config.chain_id)
-                    .expect("v2 header opening"),
+                irys_types::BlockHeaderProof::from_header(&header, ledger, config.chain_id)
+                    .expect("v2 block header proof"),
             )
         } else {
             None
@@ -1706,13 +1706,13 @@ mod tests {
             metadata_format: tx.metadata_format,
             tx_path: irys_types::Base64(proofs[0].proof.clone()),
             chunk_range: None,
-            header_opening,
+            header_proof,
             status: TxReceiptStatus::Pending,
         };
         (receipt, header, geometry, previous_total_chunks)
     }
 
-    /// Trust source that supports light verification via `HeaderOpening` for V2
+    /// Trust source that supports light verification via `HeaderProof` for V2
     /// receipts and falls back to a full `Live` header for V1 receipts, while
     /// tracking which paths were invoked.
     struct LightCapableTrust {
@@ -1721,7 +1721,7 @@ mod tests {
         header: IrysBlockHeader,
         previous_total_chunks: u64,
         full_header_calls: AtomicUsize,
-        opening_calls: AtomicUsize,
+        header_proof_calls: AtomicUsize,
         chain_id_calls: AtomicUsize,
         trusted_receipt_calls: AtomicUsize,
     }
@@ -1753,14 +1753,14 @@ mod tests {
             }
         }
 
-        async fn canonical_block_for_opening(
+        async fn canonical_block_for_header_proof(
             &self,
             block_hash: H256,
             _ledger: DataLedger,
         ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError> {
-            self.opening_calls.fetch_add(1, Ordering::SeqCst);
+            self.header_proof_calls.fetch_add(1, Ordering::SeqCst);
             if block_hash == self.header.block_hash() {
-                Ok(Some(TrustedCanonicalBlock::HeaderOpening {
+                Ok(Some(TrustedCanonicalBlock::HeaderProof {
                     block_hash,
                     previous_total_chunks: self.previous_total_chunks,
                 }))
@@ -1783,7 +1783,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_receipt_verifies_via_header_opening_without_fetching_full_header() {
+    async fn v2_receipt_verifies_via_header_proof_without_fetching_full_header() {
         let (receipt, header, geometry, previous_total_chunks) = signed_receipt_fixture(true);
         let trust = LightCapableTrust {
             geometry,
@@ -1791,7 +1791,7 @@ mod tests {
             header,
             previous_total_chunks,
             full_header_calls: AtomicUsize::new(0),
-            opening_calls: AtomicUsize::new(0),
+            header_proof_calls: AtomicUsize::new(0),
             chain_id_calls: AtomicUsize::new(0),
             trusted_receipt_calls: AtomicUsize::new(0),
         };
@@ -1799,38 +1799,38 @@ mod tests {
         let verified = IrysApiClient::default()
             .fetch_verified_tx_receipt(srv.addr(), &trust, receipt.tx_id, DataLedger::Submit)
             .await
-            .expect("v2 receipt verifies via header opening");
+            .expect("v2 receipt verifies via header proof");
         srv.shutdown();
 
         assert_eq!(verified.block_hash(), receipt.block_hash);
         assert_eq!(verified.tx_id(), receipt.tx_id);
         assert_eq!(verified.ledger_chunk_offset(), previous_total_chunks);
         assert_eq!(verified.status(), TxReceiptStatus::Final);
-        assert_eq!(trust.opening_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(trust.header_proof_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             trust.full_header_calls.load(Ordering::SeqCst),
             0,
-            "V2 receipt with headerOpening must not fetch full header"
+            "V2 receipt with headerProof must not fetch full header"
         );
         assert_eq!(
             trust.chain_id_calls.load(Ordering::SeqCst),
             0,
-            "header opening verification does not need chain_id"
+            "header proof verification does not need chain_id"
         );
         assert_eq!(trust.trusted_receipt_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn v1_receipt_falls_back_to_full_header_without_header_opening() {
+    async fn v1_receipt_falls_back_to_full_header_without_header_proof() {
         let (receipt, header, geometry, previous_total_chunks) = signed_receipt_fixture(false);
-        assert!(receipt.header_opening.is_none());
+        assert!(receipt.header_proof.is_none());
         let trust = LightCapableTrust {
             geometry,
             chain_id: ConsensusConfig::testing().chain_id,
             header,
             previous_total_chunks,
             full_header_calls: AtomicUsize::new(0),
-            opening_calls: AtomicUsize::new(0),
+            header_proof_calls: AtomicUsize::new(0),
             chain_id_calls: AtomicUsize::new(0),
             trusted_receipt_calls: AtomicUsize::new(0),
         };
@@ -1845,17 +1845,17 @@ mod tests {
         assert_eq!(verified.tx_id(), receipt.tx_id);
         assert_eq!(verified.ledger_chunk_offset(), previous_total_chunks);
         assert_eq!(verified.status(), TxReceiptStatus::Final);
-        assert_eq!(trust.opening_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(trust.header_proof_calls.load(Ordering::SeqCst), 0);
         assert_eq!(trust.full_header_calls.load(Ordering::SeqCst), 1);
         assert_eq!(trust.chain_id_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn v1_receipt_against_header_opening_only_trust_is_rejected() {
+    async fn v1_receipt_against_header_proof_only_trust_is_rejected() {
         let (receipt, _, _, previous_total_chunks) = signed_receipt_fixture(false);
         let trust = MockTrust::Scripted {
             block_hash: receipt.block_hash,
-            canonical: TrustedCanonicalBlock::HeaderOpening {
+            canonical: TrustedCanonicalBlock::HeaderProof {
                 block_hash: receipt.block_hash,
                 previous_total_chunks,
             },
@@ -1874,21 +1874,25 @@ mod tests {
                     TxReceiptError::Version2HeaderRequired
                 ))
             ),
-            "V1 receipt without headerOpening must fail against HeaderOpening-only trust: {result:?}"
+            "V1 receipt without headerProof must fail against HeaderProof-only trust: {result:?}"
         );
     }
 
     #[tokio::test]
-    async fn tampered_header_opening_fails_without_querying_trusted_receipt() {
+    async fn tampered_header_proof_fails_without_querying_trusted_receipt() {
         let (mut receipt, header, geometry, previous_total_chunks) = signed_receipt_fixture(true);
-        receipt.header_opening.as_mut().expect("v2 opening").detail = H256::repeat_byte(0xff);
+        receipt
+            .header_proof
+            .as_mut()
+            .expect("v2 header proof")
+            .detail = H256::repeat_byte(0xff);
         let trust = LightCapableTrust {
             geometry,
             chain_id: ConsensusConfig::testing().chain_id,
             header,
             previous_total_chunks,
             full_header_calls: AtomicUsize::new(0),
-            opening_calls: AtomicUsize::new(0),
+            header_proof_calls: AtomicUsize::new(0),
             chain_id_calls: AtomicUsize::new(0),
             trusted_receipt_calls: AtomicUsize::new(0),
         };
@@ -1904,7 +1908,7 @@ mod tests {
                     TxReceiptError::BlockHashMismatch
                 ))
             ),
-            "tampered header opening must fail with BlockHashMismatch: {result:?}"
+            "tampered header proof must fail with BlockHashMismatch: {result:?}"
         );
         assert_eq!(
             trust.trusted_receipt_calls.load(Ordering::SeqCst),
@@ -1914,11 +1918,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_verified_tx_receipt_with_header_opening_verifies_v2_and_rejects_v1() {
+    async fn fetch_verified_tx_receipt_with_header_proof_verifies_v2_and_rejects_v1() {
         let (v2_receipt, _, geometry, previous_total_chunks) = signed_receipt_fixture(true);
         let srv = serve_json(&v2_receipt);
         let verified = IrysApiClient::default()
-            .fetch_verified_tx_receipt_with_header_opening(
+            .fetch_verified_tx_receipt_with_header_proof(
                 srv.addr(),
                 v2_receipt.tx_id,
                 DataLedger::Submit,
@@ -1927,7 +1931,7 @@ mod tests {
                 &geometry,
             )
             .await
-            .expect("direct header-opening verification succeeds for V2");
+            .expect("direct header-proof verification succeeds for V2");
         srv.shutdown();
         assert_eq!(verified.block_hash(), v2_receipt.block_hash);
         assert_eq!(verified.tx_id(), v2_receipt.tx_id);
@@ -1936,7 +1940,7 @@ mod tests {
         let (v1_receipt, _, geometry, previous_total_chunks) = signed_receipt_fixture(false);
         let srv = serve_json(&v1_receipt);
         let err = IrysApiClient::default()
-            .fetch_verified_tx_receipt_with_header_opening(
+            .fetch_verified_tx_receipt_with_header_proof(
                 srv.addr(),
                 v1_receipt.tx_id,
                 DataLedger::Submit,
@@ -1945,7 +1949,7 @@ mod tests {
                 &geometry,
             )
             .await
-            .expect_err("V1 receipt has no header opening");
+            .expect_err("V1 receipt has no header proof");
         srv.shutdown();
         assert!(
             matches!(

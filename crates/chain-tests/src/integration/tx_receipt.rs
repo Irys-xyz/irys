@@ -6,11 +6,11 @@ use irys_chain::IrysNodeCtx;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, H256, IrysBlockHeader, NodeConfig, ReceiptHeaderOpening, TxReceipt, TxReceiptError,
+    BlockHeaderProof, DataLedger, H256, IrysBlockHeader, NodeConfig, TxReceipt, TxReceiptError,
     TxReceiptStatus, TxRootAnchor,
     data_tree::{Geometry, NotedVerifyError},
     irys::IrysSigner,
-    verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_opening,
+    verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_proof,
 };
 use std::time::Duration;
 
@@ -196,13 +196,13 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         );
         // Testing fission is active at timestamp 0, so a mined block is version 2.
         assert!(matches!(header, IrysBlockHeader::V2(_)));
-        let opening = ReceiptHeaderOpening::from_header(&header, ledger, chain_id)?;
+        let header_proof = BlockHeaderProof::from_header(&header, ledger, chain_id)?;
         assert_eq!(
-            verify_tx_receipt_with_header_opening(
+            verify_tx_receipt_with_header_proof(
                 receipt.tx_id,
                 ledger,
                 &receipt,
-                &opening,
+                &header_proof,
                 anchor.block_hash,
                 prev,
                 &g,
@@ -278,18 +278,18 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         let part = with_chunks.chunk_range.as_ref().ok_or_else(|| {
             eyre::eyre!("publish receipt has no chunk range for {start}..{end}: {body}")
         })?;
-        let opening = with_chunks.header_opening.as_ref().ok_or_else(|| {
-            eyre::eyre!("publish receipt has no header opening for {start}..{end}: {body}")
+        let header_proof = with_chunks.header_proof.as_ref().ok_or_else(|| {
+            eyre::eyre!("publish receipt has no header proof for {start}..{end}: {body}")
         })?;
         let with_verified =
             verify_tx_receipt_against_anchor(tx_id, &with_chunks, &publish_anchor, &g)?;
         assert_eq!(with_verified, publish_verified);
         assert_eq!(
-            verify_tx_receipt_with_header_opening(
+            verify_tx_receipt_with_header_proof(
                 tx_id,
                 DataLedger::Publish,
                 &with_chunks,
-                opening,
+                header_proof,
                 publish_anchor.block_hash,
                 publish_anchor.previous_total_chunks,
                 &g,

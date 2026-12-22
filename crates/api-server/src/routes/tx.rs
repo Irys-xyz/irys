@@ -17,10 +17,9 @@ use irys_database::{
 };
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
-    Base64, DataLedger, DataRoot, DataTransactionHeader, H256, IrysBlockHeader,
-    IrysTransactionResponse, ReceiptHeaderOpening, SealedBlock, TxReceipt, TxReceiptStatus,
-    UnixTimestamp, build_chunk_range_proof, data_tree::Geometry, option_u64_stringify,
-    u64_stringify,
+    Base64, BlockHeaderProof, DataLedger, DataRoot, DataTransactionHeader, H256, IrysBlockHeader,
+    IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus, UnixTimestamp,
+    build_chunk_range_proof, data_tree::Geometry, option_u64_stringify, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -491,14 +490,14 @@ fn build_tx_receipt(
         });
     }
 
-    let header_opening = match source.header.as_ref() {
+    let header_proof = match source.header.as_ref() {
         IrysBlockHeader::V1(_) => None,
         IrysBlockHeader::V2(_) => Some(
-            ReceiptHeaderOpening::from_header(&source.header, ledger, chain_id).map_err(
-                |error| ApiError::Internal {
-                    err: format!("cannot build receipt header opening: {error}"),
-                },
-            )?,
+            BlockHeaderProof::from_header(&source.header, ledger, chain_id).map_err(|error| {
+                ApiError::Internal {
+                    err: format!("cannot build block header proof: {error}"),
+                }
+            })?,
         ),
     };
 
@@ -514,7 +513,7 @@ fn build_tx_receipt(
         metadata_format: tx.metadata_format,
         tx_path: Base64(tx_proof.proof),
         chunk_range: None,
-        header_opening,
+        header_proof,
         status,
     };
     Ok(receipt)
@@ -2380,7 +2379,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn v1_receipt_route_omits_header_opening() {
+    async fn v1_receipt_route_omits_header_proof() {
         let tx_id = H256::repeat_byte(0x91);
         let (db, _tmp) = setup_migrated_submit_receipt(tx_id, 1);
         let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
@@ -2396,15 +2395,15 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
         assert!(
-            json.get("headerOpening").is_none(),
-            "V1 receipt must omit headerOpening: {body}"
+            json.get("headerProof").is_none(),
+            "V1 receipt must omit headerProof: {body}"
         );
         let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
-        assert!(receipt.header_opening.is_none());
+        assert!(receipt.header_proof.is_none());
     }
 
     #[actix_web::test]
-    async fn v2_migrated_receipt_route_serves_verifiable_header_opening() {
+    async fn v2_migrated_receipt_route_serves_verifiable_header_proof() {
         let (db, _tmp) = open_db();
         let chain_id = irys_types::ConsensusConfig::testing().chain_id;
         let tx_id = H256::repeat_byte(0x92);
@@ -2465,24 +2464,21 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
         assert!(
-            json.get("headerOpening").is_some(),
-            "V2 migrated receipt must include headerOpening: {body}"
+            json.get("headerProof").is_some(),
+            "V2 migrated receipt must include headerProof: {body}"
         );
         let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
-        let opening = receipt
-            .header_opening
-            .as_ref()
-            .expect("header opening present");
-        let from_opening = irys_types::verify_tx_receipt_with_header_opening(
+        let header_proof = receipt.header_proof.as_ref().expect("header proof present");
+        let from_proof = irys_types::verify_tx_receipt_with_header_proof(
             tx_id,
             DataLedger::Submit,
             &receipt,
-            opening,
+            header_proof,
             inclusion.block_hash(),
             0,
             &Geometry::TESTING,
         )
-        .expect("v2 migrated receipt verifies via header opening");
+        .expect("v2 migrated receipt verifies via header proof");
         let from_header = irys_types::verify_tx_receipt(
             tx_id,
             DataLedger::Submit,
@@ -2493,11 +2489,11 @@ mod tests {
             &Geometry::TESTING,
         )
         .expect("v2 migrated receipt verifies via full header");
-        assert_eq!(from_opening, from_header);
+        assert_eq!(from_proof, from_header);
     }
 
     #[actix_web::test]
-    async fn v2_live_block_tree_receipt_route_serves_verifiable_header_opening() {
+    async fn v2_live_block_tree_receipt_route_serves_verifiable_header_proof() {
         let (db, _tmp) = open_db();
         let chain_id = irys_types::ConsensusConfig::testing().chain_id;
         let tx_id = H256::repeat_byte(0x93);
@@ -2578,24 +2574,21 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
         assert!(
-            json.get("headerOpening").is_some(),
-            "V2 live receipt must include headerOpening: {body}"
+            json.get("headerProof").is_some(),
+            "V2 live receipt must include headerProof: {body}"
         );
         let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
-        let opening = receipt
-            .header_opening
-            .as_ref()
-            .expect("header opening present");
-        let from_opening = irys_types::verify_tx_receipt_with_header_opening(
+        let header_proof = receipt.header_proof.as_ref().expect("header proof present");
+        let from_proof = irys_types::verify_tx_receipt_with_header_proof(
             tx_id,
             DataLedger::Submit,
             &receipt,
-            opening,
+            header_proof,
             inclusion.block_hash(),
             0,
             &Geometry::TESTING,
         )
-        .expect("v2 live receipt verifies via header opening");
+        .expect("v2 live receipt verifies via header proof");
         let from_header = irys_types::verify_tx_receipt(
             tx_id,
             DataLedger::Submit,
@@ -2606,6 +2599,6 @@ mod tests {
             &Geometry::TESTING,
         )
         .expect("v2 live receipt verifies via full header");
-        assert_eq!(from_opening, from_header);
+        assert_eq!(from_proof, from_header);
     }
 }

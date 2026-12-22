@@ -196,14 +196,14 @@ block. It has three verification paths:
 - The anchor path uses the receipt and the current and previous ledger values
   from a block index that the caller trusts, such as its own synced node. The
   receipt must not supply any anchor value.
-- The header-opening path uses the receipt, a `ReceiptHeaderOpening`, a block
+- The header-proof path uses the receipt, a `BlockHeaderProof`, a block
   hash that the caller trusts, and the previous ledger total from the caller.
   This path is for a version 2 block. It uses no signature and no full header.
   A missing predecessor ledger entry has cumulative total 0.
 
-The header path, the anchor path, and the header-opening path require the
-transaction id the caller requested. The header path and the header-opening
-path also require the ledger the caller requested. The header-opening path
+The header path, the anchor path, and the header-proof path require the
+transaction id the caller requested. The header path and the header-proof
+path also require the ledger the caller requested. The header-proof path
 checks those two values before the block hash. A mismatch does not verify.
 The anchor fixes the ledger, so that path takes only the requested
 transaction id.
@@ -233,9 +233,9 @@ The receipt has these fields:
 - `prefixSize`: The prefix size as a decimal JSON string.
 - `metadataFormat`: The metadata format as a JSON number.
 - `txPath`: The base64url, unpadded (no `=`) path bytes described above.
-- `headerOpening`: Optional version 2 header opening. Present when the
+- `headerProof`: Optional version 2 block header proof. Present when the
   inclusion block is a version 2 header and omitted for version 1 blocks; see
-  [Receipt header opening](05-header-commitment.md#receipt-header-opening).
+  [Block header proof](05-header-commitment.md#block-header-proof).
 - `status`: `final` or `pending`. The verifiers do not read this field. It is
   the serving node's view, not part of the proof. To decide finality, check
   the block against a chain that you trust.
@@ -282,9 +282,9 @@ total. When this leaf is the last leaf, it also requires `end` to equal that
 total. It adds `previous_total_chunks` to the range start. The result is the
 absolute ledger chunk offset.
 
-The header-opening verifier takes the transaction id the caller requested, the
-ledger the caller requested, the receipt, a `ReceiptHeaderOpening` (defined in
-[Receipt header opening](05-header-commitment.md#receipt-header-opening)), the
+The header-proof verifier takes the transaction id the caller requested, the
+ledger the caller requested, the receipt, a `BlockHeaderProof` (defined in
+[Block header proof](05-header-commitment.md#block-header-proof)), the
 trusted block hash, the previous ledger total from the caller, and the
 configured geometry of the chain. The ledger count (`other_data_ledger_hashes.len() + 1`)
 cannot exceed the protocol's data-ledger count, and `ledger_position` must be
@@ -294,7 +294,7 @@ within that count. The verifier does these steps:
    `receipt.ledgerId` to equal the requested ledger. These two checks come
    before the block hash.
 1. Require `receipt.blockHash` to equal the trusted block hash.
-2. Rebuild the data-ledger leaf from the receipt's `ledgerId` and the opening's
+2. Rebuild the data-ledger leaf from the receipt's `ledgerId` and the proof's
    `tx_root`, `total_chunks`, and `ledger_detail_hash`. Insert the leaf at
    `ledger_position`. Hash that data-ledger list with `chain`, `detail`, and
    `system_ledgers` to rebuild the block hash. Require it to equal the trusted
@@ -309,11 +309,11 @@ within that count. The verifier does these steps:
    total. The absolute ledger chunk offset is the previous total plus `start`,
    with checked addition.
 
-The opening verifier checks no signature. It uses no keccak and no full
+The header-proof verifier checks no signature. It uses no keccak and no full
 header. The caller supplies the previous total. A version 1 block hash is the
-hash of a signature, so a version 1 header has no opening.
+hash of a signature, so a version 1 header has no block header proof.
 
-On the anchor path and the opening path, the receipt position and count are
+On the anchor path and the header-proof path, the receipt position and count are
 safe hints. The count root binds `leafCount`, so another count cannot verify
 against the trusted `tx_root`. `leafIndex` selects the opened leaf. Another
 index either makes the path fail or opens another transaction entry. That
