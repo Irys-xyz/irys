@@ -229,7 +229,7 @@ extern "C" int irys_cuda_packer_next(irys_cuda_packer *p, const unsigned char **
  * Allocates and frees a packer per call; long-running callers should keep an `irys_cuda_packer`.
  * `blocks` is ignored (the launch covers every chunk); `threads_per_block` sets the block size.
  */
-extern "C" entropy_chunk_errors compute_entropy_chunks_cuda(const unsigned char *mining_addr, size_t mining_addr_size, unsigned long int chunk_offset_start, unsigned long int chain_id, long int chunks_count, const unsigned char *partition_hash, size_t partition_hash_size, unsigned char *chunks, unsigned int packing_sha_1_5_s, int blocks, int threads_per_block)
+extern "C" entropy_chunk_errors compute_entropy_chunks_cuda(const unsigned char *mining_addr, size_t mining_addr_size, uint64_t chunk_offset_start, uint64_t chain_id, long int chunks_count, const unsigned char *partition_hash, size_t partition_hash_size, unsigned char *chunks, unsigned int packing_sha_1_5_s, int blocks, int threads_per_block)
 {
     (void)blocks;
     if (mining_addr == NULL || partition_hash == NULL || chunks == NULL || chunks_count <= 0 ||
@@ -245,7 +245,7 @@ extern "C" entropy_chunk_errors compute_entropy_chunks_cuda(const unsigned char 
         return MEMORY_ALLOCATION_ERROR;
     }
     entropy_chunk_errors result = CUDA_ERROR;
-    rc = irys_cuda_packer_start(p, mining_addr, partition_hash, (uint64_t)chain_id, (uint64_t)chunk_offset_start,
+    rc = irys_cuda_packer_start(p, mining_addr, partition_hash, chain_id, chunk_offset_start,
                                 (uint64_t)chunks_count, packing_sha_1_5_s, threads_per_block);
     if (rc != 0) {
         printf("CUDA packing launch failed: %s\n", cudaGetErrorString((cudaError_t)rc));

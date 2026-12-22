@@ -104,8 +104,8 @@ impl Fission {
             "partition resize must retain a nonempty prefix of the old partition"
         );
         ensure!(
-            self.partition_chunks <= u32::MAX as u64,
-            "partition offsets must fit u32"
+            self.partition_chunks <= u64::from(i32::MAX as u32),
+            "partition offsets must fit RelativeChunkOffset (i32::MAX)"
         );
         ensure!(
             self.recall_chunks > 0 && self.partition_chunks.is_multiple_of(self.recall_chunks),
@@ -148,12 +148,16 @@ impl Fission {
             "partition resize packing iterations must be nonzero"
         );
         self.reserve_chunks(config)?;
-        // `next_cumulative_diff` divides by `U256::MAX - diff`; the
-        // difficulty adjustment clamps below this value, a fixed value does not.
-        ensure!(
-            self.activation_difficulty != Some(U256::MAX),
-            "activation_difficulty must be below U256::MAX"
-        );
+        // `child_cumulative_diff` divides `U256::MAX - diff` by `factor` (and
+        // `next_cumulative_diff` divides by `U256::MAX - diff` when `factor == 1`).
+        // The difficulty adjustment clamps below this boundary; a fixed value does not.
+        let factor = config.num_chunks_in_recall_range / self.recall_chunks;
+        if let Some(diff) = self.activation_difficulty {
+            ensure!(
+                U256::MAX - diff >= U256::from(factor),
+                "activation_difficulty must be at least {factor} below U256::MAX"
+            );
+        }
         Ok(())
     }
 
@@ -432,6 +436,37 @@ mod tests {
         fission
             .validate(&config)
             .expect("the same config with echo set must pass");
+    }
+
+    #[test]
+    fn fission_activation_difficulty_saturation_boundary() {
+        let config = ConsensusConfig::mainnet();
+        let base = Fission::proposed(UnixTimestamp::from_secs(0));
+        let factor = config.num_chunks_in_recall_range / base.recall_chunks;
+        assert!(factor > 1, "mainnet fission must test factor > 1");
+
+        for rejected in [
+            U256::MAX,
+            U256::MAX - U256::from(1),
+            U256::MAX - U256::from(factor - 1),
+        ] {
+            let fission = Fission {
+                activation_difficulty: Some(rejected),
+                ..base
+            };
+            let err = fission
+                .validate(&config)
+                .expect_err("activation_difficulty within factor of U256::MAX must be rejected");
+            assert!(err.to_string().contains("activation_difficulty"), "{err}");
+        }
+
+        let accepted = Fission {
+            activation_difficulty: Some(U256::MAX - U256::from(factor)),
+            ..base
+        };
+        accepted
+            .validate(&config)
+            .expect("activation_difficulty at U256::MAX - factor must be accepted");
     }
 
     #[test]

@@ -117,7 +117,7 @@ pub fn unpack_with_entropy(
 pub fn capacity_pack_range_cuda_c(
     num_chunks: u32,
     mining_address: IrysAddress,
-    chunk_offset: std::ffi::c_ulong,
+    chunk_offset: u64,
     partition_hash: PartitionHash,
     entropy_packing_iterations: u32,
     irys_chain_id: u64,
@@ -157,7 +157,7 @@ pub fn capacity_pack_range_cuda_c(
 pub fn capacity_pack_range_with_data_cuda_c(
     data: &mut [u8],
     mining_address: IrysAddress,
-    chunk_offset: std::ffi::c_ulong,
+    chunk_offset: u64,
     partition_hash: PartitionHash,
     entropy_packing_iterations: u32,
     irys_chain_id: u64,
@@ -199,7 +199,7 @@ pub const PACKING_TYPE: PackingType = PackingType::CUDA;
 pub fn capacity_pack_range_with_data(
     data: &mut [ChunkBytes],
     mining_address: IrysAddress,
-    chunk_offset: std::ffi::c_ulong,
+    chunk_offset: u64,
     partition_hash: PartitionHash,
     chunk_size: usize,
     entropy_packing_iterations: u32,
@@ -677,8 +677,7 @@ mod tests {
         let now = Instant::now();
         std::thread::scope(|scope| {
             for (range_idx, range) in chunks_rust.chunks_mut(chunks_per_thread).enumerate() {
-                let range_offset =
-                    chunk_offset + (range_idx * chunks_per_thread) as std::ffi::c_ulong;
+                let range_offset = chunk_offset + (range_idx * chunks_per_thread) as u64;
                 let testing_config = &testing_config;
                 scope.spawn(move || {
                     capacity_pack_range_with_data(
@@ -719,7 +718,7 @@ mod tests {
     fn cuda_entropy_matches_cpu_at_low_iterations(#[case] iterations: u32) {
         let mining_address = IrysAddress::random();
         let partition_hash = H256::random();
-        let chunk_offset: std::ffi::c_ulong = 77;
+        let chunk_offset: u64 = 77;
         let num_chunks: u32 = 300;
         let chunk_size = ConsensusConfig::CHUNK_SIZE as usize;
         let chain_id = ConsensusConfig::testing().chain_id;
@@ -741,7 +740,7 @@ mod tests {
         for (i, gpu_chunk) in gpu.chunks(chunk_size).enumerate() {
             capacity_single::compute_entropy_chunk(
                 mining_address,
-                chunk_offset + i as std::ffi::c_ulong,
+                chunk_offset + i as u64,
                 partition_hash.0,
                 iterations,
                 chunk_size,
