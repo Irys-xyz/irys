@@ -729,6 +729,7 @@ async fn proxy_sends_the_armed_final_status() -> eyre::Result<()> {
         tx_path: irys_types::Base64(Vec::new()),
         status: TxReceiptStatus::Pending,
         chunk_range: None,
+        header_proof: None,
     };
     let body = serde_json::to_vec(&receipt)?;
     let (upstream, _up) = spawn_http_proxy(move |_, _| {

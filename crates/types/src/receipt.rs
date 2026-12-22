@@ -2,7 +2,7 @@
 //!
 //! A receipt binds one data transaction to one block data ledger. Verification
 //! uses a signed block header, values from a block index that the caller
-//! trusts, or a version 2 header opening, plus the consensus geometry of that
+//! trusts, or a version 2 block header proof, plus the consensus geometry of that
 //! chain. The geometry must come from trusted config. It must not come from
 //! the receipt or from the node that served the receipt. The verifier does not
 //! need the PoA chunk data after it authenticates a header. A version 1 header
@@ -57,6 +57,13 @@ pub struct TxReceipt {
     /// its previous encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_range: Option<ChunkRangeProof>,
+    /// Block header proof for a version 2 inclusion block. Absent for version 1
+    /// blocks.
+    ///
+    /// Omitted from JSON when `None`, so version 1 receipts keep their
+    /// previous encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_proof: Option<BlockHeaderProof>,
     /// The serving node's view. Not part of the proof.
     pub status: TxReceiptStatus,
 }
@@ -130,30 +137,32 @@ pub struct TxRootAnchor {
     pub previous_total_chunks: u64,
 }
 
-/// Values that open one data ledger inside a version 2 block hash.
+/// Values that prove one data ledger inside a version 2 block hash.
 ///
-/// The caller supplies a block hash and a geometry that it trusts. The opening
+/// The caller supplies a block hash and a geometry that it trusts. The proof
 /// does not carry a signature, a full header, or a previous total.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReceiptHeaderOpening {
-    /// Index of the opened ledger in the header `Vec`, not the ledger id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockHeaderProof {
+    /// Index of the proved ledger in the header `Vec`, not the ledger id.
     pub ledger_position: u32,
+    #[serde(with = "string_u64")]
     pub total_chunks: u64,
     pub tx_root: H256,
     /// `tagged("irys/l1/header/v2/data-ledger-detail", ...)`.
     pub ledger_detail_hash: H256,
-    /// The other data-ledger hashes, in header order, with the opened ledger removed.
+    /// The other data-ledger hashes, in header order, with the proved ledger removed.
     pub other_data_ledger_hashes: Vec<H256>,
     pub chain: H256,
     pub detail: H256,
     pub system_ledgers: H256,
 }
 
-impl ReceiptHeaderOpening {
-    /// Open one data ledger of a version 2 header.
+impl BlockHeaderProof {
+    /// Build a block header proof for one data ledger of a version 2 header.
     ///
     /// `chain_id` comes from the consensus config. The header has no such
-    /// field. The opening records that ledger's position in the header list.
+    /// field. The proof records that ledger's position in the header list.
     pub fn from_header(
         header: &IrysBlockHeader,
         ledger: DataLedger,
@@ -273,7 +282,7 @@ pub enum TxReceiptError {
     LedgerIdMismatch { receipt: u32, anchor: u32 },
     #[error("block header has no data ledger {ledger_id}")]
     LedgerNotFound { ledger_id: u32 },
-    #[error("a receipt header opening requires a version 2 header")]
+    #[error("a block header proof requires a version 2 header")]
     Version2HeaderRequired,
     #[error("transaction {tx_id} is not in data ledger {ledger_id}")]
     TransactionNotFound { ledger_id: u32, tx_id: H256 },
@@ -307,7 +316,7 @@ pub enum TxReceiptError {
     PastLedgerTotal { total: u64, end: u64 },
     #[error("last leaf end {actual} does not match the trusted block total {expected}")]
     LastLeafTotalMismatch { expected: u64, actual: u64 },
-    #[error("header opening has {count} data ledgers, above the limit of {limit}")]
+    #[error("block header proof has {count} data ledgers, above the limit of {limit}")]
     DataLedgerCountExceeded { count: usize, limit: usize },
     #[error("ledger position {position} is outside {ledger_count} data ledgers")]
     LedgerPositionOutOfRange { position: u32, ledger_count: usize },
@@ -445,23 +454,23 @@ pub fn verify_tx_receipt_against_anchor(
     )
 }
 
-/// Verify a receipt from a version 2 header opening.
+/// Verify a receipt from a version 2 block header proof.
 ///
 /// `expected_tx_id` and `expected_ledger` are the transaction and ledger the
 /// caller asked for. The function checks those two values before the block
 /// hash. `trusted_block_hash` and `geometry` come from the caller. The function
 /// then checks that the receipt names that block hash, rebuilds the block hash
-/// from the opening, and opens the transaction path.
+/// from the proof, and opens the transaction path.
 /// `trusted_previous_total_chunks` comes from the caller. A missing predecessor
 /// ledger entry has cumulative total 0. The function does not check a signature
 /// and does not check `chunk_range` (use [`verify_chunk_range_proof`] for
 /// that). The ledger count cannot exceed the number of data ledgers the
 /// protocol defines.
-pub fn verify_tx_receipt_with_header_opening(
+pub fn verify_tx_receipt_with_header_proof(
     expected_tx_id: H256,
     expected_ledger: DataLedger,
     receipt: &TxReceipt,
-    opening: &ReceiptHeaderOpening,
+    header_proof: &BlockHeaderProof,
     trusted_block_hash: H256,
     trusted_previous_total_chunks: u64,
     geometry: &Geometry,
@@ -482,34 +491,37 @@ pub fn verify_tx_receipt_with_header_opening(
         return Err(TxReceiptError::BlockHashMismatch);
     }
     let limit = DataLedger::VARIANTS.len();
-    if opening.other_data_ledger_hashes.len() >= limit {
+    if header_proof.other_data_ledger_hashes.len() >= limit {
         return Err(TxReceiptError::DataLedgerCountExceeded {
-            count: opening.other_data_ledger_hashes.len().saturating_add(1),
+            count: header_proof
+                .other_data_ledger_hashes
+                .len()
+                .saturating_add(1),
             limit,
         });
     }
-    let ledger_count = opening.other_data_ledger_hashes.len() + 1;
-    let position = usize::try_from(opening.ledger_position).unwrap_or(usize::MAX);
+    let ledger_count = header_proof.other_data_ledger_hashes.len() + 1;
+    let position = usize::try_from(header_proof.ledger_position).unwrap_or(usize::MAX);
     if position >= ledger_count {
         return Err(TxReceiptError::LedgerPositionOutOfRange {
-            position: opening.ledger_position,
+            position: header_proof.ledger_position,
             ledger_count,
         });
     }
     let leaf = data_ledger_hash(
         receipt.ledger_id,
-        &opening.tx_root,
-        opening.total_chunks,
-        &opening.ledger_detail_hash,
+        &header_proof.tx_root,
+        header_proof.total_chunks,
+        &header_proof.ledger_detail_hash,
     );
     let mut hashes = Vec::with_capacity(ledger_count);
-    hashes.extend_from_slice(&opening.other_data_ledger_hashes[..position]);
+    hashes.extend_from_slice(&header_proof.other_data_ledger_hashes[..position]);
     hashes.push(leaf);
-    hashes.extend_from_slice(&opening.other_data_ledger_hashes[position..]);
+    hashes.extend_from_slice(&header_proof.other_data_ledger_hashes[position..]);
     let computed = block_hash_from_parts(
-        &opening.chain,
-        &opening.detail,
-        &opening.system_ledgers,
+        &header_proof.chain,
+        &header_proof.detail,
+        &header_proof.system_ledgers,
         &hashes,
     );
     if computed != trusted_block_hash {
@@ -517,11 +529,11 @@ pub fn verify_tx_receipt_with_header_opening(
     }
     verify_tx_receipt_with_trusted_values(
         receipt,
-        &NotedRoot::<TxRootDomain>::from_header(opening.tx_root.0),
+        &NotedRoot::<TxRootDomain>::from_header(header_proof.tx_root.0),
         receipt.leaf_index,
         receipt.leaf_count,
         trusted_previous_total_chunks,
-        opening.total_chunks,
+        header_proof.total_chunks,
         geometry,
     )
 }
@@ -530,7 +542,7 @@ pub fn verify_tx_receipt_with_header_opening(
 ///
 /// This function does no I/O. `verified` must come from [`verify_tx_receipt`],
 /// [`verify_tx_receipt_against_anchor`], or
-/// [`verify_tx_receipt_with_header_opening`]. Those functions do not check
+/// [`verify_tx_receipt_with_header_proof`]. Those functions do not check
 /// `chunk_range`. The commitment is derived from this receipt's data root and
 /// data size under `geometry`. The proof's `chunk_start` and `chunk_end` are
 /// compared with the requested range. An empty or inverted range is rejected
@@ -782,6 +794,7 @@ mod tests {
             metadata_format: tx.metadata_format,
             tx_path: Base64(path.to_vec()),
             chunk_range: None,
+            header_proof: None,
             status: TxReceiptStatus::Pending,
         }
     }
@@ -877,17 +890,17 @@ mod tests {
         verify_tx_receipt_against_anchor(r.tx_id, r, a, &GEO)
     }
 
-    fn v_open(r: &TxReceipt, o: &ReceiptHeaderOpening, h: H256) -> Result<VerifiedTxReceipt, E> {
+    fn v_proof(r: &TxReceipt, p: &BlockHeaderProof, h: H256) -> Result<VerifiedTxReceipt, E> {
         let l = DataLedger::try_from(r.ledger_id).unwrap();
-        verify_tx_receipt_with_header_opening(r.tx_id, l, r, o, h, PREV, &GEO)
+        verify_tx_receipt_with_header_proof(r.tx_id, l, r, p, h, PREV, &GEO)
     }
 
-    fn open_at(header: &IrysBlockHeader, pos: usize) -> ReceiptHeaderOpening {
+    fn proof_at(header: &IrysBlockHeader, pos: usize) -> BlockHeaderProof {
         let IrysBlockHeader::V2(inner) = header else {
             panic!("version 2 required")
         };
         let l = DataLedger::try_from(inner.data_ledgers[pos].ledger_id).unwrap();
-        ReceiptHeaderOpening::from_header(header, l, chain_id()).unwrap()
+        BlockHeaderProof::from_header(header, l, chain_id()).unwrap()
     }
 
     fn with_r(r: &TxReceipt, f: impl FnOnce(&mut TxReceipt)) -> TxReceipt {
@@ -1246,46 +1259,46 @@ mod tests {
             &GEO,
         );
         assert_eq!(res, Err(E::InvalidBlockSignature));
-        let other_o = ReceiptHeaderOpening::from_header(&v2_f.header, Submit, other).unwrap();
+        let other_p = BlockHeaderProof::from_header(&v2_f.header, Submit, other).unwrap();
         assert_eq!(
-            v_open(&v2_f.receipt, &other_o, v2_f.receipt.block_hash),
+            v_proof(&v2_f.receipt, &other_p, v2_f.receipt.block_hash),
             Err(E::BlockHashMismatch)
         );
     }
 
     #[test]
-    fn header_opening_lifecycle_order_and_proof_group_hashing() {
+    fn header_proof_lifecycle_order_and_proof_group_hashing() {
         let v2 = Fixture::v2();
         let cid = chain_id();
-        let opening = ReceiptHeaderOpening::from_header(&v2.header, Submit, cid).unwrap();
+        let header_proof = BlockHeaderProof::from_header(&v2.header, Submit, cid).unwrap();
         let from_hdr = v_hdr(&v2.receipt, &v2.header).unwrap();
         assert_eq!(
-            v_open(&v2.receipt, &opening, v2.receipt.block_hash).unwrap(),
+            v_proof(&v2.receipt, &header_proof, v2.receipt.block_hash).unwrap(),
             from_hdr
         );
 
-        // Unsigned V2 header still opens to the same block hash and verifies.
+        // Unsigned V2 header still produces a proof for the same block hash and verifies.
         let mut unsigned = v2.header.clone();
         unsigned.signature = Default::default();
         assert!(!unsigned.is_signature_valid(cid));
         assert_eq!(unsigned.compute_block_hash(cid), v2.receipt.block_hash);
-        let uo = open_at(&unsigned, 0);
+        let up = proof_at(&unsigned, 0);
         assert_eq!(
-            v_open(&v2.receipt, &uo, v2.receipt.block_hash).unwrap(),
+            v_proof(&v2.receipt, &up, v2.receipt.block_hash).unwrap(),
             from_hdr
         );
 
         // V1 header and missing ledger errors.
         let v1_h = Fixture::two().header;
         assert_eq!(
-            ReceiptHeaderOpening::from_header(&v1_h, Publish, cid),
+            BlockHeaderProof::from_header(&v1_h, Publish, cid),
             Err(E::Version2HeaderRequired)
         );
         let miss = E::LedgerNotFound {
             ledger_id: u32::from(Publish),
         };
         assert_eq!(
-            ReceiptHeaderOpening::from_header(&v2.header, Publish, cid),
+            BlockHeaderProof::from_header(&v2.header, Publish, cid),
             Err(miss)
         );
 
@@ -1293,11 +1306,11 @@ mod tests {
         let wrong_tx = H256::repeat_byte(0x11);
         assert_ne!(wrong_tx, v2.receipt.tx_id);
         let chk = |tx, l, r: &TxReceipt| {
-            verify_tx_receipt_with_header_opening(
+            verify_tx_receipt_with_header_proof(
                 tx,
                 l,
                 r,
-                &opening,
+                &header_proof,
                 v2.receipt.block_hash,
                 PREV,
                 &GEO,
@@ -1319,7 +1332,7 @@ mod tests {
         };
         assert_eq!(chk(v2.receipt.tx_id, Publish, &v2.receipt), Err(l_err));
 
-        // Opening Publish hashes each proof group once; too many ledgers is rejected before hashing.
+        // Building a Publish header proof hashes each proof group once; too many ledgers is rejected before hashing.
         let mut hdr = Fixture::v2().header;
         if let IrysBlockHeader::V2(inner) = &mut hdr {
             let mut pub_l = inner.data_ledgers[0].clone();
@@ -1333,7 +1346,7 @@ mod tests {
             inner.data_ledgers.insert(0, pub_l);
         }
         crate::reset_ingress_proof_group_hash_count();
-        ReceiptHeaderOpening::from_header(&hdr, Publish, cid).unwrap();
+        BlockHeaderProof::from_header(&hdr, Publish, cid).unwrap();
         assert_eq!(
             crate::ingress_proof_group_hash_count(),
             2,
@@ -1352,10 +1365,7 @@ mod tests {
         let count = hdr.data_ledgers.len();
         crate::reset_ingress_proof_group_hash_count();
         let err = E::DataLedgerCountExceeded { count, limit };
-        assert_eq!(
-            ReceiptHeaderOpening::from_header(&hdr, Publish, cid),
-            Err(err)
-        );
+        assert_eq!(BlockHeaderProof::from_header(&hdr, Publish, cid), Err(err));
         assert_eq!(
             crate::ingress_proof_group_hash_count(),
             0,
@@ -1364,40 +1374,40 @@ mod tests {
     }
 
     #[test]
-    fn header_opening_multi_ledger_positions_forgeries_and_bounds() {
+    fn header_proof_multi_ledger_positions_forgeries_and_bounds() {
         let (header, receipts) = multi_ledger_header();
         assert!(
             receipts.len() > 1,
-            "opening splice needs more than one data ledger"
+            "header proof splice needs more than one data ledger"
         );
         for (pos, r) in receipts.iter().enumerate() {
-            let got = v_open(r, &open_at(&header, pos), r.block_hash).unwrap();
+            let got = v_proof(r, &proof_at(&header, pos), r.block_hash).unwrap();
             assert_eq!(got, v_hdr(r, &header).unwrap());
             assert_eq!((got.ledger_id, got.tx_id), (r.ledger_id, r.tx_id));
         }
 
         let r0 = &receipts[0];
         let trusted = r0.block_hash;
-        let opening = open_at(&header, 0);
-        let mut_o = |o: &ReceiptHeaderOpening, f: fn(&mut ReceiptHeaderOpening)| {
-            let mut c = o.clone();
+        let header_proof = proof_at(&header, 0);
+        let mut_p = |p: &BlockHeaderProof, f: fn(&mut BlockHeaderProof)| {
+            let mut c = p.clone();
             f(&mut c);
             c
         };
 
         // Position, sibling order, and every commitment field are bound to the block hash.
         for f in [
-            |o: &mut ReceiptHeaderOpening| o.ledger_position = 1,
-            |o: &mut ReceiptHeaderOpening| o.other_data_ledger_hashes.swap(0, 1),
-            |o: &mut ReceiptHeaderOpening| o.total_chunks = o.total_chunks.wrapping_add(1),
-            |o: &mut ReceiptHeaderOpening| o.tx_root = H256::repeat_byte(9),
-            |o: &mut ReceiptHeaderOpening| o.ledger_detail_hash = H256::repeat_byte(9),
-            |o: &mut ReceiptHeaderOpening| o.chain = H256::repeat_byte(9),
-            |o: &mut ReceiptHeaderOpening| o.detail = H256::repeat_byte(9),
-            |o: &mut ReceiptHeaderOpening| o.system_ledgers = H256::repeat_byte(9),
+            |p: &mut BlockHeaderProof| p.ledger_position = 1,
+            |p: &mut BlockHeaderProof| p.other_data_ledger_hashes.swap(0, 1),
+            |p: &mut BlockHeaderProof| p.total_chunks = p.total_chunks.wrapping_add(1),
+            |p: &mut BlockHeaderProof| p.tx_root = H256::repeat_byte(9),
+            |p: &mut BlockHeaderProof| p.ledger_detail_hash = H256::repeat_byte(9),
+            |p: &mut BlockHeaderProof| p.chain = H256::repeat_byte(9),
+            |p: &mut BlockHeaderProof| p.detail = H256::repeat_byte(9),
+            |p: &mut BlockHeaderProof| p.system_ledgers = H256::repeat_byte(9),
         ] {
             assert_eq!(
-                v_open(r0, &mut_o(&opening, f), trusted),
+                v_proof(r0, &mut_p(&header_proof, f), trusted),
                 Err(E::BlockHashMismatch)
             );
         }
@@ -1411,15 +1421,15 @@ mod tests {
             (with_r(r0, |r| r.block_hash = H256::repeat_byte(9)), trusted),
             (with_r(r0, |r| r.block_hash = v1_h), v1_h),
         ] {
-            assert_eq!(v_open(&r, &opening, hash), Err(E::BlockHashMismatch));
+            assert_eq!(v_proof(&r, &header_proof, hash), Err(E::BlockHashMismatch));
         }
         let l0 = DataLedger::try_from(r0.ledger_id).unwrap();
         assert!(
-            verify_tx_receipt_with_header_opening(
+            verify_tx_receipt_with_header_proof(
                 r0.tx_id,
                 l0,
                 r0,
-                &opening,
+                &header_proof,
                 trusted,
                 PREV,
                 &Geometry::TESTING
@@ -1428,10 +1438,10 @@ mod tests {
         );
 
         // Ledger count and position bounds.
-        let max_o = mut_o(&opening, |o| o.ledger_position = u32::MAX);
-        let n = opening.other_data_ledger_hashes.len() + 1;
+        let max_p = mut_p(&header_proof, |p| p.ledger_position = u32::MAX);
+        let n = header_proof.other_data_ledger_hashes.len() + 1;
         assert_eq!(
-            v_open(r0, &max_o, trusted),
+            v_proof(r0, &max_p, trusted),
             Err(E::LedgerPositionOutOfRange {
                 position: u32::MAX,
                 ledger_count: n
@@ -1440,19 +1450,19 @@ mod tests {
 
         let s = Fixture::v2();
         let limit = DataLedger::VARIANTS.len();
-        let so = open_at(&s.header, 0);
-        let mut too_many = so.clone();
+        let sp = proof_at(&s.header, 0);
+        let mut too_many = sp.clone();
         too_many.other_data_ledger_hashes = vec![H256::zero(); limit];
         assert_eq!(
-            v_open(&s.receipt, &too_many, s.receipt.block_hash),
+            v_proof(&s.receipt, &too_many, s.receipt.block_hash),
             Err(E::DataLedgerCountExceeded {
                 count: limit + 1,
                 limit
             })
         );
-        let oob = mut_o(&so, |o| o.ledger_position = 1);
+        let oob = mut_p(&sp, |p| p.ledger_position = 1);
         assert_eq!(
-            v_open(&s.receipt, &oob, s.receipt.block_hash),
+            v_proof(&s.receipt, &oob, s.receipt.block_hash),
             Err(E::LedgerPositionOutOfRange {
                 position: 1,
                 ledger_count: 1
@@ -1938,5 +1948,77 @@ mod tests {
         let roots = verify_chunk_range_proof(&verified, &proof, chunk_index, u32::MAX, &geometry)
             .expect("exclusive end u32::MAX opens");
         assert_eq!(roots.roots(), &[H256(*chunk_root.as_bytes())]);
+    }
+
+    #[test]
+    fn block_header_proof_json_round_trip_uses_camel_case_and_string_u64() {
+        let header_proof = BlockHeaderProof {
+            ledger_position: 1,
+            // Above 2^53 so a JSON number would lose precision.
+            total_chunks: (1_u64 << 53) + 7,
+            tx_root: H256::repeat_byte(0x11),
+            ledger_detail_hash: H256::repeat_byte(0x22),
+            other_data_ledger_hashes: vec![H256::repeat_byte(0x33), H256::repeat_byte(0x44)],
+            chain: H256::repeat_byte(0x55),
+            detail: H256::repeat_byte(0x66),
+            system_ledgers: H256::repeat_byte(0x77),
+        };
+        let value = serde_json::to_value(&header_proof).expect("serialize block header proof");
+        let object = value.as_object().expect("json object");
+        assert_eq!(object.get("ledgerPosition"), Some(&serde_json::json!(1)));
+        assert_eq!(
+            object.get("totalChunks"),
+            Some(&serde_json::json!(((1_u64 << 53) + 7).to_string()))
+        );
+        assert!(object.contains_key("txRoot"));
+        assert!(object.contains_key("ledgerDetailHash"));
+        assert!(object.contains_key("otherDataLedgerHashes"));
+        assert!(object.contains_key("chain"));
+        assert!(object.contains_key("detail"));
+        assert!(object.contains_key("systemLedgers"));
+
+        let decoded: BlockHeaderProof =
+            serde_json::from_value(value).expect("deserialize block header proof");
+        assert_eq!(decoded, header_proof);
+    }
+
+    #[test]
+    fn tx_receipt_omits_header_proof_when_none_and_includes_when_some() {
+        let fixture = Fixture::two();
+        assert!(fixture.receipt.header_proof.is_none());
+
+        let without = serde_json::to_value(&fixture.receipt).expect("serialize v1 receipt");
+        assert!(
+            !without
+                .as_object()
+                .expect("receipt object")
+                .contains_key("headerProof"),
+            "V1 receipt must omit headerProof from JSON"
+        );
+        let decoded_without: TxReceipt =
+            serde_json::from_value(without).expect("deserialize v1 receipt");
+        assert_eq!(decoded_without, fixture.receipt);
+
+        let (header, receipts) = multi_ledger_header();
+        let header_proof = BlockHeaderProof::from_header(
+            &header,
+            DataLedger::try_from(receipts[0].ledger_id).expect("ledger"),
+            chain_id(),
+        )
+        .expect("v2 block header proof");
+        let mut with_proof = receipts[0].clone();
+        with_proof.header_proof = Some(header_proof.clone());
+
+        let encoded = serde_json::to_value(&with_proof).expect("serialize v2 receipt");
+        assert!(
+            encoded
+                .as_object()
+                .expect("receipt object")
+                .contains_key("headerProof"),
+            "V2 receipt must include headerProof in JSON"
+        );
+        let decoded: TxReceipt = serde_json::from_value(encoded).expect("deserialize v2 receipt");
+        assert_eq!(decoded, with_proof);
+        assert_eq!(decoded.header_proof, Some(header_proof));
     }
 }

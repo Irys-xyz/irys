@@ -214,9 +214,9 @@ Each system ledger id appears at most once.
 Two version 2 headers with the same `block_hash` are the same block. A reader
 uses the signature only to check the signer.
 
-## Receipt header opening
+## Block header proof
 
-`ReceiptHeaderOpening` has the parts of the header that bind one data ledger to
+`BlockHeaderProof` has the parts of the header that bind one data ledger to
 the block hash:
 
 - `ledger_position`: The position in the data ledger list, not the ledger ID.
@@ -226,9 +226,9 @@ the block hash:
 
 [Ledger transaction root](04-transaction-root.md) gives the steps of the
 receipt verifier. A version 1 block hash is the hash of a signature, so a
-version 1 header has no opening.
+version 1 header has no block header proof.
 
-The opening binds the ledger to a block hash that consensus already trusts.
+The proof binds the ledger to a block hash that consensus already trusts.
 It does not bind the ledger to a standalone signature. A miner signature does
 not prove the PoA, the VDF, or membership in the canonical chain.
 
