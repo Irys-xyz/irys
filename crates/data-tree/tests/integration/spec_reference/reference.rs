@@ -37,9 +37,9 @@ pub(crate) struct NotedDomain {
 
 /// Node `tx_root` domain used by the shared noted-tree vectors.
 pub(crate) const TEST_NOTED_DOMAIN: NotedDomain = NotedDomain {
-    leaf: "irys/l1/tx-root/v3/leaf",
-    node: "irys/l1/tx-root/v3/node",
-    count: "irys/l1/tx-root/v3/count",
+    leaf: "irys/l1/tx-root/v2/leaf",
+    node: "irys/l1/tx-root/v2/node",
+    count: "irys/l1/tx-root/v2/count",
 };
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).

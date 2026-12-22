@@ -59,9 +59,9 @@ impl TreeDomainTag {
             Self::IngressRoot => "irys/l1/ingress-root/v2",
             Self::IngressProofSignature => "irys/l1/ingress-proof/v2/signature",
             Self::TxEntry => "irys/l1/tx-root/v2/tx-entry",
-            Self::TxRootLeaf => "irys/l1/tx-root/v3/leaf",
-            Self::TxRootNode => "irys/l1/tx-root/v3/node",
-            Self::TxRootCount => "irys/l1/tx-root/v3/count",
+            Self::TxRootLeaf => "irys/l1/tx-root/v2/leaf",
+            Self::TxRootNode => "irys/l1/tx-root/v2/node",
+            Self::TxRootCount => "irys/l1/tx-root/v2/count",
         }
     }
 
@@ -623,15 +623,15 @@ mod tagged_hash_tests {
             ),
             (
                 TreeDomainTag::TxRootLeaf.name(),
-                "a563e1fbbd427b051b02f813be2a2c1d321006137bdad4ab8549f1fe7ea9326e",
+                "62b83218821e6f80e364162c78aa2c7211e0727d51e75dd8138c016b214697e7",
             ),
             (
                 TreeDomainTag::TxRootNode.name(),
-                "58d8dbf0e5424e4396e57c82bd00d265c9276380e485ce989e6cdf268b296dcf",
+                "7bb0f09c7d54272440660ea1b9a3c3764bd24443ff7c074bc47fc0ceab964661",
             ),
             (
                 TreeDomainTag::TxRootCount.name(),
-                "8a0249f3262c12c7f147d37507b734270a0d2abdeb03af7bb216090d82680c57",
+                "97cff2d956313d1c8171542ab6e3959159c1e0d1986192930aac8215929f0e90",
             ),
         ];
         for (name, expected) in expected {
