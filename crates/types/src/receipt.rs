@@ -57,6 +57,13 @@ pub struct TxReceipt {
     /// its previous encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_range: Option<ChunkRangeProof>,
+    /// Header opening for a version 2 inclusion block. Absent for version 1
+    /// blocks.
+    ///
+    /// Omitted from JSON when `None`, so version 1 receipts keep their
+    /// previous encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_opening: Option<ReceiptHeaderOpening>,
     /// The serving node's view. Not part of the proof.
     pub status: TxReceiptStatus,
 }
@@ -134,10 +141,12 @@ pub struct TxRootAnchor {
 ///
 /// The caller supplies a block hash and a geometry that it trusts. The opening
 /// does not carry a signature, a full header, or a previous total.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReceiptHeaderOpening {
     /// Index of the opened ledger in the header `Vec`, not the ledger id.
     pub ledger_position: u32,
+    #[serde(with = "string_u64")]
     pub total_chunks: u64,
     pub tx_root: H256,
     /// `tagged("irys/l1/header/v2/data-ledger-detail", ...)`.
@@ -782,6 +791,7 @@ mod tests {
             metadata_format: tx.metadata_format,
             tx_path: Base64(path.to_vec()),
             chunk_range: None,
+            header_opening: None,
             status: TxReceiptStatus::Pending,
         }
     }
@@ -1938,5 +1948,77 @@ mod tests {
         let roots = verify_chunk_range_proof(&verified, &proof, chunk_index, u32::MAX, &geometry)
             .expect("exclusive end u32::MAX opens");
         assert_eq!(roots.roots(), &[H256(*chunk_root.as_bytes())]);
+    }
+
+    #[test]
+    fn header_opening_json_round_trip_uses_camel_case_and_string_u64() {
+        let opening = ReceiptHeaderOpening {
+            ledger_position: 1,
+            // Above 2^53 so a JSON number would lose precision.
+            total_chunks: (1_u64 << 53) + 7,
+            tx_root: H256::repeat_byte(0x11),
+            ledger_detail_hash: H256::repeat_byte(0x22),
+            other_data_ledger_hashes: vec![H256::repeat_byte(0x33), H256::repeat_byte(0x44)],
+            chain: H256::repeat_byte(0x55),
+            detail: H256::repeat_byte(0x66),
+            system_ledgers: H256::repeat_byte(0x77),
+        };
+        let value = serde_json::to_value(&opening).expect("serialize header opening");
+        let object = value.as_object().expect("json object");
+        assert_eq!(object.get("ledgerPosition"), Some(&serde_json::json!(1)));
+        assert_eq!(
+            object.get("totalChunks"),
+            Some(&serde_json::json!(((1_u64 << 53) + 7).to_string()))
+        );
+        assert!(object.contains_key("txRoot"));
+        assert!(object.contains_key("ledgerDetailHash"));
+        assert!(object.contains_key("otherDataLedgerHashes"));
+        assert!(object.contains_key("chain"));
+        assert!(object.contains_key("detail"));
+        assert!(object.contains_key("systemLedgers"));
+
+        let decoded: ReceiptHeaderOpening =
+            serde_json::from_value(value).expect("deserialize header opening");
+        assert_eq!(decoded, opening);
+    }
+
+    #[test]
+    fn tx_receipt_omits_header_opening_when_none_and_includes_when_some() {
+        let fixture = Fixture::two();
+        assert!(fixture.receipt.header_opening.is_none());
+
+        let without = serde_json::to_value(&fixture.receipt).expect("serialize v1 receipt");
+        assert!(
+            !without
+                .as_object()
+                .expect("receipt object")
+                .contains_key("headerOpening"),
+            "V1 receipt must omit headerOpening from JSON"
+        );
+        let decoded_without: TxReceipt =
+            serde_json::from_value(without).expect("deserialize v1 receipt");
+        assert_eq!(decoded_without, fixture.receipt);
+
+        let (header, receipts) = multi_ledger_header();
+        let opening = ReceiptHeaderOpening::from_header(
+            &header,
+            DataLedger::try_from(receipts[0].ledger_id).expect("ledger"),
+            chain_id(),
+        )
+        .expect("v2 header opening");
+        let mut with_opening = receipts[0].clone();
+        with_opening.header_opening = Some(opening.clone());
+
+        let encoded = serde_json::to_value(&with_opening).expect("serialize v2 receipt");
+        assert!(
+            encoded
+                .as_object()
+                .expect("receipt object")
+                .contains_key("headerOpening"),
+            "V2 receipt must include headerOpening in JSON"
+        );
+        let decoded: TxReceipt = serde_json::from_value(encoded).expect("deserialize v2 receipt");
+        assert_eq!(decoded, with_opening);
+        assert_eq!(decoded.header_opening, Some(opening));
     }
 }

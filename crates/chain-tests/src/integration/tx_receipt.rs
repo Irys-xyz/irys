@@ -278,9 +278,24 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         let part = with_chunks.chunk_range.as_ref().ok_or_else(|| {
             eyre::eyre!("publish receipt has no chunk range for {start}..{end}: {body}")
         })?;
+        let opening = with_chunks.header_opening.as_ref().ok_or_else(|| {
+            eyre::eyre!("publish receipt has no header opening for {start}..{end}: {body}")
+        })?;
         let with_verified =
             verify_tx_receipt_against_anchor(tx_id, &with_chunks, &publish_anchor, &g)?;
         assert_eq!(with_verified, publish_verified);
+        assert_eq!(
+            verify_tx_receipt_with_header_opening(
+                tx_id,
+                DataLedger::Publish,
+                &with_chunks,
+                opening,
+                publish_anchor.block_hash,
+                publish_anchor.previous_total_chunks,
+                &g,
+            )?,
+            publish_verified
+        );
         let roots = irys_types::verify_chunk_range_proof(&with_verified, part, start, end, &g)?;
         let expected: Vec<_> = (start..end)
             .map(|i| irys_types::H256(*tree.chunk_root(i).unwrap().as_bytes()))

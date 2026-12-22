@@ -18,8 +18,9 @@ use irys_database::{
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
     Base64, DataLedger, DataRoot, DataTransactionHeader, H256, IrysBlockHeader,
-    IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus, UnixTimestamp,
-    build_chunk_range_proof, data_tree::Geometry, option_u64_stringify, u64_stringify,
+    IrysTransactionResponse, ReceiptHeaderOpening, SealedBlock, TxReceipt, TxReceiptStatus,
+    UnixTimestamp, build_chunk_range_proof, data_tree::Geometry, option_u64_stringify,
+    u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -136,6 +137,7 @@ struct ReceiptRouteState {
     block_tree: BlockTreeReadGuard,
     db: DatabaseProvider,
     geometry: Geometry,
+    chain_id: u64,
     /// Absent in receipt tests that never read a path. A range request without
     /// one is an internal error.
     chunk_provider: Option<Arc<irys_domain::ChunkProvider>>,
@@ -157,6 +159,7 @@ impl From<&ApiState> for ReceiptRouteState {
             block_tree: state.block_tree.clone(),
             db: state.db.clone(),
             geometry: state.config.data_tree_geometry(),
+            chain_id: state.config.consensus.chain_id,
             chunk_provider: Some(Arc::clone(&state.chunk_provider)),
             #[cfg(test)]
             hold: None,
@@ -382,7 +385,15 @@ fn build_admitted_receipt(
         }
         None => None,
     };
-    let mut receipt = build_tx_receipt(route.geometry, ledger, tx_id, leaf_index, &source, status)?;
+    let mut receipt = build_tx_receipt(
+        route.geometry,
+        route.chain_id,
+        ledger,
+        tx_id,
+        leaf_index,
+        &source,
+        status,
+    )?;
     if let Some((range, paths, _path_permit)) = range_paths {
         receipt.chunk_range = Some(
             build_chunk_range_proof(
@@ -423,6 +434,7 @@ fn map_chunk_path_lookup_error(error: eyre::Report) -> ApiError {
 
 fn build_tx_receipt(
     geometry: Geometry,
+    chain_id: u64,
     ledger: DataLedger,
     tx_id: H256,
     leaf_index: usize,
@@ -479,6 +491,17 @@ fn build_tx_receipt(
         });
     }
 
+    let header_opening = match source.header.as_ref() {
+        IrysBlockHeader::V1(_) => None,
+        IrysBlockHeader::V2(_) => Some(
+            ReceiptHeaderOpening::from_header(&source.header, ledger, chain_id).map_err(
+                |error| ApiError::Internal {
+                    err: format!("cannot build receipt header opening: {error}"),
+                },
+            )?,
+        ),
+    };
+
     let receipt = TxReceipt {
         block_hash: source.header.block_hash(),
         ledger_id: u32::from(ledger),
@@ -491,6 +514,7 @@ fn build_tx_receipt(
         metadata_format: tx.metadata_format,
         tx_path: Base64(tx_proof.proof),
         chunk_range: None,
+        header_opening,
         status,
     };
     Ok(receipt)
@@ -1752,6 +1776,7 @@ mod tests {
             block_tree,
             db,
             geometry: Geometry::TESTING,
+            chain_id: irys_types::ConsensusConfig::testing().chain_id,
             chunk_provider: None,
             hold,
             path_hold: None,
@@ -2322,5 +2347,265 @@ mod tests {
             receipt["status"], "pending",
             "finality during the path read stays pending: {body}"
         );
+    }
+
+    fn signed_v2_block(
+        height: u64,
+        previous_block_hash: H256,
+        ledger: DataLedger,
+        total_chunks: u64,
+        tx_ids: Vec<H256>,
+        tx_root: H256,
+        chain_id: u64,
+    ) -> IrysBlockHeader {
+        let mut base = signed_block(height, previous_block_hash, ledger, total_chunks, tx_ids);
+        base.data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(ledger))
+            .expect("target ledger")
+            .tx_root = tx_root;
+        let mut inner = match base {
+            IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
+        };
+        // A version 2 capacity header does not carry a PoA chunk.
+        inner.poa.chunk = None;
+        let mut header = IrysBlockHeader::V2(inner);
+        let mut config = irys_types::ConsensusConfig::testing();
+        config.chain_id = chain_id;
+        let signer = irys_types::irys::IrysSigner::random_signer(&config);
+        signer
+            .sign_block_header(&mut header)
+            .expect("sign v2 block header");
+        header
+    }
+
+    #[actix_web::test]
+    async fn v1_receipt_route_omits_header_opening() {
+        let tx_id = H256::repeat_byte(0x91);
+        let (db, _tmp) = setup_migrated_submit_receipt(tx_id, 1);
+        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
+        let app = mount_receipt!(route);
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&receipt_uri(tx_id, "submit"))
+                .to_request(),
+        )
+        .await;
+        let (status, body) = response_text(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
+        assert!(
+            json.get("headerOpening").is_none(),
+            "V1 receipt must omit headerOpening: {body}"
+        );
+        let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
+        assert!(receipt.header_opening.is_none());
+    }
+
+    #[actix_web::test]
+    async fn v2_migrated_receipt_route_serves_verifiable_header_opening() {
+        let (db, _tmp) = open_db();
+        let chain_id = irys_types::ConsensusConfig::testing().chain_id;
+        let tx_id = H256::repeat_byte(0x92);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_v2_block(
+            0,
+            H256::zero(),
+            DataLedger::Submit,
+            0,
+            Vec::new(),
+            H256::zero(),
+            chain_id,
+        );
+        let inclusion = signed_v2_block(
+            1,
+            parent.block_hash(),
+            DataLedger::Submit,
+            1,
+            vec![tx_id],
+            tx_root,
+            chain_id,
+        );
+        store_block(&db, &parent, true);
+        store_block(&db, &inclusion, true);
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+
+        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
+        let app = mount_receipt!(route);
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&receipt_uri(tx_id, "submit"))
+                .to_request(),
+        )
+        .await;
+        let (status, body) = response_text(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
+        assert!(
+            json.get("headerOpening").is_some(),
+            "V2 migrated receipt must include headerOpening: {body}"
+        );
+        let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
+        let opening = receipt
+            .header_opening
+            .as_ref()
+            .expect("header opening present");
+        let from_opening = irys_types::verify_tx_receipt_with_header_opening(
+            tx_id,
+            DataLedger::Submit,
+            &receipt,
+            opening,
+            inclusion.block_hash(),
+            0,
+            &Geometry::TESTING,
+        )
+        .expect("v2 migrated receipt verifies via header opening");
+        let from_header = irys_types::verify_tx_receipt(
+            tx_id,
+            DataLedger::Submit,
+            &receipt,
+            &inclusion,
+            0,
+            chain_id,
+            &Geometry::TESTING,
+        )
+        .expect("v2 migrated receipt verifies via full header");
+        assert_eq!(from_opening, from_header);
+    }
+
+    #[actix_web::test]
+    async fn v2_live_block_tree_receipt_route_serves_verifiable_header_opening() {
+        let (db, _tmp) = open_db();
+        let chain_id = irys_types::ConsensusConfig::testing().chain_id;
+        let tx_id = H256::repeat_byte(0x93);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let genesis = signed_v2_block(
+            0,
+            H256::zero(),
+            DataLedger::Submit,
+            0,
+            Vec::new(),
+            H256::zero(),
+            chain_id,
+        );
+        let inclusion = signed_v2_block(
+            1,
+            genesis.block_hash(),
+            DataLedger::Submit,
+            1,
+            vec![tx_id],
+            tx_root,
+            chain_id,
+        );
+
+        let mut tree =
+            irys_domain::BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
+        let mut data_txs = std::collections::HashMap::new();
+        data_txs.insert(DataLedger::Submit, vec![tx_header]);
+        let sealed = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(inclusion.clone()),
+            BlockTransactions {
+                data_txs,
+                ..Default::default()
+            },
+        ));
+        tree.add_block(
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(EpochSnapshot::default()),
+            EmaSnapshot::genesis(&inclusion),
+        )
+        .expect("add v2 inclusion block");
+        tree.mark_block_as_validation_scheduled(&inclusion.block_hash)
+            .expect("schedule validation");
+        tree.mark_block_as_valid(&inclusion.block_hash)
+            .expect("mark valid");
+        assert!(
+            tree.mark_tip(&inclusion.block_hash()).expect("mark tip"),
+            "the tip moves to the v2 inclusion block"
+        );
+
+        let guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
+        let route = receipt_route(one_receipt_permit(), guard, db, None, None);
+        let app = mount_receipt!(route);
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&receipt_uri(tx_id, "submit"))
+                .to_request(),
+        )
+        .await;
+        let (status, body) = response_text(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
+        assert!(
+            json.get("headerOpening").is_some(),
+            "V2 live receipt must include headerOpening: {body}"
+        );
+        let receipt: TxReceipt = serde_json::from_value(json).expect("decode receipt");
+        let opening = receipt
+            .header_opening
+            .as_ref()
+            .expect("header opening present");
+        let from_opening = irys_types::verify_tx_receipt_with_header_opening(
+            tx_id,
+            DataLedger::Submit,
+            &receipt,
+            opening,
+            inclusion.block_hash(),
+            0,
+            &Geometry::TESTING,
+        )
+        .expect("v2 live receipt verifies via header opening");
+        let from_header = irys_types::verify_tx_receipt(
+            tx_id,
+            DataLedger::Submit,
+            &receipt,
+            &inclusion,
+            0,
+            chain_id,
+            &Geometry::TESTING,
+        )
+        .expect("v2 live receipt verifies via full header");
+        assert_eq!(from_opening, from_header);
     }
 }

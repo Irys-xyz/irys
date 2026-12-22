@@ -210,13 +210,21 @@ The response fields are:
   The leaf fields are in the `u32` range.
 - `dataSize` and `prefixSize`: Decimal JSON strings.
 - `txPath`: A Base64url, unpadded (no `=`), string.
+- `headerOpening`: Present when the inclusion block is a version 2 header;
+  omitted (not `null`) for version 1 blocks. Contains `ledgerPosition` (JSON
+  number), `totalChunks` (decimal JSON string), `txRoot`, `ledgerDetailHash`,
+  `otherDataLedgerHashes` (array of Base58 strings), `chain`, `detail`, and
+  `systemLedgers` (all Base58 strings). Allows a client with a trusted block
+  hash and previous ledger chunk total to verify the receipt with
+  `verify_tx_receipt_with_header_opening` without fetching the full block
+  header.
 - `status`: `final` or `pending`. This is the serving node's view of whether
   the inclusion height was at or below its stored finalized height when it
   started the request. A block that becomes final during the request stays
   `pending`. The verifiers do not read `status`. It is not part of the proof.
   To decide finality, check the block against your own trusted chain.
 
-Example:
+Example (version 1 receipt body; `headerOpening` is omitted for version 1 blocks):
 
 ```json
 {

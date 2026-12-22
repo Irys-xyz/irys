@@ -233,6 +233,9 @@ The receipt has these fields:
 - `prefixSize`: The prefix size as a decimal JSON string.
 - `metadataFormat`: The metadata format as a JSON number.
 - `txPath`: The base64url, unpadded (no `=`) path bytes described above.
+- `headerOpening`: Optional version 2 header opening. Present when the
+  inclusion block is a version 2 header and omitted for version 1 blocks; see
+  [Receipt header opening](05-header-commitment.md#receipt-header-opening).
 - `status`: `final` or `pending`. The verifiers do not read this field. It is
   the serving node's view, not part of the proof. To decide finality, check
   the block against a chain that you trust.
