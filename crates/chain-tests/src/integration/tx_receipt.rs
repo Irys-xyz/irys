@@ -111,18 +111,11 @@ fn anchor_from_block_index(
         .iter()
         .find(|e| e.ledger == ledger)
         .ok_or_else(|| eyre::eyre!("missing {ledger:?}"))?;
-    let previous_total_chunks = header
-        .height
-        .checked_sub(1)
-        .and_then(|h| idx.get_item(h))
-        .and_then(|i| i.ledgers.into_iter().find(|e| e.ledger == ledger))
-        .map_or(0, |e| e.total_chunks);
     Ok(TxRootAnchor {
         block_hash: item.block_hash,
         ledger_id: u32::from(ledger),
         tx_root: entry.tx_root,
         total_chunks: entry.total_chunks,
-        previous_total_chunks,
     })
 }
 
@@ -188,8 +181,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
             .ok_or_else(|| eyre::eyre!("peer has no {ledger:?} header"))?
             .irys;
         let anchor = anchor_from_block_index(&peer, &header, ledger)?;
-        let prev = anchor.previous_total_chunks;
-        let v = verify_tx_receipt(tx.header.id, ledger, &receipt, &header, prev, chain_id, &g)?;
+        let prev = previous_ledger_total(&peer, &header, ledger)?;
+        let v = verify_tx_receipt(tx.header.id, ledger, &receipt, &header, chain_id, &g)?;
         assert_eq!(
             verify_tx_receipt_against_anchor(tx.header.id, &receipt, &anchor, &g)?,
             v
@@ -223,7 +216,6 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
                 ledger,
                 &receipt,
                 &header,
-                prev,
                 chain_id,
                 &Geometry::MAINNET,
             )
@@ -418,16 +410,7 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
 
     let chain_id = node.node_ctx.config.consensus.chain_id;
     let r1 = fetch_receipt(&client, &node, tx1.header.id, DataLedger::Submit).await?;
-    let prev1 = previous_ledger_total(&node, &b1, DataLedger::Submit)?;
-    let v1 = verify_tx_receipt(
-        tx1.header.id,
-        DataLedger::Submit,
-        &r1,
-        &b1,
-        prev1,
-        chain_id,
-        &g,
-    )?;
+    let v1 = verify_tx_receipt(tx1.header.id, DataLedger::Submit, &r1, &b1, chain_id, &g)?;
     let e1 = b1
         .data_ledgers
         .iter()
@@ -438,7 +421,6 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
         ledger_id: u32::from(DataLedger::Submit),
         tx_root: e1.tx_root,
         total_chunks: e1.total_chunks,
-        previous_total_chunks: prev1,
     };
     assert_eq!(
         verify_tx_receipt_against_anchor(tx1.header.id, &r1, &a1, &g)?,
@@ -468,7 +450,6 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
         DataLedger::Submit,
         &with_chunks,
         &b1,
-        prev1,
         chain_id,
         &g,
     )?;
@@ -497,7 +478,6 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
         DataLedger::Submit,
         &pending2,
         &b2,
-        prev2,
         chain_id,
         &g,
     )?;
@@ -538,7 +518,6 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
         DataLedger::Submit,
         &final2,
         &b2,
-        prev2,
         chain_id,
         &g,
     )?;

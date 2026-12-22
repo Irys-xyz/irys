@@ -1048,7 +1048,6 @@ mod tests {
             expires: Some(1000),
             proofs: None,
             required_proof_count: None,
-            block_chunks: None,
         });
         header.test_sign();
         header

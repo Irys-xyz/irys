@@ -1654,8 +1654,6 @@ pub trait BlockProdStrategy {
             vec![]
         };
 
-        let header_version = produced_header_version(consensus_context.fission());
-
         let build_data_ledger = |ledger: DataLedger,
                                  txs: &[DataTransactionHeader],
                                  expires: Option<u64>,
@@ -1672,22 +1670,35 @@ pub trait BlockProdStrategy {
                     prev_block_header.ledger_total_chunks(ledger)
                 }
             };
-            let (block_chunks_added, total_chunks) =
-                ledger_chunk_totals(parent_total_chunks, txs, chunk_size)?;
-            let block_chunks = match header_version {
-                ProducedHeaderVersion::V1 => None,
-                ProducedHeaderVersion::V2 => Some(block_chunks_added),
-            };
+            let (tx_root, block_chunks) =
+                DataTransactionLedger::compute_tx_root_and_width(ledger.get_id(), txs, chunk_size)
+                    .map_err(|error| {
+                        let reason = match error {
+                            irys_types::data_tree::NotedError::ChunkRangeOverflow { .. } => {
+                                "ledger_chunk_total_overflow"
+                            }
+                            _ => "invalid_tx_entry",
+                        };
+                        BlockProductionError::recoverable(reason)(error)
+                    })?;
+            let total_chunks = parent_total_chunks
+                .checked_add(block_chunks)
+                .ok_or_else(|| {
+                    BlockProductionError::recoverable("ledger_chunk_total_overflow")(
+                        irys_types::data_tree::NotedError::ChunkRangeOverflow {
+                            start: parent_total_chunks,
+                            width: block_chunks,
+                        },
+                    )
+                })?;
             Ok(DataTransactionLedger {
                 ledger_id: ledger.into(),
-                tx_root: DataTransactionLedger::compute_tx_root(ledger.get_id(), txs, chunk_size)
-                    .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
+                tx_root,
                 tx_ids: H256List(txs.iter().map(|t| t.id).collect()),
                 total_chunks,
                 expires,
                 proofs,
                 required_proof_count,
-                block_chunks,
             })
         };
 
@@ -1772,7 +1783,7 @@ pub trait BlockProdStrategy {
             ema_irys_price: ema_calculation.ema,
             treasury: final_treasury,
         };
-        let mut irys_block = match header_version {
+        let mut irys_block = match produced_header_version(consensus_context.fission()) {
             ProducedHeaderVersion::V1 => IrysBlockHeader::V1(header),
             ProducedHeaderVersion::V2 => IrysBlockHeader::V2(header),
         };
@@ -2459,36 +2470,6 @@ fn checked_expiry_ledger_total(
     })
 }
 
-/// Parent total plus the chunks in `txs`, or a recoverable production failure.
-/// Compute `(block_chunks, total_chunks)` for one data ledger.
-///
-/// Overflow and a zero size both drop the attempt. The same sums are what the
-/// validator requires in the header.
-fn ledger_chunk_totals(
-    parent_total: u64,
-    txs: &[DataTransactionHeader],
-    chunk_size: u64,
-) -> Result<(u64, u64), BlockProductionError> {
-    let map_err = |error: irys_types::data_tree::NotedError| {
-        let reason = match error {
-            irys_types::data_tree::NotedError::ChunkRangeOverflow { .. } => {
-                "ledger_chunk_total_overflow"
-            }
-            _ => "invalid_tx_entry",
-        };
-        BlockProductionError::recoverable(reason)(error)
-    };
-    let block_chunks = irys_types::calculate_chunks_added(txs, chunk_size).map_err(map_err)?;
-    let total_chunks = parent_total
-        .checked_add(block_chunks)
-        .ok_or(irys_types::data_tree::NotedError::ChunkRangeOverflow {
-            start: parent_total,
-            width: block_chunks,
-        })
-        .map_err(map_err)?;
-    Ok((block_chunks, total_chunks))
-}
-
 struct VdfBoundaryCtx {
     vdf_config: irys_types::VdfConfig,
     prev_last: u64,
@@ -3113,9 +3094,6 @@ mod tests {
 
         let mut header = IrysBlockHeader::V2(irys_types::IrysBlockHeaderV1::new_mock_header());
         header.poa = v2_poa;
-        for dl in &mut header.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         assert!(block_header_fields_are_canonical(&header).is_ok());
         header.poa.ledger_id = Some(1);
         assert_eq!(

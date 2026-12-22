@@ -326,7 +326,6 @@ pub(crate) fn canonical_block_header() -> IrysBlockHeader {
                 canonical_ingress_proof(),
             ]])),
             required_proof_count: Some(1),
-            block_chunks: None,
         }],
         evm_block_hash: B256::from([0xF3; 32]),
         vdf_limiter_info: VDFLimiterInfo {

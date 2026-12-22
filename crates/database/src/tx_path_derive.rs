@@ -53,6 +53,8 @@ pub struct DerivedTxPath {
     pub tx_id: H256,
     /// Number of txs in the ledger at that height. This is the tree width.
     pub tx_count: usize,
+    /// Total chunks contributed by all txs in this block's ledger entry.
+    pub block_chunks: u64,
     /// `data_root` of the tx. The proof leaf commits to the complete receipt identity.
     pub data_root: H256,
     /// Recomputed ledger `tx_root`.
@@ -313,6 +315,7 @@ fn derive_tx_path_at_offset_timed(
             tx_index,
             tx_id: chosen.id,
             tx_count: headers.len(),
+            block_chunks: block_total,
             data_root: chosen.data_root.0,
             tx_root,
             ledger_start: bounds.start,
@@ -383,34 +386,21 @@ pub fn derive_tx_path_at_offset_cached(
     let (last_chunk_index, proof) = proof_at(&block.root, &block.headers, tx_index, chunk_size)?;
     let chosen = &block.headers[tx_index];
     let block_chunk_start = tx_chunk_start(&block.headers, tx_index, chunk_size)?;
-    let root = NotedRoot::<TxRootDomain>::from_header(block.tx_root.0);
-    let opened = verify_tx_root_proof_at_offset(
-        &root,
-        tx_index,
-        block.headers.len(),
-        &proof,
-        &DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
-        block_chunk_start,
-    )?;
     let span = block
         .bounds
         .end
         .checked_sub(block.bounds.start)
         .ok_or_else(|| eyre!("ledger span underflow at height {}", block.bounds.height))?;
-    eyre::ensure!(
-        opened.end <= span,
-        "opened end {} is past the ledger span {span} at height {}",
-        opened.end,
-        block.bounds.height
-    );
-    if tx_index + 1 == block.headers.len() {
-        eyre::ensure!(
-            opened.end == span,
-            "last leaf end {} does not match the ledger span {span} at height {}",
-            opened.end,
-            block.bounds.height
-        );
-    }
+    let root = NotedRoot::<TxRootDomain>::from_header(block.tx_root.0);
+    let _opened = verify_tx_root_proof_at_offset(
+        &root,
+        tx_index,
+        block.headers.len(),
+        span,
+        &proof,
+        &DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
+        block_chunk_start,
+    )?;
     let proof = TxRootProof {
         last_chunk_index,
         proof: proof.into_bytes(),
@@ -426,6 +416,7 @@ pub fn derive_tx_path_at_offset_cached(
             tx_index,
             tx_id: chosen.id,
             tx_count: block.headers.len(),
+            block_chunks: span,
             data_root: chosen.data_root.0,
             tx_root: block.tx_root,
             ledger_start: block.bounds.start,
@@ -632,7 +623,7 @@ pub fn derive_tx_path_synthetic_with(
     let headers = fetch_tx_headers(db, tx_ids, pool)?;
     let built = {
         let cpu_at = Instant::now();
-        let (tx_root, proof, _) = build_tx_root_proof(
+        let (tx_root, proof, block_chunks) = build_tx_root_proof(
             DataLedger::Publish.get_id(),
             &headers,
             leaf_index,
@@ -650,6 +641,7 @@ pub fn derive_tx_path_synthetic_with(
             tx_index: leaf_index,
             tx_id: chosen.id,
             tx_count: headers.len(),
+            block_chunks,
             data_root: chosen.data_root.0,
             tx_root,
             ledger_start: 0,
@@ -737,6 +729,7 @@ pub fn build_tx_root_proof(
     );
     let tree = tree_for_headers(ledger_id, headers, chunk_size)?;
     let tx_root = H256(*tree.root().as_bytes());
+    let chunk_total = tree.total_width();
     let (last_chunk_index, proof) = proof_at(&tree, headers, index, chunk_size)?;
     let header = &headers[index];
     let root = tree.root();
@@ -744,15 +737,11 @@ pub fn build_tx_root_proof(
         &root,
         index,
         headers.len(),
+        chunk_total,
         &proof,
         &DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size),
         tx_chunk_start(headers, index, chunk_size)?,
     )?;
-    let chunk_total = headers.iter().try_fold(0_u64, |total, header| {
-        total
-            .checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
-            .ok_or_else(|| eyre!("tx chunk range overflow"))
-    })?;
     Ok((
         tx_root,
         TxRootProof {
@@ -966,6 +955,7 @@ struct BuiltPath {
     tx_index: usize,
     tx_id: H256,
     tx_count: usize,
+    block_chunks: u64,
     data_root: H256,
     tx_root: H256,
     ledger_start: u64,
@@ -987,6 +977,7 @@ fn finish(started: Instant, cpu_nanos: u64, built: BuiltPath) -> eyre::Result<De
         tx_index: built.tx_index,
         tx_id: built.tx_id,
         tx_count: built.tx_count,
+        block_chunks: built.block_chunks,
         data_root: built.data_root,
         tx_root: built.tx_root,
         ledger_start: built.ledger_start,
@@ -1049,6 +1040,7 @@ pub fn cross_check_derived(
         &NotedRoot::<TxRootDomain>::from_header(derived.tx_root.0),
         derived.tx_index,
         derived.tx_count,
+        derived.block_chunks,
         &NotedProof::<TxRootDomain>::from_database(derived.proof.proof.clone()),
         &TxRootEntry {
             ledger_id: derived.ledger.get_id(),
@@ -1238,6 +1230,7 @@ mod tests {
         height: u64,
         tx_index: usize,
         tx_count: usize,
+        block_chunks: u64,
         h: &DataTransactionHeader,
         data_root: H256,
         tx_root: H256,
@@ -1253,6 +1246,7 @@ mod tests {
             tx_index,
             tx_id: h.id,
             tx_count,
+            block_chunks,
             data_root,
             tx_root,
             ledger_start,
@@ -1394,14 +1388,26 @@ mod tests {
         let data_path = tree.chunk_proof(0).unwrap();
         let mut header = tx_at(1, CS);
         header.data_root = DataRoot(data_root);
-        let (tx_root, proof, _) = build_tx_root_proof(
+        let (tx_root, proof, block_chunks) = build_tx_root_proof(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&header),
             0,
             CS,
         )
         .unwrap();
-        let derived = make_derived(4, 0, 1, &header, data_root, tx_root, 8, 8, 0, proof);
+        let derived = make_derived(
+            4,
+            0,
+            1,
+            block_chunks,
+            &header,
+            data_root,
+            tx_root,
+            8,
+            8,
+            0,
+            proof,
+        );
         let placement = PlacementCheck {
             data_commitment: data_commitment(&Geometry::TESTING, DataRoot(data_root), CS),
             ledger: Some(DataLedger::Publish.get_id()),
@@ -1545,6 +1551,7 @@ mod tests {
                     1,
                     tx_index,
                     headers.len(),
+                    chunk_total,
                     &headers[tx_index],
                     data_root,
                     tx_root,
@@ -1563,6 +1570,7 @@ mod tests {
                     &NotedRoot::<TxRootDomain>::from_header(tx_root.0),
                     tx_index,
                     headers.len(),
+                    chunk_total,
                     &NotedProof::<TxRootDomain>::from_database(proof.proof),
                     &DataTransactionLedger::tx_root_entry(
                         DataLedger::Publish.get_id(),

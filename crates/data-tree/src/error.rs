@@ -287,6 +287,14 @@ pub enum NotedError {
         /// Supplied leaf count.
         leaf_count: usize,
     },
+    /// The total width is inconsistent with the leaf count (non-zero for an empty tree, or below the leaf count for a non-empty tree).
+    #[error("noted total width {total_width} is invalid for leaf count {leaf_count}")]
+    InvalidTotalWidth {
+        /// Supplied total width.
+        total_width: u64,
+        /// Supplied leaf count.
+        leaf_count: usize,
+    },
     /// The leaf index and count do not identify a leaf.
     #[error("noted leaf index {leaf_index} is outside 0..{leaf_count}")]
     LeafIndexOutOfRange {
@@ -306,6 +314,22 @@ pub enum NotedError {
     /// The leaf end is 0, or its derived start is not below its end.
     #[error("noted leaf range is not positive")]
     InvalidLeafNote,
+    /// The leaf end exceeds the tree's total width.
+    #[error("noted leaf end {end} exceeds total width {total_width}")]
+    EndExceedsTotalWidth {
+        /// Opened leaf end.
+        end: u64,
+        /// Committed tree total width.
+        total_width: u64,
+    },
+    /// The last leaf's end does not equal the tree's total width.
+    #[error("last noted leaf end {end} does not match total width {total_width}")]
+    LastLeafEndMismatch {
+        /// Opened last leaf end.
+        end: u64,
+        /// Committed tree total width.
+        total_width: u64,
+    },
     /// A pivot for a current right child is not positive and strictly decreasing.
     #[error("noted right-child pivot is not valid")]
     InvalidRightPivot,

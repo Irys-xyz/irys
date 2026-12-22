@@ -187,29 +187,10 @@ impl VDFLimiterInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Display)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum IrysBlockHeader {
     V1(IrysBlockHeaderV1),
     V2(IrysBlockHeaderV1),
-}
-
-#[cfg(feature = "arbitrary")]
-impl<'a> arbitrary::Arbitrary<'a> for IrysBlockHeader {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let is_v2 = bool::arbitrary(u)?;
-        let mut inner = IrysBlockHeaderV1::arbitrary(u)?;
-        for dl in &mut inner.data_ledgers {
-            dl.block_chunks = if is_v2 {
-                Some(dl.block_chunks.unwrap_or(0))
-            } else {
-                None
-            };
-        }
-        Ok(if is_v2 {
-            Self::V2(inner)
-        } else {
-            Self::V1(inner)
-        })
-    }
 }
 
 impl_integer_tagged!(IrysBlockHeader, tag = "version", {
@@ -514,15 +495,6 @@ impl IrysBlockHeader {
             && !ledger_ids_are(&self.data_ledgers, &DataLedger::ALL)
         {
             return Err(V2AdmissionError::Bound("data ledgers"));
-        }
-        // Version 2 headers must commit `block_chunks` on every data ledger
-        // (including `Some(0)` when empty) so `None` cannot be admitted.
-        if self
-            .data_ledgers
-            .iter()
-            .any(|ledger| ledger.block_chunks.is_none())
-        {
-            return Err(V2AdmissionError::Bound("block chunks"));
         }
 
         let publish = &self.data_ledgers[0];
@@ -1034,10 +1006,11 @@ pub fn verify_tx_root_proof(
     tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
+    total_width: u64,
     tx_path: &NotedProof<TxRootDomain>,
     entry: &TxRootEntry,
 ) -> Result<std::ops::Range<u64>, NotedVerifyError> {
-    verify_noted_path(tx_root, leaf_index, leaf_count, tx_path, entry)
+    verify_noted_path(tx_root, leaf_index, leaf_count, total_width, tx_path, entry)
 }
 
 /// Verify one transaction-root proof and require its range to start at a trusted offset.
@@ -1045,11 +1018,13 @@ pub fn verify_tx_root_proof_at_offset(
     tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
+    total_width: u64,
     tx_path: &NotedProof<TxRootDomain>,
     entry: &TxRootEntry,
     block_chunk_offset: u64,
 ) -> Result<std::ops::Range<u64>, NotedVerifyError> {
-    let opened = verify_tx_root_proof(tx_root, leaf_index, leaf_count, tx_path, entry)?;
+    let opened =
+        verify_tx_root_proof(tx_root, leaf_index, leaf_count, total_width, tx_path, entry)?;
     if opened.start != block_chunk_offset {
         return Err(NotedVerifyError::StartMismatch {
             expected: block_chunk_offset,
@@ -1098,14 +1073,6 @@ pub struct DataTransactionLedger {
     /// different replication levels per ledger and simplify validation / config mappings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_proof_count: Option<u8>,
-    /// Number of chunks contributed by this block's transactions in this ledger.
-    /// Present on version 2 headers (`Some(0)` when empty); absent on version 1 headers.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_string_u64"
-    )]
-    pub block_chunks: Option<u64>,
 }
 
 impl DataTransactionLedger {
@@ -1210,6 +1177,21 @@ impl DataTransactionLedger {
         Ok((H256(*tree.root().as_bytes()), proofs))
     }
 
+    /// Compute a ledger `tx_root` and its total chunk width without transaction paths.
+    ///
+    /// Geometry is checked per entry. An empty list accepts `chunk_size` 0 and returns
+    /// `(H256::zero(), 0)`.
+    pub fn compute_tx_root_and_width(
+        ledger_id: u32,
+        data_txs: &[DataTransactionHeader],
+        chunk_size: u64,
+    ) -> Result<(H256, u64), NotedError> {
+        let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
+        let tree = NotedTree::<TxRootDomain>::from_entries(&entries)
+            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))?;
+        Ok((H256(*tree.root().as_bytes()), tree.total_width()))
+    }
+
     /// Compute a ledger `tx_root` without transaction paths.
     ///
     /// Geometry is checked per entry. An empty list accepts `chunk_size` 0.
@@ -1218,10 +1200,8 @@ impl DataTransactionLedger {
         data_txs: &[DataTransactionHeader],
         chunk_size: u64,
     ) -> Result<H256, NotedError> {
-        let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
-        let tree = NotedTree::<TxRootDomain>::from_entries(&entries)
-            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))?;
-        Ok(H256(*tree.root().as_bytes()))
+        let (root, _) = Self::compute_tx_root_and_width(ledger_id, data_txs, chunk_size)?;
+        Ok(root)
     }
 
     fn map_tx_root_overflow(
@@ -1397,7 +1377,6 @@ impl IrysBlockHeaderV1 {
                     expires: None,
                     proofs: None,
                     required_proof_count: Some(1),
-                    block_chunks: None,
                 },
                 // Term Submit Ledger
                 DataTransactionLedger {
@@ -1408,7 +1387,6 @@ impl IrysBlockHeaderV1 {
                     expires: Some(5),
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
             ],
             evm_block_hash: B256::ZERO,
@@ -2160,9 +2138,6 @@ mod tests {
         // set `global_step_number` to at least that length.
         h.vdf_limiter_info.global_step_number = 1;
         h.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        for dl in &mut h.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         edit(&mut h);
         IrysBlockHeader::V2(h)
     }
@@ -2347,11 +2322,9 @@ mod tests {
             expires: Some(u64::MAX),
             proofs: Some(IngressProofsList(vec![vec![p.to_block_proof()]])),
             required_proof_count: None,
-            block_chunks: Some(u64::MAX),
         };
         rlp_rt(&dtl);
         assert_u64_max_json(&dtl, "expires", |l| l.expires.unwrap());
-        assert_u64_max_json(&dtl, "blockChunks", |l| l.block_chunks.unwrap());
 
         // SystemTransactionLedger RLP and LedgerIndexItem u64::MAX JSON.
         let sys = SystemTransactionLedger {
@@ -2731,21 +2704,6 @@ mod tests {
         }
         assert_bound(
             c,
-            "block chunks",
-            |h| h.data_ledgers[1].block_chunks = Some(0),
-            |h| h.data_ledgers[1].block_chunks = None,
-        );
-        let missing_block_chunks = signed_v2(&cfg, |h| {
-            set_pub(h, 1, &[1]);
-            h.data_ledgers[0].block_chunks = None;
-        });
-        assert_eq!(
-            missing_block_chunks.check_v2_admission_bounds(c),
-            Err(Bound("block chunks"))
-        );
-        assert_eq!(groups_hashed(&missing_block_chunks, c), (false, 0));
-        assert_bound(
-            c,
             "publish transactions",
             |h| set_pub(h, max_pub, &vec![1; max_pub as usize]),
             |h| set_pub(h, max_pub + 1, &vec![1; max_pub as usize + 1]),
@@ -2941,15 +2899,18 @@ mod tests {
         }
         let (tx_root, proofs) = Dtl::merklize_tx_root(0, &ten, CHUNK_SZ).unwrap();
         let root = NotedRoot::<TxRootDomain>::from_header(tx_root.0);
+        let total_width = 160;
         let mut off = 0;
         for (i, proof) in proofs.into_iter().enumerate() {
             let e = Dtl::tx_root_entry(0, &ten[i], CHUNK_SZ);
             let p = NotedProof::from_block(proof.proof);
-            let opened = verify_tx_root_proof_at_offset(&root, i, ten.len(), &p, &e, off).unwrap();
+            let opened =
+                verify_tx_root_proof_at_offset(&root, i, ten.len(), total_width, &p, &e, off)
+                    .unwrap();
             assert_eq!(opened.start, off);
             off = opened.end;
         }
-        assert_eq!(off, 160);
+        assert_eq!(off, total_width);
 
         // Commits to prefix_size, metadata_format, data_root, and ledger_id; matches compute_tx_root.
         let (a, b, c) = (receipt_tx(1, 256), receipt_tx(2, 512), receipt_tx(3, 300));

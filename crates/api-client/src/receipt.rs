@@ -86,16 +86,13 @@ pub enum TrustedCanonicalBlock {
     /// Height is `header.height`. A second height field could disagree with
     /// the header the signature check binds. The header is boxed because a
     /// full block carries the PoA chunk.
-    Live {
-        header: Box<IrysBlockHeader>,
-        previous_total_chunks: u64,
-    },
+    Live { header: Box<IrysBlockHeader> },
     /// Only the canonical block hash is trusted, without fetching the full
     /// block header or parent ledger total.
     ///
     /// The caller's trusted `block_hash` must already be canonical for this
     /// `chain_id`. Requires a version 2 receipt with `header_proof` present;
-    /// `previous_total_chunks` is derived from `total_chunks - block_chunks`.
+    /// `previous_total_chunks` is derived from `total_chunks - receipt.block_chunks`.
     HeaderProof { block_hash: H256 },
 }
 
@@ -267,21 +264,9 @@ impl IrysApiClient {
                 }
                 verify_tx_receipt_against_anchor(tx_id, &receipt, &anchor, &geometry)?
             }
-            TrustedCanonicalBlock::Live {
-                header,
-                previous_total_chunks,
-                ..
-            } => {
+            TrustedCanonicalBlock::Live { header, .. } => {
                 let chain_id = trust.chain_id().await?;
-                verify_tx_receipt(
-                    tx_id,
-                    ledger,
-                    &receipt,
-                    &header,
-                    previous_total_chunks,
-                    chain_id,
-                    &geometry,
-                )?
+                verify_tx_receipt(tx_id, ledger, &receipt, &header, chain_id, &geometry)?
             }
             TrustedCanonicalBlock::HeaderProof { block_hash } => {
                 let header_proof = receipt
@@ -447,42 +432,22 @@ impl HttpTrustedChain {
             .map_err(missing)
     }
 
-    /// Parent and child are one index page, so a reorg cannot land between them.
+    /// Look up the block-index entry at `header.height`.
     ///
-    /// Height 0 has no parent, so it stays a single-item read. Fewer rows than
-    /// the page means this height is not indexed yet.
+    /// An empty page means this height is not indexed yet.
     async fn index_lookup(
         &self,
         header: &IrysBlockHeader,
         block_hash: H256,
         ledger: DataLedger,
     ) -> Result<IndexLookup, ReceiptClientError> {
-        let (child, previous_total_chunks) = if header.height == 0 {
-            let items = self.index_range(0, 1).await?;
-            let Some(child) = items.into_iter().next() else {
-                return Ok(IndexLookup::Absent);
-            };
-            if child.block_hash != block_hash {
-                return Ok(IndexLookup::Conflict);
-            }
-            (child, 0)
-        } else {
-            let items = self.index_range(header.height - 1, 2).await?;
-            let mut iter = items.into_iter();
-            let (Some(parent), Some(child)) = (iter.next(), iter.next()) else {
-                return Ok(IndexLookup::Absent);
-            };
-            if child.block_hash != block_hash {
-                return Ok(IndexLookup::Conflict);
-            }
-            let previous_total_chunks = indexed_previous_total(
-                &parent,
-                header.previous_block_hash,
-                child.block_hash,
-                ledger,
-            )?;
-            (child, previous_total_chunks)
+        let items = self.index_range(header.height, 1).await?;
+        let Some(child) = items.into_iter().next() else {
+            return Ok(IndexLookup::Absent);
         };
+        if child.block_hash != block_hash {
+            return Ok(IndexLookup::Conflict);
+        }
         let entry = index_ledger(&child, ledger)?;
         Ok(IndexLookup::Hit(TrustedCanonicalBlock::Indexed {
             height: header.height,
@@ -491,7 +456,6 @@ impl HttpTrustedChain {
                 ledger_id: u32::from(ledger),
                 tx_root: entry.tx_root,
                 total_chunks: entry.total_chunks,
-                previous_total_chunks,
             },
         }))
     }
@@ -573,30 +537,9 @@ impl TrustedChain for HttpTrustedChain {
         } else {
             header
         };
-        let previous_total_chunks = if full_header.height == 0 {
-            0
-        } else {
-            // The height route can miss a block the hash route still has.
-            // A different hash from the height route is not replaced by the
-            // hash route: that block is the canonical parent, or the data is
-            // inconsistent.
-            let parent = match self.header_at_height(full_header.height - 1).await? {
-                Some(parent) => parent,
-                None => self
-                    .header_by_hash(full_header.previous_block_hash, false)
-                    .await?
-                    .ok_or_else(|| {
-                        missing(eyre!(
-                            "trusted chain has no parent of live block {block_hash}"
-                        ))
-                    })?,
-            };
-            header_previous_total(&parent, full_header.previous_block_hash, ledger)?
-        };
         ledger_total(&full_header, ledger)?;
         Ok(Some(TrustedCanonicalBlock::Live {
             header: Box::new(full_header),
-            previous_total_chunks,
         }))
     }
 
@@ -627,43 +570,6 @@ impl TrustedChain for HttpTrustedChain {
             status: receipt.status,
         }))
     }
-}
-
-fn indexed_previous_total(
-    parent: &BlockIndexItem,
-    previous_block_hash: H256,
-    inclusion_hash: H256,
-    ledger: DataLedger,
-) -> Result<u64, ReceiptClientError> {
-    // The parent row has to be the header's previous block, not the inclusion.
-    if parent.block_hash != previous_block_hash || parent.block_hash == inclusion_hash {
-        return Err(missing(eyre!(
-            "trusted block index parent {} is not the previous block of {inclusion_hash}",
-            parent.block_hash
-        )));
-    }
-    // A ledger the predecessor does not list has not started. Its total is 0.
-    Ok(parent
-        .ledgers
-        .iter()
-        .find(|entry| entry.ledger == ledger)
-        .map(|entry| entry.total_chunks)
-        .unwrap_or(0))
-}
-
-fn header_previous_total(
-    parent: &IrysBlockHeader,
-    previous_block_hash: H256,
-    ledger: DataLedger,
-) -> Result<u64, ReceiptClientError> {
-    if parent.block_hash() != previous_block_hash {
-        return Err(missing(eyre!(
-            "trusted parent {} is not block {previous_block_hash}",
-            parent.block_hash()
-        )));
-    }
-    // A ledger the predecessor header does not list has not started. Its total is 0.
-    Ok(parent.ledger_total_chunks(ledger))
 }
 
 fn index_ledger(
@@ -864,6 +770,7 @@ mod tests {
             tx_id: tx.id,
             leaf_index: 0,
             leaf_count: 1,
+            block_chunks: 1,
             data_root: tx.data_root,
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
@@ -880,7 +787,6 @@ mod tests {
                 ledger_id,
                 tx_root,
                 total_chunks: 1,
-                previous_total_chunks: 0,
             },
         };
         (receipt, canonical, tx_root)
@@ -995,56 +901,6 @@ mod tests {
                 })),
             }
         }
-    }
-
-    #[test]
-    fn predecessor_ledger_totals_handle_missing_present_and_wrong_parent() {
-        let (p, inc, wrong) = (
-            H256::repeat_byte(0x11),
-            H256::repeat_byte(0x33),
-            H256::repeat_byte(0x44),
-        );
-        let absent_idx = index_item(p, DataLedger::Publish, H256::repeat_byte(0x22), 9);
-        assert_eq!(
-            indexed_previous_total(&absent_idx, p, inc, DataLedger::Submit).unwrap(),
-            0
-        );
-        let present_idx = index_item(p, DataLedger::Submit, H256::repeat_byte(0x22), 17);
-        assert_eq!(
-            indexed_previous_total(&present_idx, p, inc, DataLedger::Submit).unwrap(),
-            17
-        );
-        assert!(matches!(
-            indexed_previous_total(&absent_idx, wrong, inc, DataLedger::Submit),
-            Err(ReceiptClientError::MissingTrustedData(_))
-        ));
-
-        let mut absent_hdr = IrysBlockHeader::new_mock_header();
-        let absent_hash = absent_hdr.block_hash();
-        absent_hdr
-            .data_ledgers
-            .retain(|e| e.ledger_id != u32::from(DataLedger::Submit));
-        assert_eq!(
-            header_previous_total(&absent_hdr, absent_hash, DataLedger::Submit).unwrap(),
-            0
-        );
-
-        let mut present_hdr = IrysBlockHeader::new_mock_header();
-        let present_hash = present_hdr.block_hash();
-        present_hdr
-            .data_ledgers
-            .iter_mut()
-            .find(|e| e.ledger_id == u32::from(DataLedger::Submit))
-            .unwrap()
-            .total_chunks = 17;
-        assert_eq!(
-            header_previous_total(&present_hdr, present_hash, DataLedger::Submit).unwrap(),
-            17
-        );
-        assert!(matches!(
-            header_previous_total(&absent_hdr, wrong, DataLedger::Submit),
-            Err(ReceiptClientError::MissingTrustedData(_))
-        ));
     }
 
     #[tokio::test]
@@ -1272,7 +1128,7 @@ mod tests {
             );
         }
 
-        // Parent and child index items share a single height=4&limit=2 request.
+        // Indexed lookup fetches only the child row at height=5&limit=1 (no parent needed).
         let srv = serve_index_chain(5, hash, prev, hash, 9, 10);
         let got = HttpTrustedChain::new(IrysApiClient::default(), srv.addr())
             .canonical_block(hash, DataLedger::Submit)
@@ -1283,7 +1139,7 @@ mod tests {
             .into_iter()
             .filter(|p| p.contains("block-index"))
             .collect();
-        assert_eq!(idx_paths, vec!["/v1/block-index?height=4&limit=2"]);
+        assert_eq!(idx_paths, vec!["/v1/block-index?height=5&limit=1"]);
         match got {
             Some(TrustedCanonicalBlock::Indexed { height: 5, anchor }) => {
                 assert_eq!(
@@ -1292,14 +1148,12 @@ mod tests {
                         anchor.ledger_id,
                         anchor.tx_root,
                         anchor.total_chunks,
-                        anchor.previous_total_chunks
                     ),
                     (
                         hash,
                         u32::from(DataLedger::Submit),
                         H256::repeat_byte(0x22),
                         10,
-                        9
                     )
                 );
             }
@@ -1405,25 +1259,19 @@ mod tests {
             ));
         }
 
-        // 5. Live V1 parent missing at /block/4 falls back to parent hash route.
+        // 5. Live V1 header resolves without fetching parent.
         let (got, _) = run(
             empty.clone(),
             (200, child_v1.clone()),
             nf.clone(),
             (200, child_v1.clone()),
             (200, child_v1.clone()),
-            (200, parent_v1.clone()),
+            nf.clone(),
         )
         .await;
         match got.unwrap() {
-            Some(TrustedCanonicalBlock::Live {
-                header,
-                previous_total_chunks,
-            }) => {
-                assert_eq!(
-                    (header.height, header.block_hash(), previous_total_chunks),
-                    (5, child, 9)
-                );
+            Some(TrustedCanonicalBlock::Live { header }) => {
+                assert_eq!((header.height, header.block_hash()), (5, child));
             }
             other => panic!("expected live V1 child, got {other:?}"),
         }
@@ -1432,19 +1280,16 @@ mod tests {
         let (got, paths) = run(
             empty.clone(),
             nf.clone(),
-            (200, parent_v1.clone()),
+            nf.clone(),
             (200, child_v2.clone()),
             (200, child_v2),
             nf.clone(),
         )
         .await;
         match got.unwrap() {
-            Some(TrustedCanonicalBlock::Live {
-                header,
-                previous_total_chunks,
-            }) => {
+            Some(TrustedCanonicalBlock::Live { header }) => {
                 assert!(matches!(header.as_ref(), IrysBlockHeader::V2(_)));
-                assert_eq!((header.block_hash(), previous_total_chunks), (child, 9));
+                assert_eq!(header.block_hash(), child);
             }
             other => panic!("V2 live header not reused: {other:?}"),
         }
@@ -1473,10 +1318,12 @@ mod tests {
         let (hash, prev) = (receipt.block_hash, H256::repeat_byte(0x11));
         let child_hdr = header_json(false, 8, hash, prev, None);
         let parent_hdr = header_json(false, 7, prev, H256::repeat_byte(0x10), None);
-        let index = serde_json::to_vec(&vec![
-            index_item(prev, DataLedger::Submit, H256::repeat_byte(0x22), 0),
-            index_item(hash, DataLedger::Submit, H256::repeat_byte(0x22), 1),
-        ])
+        let index = serde_json::to_vec(&vec![index_item(
+            hash,
+            DataLedger::Submit,
+            H256::repeat_byte(0x22),
+            1,
+        )])
         .unwrap();
         let config = serde_json::to_vec(&Canonical(ConsensusConfig::testing())).unwrap();
         let h_str = hash.to_string();
@@ -1553,11 +1400,8 @@ mod tests {
         let (receipt, _, tx_root) = receipt_fixture(ledger, geometry, 0, 11);
         let prev = H256::repeat_byte(0x11);
         let child_hdr = header_json(false, 11, receipt.block_hash, prev, None);
-        let page = serde_json::to_vec(&vec![
-            index_item(prev, ledger, H256::repeat_byte(0x22), 0),
-            index_item(receipt.block_hash, ledger, tx_root, 1),
-        ])
-        .unwrap();
+        let page =
+            serde_json::to_vec(&vec![index_item(receipt.block_hash, ledger, tx_root, 1)]).unwrap();
         let receipt_body = serde_json::to_vec(&receipt).unwrap();
         let h_str = receipt.block_hash.to_string();
         let (cfg_n, info_n) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -1587,8 +1431,8 @@ mod tests {
                 return (200, serde_json::to_vec(&info).unwrap());
             }
             if target.contains("block-index") {
-                return if query_usize(target, "height") == Some(10)
-                    && query_usize(target, "limit") == Some(2)
+                return if query_usize(target, "height") == Some(11)
+                    && query_usize(target, "limit") == Some(1)
                 {
                     (200, page.clone())
                 } else {
@@ -1664,7 +1508,6 @@ mod tests {
             tx_root,
             tx_ids: irys_types::H256List(vec![tx.id]),
             total_chunks: previous_total_chunks + 1,
-            block_chunks: v2.then_some(1),
             ..Default::default()
         }];
         if v2 {
@@ -1692,6 +1535,7 @@ mod tests {
             tx_id: tx.id,
             leaf_index: 0,
             leaf_count: 1,
+            block_chunks: 1,
             data_root: tx.data_root,
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
@@ -1711,7 +1555,6 @@ mod tests {
         geometry: Geometry,
         chain_id: u64,
         header: IrysBlockHeader,
-        previous_total_chunks: u64,
         full_header_calls: AtomicUsize,
         header_proof_calls: AtomicUsize,
         chain_id_calls: AtomicUsize,
@@ -1738,7 +1581,6 @@ mod tests {
             if block_hash == self.header.block_hash() {
                 Ok(Some(TrustedCanonicalBlock::Live {
                     header: Box::new(self.header.clone()),
-                    previous_total_chunks: self.previous_total_chunks,
                 }))
             } else {
                 Ok(None)
@@ -1778,7 +1620,6 @@ mod tests {
             geometry,
             chain_id: ConsensusConfig::testing().chain_id,
             header,
-            previous_total_chunks,
             full_header_calls: AtomicUsize::new(0),
             header_proof_calls: AtomicUsize::new(0),
             chain_id_calls: AtomicUsize::new(0),
@@ -1817,7 +1658,6 @@ mod tests {
             geometry,
             chain_id: ConsensusConfig::testing().chain_id,
             header,
-            previous_total_chunks,
             full_header_calls: AtomicUsize::new(0),
             header_proof_calls: AtomicUsize::new(0),
             chain_id_calls: AtomicUsize::new(0),
@@ -1868,7 +1708,7 @@ mod tests {
 
     #[tokio::test]
     async fn tampered_header_proof_fails_without_querying_trusted_receipt() {
-        let (mut receipt, header, geometry, previous_total_chunks) = signed_receipt_fixture(true);
+        let (mut receipt, header, geometry, _) = signed_receipt_fixture(true);
         receipt
             .header_proof
             .as_mut()
@@ -1878,7 +1718,6 @@ mod tests {
             geometry,
             chain_id: ConsensusConfig::testing().chain_id,
             header,
-            previous_total_chunks,
             full_header_calls: AtomicUsize::new(0),
             header_proof_calls: AtomicUsize::new(0),
             chain_id_calls: AtomicUsize::new(0),

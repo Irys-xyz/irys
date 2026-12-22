@@ -143,7 +143,7 @@ This table is the L1 data-tree name registry. The block header tags are in `docs
 | `irys/l1/tx-root/v2/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger transaction entry |
 | `irys/l1/tx-root/v2/leaf` | `value ‖ be64(end)` (40 B) | node `tx_root` noted leaf (§13) |
 | `irys/l1/tx-root/v2/node` | `left ‖ right ‖ be64(pivot)` (72 B) | node `tx_root` noted node (§13) |
-| `irys/l1/tx-root/v2/count` | `inner_root ‖ be32(N)` (36 B when `N > 0`) | node `tx_root` noted count root (§13) |
+| `irys/l1/tx-root/v3/count` | `inner_root ‖ be32(N) ‖ be64(total_width)` (44 B when `N > 0`) | node `tx_root` noted summary/count root (§13) |
 
 ```
 leaf(bytes) = tagged_hash("irys/l1/data-root/v1/segment-leaf", bytes)
@@ -878,7 +878,7 @@ The tree is generic over three caller-supplied tagged-hash names: leaf, node, an
 
 The Bundle V2 codec in the gateway uses the generic noted tree. It sizes leaves in bytes and uses `irys/bundle/root/v1/leaf`, `irys/bundle/root/v1/node`, and `irys/bundle/root/v1/count`. Each verifier rebuilds every leaf value from its complete preimage.
 
-The node ledger `tx_root` uses this noted tree. Its domain is `TxRootDomain`. A leaf value is the tx-entry hash. A leaf size is `ceil(data_size / chunk_size)`, so notes are cumulative chunk counts inside the block ledger. The names are `irys/l1/tx-root/v2/leaf`, `irys/l1/tx-root/v2/node`, and `irys/l1/tx-root/v2/count`. The builder rejects a chunk size of 0 and a data size of 0 before it builds a leaf. Geometry comes from trusted consensus configuration. The gateway bundle root does not use these names.
+The node ledger `tx_root` uses this noted tree. Its domain is `TxRootDomain`. A leaf value is the tx-entry hash. A leaf size is `ceil(data_size / chunk_size)`, so notes are cumulative chunk counts inside the block ledger. The names are `irys/l1/tx-root/v2/leaf`, `irys/l1/tx-root/v2/node`, and `irys/l1/tx-root/v3/count`. The builder rejects a chunk size of 0 and a data size of 0 before it builds a leaf. Geometry comes from trusted consensus configuration. The gateway bundle root does not use these names.
 
 ### 13.1 Hashes and shape
 
@@ -886,12 +886,12 @@ The node ledger `tx_root` uses this noted tree. Its domain is `TxRootDomain`. A 
 noted_leaf(domain, value, end) = tagged_hash(domain.leaf, value ‖ be64(end))
 noted_node(domain, left, right, pivot) = tagged_hash(domain.node,
     left ‖ right ‖ be64(pivot))
-noted_count_root(domain, inner_root, leaf_count) = tagged_hash(domain.count,
-    inner_root ‖ be32(leaf_count))    when leaf_count > 0
-                                         = 32 zero bytes when leaf_count = 0
+noted_count_root(domain, inner_root, leaf_count, total_width) = tagged_hash(domain.count,
+    inner_root ‖ be32(leaf_count) ‖ be64(total_width))    when leaf_count > 0
+                                         = 32 zero bytes when leaf_count = 0 and total_width = 0
 ```
 
-When `leaf_count` is 0, the result ignores `inner_root`. The noted-leaf message is 40 bytes. The noted-node message is 72 bytes. The count-root message is 36 bytes when `leaf_count` is greater than 0. `end` is the cumulative exclusive end. It is the sum of the sizes from the first leaf through this leaf. `pivot` is the left child's end. Both notes are big-endian `u64` values. The leaf count must fit in `u32`.
+When `leaf_count` is 0, `total_width` must be 0 and the result ignores `inner_root`; a non-zero `total_width` with `leaf_count == 0` is rejected. The noted-leaf message is 40 bytes. The noted-node message is 72 bytes. The count-root message is 44 bytes when `leaf_count` is greater than 0. `end` is the cumulative exclusive end. It is the sum of the sizes from the first leaf through this leaf. `total_width` is the rightmost leaf's `end` (the sum of all leaf sizes; `total_width >= leaf_count` when `leaf_count > 0`). `pivot` is the left child's end. All notes and `total_width` are big-endian `u64` values. The leaf count must fit in `u32`.
 
 The shape is the RFC 9162 shape. For `n` leaves, `k` is the largest power of two that is strictly below `n`.
 
@@ -901,11 +901,11 @@ T(domain, L):
     k = largest power of two below |L|
     return noted_node(domain, T(domain, L[0..k]), T(domain, L[k..]), L[k - 1].end)
 
-root(domain, L) = 32 zero bytes                                if |L| = 0
-                = noted_count_root(domain, T(domain, L), |L|)  if |L| > 0
+root(domain, L) = 32 zero bytes                                              if |L| = 0
+                = noted_count_root(domain, T(domain, L), |L|, L[|L| - 1].end) if |L| > 0
 ```
 
-A one-leaf inner tree is its noted leaf hash. The count root wraps every non-empty inner tree, including a one-leaf tree. An empty leaf list has a root of 32 zero bytes. The builder does not apply the count wrapper. It rejects a leaf count above `u32::MAX`. It rejects a size of 0 at every position. It uses checked addition for each cumulative end. It rejects a sum that is greater than `u64::MAX`.
+A one-leaf inner tree is its noted leaf hash. The count root wraps every non-empty inner tree, including a one-leaf tree. An empty leaf list has a root of 32 zero bytes and `total_width` 0. The builder does not apply the count wrapper. It rejects a leaf count above `u32::MAX`. It rejects a size of 0 at every position. It uses checked addition for each cumulative end. It rejects a sum that is greater than `u64::MAX`.
 
 ### 13.2 Proof format
 
@@ -921,28 +921,28 @@ Each later step is:
 sibling[32] ‖ be64(pivot)
 ```
 
-Each step is 40 bytes. `leaf_index` and `leaf_count` are verifier inputs. They are not proof bytes. Let `depth(leaf_index, leaf_count)` be the RFC 9162 path length. The exact proof length is:
+Each step is 40 bytes. `leaf_index`, `leaf_count`, and `total_width` are verifier inputs. They are not proof bytes. Let `depth(leaf_index, leaf_count)` be the RFC 9162 path length. The exact proof length is:
 
 ```
 40 + 40 × depth(leaf_index, leaf_count)
 ```
 
-The verifier rejects any other length before it hashes. It rejects a count above `u32::MAX` and `leaf_index >= leaf_count`. For `leaf_count == 0` the root must be 32 zero bytes. There is no leaf, so the path check then fails. The verifier does not hash a proof for an empty tree.
+The verifier rejects any other length before it hashes. It rejects a count above `u32::MAX`, `total_width < leaf_count`, and `leaf_index >= leaf_count`. For `leaf_count == 0`, `total_width` must be 0 and the root must be 32 zero bytes. There is no leaf, so the path check then fails. The verifier does not hash a proof for an empty tree.
 
 ### 13.3 Verification
 
 The verifier does these steps in order:
 
-1. If `leaf_count` is 0, require the supplied root to be 32 zero bytes. Then reject the path: no leaf index is valid. Do not apply the count wrapper. Otherwise check that `leaf_count` fits in `u32` and that `leaf_index < leaf_count`.
+1. If `leaf_count` is 0, require `total_width == 0` and require the supplied root to be 32 zero bytes. Then reject the path: no leaf index is valid. Do not apply the count wrapper. Otherwise check that `leaf_count` fits in `u32`, `total_width >= leaf_count`, and `leaf_index < leaf_count`.
 2. Compute the RFC 9162 depth. Check the exact proof length.
-3. Read the leaf value and `end`. Require `end > 0`. Start with `noted_leaf(domain, value, end)`.
+3. Read the leaf value and `end`. Require `end > 0`, `end <= total_width`, and (when `leaf_index + 1 == leaf_count`) `end == total_width`. Start with `noted_leaf(domain, value, end)`.
 4. Get all directions from `(leaf_index, leaf_count)` with the RFC 9162 inclusion walk. A pivot does not select a direction.
 5. Walk from the leaf to the root. Apply these note rules:
    a. The leaf `start` is the pivot of the first step where the current node is a right child. If there is no such step, `start` is 0. Require `start < end`.
    b. At a right-child step, the sibling is on the left. The first pivot is `start`. Each later right-child pivot is strictly below the previous right-child pivot. Each right-child pivot is greater than 0. These checks show that each left sibling is non-empty.
-   c. At a left-child step, the sibling is on the right. The first pivot equals the leaf `end`. Each later left-child pivot is strictly above the previous left-child pivot. Each left-child pivot is less than `u64::MAX`. These checks show that each right sibling is non-empty.
+   c. At a left-child step, the sibling is on the right. The first pivot equals the leaf `end`. Each later left-child pivot is strictly above the previous left-child pivot. Each left-child pivot is strictly less than `total_width` (and less than `u64::MAX`). These checks show that each right sibling is non-empty.
 6. At a right-child step, compute `noted_node(domain, sibling, current, pivot)`. At a left-child step, compute `noted_node(domain, current, sibling, pivot)`.
-7. Let the computed value be `inner_root`. Compute `noted_count_root(domain, inner_root, leaf_count)`.
+7. Let the computed value be `inner_root`. Compute `noted_count_root(domain, inner_root, leaf_count, total_width)`.
 8. Require the count root to equal the supplied root.
 9. Derive the expected entry value from the domain's complete entry. Require it to equal the opened value.
 10. Derive the expected entry width from the domain. Require `end - start` to equal that width.
@@ -951,8 +951,7 @@ The result is the proven range `[start, end)`.
 
 The caller applies these rules that are not part of the verifier:
 
-- Take `leaf_index` and `leaf_count` from the containing protocol data, such as the block's transaction list. They are not proof bytes. The count root binds `leaf_count`, so another count fails even when it gives the same path shape.
-- A receipt or a PoA check compares the opened `end` with the trusted block total `total_chunks - previous_total_chunks`. It rejects `end` above that total. When `leaf_index == leaf_count - 1`, it also requires `end` to equal that total.
+- Take `leaf_index`, `leaf_count`, and `total_width` from the containing protocol data (or receipt hints bound by the count root). They are not proof bytes. The count root binds both `leaf_count` and `total_width`, so another count or width fails even when it gives the same path shape.
 - The at-offset check rejects a trusted offset that is not the opened `start`.
 - Apply any other protocol-specific range rule.
 

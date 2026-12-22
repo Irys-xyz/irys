@@ -112,7 +112,7 @@ impl NotedTreeDomain for VectorNotedDomain {
     }
 
     fn count_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v2/count");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v3/count");
         &DOMAIN
     }
 }
@@ -570,6 +570,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     cases.push(NotedTreeCase::Positive {
         name: "0_leaves".to_string(),
         leaves: Vec::new(),
+        total_width: 0,
         root: hex_of(empty.root()),
         proofs: Vec::new(),
     });
@@ -607,6 +608,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         cases.push(NotedTreeCase::Positive {
             name: format!("{leaf_count}_leaves"),
             leaves,
+            total_width: tree.total_width(),
             root: hex_of(tree.root()),
             proofs,
         });
@@ -618,6 +620,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let tree =
         NotedTree::<VectorNotedDomain>::from_entries(&input).expect("vector leaves are valid");
     let root = tree.root();
+    let total_width = tree.total_width();
     let valid = tree.proof(0).unwrap();
     push_noted_negative(
         &mut cases,
@@ -626,6 +629,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         root,
         1,
         8,
+        total_width,
         valid.clone(),
     );
     push_noted_negative(
@@ -635,7 +639,38 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         root,
         0,
         16,
+        total_width,
         valid.clone(),
+    );
+    push_noted_negative(
+        &mut cases,
+        "wrong_total_width",
+        &leaves,
+        root,
+        0,
+        8,
+        total_width + 1,
+        valid.clone(),
+    );
+    push_noted_negative(
+        &mut cases,
+        "last_leaf_end_mismatch",
+        &leaves,
+        root,
+        7,
+        8,
+        total_width + 1,
+        tree.proof(7).unwrap(),
+    );
+    push_noted_negative(
+        &mut cases,
+        "end_exceeds_total_width",
+        &leaves,
+        root,
+        7,
+        8,
+        total_width - 1,
+        tree.proof(7).unwrap(),
     );
 
     let three_leaves = noted_leaves(3);
@@ -651,6 +686,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         three_tree.root(),
         0,
         4,
+        three_tree.total_width(),
         three_tree.proof(0).unwrap(),
     );
 
@@ -659,7 +695,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let one_tree = NotedTree::<VectorNotedDomain>::from_entries(&one_input).unwrap();
     let mut bad_leaf_note = one_tree.proof(0).unwrap().into_bytes();
     set_noted_note(&mut bad_leaf_note, 0, 0);
-    let forged_leaf_root = forged_noted_root(0, 1, &bad_leaf_note);
+    let forged_leaf_root = forged_noted_root(0, 1, one_tree.total_width(), &bad_leaf_note);
     assert_ne!(forged_leaf_root.as_bytes(), one_tree.root().as_bytes());
     push_noted_negative(
         &mut cases,
@@ -668,13 +704,14 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         NotedRoot::from_untrusted_bytes(*forged_leaf_root.as_bytes()),
         0,
         1,
+        one_tree.total_width(),
         NotedProof::from_untrusted_bytes(bad_leaf_note),
     );
 
     let mut bad_right_pivot = tree.proof(6).unwrap().into_bytes();
     let previous = noted_note(&bad_right_pivot, 2);
     set_noted_note(&mut bad_right_pivot, 3, previous);
-    let forged_right_root = forged_noted_root(6, 8, &bad_right_pivot);
+    let forged_right_root = forged_noted_root(6, 8, total_width, &bad_right_pivot);
     assert_ne!(forged_right_root.as_bytes(), root.as_bytes());
     push_noted_negative(
         &mut cases,
@@ -683,13 +720,14 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         NotedRoot::from_untrusted_bytes(*forged_right_root.as_bytes()),
         6,
         8,
+        total_width,
         NotedProof::from_untrusted_bytes(bad_right_pivot),
     );
 
     let mut bad_left_pivot = valid.clone().into_bytes();
     let previous = noted_note(&bad_left_pivot, 1);
     set_noted_note(&mut bad_left_pivot, 2, previous);
-    let forged_left_root = forged_noted_root(0, 8, &bad_left_pivot);
+    let forged_left_root = forged_noted_root(0, 8, total_width, &bad_left_pivot);
     assert_ne!(forged_left_root.as_bytes(), root.as_bytes());
     push_noted_negative(
         &mut cases,
@@ -698,6 +736,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         NotedRoot::from_untrusted_bytes(*forged_left_root.as_bytes()),
         0,
         8,
+        total_width,
         NotedProof::from_untrusted_bytes(bad_left_pivot),
     );
 
@@ -710,6 +749,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         root,
         0,
         8,
+        total_width,
         NotedProof::from_untrusted_bytes(extra),
     );
     let missing = valid.as_bytes()[..valid.as_bytes().len() - 40].to_vec();
@@ -720,6 +760,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         root,
         0,
         8,
+        total_width,
         NotedProof::from_untrusted_bytes(missing),
     );
     push_noted_negative(
@@ -729,6 +770,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         root,
         8,
         8,
+        total_width,
         valid,
     );
     push_noted_negative(
@@ -738,6 +780,17 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         NotedRoot::from_untrusted_bytes([1; HASH_SIZE]),
         0,
         0,
+        0,
+        NotedProof::from_untrusted_bytes(Vec::new()),
+    );
+    push_noted_negative(
+        &mut cases,
+        "nonzero_width_at_zero_count",
+        &[],
+        NotedRoot::from_untrusted_bytes([0; HASH_SIZE]),
+        0,
+        0,
+        1,
         NotedProof::from_untrusted_bytes(Vec::new()),
     );
     let above_u32 = usize::try_from(u64::from(u32::MAX) + 1)
@@ -749,6 +802,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         NotedRoot::from_untrusted_bytes([0; HASH_SIZE]),
         0,
         above_u32,
+        above_u32 as u64,
         NotedProof::from_untrusted_bytes(Vec::new()),
     );
     cases
@@ -777,12 +831,13 @@ fn push_noted_negative(
     root: NotedRoot<VectorNotedDomain>,
     leaf_index: usize,
     leaf_count: usize,
+    total_width: u64,
     proof: NotedProof<VectorNotedDomain>,
 ) {
     let entry = leaves
         .get(leaf_index)
         .map_or(([0; HASH_SIZE], 1), |leaf| (leaf.value, leaf.size));
-    let error = verify_noted_path(&root, leaf_index, leaf_count, &proof, &entry)
+    let error = verify_noted_path(&root, leaf_index, leaf_count, total_width, &proof, &entry)
         .expect_err("a negative vector must fail");
     let NotedVerifyError::Noted(error) = error else {
         panic!("a structural negative vector must fail before entry checks")
@@ -793,6 +848,7 @@ fn push_noted_negative(
         root: hex_of(root),
         leaf_index,
         leaf_count,
+        total_width,
         proof: hex_of(proof),
         expected_error: noted_error_kind(&error),
     });
@@ -847,7 +903,12 @@ impl Iterator for ForgedPathSteps {
 ///
 /// A verifier that skips those rules accepts this root. Only the rule check
 /// rejects the vector.
-fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> NodeHash {
+fn forged_noted_root(
+    leaf_index: usize,
+    leaf_count: usize,
+    total_width: u64,
+    proof: &[u8],
+) -> NodeHash {
     assert!(leaf_count > 0 && leaf_index < leaf_count);
     let (value, end) = proof[..40].split_at(HASH_SIZE);
     let value: [u8; HASH_SIZE] = value.try_into().expect("the leaf value is one hash");
@@ -881,8 +942,12 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
     assert!(steps.next().is_none(), "the path has no step left");
     let count = u32::try_from(leaf_count).expect("a forged vector count fits u32");
     tagged_digest(
-        "irys/l1/tx-root/v2/count",
-        &[inner.as_bytes(), &count.to_be_bytes()],
+        "irys/l1/tx-root/v3/count",
+        &[
+            inner.as_bytes(),
+            &count.to_be_bytes(),
+            &total_width.to_be_bytes(),
+        ],
     )
 }
 
@@ -909,9 +974,12 @@ fn noted_error_kind(error: &NotedError) -> &'static str {
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
+        NotedError::InvalidTotalWidth { .. } => "InvalidTotalWidth",
         NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
         NotedError::InvalidProofLength { .. } => "InvalidProofLength",
         NotedError::InvalidLeafNote => "InvalidLeafNote",
+        NotedError::EndExceedsTotalWidth { .. } => "EndExceedsTotalWidth",
+        NotedError::LastLeafEndMismatch { .. } => "LastLeafEndMismatch",
         NotedError::InvalidRightPivot => "InvalidRightPivot",
         NotedError::InvalidLeftPivot => "InvalidLeftPivot",
         NotedError::RootMismatch => "RootMismatch",
@@ -3592,6 +3660,7 @@ enum NotedTreeCase {
     Positive {
         name: String,
         leaves: Vec<NotedLeafVector>,
+        total_width: u64,
         root: String,
         proofs: Vec<NotedProofVector>,
     },
@@ -3601,6 +3670,7 @@ enum NotedTreeCase {
         root: String,
         leaf_index: usize,
         leaf_count: usize,
+        total_width: u64,
         proof: String,
         expected_error: &'static str,
     },

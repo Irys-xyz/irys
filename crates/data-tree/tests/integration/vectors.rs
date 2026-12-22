@@ -51,7 +51,7 @@ impl NotedTreeDomain for VectorNotedDomain {
     }
 
     fn count_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v2/count");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v3/count");
         &DOMAIN
     }
 }
@@ -81,7 +81,7 @@ const MULTI_SEGMENT_CASES: usize = 6;
 const FIXED_NEGATIVE_CASES: usize = 27;
 
 /// Six positive shapes, including the empty tree, and eleven negative cases (spec §10).
-const NOTED_TREE_CASES: usize = 17;
+const NOTED_TREE_CASES: usize = 21;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -267,12 +267,14 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
             NotedTreeCase::Positive {
                 name,
                 leaves,
+                total_width,
                 root,
                 proofs,
             } => {
                 let leaves = decode_noted_leaves(leaves);
                 let tree = NotedTree::<VectorNotedDomain>::from_entries(&leaves).unwrap();
                 assert_eq!(tree.leaf_count(), leaves.len(), "{name}");
+                assert_eq!(tree.total_width(), *total_width, "{name}");
                 assert_eq!(hex_of(tree.root()), *root, "{name}");
                 for vector in proofs {
                     assert_eq!(
@@ -295,6 +297,7 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                             )),
                             vector.leaf_index,
                             leaves.len(),
+                            *total_width,
                             &NotedProof::from_untrusted_bytes(proof),
                             &leaves[vector.leaf_index],
                         ),
@@ -310,6 +313,7 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 root,
                 leaf_index,
                 leaf_count,
+                total_width,
                 proof,
                 expected_error,
             } => {
@@ -339,6 +343,7 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                     &NotedRoot::<VectorNotedDomain>::from_untrusted_bytes(decode_hash(root)),
                     *leaf_index,
                     *leaf_count,
+                    *total_width,
                     &NotedProof::from_untrusted_bytes(decode_hex(proof, name)),
                     &entry,
                 );
@@ -368,9 +373,12 @@ fn noted_error_kind(error: &NotedError) -> &'static str {
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
+        NotedError::InvalidTotalWidth { .. } => "InvalidTotalWidth",
         NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
         NotedError::InvalidProofLength { .. } => "InvalidProofLength",
         NotedError::InvalidLeafNote => "InvalidLeafNote",
+        NotedError::EndExceedsTotalWidth { .. } => "EndExceedsTotalWidth",
+        NotedError::LastLeafEndMismatch { .. } => "LastLeafEndMismatch",
         NotedError::InvalidRightPivot => "InvalidRightPivot",
         NotedError::InvalidLeftPivot => "InvalidLeftPivot",
         NotedError::RootMismatch => "RootMismatch",

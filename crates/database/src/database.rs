@@ -2772,9 +2772,6 @@ mod tests {
         capacity.poa.ledger_id = None;
         capacity.block_hash = H256::repeat_byte(1);
         capacity.height = 3;
-        for dl in &mut capacity.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         db.update_eyre(|tx| insert_block_header(tx, &capacity))?;
         assert!(
             db.view_eyre(|tx| Ok(tx.get::<IrysPoAChunks>(capacity.block_hash)?))?
@@ -2803,9 +2800,6 @@ mod tests {
         data.poa.chunk = Some(Base64(vec![7; 4]));
         data.block_hash = H256::repeat_byte(2);
         data.height = 4;
-        for dl in &mut data.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         db.update_eyre(|tx| insert_block_header(tx, &data))?;
         let with_chunk = db
             .view_eyre(|tx| block_header_by_hash(tx, &data.block_hash, true))?
@@ -3598,7 +3592,6 @@ mod tests {
                 expires: None,
                 proofs: None,
                 required_proof_count: None,
-                block_chunks: None,
             }];
             insert_block_header(tx, &header).map_err(|e| DatabaseError::Other(e.to_string()))?;
             tx.put::<MigratedBlockHashes>(height, block_hash)?;

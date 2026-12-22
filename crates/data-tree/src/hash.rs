@@ -43,7 +43,7 @@ pub enum TreeDomainTag {
     TxRootLeaf,
     /// A `tx_root` noted node: `left ‖ right ‖ be64(pivot)` (spec §13).
     TxRootNode,
-    /// A `tx_root` count root: `inner_root ‖ be32(leaf_count)` (spec §13).
+    /// A `tx_root` count root: `inner_root ‖ be32(leaf_count) ‖ be64(total_width)` (spec §13).
     TxRootCount,
 }
 
@@ -64,7 +64,7 @@ impl TreeDomainTag {
             Self::TxEntry => "irys/l1/tx-root/v2/tx-entry",
             Self::TxRootLeaf => "irys/l1/tx-root/v2/leaf",
             Self::TxRootNode => "irys/l1/tx-root/v2/node",
-            Self::TxRootCount => "irys/l1/tx-root/v2/count",
+            Self::TxRootCount => "irys/l1/tx-root/v3/count",
         }
     }
 
@@ -176,7 +176,7 @@ pub trait NotedTreeDomain {
     /// Domain for `left ‖ right ‖ be64(pivot)` nodes.
     fn node_hash_domain() -> &'static TaggedHashDomain;
 
-    /// Domain for `inner_root ‖ be32(leaf_count)` count roots.
+    /// Domain for `inner_root ‖ be32(leaf_count) ‖ be64(total_width)` count roots.
     fn count_hash_domain() -> &'static TaggedHashDomain;
 }
 
@@ -345,22 +345,37 @@ pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedEr
 
 /// Noted-tree root (spec §13).
 ///
-/// `leaf_count == 0` returns 32 zero bytes and ignores `inner_root`. The count
-/// wrapper is not applied. An empty tree keeps this zero root.
-/// Any other count uses the noted count-root tagged hash over
-/// `inner_root ‖ be32(leaf_count)`.
+/// `leaf_count == 0` requires `total_width == 0`, returns 32 zero bytes, and
+/// ignores `inner_root`. The count wrapper is not applied. An empty tree keeps
+/// this zero root.
+/// Any other count requires `total_width >= leaf_count` and uses the noted
+/// count-root tagged hash over `inner_root ‖ be32(leaf_count) ‖ be64(total_width)`.
 /// A count above `u32::MAX` returns [`NotedError::LeafCountOutOfRange`].
 pub(crate) fn noted_count_root<D: NotedTreeDomain>(
     inner_root: &NodeHash,
     leaf_count: usize,
+    total_width: u64,
 ) -> Result<NodeHash, NotedError> {
     if leaf_count == 0 {
+        if total_width != 0 {
+            return Err(NotedError::InvalidTotalWidth {
+                total_width,
+                leaf_count: 0,
+            });
+        }
         return Ok(NodeHash::from([0; HASH_SIZE]));
     }
     let leaf_count = checked_noted_leaf_count(leaf_count)?;
+    if total_width < u64::from(leaf_count) {
+        return Err(NotedError::InvalidTotalWidth {
+            total_width,
+            leaf_count: leaf_count as usize,
+        });
+    }
     Ok(NodeHash::from(D::count_hash_domain().digest(&[
         inner_root.as_bytes(),
         &leaf_count.to_be_bytes(),
+        &total_width.to_be_bytes(),
     ])))
 }
 
@@ -565,6 +580,7 @@ mod tagged_hash_tests {
         let left = [8_u8; HASH_SIZE];
         let right = [9_u8; HASH_SIZE];
         let count = 13_u32.to_be_bytes();
+        let total_width = 42_u64.to_be_bytes();
         for (tag, parts, message) in [
             (
                 TreeDomainTag::TxRootLeaf,
@@ -578,8 +594,8 @@ mod tagged_hash_tests {
             ),
             (
                 TreeDomainTag::TxRootCount,
-                vec![left.as_slice(), count.as_slice()],
-                [left.as_slice(), count.as_slice()].concat(),
+                vec![left.as_slice(), count.as_slice(), total_width.as_slice()],
+                [left.as_slice(), count.as_slice(), total_width.as_slice()].concat(),
             ),
         ] {
             assert_eq!(tag.domain().digest(&parts), plain(tag.name(), &message));
@@ -652,7 +668,7 @@ mod tagged_hash_tests {
             ),
             (
                 TreeDomainTag::TxRootCount.name(),
-                "97cff2d956313d1c8171542ab6e3959159c1e0d1986192930aac8215929f0e90",
+                "8a0249f3262c12c7f147d37507b734270a0d2abdeb03af7bb216090d82680c57",
             ),
         ];
         for (name, expected) in expected {

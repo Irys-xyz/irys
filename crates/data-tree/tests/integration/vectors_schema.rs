@@ -86,6 +86,7 @@ pub(crate) enum NotedTreeCase {
     Positive {
         name: String,
         leaves: Vec<NotedLeafVector>,
+        total_width: u64,
         root: String,
         proofs: Vec<NotedProofVector>,
     },
@@ -95,6 +96,7 @@ pub(crate) enum NotedTreeCase {
         root: String,
         leaf_index: usize,
         leaf_count: usize,
+        total_width: u64,
         proof: String,
         expected_error: String,
     },

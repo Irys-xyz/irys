@@ -562,7 +562,7 @@ async fn migration_during_one_fetch(nodes: &Nodes<'_>, off: &Offset) -> eyre::Re
         .position(|p| p.contains("block-index"))
         .unwrap_or_else(|| panic!("no index req: {paths:?}"));
     assert!(
-        paths[idx].contains(&format!("height={}&limit=2", off.height - 1)),
+        paths[idx].contains(&format!("height={}&limit=1", off.height)),
         "bad index page: {}",
         paths[idx]
     );
@@ -629,7 +629,10 @@ async fn reject_bad_receipts(
         ),
         (
             ReceiptRewrite::IncrementBlockTotal,
-            path_err(NotedError::RootMismatch),
+            path_err(NotedError::EndExceedsTotalWidth {
+                end: raw.block_chunks + 1,
+                total_width: raw.block_chunks,
+            }),
         ),
         (
             ReceiptRewrite::TruncatePath,
@@ -722,6 +725,7 @@ async fn proxy_sends_the_armed_final_status() -> eyre::Result<()> {
         tx_id: H256::repeat_byte(0x01),
         leaf_index: 0,
         leaf_count: 1,
+        block_chunks: 1,
         data_root: irys_types::DataRoot(H256::repeat_byte(0x07)),
         data_size: 1,
         prefix_size: 0,

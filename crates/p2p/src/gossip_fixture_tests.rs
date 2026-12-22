@@ -158,7 +158,6 @@ fn fixture_block_header_none() -> wire::IrysBlockHeader {
             expires: None,
             proofs: None,
             required_proof_count: None,
-            block_chunks: None,
         }],
         evm_block_hash: reth::revm::primitives::B256::from([0xF3; 32]),
         vdf_limiter_info: VDFLimiterInfo {

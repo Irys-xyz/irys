@@ -99,7 +99,6 @@ data_ledger_i = tagged("irys/l1/header/v2/data-ledger",
   be32(ledger_id)
   || tx_root[32]
   || be64(total_chunks)
-  || opt(be64(block_chunks))
   || ledger_detail_i)
 data_ledgers = tagged("irys/l1/header/v2/data-ledgers",
   data_ledger_0 || data_ledger_1 || ...)
@@ -183,9 +182,6 @@ Validation rejects a version 2 header that has one of these values:
   A data PoA carries both paths, the ledger id, and the packed chunk.
 - PoA paths without `poa.ledger_id`.
 - A system ledger entry with no transaction IDs. The header omits the entry.
-- A data ledger with `block_chunks` unset. Every version 2 data ledger must set
-  `block_chunks` to the sum of chunk widths contributed by its transactions
-  (`Some(0)` when empty). Version 1 headers must leave `block_chunks` unset.
 - A value in `vdf_difficulty` or `next_vdf_difficulty`. No rule reads these
   fields. They keep their place in the hash, so a later fork can permit values
   with no format change.
@@ -224,7 +220,7 @@ uses the signature only to check the signer.
 the block hash:
 
 - `ledger_position`: The position in the data ledger list, not the ledger ID.
-- `total_chunks`, `block_chunks`, `tx_root` and `ledger_detail_hash` of that ledger.
+- `total_chunks`, `tx_root` and `ledger_detail_hash` of that ledger.
 - `other_data_ledger_hashes`: The hashes of the other data ledgers, in list order.
 - `chain`, `detail` and `system_ledgers`.
 

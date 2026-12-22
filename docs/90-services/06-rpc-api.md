@@ -208,16 +208,18 @@ The response fields are:
 - `blockHash`, `txId`, and `dataRoot`: Base58 strings.
 - `ledgerId`, `leafIndex`, `leafCount`, and `metadataFormat`: JSON numbers.
   The leaf fields are in the `u32` range.
-- `dataSize` and `prefixSize`: Decimal JSON strings.
+- `blockChunks`, `dataSize`, and `prefixSize`: Decimal JSON strings.
+  `blockChunks` is the total number of chunks contributed by this block's
+  ledger entry, bound inside `tx_root`.
 - `txPath`: A Base64url, unpadded (no `=`), string.
 - `headerProof`: Present when the inclusion block is a version 2 header;
   omitted (not `null`) for version 1 blocks. Contains `ledgerPosition` (JSON
-  number), `totalChunks` and `blockChunks` (decimal JSON strings), `txRoot`,
-  `ledgerDetailHash`, `otherDataLedgerHashes` (array of Base58 strings),
-  `chain`, `detail`, and `systemLedgers` (all Base58 strings). Allows a client
-  with only a trusted block hash and static chain geometry to verify the
-  receipt with `verify_tx_receipt_with_header_proof` without fetching the full
-  block header or parent ledger total.
+  number), `totalChunks` (decimal JSON string), `txRoot`, `ledgerDetailHash`,
+  `otherDataLedgerHashes` (array of Base58 strings), `chain`, `detail`, and
+  `systemLedgers` (all Base58 strings). Allows a client with only a trusted
+  block hash and static chain geometry to verify the receipt with
+  `verify_tx_receipt_with_header_proof` without fetching the full block header
+  or parent ledger total.
 - `status`: `final` or `pending`. This is the serving node's view of whether
   the inclusion height was at or below its stored finalized height when it
   started the request. A block that becomes final during the request stays
@@ -233,6 +235,7 @@ Example (version 1 receipt body; `headerProof` is omitted for version 1 blocks):
   "txId": "base58-transaction-id",
   "leafIndex": 0,
   "leafCount": 3,
+  "blockChunks": "7",
   "dataRoot": "base58-data-tree-root",
   "dataSize": "524289",
   "prefixSize": "32",

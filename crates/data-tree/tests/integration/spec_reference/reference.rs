@@ -39,7 +39,7 @@ pub(crate) struct NotedDomain {
 pub(crate) const TEST_NOTED_DOMAIN: NotedDomain = NotedDomain {
     leaf: "irys/l1/tx-root/v2/leaf",
     node: "irys/l1/tx-root/v2/node",
-    count: "irys/l1/tx-root/v2/count",
+    count: "irys/l1/tx-root/v3/count",
 };
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
@@ -206,25 +206,39 @@ pub(crate) fn noted_node(domain: &NotedDomain, left: &Hash, right: &Hash, pivot:
     tagged_hash(domain.node, &message)
 }
 
-/// Noted-tree root (spec §13). A count of 0 is 32 zero bytes, with no wrapper.
-fn noted_count_root(domain: &NotedDomain, inner_root: &Hash, leaf_count: usize) -> Hash {
+/// Noted-tree root (spec §13). A count of 0 with width 0 is 32 zero bytes, with no wrapper.
+fn noted_count_root(
+    domain: &NotedDomain,
+    inner_root: &Hash,
+    leaf_count: usize,
+    total_width: u64,
+) -> Hash {
     if leaf_count == 0 {
+        assert_eq!(total_width, 0, "empty noted tree must have width 0");
         return [0; HASH_SIZE];
     }
     let leaf_count = u32::try_from(leaf_count).expect("vector leaf count fits u32");
-    let mut message = Vec::with_capacity(36);
+    assert!(total_width >= u64::from(leaf_count));
+    let mut message = Vec::with_capacity(44);
     message.extend_from_slice(inner_root);
     message.extend_from_slice(&leaf_count.to_be_bytes());
+    message.extend_from_slice(&total_width.to_be_bytes());
     tagged_hash(domain.count, &message)
 }
 
 /// Build the noted-tree root from `(value, size)` leaves (spec §13).
 pub(crate) fn noted_root(domain: &NotedDomain, leaves: &[(Hash, u64)]) -> Hash {
     if leaves.is_empty() {
-        return noted_count_root(domain, &[0; HASH_SIZE], 0);
+        return noted_count_root(domain, &[0; HASH_SIZE], 0, 0);
     }
     let noted = noted_leaves(leaves);
-    noted_count_root(domain, &noted_subtree(domain, &noted), noted.len())
+    let total_width = noted.last().expect("non-empty noted leaves").end;
+    noted_count_root(
+        domain,
+        &noted_subtree(domain, &noted),
+        noted.len(),
+        total_width,
+    )
 }
 
 /// Build one leaf-to-root noted proof (spec §13).
@@ -248,6 +262,7 @@ pub(crate) fn forged_noted_root(
     domain: &NotedDomain,
     leaf_index: usize,
     leaf_count: usize,
+    total_width: u64,
     proof: &[u8],
 ) -> Hash {
     assert!(leaf_count > 0);
@@ -268,7 +283,7 @@ pub(crate) fn forged_noted_root(
             NotedDirection::CurrentLeft => noted_node(domain, &running, &sibling, pivot),
         };
     }
-    noted_count_root(domain, &running, leaf_count)
+    noted_count_root(domain, &running, leaf_count, total_width)
 }
 
 /// Check a noted proof with the rules in spec §13.
@@ -277,16 +292,23 @@ pub(crate) fn validate_noted(
     root: &Hash,
     leaf_index: usize,
     leaf_count: usize,
+    total_width: u64,
     proof: &[u8],
 ) -> Result<(Hash, u64, u64), &'static str> {
-    if u32::try_from(leaf_count).is_err() {
-        return Err("LeafCountOutOfRange");
-    }
     if leaf_count == 0 {
-        if *root != noted_count_root(domain, &[0; HASH_SIZE], 0) {
+        if total_width != 0 {
+            return Err("InvalidTotalWidth");
+        }
+        if *root != noted_count_root(domain, &[0; HASH_SIZE], 0, 0) {
             return Err("RootMismatch");
         }
         return Err("LeafIndexOutOfRange");
+    }
+    let Ok(checked_leaf_count) = u32::try_from(leaf_count) else {
+        return Err("LeafCountOutOfRange");
+    };
+    if total_width < u64::from(checked_leaf_count) {
+        return Err("InvalidTotalWidth");
     }
     if leaf_index >= leaf_count {
         return Err("LeafIndexOutOfRange");
@@ -301,6 +323,12 @@ pub(crate) fn validate_noted(
     let end = u64::from_be_bytes(proof[HASH_SIZE..40].try_into().expect("leaf end is u64"));
     if end == 0 {
         return Err("InvalidLeafNote");
+    }
+    if end > total_width {
+        return Err("EndExceedsTotalWidth");
+    }
+    if leaf_index + 1 == leaf_count && end != total_width {
+        return Err("LastLeafEndMismatch");
     }
     let mut running = noted_leaf(domain, &value, end);
     let mut start = None;
@@ -319,7 +347,9 @@ pub(crate) fn validate_noted(
                 running = noted_node(domain, &sibling, &running, pivot);
             }
             NotedDirection::CurrentLeft => {
-                if last_left.map_or(pivot != end, |previous| pivot <= previous) || pivot == u64::MAX
+                if last_left.map_or(pivot != end, |previous| pivot <= previous)
+                    || pivot >= total_width
+                    || pivot == u64::MAX
                 {
                     return Err("InvalidLeftPivot");
                 }
@@ -332,7 +362,7 @@ pub(crate) fn validate_noted(
     if start >= end {
         return Err("InvalidLeafNote");
     }
-    if noted_count_root(domain, &running, leaf_count) != *root {
+    if noted_count_root(domain, &running, leaf_count, total_width) != *root {
         return Err("RootMismatch");
     }
     Ok((value, start, end))

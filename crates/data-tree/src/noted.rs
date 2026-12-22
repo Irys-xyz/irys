@@ -16,8 +16,8 @@ use crate::types::{HASH_SIZE, NodeHash};
 /// One proof step: a 32-byte value or sibling and one big-endian `u64` note.
 const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
 
-/// A built noted tree. Its root binds the inner root and the leaf count.
-/// An empty tree has no inner node. Its root is 32 zero bytes.
+/// A built noted tree. Its root binds the inner root, leaf count, and total width.
+/// An empty tree has no inner node. Its root is 32 zero bytes and its total width is 0.
 #[derive(Debug)]
 pub struct NotedTree<D: NotedTreeDomain> {
     inner: Option<TreeNode>,
@@ -212,6 +212,7 @@ impl<D: NotedTreeDomain> NotedTree<D> {
                 count_root: NotedRoot::from_hash(noted_count_root::<D>(
                     &NodeHash::from([0; HASH_SIZE]),
                     0,
+                    0,
                 )?),
                 domain: PhantomData,
             });
@@ -239,8 +240,11 @@ impl<D: NotedTreeDomain> NotedTree<D> {
             nodes = build_layer::<D>(nodes);
         }
         let inner = nodes.pop().expect("the input has at least one leaf");
-        let count_root =
-            NotedRoot::from_hash(noted_count_root::<D>(&inner.hash, inner.leaf_count)?);
+        let count_root = NotedRoot::from_hash(noted_count_root::<D>(
+            &inner.hash,
+            inner.leaf_count,
+            inner.end,
+        )?);
         Ok(Self {
             inner: Some(inner),
             count_root,
@@ -259,6 +263,11 @@ impl<D: NotedTreeDomain> NotedTree<D> {
             .as_ref()
             .map(|inner| inner.leaf_count)
             .unwrap_or(0)
+    }
+
+    /// Return the total width of all leaves in the tree (0 for an empty tree).
+    pub fn total_width(&self) -> u64 {
+        self.inner.as_ref().map(|inner| inner.end).unwrap_or(0)
     }
 
     /// Return the leaf-to-root proof for `leaf_index` (spec §13).
@@ -297,10 +306,17 @@ pub fn verify_noted_path<D: NotedTreeDomain>(
     root: &NotedRoot<D>,
     leaf_index: usize,
     leaf_count: usize,
+    total_width: u64,
     proof: &NotedProof<D>,
     entry: &D::Entry,
 ) -> Result<std::ops::Range<u64>, NotedVerifyError> {
-    let opened = validate_noted_path::<D>(&root.hash, leaf_index, leaf_count, proof.as_bytes())?;
+    let opened = validate_noted_path::<D>(
+        &root.hash,
+        leaf_index,
+        leaf_count,
+        total_width,
+        proof.as_bytes(),
+    )?;
     let expected = D::leaf_value(entry);
     if opened.value != expected {
         return Err(NotedVerifyError::EntryMismatch {
@@ -329,10 +345,11 @@ pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
     root: &NodeHash,
     leaf_index: usize,
     leaf_count: usize,
+    total_width: u64,
     proof: &[u8],
 ) -> Result<NotedPath, NotedError> {
     if leaf_count == 0 {
-        let empty_root = noted_count_root::<D>(&NodeHash::from([0; HASH_SIZE]), 0)?;
+        let empty_root = noted_count_root::<D>(&NodeHash::from([0; HASH_SIZE]), 0, total_width)?;
         if *root != empty_root {
             return Err(NotedError::RootMismatch);
         }
@@ -341,7 +358,13 @@ pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
             leaf_count,
         });
     }
-    checked_noted_leaf_count(leaf_count)?;
+    let checked_leaf_count = checked_noted_leaf_count(leaf_count)?;
+    if total_width < u64::from(checked_leaf_count) {
+        return Err(NotedError::InvalidTotalWidth {
+            total_width,
+            leaf_count,
+        });
+    }
     let mut steps = path_steps(leaf_index, leaf_count).ok_or(NotedError::LeafIndexOutOfRange {
         leaf_index,
         leaf_count,
@@ -362,6 +385,12 @@ pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
     let (value, end) = decode_step(leaf);
     if end == 0 {
         return Err(NotedError::InvalidLeafNote);
+    }
+    if end > total_width {
+        return Err(NotedError::EndExceedsTotalWidth { end, total_width });
+    }
+    if leaf_index + 1 == leaf_count && end != total_width {
+        return Err(NotedError::LastLeafEndMismatch { end, total_width });
     }
     let mut running_hash = noted_leaf::<D>(&value, end);
     let mut start = None;
@@ -385,7 +414,7 @@ pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
                     None => pivot == end,
                     Some(previous) => pivot > previous,
                 };
-                if !valid || pivot == u64::MAX {
+                if !valid || pivot >= total_width || pivot == u64::MAX {
                     return Err(NotedError::InvalidLeftPivot);
                 }
                 previous_left_pivot = Some(pivot);
@@ -398,7 +427,7 @@ pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
     if start >= end {
         return Err(NotedError::InvalidLeafNote);
     }
-    if noted_count_root::<D>(&running_hash, leaf_count)? != *root {
+    if noted_count_root::<D>(&running_hash, leaf_count, total_width)? != *root {
         return Err(NotedError::RootMismatch);
     }
     Ok(NotedPath { value, start, end })

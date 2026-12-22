@@ -139,12 +139,14 @@ proptest! {
     fn noted_verifier_never_panics(
         root in any::<[u8; 32]>(),
         (leaf_index, leaf_count) in strategies::noted_leaf_index_and_count(),
+        total_width in any::<u64>(),
         proof in prop::collection::vec(any::<u8>(), 0..2048),
     ) {
         let _ = validate_noted_path::<TestNotedDomain>(
             &NodeHash::from(root),
             leaf_index,
             leaf_count,
+            total_width,
             &proof,
         );
     }

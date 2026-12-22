@@ -188,18 +188,15 @@ fn reader(
     // geometry the caller trusts, not from the answer.
     let mut entry = answer.entry;
     entry.chunk_size = trusted.geometry.chunk_size();
-    let opened = verify_noted_path::<TxRootDomain>(
+    let _opened = verify_noted_path::<TxRootDomain>(
         trusted.tx_root,
         answer.index,
         answer.tx_count,
+        trusted.block_total,
         &NotedProof::from_receipt(answer.tx_path.clone()),
         &entry,
     )
     .map_err(Reject::TxPath)?;
-    assert!(
-        opened.end <= trusted.block_total
-            && (answer.index + 1 != answer.tx_count || opened.end == trusted.block_total)
-    );
     let commitment = commitment(trusted.geometry, &entry);
     verify_segment_range(
         trusted.geometry,

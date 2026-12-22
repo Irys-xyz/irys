@@ -138,6 +138,7 @@ enum NotedTreeCase {
     Positive {
         name: String,
         leaves: Vec<NotedLeafVector>,
+        total_width: u64,
         root: String,
         proofs: Vec<NotedProofVector>,
     },
@@ -147,6 +148,7 @@ enum NotedTreeCase {
         root: String,
         leaf_index: usize,
         leaf_count: usize,
+        total_width: u64,
         proof: String,
         expected_error: String,
     },
@@ -549,17 +551,27 @@ fn reference_matches_noted_tree_vectors() {
             NotedTreeCase::Positive {
                 name,
                 leaves,
+                total_width,
                 root,
                 proofs,
             } => {
                 let ls: Vec<_> = leaves.iter().map(|l| (hash_of(&l.value), l.size)).collect();
+                let exp_width: u64 = ls.iter().map(|(_, s)| *s).sum();
+                assert_eq!(exp_width, total_width, "{name}");
                 let exp = reference::noted_root(dom, &ls);
                 assert_hex(&exp, &root, &name);
                 for v in proofs {
                     let proof = reference::noted_proof(dom, &ls, v.leaf_index);
                     assert_hex(&proof, &v.proof, &name);
                     assert_eq!(
-                        reference::validate_noted(dom, &exp, v.leaf_index, ls.len(), &proof),
+                        reference::validate_noted(
+                            dom,
+                            &exp,
+                            v.leaf_index,
+                            ls.len(),
+                            total_width,
+                            &proof
+                        ),
                         Ok((hash_of(&v.value), v.start, v.end)),
                         "{name}"
                     );
@@ -571,6 +583,7 @@ fn reference_matches_noted_tree_vectors() {
                 root,
                 leaf_index,
                 leaf_count,
+                total_width,
                 proof,
                 expected_error,
             } => {
@@ -582,7 +595,13 @@ fn reference_matches_noted_tree_vectors() {
                     "rule_a_leaf_note" | "rule_b_right_pivot" | "rule_c_left_pivot"
                 ) {
                     assert_hex(
-                        &reference::forged_noted_root(dom, leaf_index, leaf_count, &proof),
+                        &reference::forged_noted_root(
+                            dom,
+                            leaf_index,
+                            leaf_count,
+                            total_width,
+                            &proof,
+                        ),
                         &root,
                         &name,
                     );
@@ -593,7 +612,14 @@ fn reference_matches_noted_tree_vectors() {
                     assert_hex(&honest, &root, &name);
                 }
                 assert_eq!(
-                    reference::validate_noted(dom, &hash_of(&root), leaf_index, leaf_count, &proof),
+                    reference::validate_noted(
+                        dom,
+                        &hash_of(&root),
+                        leaf_index,
+                        leaf_count,
+                        total_width,
+                        &proof
+                    ),
                     Err(expected_error.as_str()),
                     "{name}"
                 );
@@ -1597,7 +1623,14 @@ mod differential {
             );
             let end = start + width;
             assert_eq!(
-                reference::validate_noted(dom, &ref_root, i, ref_leaves.len(), proof.as_bytes()),
+                reference::validate_noted(
+                    dom,
+                    &ref_root,
+                    i,
+                    ref_leaves.len(),
+                    tree.total_width(),
+                    proof.as_bytes()
+                ),
                 Ok((*val, start, end))
             );
             start = end;
