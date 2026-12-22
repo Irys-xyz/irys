@@ -3,7 +3,7 @@
 Each data-ledger entry has a `tx_root`. It commits to the ordered transactions
 in that block ledger. An empty ledger has a root of 32 zero bytes.
 
-The tree is the noted Merkle sum tree from the data-tree spec
+The tree is the `TxRootTree` Merkle sum tree from the data-tree spec
 (`crates/data-tree/docs/spec.md` §13; see §15 for the rationale behind the
 Merkle sum tree, zero empty root, and `TxInclusionProof` split). Each leaf
 commits to `(entry_hash, leaf_width)` and each internal node commits to
@@ -121,7 +121,7 @@ hashes. It computes `entry_hash` and `leaf_width = ceil(data_size / chunk_size)`
 from the trusted geometry, enforces `leaf_width > 0` and `sibling_width > 0` at
 every step, sums `start += sibling_width` when the sibling is on the left and
 `total_width += sibling_width` at every step using checked `u64` addition,
-recomputes `noted_count_root(inner_root, N) == tx_root`, and returns
+recomputes `tx_root_count_root(inner_root, N) == tx_root`, and returns
 `([start, start + leaf_width), total_width)`. The at-offset form also requires
 `start` to equal the trusted block-relative offset.
 
@@ -130,7 +130,7 @@ chunk size.
 
 ## Range guarantee
 
-A noted path proves one leaf and its half-open range. The Merkle sum tree
+A `tx_root` path proves one leaf and its half-open range. The Merkle sum tree
 subtree-width rules show that the opened ranges under one root do not overlap
 and leave no gap between a leaf and its siblings. `[start, end)` is
 block-relative. Under a validated root, a transaction owns absolute ledger
@@ -165,7 +165,7 @@ header. The record does not store `data_commitment`,
 
 The stored value is `wire_path`. A reader rebuilds the transaction entry from
 the stored binding, recomputes this key, and requires a path length of
-40 bytes times 0 to 32 noted steps. This local check binds the path record to
+40 bytes times 0 to 32 `tx_root` steps. This local check binds the path record to
 the transaction entry. It does not walk the path to a root. The path does not
 contain trusted directions. PoA validation gets the directions and the root
 from the block data and checks the full path.
@@ -178,7 +178,7 @@ meaning does not change.
 
 ## Shared vectors
 
-`crates/data-tree/vectors/noted_tree.json` contains the noted-tree cases for
+`crates/data-tree/vectors/noted_tree.json` contains the `TxRootTree` cases for
 the node `tx_root` leaf, node, and count domains. The generator uses the crate
 implementation. The spec-only integration reference rebuilds each value from
 the data-tree spec and does not import the implementation.

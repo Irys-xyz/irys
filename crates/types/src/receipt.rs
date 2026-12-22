@@ -15,7 +15,7 @@ use crate::{
 };
 use alloy_primitives::ChainId;
 use irys_data_tree::{
-    Geometry, NotedProof, NotedRoot, NotedVerifyError, TxRootDomain, TxRootEntry, VerifyError,
+    Geometry, TxRoot, TxRootDomain, TxRootEntry, TxRootPath, TxRootVerifyError, VerifyError,
 };
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -315,7 +315,7 @@ pub enum TxReceiptError {
     #[error("absolute ledger chunk offset overflows u64")]
     LedgerChunkOffsetOverflow,
     #[error("transaction path verification failed: {0}")]
-    TransactionPath(NotedVerifyError),
+    TransactionPath(TxRootVerifyError),
     #[error("block header proof has {count} data ledgers, above the limit of {limit}")]
     DataLedgerCountExceeded { count: usize, limit: usize },
     #[error("ledger position {position} is outside {ledger_count} data ledgers")]
@@ -398,7 +398,7 @@ pub fn verify_tx_receipt(
 
     verify_tx_receipt_with_trusted_values(
         proof,
-        &NotedRoot::<TxRootDomain>::from_header(ledger.tx_root.0),
+        &TxRoot::<TxRootDomain>::from_header(ledger.tx_root.0),
         leaf_index,
         leaf_count,
         ledger.total_chunks,
@@ -440,7 +440,7 @@ pub fn verify_tx_receipt_against_anchor(
 
     verify_tx_receipt_with_trusted_values(
         proof,
-        &NotedRoot::<TxRootDomain>::from_anchor(anchor.tx_root.0),
+        &TxRoot::<TxRootDomain>::from_anchor(anchor.tx_root.0),
         proof.leaf_index,
         proof.leaf_count,
         anchor.total_chunks,
@@ -522,7 +522,7 @@ pub fn verify_tx_receipt_with_header_proof(
     }
     verify_tx_receipt_with_trusted_values(
         proof,
-        &NotedRoot::<TxRootDomain>::from_header(header_proof.tx_root.0),
+        &TxRoot::<TxRootDomain>::from_header(header_proof.tx_root.0),
         proof.leaf_index,
         proof.leaf_count,
         header_proof.total_chunks,
@@ -628,7 +628,7 @@ pub fn build_chunk_range_proof<P: AsRef<[u8]>>(
 }
 fn verify_tx_receipt_with_trusted_values(
     proof: &TxInclusionProof,
-    tx_root: &NotedRoot<TxRootDomain>,
+    tx_root: &TxRoot<TxRootDomain>,
     leaf_index: u32,
     leaf_count: u32,
     trusted_total_chunks: u64,
@@ -656,7 +656,7 @@ fn verify_tx_receipt_with_trusted_values(
         tx_root,
         leaf_index,
         leaf_count,
-        &NotedProof::<TxRootDomain>::from_receipt(proof.tx_path.0.clone()),
+        &TxRootPath::<TxRootDomain>::from_receipt(proof.tx_path.0.clone()),
         &tx_entry,
     )
     .map_err(TxReceiptError::TransactionPath)?;
@@ -703,7 +703,7 @@ mod tests {
         irys::IrysSigner,
     };
     use irys_data_tree::{
-        Geometry, NotedError as NE, NotedTree, NotedVerifyError as NVE, TxRootDomain,
+        Geometry, TxRootDomain, TxRootError as TRE, TxRootTree, TxRootVerifyError as TRVE,
     };
     use rstest::rstest;
 
@@ -898,7 +898,7 @@ mod tests {
     fn assert_root_mismatch(res: Result<VerifiedTxReceipt, E>) {
         assert_eq!(
             res,
-            Err(E::TransactionPath(NVE::Noted(NE::RootMismatch))),
+            Err(E::TransactionPath(TRVE::TxRoot(TRE::RootMismatch))),
             "{res:?}"
         );
     }
@@ -991,7 +991,7 @@ mod tests {
             .iter()
             .map(|t| DataTransactionLedger::tx_root_entry(f.receipt.proof.ledger_id, t, half))
             .collect();
-        let tree = NotedTree::<TxRootDomain>::from_entries(&entries).unwrap();
+        let tree = TxRootTree::<TxRootDomain>::from_entries(&entries).unwrap();
         let (hdr, mut r) = f.resigned(f.receipt.clone(), |h| {
             h.data_ledgers[0].tx_root = H256(*tree.root().as_bytes())
         });
@@ -1047,7 +1047,7 @@ mod tests {
             ),
             (
                 |a| a.tx_root = H256::repeat_byte(9),
-                E::TransactionPath(NVE::Noted(NE::RootMismatch)),
+                E::TransactionPath(TRVE::TxRoot(TRE::RootMismatch)),
             ),
         ];
         for (edit, exp) in cases {
@@ -1090,7 +1090,7 @@ mod tests {
         let r_cnt = with_r(&f3.receipt, |r| r.proof.leaf_count += 1);
         assert_eq!(
             v_anchor(&r_cnt, &f3.anchor()),
-            Err(E::TransactionPath(NVE::Noted(NE::RootMismatch)))
+            Err(E::TransactionPath(TRVE::TxRoot(TRE::RootMismatch)))
         );
 
         let f = Fixture::two();
@@ -1423,7 +1423,7 @@ mod tests {
     fn zero_data_size_fails_before_root_hashing() {
         let f = Fixture::two();
         let changed = with_r(&f.receipt, |r| r.proof.data_size = 0);
-        let exp = Err(E::TransactionPath(NVE::Noted(NE::DataSizeZero)));
+        let exp = Err(E::TransactionPath(TRVE::TxRoot(TRE::DataSizeZero)));
         assert_eq!(v_hdr(&changed, &f.header), exp);
         assert_eq!(v_anchor(&changed, &f.anchor()), exp);
     }
@@ -1460,8 +1460,8 @@ mod tests {
             let r = with_r(&f.receipt, |r| r.proof.tx_path = Base64(path));
             assert!(matches!(
                 v_hdr(&r, &f.header),
-                Err(E::TransactionPath(NVE::Noted(
-                    NE::InvalidProofLength { .. }
+                Err(E::TransactionPath(TRVE::TxRoot(
+                    TRE::InvalidProofLength { .. }
                 )))
             ));
         }

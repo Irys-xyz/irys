@@ -2,7 +2,7 @@
 //!
 //! Mining calls [`derive_tx_path_at_offset_with`] when a submodule index has no
 //! stored tx path. The bench binary times the same function. The bytes are the
-//! noted tree from [`DataTransactionLedger::merklize_tx_root`], with only the
+//! `TxRootTree` from [`DataTransactionLedger::merklize_tx_root`], with only the
 //! requested leaf encoded.
 
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use irys_types::{
     DataCommitment, DataLedger, DataRoot, DataTransactionHeader, DataTransactionLedger, H256,
     TxChunkOffset, TxRootProof, checked_tx_chunk_count,
     data_tree::{
-        Geometry, NotedProof, NotedRoot, NotedTree, TxRootDomain, TxRootEntry, data_commitment,
+        Geometry, TxRoot, TxRootDomain, TxRootEntry, TxRootPath, TxRootTree, data_commitment,
         verify_data_chunk,
     },
     expected_chunk_byte_range, hash_sha256, verify_tx_root_proof_at_offset,
@@ -341,7 +341,7 @@ struct LoadedBlock {
     bounds: BlockBounds,
     headers: Vec<DataTransactionHeader>,
     tx_root: H256,
-    root: NotedTree<TxRootDomain>,
+    root: TxRootTree<TxRootDomain>,
     chunk_size: u64,
 }
 
@@ -391,7 +391,7 @@ pub fn derive_tx_path_at_offset_cached(
         .end
         .checked_sub(block.bounds.start)
         .ok_or_else(|| eyre!("ledger span underflow at height {}", block.bounds.height))?;
-    let root = NotedRoot::<TxRootDomain>::from_header(block.tx_root.0);
+    let root = TxRoot::<TxRootDomain>::from_header(block.tx_root.0);
     let (_opened, verified_total) = verify_tx_root_proof_at_offset(
         &root,
         tx_index,
@@ -709,13 +709,13 @@ fn tree_for_headers(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
     chunk_size: u64,
-) -> eyre::Result<NotedTree<TxRootDomain>> {
+) -> eyre::Result<TxRootTree<TxRootDomain>> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
     let entries = headers
         .iter()
         .map(|header| DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size))
         .collect::<Vec<_>>();
-    Ok(NotedTree::<TxRootDomain>::from_entries(&entries)?)
+    Ok(TxRootTree::<TxRootDomain>::from_entries(&entries)?)
 }
 
 /// Build a transaction root, the proof for one leaf, and the sum of chunk widths.
@@ -759,11 +759,11 @@ pub fn build_tx_root_proof(
 }
 
 fn proof_at(
-    tree: &NotedTree<TxRootDomain>,
+    tree: &TxRootTree<TxRootDomain>,
     headers: &[DataTransactionHeader],
     index: usize,
     chunk_size: u64,
-) -> eyre::Result<(u64, NotedProof<TxRootDomain>)> {
+) -> eyre::Result<(u64, TxRootPath<TxRootDomain>)> {
     let end = headers[..=index].iter().try_fold(0_u64, |end, header| {
         end.checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
             .ok_or_else(|| eyre!("tx chunk range overflow"))
@@ -1043,10 +1043,10 @@ pub fn cross_check_derived(
                 eyre!("derived tx path does not prove offset {ledger_offset}: {error}")
             })?;
     let (_opened, verified_total) = verify_tx_root_proof_at_offset(
-        &NotedRoot::<TxRootDomain>::from_header(derived.tx_root.0),
+        &TxRoot::<TxRootDomain>::from_header(derived.tx_root.0),
         derived.tx_index,
         derived.tx_count,
-        &NotedProof::<TxRootDomain>::from_database(derived.proof.proof.clone()),
+        &TxRootPath::<TxRootDomain>::from_database(derived.proof.proof.clone()),
         &TxRootEntry {
             ledger_id: derived.ledger.get_id(),
             tx_id: derived.tx_id.0,
@@ -1577,10 +1577,10 @@ mod tests {
                 let cross =
                     cross_check_derived(&derived, offset, &geometry, data_path, &chunk_data, None);
                 let validator = verify_tx_root_proof_at_offset(
-                    &NotedRoot::<TxRootDomain>::from_header(tx_root.0),
+                    &TxRoot::<TxRootDomain>::from_header(tx_root.0),
                     tx_index,
                     headers.len(),
-                    &NotedProof::<TxRootDomain>::from_database(proof.proof),
+                    &TxRootPath::<TxRootDomain>::from_database(proof.proof),
                     &DataTransactionLedger::tx_root_entry(
                         DataLedger::Publish.get_id(),
                         &headers[tx_index],

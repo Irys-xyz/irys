@@ -16,10 +16,10 @@ use std::process::ExitCode;
 
 use irys_data_tree::{
     CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE,
-    IngressTreeBuilder, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree, NotedTreeDomain,
-    NotedVerifyError, SEGMENT_INDEX_LEN, SizeError, TaggedHashDomain, VerifyError, chunk_key,
-    chunk_leaf, chunk_root, data_commitment, depth, ingress_chunk_leaf, ingress_node, leaf, node,
-    signer_chunk_root, verify_noted_path,
+    IngressTreeBuilder, NodeHash, SEGMENT_INDEX_LEN, SizeError, TaggedHashDomain, TxRoot,
+    TxRootError, TxRootPath, TxRootTree, TxRootTreeDomain, TxRootVerifyError, VerifyError,
+    chunk_key, chunk_leaf, chunk_root, data_commitment, depth, ingress_chunk_leaf, ingress_node,
+    leaf, node, signer_chunk_root, verify_tx_root_path,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -90,16 +90,16 @@ fn verify_segment_range(
     )
 }
 
-enum VectorNotedDomain {}
+enum VectorTxRootDomain {}
 
-impl NotedTreeDomain for VectorNotedDomain {
+impl TxRootTreeDomain for VectorTxRootDomain {
     type Entry = ([u8; HASH_SIZE], u64);
 
     fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE] {
         entry.0
     }
 
-    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, TxRootError> {
         Ok(entry.1)
     }
 
@@ -531,8 +531,8 @@ fn primitive_cases() -> Vec<PrimitiveCase> {
 
 fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let mut cases = Vec::new();
-    let empty = NotedTree::<VectorNotedDomain>::from_entries(&[])
-        .expect("an empty noted tree has a zero root");
+    let empty = TxRootTree::<VectorTxRootDomain>::from_entries(&[])
+        .expect("an empty tx_root tree has a zero root");
     assert_eq!(empty.root().as_bytes(), &[0; HASH_SIZE]);
     cases.push(NotedTreeCase::Positive {
         name: "0_leaves".to_string(),
@@ -545,8 +545,8 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         let leaves = noted_leaves(leaf_count);
         let input: Vec<([u8; HASH_SIZE], u64)> =
             leaves.iter().map(|leaf| (leaf.value, leaf.size)).collect();
-        let tree =
-            NotedTree::<VectorNotedDomain>::from_entries(&input).expect("vector leaves are valid");
+        let tree = TxRootTree::<VectorTxRootDomain>::from_entries(&input)
+            .expect("vector leaves are valid");
         let mut indexes = vec![0, leaf_count / 2, leaf_count - 1];
         indexes.sort_unstable();
         indexes.dedup();
@@ -585,7 +585,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let input: Vec<([u8; HASH_SIZE], u64)> =
         leaves.iter().map(|leaf| (leaf.value, leaf.size)).collect();
     let tree =
-        NotedTree::<VectorNotedDomain>::from_entries(&input).expect("vector leaves are valid");
+        TxRootTree::<VectorTxRootDomain>::from_entries(&input).expect("vector leaves are valid");
     let root = tree.root();
     let valid = tree.proof(0).unwrap();
     push_noted_negative(
@@ -612,7 +612,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         .iter()
         .map(|leaf| (leaf.value, leaf.size))
         .collect();
-    let three_tree = NotedTree::<VectorNotedDomain>::from_entries(&three_input).unwrap();
+    let three_tree = TxRootTree::<VectorTxRootDomain>::from_entries(&three_input).unwrap();
     push_noted_negative(
         &mut cases,
         "wrong_leaf_count_same_shape",
@@ -632,10 +632,10 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         &mut cases,
         "zero_sibling_width",
         &leaves,
-        NotedRoot::from_untrusted_bytes(*forged_zero_root.as_bytes()),
+        TxRoot::from_untrusted_bytes(*forged_zero_root.as_bytes()),
         0,
         8,
-        NotedProof::from_untrusted_bytes(bad_zero_width),
+        TxRootPath::from_untrusted_bytes(bad_zero_width),
     );
 
     let mut bad_overflow = valid.clone().into_bytes();
@@ -647,10 +647,10 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         &mut cases,
         "width_overflow",
         &leaves,
-        NotedRoot::from_untrusted_bytes(*forged_overflow_root.as_bytes()),
+        TxRoot::from_untrusted_bytes(*forged_overflow_root.as_bytes()),
         0,
         8,
-        NotedProof::from_untrusted_bytes(bad_overflow),
+        TxRootPath::from_untrusted_bytes(bad_overflow),
     );
 
     let mut extra = valid.clone().into_bytes();
@@ -662,7 +662,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         root,
         0,
         8,
-        NotedProof::from_untrusted_bytes(extra),
+        TxRootPath::from_untrusted_bytes(extra),
     );
     let missing = valid.as_bytes()[..valid.as_bytes().len() - 40].to_vec();
     push_noted_negative(
@@ -672,7 +672,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         root,
         0,
         8,
-        NotedProof::from_untrusted_bytes(missing),
+        TxRootPath::from_untrusted_bytes(missing),
     );
     push_noted_negative(
         &mut cases,
@@ -687,10 +687,10 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         &mut cases,
         "nonzero_root_at_zero_count",
         &[],
-        NotedRoot::from_untrusted_bytes([1; HASH_SIZE]),
+        TxRoot::from_untrusted_bytes([1; HASH_SIZE]),
         0,
         0,
-        NotedProof::from_untrusted_bytes(Vec::new()),
+        TxRootPath::from_untrusted_bytes(Vec::new()),
     );
     let above_u32 = usize::try_from(u64::from(u32::MAX) + 1)
         .expect("the vector generator runs where usize holds 2^32");
@@ -698,10 +698,10 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         &mut cases,
         "leaf_count_above_u32",
         &[],
-        NotedRoot::from_untrusted_bytes([0; HASH_SIZE]),
+        TxRoot::from_untrusted_bytes([0; HASH_SIZE]),
         0,
         above_u32,
-        NotedProof::from_untrusted_bytes(Vec::new()),
+        TxRootPath::from_untrusted_bytes(Vec::new()),
     );
     cases
 }
@@ -726,17 +726,17 @@ fn push_noted_negative(
     cases: &mut Vec<NotedTreeCase>,
     name: &'static str,
     leaves: &[NotedLeafVector],
-    root: NotedRoot<VectorNotedDomain>,
+    root: TxRoot<VectorTxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
-    proof: NotedProof<VectorNotedDomain>,
+    proof: TxRootPath<VectorTxRootDomain>,
 ) {
     let entry = leaves
         .get(leaf_index)
         .map_or(([0; HASH_SIZE], 1), |leaf| (leaf.value, leaf.size));
-    let error = verify_noted_path(&root, leaf_index, leaf_count, &proof, &entry)
+    let error = verify_tx_root_path(&root, leaf_index, leaf_count, &proof, &entry)
         .expect_err("a negative vector must fail");
-    let NotedVerifyError::Noted(error) = error else {
+    let TxRootVerifyError::TxRoot(error) = error else {
         panic!("a structural negative vector must fail before entry checks")
     };
     cases.push(NotedTreeCase::Negative {
@@ -746,7 +746,7 @@ fn push_noted_negative(
         leaf_index,
         leaf_count,
         proof: hex_of(proof),
-        expected_error: noted_error_kind(&error),
+        expected_error: tx_root_error_kind(&error),
     });
 }
 
@@ -870,19 +870,19 @@ fn tagged_digest(tag: &str, parts: &[&[u8]]) -> NodeHash {
     NodeHash::from(tagged_bytes(tag.as_bytes(), parts))
 }
 
-fn noted_error_kind(error: &NotedError) -> &'static str {
+fn tx_root_error_kind(error: &TxRootError) -> &'static str {
     match error {
-        NotedError::ChunkSizeZero => "ChunkSizeZero",
-        NotedError::DataSizeZero => "DataSizeZero",
-        NotedError::ChunkRangeOverflow { .. } => "ChunkRangeOverflow",
-        NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
-        NotedError::OffsetOverflow { .. } => "OffsetOverflow",
-        NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
-        NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
-        NotedError::InvalidProofLength { .. } => "InvalidProofLength",
-        NotedError::ZeroSiblingWidth => "ZeroSiblingWidth",
-        NotedError::WidthOverflow => "WidthOverflow",
-        NotedError::RootMismatch => "RootMismatch",
+        TxRootError::ChunkSizeZero => "ChunkSizeZero",
+        TxRootError::DataSizeZero => "DataSizeZero",
+        TxRootError::ChunkRangeOverflow { .. } => "ChunkRangeOverflow",
+        TxRootError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
+        TxRootError::OffsetOverflow { .. } => "OffsetOverflow",
+        TxRootError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
+        TxRootError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
+        TxRootError::InvalidProofLength { .. } => "InvalidProofLength",
+        TxRootError::ZeroSiblingWidth => "ZeroSiblingWidth",
+        TxRootError::WidthOverflow => "WidthOverflow",
+        TxRootError::RootMismatch => "RootMismatch",
     }
 }
 

@@ -22,9 +22,9 @@ use alloy_rlp::{Decodable, Encodable};
 /// A crate that matches on the tree crate's error variants depends on it
 /// directly.
 pub use irys_data_tree::{
-    DataCommitment as RawDataCommitment, DataPath, Geometry, IngressPath, NodeHash, NotedError,
-    NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry,
-    verify_noted_path,
+    DataCommitment as RawDataCommitment, DataPath, Geometry, IngressPath, NodeHash, TxRoot,
+    TxRootDomain, TxRootEntry, TxRootError, TxRootPath, TxRootTree, TxRootVerifyError,
+    verify_tx_root_path,
 };
 use irys_data_tree::{SizeError, VerifyError};
 use reth_codecs::Compact;

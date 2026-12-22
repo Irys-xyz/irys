@@ -652,7 +652,7 @@ pub enum PreValidationError {
     #[error("Too many publish transactions: max {max}, got {got}")]
     TooManyPublishTxs { max: u64, got: usize } => (Consensus, SelectedTx, "too_many_publish_txs"),
 
-    /// The ledger `tx_root` does not match the noted root of its transactions.
+    /// The ledger `tx_root` does not match the `TxRootTree` root of its transactions.
     #[error("tx_root mismatch for ledger {ledger_id}: header {expected}, recomputed {recomputed}")]
     TxRootMismatch {
         ledger_id: u32,
@@ -1307,7 +1307,7 @@ pub fn poa_fields_are_canonical(poa: &PoaData) -> Result<(), PreValidationError>
     }
     match (&poa.tx_path, &poa.data_path) {
         (None, None) => Ok(()),
-        // A 1-tx block has a 0-byte noted tx_path (depth 0, no sibling steps),
+        // A 1-tx block has a 0-byte tx_root tx_path (depth 0, no sibling steps),
         // so `Some(vec![])` is canonical for `tx_path`; `data_path` is always at least 36 bytes.
         (Some(_tx_path), Some(data_path)) if !data_path.0.is_empty() => Ok(()),
         _ => Err(PreValidationError::PoAPathsNotCanonical),
@@ -1342,7 +1342,7 @@ fn expected_ledger_total_chunks(
 ) -> Result<u64, PreValidationError> {
     irys_types::checked_ledger_total_chunks(parent.ledger_total_chunks(ledger), txs, chunk_size)
         .map_err(|error| match error {
-            irys_types::data_tree::NotedError::ChunkRangeOverflow { start, width } => {
+            irys_types::data_tree::TxRootError::ChunkRangeOverflow { start, width } => {
                 PreValidationError::LedgerChunkTotalOverflow {
                     ledger_id: ledger.get_id(),
                     start,
@@ -2051,7 +2051,7 @@ pub async fn prevalidate_block(
 
     // Recompute each ledger integrity field from its transactions. Compare each
     // result with the signed header:
-    //   * `tx_root` is the noted root of the ordered transaction leaves.
+    //   * `tx_root` is the `TxRootTree` root of the ordered transaction leaves.
     //   * `total_chunks` — cumulative chunk frontier = parent total + chunks contributed
     //     by this block's txs (same formula the producer writes). Without this check a
     //     peer can inflate/deflate capacity/expiry/PoA bounds while keeping a valid
@@ -3030,19 +3030,19 @@ fn validate_poa_tx_path(
     chunk_size: u64,
 ) -> Result<(), PreValidationError> {
     let tx_entry = DataTransactionLedger::tx_root_entry(ledger_id, owning_tx, chunk_size);
-    let root = irys_types::data_tree::NotedRoot::<irys_types::data_tree::TxRootDomain>::from_header(
+    let root = irys_types::data_tree::TxRoot::<irys_types::data_tree::TxRootDomain>::from_header(
         tx_root.0,
     );
     let (_opened, total_width) = irys_types::verify_tx_root_proof_at_offset(
         &root,
         leaf_index,
         leaf_count,
-        &irys_types::data_tree::NotedProof::from_block(tx_path.to_vec()),
+        &irys_types::data_tree::TxRootPath::from_block(tx_path.to_vec()),
         &tx_entry,
         block_chunk_start,
     )
     .map_err(|error| match error {
-        irys_types::data_tree::NotedVerifyError::StartMismatch { .. } => {
+        irys_types::data_tree::TxRootVerifyError::StartMismatch { .. } => {
             PreValidationError::PoAChunkOffsetOutOfTxBounds
         }
         error => PreValidationError::MerkleProofInvalid(error.to_string()),
@@ -3487,12 +3487,12 @@ pub fn poa_is_valid(
         // is invalid for every target. Reject it first, or a missing header
         // turns an empty path into a node fault. The same holds for the data path.
         // Up to 32 sibling steps (0 steps for a 1-tx block). The tx count is a u32.
-        const NOTED_STEP: usize = 32 + size_of::<u64>();
-        if !tx_path.len().is_multiple_of(NOTED_STEP)
+        const TX_ROOT_STEP: usize = 32 + size_of::<u64>();
+        if !tx_path.len().is_multiple_of(TX_ROOT_STEP)
             || tx_path.len() > irys_types::max_tx_path_len()
         {
             return Err(PreValidationError::MerkleProofInvalid(
-                "tx_path length is not 40 bytes times 0 to 32 noted steps".to_owned(),
+                "tx_path length is not 40 bytes times 0 to 32 tx_root steps".to_owned(),
             ));
         }
         let data_tree_geometry = config
@@ -11169,14 +11169,14 @@ mod tests {
             }
             assert_eq!(
                 irys_types::verify_tx_root_proof_at_offset(
-                    &irys_types::data_tree::NotedRoot::from_header(root.0),
+                    &irys_types::data_tree::TxRoot::from_header(root.0),
                     1,
                     3,
-                    &irys_types::data_tree::NotedProof::from_block(p1.clone()),
+                    &irys_types::data_tree::TxRootPath::from_block(p1.clone()),
                     &DataTransactionLedger::tx_root_entry(lid, &headers[1], cs),
                     2,
                 ),
-                Err(irys_types::data_tree::NotedVerifyError::StartMismatch {
+                Err(irys_types::data_tree::TxRootVerifyError::StartMismatch {
                     expected: 2,
                     actual: 1
                 })
@@ -11325,7 +11325,7 @@ mod tests {
                     matches!(err, PreValidationError::MerkleProofInvalid(_))
                         && err
                             .to_string()
-                            .contains("40 bytes times 0 to 32 noted steps")
+                            .contains("40 bytes times 0 to 32 tx_root steps")
                         && !err.is_node_fault()
                 );
             }

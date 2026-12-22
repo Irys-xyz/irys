@@ -16,10 +16,10 @@ use super::vectors_schema::{
 use super::{verify_chunk, verify_segment, verify_segment_range};
 use irys_data_tree::{
     DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, IngressTreeBuilder,
-    NodeHash, NotedError, NotedProof, NotedRoot, NotedTree, NotedTreeDomain, NotedVerifyError,
-    SEGMENT_INDEX_LEN, SizeError, TaggedHashDomain, VerifyError, chunk_key, chunk_leaf,
+    NodeHash, SEGMENT_INDEX_LEN, SizeError, TaggedHashDomain, TxRoot, TxRootError, TxRootPath,
+    TxRootTree, TxRootTreeDomain, TxRootVerifyError, VerifyError, chunk_key, chunk_leaf,
     data_commitment, depth, ingress_chunk_leaf, ingress_node, leaf, node, signer_chunk_root,
-    verify_chunk_root, verify_noted_path, verify_segment_in_chunk,
+    verify_chunk_root, verify_segment_in_chunk, verify_tx_root_path,
 };
 
 /// spec §10: `b[i] = i mod 251`.
@@ -27,16 +27,16 @@ const MOD251_MODULUS: usize = 251;
 const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
-enum VectorNotedDomain {}
+enum VectorTxRootDomain {}
 
-impl NotedTreeDomain for VectorNotedDomain {
+impl TxRootTreeDomain for VectorTxRootDomain {
     type Entry = ([u8; HASH_SIZE], u64);
 
     fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE] {
         entry.0
     }
 
-    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, TxRootError> {
         Ok(entry.1)
     }
 
@@ -261,7 +261,7 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 proofs,
             } => {
                 let leaves = decode_noted_leaves(leaves);
-                let tree = NotedTree::<VectorNotedDomain>::from_entries(&leaves).unwrap();
+                let tree = TxRootTree::<VectorTxRootDomain>::from_entries(&leaves).unwrap();
                 assert_eq!(tree.leaf_count(), leaves.len(), "{name}");
                 assert_eq!(tree.total_width(), *total_width, "{name}");
                 assert_eq!(hex_of(tree.root()), *root, "{name}");
@@ -280,13 +280,11 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                         vector.leaf_index
                     );
                     assert_eq!(
-                        verify_noted_path(
-                            &NotedRoot::<VectorNotedDomain>::from_untrusted_bytes(decode_hash(
-                                root
-                            )),
+                        verify_tx_root_path(
+                            &TxRoot::<VectorTxRootDomain>::from_untrusted_bytes(decode_hash(root)),
                             vector.leaf_index,
                             leaves.len(),
-                            &NotedProof::from_untrusted_bytes(proof),
+                            &TxRootPath::from_untrusted_bytes(proof),
                             &leaves[vector.leaf_index],
                         ),
                         Ok((vector.start..vector.end, *total_width)),
@@ -305,7 +303,7 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 expected_error,
             } => {
                 let tree =
-                    NotedTree::<VectorNotedDomain>::from_entries(&decode_noted_leaves(leaves))
+                    TxRootTree::<VectorTxRootDomain>::from_entries(&decode_noted_leaves(leaves))
                         .unwrap();
                 // Width-rule cases store the count root of the mutated proof.
                 // A non-zero root at count 0 is not the empty-tree root.
@@ -323,19 +321,19 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                     .get(*leaf_index)
                     .copied()
                     .unwrap_or(([0; HASH_SIZE], 1));
-                let result = verify_noted_path(
-                    &NotedRoot::<VectorNotedDomain>::from_untrusted_bytes(decode_hash(root)),
+                let result = verify_tx_root_path(
+                    &TxRoot::<VectorTxRootDomain>::from_untrusted_bytes(decode_hash(root)),
                     *leaf_index,
                     *leaf_count,
-                    &NotedProof::from_untrusted_bytes(decode_hex(proof, name)),
+                    &TxRootPath::from_untrusted_bytes(decode_hex(proof, name)),
                     &entry,
                 );
-                let NotedVerifyError::Noted(error) =
-                    result.expect_err("negative noted vector must fail")
+                let TxRootVerifyError::TxRoot(error) =
+                    result.expect_err("negative tx_root vector must fail")
                 else {
-                    panic!("negative noted vector must fail before entry checks")
+                    panic!("negative tx_root vector must fail before entry checks")
                 };
-                assert_eq!(noted_error_kind(&error), *expected_error, "{name}");
+                assert_eq!(tx_root_error_kind(&error), *expected_error, "{name}");
             }
         }
     }
@@ -348,19 +346,19 @@ fn decode_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<([u8; HASH_SIZE], u64)
         .collect()
 }
 
-fn noted_error_kind(error: &NotedError) -> &'static str {
+fn tx_root_error_kind(error: &TxRootError) -> &'static str {
     match error {
-        NotedError::ChunkSizeZero => "ChunkSizeZero",
-        NotedError::DataSizeZero => "DataSizeZero",
-        NotedError::ChunkRangeOverflow { .. } => "ChunkRangeOverflow",
-        NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
-        NotedError::OffsetOverflow { .. } => "OffsetOverflow",
-        NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
-        NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
-        NotedError::InvalidProofLength { .. } => "InvalidProofLength",
-        NotedError::ZeroSiblingWidth => "ZeroSiblingWidth",
-        NotedError::WidthOverflow => "WidthOverflow",
-        NotedError::RootMismatch => "RootMismatch",
+        TxRootError::ChunkSizeZero => "ChunkSizeZero",
+        TxRootError::DataSizeZero => "DataSizeZero",
+        TxRootError::ChunkRangeOverflow { .. } => "ChunkRangeOverflow",
+        TxRootError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
+        TxRootError::OffsetOverflow { .. } => "OffsetOverflow",
+        TxRootError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
+        TxRootError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
+        TxRootError::InvalidProofLength { .. } => "InvalidProofLength",
+        TxRootError::ZeroSiblingWidth => "ZeroSiblingWidth",
+        TxRootError::WidthOverflow => "WidthOverflow",
+        TxRootError::RootMismatch => "RootMismatch",
     }
 }
 

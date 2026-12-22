@@ -17,12 +17,12 @@ use crate::depth;
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
 use crate::hash::{ingress_chunk_leaf, ingress_segment_leaf};
-use crate::noted::validate_noted_path;
+use crate::tx_root::validate_tx_root_path;
 use crate::types::{IngressRoot, NodeHash};
 use crate::verify::verify_size;
 use crate::{DataTree, IngressTreeBuilder};
 
-use super::TestNotedDomain;
+use super::TestTxRootDomain;
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
 const UNTRUSTED_CASES: u32 = 256;
@@ -136,14 +136,14 @@ proptest! {
     #![proptest_config(strategies::case_config(UNTRUSTED_CASES))]
 
     #[test]
-    fn noted_verifier_never_panics(
+    fn tx_root_verifier_never_panics(
         root in any::<[u8; 32]>(),
-        (leaf_index, leaf_count) in strategies::noted_leaf_index_and_count(),
+        (leaf_index, leaf_count) in strategies::tx_root_leaf_index_and_count(),
         entry_hash in any::<[u8; 32]>(),
         leaf_width in any::<u64>(),
         proof in prop::collection::vec(any::<u8>(), 0..2048),
     ) {
-        let _ = validate_noted_path::<TestNotedDomain>(
+        let _ = validate_tx_root_path::<TestTxRootDomain>(
             &NodeHash::from(root),
             leaf_index,
             leaf_count,

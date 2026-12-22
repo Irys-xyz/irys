@@ -249,9 +249,9 @@ pub enum VerifyError {
     CommitmentMismatch,
 }
 
-/// A noted-tree build, proof request, or proof check failed (spec §13).
+/// A `TxRootTree` build, proof request, or proof check failed (spec §13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum NotedError {
+pub enum TxRootError {
     /// The chain chunk size must be positive.
     #[error("chunk_size must be greater than 0")]
     ChunkSizeZero,
@@ -267,25 +267,25 @@ pub enum NotedError {
         width: u64,
     },
     /// A leaf size must be positive.
-    #[error("noted leaf {leaf_index} has size 0")]
+    #[error("tx_root leaf {leaf_index} has size 0")]
     ZeroSizeLeaf {
         /// Index of the rejected leaf.
         leaf_index: usize,
     },
     /// The cumulative exclusive end does not fit in `u64`.
-    #[error("noted leaf {leaf_index} end overflows u64")]
+    #[error("tx_root leaf {leaf_index} end overflows u64")]
     OffsetOverflow {
         /// Index of the leaf whose end overflowed.
         leaf_index: usize,
     },
     /// The leaf count does not fit in the count root's `u32` field.
-    #[error("noted leaf count {leaf_count} does not fit in u32")]
+    #[error("tx_root leaf count {leaf_count} does not fit in u32")]
     LeafCountOutOfRange {
         /// Supplied leaf count.
         leaf_count: usize,
     },
     /// The leaf index and count do not identify a leaf.
-    #[error("noted leaf index {leaf_index} is outside 0..{leaf_count}")]
+    #[error("tx_root leaf index {leaf_index} is outside 0..{leaf_count}")]
     LeafIndexOutOfRange {
         /// Rejected leaf index.
         leaf_index: usize,
@@ -293,30 +293,30 @@ pub enum NotedError {
         leaf_count: usize,
     },
     /// The proof is not exactly `depth` 40-byte sibling steps.
-    #[error("noted proof length {actual} does not match {expected}")]
+    #[error("tx_root proof length {actual} does not match {expected}")]
     InvalidProofLength {
         /// Byte length required by `(leaf_index, leaf_count)`.
         expected: usize,
         /// Supplied byte length.
         actual: usize,
     },
-    /// A sibling step in a noted proof has width 0.
-    #[error("noted sibling width must be greater than 0")]
+    /// A sibling step in a `tx_root` proof has width 0.
+    #[error("tx_root sibling width must be greater than 0")]
     ZeroSiblingWidth,
-    /// Accumulated subtree width in a noted proof overflows `u64`.
-    #[error("noted subtree width overflows u64")]
+    /// Accumulated subtree width in a `tx_root` proof overflows `u64`.
+    #[error("tx_root subtree width overflows u64")]
     WidthOverflow,
     /// The proof does not open the supplied root.
-    #[error("noted root does not match")]
+    #[error("tx_root does not match")]
     RootMismatch,
 }
 
-/// A typed noted proof did not open the expected entry and range offset.
+/// A typed transaction-root proof did not open the expected entry and range offset.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum NotedVerifyError {
-    /// The noted tree rejected the proof structure, entry, or width.
+pub enum TxRootVerifyError {
+    /// The transaction-root tree rejected the proof structure, entry, or width.
     #[error(transparent)]
-    Noted(#[from] NotedError),
+    TxRoot(#[from] TxRootError),
     /// The opened range does not start at the trusted offset.
     #[error("transaction starts at {actual}, expected trusted offset {expected}")]
     StartMismatch {

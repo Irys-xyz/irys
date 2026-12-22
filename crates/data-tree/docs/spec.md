@@ -694,7 +694,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-20 | A single-segment proof is `be16(s) ‖` the `h` in-chunk siblings `‖` the chunk path. `s` is the segment index. The verifier requires that index to equal the caller's `j` and to be strictly below `segments_per_chunk`. An embedded index at or above that bound is out of range. Climb direction bits come from the checked `(c, j)`, never from the proof. The segment leaf hash does not include `s`. A one-segment range proof is that proof without `be16(s)`. An ingress segment path has no `be16(s)`. The paired data path is the single-segment proof. This row replaces only the one-segment equality in the 2026-12-17 range-proof row. The range layout in that row stays. superseded 2026-12-22 for in-chunk sibling count and upper bound: `depth(j, s)` siblings and `j < s` (see 2026-12-22 row). |
 | 2026-12-20 | The node ledger `tx_root` uses `NotedTree<TxRootDomain>` (§13). The leaf, node, and count names stay `irys/l1/tx-root/v2/{leaf,node,count}`. Their messages are the noted layouts: `value ‖ be64(end)` (40 B), `left ‖ right ‖ be64(pivot)` (72 B), and `inner_root ‖ be32(N)` (36 B). Those plain v2 layouts never appeared in a block. No block has a data transaction, and an empty ledger root is 32 zero bytes in both formats. The tx-entry name and its 85-byte message do not change. The gateway bundle root stays on `irys/bundle/root/v1/*`. A receipt or a PoA check rejects an opened end above the trusted block total, `total_chunks - previous_total_chunks`. The last leaf must end on that total. The at-offset check rejects a start that is not the trusted offset. This row supersedes the 2026-12-15 plain-tree row. superseded 2026-12-22: `tx_root` uses the v3 Merkle sum tree with subtree widths (see 2026-12-22 row). |
 | 2026-12-22 | Partial last chunks in both `DataTree` (§4) and `IngressTree` (§12) use an unpadded RFC 9162 pair-and-carry tree over only their `s = ceil(chunk_len / segment_size)` real segments (`1 ≤ s ≤ SPC`). `empty(level)`, `ingress_empty(S, k)`, and the empty-sibling pin are removed. Single-segment proofs have `depth(j, s)` in-chunk siblings and segment-range boundaries use `boundary(a_c, b_c, s_c)`. This row supersedes the 2026-10-22 empty-sibling pin rows. |
-| 2026-12-22 | The node ledger `tx_root` uses a zero-based Merkle sum `NotedTree<TxRootDomain>` (§13) under fresh tags `irys/l1/tx-root/v3/{leaf,node,count}`: leaf `value ‖ be64(width)` (40 B), node `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (80 B), and count root `inner_root ‖ be32(N)` (36 B when `N > 0`; 32 zero bytes when `N == 0`). Wire proofs carry only the `depth(leaf_index, N)` 40-byte sibling steps (0 bytes for a 1-tx block; no 40 B leaf step). Verification yields `(block_chunk_range, total_width)` directly: PoA checks `total_width` against the owning block's span, while receipt verifiers derive `previous_total_chunks = total_chunks - total_width` directly from `total_width` with no trusted previous total. This row supersedes the 2026-12-20 `tx_root` row. |
+| 2026-12-22 | The node ledger `tx_root` uses a zero-based Merkle sum `TxRootTree<TxRootDomain>` (§13) under fresh tags `irys/l1/tx-root/v3/{leaf,node,count}`: leaf `value ‖ be64(width)` (40 B), node `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (80 B), and count root `inner_root ‖ be32(N)` (36 B when `N > 0`; 32 zero bytes when `N == 0`). Wire proofs carry only the `depth(leaf_index, N)` 40-byte sibling steps (0 bytes for a 1-tx block; no 40 B leaf step). Verification yields `(block_chunk_range, total_width)` directly: PoA checks `total_width` against the owning block's span, while receipt verifiers derive `previous_total_chunks = total_chunks - total_width` directly from `total_width` with no trusted previous total. This row supersedes the 2026-12-20 `tx_root` row. |
 
 Status: binding. Every chunk (including a partial last chunk) uses an unpadded RFC 9162 pair-and-carry tree over its real segments, and the chunk level keeps today's RFC 9162 shape over chunk leaves.
 
@@ -847,46 +847,46 @@ The message is 144 bytes. Each field has one width:
 
 The node proof id is `keccak256(digest ‖ signature[65])`. The 65 bytes are `be256(r) ‖ be256(s) ‖ u8(27 + y_parity)`. A verifier rejects a signature with `s` above half the secp256k1 order. That id is not a tagged hash, and this crate does not compute it. A change of any message field, of `G`, or of the signature changes the id.
 
-## 13. Noted tree
+## 13. `TxRootTree` (Merkle sum tree)
 
-The noted tree is an offset-annotated Merkle tree. It is for an index whose leaves have no fixed position. Each leaf is a 32-byte value and a positive size. A proof of a leaf also proves its half-open range. The tree does not define the unit of that range.
+`TxRootTree` is a zero-based Merkle sum tree. It is for an index whose leaves have no fixed position. Each leaf is a 32-byte value and a positive width. A proof of a leaf also proves its half-open range and the tree's total width. The tree does not define the unit of that range.
 
-The tree is generic over three caller-supplied tagged-hash names: leaf, node, and count root. One domain container supplies all three. A built tree and its verifier use the same container, so the domain is fixed by type.
+The tree is generic over three caller-supplied tagged-hash names: leaf, node, and count root (`TxRootTreeDomain`). One domain container supplies all three. A built tree and its verifier use the same container, so the domain is fixed by type.
 
-The Bundle V2 codec in the gateway uses the generic noted tree. It sizes leaves in bytes and uses `irys/bundle/root/v1/leaf`, `irys/bundle/root/v1/node`, and `irys/bundle/root/v1/count`. Each verifier rebuilds every leaf value from its complete preimage.
+The Bundle V2 codec in the gateway uses the generic `TxRootTree` construction. It sizes leaves in bytes and uses `irys/bundle/root/v1/leaf`, `irys/bundle/root/v1/node`, and `irys/bundle/root/v1/count`. Each verifier rebuilds every leaf value from its complete preimage.
 
-The node ledger `tx_root` uses this noted Merkle sum tree. Its domain is `TxRootDomain`. A leaf value is the tx-entry hash. A leaf width is `ceil(data_size / chunk_size)`, so subtree widths are zero-based chunk counts inside the block ledger. The names are `irys/l1/tx-root/v3/leaf`, `irys/l1/tx-root/v3/node`, and `irys/l1/tx-root/v3/count`. The builder rejects a chunk size of 0 and a data size of 0 before it builds a leaf. Geometry comes from trusted consensus configuration. The gateway bundle root does not use these names.
+The node ledger `tx_root` uses `TxRootTree<TxRootDomain>`. A leaf value is the tx-entry hash. A leaf width is `ceil(data_size / chunk_size)`, so subtree widths are zero-based chunk counts inside the block ledger. The names are `irys/l1/tx-root/v3/leaf`, `irys/l1/tx-root/v3/node`, and `irys/l1/tx-root/v3/count`. The builder rejects a chunk size of 0 and a data size of 0 before it builds a leaf. Geometry comes from trusted consensus configuration. The gateway bundle root does not use these names.
 
 ### 13.1 Hashes and shape
 
 ```
-noted_leaf(domain, value, width) = tagged_hash(domain.leaf, value ‖ be64(width))
-noted_node(domain, left_hash, left_width, right_hash, right_width) = tagged_hash(
+tx_root_leaf(domain, value, width) = tagged_hash(domain.leaf, value ‖ be64(width))
+tx_root_node(domain, left_hash, left_width, right_hash, right_width) = tagged_hash(
     domain.node,
     left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width))
-noted_count_root(domain, inner_root, leaf_count) = tagged_hash(
+tx_root_count_root(domain, inner_root, leaf_count) = tagged_hash(
     domain.count,
     inner_root ‖ be32(leaf_count))   when leaf_count > 0
                                      = 32 zero bytes when leaf_count = 0
 ```
 
-When `leaf_count` is 0, the root is 32 zero bytes (`H256::zero()`) and ignores `inner_root`; the count wrapper is not applied. The noted-leaf message is 40 bytes. The noted-node message is 80 bytes. The count-root message is 36 bytes when `leaf_count > 0`. Each node carries its positive subtree width (`width` for a leaf, `left_width + right_width` for a branch, checked `u64` addition). All widths are big-endian `u64` values. The leaf count must fit in `u32`.
+When `leaf_count` is 0, the root is 32 zero bytes (`H256::zero()`) and ignores `inner_root`; the count wrapper is not applied. The leaf message is 40 bytes. The node message is 80 bytes. The count-root message is 36 bytes when `leaf_count > 0`. Each node carries its positive subtree width (`width` for a leaf, `left_width + right_width` for a branch, checked `u64` addition). All widths are big-endian `u64` values. The leaf count must fit in `u32`.
 
 The shape is the RFC 9162 shape. For `n` leaves, `k` is the largest power of two that is strictly below `n`.
 
 ```
 T(domain, L):
-    if |L| == 1: return (noted_leaf(domain, L[0].value, L[0].width), L[0].width)
+    if |L| == 1: return (tx_root_leaf(domain, L[0].value, L[0].width), L[0].width)
     k = largest power of two below |L|
     (lh, lw) = T(domain, L[0..k])
     (rh, rw) = T(domain, L[k..])
-    return (noted_node(domain, lh, lw, rh, rw), lw + rw)
+    return (tx_root_node(domain, lh, lw, rh, rw), lw + rw)
 
-root(domain, L) = 32 zero bytes                                    if |L| = 0
-                = noted_count_root(domain, T(domain, L).hash, |L|) if |L| > 0
+root(domain, L) = 32 zero bytes                                      if |L| = 0
+                = tx_root_count_root(domain, T(domain, L).hash, |L|) if |L| > 0
 ```
 
-A one-leaf inner tree is its noted leaf hash (which already binds `width == total_width`). The count root wraps every non-empty inner tree, including a one-leaf tree. An empty leaf list has a root of 32 zero bytes and `total_width` 0. The builder rejects a leaf count above `u32::MAX`, a width of 0 at every position, and a total width above `u64::MAX`.
+A one-leaf inner tree is its leaf hash (which already binds `width == total_width`). The count root wraps every non-empty inner tree, including a one-leaf tree. An empty leaf list has a root of 32 zero bytes and `total_width` 0. The builder rejects a leaf count above `u32::MAX`, a width of 0 at every position, and a total width above `u64::MAX`.
 
 ### 13.2 Proof format
 
@@ -906,19 +906,19 @@ For `leaf_count == 1`, `depth == 0` and the proof is 0 bytes. The verifier rejec
 
 ### 13.3 Verification
 
-The verifier takes `(root, leaf_index, leaf_count, proof_bytes, entry_hash, leaf_width)` (in Rust, `verify_noted_path` derives `entry_hash` and `leaf_width` from the typed domain `entry`) and does these steps in order:
+The verifier takes `(root, leaf_index, leaf_count, proof_bytes, entry_hash, leaf_width)` (in Rust, `verify_tx_root_path` derives `entry_hash` and `leaf_width` from the typed domain `entry`) and does these steps in order:
 
 1. If `leaf_count` is 0, require the supplied root to be 32 zero bytes, then reject with `LeafIndexOutOfRange`. Otherwise check that `leaf_count` fits in `u32`, `leaf_index < leaf_count`, and `leaf_width > 0`.
 2. Compute `depth = depth(leaf_index, leaf_count)` and require `len(proof_bytes) == 40 × depth`.
-3. Initialize `running_hash = noted_leaf(domain, entry_hash, leaf_width)`, `total_width = leaf_width`, and `start = 0`.
+3. Initialize `running_hash = tx_root_leaf(domain, entry_hash, leaf_width)`, `total_width = leaf_width`, and `start = 0`.
 4. Get all directions from `(leaf_index, leaf_count)` with the RFC 9162 inclusion walk.
 5. For each `(sibling_hash, sibling_width)` step and direction:
    - Require `sibling_width > 0` (`ZeroSiblingWidth` otherwise).
-   - If sibling is on the left: `start = checked_add(start, sibling_width)`, `running_hash = noted_node(domain, sibling_hash, sibling_width, running_hash, total_width)`.
-   - If sibling is on the right: `running_hash = noted_node(domain, running_hash, total_width, sibling_hash, sibling_width)`.
+   - If sibling is on the left: `start = checked_add(start, sibling_width)`, `running_hash = tx_root_node(domain, sibling_hash, sibling_width, running_hash, total_width)`.
+   - If sibling is on the right: `running_hash = tx_root_node(domain, running_hash, total_width, sibling_hash, sibling_width)`.
    - Update `total_width = checked_add(total_width, sibling_width)`.
 6. Compute `end = checked_add(start, leaf_width)`.
-7. Require `noted_count_root(domain, running_hash, leaf_count) == root`.
+7. Require `tx_root_count_root(domain, running_hash, leaf_count) == root`.
 
 The result is `(start..end, total_width)`.
 
@@ -943,8 +943,8 @@ Each thing that a holder of a v1 path or root could do is listed here. "Provided
 | Open the signer-bound leaf hash of an ingress proof with no bytes | Provided by `verify_ingress_chunk_root`; `ingress_path_opens_the_signer_root_without_bytes` |
 | Check an ingress proof from the bytes of its range | Provided by `verify_ingress_proof` in `irys-types` (§12.8), which also proves that the bytes are the named data; `standalone_check_accepts_full_and_partial_ranges` |
 | Build every path up front | Provided by `DataTree::chunk_proof`, on demand; `every_chunk_verifies` |
-| Read the leaf hash from a stored transaction path | Rebuilt directly by the verifier from the complete transaction entry and trusted chunk size (`noted_leaf = tagged_hash("irys/l1/tx-root/v3/leaf", entry_hash ‖ be64(leaf_width))`, §13); the wire path carries only the `depth` 40-byte sibling steps (no redundant leaf step) |
-| Non-overlapping ranges in `tx_root` | Provided structurally by `NotedTree<TxRootDomain>` (§13), even without rebuilding the block |
+| Read the leaf hash from a stored transaction path | Rebuilt directly by the verifier from the complete transaction entry and trusted chunk size (`tx_root_leaf = tagged_hash("irys/l1/tx-root/v3/leaf", entry_hash ‖ be64(leaf_width))`, §13); the wire path carries only the `depth` 40-byte sibling steps (no redundant leaf step) |
+| Non-overlapping ranges in `tx_root` | Provided structurally by `TxRootTree<TxRootDomain>` (§13), even without rebuilding the block |
 | Build an ingress segment path | No public function builds one. One can be added with no format change |
 
 New abilities: one chunk-range part for consecutive chunks with no bytes (`verify_chunk_root_range`, `chunk_root_range_proof`). A range proof costs 36 bytes for each covered chunk and needs the path of each covered chunk, because the part proves each chunk root with no bytes. Also 4 KiB segment proofs (`verify_segment`, `verify_segment_range`), many segments of one chunk under one chunk path (`verify_segment_in_chunk`, `segment_in_chunk_siblings`), and `O(log C)` root-only streaming (`DataRootBuilder`).
@@ -957,8 +957,8 @@ This section is the single source of truth for architectural choices across `iry
 | --- | --- | --- |
 | Embedded proof indexes (`be32(c) ‖ R_c`, `be32(k) ‖ R_k`, `be16(s)`) | Intentionally kept in wire proofs | Lets storage/verification paths open chunk roots without chunk bytes, gives self-describing index checks before hashing, and keeps chunk/segment proof lengths non-multiples of 32 (4 mod 32 and 6 mod 32) so legacy v1 proofs are rejected immediately. Direction bits always come from the caller's checked `(c, C)` / `(j, s)`, never from the embedded bytes. |
 | `ChunkRangeProof` opens chunk roots | Server builds from stored chunk paths without reading `chunks.dat` | Keeps the receipt route free of disk/unpack I/O; clients authenticate every chunk root in `[chunk_start, chunk_end)` up front before fetching chunk bytes from untrusted peers. |
-| Empty `NotedTree` root | `H256::zero()` (`[0; 32]`) for `leaf_count == 0` | Preserves V1 genesis `tx_root: H256::zero()` and the pinned mainnet genesis digest with no fork switch; block validation still recomputes `total_chunks = parent.total_chunks + tree.total_width()`. |
-| `NotedTree` representation | Zero-based Merkle sum tree (subtree widths, no leaf step) | Every node commits to `(left_hash, left_width, right_hash, right_width)` and every proof is `depth × 40` bytes (0 bytes for 1-tx blocks). Eliminates the redundant 40 B leaf step, eliminates pivot-monotonicity edge cases, and yields `(block_chunk_range, total_width)` directly so `TxReceipt` needs no `blockChunks` field. |
+| Empty `TxRootTree` root | `H256::zero()` (`[0; 32]`) for `leaf_count == 0` | Preserves V1 genesis `tx_root: H256::zero()` and the pinned mainnet genesis digest with no fork switch; block validation still recomputes `total_chunks = parent.total_chunks + tree.total_width()`. |
+| `TxRootTree` representation | Zero-based Merkle sum tree (subtree widths, no leaf step) | Every node commits to `(left_hash, left_width, right_hash, right_width)` and every proof is `depth × 40` bytes (0 bytes for 1-tx blocks). Eliminates the redundant 40 B leaf step, eliminates pivot-monotonicity edge cases, and yields `(block_chunk_range, total_width)` directly so `TxReceipt` needs no `blockChunks` field. |
 | Partial last-chunk segment subtree | Unpadded RFC 9162 pair-and-carry over `s` real segments only | Eliminates `empty(level)`, `ingress_empty(S, k)`, the empty-sibling pin, and the mixed-sibling gap; full chunks (`s == SPC`, power of 2) are unchanged; L1 PoA enforces zero-padding of packed chunks separately. |
 | `TxReceipt` / `TxInclusionProof` split | Immutable `TxInclusionProof` (`deny_unknown_fields`, raw `u32` `ledger_id`) wrapped by `TxReceipt { proof, chunk_range, status }` | Separates immutable L1 inclusion proof bytes (storable and verifiable directly by gateways and Receipt v3 consumers) from mutable serving-node finality `status` and optional query-scoped `chunkRange`. |
 ## Appendix A. Measurements

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::error::NotedError;
+use crate::error::TxRootError;
 use crate::geometry::Geometry;
 use crate::types::{ChunkKey, DataCommitment, DataRoot, HASH_SIZE, IngressRoot, NodeHash};
 
@@ -36,9 +36,9 @@ pub enum TreeDomainTag {
     DataCommitment,
     /// A transaction entry used as a `tx_root` leaf value (spec §13).
     TxEntry,
-    /// A `tx_root` noted leaf: `value ‖ be64(width)` (spec §13).
+    /// A `tx_root` leaf: `value ‖ be64(width)` (spec §13).
     TxRootLeaf,
-    /// A `tx_root` noted node: `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (spec §13).
+    /// A `tx_root` node: `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (spec §13).
     TxRootNode,
     /// A `tx_root` count root: `inner_root ‖ be32(leaf_count)` (spec §13).
     TxRootCount,
@@ -113,7 +113,7 @@ impl TreeDomainTag {
 
 /// One tagged-hash domain with a lazily cached BIP-340 prefix state.
 ///
-/// A static value can be returned from a [`NotedTreeDomain`] implementation.
+/// A static value can be returned from a [`TxRootTreeDomain`] implementation.
 #[derive(Debug)]
 pub struct TaggedHashDomain {
     name: &'static str,
@@ -156,8 +156,8 @@ impl TaggedHashDomain {
     }
 }
 
-/// Hash domains for one use of the generic offset-annotated tree.
-pub trait NotedTreeDomain {
+/// Hash domains for one use of the generic Merkle sum tree (`TxRootTree`).
+pub trait TxRootTreeDomain {
     /// Complete entry whose value and size are committed by this domain.
     type Entry;
 
@@ -165,7 +165,7 @@ pub trait NotedTreeDomain {
     fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE];
 
     /// Derive the positive width committed by the tree leaf.
-    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError>;
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, TxRootError>;
 
     /// Domain for `value ‖ be64(width)` leaves.
     fn leaf_hash_domain() -> &'static TaggedHashDomain;
@@ -177,7 +177,7 @@ pub trait NotedTreeDomain {
     fn count_hash_domain() -> &'static TaggedHashDomain;
 }
 
-/// Node `tx_root` domain for the generic offset-annotated tree.
+/// Node `tx_root` domain for [`crate::TxRootTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TxRootDomain {}
 
@@ -196,30 +196,30 @@ pub struct TxRootEntry {
     pub prefix_size: u64,
     /// Prefix metadata format. Included in the entry hash.
     pub metadata_format: u8,
-    /// Consensus chunk size used only to derive the noted-tree leaf width.
+    /// Consensus chunk size used only to derive the `TxRootTree` leaf width.
     /// It is not included in the transaction-entry hash.
     pub chunk_size: u64,
 }
 
 /// Return a transaction's chunk count, rejecting a zero chunk size or data size.
-pub fn checked_tx_chunk_count(data_size: u64, chunk_size: u64) -> Result<u64, NotedError> {
+pub fn checked_tx_chunk_count(data_size: u64, chunk_size: u64) -> Result<u64, TxRootError> {
     if chunk_size == 0 {
-        return Err(NotedError::ChunkSizeZero);
+        return Err(TxRootError::ChunkSizeZero);
     }
     if data_size == 0 {
-        return Err(NotedError::DataSizeZero);
+        return Err(TxRootError::DataSizeZero);
     }
     Ok(data_size / chunk_size + u64::from(!data_size.is_multiple_of(chunk_size)))
 }
 
-impl NotedTreeDomain for TxRootDomain {
+impl TxRootTreeDomain for TxRootDomain {
     type Entry = TxRootEntry;
 
     fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE] {
         tx_entry_hash(entry)
     }
 
-    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, TxRootError> {
         checked_tx_chunk_count(entry.data_size, entry.chunk_size)
     }
 
@@ -318,14 +318,14 @@ pub fn chunk_leaf(chunk_index: u32, chunk_root: &NodeHash) -> NodeHash {
     ))
 }
 
-/// Tagged hash of `value ‖ be64(width)`: a noted-tree leaf (spec §13).
-pub(crate) fn noted_leaf<D: NotedTreeDomain>(value: &[u8; HASH_SIZE], width: u64) -> NodeHash {
+/// Tagged hash of `value ‖ be64(width)`: a `TxRootTree` leaf (spec §13).
+pub(crate) fn tx_root_leaf<D: TxRootTreeDomain>(value: &[u8; HASH_SIZE], width: u64) -> NodeHash {
     NodeHash::from(D::leaf_hash_domain().digest(&[value, &width.to_be_bytes()]))
 }
 
 /// Tagged hash of `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)`:
-/// a noted-tree Merkle sum node (spec §13).
-pub(crate) fn noted_node<D: NotedTreeDomain>(
+/// a `TxRootTree` Merkle sum node (spec §13).
+pub(crate) fn tx_root_node<D: TxRootTreeDomain>(
     left: &NodeHash,
     left_width: u64,
     right: &NodeHash,
@@ -339,25 +339,25 @@ pub(crate) fn noted_node<D: NotedTreeDomain>(
     ]))
 }
 
-pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedError> {
-    u32::try_from(leaf_count).map_err(|_| NotedError::LeafCountOutOfRange { leaf_count })
+pub(crate) fn checked_tx_root_leaf_count(leaf_count: usize) -> Result<u32, TxRootError> {
+    u32::try_from(leaf_count).map_err(|_| TxRootError::LeafCountOutOfRange { leaf_count })
 }
 
-/// Noted-tree root (spec §13).
+/// `TxRootTree` count root (spec §13).
 ///
 /// `leaf_count == 0` returns 32 zero bytes and ignores `inner_root`. The count
 /// wrapper is not applied so an empty tree keeps the protocol zero root
-/// (`H256::zero()`). Any other count uses the noted count-root tagged hash over
+/// (`H256::zero()`). Any other count uses the count-root tagged hash over
 /// `inner_root ‖ be32(leaf_count)`. The inner Merkle sum tree already binds the
-/// total width. A count above `u32::MAX` returns [`NotedError::LeafCountOutOfRange`].
-pub(crate) fn noted_count_root<D: NotedTreeDomain>(
+/// total width. A count above `u32::MAX` returns [`TxRootError::LeafCountOutOfRange`].
+pub(crate) fn tx_root_count_root<D: TxRootTreeDomain>(
     inner_root: &NodeHash,
     leaf_count: usize,
-) -> Result<NodeHash, NotedError> {
+) -> Result<NodeHash, TxRootError> {
     if leaf_count == 0 {
         return Ok(NodeHash::from([0; HASH_SIZE]));
     }
-    let leaf_count = checked_noted_leaf_count(leaf_count)?;
+    let leaf_count = checked_tx_root_leaf_count(leaf_count)?;
     Ok(NodeHash::from(D::count_hash_domain().digest(&[
         inner_root.as_bytes(),
         &leaf_count.to_be_bytes(),

@@ -1,35 +1,35 @@
-//! Noted-tree (Merkle sum tree) examples, rejection cases, and properties (spec §13).
+//! `TxRootTree` (Merkle sum tree) examples, rejection cases, and properties (spec §13).
 
 use proptest::prelude::*;
 use sha2::{Digest as _, Sha256};
 
-use crate::error::{NotedError, NotedVerifyError};
+use crate::error::{TxRootError, TxRootVerifyError};
 use crate::hash::{
-    NotedTreeDomain, TaggedHashDomain, TxRootDomain, TxRootEntry, checked_tx_chunk_count,
-    noted_count_root, noted_leaf, noted_node,
+    TaggedHashDomain, TxRootDomain, TxRootEntry, TxRootTreeDomain, checked_tx_chunk_count,
+    tx_root_count_root, tx_root_leaf, tx_root_node,
 };
-use crate::noted::{NotedPath, NotedProof, NotedRoot, NotedTree, verify_noted_path};
 use crate::shape::{SiblingSide, path_steps};
+use crate::tx_root::{TxRoot, TxRootOpening, TxRootPath, TxRootTree, verify_tx_root_path};
 use crate::types::{HASH_SIZE, NodeHash};
 
-use super::TestNotedDomain;
+use super::TestTxRootDomain;
 
-type TestNotedTree = NotedTree<TestNotedDomain>;
+type TestTxRootTree = TxRootTree<TestTxRootDomain>;
 
-fn raw_root(root: NotedRoot<TestNotedDomain>) -> NodeHash {
+fn raw_root(root: TxRoot<TestTxRootDomain>) -> NodeHash {
     NodeHash::from(*root.as_bytes())
 }
 
-enum OtherNotedDomain {}
+enum OtherTxRootDomain {}
 
-impl NotedTreeDomain for OtherNotedDomain {
+impl TxRootTreeDomain for OtherTxRootDomain {
     type Entry = ([u8; 32], u64);
 
     fn leaf_value(entry: &Self::Entry) -> [u8; 32] {
         entry.0
     }
 
-    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, TxRootError> {
         Ok(entry.1)
     }
 
@@ -49,15 +49,15 @@ impl NotedTreeDomain for OtherNotedDomain {
     }
 }
 
-fn validate_noted_path(
+fn validate_tx_root_path(
     root: &NodeHash,
     leaf_index: usize,
     leaf_count: usize,
     proof: &[u8],
     entry_hash: &[u8; HASH_SIZE],
     leaf_width: u64,
-) -> Result<NotedPath, NotedError> {
-    crate::noted::validate_noted_path::<TestNotedDomain>(
+) -> Result<TxRootOpening, TxRootError> {
+    crate::tx_root::validate_tx_root_path::<TestTxRootDomain>(
         root, leaf_index, leaf_count, proof, entry_hash, leaf_width,
     )
 }
@@ -80,10 +80,10 @@ fn leaves(sizes: &[u64]) -> Vec<([u8; HASH_SIZE], u64)> {
 #[test]
 fn proof_does_not_verify_under_another_domain() {
     let leaves = leaves(&[1, 2, 3]);
-    let tree = TestNotedTree::from_entries(&leaves).unwrap();
+    let tree = TestTxRootTree::from_entries(&leaves).unwrap();
     let proof = tree.proof(1).unwrap();
     assert_eq!(
-        crate::noted::validate_noted_path::<OtherNotedDomain>(
+        crate::tx_root::validate_tx_root_path::<OtherTxRootDomain>(
             &raw_root(tree.root()),
             1,
             3,
@@ -91,28 +91,28 @@ fn proof_does_not_verify_under_another_domain() {
             &leaves[1].0,
             leaves[1].1,
         ),
-        Err(NotedError::RootMismatch)
+        Err(TxRootError::RootMismatch)
     );
 }
 
 #[test]
-fn empty_noted_tree_root_is_32_zero_bytes() {
+fn empty_tx_root_tree_root_is_32_zero_bytes() {
     assert_eq!(
-        TestNotedTree::from_entries(&[]).map(|tree| (
+        TestTxRootTree::from_entries(&[]).map(|tree| (
             tree.leaf_count(),
             tree.total_width(),
             *tree.root().as_bytes()
         )),
         Ok((0, 0, [0; HASH_SIZE]))
     );
-    let tree = TestNotedTree::from_entries(&[]).unwrap();
+    let tree = TestTxRootTree::from_entries(&[]).unwrap();
     assert_eq!(
-        noted_count_root::<TestNotedDomain>(&NodeHash::from([9; HASH_SIZE]), 0).unwrap(),
+        tx_root_count_root::<TestTxRootDomain>(&NodeHash::from([9; HASH_SIZE]), 0).unwrap(),
         raw_root(tree.root())
     );
 
     let mut wrapped = Vec::with_capacity(100);
-    let tag_hash = Sha256::digest(TestNotedDomain::count_hash_domain().name().as_bytes());
+    let tag_hash = Sha256::digest(TestTxRootDomain::count_hash_domain().name().as_bytes());
     wrapped.extend_from_slice(&tag_hash);
     wrapped.extend_from_slice(&tag_hash);
     wrapped.extend_from_slice(&[0; HASH_SIZE]);
@@ -120,14 +120,14 @@ fn empty_noted_tree_root_is_32_zero_bytes() {
     assert_ne!(tree.root().as_bytes(), Sha256::digest(&wrapped).as_slice());
 
     assert_eq!(
-        validate_noted_path(&raw_root(tree.root()), 0, 0, &[], &[0; HASH_SIZE], 1),
-        Err(NotedError::LeafIndexOutOfRange {
+        validate_tx_root_path(&raw_root(tree.root()), 0, 0, &[], &[0; HASH_SIZE], 1),
+        Err(TxRootError::LeafIndexOutOfRange {
             leaf_index: 0,
             leaf_count: 0,
         })
     );
     assert_eq!(
-        validate_noted_path(
+        validate_tx_root_path(
             &NodeHash::from([1; HASH_SIZE]),
             0,
             0,
@@ -135,11 +135,11 @@ fn empty_noted_tree_root_is_32_zero_bytes() {
             &[0; HASH_SIZE],
             1
         ),
-        Err(NotedError::RootMismatch)
+        Err(TxRootError::RootMismatch)
     );
     assert_eq!(
         tree.proof(0),
-        Err(NotedError::LeafIndexOutOfRange {
+        Err(TxRootError::LeafIndexOutOfRange {
             leaf_index: 0,
             leaf_count: 0,
         })
@@ -150,23 +150,23 @@ fn empty_noted_tree_root_is_32_zero_bytes() {
 fn builder_rejects_zero_sizes_and_overflow() {
     for (sizes, leaf_index) in [(&[0, 1, 1][..], 0), (&[1, 0, 1], 1), (&[1, 1, 0], 2)] {
         assert!(matches!(
-            TestNotedTree::from_entries(&leaves(sizes)),
-            Err(NotedError::ZeroSizeLeaf { leaf_index: actual }) if actual == leaf_index
+            TestTxRootTree::from_entries(&leaves(sizes)),
+            Err(TxRootError::ZeroSizeLeaf { leaf_index: actual }) if actual == leaf_index
         ));
     }
     assert!(matches!(
-        TestNotedTree::from_entries(&leaves(&[u64::MAX, 1])),
-        Err(NotedError::OffsetOverflow { leaf_index: 1 })
+        TestTxRootTree::from_entries(&leaves(&[u64::MAX, 1])),
+        Err(TxRootError::OffsetOverflow { leaf_index: 1 })
     ));
 }
 
 #[test]
 fn verifier_rejects_bad_indexes_and_lengths_before_hashing() {
     let entries = leaves(&[1, 2, 3]);
-    let tree = TestNotedTree::from_entries(&entries).unwrap();
+    let tree = TestTxRootTree::from_entries(&entries).unwrap();
     let proof = tree.proof(1).unwrap();
     assert_eq!(
-        validate_noted_path(
+        validate_tx_root_path(
             &raw_root(tree.root()),
             0,
             0,
@@ -174,10 +174,10 @@ fn verifier_rejects_bad_indexes_and_lengths_before_hashing() {
             &entries[1].0,
             entries[1].1
         ),
-        Err(NotedError::RootMismatch)
+        Err(TxRootError::RootMismatch)
     );
     assert_eq!(
-        validate_noted_path(
+        validate_tx_root_path(
             &raw_root(tree.root()),
             3,
             3,
@@ -185,7 +185,7 @@ fn verifier_rejects_bad_indexes_and_lengths_before_hashing() {
             &entries[1].0,
             entries[1].1
         ),
-        Err(NotedError::LeafIndexOutOfRange {
+        Err(TxRootError::LeafIndexOutOfRange {
             leaf_index: 3,
             leaf_count: 3,
         })
@@ -193,7 +193,7 @@ fn verifier_rejects_bad_indexes_and_lengths_before_hashing() {
     let extra = [proof.as_slice(), &[0_u8; 40]].concat();
     for bad in [&proof[..proof.len() - 40], extra.as_slice()] {
         assert!(matches!(
-            validate_noted_path(
+            validate_tx_root_path(
                 &raw_root(tree.root()),
                 1,
                 3,
@@ -201,7 +201,7 @@ fn verifier_rejects_bad_indexes_and_lengths_before_hashing() {
                 &entries[1].0,
                 entries[1].1
             ),
-            Err(NotedError::InvalidProofLength { .. })
+            Err(TxRootError::InvalidProofLength { .. })
         ));
     }
 }
@@ -212,18 +212,18 @@ fn count_root_rejects_an_out_of_range_leaf_count() {
         return;
     };
     assert_eq!(
-        noted_count_root::<TestNotedDomain>(&NodeHash::from([0; HASH_SIZE]), leaf_count),
-        Err(NotedError::LeafCountOutOfRange { leaf_count })
+        tx_root_count_root::<TestTxRootDomain>(&NodeHash::from([0; HASH_SIZE]), leaf_count),
+        Err(TxRootError::LeafCountOutOfRange { leaf_count })
     );
 }
 
 #[test]
 fn wrong_count_fails_when_the_path_shape_is_the_same() {
     let entries = leaves(&[1, 2, 3]);
-    let tree = TestNotedTree::from_entries(&entries).unwrap();
+    let tree = TestTxRootTree::from_entries(&entries).unwrap();
     let proof = tree.proof(0).unwrap();
     assert_eq!(
-        validate_noted_path(
+        validate_tx_root_path(
             &raw_root(tree.root()),
             0,
             4,
@@ -231,7 +231,7 @@ fn wrong_count_fails_when_the_path_shape_is_the_same() {
             &entries[0].0,
             entries[0].1
         ),
-        Err(NotedError::RootMismatch)
+        Err(TxRootError::RootMismatch)
     );
 }
 
@@ -240,20 +240,21 @@ fn verifier_enforces_positive_widths_and_checked_addition() {
     let value = [7_u8; HASH_SIZE];
     // Zero leaf width is rejected even if the root was forged with width 0.
     let zero_leaf_root =
-        noted_count_root::<TestNotedDomain>(&noted_leaf::<TestNotedDomain>(&value, 0), 1).unwrap();
+        tx_root_count_root::<TestTxRootDomain>(&tx_root_leaf::<TestTxRootDomain>(&value, 0), 1)
+            .unwrap();
     assert_eq!(
-        validate_noted_path(&zero_leaf_root, 0, 1, &[], &value, 0),
-        Err(NotedError::ZeroSizeLeaf { leaf_index: 0 })
+        validate_tx_root_path(&zero_leaf_root, 0, 1, &[], &value, 0),
+        Err(TxRootError::ZeroSizeLeaf { leaf_index: 0 })
     );
 
     // Zero sibling width is rejected even if the root was forged with sibling width 0.
     let entries = leaves(&[1, 2]);
-    let tree = TestNotedTree::from_entries(&entries).unwrap();
+    let tree = TestTxRootTree::from_entries(&entries).unwrap();
     let mut zero_sibling = tree.proof(0).unwrap().into_bytes();
     set_width(&mut zero_sibling, 0, 0);
     let zero_sibling_root = unchecked_root(0, 2, &entries[0].0, entries[0].1, &zero_sibling);
     assert_eq!(
-        validate_noted_path(
+        validate_tx_root_path(
             &zero_sibling_root,
             0,
             2,
@@ -261,7 +262,7 @@ fn verifier_enforces_positive_widths_and_checked_addition() {
             &entries[0].0,
             entries[0].1
         ),
-        Err(NotedError::ZeroSiblingWidth)
+        Err(TxRootError::ZeroSiblingWidth)
     );
 
     // Overflowing sibling width is rejected before hashing the count root.
@@ -269,7 +270,7 @@ fn verifier_enforces_positive_widths_and_checked_addition() {
     set_width(&mut overflow_sibling, 0, u64::MAX);
     let overflow_root = unchecked_root(0, 2, &entries[0].0, entries[0].1, &overflow_sibling);
     assert_eq!(
-        validate_noted_path(
+        validate_tx_root_path(
             &overflow_root,
             0,
             2,
@@ -277,7 +278,7 @@ fn verifier_enforces_positive_widths_and_checked_addition() {
             &entries[0].0,
             entries[0].1
         ),
-        Err(NotedError::WidthOverflow)
+        Err(TxRootError::WidthOverflow)
     );
 }
 
@@ -293,7 +294,7 @@ fn unchecked_root(
     leaf_width: u64,
     proof: &[u8],
 ) -> NodeHash {
-    let mut root = noted_leaf::<TestNotedDomain>(entry_hash, leaf_width);
+    let mut root = tx_root_leaf::<TestTxRootDomain>(entry_hash, leaf_width);
     let mut width = leaf_width;
     for (step, side) in proof
         .chunks_exact(40)
@@ -303,32 +304,32 @@ fn unchecked_root(
         let sibling_width = u64::from_be_bytes(step[HASH_SIZE..].try_into().unwrap());
         root = match side {
             SiblingSide::Left => {
-                noted_node::<TestNotedDomain>(&sibling, sibling_width, &root, width)
+                tx_root_node::<TestTxRootDomain>(&sibling, sibling_width, &root, width)
             }
             SiblingSide::Right => {
-                noted_node::<TestNotedDomain>(&root, width, &sibling, sibling_width)
+                tx_root_node::<TestTxRootDomain>(&root, width, &sibling, sibling_width)
             }
         };
         width = width.wrapping_add(sibling_width);
     }
-    noted_count_root::<TestNotedDomain>(&root, leaf_count).unwrap()
+    tx_root_count_root::<TestTxRootDomain>(&root, leaf_count).unwrap()
 }
 
-fn noted_input() -> impl Strategy<Value = Vec<([u8; HASH_SIZE], u64)>> {
+fn tx_root_input() -> impl Strategy<Value = Vec<([u8; HASH_SIZE], u64)>> {
     prop::collection::vec((any::<[u8; HASH_SIZE]>(), 1_u64..=1_000_000), 1..=24)
 }
 
 proptest! {
     #[test]
-    fn random_trees_round_trip(leaves in noted_input()) {
-        let tree = TestNotedTree::from_entries(&leaves).unwrap();
+    fn random_trees_round_trip(leaves in tx_root_input()) {
+        let tree = TestTxRootTree::from_entries(&leaves).unwrap();
         let mut start = 0_u64;
         for (leaf_index, (value, size)) in leaves.iter().enumerate() {
             let end = start + size;
             let proof = tree.proof(leaf_index).unwrap();
             prop_assert_eq!(
-                validate_noted_path(&raw_root(tree.root()), leaf_index, leaves.len(), &proof, value, *size),
-                Ok(NotedPath { start, end, total_width: tree.total_width() })
+                validate_tx_root_path(&raw_root(tree.root()), leaf_index, leaves.len(), &proof, value, *size),
+                Ok(TxRootOpening { start, end, total_width: tree.total_width() })
             );
             start = end;
         }
@@ -341,13 +342,13 @@ proptest! {
         selector in any::<usize>(),
         replacement in any::<u8>(),
     ) {
-        let tree = TestNotedTree::from_entries(&leaves).unwrap();
+        let tree = TestTxRootTree::from_entries(&leaves).unwrap();
         let leaf_index = selector % leaves.len();
         let mut proof = tree.proof(leaf_index).unwrap().into_bytes();
         let byte_index = selector % proof.len();
         let original = proof[byte_index];
         proof[byte_index] = if replacement == original { original ^ 1 } else { replacement };
-        prop_assert!(validate_noted_path(
+        prop_assert!(validate_tx_root_path(
             &raw_root(tree.root()),
             leaf_index,
             leaves.len(),
@@ -358,13 +359,13 @@ proptest! {
     }
 
     #[test]
-    fn another_index_or_count_fails(leaves in noted_input(), selector in any::<usize>()) {
-        let tree = TestNotedTree::from_entries(&leaves).unwrap();
+    fn another_index_or_count_fails(leaves in tx_root_input(), selector in any::<usize>()) {
+        let tree = TestTxRootTree::from_entries(&leaves).unwrap();
         let leaf_index = selector % leaves.len();
         let proof = tree.proof(leaf_index).unwrap();
         let (value, size) = leaves[leaf_index];
         let other_index = if leaves.len() == 1 { 1 } else { (leaf_index + 1) % leaves.len() };
-        prop_assert!(validate_noted_path(
+        prop_assert!(validate_tx_root_path(
             &raw_root(tree.root()),
             other_index,
             leaves.len(),
@@ -375,7 +376,7 @@ proptest! {
 
         // A different count fails through either its shape or the count root.
         let other_count = leaves.len().checked_mul(2).unwrap();
-        prop_assert!(validate_noted_path(
+        prop_assert!(validate_tx_root_path(
             &raw_root(tree.root()),
             leaf_index,
             other_count,
@@ -386,7 +387,7 @@ proptest! {
 
         // A different leaf width fails root verification.
         let other_size = size.checked_add(1).unwrap();
-        prop_assert!(validate_noted_path(
+        prop_assert!(validate_tx_root_path(
             &raw_root(tree.root()),
             leaf_index,
             leaves.len(),
@@ -416,11 +417,11 @@ fn tx_root_domain_opens_chunk_ranges_and_total_width() {
         tx_root_entry(2, 4, 4),
         tx_root_entry(3, 9, 4),
     ];
-    let tree = NotedTree::<TxRootDomain>::from_entries(&entries).unwrap();
-    let root = NotedRoot::<TxRootDomain>::from_header(*tree.root().as_bytes());
+    let tree = TxRootTree::<TxRootDomain>::from_entries(&entries).unwrap();
+    let root = TxRoot::<TxRootDomain>::from_header(*tree.root().as_bytes());
     assert_eq!(root, tree.root());
     assert_eq!(
-        NotedRoot::<TxRootDomain>::from_anchor(*tree.root().as_bytes()),
+        TxRoot::<TxRootDomain>::from_anchor(*tree.root().as_bytes()),
         tree.root()
     );
     let mut start = 0_u64;
@@ -429,13 +430,13 @@ fn tx_root_domain_opens_chunk_ranges_and_total_width() {
         assert_eq!(proof.len() % 40, 0);
         assert!(proof.len() / 40 <= 32);
         let (opened, total_width) =
-            verify_noted_path(&root, index, entries.len(), &proof, entry).unwrap();
+            verify_tx_root_path(&root, index, entries.len(), &proof, entry).unwrap();
         let width = checked_tx_chunk_count(entry.data_size, entry.chunk_size).unwrap();
         assert_eq!(opened.start, start);
         assert_eq!(opened.end - opened.start, width);
         assert_eq!(total_width, 6);
         start = opened.end;
-        let stored = NotedProof::<TxRootDomain>::from_database(proof.clone().into_bytes());
+        let stored = TxRootPath::<TxRootDomain>::from_database(proof.clone().into_bytes());
         assert_eq!(stored.as_bytes(), proof.as_bytes());
     }
     assert_eq!(start, 6);
@@ -445,25 +446,28 @@ fn tx_root_domain_opens_chunk_ranges_and_total_width() {
     let mut changed = entries[0];
     changed.tx_id[0] ^= 1;
     assert_eq!(
-        verify_noted_path(&root, 0, entries.len(), &proof, &changed),
-        Err(NotedVerifyError::Noted(NotedError::RootMismatch))
+        verify_tx_root_path(&root, 0, entries.len(), &proof, &changed),
+        Err(TxRootVerifyError::TxRoot(TxRootError::RootMismatch))
     );
     changed = entries[0];
     changed.chunk_size = 8;
     assert_eq!(
-        verify_noted_path(&root, 0, entries.len(), &proof, &changed),
-        Err(NotedVerifyError::Noted(NotedError::RootMismatch))
+        verify_tx_root_path(&root, 0, entries.len(), &proof, &changed),
+        Err(TxRootVerifyError::TxRoot(TxRootError::RootMismatch))
     );
 
-    assert_eq!(checked_tx_chunk_count(1, 0), Err(NotedError::ChunkSizeZero));
-    assert_eq!(checked_tx_chunk_count(0, 4), Err(NotedError::DataSizeZero));
+    assert_eq!(
+        checked_tx_chunk_count(1, 0),
+        Err(TxRootError::ChunkSizeZero)
+    );
+    assert_eq!(checked_tx_chunk_count(0, 4), Err(TxRootError::DataSizeZero));
     // Single-leaf tree has depth 0, so proof is 0 bytes.
-    let one = NotedTree::<TxRootDomain>::from_entries(&entries[..1]).unwrap();
+    let one = TxRootTree::<TxRootDomain>::from_entries(&entries[..1]).unwrap();
     assert_eq!(one.proof(0).unwrap().len(), 0);
     assert_eq!(
-        verify_noted_path(&one.root(), 0, 1, &one.proof(0).unwrap(), &entries[0]),
+        verify_tx_root_path(&one.root(), 0, 1, &one.proof(0).unwrap(), &entries[0]),
         Ok((0..2, 2))
     );
-    let empty = NotedTree::<TxRootDomain>::from_entries(&[]).unwrap();
+    let empty = TxRootTree::<TxRootDomain>::from_entries(&[]).unwrap();
     assert_eq!(empty.root().as_bytes(), &[0; HASH_SIZE]);
 }

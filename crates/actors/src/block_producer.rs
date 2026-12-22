@@ -1674,7 +1674,7 @@ pub trait BlockProdStrategy {
                 DataTransactionLedger::compute_tx_root_and_width(ledger.get_id(), txs, chunk_size)
                     .map_err(|error| {
                         let reason = match error {
-                            irys_types::data_tree::NotedError::ChunkRangeOverflow { .. } => {
+                            irys_types::data_tree::TxRootError::ChunkRangeOverflow { .. } => {
                                 "ledger_chunk_total_overflow"
                             }
                             _ => "invalid_tx_entry",
@@ -1685,7 +1685,7 @@ pub trait BlockProdStrategy {
                 .checked_add(block_chunks)
                 .ok_or_else(|| {
                     BlockProductionError::recoverable("ledger_chunk_total_overflow")(
-                        irys_types::data_tree::NotedError::ChunkRangeOverflow {
+                        irys_types::data_tree::TxRootError::ChunkRangeOverflow {
                             start: parent_total_chunks,
                             width: block_chunks,
                         },
@@ -2461,7 +2461,7 @@ fn checked_expiry_ledger_total(
     ledger: DataLedger,
 ) -> Result<u64, ledger_expiry::LedgerExpiryError> {
     checked_ledger_total_chunks(parent_total, txs, chunk_size).map_err(|error| match error {
-        irys_types::data_tree::NotedError::ChunkRangeOverflow { .. } => {
+        irys_types::data_tree::TxRootError::ChunkRangeOverflow { .. } => {
             ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger }
         }
         other => ledger_expiry::LedgerExpiryError::Other(eyre!(
@@ -3045,7 +3045,7 @@ mod tests {
             (None, None, None, Ok(())),
             (None, None, Some(1), Ok(())),
             (Some(vec![1]), Some(vec![2]), Some(1), Ok(())),
-            // A 1-tx block has a 0-byte noted tx_path (depth 0, no sibling steps).
+            // A 1-tx block has a 0-byte tx_root tx_path (depth 0, no sibling steps).
             (Some(vec![]), Some(vec![2]), Some(1), Ok(())),
             (Some(vec![1]), Some(vec![2]), None, Err(PoALedgerIdMissing)),
             (Some(vec![1]), None, Some(1), Err(PoAPathsNotCanonical)),

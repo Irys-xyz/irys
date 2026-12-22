@@ -1079,7 +1079,7 @@ fn reference_matches_negative_vectors() {
 mod differential {
     use super::{BTreeSet, Geometry, Hash, MOD251, Rejection, pattern_bytes, reference, to_usize};
     use irys_data_tree::{
-        DataCommitment, DataTree, Geometry as CrateGeometry, NotedTree, TxRootDomain, TxRootEntry,
+        DataCommitment, DataTree, Geometry as CrateGeometry, TxRootDomain, TxRootEntry, TxRootTree,
         VerifyError, depth,
     };
     use rstest::rstest;
@@ -1578,7 +1578,7 @@ mod differential {
             .collect();
 
         let dom = &reference::TEST_NOTED_DOMAIN;
-        let tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("noted tx_root tree");
+        let tree = TxRootTree::<TxRootDomain>::from_entries(&entries).expect("tx_root tree");
         let ref_root = reference::noted_root(dom, &ref_leaves);
         assert_eq!(tree.root().as_bytes(), &ref_root);
 

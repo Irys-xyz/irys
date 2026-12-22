@@ -366,14 +366,14 @@ async fn test_rocks_v1_term_ledger_data_poa() -> eyre::Result<()> {
         if is_data_poa(&block.poa, DataLedger::OneYear) {
             assert!(
                 block.poa.tx_path.as_ref().is_some_and(|p| p.0.is_empty()),
-                "single-tx OneYear block must have a 0-byte noted tx_path"
+                "single-tx OneYear block must have a 0-byte tx_root tx_path"
             );
             seen_1y = true;
         }
         if is_data_poa(&block.poa, DataLedger::ThirtyDay) {
             assert!(
                 block.poa.tx_path.as_ref().is_some_and(|p| p.0.is_empty()),
-                "single-tx ThirtyDay block must have a 0-byte noted tx_path"
+                "single-tx ThirtyDay block must have a 0-byte tx_root tx_path"
             );
             seen_30d = true;
         }

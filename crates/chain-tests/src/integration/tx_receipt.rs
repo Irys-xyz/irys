@@ -8,7 +8,7 @@ use irys_testing_utils::initialize_tracing;
 use irys_types::{
     BlockHeaderProof, DataLedger, H256, IrysBlockHeader, NodeConfig, TxReceipt, TxReceiptError,
     TxReceiptStatus, TxRootAnchor,
-    data_tree::{Geometry, NotedVerifyError},
+    data_tree::{Geometry, TxRootVerifyError},
     irys::IrysSigner,
     verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_proof,
 };
@@ -229,8 +229,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         };
         assert_eq!(
             wrong_geo,
-            Err(TxReceiptError::TransactionPath(NotedVerifyError::Noted(
-                irys_data_tree::NotedError::RootMismatch
+            Err(TxReceiptError::TransactionPath(TxRootVerifyError::TxRoot(
+                irys_data_tree::TxRootError::RootMismatch
             ))),
             "{wrong_geo:?}"
         );
@@ -494,7 +494,7 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
     let p2 = pending2.proof.tx_path.as_ref();
     eyre::ensure!(
         p2.len().is_multiple_of(40),
-        "tx path not 40-byte noted steps"
+        "tx path not 40-byte tx_root steps"
     );
     let expected_chunks = ledger_total(&b2, DataLedger::Submit)? - prev2;
     assert_eq!(v2.block_chunk_range(), 0..expected_chunks);

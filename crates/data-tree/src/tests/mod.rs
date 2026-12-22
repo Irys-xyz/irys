@@ -7,7 +7,6 @@ mod geometry_binding;
 mod geometry_props;
 mod ingress;
 mod negative;
-mod noted;
 mod panic_freedom;
 mod props;
 mod range;
@@ -16,10 +15,11 @@ mod shape;
 mod size_proof;
 mod strategies;
 mod tags;
+mod tx_root;
 mod vectors;
 
 use crate::types::{DataCommitment, DataPath, DataRoot, IngressPath, IngressRoot, NodeHash};
-use crate::{Geometry, NotedError, NotedTreeDomain, TaggedHashDomain, VerifyError};
+use crate::{Geometry, TaggedHashDomain, TxRootError, TxRootTreeDomain, VerifyError};
 
 /// `be32(c) ‖ R_c`, the start of a chunk path (spec §5).
 fn chunk_root_item(chunk_index: u32, chunk_root: &NodeHash) -> Vec<u8> {
@@ -215,31 +215,31 @@ fn verify_ingress_segment(
 }
 
 #[derive(Debug)]
-pub(super) enum TestNotedDomain {}
+pub(super) enum TestTxRootDomain {}
 
-impl NotedTreeDomain for TestNotedDomain {
+impl TxRootTreeDomain for TestTxRootDomain {
     type Entry = ([u8; 32], u64);
 
     fn leaf_value(entry: &Self::Entry) -> [u8; 32] {
         entry.0
     }
 
-    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, TxRootError> {
         Ok(entry.1)
     }
 
     fn leaf_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/noted-tree/leaf");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/tx-root-tree/leaf");
         &DOMAIN
     }
 
     fn node_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/noted-tree/node");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/tx-root-tree/node");
         &DOMAIN
     }
 
     fn count_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/noted-tree/count");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/tx-root-tree/count");
         &DOMAIN
     }
 }

@@ -9,7 +9,7 @@ use irys_api_client::{
     VerifiedReceipt,
 };
 use irys_chain::IrysNodeCtx;
-use irys_data_tree::{NotedError, NotedVerifyError};
+use irys_data_tree::{TxRootError, TxRootVerifyError};
 use irys_macros_diag_slow::diag_slow;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
@@ -459,7 +459,7 @@ impl Nodes<'_> {
             .expect_err("flipped root must fail");
         assert_eq!(
             verify_error(err),
-            TxReceiptError::TransactionPath(NotedVerifyError::Noted(NotedError::RootMismatch))
+            TxReceiptError::TransactionPath(TxRootVerifyError::TxRoot(TxRootError::RootMismatch))
         );
         Ok(())
     }
@@ -607,7 +607,7 @@ async fn reject_bad_receipts(
     let sibling = fetch_receipt(nodes.client, nodes.peer, sibling_id, DataLedger::Submit).await?;
     eyre::ensure!(sibling.proof.tx_id == sibling_id);
 
-    let path_err = |e: NotedError| TxReceiptError::TransactionPath(NotedVerifyError::Noted(e));
+    let path_err = |e: TxRootError| TxReceiptError::TransactionPath(TxRootVerifyError::TxRoot(e));
     for (rw, expected) in [
         (
             ReceiptRewrite::Replace(sibling),
@@ -625,22 +625,22 @@ async fn reject_bad_receipts(
         ),
         (
             ReceiptRewrite::FlipSiblingByte,
-            path_err(NotedError::RootMismatch),
+            path_err(TxRootError::RootMismatch),
         ),
         (
             ReceiptRewrite::IncrementBlockTotal,
-            path_err(NotedError::RootMismatch),
+            path_err(TxRootError::RootMismatch),
         ),
         (
             ReceiptRewrite::TruncatePath,
-            path_err(NotedError::InvalidProofLength {
+            path_err(TxRootError::InvalidProofLength {
                 expected: path_len,
                 actual: path_len - 1,
             }),
         ),
         (
             ReceiptRewrite::ExtendPath,
-            path_err(NotedError::InvalidProofLength {
+            path_err(TxRootError::InvalidProofLength {
                 expected: path_len,
                 actual: path_len + 1,
             }),

@@ -123,7 +123,7 @@ pub struct DataRootInfo {
     pub data_root: DataRoot,
 }
 
-/// Inputs for the noted transaction entry. RocksDB uses the binding in the
+/// Inputs for the `tx_root` transaction entry. RocksDB uses the binding in the
 /// registration batch and persists the placement, not the path or binding.
 /// Mining rebuilds the proof from the consensus database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
@@ -185,17 +185,17 @@ impl TxLeafBinding {
         irys_types::data_tree::data_commitment(geometry, DataRoot(self.data_root), self.data_size)
     }
 
-    /// Check the storage key and the noted wire-path shape for this binding.
+    /// Check the storage key and the `tx_root` wire-path shape for this binding.
     ///
     /// This check does not walk the path to a root. The path does not contain
     /// trusted directions. PoA validation gets the directions and the root from the
     /// block data.
     pub fn check_stored_path(&self, path_hash: H256, tx_path: &[u8]) -> eyre::Result<()> {
-        const NOTED_STEP: usize = 32 + size_of::<u64>();
+        const TX_ROOT_STEP: usize = 32 + size_of::<u64>();
         eyre::ensure!(
-            tx_path.len().is_multiple_of(NOTED_STEP)
+            tx_path.len().is_multiple_of(TX_ROOT_STEP)
                 && tx_path.len() <= irys_types::max_tx_path_len(),
-            "stored tx_path length is not 40 bytes times 0 to 32 noted steps"
+            "stored tx_path length is not 40 bytes times 0 to 32 tx_root steps"
         );
         eyre::ensure!(
             crate::tx_path_derive::tx_path_hash(self.tx_entry_hash(), tx_path) == path_hash,
@@ -245,7 +245,7 @@ mod tests {
         assert!(rest.is_empty());
 
         let tree =
-            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+            irys_types::data_tree::TxRootTree::<irys_types::data_tree::TxRootDomain>::from_entries(
                 &[decoded.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
             )
             .expect("positive data size");

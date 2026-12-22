@@ -248,7 +248,7 @@ Example (version 1 receipt body; `headerProof` is omitted for version 1 blocks):
     "dataSize": "524289",
     "prefixSize": "32",
     "metadataFormat": 1,
-    "txPath": "base64url-noted-proof"
+    "txPath": "base64url-tx-root-path"
   },
   "status": "pending"
 }
