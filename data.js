@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797900455996,
+  "lastUpdate": 1797902206564,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -28987,6 +28987,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000097,
             "range": "± 0.000004",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "139b219d6fff182762db07bcfe4e987077a526a2",
+          "message": "refactor!: production node code reduction, RocksDB storage consolidation, hardening, and hot-path perf (#1943)\n\n* refactor: production node code reduction, hardening, and rebase onto master\n\nLinear rebase of the production code-reduction and hardening series (previously\ndmac/code-reduction @ 917b34c22) onto origin/master (fff1fb833).\n\nKey changes reconciled with master (#1857, #1927, #1931, #1932, #1934, #1935):\n- Storage & RocksDB: remove legacy MDBX submodule index and intervals.json; store\n  chunk intervals in RocksDB with batched write-ahead WAL syncs, single-snapshot\n  placement lookups, per-submodule fence/live-label reconciliation, round-robin\n  uncovered-retry rotation, and v1 pending_body_migrations retirement + cleanup;\n  fold crates/storage into irys-database; preserve #1857 per-partition packing\n  rebind order and #1932 AfterOccupyIntervalRead lock invariants.\n- Actors & data sync: remove BodyMigrationWorker, fold ChunkMigrationService into\n  StorageModuleService (preserving #1857 cancelled-registration index heal), drop\n  BlockDiscoveryService actor, unify ingress-proof lifecycle, chunk ingress, and\n  CacheService commit-held block-tree snapshot pruning; simplify DataSyncService\n  and ChunkOrchestrator with #1857 packing/assignment snapshot guards.\n- P2P, types & API: sunset Gossip V1 (retaining 3 read-only GET rolling-upgrade\n  shims: /gossip/info, /gossip/block-index, /gossip/peer-list), consolidate V2\n  wire types with #1931 data_root naming, and deduplicate HTTP/gossip/pricing/types\n  boilerplate.\n\n* perf(domain,actors): zero-copy pooled recall reads and parallel solution hashing\n\n* perf(actors,domain,types): dedicated cache writer thread, in-place signer leaf, single-lookup enqueue\n\n* fix(types): restore split_interval for nvidia feature builds\n\n* refactor(tests): consolidate redundant test suites across workspace\n\nConsolidates repetitive single-condition tests into multi-condition scenario\ntests and rstest matrices across 36 files in irys-actors, irys-domain,\nirys-database, irys-p2p, irys-types, irys-api-client, irys-api-server,\nirys-cli, irys-data-tree, and irys-chain-tests while preserving all\nprotocol invariants, coverage, and minor test/helper deduplication.\n\n* chore(cov): port llvm-cov-diff tooling and disjoint test trims from #1992\n\nPorts production-only coverage diffing (scripts/util/llvm-cov-diff.py,\nxtask coverage.json export, coverage.yml summary) and disjoint test\nconsolidations across crates/data-tree, crates/actors, crates/chain,\nand crates/chain-tests from #1992.\n\n* chore: remove generated pycache bytecode from scripts/util\n\n* fix(test): silence nvidia-feature dead_code warning on LegacyPack helper\n\n* fix: address multireview findings across storage, networking, coverage, and cleanup\n\n* Consolidate tests and reduce bloat from #1948 merge",
+          "timestamp": "2026-12-21T16:57:03-08:00",
+          "tree_id": "0ccb0bfa8a26c8117a2bdf0a46fb253427c35c37",
+          "url": "https://github.com/Irys-xyz/irys/commit/139b219d6fff182762db07bcfe4e987077a526a2"
+        },
+        "date": 1797902202500,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008058,
+            "range": "± 0.000691",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.095598,
+            "range": "± 0.005658",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.944307,
+            "range": "± 0.027962",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.296483,
+            "range": "± 0.11236",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.067032,
+            "range": "± 0.001598",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 657.00929,
+            "range": "± 5.971006",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 893.519574,
+            "range": "± 47.648261",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.089997,
+            "range": "± 0.001067",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 906.230781,
+            "range": "± 7.763295",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1180.851044,
+            "range": "± 5.082433",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026552,
+            "range": "± 0.000581",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 139.017547,
+            "range": "± 1.284887",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.598238,
+            "range": "± 1.323102",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000001",
             "unit": "ms/iter"
           }
         ]
