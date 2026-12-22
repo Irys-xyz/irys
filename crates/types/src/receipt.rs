@@ -703,7 +703,7 @@ mod tests {
         irys::IrysSigner,
     };
     use irys_data_tree::{
-        Geometry, TxRootDomain, TxRootError as TRE, TxRootTree, TxRootVerifyError as TRVE,
+        Geometry, TxRootDomain, TxRootError as TxRootErr, TxRootTree, TxRootVerifyError as TRVE,
     };
     use rstest::rstest;
 
@@ -898,7 +898,7 @@ mod tests {
     fn assert_root_mismatch(res: Result<VerifiedTxReceipt, E>) {
         assert_eq!(
             res,
-            Err(E::TransactionPath(TRVE::TxRoot(TRE::RootMismatch))),
+            Err(E::TransactionPath(TRVE::TxRoot(TxRootErr::RootMismatch))),
             "{res:?}"
         );
     }
@@ -1047,7 +1047,7 @@ mod tests {
             ),
             (
                 |a| a.tx_root = H256::repeat_byte(9),
-                E::TransactionPath(TRVE::TxRoot(TRE::RootMismatch)),
+                E::TransactionPath(TRVE::TxRoot(TxRootErr::RootMismatch)),
             ),
         ];
         for (edit, exp) in cases {
@@ -1090,7 +1090,7 @@ mod tests {
         let r_cnt = with_r(&f3.receipt, |r| r.proof.leaf_count += 1);
         assert_eq!(
             v_anchor(&r_cnt, &f3.anchor()),
-            Err(E::TransactionPath(TRVE::TxRoot(TRE::RootMismatch)))
+            Err(E::TransactionPath(TRVE::TxRoot(TxRootErr::RootMismatch)))
         );
 
         let f = Fixture::two();
@@ -1423,7 +1423,7 @@ mod tests {
     fn zero_data_size_fails_before_root_hashing() {
         let f = Fixture::two();
         let changed = with_r(&f.receipt, |r| r.proof.data_size = 0);
-        let exp = Err(E::TransactionPath(TRVE::TxRoot(TRE::DataSizeZero)));
+        let exp = Err(E::TransactionPath(TRVE::TxRoot(TxRootErr::DataSizeZero)));
         assert_eq!(v_hdr(&changed, &f.header), exp);
         assert_eq!(v_anchor(&changed, &f.anchor()), exp);
     }
@@ -1461,7 +1461,7 @@ mod tests {
             assert!(matches!(
                 v_hdr(&r, &f.header),
                 Err(E::TransactionPath(TRVE::TxRoot(
-                    TRE::InvalidProofLength { .. }
+                    TxRootErr::InvalidProofLength { .. }
                 )))
             ));
         }
