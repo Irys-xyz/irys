@@ -127,7 +127,7 @@ pub struct ConsensusConfig {
     /// When enabled, nodes will reconstruct the data_root from locally available chunks and
     /// verify ingress proofs, enforcing data availability at validation time.
     /// Defaults to `false` to preserve current behavior.
-    #[serde(default = "default_disable_full_ingress_proof_validation")]
+    #[serde(default)]
     pub enable_full_ingress_proof_validation: bool,
 
     /// Target number of years data should be preserved on the network
@@ -200,12 +200,6 @@ fn default_max_future_timestamp_drift_millis() -> u128 {
     15_000
 }
 
-/// Default for `enable_full_ingress_proof_validation` when the field is not
-/// present in the provided TOML. This preserves current behavior.
-fn default_disable_full_ingress_proof_validation() -> bool {
-    false
-}
-
 /// Segment size a config gets when it omits `segments_per_chunk`.
 pub const DEFAULT_SEGMENT_SIZE: u64 = 4 * 1024;
 
@@ -246,6 +240,7 @@ pub enum ConsensusOptions {
     Custom(ConsensusConfig),
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl ConsensusOptions {
     pub fn extend_genesis_accounts(
         &mut self,
@@ -361,6 +356,7 @@ impl IrysRethConfig {
 
     /// The pinned genesis EVM state root, or `None` when the genesis state is
     /// specified inline via `alloc`.
+    #[cfg(test)]
     pub fn genesis_state_root(&self) -> Option<B256> {
         match &self.genesis_evm_state {
             GenesisEvmState::StateRoot(root) => Some(*root),
@@ -372,6 +368,7 @@ impl IrysRethConfig {
     ///
     /// Panics if the genesis state is pinned via a state root, since inline
     /// allocations and a pinned state root are mutually exclusive.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn alloc_mut(&mut self) -> &mut BTreeMap<Address, GenesisAccount> {
         match &mut self.genesis_evm_state {
             GenesisEvmState::Alloc(alloc) => alloc,
@@ -382,6 +379,7 @@ impl IrysRethConfig {
     }
 
     /// Extend the genesis allocations with additional accounts
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn extend_accounts(
         &mut self,
         accounts: impl IntoIterator<Item = (Address, GenesisAccount)>,
@@ -697,11 +695,13 @@ impl ConsensusConfig {
     }
 
     /// Convert years to epochs based on network parameters
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn years_to_epochs(&self, years: u64) -> u64 {
         years * self.epochs_per_year()
     }
 
     /// Compute cost per chunk per epoch from annual cost per GB
+    #[cfg(test)]
     pub fn cost_per_chunk_per_epoch(&self) -> Result<Amount<(CostPerChunk, Usd)>> {
         Self::compute_cost_per_chunk_per_epoch(
             self.annual_cost_per_gb,

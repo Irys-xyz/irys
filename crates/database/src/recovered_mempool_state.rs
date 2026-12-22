@@ -1,68 +1,61 @@
 use std::{collections::HashMap, path::Path};
 
 use irys_types::{CommitmentTransaction, DataTransactionHeader, H256};
+use serde::de::DeserializeOwned;
 
 pub struct RecoveredMempoolState {
     pub commitment_txs: HashMap<H256, CommitmentTransaction>,
     pub storage_txs: HashMap<H256, DataTransactionHeader>,
 }
 
+async fn load_json_dir<T: DeserializeOwned>(
+    dir: &Path,
+    key_fn: impl Fn(&T) -> H256,
+) -> HashMap<H256, T> {
+    let mut map = HashMap::new();
+    if dir.exists()
+        && let Ok(mut entries) = tokio::fs::read_dir(dir).await
+    {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+
+            match tokio::fs::read_to_string(&path).await {
+                Ok(json) => match serde_json::from_str::<T>(&json) {
+                    Ok(tx) => {
+                        map.insert(key_fn(&tx), tx);
+                    }
+                    Err(_) => tracing::warn!("Failed to parse {:?}", path),
+                },
+                Err(_) => tracing::debug!("Failed to read {:?}", path),
+            }
+        }
+    }
+    map
+}
+
 impl RecoveredMempoolState {
     pub async fn load_from_disk(mempool_dir: &Path, remove_files: bool) -> Self {
-        let commitment_tx_path = mempool_dir.join("commitment_tx");
-        let storage_tx_path = mempool_dir.join("storage_tx");
-        let mut commitment_txs = HashMap::new();
-        let mut storage_txs = HashMap::new();
-
         // if the mempool directory does not exist, then return empty struct
         if !mempool_dir.exists() {
             return Self {
-                commitment_txs,
-                storage_txs,
+                commitment_txs: HashMap::new(),
+                storage_txs: HashMap::new(),
             };
         }
 
-        if commitment_tx_path.exists()
-            && let Ok(mut entries) = tokio::fs::read_dir(&commitment_tx_path).await
-        {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-
-                match tokio::fs::read_to_string(&path).await {
-                    Ok(json) => match serde_json::from_str::<CommitmentTransaction>(&json) {
-                        Ok(tx) => {
-                            commitment_txs.insert(tx.id(), tx);
-                        }
-                        Err(_) => tracing::warn!("Failed to parse {:?}", path),
-                    },
-                    Err(_) => tracing::debug!("Failed to read {:?}", path),
-                }
-            }
-        }
-
-        if storage_tx_path.exists()
-            && let Ok(mut entries) = tokio::fs::read_dir(&storage_tx_path).await
-        {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-
-                match tokio::fs::read_to_string(&path).await {
-                    Ok(json) => match serde_json::from_str::<DataTransactionHeader>(&json) {
-                        Ok(tx) => {
-                            storage_txs.insert(tx.id, tx);
-                        }
-                        Err(_) => tracing::warn!("Failed to parse {:?}", path),
-                    },
-                    Err(_) => tracing::debug!("Failed to read {:?}", path),
-                }
-            }
-        }
+        let commitment_txs = load_json_dir(
+            &mempool_dir.join("commitment_tx"),
+            CommitmentTransaction::id,
+        )
+        .await;
+        let storage_txs = load_json_dir(
+            &mempool_dir.join("storage_tx"),
+            |tx: &DataTransactionHeader| tx.id,
+        )
+        .await;
 
         // Remove the mempool directory if requested
         if remove_files && let Err(e) = tokio::fs::remove_dir_all(mempool_dir).await {

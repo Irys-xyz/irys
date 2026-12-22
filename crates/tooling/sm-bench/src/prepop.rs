@@ -4,16 +4,15 @@
 //! chunk rows. Puts are idempotent. The counter in `bench-prepop.json` advances
 //! only after a commit. One data commitment keeps one data size: a count that ends
 //! inside a tx is final, and a batch that would write a different size for a
-//! stored root is refused. No `PendingBodyMigrationsByOffset` rows are written:
-//! those are a work backlog, not index bulk.
+//! stored root is refused.
 
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::Path;
 
 use eyre::{WrapErr as _, eyre};
+use irys_database::submodule::RocksWrite;
 use irys_database::submodule::tables::{DataRootInfo, TxLeafBinding};
-use irys_database::submodule::{SubmoduleStore as _, SubmoduleWrite};
 use irys_database::tx_path_derive::tx_path_hash;
 use irys_domain::StorageModule;
 use irys_types::data_tree::{Geometry, NotedTree, TxRootDomain};
@@ -56,9 +55,8 @@ pub(crate) fn prepopulate(
         .get_submodule(PartitionChunkOffset::from(0_u32))
         .ok_or_else(|| eyre!("storage module has no submodule at offset 0"))?;
     let geometry = module.config.data_tree_geometry();
-    // MDBX appends a DataRootInfo when the data_size differs. A count that
-    // already ends inside a tx must not grow: that write would store a second
-    // size for the same data commitment. The same count replays equal infos.
+    // Growing a short final tx would change the commitment that owns its offsets.
+    // Replaying the same count keeps the placement unchanged.
     if done < target && !done.is_multiple_of(TX_CHUNKS) {
         return Err(eyre!(
             "refusing to grow --prepopulate-index from {done} to {target}: {done} ends inside a tx, and a larger count would store a second data size for that data root"
@@ -100,7 +98,7 @@ pub(crate) fn prepopulate(
 }
 
 fn write_batch(
-    tx: &mut dyn SubmoduleWrite,
+    tx: &mut RocksWrite<'_>,
     from: u64,
     to: u64,
     geometry: &Geometry,
@@ -126,7 +124,6 @@ fn write_batch(
         ])?;
         let tx_path = tree.proof(0)?.into_bytes();
         let tx_path_hash = tx_path_hash(binding.tx_entry_hash(), &tx_path);
-        tx.add_full_tx_path(tx_path_hash, tx_path)?;
         tx.add_tx_leaf_binding(tx_path_hash, &binding, geometry)?;
         let start_i32 = i32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds i32"))?;
         let start = PartitionChunkOffset::from(
@@ -247,7 +244,7 @@ mod tests {
     use std::io::Write as _;
     use std::path::Path;
 
-    use irys_database::submodule::{RocksTuning, SubmoduleStore as _};
+    use irys_database::submodule::RocksTuning;
     use irys_domain::{BenchIndex, StorageModule};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{H256, PartitionChunkOffset};
@@ -265,9 +262,8 @@ mod tests {
         file.sync_all().unwrap();
     }
 
-    // MDBX-SUBMODULE-INDEX: this helper opens only MDBX. Retarget it at BenchIndex::Rocks.
     fn open_at(dir: &Path, chunks: u32) -> crate::module::OpenedModule {
-        open_index(dir, chunks, BenchIndex::Mdbx)
+        open_index(dir, chunks, BenchIndex::Rocks(RocksTuning::baseline()))
     }
 
     fn open_index(dir: &Path, chunks: u32, index: BenchIndex) -> crate::module::OpenedModule {
@@ -308,15 +304,28 @@ mod tests {
         chunks.saturating_mul(CHUNK_SIZE)
     }
 
-    fn sizes(module: &StorageModule, tx_index: u64) -> Vec<(i32, u64)> {
-        let root = H256::from(super::keyed(b"tx", tx_index));
+    fn stored_entries(
+        module: &StorageModule,
+    ) -> Vec<(
+        irys_types::DataCommitment,
+        irys_database::submodule::tables::DataRootInfos,
+    )> {
         let submodule = module
             .get_submodule(PartitionChunkOffset::from(0))
             .expect("submodule at offset zero");
-        let mut pairs: Vec<(i32, u64)> = submodule
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "RocksRead lifetime requires a higher-ranked closure"
+        )]
+        submodule
             .db
             .view(|tx| tx.data_root_entries())
-            .unwrap_or_else(|error| panic!("infos for tx {tx_index}: {error:#}"))
+            .expect("stored data roots")
+    }
+
+    fn sizes(module: &StorageModule, tx_index: u64) -> Vec<(i32, u64)> {
+        let root = H256::from(super::keyed(b"tx", tx_index));
+        let mut pairs: Vec<(i32, u64)> = stored_entries(module)
             .into_iter()
             .flat_map(|(_, infos)| infos.0)
             .filter(|info| info.data_root.0 == root)
@@ -329,7 +338,6 @@ mod tests {
     #[test]
     fn extend_past_a_short_final_tx_keeps_one_data_size() {
         // Breaks if a later count rewrites the short tx with a larger data_size.
-        // MDBX appends that info, so the data commitment then has two sizes.
         let tmp = TempDirBuilder::new().prefix("sm-prepop-extend-").build();
         let root = tmp.path().join("loadtest");
         let chunks = u32::try_from(TX_CHUNKS.saturating_mul(2)).unwrap();
@@ -738,52 +746,50 @@ mod tests {
     /// and the stored commitment is the commitment of that placement.
     #[test]
     fn prepopulated_paths_reopen() {
-        for index in [BenchIndex::Mdbx, BenchIndex::Rocks(RocksTuning::baseline())] {
-            let tmp = TempDirBuilder::new().prefix("sm-prepop-reopen-").build();
-            let dir = tmp.path().join("mod");
-            let chunks = u32::try_from(TX_CHUNKS).unwrap();
-            {
-                let opened = open_index(&dir, chunks, index);
-                assert_eq!(
-                    prepopulate(opened.module.as_ref(), &dir, chunks, TX_CHUNKS).unwrap(),
-                    TX_CHUNKS
-                );
-            }
-            let opened = open_index(&dir, chunks, index);
-            let module = opened.module.as_ref();
-            let geometry = module.config.data_tree_geometry();
-            let submodule = module
-                .get_submodule(PartitionChunkOffset::from(0))
-                .expect("submodule");
-            let path = submodule
-                .db
-                .view(|tx| tx.get_data_path_by_offset(PartitionChunkOffset::from(1)))
-                .unwrap()
-                .expect("path at offset 1");
-            assert_eq!(path.len(), 68, "{index:?}");
-            assert_eq!(&path[..4], &1_u32.to_be_bytes(), "{index:?}");
-            let place = submodule
-                .db
-                .view(|tx| tx.placement_at(PartitionChunkOffset::from(0), &geometry))
-                .unwrap()
-                .expect("placement");
-            let recomputed =
-                irys_types::data_tree::data_commitment(&geometry, place.data_root, place.data_size);
-            assert_eq!(place.data_commitment, recomputed, "{index:?}");
-            let entries = submodule.db.view(|tx| tx.data_root_entries()).unwrap();
-            assert!(
-                entries.iter().any(|(commitment, infos)| {
-                    infos.0.iter().any(|info| {
-                        *commitment
-                            == irys_types::data_tree::data_commitment(
-                                &geometry,
-                                info.data_root,
-                                info.data_size,
-                            )
-                    })
-                }),
-                "{index:?} stored commitment {entries:?}"
+        let tmp = TempDirBuilder::new().prefix("sm-prepop-reopen-").build();
+        let dir = tmp.path().join("mod");
+        let chunks = u32::try_from(TX_CHUNKS).unwrap();
+        {
+            let opened = open_at(&dir, chunks);
+            assert_eq!(
+                prepopulate(opened.module.as_ref(), &dir, chunks, TX_CHUNKS).unwrap(),
+                TX_CHUNKS
             );
         }
+        let opened = open_at(&dir, chunks);
+        let module = opened.module.as_ref();
+        let geometry = module.config.data_tree_geometry();
+        let submodule = module
+            .get_submodule(PartitionChunkOffset::from(0))
+            .expect("submodule");
+        let path = submodule
+            .db
+            .view(|tx| tx.get_data_path_by_offset(PartitionChunkOffset::from(1)))
+            .unwrap()
+            .expect("path at offset 1");
+        assert_eq!(path.len(), 68);
+        assert_eq!(&path[..4], &1_u32.to_be_bytes());
+        let place = submodule
+            .db
+            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))
+            .unwrap()
+            .expect("placement");
+        let recomputed =
+            irys_types::data_tree::data_commitment(&geometry, place.data_root, place.data_size);
+        assert_eq!(place.data_commitment, recomputed);
+        let entries = stored_entries(module);
+        assert!(
+            entries.iter().any(|(commitment, infos)| {
+                infos.0.iter().any(|info| {
+                    *commitment
+                        == irys_types::data_tree::data_commitment(
+                            &geometry,
+                            info.data_root,
+                            info.data_size,
+                        )
+                })
+            }),
+            "stored commitment {entries:?}"
+        );
     }
 }

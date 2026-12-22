@@ -96,37 +96,13 @@ pub fn parse_user_agent(user_agent: &str) -> Option<(String, String, String, Str
     ))
 }
 
-/// Example handshake request JSON:
-/// ```json
-/// {
-///   "version": "1.2.0",             // Node version using semver
-///   "protocol_version": "1",        // Supported protocol version (V1, V2, etc)
-///   "mining_address": "0x11111...", // Mining address as hex
-///   "chain_id": 1270,               // Network chain identifier
-///   "address": "203.0.113.1:8333",  // External listening address/port
-///   "timestamp": 1645567124437,     // Current timestamp in milliseconds
-///   "user_agent": "my-node/1.2.0"   // Optional identification string
-/// }
-/// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HandshakeRequestV1 {
-    pub version: Version,
-    pub protocol_version: ProtocolVersion,
-    pub mining_address: IrysAddress,
-    pub chain_id: u64,
-    pub address: PeerAddress,
-    pub timestamp: u64,
-    pub user_agent: Option<String>,
-    pub signature: IrysSignature,
-}
-
 /// V2 HandshakeRequest - includes peer_id for P2P identification
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HandshakeRequestV2 {
     pub version: Version,
     pub protocol_version: ProtocolVersion,
     pub mining_address: IrysAddress, // Still used for signing/staking
-    pub peer_id: IrysPeerId,         // NEW: Required for V2
+    pub peer_id: IrysPeerId,         // Required for V2
     pub chain_id: u64,
     pub address: PeerAddress,
     pub timestamp: u64,
@@ -135,27 +111,6 @@ pub struct HandshakeRequestV2 {
     /// is logged by the receiver but does not reject the handshake.
     pub consensus_config_hash: H256,
     pub signature: IrysSignature,
-}
-
-/// Legacy type alias for backward compatibility - maps to V1
-pub type HandshakeRequest = HandshakeRequestV1;
-
-impl Default for HandshakeRequestV1 {
-    fn default() -> Self {
-        Self {
-            version: crate::get_version().clone(),
-            mining_address: IrysAddress::ZERO,
-            protocol_version: ProtocolVersion::V1,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-            chain_id: 0,
-            address: PeerAddress::default(),
-            user_agent: None,
-            signature: IrysSignature::default(),
-        }
-    }
 }
 
 impl Default for HandshakeRequestV2 {
@@ -175,34 +130,6 @@ impl Default for HandshakeRequestV2 {
             consensus_config_hash: H256::zero(),
             signature: IrysSignature::default(),
         }
-    }
-}
-
-impl HandshakeRequestV1 {
-    fn encode_for_signing<B>(&self, buf: &mut B) -> usize
-    where
-        B: bytes::BufMut + AsMut<[u8]>,
-    {
-        let mut size = 0;
-        size += encode_version_for_signing(&self.version, buf);
-        size += (self.protocol_version as u32).to_compact(buf);
-        size += self.mining_address.to_compact(buf);
-        size += self.chain_id.to_compact(buf);
-        size += self.address.to_compact(buf);
-        size += self.timestamp.to_compact(buf);
-        size += self.user_agent.to_compact(buf);
-        size
-    }
-
-    pub fn signature_hash(&self) -> [u8; 32] {
-        let mut bytes = Vec::new();
-        self.encode_for_signing(&mut bytes);
-        keccak256(&bytes).0
-    }
-
-    pub fn verify_signature(&self) -> bool {
-        self.signature
-            .validate_signature(self.signature_hash(), self.mining_address)
     }
 }
 
@@ -255,21 +182,6 @@ impl HandshakeRequestV2 {
     }
 }
 
-/// V1-only: encodes only major.minor.patch for signing (Compact encoding).
-/// Pre-release and build metadata are excluded because V1 is already live
-/// and changing the preimage would break signature verification with existing peers.
-/// V2 signs the full version instead — see [`encode_version_rlp_v2`].
-pub(crate) fn encode_version_for_signing<B>(version: &Version, buf: &mut B) -> usize
-where
-    B: bytes::BufMut + AsMut<[u8]>,
-{
-    let mut size = 0;
-    size += version.major.to_compact(buf);
-    size += version.minor.to_compact(buf);
-    size += version.patch.to_compact(buf);
-    size
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, Hash, Eq, PartialEq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[serde(deny_unknown_fields)]
@@ -316,47 +228,6 @@ impl Compact for PeerAddress {
             },
             buf,
         )
-    }
-}
-
-/// Example serialized JSON AcceptedResponse V1:
-/// ```json
-/// {
-///   "status": "accepted",         // comes from PeerResponse Enum
-///   "version": "1.2.0",           // semver formatted
-///   "protocol_version": "1",      // V1 protocol version
-///   "peers": [
-///     "203.0.113.1:8333",         // IPv4 address:port
-///     "203.0.113.2:8333",
-///     "[2001:db8::1]:8333",       // IPv6 addresses use [] notation
-///     "[2001:db8::2]:8333"
-///   ],
-///   "timestamp": 1645567124437,   // Number of milliseconds since UNIX epoch
-///   "message": "Welcome to the network"  // or null if None
-/// }
-/// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HandshakeResponseV1 {
-    pub version: Version,
-    pub protocol_version: ProtocolVersion,
-    // pub features: Vec<Feature>,  // perhaps something like "features": ["DHT", "NAT"], in the future
-    pub peers: Vec<PeerAddress>,
-    pub timestamp: u64,
-    pub message: Option<String>,
-}
-
-impl Default for HandshakeResponseV1 {
-    fn default() -> Self {
-        Self {
-            version: crate::get_version().clone(),
-            protocol_version: ProtocolVersion::V1,
-            peers: Vec::new(),
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-            message: None,
-        }
     }
 }
 
@@ -423,17 +294,6 @@ pub struct RejectedResponse {
     pub reason: RejectionReason,
     pub message: Option<String>,
     pub retry_after: Option<u32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionStatus {
-    Accepted,     // Peer accepts the connection
-    Rejected,     // Peer explicitly declines the connection
-    Busy,         // Peer is at capacity and can't accept new connections
-    Incompatible, // Protocol/version mismatch prevents connection
-    Maintenance,  // Peer is temporarily unavailable for maintenance
-    Redirected,   // Peer suggests connecting to another node instead
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -661,29 +521,9 @@ fn encode_reth_peer_info_rlp_length(info: &RethPeerInfo) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, H256, HandshakeRequest, HandshakeRequestV2, IrysSignature, NodeConfig};
+    use crate::{Config, H256, HandshakeRequestV2, IrysSignature, NodeConfig};
     use crate::{IrysAddress, U256};
     use serde_json;
-
-    #[test]
-    fn should_sign_and_verify_signature() {
-        let mut version_request = HandshakeRequest::default();
-        let testing_config = NodeConfig::testing();
-        let config = Config::new_with_random_peer_id(testing_config);
-        let signer = config.irys_signer();
-
-        signer.sign_p2p_handshake_v1(&mut version_request).unwrap();
-        assert!(
-            version_request.verify_signature(),
-            "Signature should be valid"
-        );
-
-        version_request.signature = IrysSignature::default();
-        assert!(
-            !version_request.verify_signature(),
-            "Signature should be invalid after reset"
-        );
-    }
 
     #[test]
     fn should_sign_and_verify_signature_v2() {
@@ -1221,25 +1061,6 @@ mod tests {
     }
 
     #[test]
-    fn v1_build_metadata_does_not_affect_signature_hash() {
-        let a = HandshakeRequest {
-            version: Version::parse("3.0.0+irys-rs").unwrap(),
-            ..Default::default()
-        };
-        let b = HandshakeRequest {
-            version: Version::parse("3.0.0+irys-rs.abc1234").unwrap(),
-            timestamp: a.timestamp,
-            ..Default::default()
-        };
-
-        assert_eq!(
-            a.signature_hash(),
-            b.signature_hash(),
-            "build metadata must not affect V1 signature hash"
-        );
-    }
-
-    #[test]
     fn v2_build_metadata_affects_signature_hash() {
         let a = HandshakeRequestV2 {
             version: Version::parse("3.0.0+irys-rs").unwrap(),
@@ -1310,6 +1131,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::zero(0)]
+    #[case::one_retired(1)]
     #[case::three(3)]
     #[case::max(u32::MAX)]
     fn protocol_version_from_unknown_is_err(#[case] value: u32) {

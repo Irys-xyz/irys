@@ -692,55 +692,50 @@ impl BlockValidationTask {
                 Some(Arc::clone(&self.service_inner.recall_window_cache)),
             )
             .await;
-            metrics::record_validation_stage_duration_ms(
+            finish_stage(
                 "recall_range",
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
-            let result: ValidationResult = match outcome {
-                Ok(()) => ValidationResult::Valid,
-                Err(RecallRangeError::StepsUnavailable(err)) => {
-                    tracing::warn!(
-                        custom.error = ?err,
-                        "recall range validation: ancestry step window unavailable (soft internal)"
-                    );
-                    ValidationError::RecallRangeStepsUnavailable(err.to_string()).into()
-                }
-                Err(RecallRangeError::TaskJoin(err)) => {
-                    if err.is_panic() {
+                started,
+                &recall_captures,
+                match outcome {
+                    Ok(()) => ValidationResult::Valid,
+                    Err(RecallRangeError::StepsUnavailable(err)) => {
+                        tracing::warn!(
+                            custom.error = ?err,
+                            "recall range validation: ancestry step window unavailable (soft internal)"
+                        );
+                        ValidationError::RecallRangeStepsUnavailable(err.to_string()).into()
+                    }
+                    Err(RecallRangeError::TaskJoin(err)) => {
+                        if err.is_panic() {
+                            tracing::error!(
+                                custom.error = ?err,
+                                "recall range validation blocking task panicked"
+                            );
+                            ValidationError::TaskPanicked {
+                                task: "recall_range".to_string(),
+                                details: format!("{err:?}"),
+                            }
+                            .into()
+                        } else {
+                            tracing::debug!(
+                                custom.error = ?err,
+                                "recall range validation blocking task cancelled"
+                            );
+                            ValidationError::ValidationCancelled {
+                                reason: ValidationCancelReason::ChannelClosed,
+                            }
+                            .into()
+                        }
+                    }
+                    Err(RecallRangeError::Mismatch(err)) => {
                         tracing::error!(
                             custom.error = ?err,
-                            "recall range validation blocking task panicked"
+                            "recall range validation failed"
                         );
-                        ValidationError::TaskPanicked {
-                            task: "recall_range".to_string(),
-                            details: format!("{err:?}"),
-                        }
-                        .into()
-                    } else {
-                        tracing::debug!(
-                            custom.error = ?err,
-                            "recall range validation blocking task cancelled"
-                        );
-                        ValidationError::ValidationCancelled {
-                            reason: ValidationCancelReason::ChannelClosed,
-                        }
-                        .into()
+                        ValidationError::RecallRangeInvalid(err.to_string()).into()
                     }
-                }
-                Err(RecallRangeError::Mismatch(err)) => {
-                    tracing::error!(
-                        custom.error = ?err,
-                        "recall range validation failed"
-                    );
-                    ValidationError::RecallRangeInvalid(err.to_string()).into()
-                }
-            };
-            metrics::record_validation_result("recall_range", result.granular_metric_label());
-            // Side-channel write: record NodeFault / Invalid before
-            // returning so the cancel arm in `validate_block` can recover
-            // this observation even if other stages remain pending and
-            // the combined `tokio::join!` future never reports Ready.
-            capture_stage_result(&recall_captures, result)
+                },
+            )
         }
         .instrument(tracing::info_span!("recall_range_validation", block.hash = %self.sealed_block.header().block_hash, block.height = %self.sealed_block.header().height));
 
@@ -839,11 +834,6 @@ impl BlockValidationTask {
         let poa_task = async move {
             let started = Instant::now();
             let res = poa_task.await;
-            metrics::record_validation_stage_duration_ms(
-                "poa",
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
-
             let result: ValidationResult = match res {
                 Ok(Ok(valid)) => valid,
                 Ok(Err(e)) => {
@@ -886,13 +876,7 @@ impl BlockValidationTask {
                     classify_poa_join_error(&err).into()
                 }
             };
-            metrics::record_validation_result("poa", result.granular_metric_label());
-            // Side-channel write: PoA is the most likely producer of a
-            // NodeFault (`TaskPanicked` from a panicked verifier thread,
-            // `BlockBoundsLookupError`, etc.), and historically was the
-            // exact stage whose Ready signal could be silently dropped
-            // by the broken drain-poll. Recording here closes that hazard.
-            capture_stage_result(&poa_captures, result)
+            finish_stage("poa", started, &poa_captures, result)
         };
 
         // Shadow transaction validation (pure validation, no reth submission)
@@ -938,22 +922,14 @@ impl BlockValidationTask {
             {
                 Ok(snapshot) => snapshot,
                 Err(_) => {
-                    let err = ValidationError::ParentCommitmentSnapshotMissing {
-                        block_hash: block.previous_block_hash,
-                    };
-                    metrics::record_validation_stage_duration_ms(
+                    return Err(finish_stage_err(
                         "shadow_tx",
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    );
-                    metrics::record_validation_result("shadow_tx", err.metric_label());
-                    // Side-channel write before propagating the original
-                    // `ValidationError`. The captured `ValidationResult`
-                    // is intentionally discarded — the surrounding
-                    // closure returns `Result<_, ValidationError>` and
-                    // the error is what propagates upward; the capture
-                    // is the side effect.
-                    let _ = capture_stage_result(&shadow_tx_captures, err.clone().into());
-                    return Err(err);
+                        started,
+                        &shadow_tx_captures,
+                        ValidationError::ParentCommitmentSnapshotMissing {
+                            block_hash: block.previous_block_hash,
+                        },
+                    ));
                 }
             };
 
@@ -1005,18 +981,12 @@ impl BlockValidationTask {
                             ValidationError::ExecutionPayloadCacheEvicted { evm_block_hash }
                         }
                     };
-                    metrics::record_validation_stage_duration_ms(
+                    return Err(finish_stage_err(
                         "shadow_tx",
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    );
-                    metrics::record_validation_result("shadow_tx", validation_err.metric_label());
-                    // Side-channel write before propagating the original
-                    // `ValidationError` — capture return value
-                    // intentionally discarded (see the analogous arm
-                    // above on `ParentCommitmentSnapshotMissing`).
-                    let _ =
-                        capture_stage_result(&shadow_tx_captures, validation_err.clone().into());
-                    return Err(validation_err);
+                        started,
+                        &shadow_tx_captures,
+                        validation_err,
+                    ));
                 }
             };
 
@@ -1040,59 +1010,33 @@ impl BlockValidationTask {
                 block.height = %self.sealed_block.header().height
             ))
             .await;
-            metrics::record_validation_stage_duration_ms(
-                "shadow_tx",
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
-            match result.as_ref() {
-                Ok(_) => metrics::record_validation_result("shadow_tx", "valid"),
+            // Propagate the typed `ValidationError` unchanged so the outer
+            // dispatcher (`err.into()`) routes internal-failure variants
+            // (`ParentBlockMissing`, `ShadowTxNodeFault`, etc.) to
+            // `InternalFailure` and consensus mismatches to `Invalid`, while
+            // side-channeling faults into `shadow_tx_captures`.
+            match result {
+                Ok(()) => {
+                    metrics::record_validation_stage_duration_ms(
+                        "shadow_tx",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    metrics::record_validation_result("shadow_tx", "valid");
+                    Ok(execution_data)
+                }
                 Err(err) => {
-                    // Use the variant-specific label so `ShadowTxNodeFault`,
-                    // `ParentCommitmentSnapshotMissing`,
-                    // `ExecutionPayloadCacheEvicted`,
-                    // `ShadowTxNodeFault`, etc. don't inflate the
-                    // peer-attributable "invalid" counter. The overall
-                    // metric still maps these back to the dashboard label
-                    // set via `label_for`.
-                    metrics::record_validation_result("shadow_tx", err.metric_label());
                     tracing::error!(
                         custom.error = ?err,
                         "shadow transaction validation failed"
                     );
+                    Err(finish_stage_err(
+                        "shadow_tx",
+                        started,
+                        &shadow_tx_captures,
+                        err,
+                    ))
                 }
             }
-            // `shadow_transactions_are_valid` already returns a typed
-            // `ValidationError`. Propagate it unchanged so the outer
-            // dispatcher (`err.into()`) routes each variant correctly:
-            // internal-failure variants (`ParentBlockMissing`,
-            // `ShadowTxNodeFault`,
-            // `ParentEpochSnapshotMissing`, etc.) reach `InternalFailure`
-            // (and node-fault variants trigger abort+restart), while
-            // genuine consensus mismatches (`ShadowTransactionInvalid`)
-            // reach `Invalid`. Wrapping every error here as
-            // `ShadowTransactionInvalid` would erase that classification
-            // and peer-attribute local DB/snapshot failures.
-            //
-            // Side-channel write: shadow_tx is the second-most-likely
-            // NodeFault producer after PoA — `ShadowTxNodeFault` (treasury
-            // underflow, etc.) is the canonical hard-fault case. We
-            // observe the error via the same `Into<ValidationResult>`
-            // dispatcher used downstream, so the classification this
-            // side-channel records is identical to what the natural-join
-            // path would have routed through `merge_stage_results`.
-            // The two soft-internal early returns above
-            // (`ParentCommitmentSnapshotMissing`,
-            // `ExecutionPayloadCacheEvicted`) also call
-            // `capture_stage_result` — the capture is a no-op for
-            // soft-internal today but guards against future
-            // reclassification.
-            if let Err(ref err) = result {
-                // Side-channel write — capture return value intentionally
-                // discarded; `result` (the `Result<(), ValidationError>`)
-                // is the propagation channel.
-                let _ = capture_stage_result(&shadow_tx_captures, err.clone().into());
-            }
-            result.map(|()| execution_data)
         };
 
         let vdf_reset_frequency = self.service_inner.config.vdf.reset_frequency as u64;
@@ -1106,26 +1050,19 @@ impl BlockValidationTask {
                 match binding.get_block(&self.sealed_block.header().previous_block_hash) {
                     Some(block) => block,
                     None => {
-                        metrics::record_validation_stage_duration_ms(
-                            "seeds",
-                            started.elapsed().as_secs_f64() * 1000.0,
-                        );
-                        let result: ValidationResult = ValidationError::ParentBlockMissing {
-                            block_hash: self.sealed_block.header().previous_block_hash,
-                        }
-                        .into();
-                        metrics::record_validation_result("seeds", result.granular_metric_label());
                         tracing::error!(
                             block.parent_hash = %self.sealed_block.header().previous_block_hash,
                             "Previous block not found in block tree"
                         );
-                        // Side-channel write: `ParentBlockMissing` is soft
-                        // internal — the capture is a no-op — but we
-                        // route through the helper so any future
-                        // reclassification of this early-exit variant
-                        // automatically participates in the cancel-arm
-                        // recovery.
-                        return capture_stage_result(&seeds_captures, result);
+                        return finish_stage(
+                            "seeds",
+                            started,
+                            &seeds_captures,
+                            ValidationError::ParentBlockMissing {
+                                block_hash: self.sealed_block.header().previous_block_hash,
+                            }
+                            .into(),
+                        );
                     }
                 };
             let outcome: ValidationResult = match is_seed_data_valid(
@@ -1136,12 +1073,7 @@ impl BlockValidationTask {
                 Ok(()) => ValidationResult::Valid,
                 Err(e) => ValidationError::SeedDataInvalid(e.to_string()).into(),
             };
-            metrics::record_validation_stage_duration_ms(
-                "seeds",
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
-            metrics::record_validation_result("seeds", outcome.granular_metric_label());
-            capture_stage_result(&seeds_captures, outcome)
+            finish_stage("seeds", started, &seeds_captures, outcome)
         }
         .instrument(tracing::info_span!(
             "seeds_validation",
@@ -1165,10 +1097,6 @@ impl BlockValidationTask {
             )
             .instrument(tracing::info_span!("commitment_ordering_validation"))
             .await;
-            metrics::record_validation_stage_duration_ms(
-                "commitment_ordering",
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
             let result: ValidationResult = match outcome {
                 Ok(()) => ValidationResult::Valid,
                 Err(err) => {
@@ -1179,11 +1107,7 @@ impl BlockValidationTask {
                     err.into()
                 }
             };
-            metrics::record_validation_result(
-                "commitment_ordering",
-                result.granular_metric_label(),
-            );
-            capture_stage_result(&commitment_captures, result)
+            finish_stage("commitment_ordering", started, &commitment_captures, result)
         };
 
         // Data transaction fee validation. Snapshots were cloned up-front
@@ -1212,10 +1136,6 @@ impl BlockValidationTask {
                 block.height = %self.sealed_block.header().height
             ))
             .await;
-            metrics::record_validation_stage_duration_ms(
-                "data_txs",
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
             let result: ValidationResult = match outcome {
                 Ok(()) => ValidationResult::Valid,
                 Err(e) => {
@@ -1226,8 +1146,7 @@ impl BlockValidationTask {
                     e.into()
                 }
             };
-            metrics::record_validation_result("data_txs", result.granular_metric_label());
-            capture_stage_result(&data_txs_captures, result)
+            finish_stage("data_txs", started, &data_txs_captures, result)
         };
 
         // Race the six concurrent stages against the height-diff /
@@ -1616,6 +1535,30 @@ impl StageFaultCaptures {
 /// stage that forgets to call the helper at all, only one that calls
 /// it and then accidentally discards the returned value without
 /// `let _`.
+#[must_use = "finish_stage returns the captured ValidationResult so the stage can forward it as a tail expression"]
+fn finish_stage(
+    stage: &'static str,
+    started: Instant,
+    captures: &Mutex<StageFaultCaptures>,
+    result: ValidationResult,
+) -> ValidationResult {
+    metrics::record_validation_stage_duration_ms(stage, started.elapsed().as_secs_f64() * 1000.0);
+    metrics::record_validation_result(stage, result.granular_metric_label());
+    capture_stage_result(captures, result)
+}
+
+fn finish_stage_err(
+    stage: &'static str,
+    started: Instant,
+    captures: &Mutex<StageFaultCaptures>,
+    err: ValidationError,
+) -> ValidationError {
+    metrics::record_validation_stage_duration_ms(stage, started.elapsed().as_secs_f64() * 1000.0);
+    metrics::record_validation_result(stage, err.metric_label());
+    let _ = capture_stage_result(captures, err.clone().into());
+    err
+}
+
 #[must_use = "capture_stage_result returns the captured ValidationResult so the stage can forward it as a tail expression; if you intentionally discard it (e.g. you're propagating a different error), prefix the call with `let _ =` to make that explicit"]
 fn capture_stage_result(
     captures: &Mutex<StageFaultCaptures>,

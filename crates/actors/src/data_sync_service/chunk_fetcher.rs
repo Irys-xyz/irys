@@ -1,13 +1,10 @@
 use irys_domain::ChunkType;
-use irys_types::{
-    ChunkFormat, DataCommitment, DataLedger, LedgerChunkOffset, PackedChunk, TxChunkOffset,
-};
-use std::{
-    collections::{BTreeSet, HashMap},
-    net::SocketAddr,
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+#[cfg(any(test, feature = "test-utils"))]
+use irys_types::PackedChunk;
+use irys_types::{ChunkFormat, DataCommitment, DataLedger, LedgerChunkOffset, TxChunkOffset};
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
+#[cfg(any(test, feature = "test-utils"))]
+use std::{collections::HashMap, sync::RwLock};
 
 /// Largest intervals body read from a peer. An older peer ignores the window
 /// and sends its whole list; past this the answer is dropped and the peer's
@@ -183,22 +180,19 @@ pub fn parse_persisted_offsets(
 // Define a factory function type
 pub type ChunkFetcherFactory = Box<dyn Fn(u32) -> Arc<dyn ChunkFetcher> + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ChunkFetchError {
     /// Peer did not have the chunk body (ledger-offset or data-commitment path).
-    NotFound {
-        detail: String,
-    },
-    ServerError {
-        message: String,
-    },
-    NetworkError {
-        message: String,
-    },
+    #[error("Chunk not found: {detail}")]
+    NotFound { detail: String },
+    #[error("Server error: {message}")]
+    ServerError { message: String },
+    #[error("Network error: {message}")]
+    NetworkError { message: String },
+    #[error("Request timed out")]
     Timeout,
-    InvalidResponse {
-        message: String,
-    },
+    #[error("Invalid response: {message}")]
+    InvalidResponse { message: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,19 +228,42 @@ impl ChunkFetchError {
     }
 }
 
-impl std::fmt::Display for ChunkFetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound { detail } => write!(f, "Chunk not found: {detail}"),
-            Self::ServerError { message } => write!(f, "Server error: {message}"),
-            Self::NetworkError { message } => write!(f, "Network error: {message}"),
-            Self::Timeout => write!(f, "Request timed out"),
-            Self::InvalidResponse { message } => write!(f, "Invalid response: {message}"),
-        }
+async fn read_capped_body(
+    mut response: reqwest::Response,
+    cap: u64,
+) -> Result<Vec<u8>, ChunkFetchError> {
+    if let Some(len) = response.content_length()
+        && len > cap
+    {
+        return Err(ChunkFetchError::InvalidResponse {
+            message: format!("peer response Content-Length {len} exceeds cap of {cap} bytes"),
+        });
     }
+    let mut buf = Vec::new();
+    let mut total = 0_u64;
+    loop {
+        let next = response
+            .chunk()
+            .await
+            .map_err(|err| ChunkFetchError::NetworkError {
+                message: err.to_string(),
+            })?;
+        let Some(chunk) = next else {
+            break;
+        };
+        let chunk_len =
+            u64::try_from(chunk.len()).map_err(|_| ChunkFetchError::InvalidResponse {
+                message: "peer response chunk length does not fit in u64".to_string(),
+            })?;
+        total = irys_types::accumulate_response_bytes(total, chunk_len, cap).map_err(|_| {
+            ChunkFetchError::InvalidResponse {
+                message: format!("peer response exceeds cap of {cap} bytes"),
+            }
+        })?;
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
-
-impl std::error::Error for ChunkFetchError {}
 
 /// Read a peer HTTP body up to `cap` bytes.
 ///
@@ -255,30 +272,12 @@ impl std::error::Error for ChunkFetchError {}
 /// This is a memory guard for the whole response. It does not limit any one
 /// JSON field.
 pub(crate) async fn read_capped_bytes(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     cap: u64,
 ) -> Result<Vec<u8>, String> {
-    if let Some(len) = response.content_length()
-        && len > cap
-    {
-        return Err(format!(
-            "peer response Content-Length {len} exceeds cap of {cap} bytes"
-        ));
-    }
-    let mut buf = Vec::new();
-    let mut total = 0_u64;
-    loop {
-        let next = response.chunk().await.map_err(|err| err.to_string())?;
-        let Some(chunk) = next else {
-            break;
-        };
-        let chunk_len = u64::try_from(chunk.len())
-            .map_err(|_| "peer response chunk length does not fit in u64".to_string())?;
-        total = irys_types::accumulate_response_bytes(total, chunk_len, cap)
-            .map_err(|_| format!("peer response exceeds cap of {cap} bytes"))?;
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+    read_capped_body(response, cap)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 /// Dual fetch addressing for data_sync:
@@ -359,54 +358,68 @@ impl HttpChunkFetcher {
         }
     }
 
+    fn ledger(&self) -> Result<DataLedger, ChunkFetchError> {
+        DataLedger::try_from(self.ledger_id).map_err(|e| ChunkFetchError::InvalidResponse {
+            message: e.to_string(),
+        })
+    }
+
+    async fn send_capped(
+        request: reqwest::RequestBuilder,
+        timeout: Duration,
+        cap: u64,
+        not_found_detail: String,
+        read_500_body: bool,
+        status_label: &str,
+    ) -> Result<Vec<u8>, ChunkFetchError> {
+        let read = async {
+            let response = request
+                .send()
+                .await
+                .map_err(|e| ChunkFetchError::NetworkError {
+                    message: e.to_string(),
+                })?;
+            match response.status() {
+                reqwest::StatusCode::OK => read_capped_body(response, cap).await,
+                reqwest::StatusCode::NOT_FOUND => Err(ChunkFetchError::NotFound {
+                    detail: not_found_detail,
+                }),
+                // The error body is the same memory guard as a success body. A body
+                // past the cap is an invalid response, not a server message.
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR if read_500_body => {
+                    let body = read_capped_body(response, cap).await?;
+                    let message =
+                        String::from_utf8(body).unwrap_or_else(|_| "Unknown error".to_string());
+                    Err(ChunkFetchError::ServerError { message })
+                }
+                status => Err(ChunkFetchError::ServerError {
+                    message: format!("{status_label} {status}"),
+                }),
+            }
+        };
+        tokio::time::timeout(timeout, read)
+            .await
+            .map_err(|_| ChunkFetchError::Timeout)?
+    }
+
     async fn get_chunk_json(
         &self,
         url: String,
         timeout: Duration,
         not_found_detail: String,
     ) -> Result<ChunkFormat, ChunkFetchError> {
-        let response = match tokio::time::timeout(timeout, self.client.get(&url).send()).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) => {
-                return Err(ChunkFetchError::NetworkError {
-                    message: e.to_string(),
-                });
-            }
-            Err(_) => return Err(ChunkFetchError::Timeout),
-        };
-
-        let cap = self.max_peer_response_bytes;
-        match response.status() {
-            reqwest::StatusCode::OK => {
-                let body = read_capped_bytes(response, cap)
-                    .await
-                    .map_err(|message| ChunkFetchError::InvalidResponse { message })?;
-                match serde_json::from_slice::<ChunkFormat>(&body) {
-                    Ok(chunk) => Ok(chunk),
-                    Err(e) => Err(ChunkFetchError::InvalidResponse {
-                        message: format!("JSON parsing failed: {e}"),
-                    }),
-                }
-            }
-            reqwest::StatusCode::NOT_FOUND => Err(ChunkFetchError::NotFound {
-                detail: not_found_detail,
-            }),
-            // The error body is the same memory guard as a success body. A body
-            // past the cap is an invalid response, not a server message.
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR => {
-                match read_capped_bytes(response, cap).await {
-                    Ok(body) => {
-                        let message =
-                            String::from_utf8(body).unwrap_or_else(|_| "Unknown error".to_string());
-                        Err(ChunkFetchError::ServerError { message })
-                    }
-                    Err(message) => Err(ChunkFetchError::InvalidResponse { message }),
-                }
-            }
-            status => Err(ChunkFetchError::ServerError {
-                message: format!("Unexpected status code: {status}"),
-            }),
-        }
+        let body = Self::send_capped(
+            self.client.get(&url),
+            timeout,
+            self.max_peer_response_bytes,
+            not_found_detail,
+            true,
+            "Unexpected status code:",
+        )
+        .await?;
+        serde_json::from_slice(&body).map_err(|e| ChunkFetchError::InvalidResponse {
+            message: format!("JSON parsing failed: {e}"),
+        })
     }
 }
 
@@ -454,64 +467,23 @@ impl ChunkFetcher for HttpChunkFetcher {
         api_addr: SocketAddr,
         timeout: Duration,
     ) -> Result<DataIntervalsPage, ChunkFetchError> {
-        let ledger =
-            DataLedger::try_from(self.ledger_id).map_err(|e| ChunkFetchError::InvalidResponse {
-                message: e.to_string(),
-            })?;
+        let ledger = self.ledger()?;
         // The route takes the ledger's serde name, e.g. `ThirtyDay`.
         let url = format!(
             "http://{api_addr}/v1/storage/intervals/{ledger:?}/{slot_index}/Data?start={start}&end={end}"
         );
-        let read =
-            async {
-                let mut response = self.client.get(&url).send().await.map_err(|e| {
-                    ChunkFetchError::NetworkError {
-                        message: e.to_string(),
-                    }
-                })?;
-                match response.status() {
-                    reqwest::StatusCode::OK => {}
-                    reqwest::StatusCode::NOT_FOUND => {
-                        return Err(ChunkFetchError::NotFound {
-                            detail: "peer does not serve storage intervals".to_string(),
-                        });
-                    }
-                    status => {
-                        return Err(ChunkFetchError::ServerError {
-                            message: format!("intervals status {status}"),
-                        });
-                    }
-                }
-                let too_large = || ChunkFetchError::InvalidResponse {
-                    message: format!("intervals body exceeds {MAX_INTERVALS_BODY_BYTES} bytes"),
-                };
-                if response
-                    .content_length()
-                    .is_some_and(|length| length > MAX_INTERVALS_BODY_BYTES as u64)
-                {
-                    return Err(too_large());
-                }
-                let mut body = Vec::new();
-                while let Some(piece) =
-                    response
-                        .chunk()
-                        .await
-                        .map_err(|e| ChunkFetchError::NetworkError {
-                            message: e.to_string(),
-                        })?
-                {
-                    if body.len() + piece.len() > MAX_INTERVALS_BODY_BYTES {
-                        return Err(too_large());
-                    }
-                    body.extend_from_slice(&piece);
-                }
-                Ok(body)
-            };
-        let body = tokio::time::timeout(timeout, read)
-            .await
-            .map_err(|_| ChunkFetchError::Timeout)??;
+        let body = Self::send_capped(
+            self.client.get(&url),
+            timeout,
+            MAX_INTERVALS_BODY_BYTES as u64,
+            "peer does not serve storage intervals".to_string(),
+            false,
+            "intervals status",
+        )
+        .await?;
         parse_data_intervals(&body, ledger, slot_index, start, end)
     }
+
     async fn fetch_persisted_offsets(
         &self,
         slot_index: usize,
@@ -519,64 +491,24 @@ impl ChunkFetcher for HttpChunkFetcher {
         api_addr: SocketAddr,
         timeout: Duration,
     ) -> Result<Vec<u32>, ChunkFetchError> {
-        let ledger =
-            DataLedger::try_from(self.ledger_id).map_err(|e| ChunkFetchError::InvalidResponse {
-                message: e.to_string(),
-            })?;
+        let ledger = self.ledger()?;
         // The route takes the ledger's serde name, e.g. `ThirtyDay`.
-        let invalid_url = || ChunkFetchError::InvalidResponse {
-            message: "invalid persisted-placement URL".into(),
-        };
-        let mut url = reqwest::Url::parse("http://localhost/").map_err(|_| invalid_url())?;
-        url.set_ip_host(api_addr.ip()).map_err(|()| invalid_url())?;
-        url.set_port(Some(api_addr.port()))
-            .map_err(|()| invalid_url())?;
-        url.path_segments_mut()
-            .map_err(|()| invalid_url())?
-            .extend([
-                "v1",
-                "storage",
-                "persisted",
-                &format!("{ledger:?}"),
-                &slot_index.to_string(),
-            ]);
-        let cap = self.max_peer_response_bytes;
-        let read = async {
-            let response = self
-                .client
-                .post(url)
-                .json(entries)
-                .send()
-                .await
-                .map_err(|e| ChunkFetchError::NetworkError {
-                    message: e.to_string(),
-                })?;
-            match response.status() {
-                reqwest::StatusCode::OK => {}
-                reqwest::StatusCode::NOT_FOUND => {
-                    return Err(ChunkFetchError::NotFound {
-                        detail: "peer does not serve persisted placements".to_string(),
-                    });
-                }
-                status => {
-                    return Err(ChunkFetchError::ServerError {
-                        message: format!("persisted status {status}"),
-                    });
-                }
-            }
-            read_capped_bytes(response, cap)
-                .await
-                .map_err(|message| ChunkFetchError::InvalidResponse { message })
-        };
-        let body = tokio::time::timeout(timeout, read)
-            .await
-            .map_err(|_| ChunkFetchError::Timeout)??;
+        let url = format!("http://{api_addr}/v1/storage/persisted/{ledger:?}/{slot_index}");
+        let body = Self::send_capped(
+            self.client.post(&url).json(entries),
+            timeout,
+            self.max_peer_response_bytes,
+            "peer does not serve persisted placements".to_string(),
+            false,
+            "persisted status",
+        )
+        .await?;
         parse_persisted_offsets(&body, ledger, slot_index, entries)
     }
 }
 
-// Mock implementation
-#[derive(Debug)]
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Default)]
 pub struct MockChunkFetcher {
     pub ledger_id: usize,
     pub responses: Arc<RwLock<HashMap<LedgerChunkOffset, Result<PackedChunk, ChunkFetchError>>>>,
@@ -597,6 +529,7 @@ pub struct MockChunkFetcher {
     pub persisted_request_log: Arc<RwLock<Vec<(usize, Vec<PersistedQueryEntry>, SocketAddr)>>>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait::async_trait]
 impl ChunkFetcher for MockChunkFetcher {
     async fn fetch_chunk_by_ledger_offset(
@@ -707,48 +640,17 @@ impl ChunkFetcher for MockChunkFetcher {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl MockChunkFetcher {
     pub fn new(ledger_id: usize) -> Self {
         Self {
             ledger_id,
-            responses: Default::default(),
-            commitment_responses: Default::default(),
-            request_log: Default::default(),
-            commitment_request_log: Default::default(),
-            commitment_request_notify: Default::default(),
-            interval_responses: Default::default(),
-            interval_request_log: Default::default(),
-            persisted_responses: Default::default(),
-            persisted_delays: Default::default(),
-            persisted_request_log: Default::default(),
+            ..Self::default()
         }
     }
 
     pub fn with_chunk(self, offset: LedgerChunkOffset, chunk: PackedChunk) -> Self {
         self.responses.write().unwrap().insert(offset, Ok(chunk));
-        self
-    }
-
-    pub fn with_commitment_chunk(
-        self,
-        data_commitment: DataCommitment,
-        tx_offset: TxChunkOffset,
-        chunk: ChunkFormat,
-    ) -> Self {
-        self.commitment_responses
-            .write()
-            .unwrap()
-            .insert((data_commitment, *tx_offset), Ok(chunk));
-        self
-    }
-
-    pub fn with_not_found(self, offset: LedgerChunkOffset) -> Self {
-        self.responses.write().unwrap().insert(
-            offset,
-            Err(ChunkFetchError::NotFound {
-                detail: format!("ledger_offset={offset}"),
-            }),
-        );
         self
     }
 

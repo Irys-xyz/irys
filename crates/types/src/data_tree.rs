@@ -172,10 +172,27 @@ pub fn generate_signer_chunk_root(
         u64::try_from(chunk.len())? <= geometry.chunk_size(),
         "ingress chunk exceeds the geometry chunk size"
     );
+    let segment_size = usize::try_from(geometry.segment_size())?;
+    let segment_count = usize::try_from(geometry.segments_per_chunk())?;
     let signer = address.0.0;
-    Ok(H256::from(
-        *irys_data_tree::signer_chunk_root(geometry, &signer, chunk)?.as_bytes(),
-    ))
+    let mut level = Vec::with_capacity(segment_count);
+    for segment in chunk.chunks(segment_size) {
+        level.push(irys_data_tree::ingress_segment_leaf(&signer, segment));
+    }
+    if level.len() < segment_count {
+        let empty_segment = irys_data_tree::ingress_segment_leaf(&signer, b"");
+        level.resize(segment_count, empty_segment);
+    }
+    // Collapse Merkle levels in-place to avoid allocating a new Vec per level.
+    let mut width = level.len();
+    while width > 1 {
+        let next_width = width / 2;
+        for i in 0..next_width {
+            level[i] = irys_data_tree::ingress_node(&level[2 * i], &level[2 * i + 1]);
+        }
+        width = next_width;
+    }
+    Ok(H256::from(*level[0].as_bytes()))
 }
 
 /// Checks that `bytes` is chunk `chunk_index` of the data under
@@ -278,6 +295,25 @@ mod tests {
     use super::*;
     use bytes::BytesMut;
     use proptest::prelude::*;
+
+    #[test]
+    fn in_place_signer_roots_match_the_ingress_tree() -> eyre::Result<()> {
+        let signer = IrysAddress::from([0x37; 20]);
+        for geometry in [Geometry::TESTING, Geometry::MAINNET] {
+            let full = usize::try_from(geometry.chunk_size())?;
+            let segment = usize::try_from(geometry.segment_size())?;
+            let body: Vec<_> = (0..=u8::MAX).cycle().take(full).collect();
+            for len in [1, segment, segment + 1, full - 1, full] {
+                let chunk = &body[..len];
+                let expected = irys_data_tree::signer_chunk_root(&geometry, &signer.0.0, chunk)?;
+                assert_eq!(
+                    generate_signer_chunk_root(&geometry, chunk, signer)?.as_bytes(),
+                    expected.as_bytes()
+                );
+            }
+        }
+        Ok(())
+    }
 
     /// Every codec the node applies to a hash, as the encoded bytes.
     /// One helper per codec keeps each assertion readable.

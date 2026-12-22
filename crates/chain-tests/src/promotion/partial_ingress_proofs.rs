@@ -8,9 +8,9 @@ use irys_actors::{
 };
 use irys_api_client::ApiClientExt as _;
 use irys_chain::IrysNodeCtx;
-use irys_config::StorageSubmodulesConfig;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_domain::EpochSnapshot;
+use irys_types::StorageSubmodulesConfig;
 use irys_types::{
     CommitmentTransaction, DataLedger, DataTransaction, H256, IrysBlockHeader, LedgerChunkOffset,
     NodeConfig, ReplicaCount, ingress::generate_ingress_proof, irys::IrysSigner,
@@ -138,6 +138,70 @@ impl AssigneeProofNetwork {
         })
     }
 
+    fn all_nodes(&self) -> [&IrysNodeTest<IrysNodeCtx>; 3] {
+        [
+            &self.genesis_node,
+            &self.first_peer_node,
+            &self.second_peer_node,
+        ]
+    }
+
+    async fn wait_for_all_packing(&self) {
+        for node in self.all_nodes() {
+            node.wait_for_packing(SECONDS_TO_WAIT).await;
+        }
+    }
+
+    async fn align_for_epoch_offset(&self, offset: u64) -> eyre::Result<()> {
+        let epoch_length = self.config.consensus_config().epoch.num_blocks_in_epoch;
+        let current_height = self.genesis_node.get_canonical_chain_height().await;
+        let alignment_blocks =
+            (epoch_length - (current_height + offset) % epoch_length) % epoch_length;
+        if alignment_blocks > 0 {
+            self.genesis_node
+                .mine_blocks(usize::try_from(alignment_blocks)?)
+                .await?;
+            self.wait_for_peers_at(current_height + alignment_blocks)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn signer_for(&self, addr: irys_types::IrysAddress) -> IrysSigner {
+        self.all_nodes()
+            .into_iter()
+            .find(|node| node.cfg.signer().address() == addr)
+            .expect("address must belong to a test node")
+            .cfg
+            .signer()
+    }
+
+    fn make_proof(
+        &self,
+        signer: &IrysSigner,
+        tx: &DataTransaction,
+        data: &[u8],
+        start: u32,
+        end: u32,
+        anchor: H256,
+    ) -> eyre::Result<irys_types::IngressProof> {
+        let byte_start = usize::try_from(start)? * CHUNK_SIZE;
+        let byte_end = usize::try_from(end)? * CHUNK_SIZE;
+        generate_ingress_proof(
+            signer,
+            tx.header.id,
+            tx.header.data_root,
+            tx.header.data_size,
+            start,
+            end,
+            data[byte_start..byte_end]
+                .chunks(CHUNK_SIZE)
+                .map(Ok::<_, eyre::Report>),
+            self.config.consensus_config().chain_id,
+            anchor,
+        )
+    }
+
     async fn wait_for_peers_at(&self, height: u64) -> eyre::Result<()> {
         self.first_peer_node
             .wait_until_height(height, SECONDS_TO_WAIT)
@@ -178,25 +242,9 @@ fn filler_chunks_for_remainder(
 async fn submit_target_across_slot_boundary(
     network: &AssigneeProofNetwork,
     target_chunk_count: u32,
-    upload_after_migration: Option<bool>,
-) -> eyre::Result<(
-    DataTransaction,
-    u64,
-    Arc<EpochSnapshot>,
-    Option<IrysBlockHeader>,
-)> {
+) -> eyre::Result<(DataTransaction, u64, Arc<EpochSnapshot>)> {
     let epoch_length = network.config.consensus_config().epoch.num_blocks_in_epoch;
-    let current_height = network.genesis_node.get_canonical_chain_height().await;
-    let alignment_blocks = (epoch_length - (current_height + 2) % epoch_length) % epoch_length;
-    if alignment_blocks > 0 {
-        network
-            .genesis_node
-            .mine_blocks(usize::try_from(alignment_blocks)?)
-            .await?;
-        network
-            .wait_for_peers_at(current_height + alignment_blocks)
-            .await?;
-    }
+    network.align_for_epoch_offset(2).await?;
     let parent = network.genesis_node.get_max_difficulty_block();
     let current_submit_total = parent.ledger_total_chunks(DataLedger::Submit);
     let epoch_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
@@ -258,15 +306,7 @@ async fn submit_target_across_slot_boundary(
         submit_start_offset + u64::from(target_chunk_count)
     );
 
-    network.genesis_node.wait_for_packing(SECONDS_TO_WAIT).await;
-    network
-        .first_peer_node
-        .wait_for_packing(SECONDS_TO_WAIT)
-        .await;
-    network
-        .second_peer_node
-        .wait_for_packing(SECONDS_TO_WAIT)
-        .await;
+    network.wait_for_all_packing().await;
     let mut assigned_epoch_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
     if slot_ranges.iter().any(|range| {
         submit_slot_assignees(&assigned_epoch_snapshot, range.slot_index).len()
@@ -279,15 +319,7 @@ async fn submit_target_across_slot_boundary(
         network.genesis_node.mine_until_next_epoch().await?;
         let backfill_height = network.genesis_node.get_canonical_chain_height().await;
         network.wait_for_peers_at(backfill_height).await?;
-        network.genesis_node.wait_for_packing(SECONDS_TO_WAIT).await;
-        network
-            .first_peer_node
-            .wait_for_packing(SECONDS_TO_WAIT)
-            .await;
-        network
-            .second_peer_node
-            .wait_for_packing(SECONDS_TO_WAIT)
-            .await;
+        network.wait_for_all_packing().await;
         assigned_epoch_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
     }
     for slot_range in &slot_ranges {
@@ -297,54 +329,15 @@ async fn submit_target_across_slot_boundary(
             "every touched Submit slot must have enough assignees before proof generation"
         );
     }
-    if upload_after_migration == Some(false) {
-        network.genesis_node.upload_chunks(&target).await?;
-    }
     let migration_block = network.genesis_node.mine_block().await?;
     network.wait_for_peers_at(migration_block.height).await?;
-    if migration_block.data_ledgers[DataLedger::Publish]
-        .tx_ids
-        .contains(&target.header.id)
-    {
-        return Ok((
-            target,
-            submit_start_offset,
-            assigned_epoch_snapshot,
-            Some(migration_block),
-        ));
-    }
-    if upload_after_migration == Some(true) {
-        network.genesis_node.upload_chunks(&target).await?;
-    }
-    if upload_after_migration.is_none() {
-        return Ok((target, submit_start_offset, assigned_epoch_snapshot, None));
-    }
-    wait_for_assigned_storage(
-        &[
-            &network.genesis_node,
-            &network.first_peer_node,
-            &network.second_peer_node,
-        ],
-        submit_start_offset,
-        &slot_ranges,
-        &assigned_epoch_snapshot,
-    )
-    .await?;
-    // Advance after durable storage so the next block can use proofs produced
-    // by the background sweep.
-    let restore_block = network.genesis_node.mine_block().await?;
-    network.wait_for_peers_at(restore_block.height).await?;
-    let promotion_block = restore_block.data_ledgers[DataLedger::Publish]
-        .tx_ids
-        .contains(&target.header.id)
-        .then_some(restore_block);
-
-    Ok((
-        target,
-        submit_start_offset,
-        assigned_epoch_snapshot,
-        promotion_block,
-    ))
+    assert!(
+        !migration_block.data_ledgers[DataLedger::Publish]
+            .tx_ids
+            .contains(&target.header.id),
+        "the target must wait for the manually composed slot-local proofs"
+    );
+    Ok((target, submit_start_offset, assigned_epoch_snapshot))
 }
 
 async fn wait_for_assigned_storage(
@@ -441,6 +434,7 @@ fn assert_promoted_tx_proofs(
     target: &DataTransaction,
     submit_start_offset: u64,
     configured_assignee_proofs: usize,
+    min_slots: usize,
     require_slot_local_composition: bool,
 ) -> eyre::Result<()> {
     let publish_ledger = &promotion_block.data_ledgers[DataLedger::Publish];
@@ -516,8 +510,8 @@ fn assert_promoted_tx_proofs(
         .chunk_count(target.header.data_size)?;
     let slot_ranges = touched_slot_ranges(submit_start_offset, chunk_count, partition_chunks);
     assert!(
-        slot_ranges.len() > 1,
-        "the promoted transaction must still straddle Submit slots"
+        slot_ranges.len() >= min_slots,
+        "the promoted transaction must touch at least {min_slots} Submit slot(s)"
     );
     let parent_epoch_snapshot = network
         .genesis_node
@@ -694,11 +688,7 @@ async fn wait_for_cached_containing_assignee_proofs(
         }
         if Instant::now() >= deadline {
             let mut node_proofs = Vec::new();
-            for node in [
-                &network.genesis_node,
-                &network.first_peer_node,
-                &network.second_peer_node,
-            ] {
+            for node in network.all_nodes() {
                 let address = node.node_ctx.config.irys_signer().address();
                 let proofs = node.node_ctx.db.view_cache_eyre(|read_tx| {
                     irys_database::ingress_proofs_by_tx(read_tx, target.header.id)
@@ -740,20 +730,15 @@ fn cached_proof_ids_and_anchors(
         .collect())
 }
 
-async fn promote_straddling_target(
-    target_chunk_count: u32,
-    expected_slot_count: usize,
-    configured_assignee_proofs: usize,
-) -> eyre::Result<()> {
+#[test_log::test(tokio::test)]
+async fn heavy_multi_slot_tx_promotes_with_assignee_proofs() -> eyre::Result<()> {
+    let target_chunk_count = 15;
+    let configured_assignee_proofs = 1;
     let network =
         AssigneeProofNetwork::start(REQUIRED_PROOFS as u8, configured_assignee_proofs as u8, 2)
             .await?;
-    let (target, submit_start_offset, assigned_epoch_snapshot, early_promotion) =
-        submit_target_across_slot_boundary(&network, target_chunk_count, None).await?;
-    assert!(
-        early_promotion.is_none(),
-        "the target must wait for the manually composed slot-local proofs"
-    );
+    let (target, submit_start_offset, assigned_epoch_snapshot) =
+        submit_target_across_slot_boundary(&network, target_chunk_count).await?;
     let partition_chunks = network
         .genesis_node
         .get_canonical_epoch_snapshot()
@@ -762,7 +747,7 @@ async fn promote_straddling_target(
         touched_slot_ranges(submit_start_offset, target_chunk_count, partition_chunks);
     assert_eq!(
         slot_ranges.len(),
-        expected_slot_count,
+        2,
         "the filler must give the intended number of touched slots"
     );
     let slot_assignees = slot_ranges
@@ -780,11 +765,7 @@ async fn promote_straddling_target(
         vec![configured_assignee_proofs; slot_ranges.len()],
         "the strengthened fixture must not clamp away an assignee requirement"
     );
-    let node_signers = [
-        network.genesis_node.cfg.signer(),
-        network.first_peer_node.cfg.signer(),
-        network.second_peer_node.cfg.signer(),
-    ];
+    let node_signers = network.all_nodes().map(|node| node.cfg.signer());
     let mut used_signers = BTreeSet::new();
     let mut proof_signers_by_slot = Vec::with_capacity(slot_ranges.len());
     for assignees in &slot_assignees {
@@ -798,10 +779,9 @@ async fn promote_straddling_target(
         used_signers.insert(signer.address());
         proof_signers_by_slot.push(vec![signer]);
     }
-    let all_signers = node_signers
+    let remaining_signers = node_signers
         .into_iter()
-        .chain(std::iter::once(network.proof_only_signer.clone()));
-    let remaining_signers = all_signers
+        .chain(std::iter::once(network.proof_only_signer.clone()))
         .filter(|signer| !used_signers.contains(&signer.address()))
         .collect::<Vec<_>>();
     assert_eq!(
@@ -822,20 +802,13 @@ async fn promote_straddling_target(
     let data = data_for_chunks(target_chunk_count, 0x73);
     let anchor = network.genesis_node.get_anchor().await?;
     for (slot_range, proof_signers) in slot_ranges.iter().zip(&proof_signers_by_slot) {
-        let byte_start = usize::try_from(slot_range.chunk_start)? * CHUNK_SIZE;
-        let byte_end = usize::try_from(slot_range.chunk_end)? * CHUNK_SIZE;
         for proof_signer in proof_signers {
-            let proof = generate_ingress_proof(
+            let proof = network.make_proof(
                 proof_signer,
-                target.header.id,
-                target.header.data_root,
-                target.header.data_size,
+                &target,
+                &data,
                 slot_range.chunk_start,
                 slot_range.chunk_end,
-                data[byte_start..byte_end]
-                    .chunks(CHUNK_SIZE)
-                    .map(Ok::<_, eyre::Report>),
-                network.config.consensus_config().chain_id,
                 anchor,
             )?;
             network.genesis_node.ingest_ingress_proof(proof).await?;
@@ -854,16 +827,12 @@ async fn promote_straddling_target(
         &target,
         submit_start_offset,
         configured_assignee_proofs,
+        2,
         true,
     )?;
 
     network.stop().await;
     Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_multi_slot_tx_promotes_with_assignee_proofs() -> eyre::Result<()> {
-    promote_straddling_target(15, 2, 1).await
 }
 
 #[test_log::test(tokio::test)]
@@ -928,11 +897,7 @@ async fn heavy_shared_data_proof_promotes_only_later_placement() -> eyre::Result
     let epoch_height = network.genesis_node.get_canonical_chain_height().await;
     network.wait_for_peers_at(epoch_height).await?;
     let epoch_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
-    let nodes = [
-        &network.genesis_node,
-        &network.first_peer_node,
-        &network.second_peer_node,
-    ];
+    let nodes = network.all_nodes();
     let selected_pair = (0..ordered_candidate_ids.len()).find_map(|first_index| {
         let first_slot = first_submit_start / partition_chunks + u64::try_from(first_index).ok()?;
         let first_assignees = submit_slot_assignees(&epoch_snapshot, first_slot);
@@ -962,37 +927,21 @@ async fn heavy_shared_data_proof_promotes_only_later_placement() -> eyre::Result
         .find(|candidate| candidate.header.id == ordered_candidate_ids[second_index])
         .expect("the later placement belongs to the candidate set");
     assert_ne!(first.header.id, second.header.id);
+    let geometry = network.config.consensus_config().data_tree_geometry()?;
     assert_eq!(
-        first
-            .header
-            .data_commitment(&network.config.consensus_config().data_tree_geometry()?),
-        second
-            .header
-            .data_commitment(&network.config.consensus_config().data_tree_geometry()?)
+        first.header.data_commitment(&geometry),
+        second.header.data_commitment(&geometry)
     );
-    let proof_signer = nodes
-        .into_iter()
-        .find(|node| node.cfg.signer().address() == proof_signer_address)
-        .expect("the selected assignee belongs to a test node")
-        .cfg
-        .signer();
-    let chunk_count = network
-        .config
-        .consensus_config()
-        .data_tree_geometry()?
-        .chunk_count(second.header.data_size)?;
-    let proof = generate_ingress_proof(
+    let proof_signer = network.signer_for(proof_signer_address);
+    let chunk_count = geometry.chunk_count(second.header.data_size)?;
+    let proof = network.make_proof(
         &proof_signer,
-        second.header.id,
-        second.header.data_root,
-        second.header.data_size,
+        second,
+        &data,
         0,
         chunk_count,
-        data.chunks(CHUNK_SIZE).map(Ok::<_, eyre::Report>),
-        network.config.consensus_config().chain_id,
         network.genesis_node.get_anchor().await?,
     )?;
-    let geometry = network.config.consensus_config().data_tree_geometry()?;
     assert!(matches!(
         split_into_groups(
             std::slice::from_ref(&proof),
@@ -1054,17 +1003,7 @@ async fn heavy_shared_data_proof_promotes_only_later_placement() -> eyre::Result
 async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<()> {
     let network = AssigneeProofNetwork::start(1, 1, 1).await?;
     let epoch_length = network.config.consensus_config().epoch.num_blocks_in_epoch;
-    let current_height = network.genesis_node.get_canonical_chain_height().await;
-    let alignment_blocks = (epoch_length - (current_height + 1) % epoch_length) % epoch_length;
-    if alignment_blocks > 0 {
-        network
-            .genesis_node
-            .mine_blocks(usize::try_from(alignment_blocks)?)
-            .await?;
-        network
-            .wait_for_peers_at(current_height + alignment_blocks)
-            .await?;
-    }
+    network.align_for_epoch_offset(1).await?;
 
     let signer = network.config.signer();
     let data = data_for_chunks(5, 0xb7);
@@ -1087,11 +1026,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
     let submit_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
     let slot_index = submit_start_offset / submit_snapshot.partition_chunks();
     let submit_assignees = submit_slot_assignees(&submit_snapshot, slot_index);
-    let nodes = [
-        &network.genesis_node,
-        &network.first_peer_node,
-        &network.second_peer_node,
-    ];
+    let nodes = network.all_nodes();
     let assignment_to_remove = submit_snapshot
         .partition_assignments
         .data_partitions
@@ -1108,11 +1043,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
         })
         .copied()
         .expect("the target slot must have an assignee controlled by the test");
-    let assignment_node = nodes
-        .iter()
-        .copied()
-        .find(|node| node.cfg.signer().address() == assignment_to_remove.miner_address)
-        .expect("the removed assignment belongs to a test node");
+    let assignment_signer = network.signer_for(assignment_to_remove.miner_address);
     let mut assignments_to_remove = vec![assignment_to_remove];
     assignments_to_remove.extend(
         submit_snapshot
@@ -1136,10 +1067,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
             assignment.partition_hash,
         )
         .await;
-        assignment_node
-            .cfg
-            .signer()
-            .sign_commitment(&mut unpledge)?;
+        assignment_signer.sign_commitment(&mut unpledge)?;
         network.genesis_node.post_commitment_tx(&unpledge).await?;
         unpledge_ids.push(unpledge.id());
     }
@@ -1185,27 +1113,18 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
                 .any(|node| node.cfg.signer().address() == *address)
         })
         .expect("the reassigned slot must add an assignee controlled by the test");
-    let proof_signer = nodes
-        .iter()
-        .copied()
-        .find(|node| node.cfg.signer().address() == new_assignee)
-        .expect("the new assignee belongs to a test node")
-        .cfg
-        .signer();
+    let proof_signer = network.signer_for(new_assignee);
     let chunk_count = network
         .config
         .consensus_config()
         .data_tree_geometry()?
         .chunk_count(target.header.data_size)?;
-    let proof = generate_ingress_proof(
+    let proof = network.make_proof(
         &proof_signer,
-        target.header.id,
-        target.header.data_root,
-        target.header.data_size,
+        &target,
+        &data,
         0,
         chunk_count,
-        data.chunks(CHUNK_SIZE).map(Ok::<_, eyre::Report>),
-        network.config.consensus_config().chain_id,
         network.genesis_node.get_anchor().await?,
     )?;
     network.genesis_node.ingest_ingress_proof(proof).await?;
@@ -1216,69 +1135,19 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
         "the checked reassignment snapshot must belong to the promotion parent"
     );
     assert!(
-        promotion_block.data_ledgers[DataLedger::Publish]
-            .tx_ids
-            .contains(&target.header.id)
-    );
-    assert!(
         !submit_slot_assignees(&submit_snapshot, slot_index).contains(&new_assignee)
             && submit_slot_assignees(&promotion_parent_snapshot, slot_index)
                 .contains(&new_assignee),
         "promotion must use the parent snapshot's reassigned assignee"
     );
-    let publish_ledger = &promotion_block.data_ledgers[DataLedger::Publish];
-    let block_proofs = &publish_ledger
-        .proofs
-        .as_ref()
-        .expect("the promotion carries a proof group")
-        .0;
-    let proofs = block_proofs[0]
-        .iter()
-        .map(|proof| {
-            proof.to_ingress_proof(&target.header, network.config.consensus_config().chain_id)
-        })
-        .collect::<Vec<_>>();
-    let geometry = network.config.consensus_config().data_tree_geometry()?;
-    let groups = split_into_groups(
-        &proofs,
-        &[(
-            target.header.id,
-            target.header.data_root,
-            target.header.data_size,
-        )],
-        &geometry,
-        usize::from(
-            network
-                .config
-                .consensus_config()
-                .hardforks
-                .max_ingress_proofs_per_tx_at(promotion_block.timestamp_secs()),
-        ),
-    )?;
-    let group = &groups[0];
-    let signers = group
-        .proofs
-        .iter()
-        .map(|proof| proof.recover_signer(&geometry))
-        .collect::<eyre::Result<Vec<_>>>()?;
-    let slot_ranges = touched_slot_ranges(
+    assert_promoted_tx_proofs(
+        &network,
+        &promotion_block,
+        &target,
         submit_start_offset,
-        chunk_count,
-        promotion_parent_snapshot.partition_chunks(),
-    );
-    let slot_assignees = slot_ranges
-        .iter()
-        .map(|range| submit_slot_assignees(&promotion_parent_snapshot, range.slot_index))
-        .collect::<Vec<_>>();
-    credit_tx(
-        target.header.id,
-        target.header.data_size,
-        network.config.consensus_config().chunk_size,
-        group,
-        &signers,
-        &slot_ranges,
-        &slot_assignees,
-        &required_coverage(1, 1, &slot_assignees),
+        1,
+        1,
+        false,
     )?;
 
     network.stop().await;
@@ -1289,17 +1158,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
 async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre::Result<()> {
     let network = AssigneeProofNetwork::start(REQUIRED_PROOFS as u8, 1, 2).await?;
     let epoch_length = network.config.consensus_config().epoch.num_blocks_in_epoch;
-    let initial_height = network.genesis_node.get_canonical_chain_height().await;
-    let alignment_blocks = (epoch_length - (initial_height + 2) % epoch_length) % epoch_length;
-    if alignment_blocks > 0 {
-        network
-            .genesis_node
-            .mine_blocks(usize::try_from(alignment_blocks)?)
-            .await?;
-        network
-            .wait_for_peers_at(initial_height + alignment_blocks)
-            .await?;
-    }
+    network.align_for_epoch_offset(2).await?;
     let common_parent = network.genesis_node.get_max_difficulty_block();
     let current_submit_total = common_parent.ledger_total_chunks(DataLedger::Submit);
     let epoch_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
@@ -1385,20 +1244,13 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
     let mut common_proofs = BTreeSet::new();
     let mut common_proof_ids_and_anchors = BTreeSet::new();
     let geometry = network.config.consensus_config().data_tree_geometry()?;
-    for proof_signer in [
-        network.genesis_node.cfg.signer(),
-        network.first_peer_node.cfg.signer(),
-        network.second_peer_node.cfg.signer(),
-    ] {
-        let proof = generate_ingress_proof(
+    for proof_signer in network.all_nodes().map(|node| node.cfg.signer()) {
+        let proof = network.make_proof(
             &proof_signer,
-            target.header.id,
-            target.header.data_root,
-            target.header.data_size,
+            &target,
+            &target_data,
             0,
             15,
-            target_data.chunks(CHUNK_SIZE).map(Ok::<_, eyre::Report>),
-            network.config.consensus_config().chain_id,
             common_parent.block_hash,
         )?;
         common_proofs.insert((proof_signer.address(), proof.chunk_start, proof.chunk_end));
@@ -1524,11 +1376,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         "the winning Submit placement must retain its configured assignee requirement"
     );
     wait_for_assigned_storage(
-        &[
-            &network.genesis_node,
-            &network.first_peer_node,
-            &network.second_peer_node,
-        ],
+        &network.all_nodes(),
         new_submit_start_offset,
         &new_slot_ranges,
         &new_epoch_snapshot,
@@ -1541,11 +1389,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         let migrated_height = restore_block.height.saturating_sub(u64::from(
             network.config.consensus_config().block_migration_depth,
         ));
-        for node in [
-            &network.genesis_node,
-            &network.first_peer_node,
-            &network.second_peer_node,
-        ] {
+        for node in network.all_nodes() {
             node.wait_until_block_index_height(migrated_height, SECONDS_TO_WAIT)
                 .await?;
         }
@@ -1565,11 +1409,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
     } else {
         wait_for_cached_containing_assignee_proofs(
             &network,
-            &[
-                &network.genesis_node,
-                &network.first_peer_node,
-                &network.second_peer_node,
-            ],
+            &network.all_nodes(),
             &target,
             new_submit_start_offset,
             &new_epoch_snapshot,
@@ -1577,11 +1417,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
             new_slot_ranges.len(),
         )
         .await?;
-        let producers = [
-            &network.genesis_node,
-            &network.first_peer_node,
-            &network.second_peer_node,
-        ];
+        let producers = network.all_nodes();
         let deadline = Instant::now() + Duration::from_secs(SECONDS_TO_WAIT as u64);
         let producer = 'ready: loop {
             for producer in producers {
@@ -1618,11 +1454,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         .await?;
     let new_proofs_by_slot = wait_for_cached_containing_assignee_proofs(
         &network,
-        &[
-            &network.genesis_node,
-            &network.first_peer_node,
-            &network.second_peer_node,
-        ],
+        &network.all_nodes(),
         &target,
         new_submit_start_offset,
         &new_epoch_snapshot,
@@ -1642,6 +1474,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         &target,
         new_submit_start_offset,
         1,
+        2,
         false,
     )?;
     let published_proofs = &promotion_block.data_ledgers[DataLedger::Publish]

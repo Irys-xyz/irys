@@ -299,12 +299,6 @@ impl BlockIndex {
         Self::block_bounds_at_height_in_tx(tx, ledger, chunk_offset, anchor_height)
     }
 
-    // Note: `block_bounds_at_height_in_tx` and `get_block_index_item` both
-    // binary-search the index but intentionally diverge on how they treat a
-    // probed block whose ledger entry is missing; any future refactor that
-    // unifies them must take a missing-ledger-policy parameter rather than
-    // collapse the two behaviours.
-
     /// Resolves the block introducing `chunk_offset`, anchored on
     /// `anchor_height`. Anchoring produces fork-deterministic results across
     /// peers regardless of how far their local indices have advanced past the
@@ -319,10 +313,7 @@ impl BlockIndex {
     /// Missing-ledger policy: a probed block whose ledger entry is absent is
     /// treated as pre-introduction (`total_chunks = 0`) so the search moves
     /// right, preserving searchability from heights earlier than a
-    /// late-introduced ledger. This differs intentionally from
-    /// [`Self::get_block_index_item`], which reports a missing ledger as
-    /// `Err`; see the section comment above for why the two policies must
-    /// remain distinct. The *anchor* block lacking the ledger entirely is
+    /// late-introduced ledger. The *anchor* block lacking the ledger entirely is
     /// reported as [`BlockBoundsError::LedgerInactive`].
     pub fn block_bounds_at_height_in_tx<T: DbTx>(
         tx: &T,
@@ -414,83 +405,6 @@ impl BlockIndex {
             end_chunk_offset: found_ledger.total_chunks,
             tx_root: found_ledger.tx_root,
         })
-    }
-
-    /// Returns the block height + block index item containing the given chunk offset
-    ///
-    /// Missing-ledger policy: a probed block whose ledger entry is absent is
-    /// reported as `Err` rather than treated as pre-introduction. Callers of
-    /// this method require an exact ledger-entry hit, so a hole in the
-    /// searched range is a corruption signal. This differs intentionally
-    /// from [`Self::get_block_bounds_at_height`], which tolerates missing
-    /// entries so late-introduced ledgers remain searchable from earlier
-    /// heights.
-    pub fn get_block_index_item(
-        &self,
-        ledger: DataLedger,
-        chunk_offset: u64,
-    ) -> Result<(u64, BlockIndexItem)> {
-        self.db.view_eyre(|tx| {
-            let latest_height = block_index_latest_height(tx)?
-                .ok_or_else(|| eyre::eyre!("Block index is empty"))?;
-
-            let last_item = block_index_item_by_height(tx, &latest_height)?;
-            let last_max = last_item
-                .ledgers
-                .iter()
-                .find(|l| l.ledger == ledger)
-                .map(|l| l.total_chunks)
-                .ok_or_else(|| {
-                    eyre::eyre!(
-                        "Ledger {:?} not found in block at height {}",
-                        ledger,
-                        latest_height
-                    )
-                })?;
-
-            eyre::ensure!(
-                chunk_offset < last_max,
-                "chunk_offset {} beyond last block's max_chunk_offset {}, last block height {}",
-                chunk_offset,
-                last_max,
-                latest_height + 1
-            );
-
-            // Binary search
-            let mut lo: u64 = 0;
-            let mut hi: u64 = latest_height;
-
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let item = block_index_item_by_height(tx, &mid)?;
-                let total = item
-                    .ledgers
-                    .iter()
-                    .find(|l| l.ledger == ledger)
-                    .map(|l| l.total_chunks)
-                    .ok_or_else(|| {
-                        eyre::eyre!("Ledger {:?} not found in block at height {}", ledger, mid)
-                    })?;
-                if chunk_offset < total {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-
-            let item = block_index_item_by_height(tx, &lo)?;
-            Ok((lo, item))
-        })
-    }
-
-    pub fn print_items(&self) {
-        for height in 0..self.num_blocks() {
-            if let Some(item) = self.get_item(height) {
-                tracing::info!("height: {} hash: {}", height, item.block_hash);
-            } else {
-                tracing::error!("height: {} missing in block index", height);
-            }
-        }
     }
 }
 

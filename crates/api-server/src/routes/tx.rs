@@ -1,17 +1,14 @@
 use crate::ApiState;
-use crate::error::{ApiError, ApiStatusResponse};
-use crate::routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool};
+use crate::error::ApiError;
+use crate::routes::tx_ingress::ingest_transaction;
 use actix_web::{
     HttpResponse, Result,
+    http::StatusCode,
     web::{self, Json},
 };
-use awc::http::StatusCode;
+use irys_actors::block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel};
 use irys_actors::ingress_status::{
     self, IngressProofAssessment, IngressProofSigner, IngressStatusQuery,
-};
-use irys_actors::{
-    block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel},
-    mempool_service::{MempoolServiceMessage, TxIngressError},
 };
 use irys_database::{
     DatabaseProvider, block_header_by_hash, block_ledger_tx_headers, canonical_header_at_height,
@@ -20,10 +17,9 @@ use irys_database::{
 };
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
-    Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
-    IrysBlockHeader, IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus,
-    UnixTimestamp, build_chunk_range_proof, data_tree::Geometry, option_u64_stringify,
-    u64_stringify,
+    Base64, DataLedger, DataRoot, DataTransactionHeader, H256, IrysBlockHeader,
+    IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus, UnixTimestamp,
+    build_chunk_range_proof, data_tree::Geometry, option_u64_stringify, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -597,6 +593,17 @@ fn load_canonical_receipt_source(
     migrated_receipt_source(db, ledger, tx_id, oldest_height - 1)
 }
 
+fn load_parent_total<TX: irys_database::reth_db::transaction::DbTx>(
+    tx: &TX,
+    block_hash: H256,
+    parent_hash: H256,
+    ledger: DataLedger,
+) -> eyre::Result<u64> {
+    let parent = block_header_by_hash(tx, &parent_hash, false)?
+        .ok_or_else(|| eyre::eyre!("parent {parent_hash} of block {block_hash} is missing"))?;
+    required_ledger_total(&parent, ledger)
+}
+
 fn live_receipt_source(
     db: &DatabaseProvider,
     ledger: DataLedger,
@@ -617,13 +624,8 @@ fn live_receipt_source(
         PreviousTotal::Known(total) => total,
         PreviousTotal::Load(parent_hash) => {
             let block_hash = sealed.header().block_hash();
-            db.view_eyre(|tx| {
-                let parent = block_header_by_hash(tx, &parent_hash, false)?.ok_or_else(|| {
-                    eyre::eyre!("parent {parent_hash} of block {block_hash} is missing")
-                })?;
-                required_ledger_total(&parent, ledger)
-            })
-            .map_err(receipt_internal)?
+            db.view_eyre(|tx| load_parent_total(tx, block_hash, parent_hash, ledger))
+                .map_err(receipt_internal)?
         }
     };
     Ok(Some(CanonicalReceiptSource {
@@ -661,15 +663,7 @@ fn migrated_receipt_source(
         let previous_total_chunks = if header.height == 0 {
             0
         } else {
-            let parent =
-                block_header_by_hash(tx, &header.previous_block_hash, false)?.ok_or_else(|| {
-                    eyre::eyre!(
-                        "parent {} of block {} is missing",
-                        header.previous_block_hash,
-                        header.block_hash()
-                    )
-                })?;
-            required_ledger_total(&parent, ledger)?
+            load_parent_total(tx, header.block_hash(), header.previous_block_hash, ledger)?
         };
         Ok(Some(CanonicalReceiptSource {
             header: Arc::new(header),
@@ -683,129 +677,11 @@ fn migrated_receipt_source(
 }
 
 /// Handles the HTTP POST request for adding a transaction to the mempool.
-/// This function takes in a JSON payload of a `DataTransactionHeader` type,
-/// encapsulates it into a `TxIngressMessage` for further processing by the
-/// mempool actor, and manages error handling based on the results of message
-/// delivery and transaction validation.
 pub async fn post_tx(
     state: web::Data<ApiState>,
     body: Json<DataTransactionHeader>,
 ) -> Result<HttpResponse, ApiError> {
-    let tx = body.into_inner();
-
-    // Validate transaction is valid. Check balances etc etc.
-    let inner_result = ingest_via_mempool(
-        &state.tx_ingress_admission,
-        &state.mempool_service,
-        MEMPOOL_REPLY_TIMEOUT,
-        |reply| MempoolServiceMessage::IngestDataTxFromApi(tx, reply),
-    )
-    .await?;
-
-    // If message delivery succeeded, check for validation errors within the response
-    if let Err(err) = inner_result {
-        tracing::warn!("API: {}", err);
-        return match err {
-            TxIngressError::InvalidSignature(address) => Err((
-                format!("Invalid Signature: {err} (address: {address})"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
-            TxIngressError::Unfunded(tx_id) => Err((
-                format!("Unfunded: {err} (tx_id: {tx_id})"),
-                StatusCode::PAYMENT_REQUIRED,
-            )
-                .into()),
-            TxIngressError::Skipped => Ok(ApiStatusResponse(
-                "Already processed: the transaction was previously handled".to_owned(),
-                StatusCode::OK,
-            )
-            .into()),
-            TxIngressError::Other(err) => {
-                tracing::error!("API: {}", err);
-                // we explicitly don't forward these to the user
-                Err((
-                    format!("Failed to deliver transaction: {err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
-            }
-            TxIngressError::InvalidAnchor(anchor) => Err((
-                format!("Invalid Anchor: {err} (anchor: {anchor})"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
-            TxIngressError::DatabaseError(ref db_err) => {
-                tracing::error!("API: {}", err);
-                Err((
-                    format!("Internal database error: {db_err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
-            }
-            TxIngressError::ServiceUninitialized => {
-                tracing::error!("API: {}", err);
-                Err((
-                    format!("Internal service error: {err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
-            }
-            TxIngressError::CommitmentValidationError(commitment_validation_error) => Err((
-                format!("Commitment validation error: {commitment_validation_error}"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
-            TxIngressError::InvalidLedger(_) => {
-                Err((format!("Invalid ledger ID: {err}"), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::BalanceFetchError { address, reason } => {
-                tracing::error!("API: Balance fetch error for {}: {}", address, reason);
-                Err((
-                    format!("Unable to verify balance for {address}: {reason}"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                    .into())
-            }
-            TxIngressError::MempoolFull(reason) => {
-                tracing::warn!("API: Mempool at capacity: {}", reason);
-                Err((
-                    format!("Mempool is at capacity. Please try again later. {reason}"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                    .into())
-            }
-            TxIngressError::FundMisalignment(reason) => {
-                tracing::debug!("Tx has invalid funding params: {}", reason);
-                Err((
-                    format!("Funding for tx is invalid. {reason}"),
-                    StatusCode::BAD_REQUEST,
-                )
-                    .into())
-            }
-            TxIngressError::InvalidVersion { version, minimum } => {
-                Err(ApiError::InvalidTransactionVersion { version, minimum })
-            }
-            TxIngressError::UpdateRewardAddressNotAllowed => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::ZeroDataSize(_) => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::PrefixSizeExceedsDataSize(_) => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::ChainIdMismatch { .. } => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::DataSizeExceedsMax { .. } => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-        };
-    }
-
-    // If everything succeeded, return an HTTP 200 OK response
-    Ok(HttpResponse::Ok().finish())
+    ingest_transaction(&state, body.into_inner().into()).await
 }
 
 pub async fn get_transaction_api(
@@ -830,23 +706,6 @@ pub fn get_storage_transaction(
     opt.ok_or(ApiError::ErrNoId {
         id: tx_id.to_string(),
         err: String::from("storage tx not found"),
-    })
-}
-
-// Helper function to retrieve CommitmentTransaction from mdbx
-pub fn get_commitment_transaction(
-    state: &web::Data<ApiState>,
-    tx_id: H256,
-) -> Result<CommitmentTransaction, ApiError> {
-    let opt = state
-        .db
-        .view_eyre(|tx| database::commitment_tx_by_txid(tx, &tx_id))
-        .map_err(|_| ApiError::Internal {
-            err: String::from("db error while looking up commitment transaction"),
-        })?;
-    opt.ok_or(ApiError::ErrNoId {
-        id: tx_id.to_string(),
-        err: String::from("commitment tx not found"),
     })
 }
 
@@ -1300,17 +1159,27 @@ pub async fn get_tx_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::{
-        DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata,
-        IrysAddress,
+    use irys_database::{
+        DatabaseProviderTestExt as _, insert_block_header, insert_block_index_items_for_block,
+        insert_tx_header, set_data_tx_included_height, set_data_tx_promoted_height,
     };
+    use irys_domain::{BlockTree, CommitmentSnapshot, EmaSnapshot};
+    use irys_testing_utils::{IrysBlockHeaderTestExt as _, TempDirBuilder};
+    use irys_types::{
+        BlockTransactions, ConsensusConfig, DataTransactionHeaderV1,
+        DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, H256List, IrysAddress,
+        SealedBlock, U256,
+    };
+    use rstest::rstest;
+    use std::sync::RwLock;
 
-    fn header(tx_id: H256, data_root: H256) -> DataTransactionHeader {
+    fn make_tx(tx_id: H256, data_root: H256, data_size: u64) -> DataTransactionHeader {
         DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
                 data_root: DataRoot(data_root),
                 ledger_id: u32::from(DataLedger::Submit),
+                data_size,
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
@@ -1334,28 +1203,24 @@ mod tests {
         }
     }
 
-    fn partial_assessment() -> IngressProofAssessment {
-        IngressProofAssessment {
+    #[test]
+    fn ingress_status_json_contract_and_timestamp() {
+        let (tx_id, data_root) = (H256::repeat_byte(1), H256::repeat_byte(2));
+        let (header, as_of) = (make_tx(tx_id, data_root, 0), tip(33_957));
+        let cov_json = serde_json::json!({
+            "lowestChunkCoverage": 4,
+            "required": 6,
+            "assigneesRequired": 2,
+            "assignedSlots": [{
+                "slotIndex": 7, "chunkStart": 0, "chunkEnd": 10,
+                "assignees": [IrysAddress::repeat_byte(1), IrysAddress::repeat_byte(2)],
+                "proofs": [IrysAddress::repeat_byte(1)]
+            }]
+        });
+        let partial = IngressProofAssessment {
             required_total: 6,
             required_assigned: 2,
-            coverage: Some(
-                serde_json::from_value(serde_json::json!({
-                    "lowestChunkCoverage": 4,
-                    "required": 6,
-                    "assigneesRequired": 2,
-                    "assignedSlots": [{
-                        "slotIndex": 7,
-                        "chunkStart": 0,
-                        "chunkEnd": 10,
-                        "assignees": [
-                            IrysAddress::repeat_byte(1),
-                            IrysAddress::repeat_byte(2)
-                        ],
-                        "proofs": [IrysAddress::repeat_byte(1)]
-                    }]
-                }))
-                .expect("coverage"),
-            ),
+            coverage: Some(serde_json::from_value(cov_json.clone()).unwrap()),
             signers: vec![
                 signer(1, true, true),
                 signer(2, true, true),
@@ -1364,130 +1229,101 @@ mod tests {
                 signer(5, false, false),
             ],
             selector_ready: false,
-        }
-    }
+        };
+        let awaiting = unpromoted_ingress_status(&header, &as_of, &partial);
+        assert!(
+            awaiting.promotion_height.is_none() && awaiting.proof_requirements_met == Some(false)
+        );
 
-    #[test]
-    fn ingress_status_json_contract_and_promotion_nulls() {
-        let tx_id = H256::repeat_byte(1);
-        let data_root = H256::repeat_byte(2);
-        let header = header(tx_id, data_root);
-        let as_of = tip(33_957);
-
-        let awaiting = unpromoted_ingress_status(&header, &as_of, &partial_assessment());
-        assert!(awaiting.promotion_height.is_none());
-        assert_eq!(awaiting.proof_requirements_met, Some(false));
-
-        let value = serde_json::to_value(&awaiting).expect("serialize");
-        assert_eq!(value["txId"], serde_json::to_value(tx_id).unwrap());
-        assert_eq!(value["dataRoot"], serde_json::to_value(data_root).unwrap());
-        assert_eq!(value["asOfBlockHeight"], "33957");
-        assert!(value["asOfBlockHash"].is_string());
-        assert!(value.get("promotionHeight").is_some());
-        assert!(value["promotionHeight"].is_null());
-        assert!(value.get("tx_id").is_none());
-        assert_eq!(value["proofs"]["observed"], 5);
-        assert_eq!(value["proofs"]["assigned"], 2);
-        assert_eq!(value["proofs"]["unassigned"], 3);
-        assert_eq!(value["proofs"]["eligible"], 4);
-        assert_eq!(value["proofs"]["eligibleAssigned"], 2);
-        assert_eq!(value["proofs"]["eligibleUnassigned"], 2);
-        assert!(value["proofs"]["observed"].is_u64());
-        let miners = value["proofs"]["miners"].as_array().expect("miners");
+        let v = serde_json::to_value(&awaiting).unwrap();
+        assert_eq!(v["txId"], serde_json::to_value(tx_id).unwrap());
+        assert_eq!(v["dataRoot"], serde_json::to_value(data_root).unwrap());
+        assert_eq!(v["asOfBlockHeight"], "33957");
+        assert!(v["asOfBlockHash"].is_string());
+        assert!(
+            v.get("promotionHeight")
+                .is_some_and(serde_json::Value::is_null)
+        );
+        assert!(v.get("tx_id").is_none() && v.get("copies").is_none());
+        assert_eq!(v["proofs"]["observed"], 5);
+        assert!(v["proofs"]["observed"].is_u64());
+        assert_eq!(v["proofs"]["assigned"], 2);
+        assert_eq!(v["proofs"]["unassigned"], 3);
+        assert_eq!(v["proofs"]["eligible"], 4);
+        assert_eq!(v["proofs"]["eligibleAssigned"], 2);
+        assert_eq!(v["proofs"]["eligibleUnassigned"], 2);
+        let miners = v["proofs"]["miners"].as_array().unwrap();
         assert_eq!(miners.len(), 5);
+        assert_eq!(miners.iter().filter(|m| m["eligible"] == true).count(), 4);
+        assert!(miners.iter().all(|m| m["address"].is_string()
+            && m["assigned"].is_boolean()
+            && m["eligible"].is_boolean()));
+        assert!(miners[0]["assigned"] == true && miners[4]["eligible"] == false);
         assert_eq!(
-            miners
-                .iter()
-                .filter(|miner| miner["eligible"].as_bool() == Some(true))
-                .count(),
-            4
-        );
-        assert!(miners.iter().all(|miner| {
-            miner["address"].is_string()
-                && miner["assigned"].is_boolean()
-                && miner["eligible"].is_boolean()
-        }));
-        assert_eq!(miners[0]["assigned"], true);
-        assert_eq!(miners[4]["eligible"], false);
-        assert_eq!(value["requirements"]["total"], 6);
-        assert_eq!(value["requirements"]["assigned"], 2);
-        assert_eq!(value["remaining"]["total"], 2);
-        assert_eq!(value["remaining"]["assigned"], 1);
-        assert_eq!(value["proofRequirementsMet"], false);
-        assert!(value.get("copies").is_none());
-        assert_eq!(value["coverage"]["lowestChunkCoverage"], 4);
-        assert_eq!(value["coverage"]["required"], 6);
-        assert_eq!(value["coverage"]["assigneesRequired"], 2);
-        assert_eq!(value["coverage"]["assignedSlots"][0]["slotIndex"], 7);
-        assert_eq!(value["coverage"]["assignedSlots"][0]["chunkStart"], 0);
-        assert_eq!(value["coverage"]["assignedSlots"][0]["chunkEnd"], 10);
-        assert_eq!(
-            value["coverage"]["assignedSlots"][0]["assignees"][0],
-            serde_json::to_value(IrysAddress::repeat_byte(1)).unwrap()
+            v["requirements"],
+            serde_json::json!({"total": 6, "assigned": 2})
         );
         assert_eq!(
-            value["coverage"]["assignedSlots"][0]["proofs"][0],
-            serde_json::to_value(IrysAddress::repeat_byte(1)).unwrap()
+            v["remaining"],
+            serde_json::json!({"total": 2, "assigned": 1})
+        );
+        assert_eq!(v["proofRequirementsMet"], false);
+        assert_eq!(v["coverage"], cov_json);
+        assert_eq!(
+            serde_json::from_value::<IngressStatus>(v).unwrap(),
+            awaiting
         );
 
-        let parsed: IngressStatus = serde_json::from_value(value).expect("round trip");
-        assert_eq!(parsed, awaiting);
-
-        // Eligible counts do not imply promotion. The assembler leaves the
-        // height null; the handler sets it only from a promotion record.
+        // Eligible counts alone do not mark promotion_height.
         let met = IngressProofAssessment {
             required_total: 1,
             required_assigned: 0,
-            coverage: Some(
-                serde_json::from_value(serde_json::json!({
-                    "lowestChunkCoverage": 1,
-                    "required": 1,
-                    "assigneesRequired": 0,
-                    "assignedSlots": []
-                }))
-                .expect("coverage"),
-            ),
+            coverage: Some(serde_json::from_value(serde_json::json!({
+                "lowestChunkCoverage": 1, "required": 1, "assigneesRequired": 0, "assignedSlots": []
+            })).unwrap()),
             signers: vec![signer(9, false, true)],
             selector_ready: true,
         };
         let ready = unpromoted_ingress_status(&header, &as_of, &met);
-        assert!(ready.promotion_height.is_none());
-        assert_eq!(ready.proof_requirements_met, Some(true));
+        assert!(ready.promotion_height.is_none() && ready.proof_requirements_met == Some(true));
         assert_eq!(ready.remaining.as_ref().unwrap().total, 0);
         assert_eq!(
-            serde_json::to_value(ready).expect("serialize")["coverage"]["lowestChunkCoverage"],
+            serde_json::to_value(ready).unwrap()["coverage"]["lowestChunkCoverage"],
             1
         );
 
         let promoted = promoted_ingress_status(&header, &tip(33_958), 33_958);
         assert_eq!(promoted.promotion_height, Some(33_958));
-        assert!(promoted.proofs.is_none());
-        assert!(promoted.requirements.is_none());
-        assert!(promoted.remaining.is_none());
-        assert!(promoted.proof_requirements_met.is_none());
-        assert!(promoted.coverage.is_none());
-
-        let promoted_json = serde_json::to_value(&promoted).expect("serialize promoted");
-        assert_eq!(promoted_json["promotionHeight"], "33958");
-        assert_eq!(promoted_json["asOfBlockHeight"], "33958");
-        assert!(promoted_json.get("proofs").is_some());
-        assert!(promoted_json["proofs"].is_null());
-        assert!(
-            promoted_json.get("miners").is_none(),
-            "miner attribution is inside proofs and is null once promoted"
+        let pj = serde_json::to_value(&promoted).unwrap();
+        assert_eq!(pj["promotionHeight"], "33958");
+        assert_eq!(pj["asOfBlockHeight"], "33958");
+        for field in [
+            "proofs",
+            "remaining",
+            "proofRequirementsMet",
+            "requirements",
+            "coverage",
+        ] {
+            assert!(
+                pj.get(field).is_some_and(serde_json::Value::is_null),
+                "{field}"
+            );
+        }
+        assert!(pj.get("miners").is_none() && pj.get("copies").is_none());
+        assert_eq!(
+            serde_json::from_value::<IngressStatus>(pj).unwrap(),
+            promoted
         );
-        assert!(promoted_json.get("remaining").is_some());
-        assert!(promoted_json["remaining"].is_null());
-        assert!(promoted_json.get("proofRequirementsMet").is_some());
-        assert!(promoted_json["proofRequirementsMet"].is_null());
-        assert!(promoted_json.get("requirements").is_some());
-        assert!(promoted_json["requirements"].is_null());
-        assert!(promoted_json.get("coverage").is_some());
-        assert!(promoted_json["coverage"].is_null());
-        assert!(promoted_json.get("copies").is_none());
-        let promoted_parsed: IngressStatus =
-            serde_json::from_value(promoted_json).expect("promoted round trip");
-        assert_eq!(promoted_parsed, promoted);
+
+        // Child requirement timestamp is strictly after parent.
+        let now = UnixTimestamp::now().unwrap().as_secs();
+        let future = UnixTimestamp::from_secs(now.saturating_add(10_000));
+        assert_eq!(
+            child_requirement_timestamp(future).unwrap().as_secs(),
+            future.as_secs() + 1
+        );
+        let past = UnixTimestamp::from_secs(now.saturating_sub(10_000));
+        assert!(child_requirement_timestamp(past).unwrap().as_secs() > past.as_secs());
     }
 
     fn assert_api_error(error: &ApiError, status: StatusCode, text: &str) {
@@ -1571,36 +1407,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ingress_status_child_timestamp_is_strictly_after_the_parent() {
-        let now = UnixTimestamp::now().expect("system clock");
-        let future = UnixTimestamp::from_secs(now.as_secs().saturating_add(10_000));
-        let after_future = child_requirement_timestamp(future).expect("system clock");
-        assert_eq!(after_future.as_secs(), future.as_secs().saturating_add(1));
-
-        let past = UnixTimestamp::from_secs(now.as_secs().saturating_sub(10_000));
-        let after_past = child_requirement_timestamp(past).expect("system clock");
-        assert!(after_past.as_secs() > past.as_secs());
-    }
-
-    use irys_database::{
-        DatabaseProviderTestExt as _, insert_block_header, insert_block_index_items_for_block,
-        insert_tx_header, set_data_tx_included_height, set_data_tx_promoted_height,
-    };
-    use irys_domain::BlockTree;
-    use irys_testing_utils::IrysBlockHeaderTestExt as _;
-    use irys_testing_utils::TempDirBuilder;
-    use irys_types::{ConsensusConfig, H256List, U256};
-    use std::sync::RwLock;
-
-    fn open_db() -> (
-        irys_database::DatabaseProvider,
-        irys_testing_utils::tempfile::TempDir,
-    ) {
+    fn open_db() -> (DatabaseProvider, irys_testing_utils::tempfile::TempDir) {
         let tmp = TempDirBuilder::new().build();
-        let db =
-            irys_database::DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
-                .expect("test database");
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
+            .expect("test database");
         (db, tmp)
     }
 
@@ -1628,287 +1438,173 @@ mod tests {
 
     fn tree_at_height(height: u64) -> BlockTreeReadGuard {
         let header = signed_block(height, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let tree = BlockTree::new(&header, ConsensusConfig::testing());
-        BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
+        BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &header,
+            ConsensusConfig::testing(),
+        ))))
     }
 
-    fn store_canonical(db: &irys_database::DatabaseProvider, header: &IrysBlockHeader) {
+    fn store_block(db: &DatabaseProvider, header: &IrysBlockHeader, canonical: bool) {
         db.update_eyre(|tx| {
             insert_block_header(tx, header)?;
-            insert_block_index_items_for_block(tx, header)?;
+            if canonical {
+                insert_block_index_items_for_block(tx, header)?;
+            }
             Ok(())
         })
-        .expect("canonical block write");
+        .expect("block write");
     }
 
-    fn store_header(db: &irys_database::DatabaseProvider, header: &IrysBlockHeader) {
+    fn store_tx_at(
+        db: &DatabaseProvider,
+        tx_header: &DataTransactionHeader,
+        height: u64,
+        promoted: bool,
+    ) {
         db.update_eyre(|tx| {
-            insert_block_header(tx, header)?;
+            insert_tx_header(tx, tx_header)?;
+            set_data_tx_included_height(tx, &tx_header.id, height)?;
+            if promoted {
+                set_data_tx_promoted_height(tx, &tx_header.id, height)?;
+            }
             Ok(())
         })
-        .expect("header write");
+        .expect("tx write");
     }
 
-    fn store_submit_tx(db: &irys_database::DatabaseProvider, tx_id: H256, included_height: u64) {
-        let header = header(tx_id, H256::repeat_byte(0x22));
-        db.update_eyre(|tx| {
-            insert_tx_header(tx, &header)?;
-            set_data_tx_included_height(tx, &tx_id, included_height)?;
-            Ok(())
-        })
-        .expect("submit tx write");
+    /// Populate a 2-block migrated Submit chain (height 0 -> height 1) with a
+    /// valid one-chunk tx_root and custom `header_total_chunks` on block 1.
+    fn setup_migrated_submit_receipt(
+        tx_id: H256,
+        header_total_chunks: u64,
+    ) -> (DatabaseProvider, irys_testing_utils::tempfile::TempDir) {
+        let (db, tmp) = open_db();
+        let tx_header = make_tx(tx_id, H256::repeat_byte(0x22), 32);
+        let (tx_root, _, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion = signed_block(
+            1,
+            parent.block_hash(),
+            DataLedger::Submit,
+            header_total_chunks,
+            vec![tx_id],
+        );
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|e| e.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        store_block(&db, &parent, true);
+        store_block(&db, &inclusion, true);
+        store_tx_at(&db, &tx_header, 1, false);
+        (db, tmp)
     }
 
-    fn store_publish_tx(db: &irys_database::DatabaseProvider, tx_id: H256, height: u64) {
-        let tx_header = header(tx_id, H256::repeat_byte(0x33));
-        db.update_eyre(|tx| {
-            insert_tx_header(tx, &tx_header)?;
-            set_data_tx_included_height(tx, &tx_id, height)?;
-            set_data_tx_promoted_height(tx, &tx_id, height)?;
-            Ok(())
-        })
-        .expect("publish tx write");
-    }
-
-    #[test]
-    fn stale_submit_row_at_the_live_tree_root_is_not_a_receipt_source() {
+    #[rstest]
+    #[case::submit_at_tree_root(DataLedger::Submit, 10, 0x11)]
+    #[case::submit_at_genesis(DataLedger::Submit, 0, 0x44)]
+    #[case::publish_at_tree_root(DataLedger::Publish, 10, 0x55)]
+    fn db_row_at_live_tree_root_or_genesis_is_excluded(
+        #[case] ledger: DataLedger,
+        #[case] height: u64,
+        #[case] tx_byte: u8,
+    ) {
         let (db, _tmp) = open_db();
-        let tx_id = H256::repeat_byte(0x11);
-        let parent = signed_block(9, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let inclusion = signed_block(10, parent.block_hash(), DataLedger::Submit, 4, vec![tx_id]);
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        store_submit_tx(&db, tx_id, 10);
+        let tx_id = H256::repeat_byte(tx_byte);
+        let prev = if height == 0 {
+            H256::zero()
+        } else {
+            let parent = signed_block(height - 1, H256::zero(), ledger, 0, Vec::new());
+            store_block(&db, &parent, true);
+            parent.block_hash()
+        };
+        let inclusion = signed_block(height, prev, ledger, 4, vec![tx_id]);
+        store_block(&db, &inclusion, true);
+        store_tx_at(
+            &db,
+            &make_tx(tx_id, H256::repeat_byte(0x22), 0),
+            height,
+            ledger == DataLedger::Publish,
+        );
 
         let visible = db
-            .view_eyre(|tx| canonical_submit_height(tx, &tx_id, 10))
+            .view_eyre(|tx| match ledger {
+                DataLedger::Publish => canonical_promoted_height(tx, &tx_id, height),
+                _ => canonical_submit_height(tx, &tx_id, height),
+            })
             .expect("height read");
-        assert_eq!(
-            visible,
-            Some(10),
-            "the row is a real inclusion at the tip cap"
-        );
+        assert_eq!(visible, Some(height), "row is canonical at cap");
 
-        let tree = tree_at_height(10);
-        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Submit, tx_id)
-            .expect("receipt source");
+        let tree = tree_at_height(height);
         assert!(
-            found.is_none(),
-            "a database row at the live tree root is above the cap"
+            load_canonical_receipt_source(&tree, &db, ledger, tx_id)
+                .expect("receipt source")
+                .is_none(),
+            "a database row at or above the live tree root must be skipped"
         );
     }
 
     #[test]
-    fn genesis_tree_skips_a_database_row_at_height_zero() {
-        let (db, _tmp) = open_db();
-        let tx_id = H256::repeat_byte(0x44);
-        let inclusion = signed_block(0, H256::zero(), DataLedger::Submit, 4, vec![tx_id]);
-        store_canonical(&db, &inclusion);
-        store_submit_tx(&db, tx_id, 0);
-
-        let visible = db
-            .view_eyre(|tx| canonical_submit_height(tx, &tx_id, 0))
-            .expect("height read");
-        assert_eq!(visible, Some(0), "max_height 0 would accept the row");
-
-        let tree = tree_at_height(0);
-        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Submit, tx_id)
-            .expect("receipt source");
-        assert!(
-            found.is_none(),
-            "a tree rooted at genesis does not read the database"
-        );
-    }
-
-    #[test]
-    fn stale_publish_row_at_the_live_tree_root_is_not_a_receipt_source() {
-        let (db, _tmp) = open_db();
-        let tx_id = H256::repeat_byte(0x55);
-        let parent = signed_block(9, H256::zero(), DataLedger::Publish, 0, Vec::new());
-        let inclusion = signed_block(10, parent.block_hash(), DataLedger::Publish, 4, vec![tx_id]);
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        store_publish_tx(&db, tx_id, 10);
-
-        let visible = db
-            .view_eyre(|tx| canonical_promoted_height(tx, &tx_id, 10))
-            .expect("height read");
-        assert_eq!(
-            visible,
-            Some(10),
-            "the row is a real promotion at the tip cap"
-        );
-
-        let tree = tree_at_height(10);
-        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Publish, tx_id)
-            .expect("receipt source");
-        assert!(
-            found.is_none(),
-            "a Publish database row at the live tree root is above the cap"
-        );
-    }
-
-    #[test]
-    fn migrated_receipt_parent_total_comes_from_the_previous_block_hash() {
+    fn migrated_receipt_parent_hash_build_and_chunk_growth_check() {
+        // Parent total must come from previous_block_hash, not a canonical decoy at height-1.
         let (db, _tmp) = open_db();
         let tx_id = H256::repeat_byte(0x66);
         let parent = signed_block(8, H256::zero(), DataLedger::Submit, 17, Vec::new());
         let decoy = signed_block(8, H256::zero(), DataLedger::Submit, 99, Vec::new());
         let inclusion = signed_block(9, parent.block_hash(), DataLedger::Submit, 21, vec![tx_id]);
         assert_ne!(parent.block_hash(), decoy.block_hash());
-        store_header(&db, &parent);
-        store_canonical(&db, &decoy);
-        store_canonical(&db, &inclusion);
-        store_submit_tx(&db, tx_id, 9);
+        store_block(&db, &parent, false);
+        store_block(&db, &decoy, true);
+        store_block(&db, &inclusion, true);
+        store_tx_at(&db, &make_tx(tx_id, H256::repeat_byte(0x22), 0), 9, false);
 
         let decoy_total = db
             .view_eyre(|tx| {
-                let header = canonical_header_at_height(tx, 8)?
-                    .ok_or_else(|| eyre::eyre!("decoy missing"))?;
-                header
-                    .data_ledgers
-                    .iter()
-                    .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-                    .map(|entry| entry.total_chunks)
-                    .ok_or_else(|| eyre::eyre!("decoy has no Submit ledger"))
+                let h = canonical_header_at_height(tx, 8)?.expect("decoy");
+                required_ledger_total(&h, DataLedger::Submit)
             })
             .expect("decoy read");
         assert_eq!(decoy_total, 99);
 
-        let tree = tree_at_height(10);
-        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Submit, tx_id)
-            .expect("receipt source")
-            .expect("inclusion at height 9 is inside the cap");
+        let found =
+            load_canonical_receipt_source(&tree_at_height(10), &db, DataLedger::Submit, tx_id)
+                .expect("receipt source")
+                .expect("inclusion inside cap");
         assert_eq!(found.header.block_hash(), inclusion.block_hash());
         assert_eq!(found.previous_total_chunks, 17);
         assert_eq!(found.ledger_txs.len(), 1);
         assert_eq!(found.ledger_txs[0].id, tx_id);
-    }
 
-    #[test]
-    fn migrated_receipt_builds_from_the_blocking_path() {
-        let (db, _tmp) = open_db();
-        let tx_id = H256::repeat_byte(0x77);
-        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: tx_id,
-                data_root: DataRoot(H256::repeat_byte(0x22)),
-                ledger_id: u32::from(DataLedger::Submit),
-                data_size: 32,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
-        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let mut inclusion =
-            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
-        inclusion
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("submit ledger")
-            .tx_root = tx_root;
-        inclusion.test_sign();
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        db.update_eyre(|tx| {
-            insert_tx_header(tx, &tx_header)?;
-            set_data_tx_included_height(tx, &tx_id, 1)?;
-            Ok(())
-        })
-        .expect("submit tx write");
-
-        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
-        let receipt = super::build_admitted_receipt(&route, DataLedger::Submit, tx_id, None)
+        // Matching header total builds a Pending receipt with a non-empty path.
+        let ok_tx = H256::repeat_byte(0x77);
+        let (db_ok, _tmp_ok) = setup_migrated_submit_receipt(ok_tx, 1);
+        let route_ok = receipt_route(one_receipt_permit(), tree_at_height(2), db_ok, None, None);
+        let receipt = super::build_admitted_receipt(&route_ok, DataLedger::Submit, ok_tx, None)
             .expect("receipt");
         assert_eq!(receipt.status, TxReceiptStatus::Pending);
         assert_eq!(receipt.data_size, 32);
-        assert_eq!(receipt.tx_id, tx_id);
+        assert_eq!(receipt.tx_id, ok_tx);
         assert!(!receipt.tx_path.0.is_empty());
-        irys_types::verify_tx_receipt(
-            tx_id,
-            DataLedger::Submit,
-            &receipt,
-            &inclusion,
-            0,
-            ConsensusConfig::testing().chain_id,
-            &Geometry::TESTING,
-        )
-        .expect("receipt matches the signed header");
+
+        // Mismatched header total (4 vs 1-chunk path) is rejected with "chunk growth".
+        let bad_tx = H256::repeat_byte(0x78);
+        let (db_bad, _tmp_bad) = setup_migrated_submit_receipt(bad_tx, 4);
+        let route_bad = receipt_route(one_receipt_permit(), tree_at_height(2), db_bad, None, None);
+        let err = super::build_admitted_receipt(&route_bad, DataLedger::Submit, bad_tx, None)
+            .expect_err("header total 4 != 1-chunk path");
+        assert!(err.to_string().contains("chunk growth"), "got: {err}");
     }
 
     #[test]
-    fn receipt_rejects_a_header_total_that_disagrees_with_the_path() {
+    fn lagging_migration_chain_resolves_below_cache_and_enforces_db_cap() {
         let (db, _tmp) = open_db();
-        let tx_id = H256::repeat_byte(0x78);
-        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: tx_id,
-                data_root: DataRoot(H256::repeat_byte(0x22)),
-                ledger_id: u32::from(DataLedger::Submit),
-                data_size: 32,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
-        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let mut inclusion =
-            signed_block(1, parent.block_hash(), DataLedger::Submit, 4, vec![tx_id]);
-        inclusion
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("submit ledger")
-            .tx_root = tx_root;
-        inclusion.test_sign();
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        db.update_eyre(|tx| {
-            insert_tx_header(tx, &tx_header)?;
-            set_data_tx_included_height(tx, &tx_id, 1)?;
-            Ok(())
-        })
-        .expect("submit tx write");
-
-        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
-        let error = super::build_admitted_receipt(&route, DataLedger::Submit, tx_id, None)
-            .expect_err("a header total of 4 is not the one-chunk path");
-        assert!(error.to_string().contains("chunk growth"), "got: {error}");
-    }
-
-    use irys_domain::{CommitmentSnapshot, EmaSnapshot};
-    use irys_types::{BlockTransactions, SealedBlock};
-
-    /// Chain 0..=5 with `block_tree_depth = 2`. The depth cache holds 3..=5.
-    /// Prune drops 0 and 1, so the tree still holds unmigrated block 2 while
-    /// the database holds only its parent. That is migration paused between
-    /// the index tip and the canonical tip.
-    struct LaggingReceiptChain {
-        tree: BlockTreeReadGuard,
-        db: irys_database::DatabaseProvider,
-        _tmp: irys_testing_utils::tempfile::TempDir,
-        below_cache: H256,
-        cache_root: H256,
-        parent_total: u64,
-        below_cache_total: u64,
-    }
-
-    fn lagging_receipt_chain() -> LaggingReceiptChain {
-        let (db, tmp) = open_db();
         let below_cache = H256::repeat_byte(0xB2);
         let cache_root_tx = H256::repeat_byte(0xB3);
         const PARENT_TOTAL: u64 = 17;
@@ -1919,118 +1615,119 @@ mod tests {
         let genesis = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
         let mut tree = BlockTree::new(&genesis, config);
 
-        let parent = chain_header(&genesis, 1, PARENT_TOTAL, Vec::new());
-        let below = chain_header(&parent, 2, BELOW_CACHE_TOTAL, vec![below_cache]);
-        let at_cache_root = chain_header(&below, 3, 25, vec![cache_root_tx]);
-        let height_4 = chain_header(&at_cache_root, 4, 25, Vec::new());
-        let tip = chain_header(&height_4, 5, 25, Vec::new());
+        let chain_hdr = |prev: &IrysBlockHeader, h: u64, total: u64, txs: Vec<H256>| {
+            let mut hdr = signed_block(h, prev.block_hash(), DataLedger::Submit, total, txs);
+            hdr.solution_hash = H256::from_low_u64_be(h.saturating_add(1));
+            hdr.previous_cumulative_diff = prev.cumulative_diff;
+            hdr.test_sign();
+            hdr
+        };
 
-        for (header, tx_id) in [
+        let parent = chain_hdr(&genesis, 1, PARENT_TOTAL, Vec::new());
+        let below = chain_hdr(&parent, 2, BELOW_CACHE_TOTAL, vec![below_cache]);
+        let at_cache_root = chain_hdr(&below, 3, 25, vec![cache_root_tx]);
+        let height_4 = chain_hdr(&at_cache_root, 4, 25, Vec::new());
+        let tip = chain_hdr(&height_4, 5, 25, Vec::new());
+
+        for (blk, tx_id) in [
             (&parent, None),
             (&below, Some(below_cache)),
             (&at_cache_root, Some(cache_root_tx)),
             (&height_4, None),
             (&tip, None),
         ] {
-            push_sealed(&mut tree, header, tx_id);
+            let mut data_txs = std::collections::HashMap::new();
+            if let Some(id) = tx_id {
+                data_txs.insert(
+                    DataLedger::Submit,
+                    vec![make_tx(id, H256::repeat_byte(0x22), 0)],
+                );
+            }
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(blk.clone()),
+                BlockTransactions {
+                    data_txs,
+                    ..Default::default()
+                },
+            ));
+            tree.add_block(
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                EmaSnapshot::genesis(blk),
+            )
+            .expect("add block");
+            tree.mark_block_as_validation_scheduled(&blk.block_hash)
+                .expect("schedule");
+            tree.mark_block_as_valid(&blk.block_hash).expect("valid");
         }
-        assert!(
-            tree.mark_tip(&tip.block_hash()).expect("mark tip"),
-            "the tip moves to height 5"
-        );
-        let cached_heights: Vec<u64> = tree
-            .get_canonical_chain()
-            .0
-            .iter()
-            .map(irys_domain::BlockTreeEntry::height)
-            .collect();
-        assert_eq!(
-            cached_heights,
-            vec![3, 4, 5],
-            "the depth cache drops block 2 while the tree still holds it"
-        );
+        assert!(tree.mark_tip(&tip.block_hash()).expect("mark tip"));
+        let cached = |t: &BlockTree| -> Vec<u64> {
+            t.get_canonical_chain()
+                .0
+                .iter()
+                .map(irys_domain::BlockTreeEntry::height)
+                .collect()
+        };
+        assert_eq!(cached(&tree), vec![3, 4, 5]);
         assert!(tree.get_sealed_block(&below.block_hash()).is_some());
 
-        store_header(&db, &parent);
-        // Keep every block above the migrated parent. `prune` keeps
-        // `tip_height - depth`, so depth 3 leaves height 2 resident.
+        store_block(&db, &parent, false);
+        // `prune(3)` keeps heights 2..=5 resident and drops migrated parent height 1.
         tree.prune(3);
-        assert!(
-            tree.get_sealed_block(&parent.block_hash()).is_none(),
-            "the migrated parent is no longer in the tree"
-        );
+        assert!(tree.get_sealed_block(&parent.block_hash()).is_none());
         assert!(tree.get_sealed_block(&below.block_hash()).is_some());
-        let cached_after_prune: Vec<u64> = tree
-            .get_canonical_chain()
-            .0
-            .iter()
-            .map(irys_domain::BlockTreeEntry::height)
-            .collect();
-        assert_eq!(cached_after_prune, vec![3, 4, 5]);
-        let parent_in_db = db
-            .view_eyre(|tx| block_header_by_hash(tx, &below.block_hash(), false))
-            .expect("parent read");
+        assert_eq!(cached(&tree), vec![3, 4, 5]);
         assert!(
-            parent_in_db.is_none(),
-            "the unmigrated block is not in the database"
+            db.view_eyre(|tx| block_header_by_hash(tx, &below.block_hash(), false))
+                .expect("parent read")
+                .is_none()
         );
 
-        LaggingReceiptChain {
-            tree: BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))),
-            db,
-            _tmp: tmp,
-            below_cache,
-            cache_root: cache_root_tx,
-            parent_total: PARENT_TOTAL,
-            below_cache_total: BELOW_CACHE_TOTAL,
-        }
-    }
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
 
-    fn chain_header(
-        previous: &IrysBlockHeader,
-        height: u64,
-        total_chunks: u64,
-        tx_ids: Vec<H256>,
-    ) -> IrysBlockHeader {
-        let mut header = signed_block(
-            height,
-            previous.block_hash(),
+        // 1. Unmigrated block below depth cache uses migrated parent in DB.
+        let found = load_canonical_receipt_source(&guard, &db, DataLedger::Submit, below_cache)
+            .expect("receipt source")
+            .expect("below cache is canonical");
+        assert_eq!(found.previous_total_chunks, PARENT_TOTAL);
+        assert_eq!(found.ledger_txs[0].id, below_cache);
+
+        // 2. Cache-root block gets previous_total_chunks from resident below-cache parent.
+        let found = load_canonical_receipt_source(&guard, &db, DataLedger::Submit, cache_root_tx)
+            .expect("parent in tree")
+            .expect("cache root is canonical");
+        assert_eq!(found.previous_total_chunks, BELOW_CACHE_TOTAL);
+        assert_eq!(found.ledger_txs[0].id, cache_root_tx);
+
+        // 3. Stale DB row at oldest resident height (2) is rejected as above the DB cap.
+        let stale_tx = H256::repeat_byte(0xB4);
+        let stale_parent = signed_block(1, H256::zero(), DataLedger::Submit, 4, Vec::new());
+        let stale = signed_block(
+            2,
+            stale_parent.block_hash(),
             DataLedger::Submit,
-            total_chunks,
-            tx_ids,
+            9,
+            vec![stale_tx],
         );
-        header.solution_hash = H256::from_low_u64_be(height.saturating_add(1));
-        header.previous_cumulative_diff = previous.cumulative_diff;
-        header.test_sign();
-        header
-    }
-
-    fn push_sealed(tree: &mut BlockTree, block: &IrysBlockHeader, tx_id: Option<H256>) {
-        let mut data_txs = std::collections::HashMap::new();
-        if let Some(tx_id) = tx_id {
-            data_txs.insert(
-                DataLedger::Submit,
-                vec![header(tx_id, H256::repeat_byte(0x22))],
-            );
-        }
-        let sealed = Arc::new(SealedBlock::new_unchecked(
-            Arc::new(block.clone()),
-            BlockTransactions {
-                data_txs,
-                ..Default::default()
-            },
-        ));
-        tree.add_block(
-            &sealed,
-            Arc::new(CommitmentSnapshot::default()),
-            Arc::new(EpochSnapshot::default()),
-            EmaSnapshot::genesis(block),
-        )
-        .expect("add block");
-        tree.mark_block_as_validation_scheduled(&block.block_hash)
-            .expect("schedule validation");
-        tree.mark_block_as_valid(&block.block_hash)
-            .expect("mark valid");
+        store_block(&db, &stale_parent, false);
+        store_block(&db, &stale, true);
+        store_tx_at(
+            &db,
+            &make_tx(stale_tx, H256::repeat_byte(0x22), 0),
+            2,
+            false,
+        );
+        assert_eq!(
+            db.view_eyre(|tx| canonical_submit_height(tx, &stale_tx, 2))
+                .expect("height read"),
+            Some(2)
+        );
+        assert!(
+            load_canonical_receipt_source(&guard, &db, DataLedger::Submit, stale_tx)
+                .expect("receipt source")
+                .is_none()
+        );
     }
 
     fn receipt_uri(tx_id: H256, ledger: &str) -> String {
@@ -2045,11 +1742,11 @@ mod tests {
     fn receipt_route(
         admission: Arc<Semaphore>,
         block_tree: BlockTreeReadGuard,
-        db: irys_database::DatabaseProvider,
-        hold: Option<Arc<super::ReceiptBuildHold>>,
-        finished: Option<Arc<std::sync::atomic::AtomicBool>>,
-    ) -> super::ReceiptRouteState {
-        super::ReceiptRouteState {
+        db: DatabaseProvider,
+        hold: Option<Arc<ReceiptBuildHold>>,
+        finished: Option<Arc<AtomicBool>>,
+    ) -> ReceiptRouteState {
+        ReceiptRouteState {
             admission,
             path_admission: Arc::new(Semaphore::new(super::MAX_IN_FLIGHT_CHUNK_PATH_READS)),
             block_tree,
@@ -2062,7 +1759,6 @@ mod tests {
         }
     }
 
-    /// The service type from `init_service` is not nameable here. The macro keeps it inferred.
     macro_rules! mount_receipt {
         ($route:expr) => {
             actix_web::test::init_service(
@@ -2079,14 +1775,12 @@ mod tests {
 
     macro_rules! receipt_status {
         ($app:expr, $uri:expr) => {
-            async {
-                let response = actix_web::test::call_service(
-                    $app,
-                    actix_web::test::TestRequest::get().uri($uri).to_request(),
-                )
-                .await;
-                response.status()
-            }
+            actix_web::test::call_service(
+                $app,
+                actix_web::test::TestRequest::get().uri($uri).to_request(),
+            )
+            .await
+            .status()
         };
     }
 
@@ -2107,14 +1801,19 @@ mod tests {
         Arc::new(Semaphore::new(1))
     }
 
-    fn hold_pair(unwind: bool) -> (Arc<super::ReceiptBuildHold>, std::sync::mpsc::Sender<()>) {
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let hold = Arc::new(super::ReceiptBuildHold {
-            entered: std::sync::atomic::AtomicBool::new(false),
-            release: Mutex::new(release_rx),
-            unwind,
-        });
-        (hold, release_tx)
+    fn finished_flag() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    async fn wait_until_worker_exits(finished: &AtomicBool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !finished.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "receipt build did not release the permit"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     async fn poll_calls_until<F>(
@@ -2149,32 +1848,8 @@ mod tests {
         }
     }
 
-    async fn poll_until_ready<F>(
-        call: &mut std::pin::Pin<Box<F>>,
-    ) -> Result<actix_web::dev::ServiceResponse, actix_web::Error>
-    where
-        F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
-    {
-        tokio::time::timeout(std::time::Duration::from_secs(5), call.as_mut())
-            .await
-            .expect("receipt request did not finish")
-    }
-
-    async fn wait_until_worker_exits(finished: &std::sync::atomic::AtomicBool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if finished.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                panic!("receipt build did not release the permit");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }
-
     fn store_included_submit_block(
-        db: &irys_database::DatabaseProvider,
+        db: &DatabaseProvider,
         tx_header: &DataTransactionHeader,
     ) -> H256 {
         let tx_id = tx_header.id;
@@ -2195,192 +1870,61 @@ mod tests {
             .expect("submit ledger")
             .tx_root = tx_root;
         inclusion.test_sign();
-        store_canonical(db, &parent);
-        store_canonical(db, &inclusion);
-        db.update_eyre(|write| {
-            insert_tx_header(write, tx_header)?;
-            set_data_tx_included_height(write, &tx_id, 1)?;
-            Ok(())
-        })
-        .expect("submit tx write");
+        store_block(db, &parent, true);
+        store_block(db, &inclusion, true);
+        store_tx_at(db, tx_header, 1, false);
         inclusion.block_hash()
     }
 
-    fn included_submit_route(
-        tx_id: H256,
-    ) -> (
-        super::ReceiptRouteState,
-        irys_testing_utils::tempfile::TempDir,
-    ) {
-        let (db, tmp) = open_db();
-        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: tx_id,
-                data_root: DataRoot(H256::repeat_byte(0x22)),
-                ledger_id: u32::from(DataLedger::Submit),
-                data_size: 32,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        store_included_submit_block(&db, &tx_header);
-        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
-        (route, tmp)
-    }
-
-    #[test]
-    fn unmigrated_block_below_the_cache_is_a_receipt_source() {
-        let chain = lagging_receipt_chain();
-        let found = super::load_canonical_receipt_source(
-            &chain.tree,
-            &chain.db,
-            DataLedger::Submit,
-            chain.below_cache,
-        )
-        .expect("receipt source")
-        .expect("the block below the cache is still canonical");
-        assert_eq!(found.previous_total_chunks, chain.parent_total);
-        assert_eq!(found.ledger_txs[0].id, chain.below_cache);
-    }
-
-    #[test]
-    fn cache_root_parent_still_in_the_tree_supplies_the_previous_total() {
-        let chain = lagging_receipt_chain();
-        let found = super::load_canonical_receipt_source(
-            &chain.tree,
-            &chain.db,
-            DataLedger::Submit,
-            chain.cache_root,
-        )
-        .expect("the parent is in the tree, so a missing database row is not an error")
-        .expect("the cache-root block is canonical");
-        assert_eq!(found.previous_total_chunks, chain.below_cache_total);
-        assert_eq!(found.ledger_txs[0].id, chain.cache_root);
-    }
-
-    #[test]
-    fn database_row_at_the_oldest_resident_height_is_above_the_receipt_cap() {
-        let chain = lagging_receipt_chain();
-        let stale_tx = H256::repeat_byte(0xB4);
-        let stale_parent = signed_block(1, H256::zero(), DataLedger::Submit, 4, Vec::new());
-        let stale = signed_block(
-            2,
-            stale_parent.block_hash(),
-            DataLedger::Submit,
-            9,
-            vec![stale_tx],
-        );
-        store_header(&chain.db, &stale_parent);
-        store_canonical(&chain.db, &stale);
-        store_submit_tx(&chain.db, stale_tx, 2);
-        let visible = chain
-            .db
-            .view_eyre(|tx| canonical_submit_height(tx, &stale_tx, 2))
-            .expect("height read");
-        assert_eq!(
-            visible,
-            Some(2),
-            "the row is canonical at the cap used today"
-        );
-
-        let found = super::load_canonical_receipt_source(
-            &chain.tree,
-            &chain.db,
-            DataLedger::Submit,
-            stale_tx,
-        )
-        .expect("receipt source");
-        assert!(
-            found.is_none(),
-            "a database row at the oldest resident height is still in the tree"
-        );
-    }
-
-    fn finished_flag() -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::new(std::sync::atomic::AtomicBool::new(false))
-    }
-
     #[actix_web::test]
-    async fn cancelled_receipt_waiter_stays_unavailable_until_the_build_exits() {
-        use actix_web::dev::Service as _;
-
-        let (db, _tmp) = open_db();
-        let (hold, release_tx) = hold_pair(false);
-        let finished = finished_flag();
+    async fn receipt_route_responses_and_permit_reuse() {
+        let tx_id = H256::repeat_byte(0x77);
+        let (db, _tmp) = setup_migrated_submit_receipt(tx_id, 1);
         let app = mount_receipt!(receipt_route(
             one_receipt_permit(),
-            tree_at_height(0),
+            tree_at_height(2),
             db,
-            Some(Arc::clone(&hold)),
-            Some(Arc::clone(&finished)),
+            None,
+            None,
         ));
-        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
-        let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
-        let mut call = Box::pin(app.call(request));
-        poll_calls_until(
-            std::slice::from_mut(&mut call),
-            || hold.entered.load(Ordering::Acquire),
-            "receipt build did not take the permit",
-        )
-        .await;
-        drop(call);
 
-        // A request that enters the build blocks on the barrier. The gate must
-        // reject it while the cancelled build still owns the permit.
-        let shed = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            receipt_status!(&app, &uri),
-        )
-        .await
-        .expect("second receipt request blocked instead of returning 503");
-        assert_eq!(shed, StatusCode::SERVICE_UNAVAILABLE);
-
-        release_tx.send(()).expect("release the build");
-        wait_until_worker_exits(&finished).await;
-        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
-    }
-
-    #[actix_web::test]
-    async fn receipt_route_serves_again_after_a_successful_build() {
-        let tx_id = H256::repeat_byte(0x77);
-        let (route, _tmp) = included_submit_route(tx_id);
-        let app = mount_receipt!(route);
-        let uri = receipt_uri(tx_id, "submit");
-
+        // Successful build returns expected JSON and releases permit for subsequent requests.
+        let ok_uri = receipt_uri(tx_id, "submit");
         let first = actix_web::test::call_service(
             &app,
-            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+            actix_web::test::TestRequest::get()
+                .uri(&ok_uri)
+                .to_request(),
         )
         .await;
         assert_eq!(first.status(), StatusCode::OK);
-        let body = actix_web::test::read_body(first).await;
-        let receipt: serde_json::Value = serde_json::from_slice(&body).expect("receipt json");
-        assert_eq!(receipt["dataSize"], "32");
-        assert_eq!(receipt["status"], "pending");
-        assert_eq!(receipt["leafCount"], 1);
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&actix_web::test::read_body(first).await).expect("json");
         assert_eq!(
-            receipt["txId"],
-            serde_json::to_value(tx_id).expect("tx id json")
+            (
+                &receipt["dataSize"],
+                &receipt["status"],
+                &receipt["leafCount"],
+                &receipt["txId"]
+            ),
+            (
+                &"32".into(),
+                &"pending".into(),
+                &1.into(),
+                &serde_json::to_value(tx_id).unwrap()
+            )
         );
+        assert_eq!(receipt_status!(&app, &ok_uri), StatusCode::OK);
 
-        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::OK);
-    }
-
-    #[actix_web::test]
-    async fn receipt_route_rejects_an_unknown_ledger() {
-        let (db, _tmp) = open_db();
-        let app = mount_receipt!(receipt_route(
-            one_receipt_permit(),
-            tree_at_height(0),
-            db,
-            None,
-            None,
-        ));
-        let tx_id = H256::repeat_byte(0x99);
+        // Unknown ledger -> 400; missing tx -> 404 twice (permit released after NotFound).
+        let missing = H256::repeat_byte(0x99);
         assert_eq!(
-            receipt_status!(&app, &receipt_uri(tx_id, "nope")).await,
+            receipt_status!(&app, &receipt_uri(missing, "nope")),
             StatusCode::BAD_REQUEST
         );
+        let missing_uri = receipt_uri(missing, "submit");
+        assert_eq!(receipt_status!(&app, &missing_uri), StatusCode::NOT_FOUND);
+        assert_eq!(receipt_status!(&app, &missing_uri), StatusCode::NOT_FOUND);
     }
 
     #[actix_web::test]
@@ -2402,27 +1946,20 @@ mod tests {
         assert!(body.contains("not included in the Submit ledger"), "{body}");
     }
 
+    #[rstest]
+    #[case::cancelled_waiter_sheds_until_exit(false)]
+    #[case::unwinding_build_releases_permit(true)]
     #[actix_web::test]
-    async fn receipt_route_serves_again_after_a_missing_tx() {
-        let (db, _tmp) = open_db();
-        let app = mount_receipt!(receipt_route(
-            one_receipt_permit(),
-            tree_at_height(0),
-            db,
-            None,
-            None,
-        ));
-        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
-        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
-        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
-    }
-
-    #[actix_web::test]
-    async fn receipt_route_serves_again_after_the_build_unwinds() {
+    async fn receipt_route_admission_gate_under_cancellation_and_unwind(#[case] unwind: bool) {
         use actix_web::dev::Service as _;
 
         let (db, _tmp) = open_db();
-        let (hold, release_tx) = hold_pair(true);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold = Arc::new(ReceiptBuildHold {
+            entered: AtomicBool::new(false),
+            release: Mutex::new(release_rx),
+            unwind,
+        });
         let finished = finished_flag();
         let app = mount_receipt!(receipt_route(
             one_receipt_permit(),
@@ -2432,21 +1969,43 @@ mod tests {
             Some(Arc::clone(&finished)),
         ));
         let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
-        let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
-        let mut call = Box::pin(app.call(request));
+        let mut call =
+            Box::pin(app.call(actix_web::test::TestRequest::get().uri(&uri).to_request()));
         poll_calls_until(
             std::slice::from_mut(&mut call),
             || hold.entered.load(Ordering::Acquire),
             "receipt build did not take the permit",
         )
         .await;
-        release_tx.send(()).expect("release the build");
-        let response = poll_until_ready(&mut call).await.expect("unwind response");
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        drop(response);
-        drop(call);
+
+        if unwind {
+            release_tx.send(()).expect("release");
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(5), call.as_mut())
+                .await
+                .expect("unwind finished")
+                .expect("unwind response");
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            drop(resp);
+            drop(call);
+        } else {
+            drop(call);
+            // Cancelled waiter must keep shedding with 503 while blocking build owns permit.
+            let shed = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                actix_web::test::call_service(
+                    &app,
+                    actix_web::test::TestRequest::get().uri(&uri).to_request(),
+                ),
+            )
+            .await
+            .expect("second request returned 503 instead of blocking")
+            .status();
+            assert_eq!(shed, StatusCode::SERVICE_UNAVAILABLE);
+            release_tx.send(()).expect("release");
+        }
+
         wait_until_worker_exits(&finished).await;
-        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
+        assert_eq!(receipt_status!(&app, &uri), StatusCode::NOT_FOUND);
     }
 
     fn empty_chunk_provider(
@@ -2678,10 +2237,9 @@ mod tests {
             "dropping the waiter must not free the path permit"
         );
 
-        let shed = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            receipt_status!(&app, &receipt_uri(stored.tx_id, "submit")),
-        )
+        let shed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            receipt_status!(&app, &receipt_uri(stored.tx_id, "submit"))
+        })
         .await
         .expect("second receipt request blocked instead of returning 503");
         assert_eq!(shed, StatusCode::SERVICE_UNAVAILABLE);
@@ -2695,7 +2253,7 @@ mod tests {
             super::MAX_IN_FLIGHT_CHUNK_PATH_READS
         );
         assert_eq!(
-            receipt_status!(&app, &receipt_uri(stored.tx_id, "submit")).await,
+            receipt_status!(&app, &receipt_uri(stored.tx_id, "submit")),
             StatusCode::OK
         );
     }

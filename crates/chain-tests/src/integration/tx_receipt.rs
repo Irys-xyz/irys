@@ -6,34 +6,90 @@ use irys_chain::IrysNodeCtx;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, ReceiptHeaderOpening, TxReceiptError, TxRootAnchor,
+    DataLedger, H256, IrysBlockHeader, NodeConfig, ReceiptHeaderOpening, TxReceipt, TxReceiptError,
+    TxReceiptStatus, TxRootAnchor,
     data_tree::{Geometry, NotedVerifyError},
     irys::IrysSigner,
     verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_opening,
 };
 use std::time::Duration;
 
-const WAIT_SECONDS: usize = 30;
+pub(super) const WAIT_SECONDS: usize = 30;
 
-fn receipt_config() -> NodeConfig {
+pub(super) fn receipt_config(
+    migration_depth: Option<u32>,
+    block_tree_depth: Option<u64>,
+) -> NodeConfig {
     NodeConfig::testing()
-        .with_consensus(|consensus| {
-            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-            consensus.num_chunks_in_partition = 8;
-            consensus.num_chunks_in_recall_range = 2;
-            consensus.block_migration_depth = 1;
-            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-            consensus.hardforks.cascade = None;
-            consensus.match_fission_geometry();
+        .with_consensus(|c| {
+            c.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
+            c.num_chunks_in_partition = 8;
+            c.num_chunks_in_recall_range = 2;
+            if let Some(d) = migration_depth {
+                c.block_migration_depth = d;
+            }
+            if let Some(d) = block_tree_depth {
+                c.block_tree_depth = d;
+            }
+            c.hardforks.frontier.number_of_ingress_proofs_total = 1;
+            c.hardforks.cascade = None;
+            c.match_fission_geometry();
         })
         .with_genesis_peer_discovery_timeout(1000)
 }
 
+pub(super) async fn start_genesis_with_user(
+    mut config: NodeConfig,
+) -> (IrysNodeTest<IrysNodeCtx>, IrysSigner) {
+    let user = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&user]);
+    let genesis = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
+        .await;
+    (genesis, user)
+}
+
+pub(super) fn ledger_total(header: &IrysBlockHeader, ledger: DataLedger) -> eyre::Result<u64> {
+    header
+        .data_ledgers
+        .iter()
+        .find(|e| e.ledger_id == u32::from(ledger))
+        .map(|e| e.total_chunks)
+        .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
+}
+
+pub(super) async fn fetch_receipt(
+    client: &IrysApiClient,
+    node: &IrysNodeTest<IrysNodeCtx>,
+    tx_id: H256,
+    ledger: DataLedger,
+) -> eyre::Result<TxReceipt> {
+    client
+        .get_tx_receipt(node.get_peer_addr(), tx_id, ledger)
+        .await?
+        .ok_or_else(|| eyre::eyre!("{ledger:?} receipt missing for {tx_id}"))
+}
+
+fn previous_ledger_total(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    header: &IrysBlockHeader,
+    ledger: DataLedger,
+) -> eyre::Result<u64> {
+    if header.height == 0 {
+        return Ok(0);
+    }
+    ledger_total(
+        &node.get_block_by_hash(&header.previous_block_hash)?,
+        ledger,
+    )
+}
+
 async fn wait_for_ledger_block(
     node: &IrysNodeTest<IrysNodeCtx>,
-    tx_id: irys_types::H256,
+    tx_id: H256,
     ledger: DataLedger,
-) -> eyre::Result<irys_types::IrysBlockHeader> {
+) -> eyre::Result<IrysBlockHeader> {
     node.future_or_mine_on_timeout(
         node.wait_for_block_containing_tx(tx_id, ledger, WAIT_SECONDS),
         Duration::from_secs(5),
@@ -43,69 +99,46 @@ async fn wait_for_ledger_block(
 
 fn anchor_from_block_index(
     node: &IrysNodeTest<IrysNodeCtx>,
-    header: &irys_types::IrysBlockHeader,
+    header: &IrysBlockHeader,
     ledger: DataLedger,
 ) -> eyre::Result<TxRootAnchor> {
-    let index = node.node_ctx.block_index_guard.read();
-    let item = index.get_item(header.height).ok_or_else(|| {
-        eyre::eyre!(
-            "block index has no receipt block at height {}",
-            header.height
-        )
-    })?;
-    let ledger_item = item
+    let idx = node.node_ctx.block_index_guard.read();
+    let item = idx
+        .get_item(header.height)
+        .ok_or_else(|| eyre::eyre!("missing index row {}", header.height))?;
+    let entry = item
         .ledgers
         .iter()
-        .find(|entry| entry.ledger == ledger)
-        .ok_or_else(|| eyre::eyre!("block index receipt block has no {ledger:?} ledger"))?;
+        .find(|e| e.ledger == ledger)
+        .ok_or_else(|| eyre::eyre!("missing {ledger:?}"))?;
+    let previous_total_chunks = header
+        .height
+        .checked_sub(1)
+        .and_then(|h| idx.get_item(h))
+        .and_then(|i| i.ledgers.into_iter().find(|e| e.ledger == ledger))
+        .map_or(0, |e| e.total_chunks);
     Ok(TxRootAnchor {
         block_hash: item.block_hash,
         ledger_id: u32::from(ledger),
-        tx_root: ledger_item.tx_root,
-        total_chunks: ledger_item.total_chunks,
-        previous_total_chunks: previous_total_chunks(node, header, ledger),
+        tx_root: entry.tx_root,
+        total_chunks: entry.total_chunks,
+        previous_total_chunks,
     })
-}
-
-fn previous_total_chunks(
-    node: &IrysNodeTest<IrysNodeCtx>,
-    header: &irys_types::IrysBlockHeader,
-    ledger: DataLedger,
-) -> u64 {
-    let index = node.node_ctx.block_index_guard.read();
-    header
-        .height
-        .checked_sub(1)
-        .and_then(|height| index.get_item(height))
-        .and_then(|item| {
-            item.ledgers
-                .into_iter()
-                .find(|entry| entry.ledger == ledger)
-        })
-        .map_or(0, |entry| entry.total_chunks)
 }
 
 #[test_log::test(tokio::test)]
 async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     initialize_tracing();
-    let mut config = receipt_config();
-    let geometry = config.consensus_config().data_tree_geometry()?;
-    assert_eq!(geometry, Geometry::TESTING);
-    let user = IrysSigner::random_signer(&config.consensus_config());
-    config.fund_genesis_accounts(vec![&user]);
-
-    let genesis = IrysNodeTest::new_genesis(config)
-        .with_time_mode(TimeMode::Accelerated)
-        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
-        .await;
+    let config = receipt_config(Some(1), None);
+    let g = config.consensus_config().data_tree_geometry()?;
+    assert_eq!(g, Geometry::TESTING);
+    let (genesis, user) = start_genesis_with_user(config).await;
     let peer = IrysNodeTest::new(genesis.testing_peer())
         .start_with_name("PEER")
         .await;
 
-    let chunk_size = usize::try_from(geometry.chunk_size())?;
-    let data: Vec<u8> = (0..(2 * chunk_size + 13))
-        .map(|index| (index % 251) as u8)
-        .collect();
+    let cs = usize::try_from(g.chunk_size())?;
+    let data: Vec<u8> = (0..(2 * cs + 13)).map(|i| (i % 251) as u8).collect();
     let mut tx = genesis.create_signed_data_tx(&user, data.clone()).await?;
     tx.header.prefix_size = 32;
     tx.header.metadata_format = 1;
@@ -136,168 +169,92 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .wait_for_ingress_proofs(vec![tx.header.id], WAIT_SECONDS)
         .await?;
     let publish_block = wait_for_ledger_block(&genesis, tx.header.id, DataLedger::Publish).await?;
-    let confirmation_block = genesis.mine_block().await?;
-    peer.wait_until_height(confirmation_block.height, WAIT_SECONDS)
-        .await?;
-    peer.wait_for_block_in_index(submit_block.height, false, WAIT_SECONDS)
-        .await?;
-    peer.wait_for_block_in_index(publish_block.height, false, WAIT_SECONDS)
-        .await?;
+    let conf = genesis.mine_block().await?;
+    peer.wait_until_height(conf.height, WAIT_SECONDS).await?;
+    for h in [submit_block.height, publish_block.height] {
+        peer.wait_for_block_in_index(h, false, WAIT_SECONDS).await?;
+    }
 
-    let submit = client
-        .get_tx_receipt(genesis.get_peer_addr(), tx.header.id, DataLedger::Submit)
-        .await?
-        .ok_or_else(|| eyre::eyre!("Submit receipt is missing"))?;
-    let publish = client
-        .get_tx_receipt(genesis.get_peer_addr(), tx.header.id, DataLedger::Publish)
-        .await?
-        .ok_or_else(|| eyre::eyre!("Publish receipt is missing"))?;
-    let submit_header = client
-        .get_block_by_hash(peer.get_peer_addr(), submit.block_hash, true)
-        .await?
-        .ok_or_else(|| eyre::eyre!("peer has no Submit block header"))?
-        .irys;
-    let publish_header = client
-        .get_block_by_hash(peer.get_peer_addr(), publish.block_hash, true)
-        .await?
-        .ok_or_else(|| eyre::eyre!("peer has no Publish block header"))?
-        .irys;
-
-    let submit_anchor = anchor_from_block_index(&peer, &submit_header, DataLedger::Submit)?;
-    let publish_anchor = anchor_from_block_index(&peer, &publish_header, DataLedger::Publish)?;
     let chain_id = peer.node_ctx.config.consensus.chain_id;
-    let submit_previous = previous_total_chunks(&peer, &submit_header, DataLedger::Submit);
-    let publish_previous = previous_total_chunks(&peer, &publish_header, DataLedger::Publish);
-    let submit_verified = verify_tx_receipt(
-        tx.header.id,
-        DataLedger::Submit,
-        &submit,
-        &submit_header,
-        submit_previous,
-        chain_id,
-        &geometry,
-    )?;
-    let publish_verified = verify_tx_receipt(
-        tx.header.id,
-        DataLedger::Publish,
-        &publish,
-        &publish_header,
-        publish_previous,
-        chain_id,
-        &geometry,
-    )?;
-    assert_eq!(
-        verify_tx_receipt_against_anchor(tx.header.id, &submit, &submit_anchor, &geometry)?,
-        submit_verified
-    );
-    assert_eq!(
-        verify_tx_receipt_against_anchor(tx.header.id, &publish, &publish_anchor, &geometry)?,
-        publish_verified
-    );
-    // Testing fission is active at timestamp 0, so a mined block is version 2.
-    assert!(matches!(publish_header, irys_types::IrysBlockHeader::V2(_)));
-    let publish_opening =
-        ReceiptHeaderOpening::from_header(&publish_header, DataLedger::Publish, chain_id)?;
-    assert_eq!(
-        verify_tx_receipt_with_header_opening(
-            publish.tx_id,
-            DataLedger::Publish,
-            &publish,
-            &publish_opening,
-            publish_anchor.block_hash,
-            publish_previous,
-            &geometry,
-        )?,
-        publish_verified
-    );
-    let submit_opening =
-        ReceiptHeaderOpening::from_header(&submit_header, DataLedger::Submit, chain_id)?;
-    assert_eq!(
-        verify_tx_receipt_with_header_opening(
-            submit.tx_id,
-            DataLedger::Submit,
-            &submit,
-            &submit_opening,
-            submit_anchor.block_hash,
-            submit_previous,
-            &geometry,
-        )?,
-        submit_verified
-    );
-    // Mainnet's chunk is larger, so the opened width is not the entry width.
-    let testing_chunks = tx.header.data_size.div_ceil(geometry.chunk_size());
+    let testing_chunks = tx.header.data_size.div_ceil(g.chunk_size());
     let mainnet_chunks = tx.header.data_size.div_ceil(Geometry::MAINNET.chunk_size());
-    let wrong_width = |result: Result<_, TxReceiptError>| {
+    let (mut paths, mut roots) = (Vec::new(), Vec::new());
+    let mut publish_state = None;
+    for ledger in [DataLedger::Submit, DataLedger::Publish] {
+        let receipt = fetch_receipt(&client, &genesis, tx.header.id, ledger).await?;
+        let header = client
+            .get_block_by_hash(peer.get_peer_addr(), receipt.block_hash, true)
+            .await?
+            .ok_or_else(|| eyre::eyre!("peer has no {ledger:?} header"))?
+            .irys;
+        let anchor = anchor_from_block_index(&peer, &header, ledger)?;
+        let prev = anchor.previous_total_chunks;
+        let v = verify_tx_receipt(tx.header.id, ledger, &receipt, &header, prev, chain_id, &g)?;
+        assert_eq!(
+            verify_tx_receipt_against_anchor(tx.header.id, &receipt, &anchor, &g)?,
+            v
+        );
+        // Testing fission is active at timestamp 0, so a mined block is version 2.
+        assert!(matches!(header, IrysBlockHeader::V2(_)));
+        let opening = ReceiptHeaderOpening::from_header(&header, ledger, chain_id)?;
+        assert_eq!(
+            verify_tx_receipt_with_header_opening(
+                receipt.tx_id,
+                ledger,
+                &receipt,
+                &opening,
+                anchor.block_hash,
+                prev,
+                &g,
+            )?,
+            v
+        );
+        assert_eq!(v.data_root(), tx.header.data_root);
+        assert_eq!(v.prefix_size(), 32);
+        assert_eq!(v.block_chunk_range(), 0..testing_chunks);
+        assert_eq!(v.ledger_chunk_offset(), prev);
+        let path = receipt.tx_path.as_ref();
+        assert_eq!(path.len(), 40);
+        assert_eq!(u64::from_be_bytes(path[32..40].try_into()?), testing_chunks);
+
+        // Mainnet's chunk is larger, so the opened width does not match the entry width.
+        let wrong_geo = if ledger == DataLedger::Submit {
+            verify_tx_receipt(
+                tx.header.id,
+                ledger,
+                &receipt,
+                &header,
+                prev,
+                chain_id,
+                &Geometry::MAINNET,
+            )
+        } else {
+            verify_tx_receipt_against_anchor(tx.header.id, &receipt, &anchor, &Geometry::MAINNET)
+        };
         assert!(
             matches!(
-                result,
-                Err(TxReceiptError::TransactionPath(
-                    NotedVerifyError::RangeWidthMismatch {
-                        expected,
-                        actual,
-                        ..
-                    }
-                )) if expected == mainnet_chunks && actual == testing_chunks
+                wrong_geo,
+                Err(TxReceiptError::TransactionPath(NotedVerifyError::RangeWidthMismatch { expected, actual, .. }))
+                    if expected == mainnet_chunks && actual == testing_chunks
             ),
-            "{result:?}"
+            "{wrong_geo:?}"
         );
-    };
-    wrong_width(verify_tx_receipt(
-        tx.header.id,
-        DataLedger::Submit,
-        &submit,
-        &submit_header,
-        submit_anchor.previous_total_chunks,
-        chain_id,
-        &Geometry::MAINNET,
-    ));
-    wrong_width(verify_tx_receipt_against_anchor(
-        tx.header.id,
-        &publish,
-        &publish_anchor,
-        &Geometry::MAINNET,
-    ));
-    assert_eq!(submit_verified.data_root(), tx.header.data_root);
-    assert_eq!(publish_verified.data_root(), tx.header.data_root);
-    assert_eq!(submit_verified.prefix_size(), 32);
-    assert_eq!(publish_verified.prefix_size(), 32);
-    let expected_block_range = 0..tx.header.data_size.div_ceil(geometry.chunk_size());
-    assert_eq!(submit_verified.block_chunk_range(), expected_block_range);
-    assert_eq!(
-        publish_verified.block_chunk_range(),
-        submit_verified.block_chunk_range()
-    );
-    assert_eq!(submit_verified.ledger_chunk_offset(), submit_previous);
-    assert_eq!(publish_verified.ledger_chunk_offset(), publish_previous);
-    assert_eq!(
-        submit_verified.ledger_chunk_offset(),
-        submit_anchor.previous_total_chunks
-    );
-    assert_eq!(
-        publish_verified.ledger_chunk_offset(),
-        publish_anchor.previous_total_chunks
-    );
-    let submit_path = submit.tx_path.as_ref();
-    let publish_path = publish.tx_path.as_ref();
-    // A one-leaf noted proof contains the entry hash, so the ledgers differ.
-    assert_ne!(submit_path, publish_path);
-    assert_eq!(submit_path.len(), 40);
-    assert_eq!(publish_path.len(), 40);
-    let chunk_count = tx.header.data_size.div_ceil(geometry.chunk_size());
-    assert_eq!(
-        u64::from_be_bytes(submit_path[32..40].try_into()?),
-        chunk_count
-    );
-    assert_eq!(
-        u64::from_be_bytes(publish_path[32..40].try_into()?),
-        chunk_count
-    );
+        paths.push(path.to_vec());
+        roots.push(anchor.tx_root);
+        if ledger == DataLedger::Publish {
+            publish_state = Some((anchor, v));
+        }
+    }
+
+    // A one-leaf noted proof contains the entry hash, so Submit and Publish differ.
+    assert_ne!(paths[0], paths[1]);
     assert_ne!(
-        submit_anchor.tx_root, publish_anchor.tx_root,
-        "the ledger ID changes the entry hash, the noted leaf, and the root"
+        roots[0], roots[1],
+        "ledger ID changes entry hash, leaf, and root"
     );
 
-    let tree = irys_data_tree::DataTree::from_bytes(geometry, &data)?;
+    let (publish_anchor, publish_verified) = publish_state.expect("publish ledger verified");
+    let tree = irys_data_tree::DataTree::from_bytes(g, &data)?;
     let addr = genesis.get_peer_addr();
     let tx_id = tx.header.id;
     let (status, plain) = receipt_http(&http, addr, tx_id, "publish", &[]).await?;
@@ -322,10 +279,9 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
             eyre::eyre!("publish receipt has no chunk range for {start}..{end}: {body}")
         })?;
         let with_verified =
-            verify_tx_receipt_against_anchor(tx_id, &with_chunks, &publish_anchor, &geometry)?;
+            verify_tx_receipt_against_anchor(tx_id, &with_chunks, &publish_anchor, &g)?;
         assert_eq!(with_verified, publish_verified);
-        let roots =
-            irys_types::verify_chunk_range_proof(&with_verified, part, start, end, &geometry)?;
+        let roots = irys_types::verify_chunk_range_proof(&with_verified, part, start, end, &g)?;
         let expected: Vec<_> = (start..end)
             .map(|i| irys_types::H256(*tree.chunk_root(i).unwrap().as_bytes()))
             .collect();
@@ -399,130 +355,83 @@ async fn receipt_http(
     Ok((status, body))
 }
 
-fn unmigrated_receipt_config() -> NodeConfig {
-    NodeConfig::testing()
-        .with_consensus(|consensus| {
-            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-            consensus.num_chunks_in_partition = 8;
-            consensus.num_chunks_in_recall_range = 2;
-            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-            consensus.hardforks.cascade = None;
-            consensus.match_fission_geometry();
-        })
-        .with_genesis_peer_discovery_timeout(1000)
-}
-
-fn ledger_total(header: &irys_types::IrysBlockHeader, ledger: DataLedger) -> eyre::Result<u64> {
-    header
-        .data_ledgers
-        .iter()
-        .find(|entry| entry.ledger_id == u32::from(ledger))
-        .map(|entry| entry.total_chunks)
-        .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
-}
-
-/// A Submit receipt for a canonical block that has not migrated still verifies
-/// after the mempool copy of the header is gone.
+/// Covers single-node receipt invariants on one node:
+/// 1. An unmigrated canonical block's Submit receipt verifies after pruning the mempool header.
+/// 2. A later block's Submit receipt adds the nonzero previous ledger total.
+/// 3. Receipt status transitions from `Pending` to `Final` with an unchanged proof.
 #[test_log::test(tokio::test)]
-async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() -> eyre::Result<()>
-{
+async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
     initialize_tracing();
-    let mut config = unmigrated_receipt_config();
-    let user = IrysSigner::random_signer(&config.consensus_config());
-    config.fund_genesis_accounts(vec![&user]);
+    // Migration depth 2 and block_tree_depth 3 keep fresh inclusions unmigrated until confirmed
+    // while still reaching finality within a few mined blocks.
+    let (node, user) = start_genesis_with_user(receipt_config(Some(2), Some(3))).await;
+    let g = node.node_ctx.config.data_tree_geometry();
+    assert_eq!(g, Geometry::TESTING);
+    let client = IrysApiClient::default();
 
-    let node = IrysNodeTest::new_genesis(config)
-        .with_time_mode(TimeMode::Accelerated)
-        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
-        .await;
-
-    let data = vec![7_u8; 64];
-    let tx = node.create_signed_data_tx(&user, data.clone()).await?;
-    node.post_data_tx_raw(&tx.header).await;
-    let submit_block = wait_for_ledger_block(&node, tx.header.id, DataLedger::Submit).await?;
+    // 1. Unmigrated Submit receipt verifies without a mempool or DB header.
+    let data1 = vec![7_u8; 64];
+    let tx1 = node.create_signed_data_tx(&user, data1.clone()).await?;
+    node.post_data_tx_raw(&tx1.header).await;
+    let b1 = wait_for_ledger_block(&node, tx1.header.id, DataLedger::Submit).await?;
     eyre::ensure!(
         node.node_ctx
             .block_index_guard
             .read()
-            .get_item(submit_block.height)
+            .get_item(b1.height)
             .is_none(),
-        "inclusion block {} is already in the block index",
-        submit_block.height
+        "block already indexed"
     );
-    // The cache holds the path. The header is still only in the mempool.
-    node.upload_chunks(&tx).await?;
-
+    // The cache holds the path. Prune only the mempool copy; the resident sealed block must suffice before migration.
+    node.upload_chunks(&tx1).await?;
     node.node_ctx
         .mempool_guard
         .atomic_state()
-        .remove_valid_submit_ledger_tx(&tx.header.id)
-        .await;
-    let remaining = node
-        .node_ctx
-        .mempool_guard
-        .get_data_txs(&[tx.header.id])
+        .batch_prune_data_txs(&[(tx1.header.id, tx1.header.anchor)])
         .await?;
     eyre::ensure!(
-        !remaining.contains_key(&tx.header.id),
-        "mempool still has the transaction header"
+        !node
+            .node_ctx
+            .mempool_guard
+            .get_data_txs(&[tx1.header.id])
+            .await?
+            .contains_key(&tx1.header.id)
     );
     let stored = node
         .node_ctx
         .db
-        .view_eyre(|db_tx| irys_database::tx_header_by_txid(db_tx, &tx.header.id))?;
-    eyre::ensure!(
-        stored.is_none(),
-        "tx header is in the database before the block migrates"
-    );
+        .view_eyre(|tx| irys_database::tx_header_by_txid(tx, &tx1.header.id))?;
+    eyre::ensure!(stored.is_none(), "tx header in DB before migration");
 
-    let client = IrysApiClient::default();
-    let receipt = client
-        .get_tx_receipt(node.get_peer_addr(), tx.header.id, DataLedger::Submit)
-        .await?
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "Submit receipt is missing for an included transaction whose header is not in the mempool"
-            )
-        })?;
-    let previous_total = if submit_block.height == 0 {
-        0
-    } else {
-        let parent = node.get_block_by_hash(&submit_block.previous_block_hash)?;
-        ledger_total(&parent, DataLedger::Submit)?
-    };
-    let geometry = node.node_ctx.config.data_tree_geometry();
-    assert_eq!(geometry, Geometry::TESTING);
     let chain_id = node.node_ctx.config.consensus.chain_id;
-    let verified = verify_tx_receipt(
-        tx.header.id,
+    let r1 = fetch_receipt(&client, &node, tx1.header.id, DataLedger::Submit).await?;
+    let prev1 = previous_ledger_total(&node, &b1, DataLedger::Submit)?;
+    let v1 = verify_tx_receipt(
+        tx1.header.id,
         DataLedger::Submit,
-        &receipt,
-        &submit_block,
-        previous_total,
+        &r1,
+        &b1,
+        prev1,
         chain_id,
-        &geometry,
+        &g,
     )?;
-    let ledger_entry = submit_block
+    let e1 = b1
         .data_ledgers
         .iter()
-        .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-        .ok_or_else(|| eyre::eyre!("inclusion block has no Submit ledger"))?;
+        .find(|e| e.ledger_id == u32::from(DataLedger::Submit))
+        .unwrap();
+    let a1 = TxRootAnchor {
+        block_hash: b1.block_hash(),
+        ledger_id: u32::from(DataLedger::Submit),
+        tx_root: e1.tx_root,
+        total_chunks: e1.total_chunks,
+        previous_total_chunks: prev1,
+    };
     assert_eq!(
-        verify_tx_receipt_against_anchor(
-            tx.header.id,
-            &receipt,
-            &TxRootAnchor {
-                block_hash: submit_block.block_hash(),
-                ledger_id: u32::from(DataLedger::Submit),
-                tx_root: ledger_entry.tx_root,
-                total_chunks: ledger_entry.total_chunks,
-                previous_total_chunks: previous_total,
-            },
-            &geometry,
-        )?,
-        verified
+        verify_tx_receipt_against_anchor(tx1.header.id, &r1, &a1, &g)?,
+        v1
     );
-    assert_eq!(verified.data_root(), tx.header.data_root);
+    assert_eq!(v1.data_root(), tx1.header.data_root);
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -530,7 +439,7 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
     let (status, body) = receipt_http(
         &http,
         node.get_peer_addr(),
-        tx.header.id,
+        tx1.header.id,
         "submit",
         &[("chunk_start", "0"), ("chunk_end", "1")],
     )
@@ -542,164 +451,84 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
         .as_ref()
         .ok_or_else(|| eyre::eyre!("unmigrated submit receipt has no chunk range: {body}"))?;
     let range_verified = verify_tx_receipt(
-        tx.header.id,
+        tx1.header.id,
         DataLedger::Submit,
         &with_chunks,
-        &submit_block,
-        previous_total,
+        &b1,
+        prev1,
         chain_id,
-        &geometry,
+        &g,
     )?;
-    assert_eq!(range_verified, verified);
-    let roots = irys_types::verify_chunk_range_proof(&range_verified, part, 0, 1, &geometry)?;
+    assert_eq!(range_verified, v1);
+    let roots = irys_types::verify_chunk_range_proof(&range_verified, part, 0, 1, &g)?;
     assert_eq!(roots.roots().len(), 1);
-    let tree = irys_data_tree::DataTree::from_bytes(geometry, &data)?;
+    let tree = irys_data_tree::DataTree::from_bytes(g, &data1)?;
     assert_eq!(roots.roots()[0].0, *tree.chunk_root(0)?.as_bytes());
+    let first_total = ledger_total(&b1, DataLedger::Submit)?;
+    eyre::ensure!(first_total > 0, "first inclusion adds no chunks");
 
-    node.stop().await;
-    Ok(())
-}
+    // 2. Later block receipt adds the nonzero previous ledger total and starts Pending.
+    let tx2 = node.create_signed_data_tx(&user, vec![9_u8; 64]).await?;
+    node.post_data_tx_raw(&tx2.header).await;
+    let b2 = wait_for_ledger_block(&node, tx2.header.id, DataLedger::Submit).await?;
+    eyre::ensure!(b2.height > b1.height, "second tx not in later block");
+    // Read parent total before finality prunes the parent from the block tree.
+    let prev2 = previous_ledger_total(&node, &b2, DataLedger::Submit)?;
+    assert_eq!(prev2, first_total);
+    assert!(prev2 > 0);
 
-/// A fresh inclusion is pending. The same receipt is final once the stored
-/// finalized height reaches that block. The proof does not depend on status.
-#[test_log::test(tokio::test)]
-async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
-    initialize_tracing();
-    let mut config = receipt_config();
-    config.consensus.get_mut().block_tree_depth = 3;
-    let user = IrysSigner::random_signer(&config.consensus_config());
-    config.fund_genesis_accounts(vec![&user]);
-
-    let node = IrysNodeTest::new_genesis(config)
-        .with_time_mode(TimeMode::Accelerated)
-        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
-        .await;
-
-    let tx = node.create_signed_data_tx(&user, vec![7_u8; 64]).await?;
-    node.post_data_tx_raw(&tx.header).await;
-    let submit_block = wait_for_ledger_block(&node, tx.header.id, DataLedger::Submit).await?;
+    let pending2 = fetch_receipt(&client, &node, tx2.header.id, DataLedger::Submit).await?;
+    assert_eq!(pending2.status, TxReceiptStatus::Pending);
+    let v2 = verify_tx_receipt(
+        tx2.header.id,
+        DataLedger::Submit,
+        &pending2,
+        &b2,
+        prev2,
+        chain_id,
+        &g,
+    )?;
+    let p2 = pending2.tx_path.as_ref();
     eyre::ensure!(
-        submit_block.height > 0,
-        "a genesis inclusion is already at the stored finalized height"
+        p2.len() >= 40 && p2.len().is_multiple_of(40),
+        "tx path not 40-byte noted steps"
     );
+    // The first noted step is the leaf: entry hash, then the exclusive end.
+    let leaf_end = u64::from_be_bytes(p2[32..40].try_into()?);
+    assert_eq!(v2.block_chunk_range(), 0..leaf_end);
+    assert_eq!(leaf_end, ledger_total(&b2, DataLedger::Submit)? - prev2);
+    assert_eq!(v2.ledger_chunk_offset(), prev2);
 
-    let client = IrysApiClient::default();
-    let pending = client
-        .get_tx_receipt(node.get_peer_addr(), tx.header.id, DataLedger::Submit)
-        .await?
-        .ok_or_else(|| eyre::eyre!("Submit receipt is missing for a fresh inclusion"))?;
-    assert_eq!(pending.status, irys_types::TxReceiptStatus::Pending);
-    // The parent leaves the block tree once finality prunes it. Read the total first.
-    let previous_total = if submit_block.height == 0 {
-        0
-    } else {
-        let parent = node.get_block_by_hash(&submit_block.previous_block_hash)?;
-        ledger_total(&parent, DataLedger::Submit)?
-    };
-
+    // 3. Receipt becomes Final once stored finalized height reaches the inclusion block.
     let mut finalized =
         irys_domain::forkchoice_markers::stored_finalized_height(&node.node_ctx.db)?;
     for _ in 0..20 {
-        if finalized >= submit_block.height {
+        if finalized >= b2.height {
             break;
         }
         node.mine_blocks(1).await?;
         finalized = irys_domain::forkchoice_markers::stored_finalized_height(&node.node_ctx.db)?;
     }
     eyre::ensure!(
-        finalized >= submit_block.height,
-        "stored finalized height {finalized} did not reach inclusion height {}",
-        submit_block.height
+        finalized >= b2.height,
+        "finalized {finalized} < {}",
+        b2.height
     );
-
-    let final_receipt = client
-        .get_tx_receipt(node.get_peer_addr(), tx.header.id, DataLedger::Submit)
-        .await?
-        .ok_or_else(|| eyre::eyre!("Submit receipt is missing after finality"))?;
-    assert_eq!(final_receipt.status, irys_types::TxReceiptStatus::Final);
-    assert_eq!(final_receipt.block_hash, pending.block_hash);
-    assert_eq!(final_receipt.tx_path, pending.tx_path);
-
-    let geometry = node.node_ctx.config.data_tree_geometry();
-    assert_eq!(geometry, Geometry::TESTING);
-    let chain_id = node.node_ctx.config.consensus.chain_id;
+    let final2 = fetch_receipt(&client, &node, tx2.header.id, DataLedger::Submit).await?;
+    assert_eq!(final2.status, TxReceiptStatus::Final);
+    assert_eq!(
+        (final2.block_hash, &final2.tx_path),
+        (pending2.block_hash, &pending2.tx_path)
+    );
     verify_tx_receipt(
-        tx.header.id,
+        tx2.header.id,
         DataLedger::Submit,
-        &final_receipt,
-        &submit_block,
-        previous_total,
+        &final2,
+        &b2,
+        prev2,
         chain_id,
-        &geometry,
+        &g,
     )?;
-
-    node.stop().await;
-    Ok(())
-}
-
-/// The second Submit inclusion has a nonzero parent total. The ledger offset
-/// is that total plus the block-relative start from the path. A route that
-/// drops the previous total cannot return this receipt.
-#[test_log::test(tokio::test)]
-async fn slow_heavy_later_block_receipt_adds_the_previous_ledger_total() -> eyre::Result<()> {
-    initialize_tracing();
-    let mut config = receipt_config();
-    let user = IrysSigner::random_signer(&config.consensus_config());
-    config.fund_genesis_accounts(vec![&user]);
-
-    let node = IrysNodeTest::new_genesis(config)
-        .with_time_mode(TimeMode::Accelerated)
-        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
-        .await;
-
-    let first_tx = node.create_signed_data_tx(&user, vec![7_u8; 64]).await?;
-    node.post_data_tx_raw(&first_tx.header).await;
-    let first_block = wait_for_ledger_block(&node, first_tx.header.id, DataLedger::Submit).await?;
-    let first_total = ledger_total(&first_block, DataLedger::Submit)?;
-    eyre::ensure!(first_total > 0, "the first inclusion adds no chunks");
-
-    let later_tx = node.create_signed_data_tx(&user, vec![9_u8; 64]).await?;
-    node.post_data_tx_raw(&later_tx.header).await;
-    let later_block = wait_for_ledger_block(&node, later_tx.header.id, DataLedger::Submit).await?;
-    eyre::ensure!(
-        later_block.height > first_block.height,
-        "the second transaction is not in a later block"
-    );
-
-    let parent = node.get_block_by_hash(&later_block.previous_block_hash)?;
-    let previous_total = ledger_total(&parent, DataLedger::Submit)?;
-    assert_eq!(previous_total, first_total);
-    assert!(previous_total > 0);
-
-    let client = IrysApiClient::default();
-    let receipt = client
-        .get_tx_receipt(node.get_peer_addr(), later_tx.header.id, DataLedger::Submit)
-        .await?
-        .ok_or_else(|| eyre::eyre!("Submit receipt is missing for the later inclusion"))?;
-    let geometry = node.node_ctx.config.data_tree_geometry();
-    assert_eq!(geometry, Geometry::TESTING);
-    let chain_id = node.node_ctx.config.consensus.chain_id;
-    let verified = verify_tx_receipt(
-        later_tx.header.id,
-        DataLedger::Submit,
-        &receipt,
-        &later_block,
-        previous_total,
-        chain_id,
-        &geometry,
-    )?;
-    let path = receipt.tx_path.as_ref();
-    eyre::ensure!(
-        path.len() >= 40 && path.len().is_multiple_of(40),
-        "tx path is not a sequence of 40-byte noted steps"
-    );
-    // The first noted step is the leaf: entry hash, then the exclusive end.
-    let proved_leaf_end = u64::from_be_bytes(path[32..40].try_into()?);
-    let later_total = ledger_total(&later_block, DataLedger::Submit)?;
-    assert_eq!(verified.block_chunk_range().end, proved_leaf_end);
-    assert_eq!(proved_leaf_end, later_total - previous_total);
-    assert_eq!(verified.block_chunk_range().start, 0);
-    assert_eq!(verified.ledger_chunk_offset(), previous_total);
 
     node.stop().await;
     Ok(())

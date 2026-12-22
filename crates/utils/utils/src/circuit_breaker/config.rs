@@ -1,55 +1,28 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BreakerCapacity(NonZeroUsize);
+macro_rules! non_zero_newtype {
+    ($name:ident, $nz:ty, $prim:ty) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $name($nz);
 
-impl BreakerCapacity {
-    #[inline]
-    pub const fn new(value: NonZeroUsize) -> Self {
-        Self(value)
-    }
+        impl $name {
+            #[inline]
+            pub const fn new(value: $nz) -> Self {
+                Self(value)
+            }
 
-    #[inline]
-    pub const fn get(&self) -> usize {
-        self.0.get()
-    }
-
-    #[inline]
-    pub const fn as_non_zero(&self) -> NonZeroUsize {
-        self.0
-    }
+            #[inline]
+            pub const fn get(&self) -> $prim {
+                self.0.get()
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FailureThreshold(NonZeroU32);
-
-impl FailureThreshold {
-    #[inline]
-    pub const fn new(value: NonZeroU32) -> Self {
-        Self(value)
-    }
-
-    #[inline]
-    pub const fn get(&self) -> u32 {
-        self.0.get()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoveryAttempts(NonZeroU32);
-
-impl RecoveryAttempts {
-    #[inline]
-    pub const fn new(value: NonZeroU32) -> Self {
-        Self(value)
-    }
-
-    #[inline]
-    pub const fn get(&self) -> u32 {
-        self.0.get()
-    }
-}
+non_zero_newtype!(BreakerCapacity, NonZeroUsize, usize);
+non_zero_newtype!(FailureThreshold, NonZeroU32, u32);
+non_zero_newtype!(RecoveryAttempts, NonZeroU32, u32);
 
 #[derive(Debug, Clone, Copy)]
 pub struct CircuitBreakerConfig {

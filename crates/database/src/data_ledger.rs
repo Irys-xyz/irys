@@ -72,6 +72,52 @@ fn cascade_expiry_gate(
     !cascade.is_active() || (slot.has_been_written && (slot_index as u64) < fully_written_slots)
 }
 
+/// Shared slot-expiry scan for permanent and term ledgers.
+///
+/// When `include_already_expired` is `true`, already-expired slots stay in the
+/// returned set unconditionally (NC-0042 non-promotability invariant: an
+/// already-recycled slot must not become promotable again if Cascade activates
+/// while its frontier still sits inside it). When `false`, only newly-expiring
+/// (`!slot.is_expired`) slots are returned, and the last slot never expires.
+fn collect_expired_slot_indexes(
+    slots: &[LedgerSlot],
+    epoch_length: u64,
+    num_blocks_in_epoch: u64,
+    epoch_height: u64,
+    cascade: ForBlock<Cascade>,
+    total_chunks: u64,
+    chunks_per_slot: u64,
+    include_already_expired: bool,
+    overflow_msg: &'static str,
+) -> Vec<usize> {
+    let min_blocks = epoch_length
+        .checked_mul(num_blocks_in_epoch)
+        .expect(overflow_msg);
+
+    if epoch_height < min_blocks {
+        return Vec::new();
+    }
+
+    let expiry_height = epoch_height - min_blocks;
+    let last_slot_index = slots.len().saturating_sub(1);
+    let fully_written_slots = fully_written_slot_count(total_chunks, chunks_per_slot);
+
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(slot_index, slot)| {
+            if slot.is_expired {
+                return include_already_expired;
+            }
+            // Never expire the last slot in a ledger
+            *slot_index != last_slot_index
+                && cascade_expiry_gate(cascade, slot, *slot_index, fully_written_slots)
+                && slot.last_height <= expiry_height
+        })
+        .map(|(slot_index, _)| slot_index)
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, Hash)]
 pub struct ExpiringPartitionInfo {
     pub partition_hash: PartitionHash,
@@ -138,62 +184,17 @@ impl TermLedger {
         total_chunks: u64,
         chunks_per_slot: u64,
     ) -> Vec<usize> {
-        let mut expired_slot_indexes = Vec::new();
-
-        let min_blocks = self
-            .epoch_length
-            .checked_mul(self.num_blocks_in_epoch)
-            .expect("epoch_length * num_blocks_in_epoch overflows u64");
-
-        tracing::debug!(
-            "expire_old_slots: epoch_height={}, epoch_length={}, num_blocks_in_epoch={}, min_height_needed={}",
-            epoch_height,
+        collect_expired_slot_indexes(
+            &self.slots,
             self.epoch_length,
             self.num_blocks_in_epoch,
-            min_blocks
-        );
-
-        // Make sure enough blocks have transpired before calculating expiry height
-        if epoch_height < min_blocks {
-            tracing::warn!(
-                "Not enough blocks yet: {} < {}, returning empty",
-                epoch_height,
-                min_blocks
-            );
-            return expired_slot_indexes;
-        }
-
-        let expiry_height = epoch_height - min_blocks;
-        tracing::info!("Calculated expiry_height={}", expiry_height);
-
-        // Post-Cascade only fully-written slots may expire — see `cascade_expiry_gate`.
-        let fully_written_slots = fully_written_slot_count(total_chunks, chunks_per_slot);
-
-        // Collect indices of slots to expire
-        for (slot_index, slot) in self.slots.iter().enumerate() {
-            tracing::debug!(
-                "Checking slot {}: last_height={}, is_expired={}, partitions={:?}",
-                slot_index,
-                slot.last_height,
-                slot.is_expired,
-                slot.partitions
-            );
-
-            if slot_index == self.slots.len() - 1 {
-                // Never expire the last slot in a ledger
-                tracing::warn!("Skipping slot {} (last slot)", slot_index);
-                continue;
-            }
-            if cascade_expiry_gate(cascade, slot, slot_index, fully_written_slots)
-                && slot.last_height <= expiry_height
-                && !slot.is_expired
-            {
-                tracing::info!("Slot {} is expired! Adding to expired_indices", slot_index);
-                expired_slot_indexes.push(slot_index);
-            }
-        }
-
-        expired_slot_indexes
+            epoch_height,
+            cascade,
+            total_chunks,
+            chunks_per_slot,
+            false,
+            "epoch_length * num_blocks_in_epoch overflows u64",
+        )
     }
 
     /// Like [`get_expired_slot_indexes`](Self::get_expired_slot_indexes) but returns
@@ -220,44 +221,17 @@ impl TermLedger {
         total_chunks: u64,
         chunks_per_slot: u64,
     ) -> Vec<usize> {
-        let min_blocks = self
-            .epoch_length
-            .checked_mul(self.num_blocks_in_epoch)
-            .expect("epoch_length * num_blocks_in_epoch overflows u64");
-
-        if epoch_height < min_blocks {
-            return Vec::new();
-        }
-
-        let expiry_height = epoch_height - min_blocks;
-        let last_slot_index = self.slots.len().saturating_sub(1);
-        let fully_written_slots = fully_written_slot_count(total_chunks, chunks_per_slot);
-
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(slot_index, slot)| {
-                // An already-recycled slot stays in the inclusive (non-promotability)
-                // set forever, independent of the post-Cascade fully-written gate.
-                // Without this, a slot expired+refunded pre-Cascade while only
-                // partially written would drop out of this set the moment Cascade
-                // activates (its frontier still sits inside it, so it is not
-                // fully written), making its already-refunded txs promotable again
-                // — refund + permanent storage. `is_expired` is only ever set by
-                // the expiry path and pre-Cascade expiry is prefix-ordered, so the
-                // set stays a contiguous prefix in practice; a hypothetical
-                // non-prefix pre-Cascade state trips `expired_submit_range`'s
-                // fail-loud guard rather than silently under-approximating.
-                if slot.is_expired {
-                    return true;
-                }
-                // Never expire the last slot in a ledger (matches get_expired_slot_indexes).
-                *slot_index != last_slot_index
-                    && cascade_expiry_gate(cascade, slot, *slot_index, fully_written_slots)
-                    && slot.last_height <= expiry_height
-            })
-            .map(|(slot_index, _)| slot_index)
-            .collect()
+        collect_expired_slot_indexes(
+            &self.slots,
+            self.epoch_length,
+            self.num_blocks_in_epoch,
+            epoch_height,
+            cascade,
+            total_chunks,
+            chunks_per_slot,
+            true,
+            "epoch_length * num_blocks_in_epoch overflows u64",
+        )
     }
 
     /// Returns indices of newly expired slots
@@ -297,96 +271,52 @@ pub trait LedgerCore {
     fn get_slots(&self) -> &Vec<LedgerSlot>;
 }
 
-impl LedgerCore for PermanentLedger {
-    fn slot_count(&self) -> usize {
-        self.slots.len()
-    }
-    fn ledger_id(&self) -> u32 {
-        self.ledger_id
-    }
-    fn allocate_slots(&mut self, slots: u64, height: u64) -> u64 {
-        let mut num_partitions_added = 0;
-        for _ in 0..slots {
-            self.slots.push(LedgerSlot {
-                partitions: Vec::new(),
-                is_expired: false,
-                has_been_written: false,
-                last_height: height,
-            });
-            num_partitions_added += self.num_partitions_per_slot;
-        }
-        num_partitions_added
-    }
-    fn get_slot_needs(&self) -> Vec<(usize, usize)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| {
-                let needed = self.num_partitions_per_slot as usize - slot.partitions.len();
-                if needed > 0 && !slot.is_expired {
-                    Some((idx, needed))
-                } else {
-                    None
+macro_rules! impl_ledger_core {
+    ($($ty:ty),+) => {
+        $(
+            impl LedgerCore for $ty {
+                fn slot_count(&self) -> usize {
+                    self.slots.len()
                 }
-            })
-            .collect()
-    }
-
-    /// Returns a slice of the ledgers slots
-    fn get_slots(&self) -> &Vec<LedgerSlot> {
-        &self.slots
-    }
+                fn ledger_id(&self) -> u32 {
+                    self.ledger_id
+                }
+                fn allocate_slots(&mut self, slots: u64, height: u64) -> u64 {
+                    let mut num_partitions_added = 0;
+                    for _ in 0..slots {
+                        self.slots.push(LedgerSlot {
+                            partitions: Vec::new(),
+                            is_expired: false,
+                            has_been_written: false,
+                            last_height: height,
+                        });
+                        num_partitions_added += self.num_partitions_per_slot;
+                    }
+                    num_partitions_added
+                }
+                fn get_slot_needs(&self) -> Vec<(usize, usize)> {
+                    self.slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, slot)| {
+                            let needed = self.num_partitions_per_slot as usize - slot.partitions.len();
+                            if needed > 0 && !slot.is_expired {
+                                Some((idx, needed))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                }
+                fn get_slots(&self) -> &Vec<LedgerSlot> {
+                    &self.slots
+                }
+            }
+        )+
+    };
 }
 
-impl LedgerCore for TermLedger {
-    /// Get total slot count for capacity planning and chunk allocation decisions
-    ///
-    /// Returns the total number of slots (both expired and active) in the term ledger.
-    /// This count is critical for:
-    /// 1. Tracking maximum theoretical storage capacity over time
-    /// 2. Determining when to allocate additional slots based on data ingress rate
-    /// 3. Comparing against max_chunk_offset to assess if we're approaching capacity
-    ///    (within half a partition of maximum) and need to add additional slots
-    fn slot_count(&self) -> usize {
-        self.slots.len()
-    }
-    fn ledger_id(&self) -> u32 {
-        self.ledger_id
-    }
-    fn allocate_slots(&mut self, slots: u64, height: u64) -> u64 {
-        let mut num_partitions_added = 0;
-        for _ in 0..slots {
-            self.slots.push(LedgerSlot {
-                partitions: Vec::new(),
-                is_expired: false,
-                has_been_written: false,
-                last_height: height,
-            });
-            num_partitions_added += self.num_partitions_per_slot;
-        }
-        num_partitions_added
-    }
-
-    fn get_slot_needs(&self) -> Vec<(usize, usize)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| {
-                let needed = self.num_partitions_per_slot as usize - slot.partitions.len();
-                if needed > 0 && !slot.is_expired {
-                    Some((idx, needed))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// Returns a slice of the ledgers slots
-    fn get_slots(&self) -> &Vec<LedgerSlot> {
-        &self.slots
-    }
-}
+impl_ledger_core!(PermanentLedger, TermLedger);
 
 /// A container for managing permanent and term ledgers with type-safe access
 /// through the [Ledger] enum.
@@ -422,19 +352,8 @@ pub struct LedgerMeta {
 }
 
 impl Ledgers {
-    /// Instantiate a Ledgers struct with the correct Ledgers.
-    /// When Cascade is active for the block, includes OneYear and ThirtyDay term ledgers.
-    pub fn new(config: &ConsensusConfig, cascade: ForBlock<Cascade>) -> Self {
-        let mut term = vec![TermLedger::new(
-            DataLedger::Submit,
-            config,
-            config.epoch.submit_ledger_epoch_length,
-        )];
-        if let Some(cascade) = cascade
-            .is_active()
-            .then_some(config.hardforks.cascade.as_ref())
-            .flatten()
-        {
+    fn push_cascade_term_ledgers(term: &mut Vec<TermLedger>, config: &ConsensusConfig) {
+        if let Some(cascade) = config.hardforks.cascade.as_ref() {
             term.push(TermLedger::new(
                 DataLedger::OneYear,
                 config,
@@ -445,6 +364,19 @@ impl Ledgers {
                 config,
                 cascade.thirty_day_epoch_length,
             ));
+        }
+    }
+
+    /// Instantiate a Ledgers struct with the correct Ledgers.
+    /// When Cascade is active for the block, includes OneYear and ThirtyDay term ledgers.
+    pub fn new(config: &ConsensusConfig, cascade: ForBlock<Cascade>) -> Self {
+        let mut term = vec![TermLedger::new(
+            DataLedger::Submit,
+            config,
+            config.epoch.submit_ledger_epoch_length,
+        )];
+        if cascade.is_active() {
+            Self::push_cascade_term_ledgers(&mut term, config);
         }
         Self {
             perm: PermanentLedger::new(config),
@@ -464,18 +396,7 @@ impl Ledgers {
         {
             return; // already activated
         }
-        if let Some(cascade) = config.hardforks.cascade.as_ref() {
-            self.term.push(TermLedger::new(
-                DataLedger::OneYear,
-                config,
-                cascade.one_year_epoch_length,
-            ));
-            self.term.push(TermLedger::new(
-                DataLedger::ThirtyDay,
-                config,
-                cascade.thirty_day_epoch_length,
-            ));
-        }
+        Self::push_cascade_term_ledgers(&mut self.term, config);
     }
 
     /// The number of ledgers being managed
@@ -645,6 +566,12 @@ impl Ledgers {
 
     /// Returns (slot_index, partition_hashes, perm_ledger_id) for each perm slot
     /// that would expire at `epoch_height`. Read-only — does not mark slots.
+    ///
+    /// INVARIANT: Publish slots have `has_been_written` populated by
+    /// `touch_filled_slots`, which `EpochSnapshot::touch_active_ledger_slots`
+    /// calls unconditionally over `active_ledgers()` (incl. Publish) before
+    /// expiry runs — so the post-Cascade unwritten-slot exclusion applies to
+    /// the perm ledger too.
     fn get_perm_expiring_slots(
         &self,
         epoch_height: u64,
@@ -655,43 +582,28 @@ impl Ledgers {
         let Some(epoch_length) = self.publish_ledger_epoch_length else {
             return Vec::new();
         };
-
-        let min_blocks = epoch_length
-            .checked_mul(self.num_blocks_in_epoch)
-            .expect("publish_ledger_epoch_length * num_blocks_in_epoch overflows u64");
-
-        if epoch_height < min_blocks {
-            return Vec::new();
-        }
-
-        let expiry_height = epoch_height - min_blocks;
         let perm_ledger_id = DataLedger::try_from(self.perm.ledger_id)
             .expect("perm.ledger_id is always DataLedger::Publish");
-        let num_slots = self.perm.slots.len();
-        let last_slot_index = num_slots.saturating_sub(1);
-        let fully_written_slots = fully_written_slot_count(total_chunks, chunks_per_slot);
-
-        let mut result = Vec::new();
-        for (slot_index, slot) in self.perm.slots.iter().enumerate() {
-            // Never expire the last slot
-            if num_slots > 0 && slot_index == last_slot_index {
-                continue;
-            }
-            // INVARIANT: Publish slots have `has_been_written` populated by
-            // `touch_filled_slots`, which `EpochSnapshot::touch_active_ledger_slots`
-            // calls unconditionally over `active_ledgers()` (incl. Publish) before
-            // expiry runs — so the post-Cascade unwritten-slot exclusion below is
-            // safe for the perm ledger too. Publish offsets are cumulative like
-            // the term ledgers', so the fully-written frontier rule applies the
-            // same way (see `fully_written_slot_count`).
-            if cascade_expiry_gate(cascade, slot, slot_index, fully_written_slots)
-                && slot.last_height <= expiry_height
-                && !slot.is_expired
-            {
-                result.push((slot_index, slot.partitions.clone(), perm_ledger_id));
-            }
-        }
-        result
+        collect_expired_slot_indexes(
+            &self.perm.slots,
+            epoch_length,
+            self.num_blocks_in_epoch,
+            epoch_height,
+            cascade,
+            total_chunks,
+            chunks_per_slot,
+            false,
+            "publish_ledger_epoch_length * num_blocks_in_epoch overflows u64",
+        )
+        .into_iter()
+        .map(|slot_index| {
+            (
+                slot_index,
+                self.perm.slots[slot_index].partitions.clone(),
+                perm_ledger_id,
+            )
+        })
+        .collect()
     }
 
     pub fn get_slots(&self, ledger: DataLedger) -> &Vec<LedgerSlot> {
@@ -868,11 +780,9 @@ impl Index<DataLedger> for Ledgers {
     fn index(&self, ledger: DataLedger) -> &Self::Output {
         match ledger {
             DataLedger::Publish => &self.perm,
-            ledger @ (DataLedger::Submit | DataLedger::OneYear | DataLedger::ThirtyDay) => self
-                .term
-                .iter()
-                .find(|l| l.ledger_id == ledger as u32)
-                .unwrap_or_else(|| panic!("Term ledger {:?} not found", ledger)),
+            ledger @ (DataLedger::Submit | DataLedger::OneYear | DataLedger::ThirtyDay) => {
+                self.get_term_ledger(ledger)
+            }
         }
     }
 }
@@ -883,12 +793,7 @@ impl IndexMut<DataLedger> for Ledgers {
         match ledger {
             DataLedger::Publish => &mut self.perm as &mut dyn LedgerCore,
             ledger @ (DataLedger::Submit | DataLedger::OneYear | DataLedger::ThirtyDay) => {
-                let ledger_id = ledger as u32;
-                self.term
-                    .iter_mut()
-                    .find(|l| l.ledger_id == ledger_id)
-                    .map(|l| l as &mut dyn LedgerCore)
-                    .unwrap_or_else(|| panic!("Term ledger {:?} not found", ledger))
+                self.get_term_ledger_mut(ledger) as &mut dyn LedgerCore
             }
         }
     }

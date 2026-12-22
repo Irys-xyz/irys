@@ -92,7 +92,6 @@ impl PendingIngressProofs {
         anchor_expiry_depth: u64,
     ) -> Vec<PendingIngressProof> {
         self.discard_expired(canonical_tip_height, anchor_expiry_depth);
-
         let ids: Vec<_> = self
             .by_anchor
             .get(&anchor)
@@ -100,7 +99,7 @@ impl PendingIngressProofs {
             .flatten()
             .copied()
             .collect();
-        ids.into_iter().filter_map(|id| self.remove(id)).collect()
+        self.remove_all(ids)
     }
 
     pub(crate) fn take_for_tx(
@@ -110,29 +109,29 @@ impl PendingIngressProofs {
         anchor_expiry_depth: u64,
     ) -> Vec<PendingIngressProof> {
         self.discard_expired(canonical_tip_height, anchor_expiry_depth);
-        let ids = self
+        let ids: Vec<_> = self
             .by_tx
             .get(&tx_id)
             .into_iter()
             .flatten()
             .copied()
-            .collect::<Vec<_>>();
+            .collect();
+        self.remove_all(ids)
+    }
+
+    fn remove_all(&mut self, ids: Vec<H256>) -> Vec<PendingIngressProof> {
         ids.into_iter().filter_map(|id| self.remove(id)).collect()
     }
 
     fn discard_expired(&mut self, canonical_tip_height: u64, anchor_expiry_depth: u64) {
         let minimum_anchor_height = canonical_tip_height.saturating_sub(anchor_expiry_depth);
-        let expired = self
+        let expired: Vec<_> = self
             .by_id
             .iter()
-            .filter_map(
-                |(id, (_, _, anchor_height, parked_at_height))| match anchor_height {
-                    Some(height) if *height < minimum_anchor_height => Some(*id),
-                    None if *parked_at_height < minimum_anchor_height => Some(*id),
-                    _ => None,
-                },
-            )
-            .collect::<Vec<_>>();
+            .filter_map(|(id, (_, _, anchor_height, parked_at_height))| {
+                (anchor_height.unwrap_or(*parked_at_height) < minimum_anchor_height).then_some(*id)
+            })
+            .collect();
         for id in expired {
             self.remove(id);
         }
@@ -143,24 +142,10 @@ impl PendingIngressProofs {
         self.by_tx.entry(tx_id).or_default().insert(id);
     }
 
-    fn unindex(&mut self, id: H256, anchor: BlockHash, tx_id: H256) {
-        if let Some(ids) = self.by_anchor.get_mut(&anchor) {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.by_anchor.remove(&anchor);
-            }
-        }
-        if let Some(ids) = self.by_tx.get_mut(&tx_id) {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.by_tx.remove(&tx_id);
-            }
-        }
-    }
-
     fn remove(&mut self, id: H256) -> Option<PendingIngressProof> {
         let (proof, signer, _, parked_at_height) = self.by_id.remove(&id)?;
-        self.unindex(id, proof.anchor, proof.tx_id);
+        remove_from_set_index(&mut self.by_anchor, &proof.anchor, &id);
+        remove_from_set_index(&mut self.by_tx, &proof.tx_id, &id);
         if let Some(count) = self.by_signer_count.get_mut(&signer) {
             *count -= 1;
             if *count == 0 {
@@ -174,12 +159,22 @@ impl PendingIngressProofs {
     }
 }
 
+fn remove_from_set_index<K: Ord>(map: &mut BTreeMap<K, BTreeSet<H256>>, key: &K, id: &H256) {
+    if let Some(ids) = map.get_mut(key) {
+        ids.remove(id);
+        if ids.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use irys_types::config::MempoolNodeConfig;
     use irys_types::ingress::IngressProofV2;
     use irys_types::{IrysAddress, IrysSignature, Signature};
+    use rstest::rstest;
 
     fn park(
         cache: &mut PendingIngressProofs,
@@ -341,11 +336,17 @@ mod tests {
         assert_eq!(cache.signer_count(signer), 0);
     }
 
-    #[test]
-    fn staked_only_signer_is_limited_to_default_cap() {
+    #[rstest]
+    #[case::staked_only(8)]
+    #[case::submit_assigned(64)]
+    fn signer_is_limited_to_the_default_cap(#[case] expected: usize) {
         let config = MempoolNodeConfig::default();
-        let cap = config.max_pending_ingress_proofs_per_signer;
-        assert_eq!(cap, 8);
+        let cap = if expected == 8 {
+            config.max_pending_ingress_proofs_per_signer
+        } else {
+            config.max_pending_ingress_proofs_per_submit_assigned_signer
+        };
+        assert_eq!(cap, expected);
         let mut cache = PendingIngressProofs::new(config.max_pending_ingress_proofs);
         let anchor = H256::from([1_u8; 32]);
         let first_signer = IrysAddress::repeat_byte(1);
@@ -367,56 +368,28 @@ mod tests {
             Some(0),
             0,
         ));
-
-        assert!(park(
-            &mut cache,
-            dummy_proof((cap + 1) as u64, anchor),
-            IrysAddress::repeat_byte(2),
-            cap,
-            Some(0),
-            0,
-        ));
-        assert_eq!(cache.len(), cap + 1);
-
-        assert_eq!(cache.take_for_anchor(anchor, 0, 0).len(), cap + 1);
-        assert!(park(
-            &mut cache,
-            dummy_proof((cap + 2) as u64, anchor),
-            first_signer,
-            cap,
-            Some(0),
-            0,
-        ));
-    }
-
-    #[test]
-    fn submit_assigned_signer_is_limited_to_default_cap() {
-        let config = MempoolNodeConfig::default();
-        let cap = config.max_pending_ingress_proofs_per_submit_assigned_signer;
-        assert_eq!(cap, 64);
-        let mut cache = PendingIngressProofs::new(config.max_pending_ingress_proofs);
-        let anchor = H256::from([1_u8; 32]);
-        let signer = IrysAddress::repeat_byte(1);
-
-        for seed in 0..cap {
+        if expected == 8 {
             assert!(park(
                 &mut cache,
-                dummy_proof(seed as u64, anchor),
-                signer,
+                dummy_proof((cap + 1) as u64, anchor),
+                IrysAddress::repeat_byte(2),
                 cap,
                 Some(0),
-                0
+                0,
             ));
+            assert_eq!(cache.len(), cap + 1);
+            assert_eq!(cache.take_for_anchor(anchor, 0, 0).len(), cap + 1);
+            assert!(park(
+                &mut cache,
+                dummy_proof((cap + 2) as u64, anchor),
+                first_signer,
+                cap,
+                Some(0),
+                0,
+            ));
+        } else {
+            assert_eq!(cache.len(), cap);
         }
-        assert!(!park(
-            &mut cache,
-            dummy_proof(cap as u64, anchor),
-            signer,
-            cap,
-            Some(0),
-            0
-        ));
-        assert_eq!(cache.len(), cap);
     }
 
     #[test]

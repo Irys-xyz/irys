@@ -1,7 +1,7 @@
-//! Time a tx-path rebuild against the stored submodule read.
+//! Time a tx-path rebuild from consensus tables.
 //!
 //! This binary is not on the mining path. It opens a consensus database
-//! read-only and, when asked, a submodule index.
+//! read-only.
 
 use std::fs::{self, File};
 #[cfg(target_os = "linux")]
@@ -9,24 +9,17 @@ use std::io::Error as IoError;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
 
 use eyre::eyre;
 use irys_database::db::IrysDatabaseExt as _;
-use irys_database::metadata::MetadataKey;
 use irys_database::reth_db::cursor::DbCursorRO as _;
 use irys_database::reth_db::mdbx::DatabaseArguments;
 use irys_database::reth_db::transaction::DbTx as _;
 use irys_database::reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind};
-use irys_database::submodule::tables::{
-    Metadata, SUBMODULE_CONVERT_INCOMPLETE, SUBMODULE_SCHEMA, SUBMODULE_SCHEMA_ROCKS_V1,
-    TxLeafBinding, TxPathIntervalByStart, unrecognised_rocks_layout,
-};
-use irys_database::submodule::{SubmoduleIndex, SubmoduleStore as _};
 use irys_database::tables::{CacheTables, ConsensusTables, IrysDataTxHeaders, MigratedBlockHashes};
 use irys_database::tx_path_derive::{
     LedgerSpan, collect_data_spans, derive_tx_path_at_offset_with, derive_tx_path_synthetic_with,
-    ensure_offline_consensus_headers, read_stored_tx_data_path, tx_header_schema, tx_path_hash,
+    ensure_offline_consensus_headers, tx_header_schema,
 };
 use irys_database::{
     IrysDatabaseArgs as _, block_index_latest_height, insert_block_header,
@@ -35,21 +28,17 @@ use irys_database::{
 };
 use irys_types::{
     DataLedger, DataRoot, DataTransactionHeader, DataTransactionLedger, DatabaseVersion,
-    DbSyncMode, H256, H256List, IrysBlockHeader, PartitionChunkOffset, hash_sha256,
+    DbSyncMode, H256, H256List, IrysBlockHeader,
 };
 
 const USAGE: &str = "\
 usage: tx-path-derive-bench --db <irys_consensus_data> [options]
        tx-path-derive-bench --prepare <dir>
 
-Rebuild one ledger tx path from consensus tables, and optionally time today's
-stored read. Mining does not call this binary.
+Rebuild one ledger tx path from consensus tables. Mining does not call this binary.
 
 --db PATH                 Main consensus DB, opened read-only.
---index PATH              Submodule index directory (MDBX db/ or RocksDB rocks/).
---engine auto|mdbx|rocks  Default auto. mdbx.dat selects MDBX. SCHEMA selects RocksDB.
---mode MODE               all (default), derive-real, derive-synthetic, baseline-stored.
-                          all runs baseline-stored only when --index is set.
+--mode MODE               all (default), derive-real, derive-synthetic.
 --samples K               Samples per phase. Default 1000.
 --threads T               Concurrent samples. Default 1.
 --prefetch LIST           Tx-header read threads per derive (rayon pool), e.g. 1,4,16,32. Default 1 (serial).
@@ -58,24 +47,15 @@ stored read. Mining does not call this binary.
 --ledgers LIST            publish,submit,one_year,thirty_day. Aliases: 0,1,10,20,one_month.
 --synthetic LIST          Tree widths. Default 10,100,1000,10000.
 --cold-only | --warm-only Default is both. Passing both flags is an error.
---index-span START:END    Exclusive end. RocksDB harvest window. Default 0:10000000.
 --migrate-copy            Rewrite a consensus copy to the current schema. The directory
                           name must contain \"copy\". Cache rows move into its
-                          cache.copy subdirectory. An empty copy is refused.
-                          Not timed.
---migrate-index           Migrate a v1 MDBX submodule copy in place. The directory
-                          name must contain \"copy\". Not timed.
---prepare DIR             Write a small current-schema fixture and exit. DIR's name must
-                          contain \"copy\". Writes DIR/consensus and
-                          DIR/submodule-db.copy. The headers are the current layout.
+                          cache.copy subdirectory. An empty copy is refused. Not timed.
+--prepare DIR             Write a small current-schema consensus fixture and exit. DIR's name must
+                          contain \"copy\". Writes DIR/consensus.
 
 Cold drops file cache with posix_fadvise(DONTNEED) before each sample. Pages
-this process still has mapped can stay resident. A RocksDB block cache is not
-dropped. Device read counters show whether the disk was read.
-
-baseline-stored offsets are partition offsets. derive-real offsets are ledger
-offsets. They name the same chunk only when the submodule stores that ledger
-from offset 0. Compare one stored read with one derive.
+this process still has mapped can stay resident. Device read counters show
+whether the disk was read.
 
 A V8 stamp is the current stamp. It does not prove the tx-header bytes.
 A V7 stamp stores the previous row layout. This binary still reads those rows.
@@ -87,45 +67,24 @@ rejects. A stamp older than V3 is refused. A read-only open does not migrate.
 --prepare writes a populated V8 fixture. A blocks-only copy has no spans for
 the default run.
   tx-path-derive-bench --prepare /tmp/fixture.copy
-  tx-path-derive-bench --db /tmp/fixture.copy/consensus --index /tmp/fixture.copy/submodule-db.copy --samples 30
+  tx-path-derive-bench --db /tmp/fixture.copy/consensus --samples 30
 
-Release 4.0.8 submodule indexes are schema v1 (one tx hash per offset, no
-interval table, no RocksDB). Baseline numbers are the v2 interval read.
-  cp -a path/to/submodule/db /tmp/submodule-db.copy
-  cargo run -p irys-database --bin submodule-index-migrate -- /tmp/submodule-db.copy
-submodule-index-convert writes RocksDB v1 and checks each stored tx
-path against a derive. See `submodule-index-convert --help`. 4.0.8 has no
-RocksDB index. A rocks SCHEMA that is not RocksDB v1 is refused.
-RocksDB v1 stores no tx path, so baseline-stored does not apply.
 derive-real and derive-synthetic call the production derive.
 ";
 
 const DEFAULT_CHUNK: u64 = 262_144;
 const DEFAULT_SAMPLES: usize = 1000;
-const DEFAULT_SPAN_END: u32 = 10_000_000;
 const BUCKETS: [&str; 6] = ["1", "2-10", "11-100", "101-1000", "1001-10000", ">10000"];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Engine {
-    Auto,
-    // MDBX-SUBMODULE-INDEX: delete this variant. The derive bench stays for RocksDB.
-    Mdbx,
-    Rocks,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     All,
     Real,
     Synthetic,
-    // MDBX-SUBMODULE-INDEX: delete this variant with baseline-stored. That mode times a tx path only MDBX stores.
-    Baseline,
 }
 
 struct Args {
     db: Option<PathBuf>,
-    index: Option<PathBuf>,
-    engine: Engine,
     mode: Mode,
     samples: usize,
     threads: usize,
@@ -136,10 +95,7 @@ struct Args {
     prefetch: Vec<usize>,
     warm: bool,
     cold: bool,
-    index_span: Option<(u32, u32)>,
     migrate_copy: bool,
-    // MDBX-SUBMODULE-INDEX: delete this flag with the v1 to v2 MDBX migration. The derive bench itself stays for RocksDB.
-    migrate_index: bool,
     prepare: Option<PathBuf>,
 }
 
@@ -147,8 +103,6 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             db: None,
-            index: None,
-            engine: Engine::Auto,
             mode: Mode::All,
             samples: DEFAULT_SAMPLES,
             threads: 1,
@@ -163,9 +117,7 @@ impl Default for Args {
             prefetch: vec![1],
             warm: true,
             cold: true,
-            index_span: None,
             migrate_copy: false,
-            migrate_index: false,
             prepare: None,
         }
     }
@@ -236,7 +188,7 @@ fn run(args: &Args) -> eyre::Result<i32> {
         u8::from(args.warm)
     );
     println!(
-        "cold closes every environment, uses posix_fadvise(DONTNEED), then reopens untimed for each sample. The RocksDB baseline reopens with a private block cache. Device counters show real reads."
+        "cold closes the environment, uses posix_fadvise(DONTNEED), then reopens untimed for each sample. Device counters show real reads."
     );
     if args.threads > 1 {
         println!(
@@ -265,17 +217,6 @@ fn run(args: &Args) -> eyre::Result<i32> {
         attempted += tried;
         succeeded += ok;
     }
-    if wants_baseline(args.mode, args.index.is_some())? {
-        let index_path = args.index.as_ref().expect("index checked");
-        println!(
-            "baseline offsets are partition offsets. derive-real offsets are ledger offsets. They match only when the submodule covers that ledger from 0."
-        );
-        let (tried, ok) = run_baseline(index_path, args)?;
-        attempted += tried;
-        succeeded += ok;
-    } else if matches!(args.mode, Mode::All) {
-        println!("baseline-stored skipped: no --index");
-    }
     if attempted > 0 && succeeded == 0 {
         return Ok(1);
     }
@@ -288,18 +229,6 @@ fn wants_real(mode: Mode) -> bool {
 
 fn wants_synthetic(mode: Mode) -> bool {
     matches!(mode, Mode::All | Mode::Synthetic)
-}
-
-fn wants_baseline(mode: Mode, has_index: bool) -> eyre::Result<bool> {
-    match mode {
-        // MDBX-SUBMODULE-INDEX: delete these Baseline arms with baseline-stored.
-        Mode::Baseline if !has_index => {
-            eyre::bail!("baseline-stored needs --index")
-        }
-        Mode::Baseline => Ok(true),
-        Mode::All => Ok(has_index),
-        Mode::Real | Mode::Synthetic => Ok(false),
-    }
 }
 
 fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
@@ -470,99 +399,6 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                 succeeded += stats.succeeded;
             }
         }
-    }
-    Ok((attempted, succeeded))
-}
-
-// MDBX-SUBMODULE-INDEX: delete this mode. It times a stored tx path, which only MDBX keeps.
-fn run_baseline(index_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
-    let engine = detect_engine(index_path, args.engine)?;
-    println!("index engine: {}", engine_name(engine));
-    // MDBX returns EAGAIN if a second environment opens the same files.
-    // Walk the intervals before `SubmoduleIndex` holds the environment.
-    let mdbx_intervals = if matches!(engine, Engine::Mdbx) {
-        let rows = mdbx_intervals(index_path)?;
-        println!("mdbx tx-path intervals: {}", rows.len());
-        rows
-    } else {
-        Vec::new()
-    };
-    let offsets = {
-        let index = open_index(index_path, engine, args.migrate_index)?;
-        if !index.stores_tx_paths() {
-            eyre::bail!(
-                "RocksDB v1 does not store a tx path. baseline-stored times that read. Use --mode derive-real or --mode derive-synthetic."
-            );
-        }
-        harvest_offsets(&index, engine, args, &mdbx_intervals)?
-    };
-    if offsets.is_empty() {
-        eyre::bail!(
-            "no offset has both a tx path and a data path. Migration writes the tx path first. The body worker writes the data path later. Baseline needs both."
-        );
-    }
-    println!("baseline usable offsets: {}", offsets.len());
-    if offsets.len() < args.samples {
-        println!(
-            "baseline cycles {} offsets across {} samples",
-            offsets.len(),
-            args.samples
-        );
-    }
-    let disk = device_for(index_path);
-    let mut attempted = 0_usize;
-    let mut succeeded = 0_usize;
-    let phase = |cold: bool, shared: Option<&SubmoduleIndex>| {
-        let offsets = &offsets;
-        measure(
-            "baseline-stored",
-            cold,
-            args.threads,
-            args.samples,
-            Some(index_path),
-            disk.as_ref(),
-            false,
-            move |rng| {
-                let offset = offsets[rng.below(offsets.len())];
-                let fresh;
-                let index = match shared {
-                    Some(index) => index,
-                    None => {
-                        fresh = open_index_cold(index_path, engine)?;
-                        &fresh
-                    }
-                };
-                let started = Instant::now();
-                let (tx_path, data_path) =
-                    read_stored_tx_data_path(index, PartitionChunkOffset(offset))?;
-                let total = fit_nanos(started.elapsed())?;
-                let tx_len = tx_path.as_ref().map(Vec::len).unwrap_or(0);
-                let data_len = data_path.as_ref().map(Vec::len).unwrap_or(0);
-                std::hint::black_box(tx_len);
-                std::hint::black_box(data_len);
-                if tx_path.is_none() || data_path.is_none() {
-                    eyre::bail!("stored path missing at offset {offset}");
-                }
-                Ok(SampleCore {
-                    total_ns: total,
-                    db_ns: total,
-                    cpu_ns: 0,
-                    tx_count: 0,
-                    proof_len: u64::try_from(tx_len).unwrap_or(u64::MAX),
-                })
-            },
-        )
-    };
-    if args.cold {
-        let stats = phase(true, None);
-        attempted += stats.attempted;
-        succeeded += stats.succeeded;
-    }
-    if args.warm {
-        let index = open_index(index_path, engine, false)?;
-        let stats = phase(false, Some(&index));
-        attempted += stats.attempted;
-        succeeded += stats.succeeded;
     }
     Ok((attempted, succeeded))
 }
@@ -1021,290 +857,6 @@ fn read_schema(db: &DatabaseEnv) -> eyre::Result<Option<u32>> {
         .map_err(|err| eyre!("schema decode failed: {err}"))
 }
 
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path. RocksDB open does not use it.
-fn submodule_args() -> eyre::Result<DatabaseArguments> {
-    Ok(DatabaseArguments::irys_default(DbSyncMode::Durable)?
-        .with_log_level(None)
-        .with_exclusive(Some(false))
-        .with_geometry_max_size(Some(2 * irys_types::TERABYTE)))
-}
-
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path.
-fn open_mdbx_ro(path: &Path) -> eyre::Result<DatabaseEnv> {
-    DatabaseEnv::open(path, DatabaseEnvKind::RO, submodule_args()?)
-        .map_err(|err| eyre!("read-only submodule open {}: {err}", path.display()))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-// MDBX-SUBMODULE-INDEX: delete this enum with the MDBX bench path.
-enum MdbxSchema {
-    V2,
-    V1,
-    Incomplete,
-    Partial,
-    Foreign,
-}
-
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path.
-fn probe_mdbx(path: &Path) -> eyre::Result<MdbxSchema> {
-    let env = open_mdbx_ro(path)?;
-    let row = env
-        .view(|tx| tx.get::<Metadata>(MetadataKey::DBSchemaVersion))
-        .map_err(|err| eyre!("submodule schema txn failed: {err}"))?
-        .map_err(|err| eyre!("submodule schema row read failed: {err}"))?;
-    Ok(classify_mdbx(row))
-}
-
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path.
-fn classify_mdbx(row: Option<Vec<u8>>) -> MdbxSchema {
-    match row {
-        Some(bytes) if bytes.as_slice() == SUBMODULE_SCHEMA.as_bytes() => MdbxSchema::V2,
-        Some(bytes) if bytes.as_slice() == SUBMODULE_CONVERT_INCOMPLETE.as_bytes() => {
-            MdbxSchema::Incomplete
-        }
-        Some(bytes) if bytes.starts_with(b"irys-submodule-index migrate-v1 ") => {
-            MdbxSchema::Partial
-        }
-        Some(_) => MdbxSchema::Foreign,
-        None => MdbxSchema::V1,
-    }
-}
-
-/// Fresh open for one cold sample. RocksDB gets a private 64 MiB block cache
-/// that dies with the handle, so the process-wide cache cannot serve it.
-fn open_index_cold(path: &Path, engine: Engine) -> eyre::Result<SubmoduleIndex> {
-    match engine {
-        Engine::Rocks => SubmoduleIndex::open_rocks_with_block_cache(path, 64 * 1024 * 1024),
-        _ => open_index(path, engine, false),
-    }
-}
-
-fn open_index(path: &Path, engine: Engine, migrate: bool) -> eyre::Result<SubmoduleIndex> {
-    match engine {
-        Engine::Auto => eyre::bail!("engine was not resolved"),
-        // MDBX-SUBMODULE-INDEX: delete this arm.
-        Engine::Mdbx => open_mdbx_index(path, migrate),
-        Engine::Rocks => open_rocks_index(path),
-    }
-}
-
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path.
-fn open_mdbx_index(path: &Path, migrate: bool) -> eyre::Result<SubmoduleIndex> {
-    match probe_mdbx(path)? {
-        MdbxSchema::V2 => {}
-        MdbxSchema::V1 if migrate => require_copy_dir(path, "submodule index")?,
-        MdbxSchema::V1 => eyre::bail!("{}", v1_index_message(path)),
-        MdbxSchema::Incomplete => eyre::bail!(
-            "submodule index {} is an incomplete conversion. Delete it and rerun submodule-index-convert.",
-            path.display()
-        ),
-        MdbxSchema::Partial => eyre::bail!(
-            "submodule index {} has an unfinished v1 migration. Rerun submodule-index-migrate on this copy.",
-            path.display()
-        ),
-        MdbxSchema::Foreign => eyre::bail!(
-            "submodule index {} schema row is not this binary's v2 marker",
-            path.display()
-        ),
-    }
-    SubmoduleIndex::open_mdbx(path, submodule_args()?)
-}
-
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path.
-fn v1_index_message(path: &Path) -> String {
-    format!(
-        "submodule index {} has no v2 schema row. Release 4.0.8 stores one tx-path hash per offset and has no interval table. Baseline times the v2 interval read. Do not migrate a live directory.\n\
-cp -a {} /tmp/submodule-db.copy\n\
-cargo run -p irys-database --bin submodule-index-migrate -- /tmp/submodule-db.copy\n\
-submodule-index-convert mdbx-to-rocks writes RocksDB v1. It needs the consensus database and the partition geometry. See `submodule-index-convert --help`.\n\
-Or pass --migrate-index when the directory name contains \"copy\". 4.0.8 did not ship a RocksDB index.",
-        path.display(),
-        path.display()
-    )
-}
-
-fn accept_rocks_schema(text: &str) -> eyre::Result<()> {
-    if text == SUBMODULE_SCHEMA_ROCKS_V1 {
-        return Ok(());
-    }
-    eyre::bail!("{}", unrecognised_rocks_layout(text))
-}
-
-fn open_rocks_index(path: &Path) -> eyre::Result<SubmoduleIndex> {
-    let text = fs::read_to_string(path.join("SCHEMA")).unwrap_or_default();
-    accept_rocks_schema(&text)?;
-    open_rocks_checked(path)
-}
-
-fn open_rocks_checked(path: &Path) -> eyre::Result<SubmoduleIndex> {
-    SubmoduleIndex::open_rocks(path)
-}
-
-fn harvest_offsets(
-    index: &SubmoduleIndex,
-    engine: Engine,
-    args: &Args,
-    mdbx_intervals: &[(u32, u32)],
-) -> eyre::Result<Vec<u32>> {
-    let want = args.samples.saturating_mul(4).clamp(1, 20_000);
-    let candidates = match engine {
-        // MDBX-SUBMODULE-INDEX: delete this arm.
-        Engine::Mdbx => spread_offsets(mdbx_intervals, want, args.index_span),
-        Engine::Rocks => {
-            let span = args.index_span.unwrap_or((0, DEFAULT_SPAN_END));
-            if args.index_span.is_none() {
-                println!(
-                    "index span default 0:{DEFAULT_SPAN_END} (exclusive end). Pass --index-span START:END if offsets live higher."
-                );
-            }
-            harvest_rocks(index, span, want)?
-        }
-        Engine::Auto => eyre::bail!("engine was not resolved"),
-    };
-    let mut usable = Vec::new();
-    for offset in candidates {
-        if let (Some(_), Some(_)) = read_stored_tx_data_path(index, PartitionChunkOffset(offset))? {
-            usable.push(offset);
-        }
-    }
-    Ok(usable)
-}
-
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path.
-fn mdbx_intervals(path: &Path) -> eyre::Result<Vec<(u32, u32)>> {
-    let env = open_mdbx_ro(path)?;
-    env.view(|tx| -> eyre::Result<Vec<(u32, u32)>> {
-        let mut cursor = tx.cursor_read::<TxPathIntervalByStart>()?;
-        let mut spans = Vec::new();
-        for row in cursor.walk(None)? {
-            let (start, interval) = row?;
-            if interval.end.0 >= start.0 {
-                spans.push((start.0, interval.end.0));
-            }
-        }
-        Ok(spans)
-    })
-    .map_err(|err| eyre!("interval scan failed: {err}"))?
-}
-
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path.
-fn spread_offsets(intervals: &[(u32, u32)], want: usize, span: Option<(u32, u32)>) -> Vec<u32> {
-    let clipped = clip_intervals(intervals, span);
-    if clipped.is_empty() || want == 0 {
-        return Vec::new();
-    }
-    let total: u64 = clipped
-        .iter()
-        .map(|&(start, end)| u64::from(end - start) + 1)
-        .sum();
-    let want_u = u64::try_from(want).unwrap_or(1).max(1);
-    let stride = (total / want_u).max(1);
-    let mut out = Vec::new();
-    let mut next = 0_u64;
-    let mut base = 0_u64;
-    for (start, end) in clipped {
-        let len = u64::from(end - start) + 1;
-        while next < base + len {
-            let delta = u32::try_from(next - base).unwrap_or(0);
-            out.push(start.saturating_add(delta));
-            if out.len() >= want {
-                return out;
-            }
-            next = next.saturating_add(stride);
-        }
-        base += len;
-    }
-    out
-}
-
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench path.
-fn clip_intervals(intervals: &[(u32, u32)], span: Option<(u32, u32)>) -> Vec<(u32, u32)> {
-    let mut clipped = Vec::new();
-    for &(start, end) in intervals {
-        let (start, end) = match span {
-            Some((low, high)) => {
-                let start = start.max(low);
-                let end = end.min(high.saturating_sub(1));
-                (start, end)
-            }
-            None => (start, end),
-        };
-        if start <= end {
-            clipped.push((start, end));
-        }
-    }
-    clipped
-}
-
-fn harvest_rocks(index: &SubmoduleIndex, span: (u32, u32), want: usize) -> eyre::Result<Vec<u32>> {
-    let mut cursor = span.0;
-    let mut stride = 256_u32;
-    let mut found = Vec::new();
-    while cursor < span.1 && found.len() < want {
-        let reach = stride.saturating_mul(64).max(stride);
-        let window_last = cursor
-            .saturating_add(reach)
-            .saturating_sub(1)
-            .min(span.1.saturating_sub(1));
-        if window_last < cursor {
-            break;
-        }
-        let rows = index.view(|read| {
-            read.path_hashes_in_inclusive_range(
-                PartitionChunkOffset(cursor),
-                PartitionChunkOffset(window_last),
-            )
-        })?;
-        if rows.is_empty() {
-            stride = stride.saturating_mul(2).min(1_048_576);
-            cursor = window_last.saturating_add(1);
-            continue;
-        }
-        for (offset, hashes) in rows {
-            if hashes.tx_path_hash.is_some() {
-                found.push(offset.0);
-                if found.len() >= want {
-                    break;
-                }
-            }
-        }
-        cursor = window_last.saturating_add(1);
-    }
-    Ok(found)
-}
-
-fn detect_engine(path: &Path, requested: Engine) -> eyre::Result<Engine> {
-    if !matches!(requested, Engine::Auto) {
-        return Ok(requested);
-    }
-    let mdbx = path.join("mdbx.dat").is_file();
-    let rocks = path.join("SCHEMA").is_file();
-    match (mdbx, rocks) {
-        // MDBX-SUBMODULE-INDEX: delete this arm. Auto-detect of mdbx.dat goes away with the MDBX index.
-        (true, false) => Ok(Engine::Mdbx),
-        (false, true) => Ok(Engine::Rocks),
-        (true, true) => {
-            eyre::bail!(
-                "both mdbx.dat and SCHEMA exist at {}. Pass --engine.",
-                path.display()
-            )
-        }
-        (false, false) => eyre::bail!(
-            "cannot tell the engine at {}. MDBX has mdbx.dat. RocksDB has SCHEMA. Pass --engine.",
-            path.display()
-        ),
-    }
-}
-
-fn engine_name(engine: Engine) -> &'static str {
-    match engine {
-        Engine::Auto => "auto",
-        // MDBX-SUBMODULE-INDEX: delete this arm.
-        Engine::Mdbx => "mdbx",
-        Engine::Rocks => "rocks",
-    }
-}
-
 fn name_has_copy(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -1426,7 +978,6 @@ fn resolve_operator_path(path: &Path) -> eyre::Result<PathBuf> {
     Ok(resolved)
 }
 
-// MDBX-SUBMODULE-INDEX: delete this helper with --migrate-index. It guards the v1 to v2 MDBX migration.
 fn require_copy_dir(path: &Path, kind: &str) -> eyre::Result<()> {
     if !name_has_copy(path) {
         eyre::bail!(
@@ -1445,16 +996,13 @@ fn require_copy_dir(path: &Path, kind: &str) -> eyre::Result<()> {
     Ok(())
 }
 
-// MDBX-SUBMODULE-INDEX: delete this fixture writer with the MDBX baseline. It stores tx paths in an MDBX index.
 fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     require_copy_dir(dir, "fixture directory")?;
     let consensus = dir.join("consensus");
-    let index_dir = dir.join("submodule-db.copy");
     if consensus.join("mdbx.dat").is_file() {
         eyre::bail!("fixture already exists at {}", consensus.display());
     }
     fs::create_dir_all(&consensus)?;
-    fs::create_dir_all(&index_dir)?;
     let mut next_id = 1_000_u64;
     let publish_10 = make_txs(&mut next_id, 10);
     let publish_100 = make_txs(&mut next_id, 100);
@@ -1487,21 +1035,13 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     })?;
     drop(db);
 
-    let index = SubmoduleIndex::open_mdbx(&index_dir, submodule_args()?)?;
-    store_paths(&index, &publish_100, 10)?;
-    store_paths(&index, &publish_1000, 110)?;
     println!("prepared consensus {}", consensus.display());
-    println!("prepared submodule {}", index_dir.display());
     println!(
         "schema V8, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
     );
     println!(
-        "stored tx paths for the 100-tx and 1000-tx publish blocks (partition offset = ledger offset)."
-    );
-    println!(
-        "run: tx-path-derive-bench --db {} --index {} --samples 30",
+        "run: tx-path-derive-bench --db {} --samples 30",
         consensus.display(),
-        index_dir.display()
     );
     Ok(())
 }
@@ -1562,55 +1102,6 @@ fn set_fixture_ledger(
     slot.total_chunks = total;
 }
 
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX baseline. It writes stored tx paths.
-fn store_paths(
-    index: &SubmoduleIndex,
-    headers: &[DataTransactionHeader],
-    start: u64,
-) -> eyre::Result<()> {
-    let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-        DataLedger::Publish.get_id(),
-        headers,
-        DEFAULT_CHUNK,
-    )?;
-    index.update(|write| {
-        let mut cursor = start;
-        for (header, proof) in headers.iter().zip(&proofs) {
-            let chunks = header.data_size.div_ceil(DEFAULT_CHUNK);
-            eyre::ensure!(chunks > 0, "fixture tx has no chunks");
-            let end = cursor + chunks - 1;
-            let binding = TxLeafBinding::from_header(DataLedger::Publish.get_id(), header);
-            let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof.proof);
-            write.add_full_tx_path(path_hash, proof.proof.clone())?;
-            write.add_tx_leaf_binding(
-                path_hash,
-                &binding,
-                &irys_types::data_tree::Geometry::MAINNET,
-            )?;
-            write.add_tx_path_hash_to_offset_range(
-                PartitionChunkOffset(u32_offset(cursor)?),
-                PartitionChunkOffset(u32_offset(end)?),
-                Some(path_hash),
-            )?;
-            let mut offset = cursor;
-            while offset <= end {
-                let data = offset.to_le_bytes().to_vec();
-                let data_hash = H256::from(hash_sha256(&data));
-                let chunk = PartitionChunkOffset(u32_offset(offset)?);
-                write.add_full_data_path(chunk, data)?;
-                write.add_data_path_hash_to_offset_index(chunk, Some(data_hash))?;
-                offset += 1;
-            }
-            cursor = end + 1;
-        }
-        Ok(())
-    })
-}
-
-fn u32_offset(value: u64) -> eyre::Result<u32> {
-    u32::try_from(value).map_err(|_| eyre!("offset {value} exceeds u32"))
-}
-
 struct XorShift(u64);
 
 impl XorShift {
@@ -1631,13 +1122,6 @@ impl XorShift {
         x
     }
 
-    fn below(&mut self, len: usize) -> usize {
-        if len <= 1 {
-            return 0;
-        }
-        usize::try_from(self.next_u64() % u64::try_from(len).unwrap_or(1)).unwrap_or(0)
-    }
-
     fn below_u64(&mut self, span: u64) -> u64 {
         if span <= 1 {
             return 0;
@@ -1651,10 +1135,6 @@ fn thread_seed(index: usize) -> u64 {
         ^ u64::try_from(index)
             .unwrap_or(0)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
-fn fit_nanos(duration: std::time::Duration) -> eyre::Result<u64> {
-    u64::try_from(duration.as_nanos()).map_err(|_| eyre!("nanoseconds exceed u64"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1866,14 +1346,6 @@ fn apply_flag(
             mark_once(seen, "--db")?;
             args.db = Some(PathBuf::from(next_value(raw, index_at, flag)?));
         }
-        "--index" => {
-            mark_once(seen, "--index")?;
-            args.index = Some(PathBuf::from(next_value(raw, index_at, flag)?));
-        }
-        "--engine" => {
-            mark_once(seen, "--engine")?;
-            args.engine = parse_engine(next_value(raw, index_at, flag)?)?;
-        }
         "--mode" => {
             mark_once(seen, "--mode")?;
             args.mode = parse_mode(next_value(raw, index_at, flag)?)?;
@@ -1902,10 +1374,6 @@ fn apply_flag(
             mark_once(seen, "--prefetch")?;
             args.prefetch = parse_synthetic(next_value(raw, index_at, flag)?)?;
         }
-        "--index-span" => {
-            mark_once(seen, "--index-span")?;
-            args.index_span = Some(parse_span(next_value(raw, index_at, flag)?)?);
-        }
         "--prepare" => {
             mark_once(seen, "--prepare")?;
             args.prepare = Some(PathBuf::from(next_value(raw, index_at, flag)?));
@@ -1925,11 +1393,6 @@ fn apply_flag(
         "--migrate-copy" => {
             mark_once(seen, "--migrate-copy")?;
             args.migrate_copy = true;
-        }
-        // MDBX-SUBMODULE-INDEX: delete this flag with the v1 to v2 MDBX migration.
-        "--migrate-index" => {
-            mark_once(seen, "--migrate-index")?;
-            args.migrate_index = true;
         }
         other => eyre::bail!("unknown argument {other}"),
     }
@@ -1952,23 +1415,11 @@ fn parse_int<T: std::str::FromStr>(text: &str, flag: &str) -> eyre::Result<T> {
         .map_err(|_| eyre!("{flag} expects an integer, got {text}"))
 }
 
-fn parse_engine(text: &str) -> eyre::Result<Engine> {
-    match text {
-        "auto" => Ok(Engine::Auto),
-        // MDBX-SUBMODULE-INDEX: delete this arm.
-        "mdbx" => Ok(Engine::Mdbx),
-        "rocks" => Ok(Engine::Rocks),
-        other => eyre::bail!("unknown engine {other}"),
-    }
-}
-
 fn parse_mode(text: &str) -> eyre::Result<Mode> {
     match text {
         "all" => Ok(Mode::All),
         "derive-real" => Ok(Mode::Real),
         "derive-synthetic" => Ok(Mode::Synthetic),
-        // MDBX-SUBMODULE-INDEX: delete this arm with baseline-stored.
-        "baseline-stored" => Ok(Mode::Baseline),
         other => eyre::bail!("unknown mode {other}"),
     }
 }
@@ -2009,18 +1460,6 @@ fn parse_synthetic(text: &str) -> eyre::Result<Vec<usize>> {
     Ok(widths)
 }
 
-fn parse_span(text: &str) -> eyre::Result<(u32, u32)> {
-    let Some((left, right)) = text.split_once(':') else {
-        eyre::bail!("index span must be START:END");
-    };
-    let start: u32 = left.parse().map_err(|_| eyre!("bad span start {left}"))?;
-    let end: u32 = right.parse().map_err(|_| eyre!("bad span end {right}"))?;
-    if end <= start {
-        eyre::bail!("index span end must be greater than start");
-    }
-    Ok((start, end))
-}
-
 fn validate(args: &Args) -> eyre::Result<()> {
     if args.prepare.is_some() && args.db.is_some() {
         eyre::bail!("--prepare does not take --db");
@@ -2040,15 +1479,12 @@ fn validate(args: &Args) -> eyre::Result<()> {
     if args.chunk_size == 0 {
         eyre::bail!("--chunk-size must be >= 1");
     }
-    if matches!(args.mode, Mode::Baseline) && args.index.is_none() {
-        eyre::bail!("baseline-stored needs --index");
-    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Engine, Mode, parse_args, percentile, schema_notice};
+    use super::{parse_args, percentile, schema_notice};
 
     #[test]
     fn accepted_v3_to_v5_does_not_print_a_refusal() {
@@ -2169,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_ledgers_span_and_prepare() {
+    fn parses_ledgers_and_prepare() {
         let parsed = args(&[
             "--prepare",
             "/tmp/fixture",
@@ -2177,10 +1613,6 @@ mod tests {
             "one_month,10,submit",
             "--synthetic",
             "10,100",
-            "--index-span",
-            "5:90",
-            "--engine",
-            "rocks",
             "--threads",
             "4",
         ]);
@@ -2195,8 +1627,6 @@ mod tests {
         ));
         assert!(matches!(parsed.ledgers[1], irys_types::DataLedger::OneYear));
         assert_eq!(parsed.synthetic, vec![10, 100]);
-        assert_eq!(parsed.index_span, Some((5, 90)));
-        assert!(matches!(parsed.engine, Engine::Rocks));
         assert_eq!(parsed.threads, 4);
     }
 
@@ -2209,7 +1639,6 @@ mod tests {
             vec!["--db", "/tmp/db", "--threads", "0"],
             vec!["--db", "/tmp/db", "--samples", "0"],
             vec!["--db", "/tmp/db", "--chunk-size", "0"],
-            vec!["--db", "/tmp/db", "--engine", "tape"],
             vec!["--db", "/tmp/a", "--db", "/tmp/b"],
             vec!["--not-a-flag"],
         ];
@@ -2217,37 +1646,6 @@ mod tests {
             let raw: Vec<String> = case.iter().map(|part| (*part).to_owned()).collect();
             assert!(parse_args(&raw).is_err(), "{case:?}");
         }
-    }
-
-    #[test]
-    fn baseline_mode_accepts_an_index() {
-        let parsed = args(&[
-            "--db",
-            "/tmp/db.copy",
-            "--index",
-            "/tmp/submodule-db.copy",
-            "--mode",
-            "baseline-stored",
-            "--warm-only",
-        ]);
-        assert!(matches!(parsed.mode, Mode::Baseline));
-        assert!(parsed.warm);
-        assert!(!parsed.cold);
-        assert!(parsed.index.is_some());
-    }
-
-    #[test]
-    fn public_rocks_marker_opens_and_a_foreign_marker_is_refused() {
-        use irys_database::submodule::tables::SUBMODULE_SCHEMA_ROCKS_V1;
-
-        super::accept_rocks_schema(SUBMODULE_SCHEMA_ROCKS_V1).unwrap();
-        let foreign = super::accept_rocks_schema("foreign-layout\n").unwrap_err();
-        let message = foreign.to_string();
-        assert!(
-            message.contains("unrecognised RocksDB index layout"),
-            "{message}"
-        );
-        assert!(message.contains("RocksDB v1 only"), "{message}");
     }
 
     #[test]
@@ -2746,7 +2144,8 @@ mod tests {
             tx.put::<RawTable<IrysBlockHeaders>>(
                 RawKey::new(H256::repeat_byte(0x22)),
                 RawValue::from_vec(
-                    include_bytes!("../../fixtures/v5_publish_v1_proof_header.bin").to_vec(),
+                    include_bytes!("../../../../database/fixtures/v5_publish_v1_proof_header.bin")
+                        .to_vec(),
                 ),
             )?;
             set_database_schema_version(tx, DatabaseVersion::V5)?;

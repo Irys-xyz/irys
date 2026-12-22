@@ -1,10 +1,9 @@
 use irys_types::DataRoot;
 use irys_types::RethPeerInfo;
 use irys_types::{
-    BlockBody, CommitmentTransactionMetadata, DataTransactionLedger, H256, HandshakeRequestV1,
-    HandshakeRequestV2, HandshakeResponseV1, HandshakeResponseV2, IrysAddress, IrysPeerId,
-    IrysSignature, PeerAddress, ProtocolVersion, Signature, SystemTransactionLedger, TxChunkOffset,
-    U256, UnixTimestampMs,
+    BlockBody, CommitmentTransactionMetadata, DataTransactionLedger, H256, HandshakeRequestV2,
+    HandshakeResponseV2, IrysAddress, IrysPeerId, IrysSignature, PeerAddress, ProtocolVersion,
+    Signature, SystemTransactionLedger, TxChunkOffset, U256, UnixTimestampMs,
     block::{IrysBlockHeader, IrysBlockHeaderV1, PoaData, VDFLimiterInfo},
     chunk::UnpackedChunk,
     commitment_common::{
@@ -358,19 +357,6 @@ pub(crate) fn canonical_block_body() -> BlockBody {
 // Handshake builders
 // =============================================================================
 
-pub(crate) fn canonical_handshake_request_v1() -> HandshakeRequestV1 {
-    HandshakeRequestV1 {
-        version: Version::new(0, 1, 0),
-        protocol_version: ProtocolVersion::V1,
-        mining_address: test_address(0xA0),
-        chain_id: 1270,
-        address: test_peer_address(0x01),
-        timestamp: 1_700_000_000_000_u64,
-        user_agent: Some("test-agent/1.0".to_string()),
-        signature: test_signature(),
-    }
-}
-
 pub(crate) fn canonical_handshake_request_v2() -> HandshakeRequestV2 {
     HandshakeRequestV2 {
         version: Version::new(0, 1, 0),
@@ -379,20 +365,10 @@ pub(crate) fn canonical_handshake_request_v2() -> HandshakeRequestV2 {
         peer_id: IrysPeerId::from([0xBB; 20]),
         chain_id: 1270,
         address: test_peer_address(0x02),
-        timestamp: 1_700_000_000_000_u64,
+        timestamp: 1_700_000_000_u64,
         user_agent: Some("test-agent/2.0".to_string()),
         consensus_config_hash: test_h256(0xCC),
         signature: test_signature(),
-    }
-}
-
-pub(crate) fn canonical_handshake_response_v1() -> HandshakeResponseV1 {
-    HandshakeResponseV1 {
-        version: Version::new(0, 1, 0),
-        protocol_version: ProtocolVersion::V1,
-        peers: vec![test_peer_address(0x03)],
-        timestamp: 1_700_000_000_000_u64,
-        message: Some("welcome".to_string()),
     }
 }
 

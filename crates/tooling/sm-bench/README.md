@@ -83,7 +83,7 @@ bench=/home/ubuntu/loadtest/target/release/irys-sm-bench
 max_sectors_kb=32767
 restore_sectors_kb=1280
 drop_cache=true
-common=--index-engine rocks --rocks-preset baseline --index-group-commit 8 --ingest-concurrency 4096 --num-writes-before-sync 10000 --entropy-sweep-max-bytes 10485760 --recall-direct-io
+common=--rocks-preset baseline --index-group-commit 8 --ingest-concurrency 4096 --num-writes-before-sync 10000 --entropy-sweep-max-bytes 10485760 --recall-direct-io
 run fine-16-32 --schedule crates/tooling/sm-bench/presets/fine-16-32.toml
 run recall-5x80 --schedule crates/tooling/sm-bench/presets/recall-5x80.toml --recall-chunks 80
 ```
@@ -272,11 +272,10 @@ Rates are integers. `recall_num = 0` turns recall off. There is no float parser.
 | `--recall-direct-io` | off | Read the entropy file with `O_DIRECT` for recall. The bench default is off. The node default is on. A run that omits this flag measures buffered recall |
 | `--write-origin` | 0 | Partition offset that maps to byte 0 of the write file |
 | `--migrate-origin` | midpoint of the write window | First migration offset |
-| `--prepopulate-index N` | 0 | Synthetic index rows. Resumable via `--dir/bench-prepop.json`. Works for both index engines |
-| `--index-engine` | `mdbx` | `mdbx` opens `--dir/db`. `rocks` opens `--dir/rocks`. A directory that already belongs to the other engine is refused |
-| `--rocks-preset` | `baseline` when the engine is `rocks` | Same names as `RocksTuning::presets`. Refused unless `--index-engine rocks` |
-| `--rocks-block-cache BYTES` | preset size | Replaces the preset block cache. Refused unless `--index-engine rocks`. `0` is an error |
-| `--rocks-small-file-compact-threshold N` | preset value | Replaces the preset per-CF small-file compact threshold. `0` turns the hook off. Refused unless `--index-engine rocks`. The resolved count is `small_file_compact_threshold` in the `rocks_tuning` text |
+| `--prepopulate-index N` | 0 | Synthetic index rows. Resumable via `--dir/bench-prepop.json` |
+| `--rocks-preset` | `baseline` | Same names as `RocksTuning::presets`. Opens `--dir/rocks`; a directory containing legacy MDBX files is refused |
+| `--rocks-block-cache BYTES` | preset size | Replaces the preset block cache. `0` is an error |
+| `--rocks-small-file-compact-threshold N` | preset value | Replaces the preset per-CF small-file compact threshold. `0` turns the hook off. The resolved count is `small_file_compact_threshold` in the `rocks_tuning` text |
 | `--seed` | 1 | Recall, ingest, and serve RNGs |
 | `--create-small BYTES` | unset | Create both files at this size for a local smoke run. Multiple of 262144. The recall file is mode `0444` |
 | `--num-writes-before-sync` | 100 | Production sync cadence |
@@ -284,7 +283,7 @@ Rates are integers. `recall_num = 0` turns recall off. There is no float parser.
 | `--ingest-mix` | `1:40,4:25,16:20,64:10,256:5` | `chunks:weight` list |
 | `--serve-seq-chunks` | 8 | Longest sequential serve read |
 | `--ingest-concurrency` | 1024 | In-flight ingest chunks, held until durable. Not a production admission cap. Migration has no bench cap. Serve is one read at a time |
-| `--ingest-index` | `serial` | `serial` commits `index_transaction_data` on the generator before that tx is paced. `overlap` starts the next commit while the current tx's chunks are paced. The MDBX writer is still one at a time |
+| `--ingest-index` | `serial` | `serial` commits `index_transaction_data` on the generator before that tx is paced. `overlap` starts the next commit while the current tx's chunks are paced. The submodule index writer is still one at a time |
 | `--recall-delay-margin-ms` | 200 | Start-delay p99 may exceed the `idle` step by this much |
 | `--recall-latency-margin-ms` | 500 | Recall latency p99 may exceed the `idle` step by this much |
 | `--stop-on-fail` | on, from the schedule | Stop after a hard step failure. Overrides `stop_on_fail` in a schedule file |
@@ -295,7 +294,7 @@ Rates are integers. `recall_num = 0` turns recall off. There is no float parser.
 
 `--out` receives:
 
-- `header.json` — git commit, dirty flag, rustc version, and the resolved settings, including `index_engine`, `index_dir`, `rocks_preset`, `rocks_tuning`, `rocks_block_cache_bytes`, and `judge_tail_secs`. `rocks_tuning` includes `small_file_compact_threshold` after any `--rocks-small-file-compact-threshold` override. The Rocks fields are null for MDBX. Written before the drivers start. Git data comes from `git` in the current directory. A failed git command records commit `unknown`.
+- `header.json` — git commit, dirty flag, rustc version, and the resolved settings, including `index_engine`, `index_dir`, `rocks_preset`, `rocks_tuning`, `rocks_block_cache_bytes`, and `judge_tail_secs`. `rocks_tuning` includes `small_file_compact_threshold` after any `--rocks-small-file-compact-threshold` override. Written before the drivers start. Git data comes from `git` in the current directory. A failed git command records commit `unknown`.
 - `samples.jsonl` — one JSON object per second per driver (`recall`, `ingest`, `migration`, `serve`), including idle drivers. Latency fields are integer microseconds. The line is flushed as it is written.
 - `steps.jsonl` — one JSON object per line for the disk-time report. The first line is the run start (`kind` = `run`) with `realtime_ns` (`CLOCK_REALTIME`) and `monotonic_ns` (`CLOCK_MONOTONIC`), both nanoseconds. Each step then has `kind` = `step`, `index`, `name`, and `phase` of `start`, `drain`, or `end`, with the same two clocks. `start` is just before the step rate is published. `drain` is the start of the drain. `end` is after the drain, including the drain's index read. The scored sample lines do not include the drain. This file does.
 - `summary.json` — one object per step, plus `passed`, `exit_code`, and driver notes.
@@ -382,10 +381,10 @@ These differ from a production storage module. They are deliberate so the bench 
 - Migration does not take a bench semaphore. It waits while `pending_write_bytes` is above the body-worker ceiling (two flush batches, and at least 256 chunks). That ceiling is `StorageModule::pending_memory_ceiling_bytes`. Serve does not overlap its own reads.
 - Ingest uses the low half of the write window. Migration uses the high half. Production has one append frontier.
 - The write path does not check chunk merkle proofs. Chunk bytes are `0x5A` and data paths are 68-byte synthetic values (`be32(c) ‖ R_c ‖ one sibling`). Serve uses `read_chunks`, which also does not check proofs.
-- `--prepopulate-index` grows the MDBX file. Recall does not look up paths, so those pages are touched by commits and the freelist.
+- `--prepopulate-index` grows the RocksDB index so commits do not run against an empty hot cache.
 - The offer deadline moves forward by one chunk interval from the previous deadline. A late release does not insert a fresh gap, and a late wake does not stretch the schedule. While the deadline is still in the past the generator releases the next chunk immediately.
-- `--ingest-index serial` (the default) commits each `index_transaction_data` on the chunk generator before that tx is paced, then commits the next tx only after those chunks are handed off. Production does not do this. `process_ledger_transactions` indexes every tx in a block on the chunk migration service, and the body worker writes chunks on another task, so a later index overlaps body writes. `overlap` starts the next bench commit while the current tx is paced. A prefetched tx that the step does not write is settled, so its body-migration row does not remain. The data-root and tx-path rows from that commit stay in the bench database. The submodule MDBX still has one writer.
-- Index updates run on the block path, under one mutex, on the same MDBX the lane drains. That split matches production.
+- `--ingest-index serial` (the default) commits each `index_transaction_data` on the chunk generator before that tx is paced, then commits the next tx only after those chunks are handed off. In production, `StorageModuleService` registers block transaction indexes on migration while `DataSyncService` independently fetches and writes missing chunks, so later index commits overlap chunk writes. `overlap` starts the next bench commit while the current tx is paced. The data-root and placement rows from that commit stay in the bench database. The submodule index still has one writer.
+- Index updates run on the block path, under one mutex, on the same RocksDB store the lane drains. That split matches production.
 - Startup deletes leftover body-migration rows in this bench database. A resumed run keeps a `Data` prefix and does not finish a transaction a crashed process indexed only in part.
 - The bench does not start the mining service. Recall calls `read_recall_chunks` on this thread's blocking pool.
 

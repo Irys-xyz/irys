@@ -25,8 +25,11 @@ mod round_trip_tests {
     use super::export::{ExportOpts, run_export};
     use super::import::{ImportOpts, run_import};
     use super::{IRYS_CACHE_SUBDIR, IRYS_CONSENSUS_SUBDIR, SUBMODULES_FILE};
+    use irys_database::db::IrysDatabaseExt as _;
+    use irys_database::migration::DatabaseMigrationError;
     use irys_database::reth_db::cursor::DbCursorRO as _;
     use irys_database::reth_db::mdbx::DatabaseArguments;
+    use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
     use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
     use irys_database::reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind};
     use irys_database::tables::{
@@ -38,17 +41,72 @@ mod round_trip_tests {
     };
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{
-        Compact, ConsensusConfig, DataCommitment, DataTransactionHeader, DatabaseVersion,
+        Compact, ConsensusConfig, DataCommitment, DataTransactionHeader, DatabaseVersion, H256,
         IrysAddress, IrysBlockHeader, IrysPeerId, PeerAddress, PeerListItem, PeerScore,
     };
     use reth_node_core::version::default_client_version;
+    use rstest::rstest;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
-    fn make_peer(byte: u8) -> (IrysPeerId, PeerListItem) {
-        let addr = IrysAddress::repeat_byte(byte);
+    fn open_db(data_dir: &Path, cache: bool) -> DatabaseEnv {
+        let args = DatabaseArguments::irys_testing().unwrap();
+        if cache {
+            open_or_create_db(data_dir.join(IRYS_CACHE_SUBDIR), CacheTables::ALL, args).unwrap()
+        } else {
+            open_or_create_db(
+                data_dir.join(IRYS_CONSENSUS_SUBDIR),
+                ConsensusTables::ALL,
+                args,
+            )
+            .unwrap()
+        }
+    }
+
+    /// Write a legacy (pre-V8) Compact header row without the V8 storage tag.
+    fn put_legacy_header<Tx: irys_database::reth_db::transaction::DbTxMut>(
+        tx: &Tx,
+        block: &IrysBlockHeader,
+    ) -> eyre::Result<()> {
+        let mut bytes = Vec::new();
+        Compact::to_compact(block, &mut bytes);
+        tx.put::<RawTable<IrysBlockHeaders>>(
+            RawKey::new(block.block_hash),
+            RawValue::from_vec(bytes),
+        )?;
+        Ok(())
+    }
+
+    fn init_reth_and_genesis(data_dir: &Path, with_static_and_jwt: bool) {
+        std::fs::write(data_dir.join(".irys_genesis.json"), b"{}").unwrap();
+        let reth_db = data_dir.join("reth/db");
+        std::fs::create_dir_all(&reth_db).unwrap();
+        DatabaseEnv::open(
+            &reth_db,
+            DatabaseEnvKind::RW,
+            DatabaseArguments::new(default_client_version())
+                .with_log_level(None)
+                .with_exclusive(Some(false)),
+        )
+        .unwrap()
+        .update(|_tx| Ok::<(), eyre::Report>(()))
+        .unwrap()
+        .unwrap();
+        if with_static_and_jwt {
+            let static_files = data_dir.join("reth/static_files");
+            std::fs::create_dir(&static_files).unwrap();
+            std::fs::write(static_files.join("headers.jf"), b"hdr-payload").unwrap();
+            // Node-local sidecar that must be excluded from the archive.
+            std::fs::write(data_dir.join("reth/jwt.hex"), b"secret").unwrap();
+        }
+    }
+
+    fn build_source(data_dir: &Path) -> H256 {
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.block_hash.0[0] = 0xCE;
+        let addr = IrysAddress::repeat_byte(0xC0);
         let peer_id = IrysPeerId::from(addr);
-        let item = PeerListItem {
+        let peer_item = PeerListItem {
             peer_id,
             mining_address: addr,
             reputation_score: PeerScore::new(60),
@@ -58,146 +116,132 @@ mod round_trip_tests {
                 api: "127.0.0.1:2".parse().unwrap(),
                 execution: Default::default(),
             },
-            last_seen: 0,
             is_online: true,
-            protocol_version: Default::default(),
             ..Default::default()
         };
-        (peer_id, item)
-    }
-
-    fn build_source(data_dir: &Path) -> irys_types::H256 {
-        let irys_path = data_dir.join(IRYS_CONSENSUS_SUBDIR);
-        let irys_db = open_or_create_db(
-            &irys_path,
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open irys db");
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.block_hash.0[0] = 0xCE;
-        irys_db
-            .update(|tx| irys_database::insert_block_header(tx, &block))
-            .expect("insert outer")
-            .expect("insert inner");
-        let (peer, item) = make_peer(0xC0);
-        irys_db
-            .update(|tx| insert_peer_list_item(tx, &peer, &item))
-            .expect("insert peer outer")
-            .expect("insert peer inner");
-        // Real nodes stamp this at startup; export now hard-errors on its
-        // absence, so this fixture must stamp it too.
-        irys_db
-            .update(|tx| {
-                irys_database::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)
+        // Real nodes stamp this at startup; export hard-errors on its absence.
+        open_db(data_dir, false)
+            .update_eyre(|tx| {
+                irys_database::insert_block_header(tx, &block)?;
+                insert_peer_list_item(tx, &peer_id, &peer_item)?;
+                set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
             })
-            .expect("stamp schema outer")
-            .expect("stamp schema inner");
-        drop(irys_db);
-
-        let cache = open_or_create_db(
-            data_dir.join(IRYS_CACHE_SUBDIR),
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open cache db");
-        cache
-            .update(|tx| -> eyre::Result<()> {
-                irys_database::set_cache_database_schema_version(
-                    tx,
-                    irys_types::DatabaseVersion::CURRENT,
-                )?;
+            .unwrap();
+        open_db(data_dir, true)
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
                 tx.put::<CachedDataRoots>(DataCommitment(block.block_hash), Default::default())?;
                 Ok(())
             })
-            .expect("cache write")
-            .expect("seed cache");
-        drop(cache);
-
-        write_genesis_and_reth(data_dir);
-
-        let static_files = data_dir.join("reth/static_files");
-        std::fs::create_dir(&static_files).expect("mk static_files");
-        std::fs::write(static_files.join("headers.jf"), b"hdr-payload").expect("write seg");
-
-        // Node-local sidecar that must be excluded from the archive.
-        std::fs::write(data_dir.join("reth/jwt.hex"), b"secret").expect("write jwt");
-
+            .unwrap();
+        init_reth_and_genesis(data_dir, true);
         block.block_hash
     }
 
-    /// A V6 store. `with_data_tx` inserts one data transaction header row.
-    fn build_v6_source(data_dir: &Path, with_data_tx: bool) -> irys_types::H256 {
-        let irys_path = data_dir.join(IRYS_CONSENSUS_SUBDIR);
-        let irys_db = open_or_create_db(
-            &irys_path,
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open irys db");
+    /// A V6 store using legacy Compact header rows. `with_data_tx` inserts one data tx header row.
+    fn build_v6_source(data_dir: &Path, with_data_tx: bool) -> H256 {
         let mut block = IrysBlockHeader::new_mock_header();
         block.block_hash.0[0] = 0x6E;
-        // A V6 row is the legacy Compact layout. The current writer sets the
-        // storage tag, and a V6 stamp must not carry that tag.
-        irys_db
-            .update(|tx| {
-                use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
-                use irys_database::reth_db::transaction::DbTxMut as _;
-                let mut bytes = Vec::new();
-                Compact::to_compact(&block, &mut bytes);
-                tx.put::<RawTable<IrysBlockHeaders>>(
-                    RawKey::new(block.block_hash),
-                    RawValue::from_vec(bytes),
-                )?;
-                Ok::<(), eyre::Report>(())
-            })
-            .expect("insert outer")
-            .expect("insert inner");
-        irys_db
-            .update(|tx| {
+        // A V6 row is the legacy Compact layout; a V6 stamp must not carry the V8 storage tag.
+        open_db(data_dir, false)
+            .update_eyre(|tx| {
+                put_legacy_header(tx, &block)?;
                 set_database_schema_version(tx, DatabaseVersion::V6)?;
                 if with_data_tx {
                     insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
                 }
-                Ok::<(), eyre::Report>(())
+                Ok(())
             })
-            .expect("stamp outer")
-            .expect("stamp inner");
-        drop(irys_db);
-        write_genesis_and_reth(data_dir);
+            .unwrap();
+        init_reth_and_genesis(data_dir, false);
         block.block_hash
     }
 
-    fn write_genesis_and_reth(data_dir: &Path) {
-        std::fs::write(data_dir.join(".irys_genesis.json"), b"{}").expect("write genesis");
-        let reth_db = data_dir.join("reth/db");
-        std::fs::create_dir_all(&reth_db).expect("mk reth db");
-        let env = DatabaseEnv::open(
-            &reth_db,
-            DatabaseEnvKind::RW,
-            DatabaseArguments::new(default_client_version())
-                .with_log_level(None)
-                .with_exclusive(Some(false)),
-        )
-        .expect("open reth rw");
-        env.update(|_tx| Ok::<(), eyre::Report>(()))
-            .expect("rw outer")
-            .expect("rw inner");
-        drop(env);
+    fn build_snapshot(
+        src_dir: &Path,
+        chain_id: u64,
+        include_caches: bool,
+    ) -> (tempfile::TempDir, PathBuf) {
+        let out = TempDirBuilder::new().build();
+        let archive_path = out.path().join("snap.tar.zst");
+        run_export(ExportOpts {
+            data_dir: src_dir.to_path_buf(),
+            output: archive_path.clone(),
+            include_caches,
+            chain_id,
+            copy_flags: irys_database::snapshot::CopyFlags {
+                compact: true,
+                throttle_mvcc: true,
+            },
+        })
+        .unwrap();
+        (out, archive_path)
     }
 
-    fn file_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
-        let mut files = BTreeMap::new();
-        let mut stack = vec![root.to_path_buf()];
+    fn import_opts(input: PathBuf, data_dir: PathBuf, force: bool, chain_id: u64) -> ImportOpts {
+        ImportOpts {
+            input,
+            data_dir,
+            force,
+            expected_chain_id: chain_id,
+            expected_irys_schema_version: DatabaseVersion::CURRENT.into(),
+        }
+    }
+
+    /// Unpack `original` into a staging dir, apply `edit_staging`, optionally
+    /// rebuild `manifest.files`, apply `edit_manifest`, and repack as `.tar.zst`.
+    fn repack_archive(
+        original: &Path,
+        rebuild_files: bool,
+        edit_staging: impl FnOnce(&Path),
+        edit_manifest: impl FnOnce(&mut super::manifest::SnapshotManifest),
+    ) -> (tempfile::TempDir, PathBuf) {
+        let staging = TempDirBuilder::new().build();
+        let dec = zstd::Decoder::new(std::io::BufReader::new(
+            std::fs::File::open(original).unwrap(),
+        ))
+        .unwrap();
+        tar::Archive::new(dec).unpack(staging.path()).unwrap();
+        edit_staging(staging.path());
+        let manifest_path = staging.path().join("manifest.json");
+        let mut manifest: super::manifest::SnapshotManifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        if rebuild_files {
+            manifest.files = super::archive::build_file_list(staging.path()).unwrap();
+        }
+        edit_manifest(&mut manifest);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let out_dir = TempDirBuilder::new().build();
+        let out_path = out_dir.path().join("edited.tar.zst");
+        let enc = zstd::Encoder::new(
+            std::io::BufWriter::new(std::fs::File::create(&out_path).unwrap()),
+            3,
+        )
+        .unwrap();
+        let mut builder = tar::Builder::new(enc);
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", staging.path()).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        (out_dir, out_path)
+    }
+
+    fn file_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let (mut files, mut stack) = (BTreeMap::new(), vec![root.to_path_buf()]);
         while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).expect("read dir") {
-                let entry = entry.expect("dir entry");
-                let path = entry.path();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
                 if path.is_dir() {
                     stack.push(path);
                 } else {
-                    let rel = path.strip_prefix(root).expect("under root").to_path_buf();
-                    files.insert(rel, std::fs::read(&path).expect("read file"));
+                    files.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        std::fs::read(&path).unwrap(),
+                    );
                 }
             }
         }
@@ -207,687 +251,294 @@ mod round_trip_tests {
     fn populated_target() -> (tempfile::TempDir, PathBuf) {
         let keep = TempDirBuilder::new().build();
         let target = keep.path().join("node");
-        std::fs::create_dir_all(target.join("storage_modules")).expect("mk storage");
-        std::fs::create_dir_all(target.join(IRYS_CONSENSUS_SUBDIR)).expect("mk consensus");
-        std::fs::write(target.join("storage_modules/keep_me"), b"untouched").expect("witness");
-        std::fs::write(target.join("notes.txt"), b"keep").expect("notes");
-        std::fs::write(
-            target.join(IRYS_CONSENSUS_SUBDIR).join("mdbx.dat"),
-            b"original-consensus",
-        )
-        .expect("original consensus");
+        std::fs::create_dir_all(target.join("storage_modules")).unwrap();
+        std::fs::create_dir_all(target.join(IRYS_CONSENSUS_SUBDIR)).unwrap();
+        for (rel, data) in [
+            ("storage_modules/keep_me", b"untouched".as_slice()),
+            ("notes.txt", b"keep"),
+            (SUBMODULES_FILE, b"operator map"),
+            ("irys_consensus_data/mdbx.dat", b"original-consensus"),
+        ] {
+            std::fs::write(target.join(rel), data).unwrap();
+        }
         (keep, target)
     }
 
     fn count_table<T: irys_database::reth_db::table::Table>(env: &DatabaseEnv) -> usize {
-        let tx = env.tx().expect("ro tx");
-        let mut cursor = tx.cursor_read::<T>().expect("cursor");
+        let tx = env.tx().unwrap();
+        let mut cursor = tx.cursor_read::<T>().unwrap();
         let mut n = 0;
-        while cursor.next().expect("walk").is_some() {
+        while cursor.next().unwrap().is_some() {
             n += 1;
         }
         n
     }
 
-    #[rstest::rstest]
+    fn assert_forced_import_refused(archive: PathBuf, chain_id: u64) -> eyre::Report {
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(import_opts(archive, target_dir.clone(), true, chain_id)).unwrap_err();
+        assert_eq!(file_bytes(&target_dir), before, "target was modified");
+        err
+    }
+
+    #[rstest]
     #[case::without_cache(false)]
     #[case::with_cache(true)]
     fn export_then_import_round_trip(#[case] include_caches: bool) {
-        let src_keep = TempDirBuilder::new().build();
-        let src_dir: PathBuf = src_keep.path().to_path_buf();
-        let block_hash = build_source(&src_dir);
-
-        let out_dir = TempDirBuilder::new().build();
-        let archive_path = out_dir.path().join("snap.tar.zst");
-
-        run_export(ExportOpts {
-            data_dir: src_dir,
-            output: archive_path.clone(),
-            include_caches,
-            chain_id: 7777,
-            copy_flags: irys_database::snapshot::CopyFlags {
-                compact: true,
-                throttle_mvcc: true,
-            },
-        })
-        .expect("export");
+        assert_eq!(
+            SUBMODULES_FILE,
+            irys_types::submodules::SUBMODULES_CONFIG_FILE_NAME
+        );
+        let src = TempDirBuilder::new().build();
+        let block_hash = build_source(src.path());
+        let (_out, archive_path) = build_snapshot(src.path(), 7777, include_caches);
 
         let target_keep = TempDirBuilder::new().build();
         let target_dir = target_keep.path().join("new-node");
+        run_import(import_opts(archive_path, target_dir.clone(), false, 7777)).unwrap();
 
-        run_import(ImportOpts {
-            input: archive_path,
-            data_dir: target_dir.clone(),
-            force: false,
-            expected_chain_id: 7777,
-            expected_irys_schema_version: irys_types::DatabaseVersion::CURRENT.into(),
-        })
-        .expect("import");
+        for rel in [
+            "irys_consensus_data/mdbx.dat",
+            "reth/db/mdbx.dat",
+            "reth/static_files/headers.jf",
+            ".irys_genesis.json",
+        ] {
+            assert!(target_dir.join(rel).is_file(), "missing {rel}");
+        }
+        assert!(!target_dir.join("manifest.json").exists());
+        assert!(!target_dir.join("reth/jwt.hex").exists());
 
-        assert!(
-            target_dir.join("irys_consensus_data/mdbx.dat").is_file(),
-            "consensus mdbx placed"
-        );
-        assert!(
-            target_dir.join("reth/db/mdbx.dat").is_file(),
-            "reth mdbx placed"
-        );
-        assert!(
-            target_dir.join("reth/static_files/headers.jf").is_file(),
-            "static_files placed"
-        );
-        assert!(
-            target_dir.join(".irys_genesis.json").is_file(),
-            "genesis placed"
-        );
-        assert!(
-            !target_dir.join("manifest.json").exists(),
-            "archive manifest does not pollute the data dir"
-        );
-        assert!(
-            !target_dir.join("reth/jwt.hex").exists(),
-            "node-local jwt.hex not carried over"
-        );
-
-        let imported = open_or_create_db(
-            target_dir.join(IRYS_CONSENSUS_SUBDIR),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open imported irys db");
+        let imported = open_db(&target_dir, false);
         assert_eq!(count_table::<PeerListItems>(&imported), 0, "peers stripped");
-        assert_eq!(
-            count_table::<IrysBlockHeaders>(&imported),
-            1,
-            "block header carried over"
+        assert_eq!(count_table::<IrysBlockHeaders>(&imported), 1);
+        assert!(
+            imported
+                .tx()
+                .unwrap()
+                .get::<IrysBlockHeaders>(block_hash)
+                .unwrap()
+                .is_some()
         );
-        let tx = imported.tx().expect("ro tx");
-        let header: Option<_> = tx.get::<IrysBlockHeaders>(block_hash).expect("get header");
-        assert!(header.is_some(), "specific block_hash present");
         let cache_path = target_dir.join(IRYS_CACHE_SUBDIR);
-        assert_eq!(
-            cache_path.exists(),
-            include_caches,
-            "cache follows the include flag"
-        );
+        assert_eq!(cache_path.exists(), include_caches);
         if include_caches {
             let cache = DatabaseEnv::open(
                 &cache_path,
                 DatabaseEnvKind::RO,
-                DatabaseArguments::irys_testing().expect("testing args"),
+                DatabaseArguments::irys_testing().unwrap(),
             )
-            .expect("open imported cache");
+            .unwrap();
             assert!(
                 cache
                     .tx()
-                    .expect("cache read")
+                    .unwrap()
                     .get::<CachedDataRoots>(DataCommitment(block_hash))
-                    .expect("read imported cached root")
-                    .is_some(),
-                "cached root carried over"
+                    .unwrap()
+                    .is_some()
             );
         }
     }
 
-    /// Helper: build a valid snapshot archive from a source dir, returning its path.
-    fn build_snapshot(src_dir: &Path, chain_id: u64) -> (tempfile::TempDir, PathBuf) {
-        let out = TempDirBuilder::new().build();
-        let archive_path = out.path().join("snap.tar.zst");
-        run_export(ExportOpts {
-            data_dir: src_dir.to_path_buf(),
-            output: archive_path.clone(),
-            include_caches: false,
-            chain_id,
-            copy_flags: irys_database::snapshot::CopyFlags {
-                compact: true,
-                throttle_mvcc: true,
-            },
-        })
-        .expect("export");
-        (out, archive_path)
-    }
-
-    /// Unpack `original` into a fresh staging dir, invoke `edit` on it,
-    /// optionally rewrite `manifest.json`, and repack into a fresh `.tar.zst`.
-    fn repack_archive(
-        original: &Path,
-        edit_files: impl FnOnce(&Path),
-        edit_manifest: Option<Box<dyn FnOnce(&Path, &mut super::manifest::SnapshotManifest)>>,
-    ) -> (tempfile::TempDir, PathBuf) {
-        let staging = TempDirBuilder::new().build();
-        let f = std::fs::File::open(original).expect("open");
-        let dec = zstd::Decoder::new(std::io::BufReader::new(f)).expect("dec");
-        tar::Archive::new(dec)
-            .unpack(staging.path())
-            .expect("unpack");
-        edit_files(staging.path());
-        if let Some(edit_manifest) = edit_manifest {
-            let manifest_path = staging.path().join("manifest.json");
-            let mut manifest: super::manifest::SnapshotManifest = serde_json::from_str(
-                &std::fs::read_to_string(&manifest_path).expect("read manifest"),
-            )
-            .expect("parse manifest");
-            edit_manifest(staging.path(), &mut manifest);
-            std::fs::write(
-                &manifest_path,
-                serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
-            )
-            .expect("rewrite manifest");
-        }
-        let out_dir = TempDirBuilder::new().build();
-        let out_path = out_dir.path().join("edited.tar.zst");
-        let out_f = std::fs::File::create(&out_path).expect("create");
-        let enc = zstd::Encoder::new(std::io::BufWriter::new(out_f), 3).expect("enc");
-        let mut builder = tar::Builder::new(enc);
-        builder.follow_symlinks(false);
-        builder.append_dir_all(".", staging.path()).expect("append");
-        builder.into_inner().unwrap().finish().expect("finish");
-        (out_dir, out_path)
-    }
-
-    fn repack_with_rebuilt_manifest(
-        original: &Path,
-        edit: &dyn Fn(&Path),
-    ) -> (tempfile::TempDir, PathBuf) {
-        repack_archive(
-            original,
-            edit,
-            Some(Box::new(|staging, manifest| {
-                manifest.files = super::archive::build_file_list(staging).expect("file list");
-            })),
-        )
-    }
-
-    fn repack_with_smuggled_file(
-        original: &Path,
-        extra_rel: &Path,
-        extra_bytes: &[u8],
-    ) -> (tempfile::TempDir, PathBuf) {
-        repack_archive(
-            original,
-            |staging| {
-                let smuggled = staging.join(extra_rel);
-                std::fs::create_dir_all(smuggled.parent().unwrap()).expect("mkdir for smuggled");
-                std::fs::write(&smuggled, extra_bytes).expect("write smuggled");
-            },
-            None,
-        )
-    }
-
-    fn assert_forced_import_refused(
-        archive: PathBuf,
-        chain_id: u64,
-        context: &str,
-    ) -> eyre::Report {
-        let (_target_keep, target_dir) = populated_target();
-        let before = file_bytes(&target_dir);
-        let err = run_import(ImportOpts {
-            input: archive,
-            data_dir: target_dir.clone(),
-            force: true,
-            expected_chain_id: chain_id,
-            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
-        })
-        .expect_err(context);
-        assert_eq!(file_bytes(&target_dir), before, "{context}");
-        err
-    }
-
-    /// CDX-1: an archive that smuggles in `reth/jwt.hex` (NOT in manifest.files)
-    /// is rejected by the recursive tree validation before any placement runs,
-    /// so the target data dir is never touched.
+    /// Non-force refuses an existing non-empty data dir; `--force` purges stale
+    /// `storage_modules/` and cache so the new consensus DB does not meet stale
+    /// packing params on boot, while preserving node-local `.irys_submodules.toml`.
     #[test]
-    fn import_rejects_smuggled_files() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_orig_keep, original) = build_snapshot(src_keep.path(), 4242);
-
-        let (_keep, smuggled_archive) = repack_with_smuggled_file(
-            &original,
-            Path::new("reth/jwt.hex"),
-            b"ATTACKER_CONTROLLED_SECRET",
-        );
-
-        let target_keep = TempDirBuilder::new().build();
-        let target_dir = target_keep.path().join("victim");
-
-        let err = run_import(ImportOpts {
-            input: smuggled_archive,
-            data_dir: target_dir.clone(),
-            force: false,
-            expected_chain_id: 4242,
-            expected_irys_schema_version: irys_types::DatabaseVersion::CURRENT.into(),
-        })
-        .expect_err("smuggled archive must be rejected");
-        assert!(
-            err.to_string().contains("reth/jwt.hex") && err.to_string().contains("undeclared"),
-            "expected undeclared-file rejection, got: {err}"
-        );
-        assert!(
-            !target_dir.join("reth/db/mdbx.dat").exists(),
-            "rejection must happen before any file placement"
-        );
-    }
-
-    /// Importing with `--force` over a data dir that still has the previous
-    /// tenant's `storage_modules/` must remove it, so the new consensus DB
-    /// does not meet stale packing params on boot. The drive map
-    /// `.irys_submodules.toml` is node-local configuration and stays.
-    #[test]
-    fn submodules_file_is_the_node_drive_map_file() {
-        assert_eq!(
-            SUBMODULES_FILE,
-            irys_config::submodules::SUBMODULES_CONFIG_FILE_NAME
-        );
-    }
-
-    #[test]
-    fn import_with_force_purges_stale_storage_modules() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_keep, archive) = build_snapshot(src_keep.path(), 4243);
+    fn force_purges_stale_state_keeps_drive_map_and_non_force_rejects_non_empty() {
+        let src = TempDirBuilder::new().build();
+        build_source(src.path());
+        let (_keep, archive) = build_snapshot(src.path(), 4243, false);
 
         let target_keep = TempDirBuilder::new().build();
         let target_dir = target_keep.path().join("populated");
-        std::fs::create_dir_all(target_dir.join("storage_modules/sm0")).expect("mk stale sm");
-        std::fs::write(
-            target_dir.join("storage_modules/sm0/packing_params.toml"),
-            b"# previous tenant",
-        )
-        .expect("write stale params");
-        std::fs::write(
-            target_dir.join(SUBMODULES_FILE),
-            b"submodule_paths = [\"/mnt/drive-a\"]",
-        )
-        .expect("write drive map");
-        std::fs::create_dir_all(target_dir.join(IRYS_CACHE_SUBDIR)).expect("mk stale cache");
-        std::fs::write(
-            target_dir.join(IRYS_CACHE_SUBDIR).join("mdbx.dat"),
-            b"stale",
-        )
-        .expect("write stale cache");
-
-        run_import(ImportOpts {
-            input: archive,
-            data_dir: target_dir.clone(),
-            force: true,
-            expected_chain_id: 4243,
-            expected_irys_schema_version: irys_types::DatabaseVersion::CURRENT.into(),
-        })
-        .expect("force import succeeds");
-
-        assert!(
-            !target_dir.join(IRYS_CACHE_SUBDIR).exists(),
-            "stale cache must be purged under --force"
-        );
-
-        assert!(
-            !target_dir.join("storage_modules").exists(),
-            "stale storage_modules/ must be purged under --force"
-        );
-        assert_eq!(
-            std::fs::read(target_dir.join(SUBMODULES_FILE)).expect("drive map kept"),
-            b"submodule_paths = [\"/mnt/drive-a\"]",
-            "a forced import must keep the node's drive map"
-        );
-        assert!(
-            target_dir.join("irys_consensus_data/mdbx.dat").is_file(),
-            "new consensus DB placed"
-        );
-    }
-
-    /// An archive that declares the drive map, in any letter case, with valid
-    /// checksums, is refused before the target changes.
-    #[test]
-    fn import_refuses_a_declared_drive_map() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_keep, archive) = build_snapshot(src_keep.path(), 4245);
-        for name in [SUBMODULES_FILE, ".IRYS_SUBMODULES.TOML"] {
-            let (_crafted_keep, crafted) = repack_with_rebuilt_manifest(&archive, &|staging| {
-                std::fs::write(staging.join(name), b"submodule_paths = [\"/attacker\"]")
-                    .expect("write declared map");
-            });
-
-            let target_keep = TempDirBuilder::new().build();
-            let target_dir = target_keep.path().join("node");
-            std::fs::create_dir_all(&target_dir).expect("mk target");
-            std::fs::write(target_dir.join(SUBMODULES_FILE), b"operator map").expect("write map");
-
-            let err = run_import(ImportOpts {
-                input: crafted,
-                data_dir: target_dir.clone(),
-                force: true,
-                expected_chain_id: 4245,
-                expected_irys_schema_version: irys_types::DatabaseVersion::CURRENT.into(),
-            })
-            .expect_err("a declared drive map must be refused");
-            assert!(err.to_string().contains("not shared chain state"), "{err}");
-            assert_eq!(
-                std::fs::read(target_dir.join(SUBMODULES_FILE)).unwrap(),
-                b"operator map"
-            );
-            assert!(!target_dir.join(IRYS_CONSENSUS_SUBDIR).exists());
+        std::fs::create_dir_all(target_dir.join("storage_modules/sm0")).unwrap();
+        std::fs::create_dir_all(target_dir.join(IRYS_CACHE_SUBDIR)).unwrap();
+        for (rel, data) in [
+            (
+                "storage_modules/sm0/packing_params.toml",
+                b"# previous tenant".as_slice(),
+            ),
+            (SUBMODULES_FILE, b"submodule_paths = [\"/mnt/drive-a\"]"),
+            ("irys_cache_data/mdbx.dat", b"stale"),
+        ] {
+            std::fs::write(target_dir.join(rel), data).unwrap();
         }
-    }
 
-    /// CDX-4: a corrupt archive (sanity check fails) must NOT modify the
-    /// pre-existing target — sanity runs against staging before placement.
-    #[test]
-    fn import_aborts_before_modifying_target_on_bad_archive() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_keep, archive) = build_snapshot(src_keep.path(), 4244);
-
-        // Corrupt by stamping over the consensus mdbx with garbage post-pack,
-        // and rebuild manifest checksums so sanity check is the layer under test.
-        let (_bad_keep, bad_path) = repack_with_rebuilt_manifest(&archive, &|staging| {
-            std::fs::write(
-                staging.join("irys_consensus_data/mdbx.dat"),
-                b"not-a-real-mdbx",
-            )
-            .expect("corrupt mdbx");
-        });
-
-        let err = assert_forced_import_refused(bad_path, 4244, "corrupt archive");
-        assert!(
-            err.to_string().contains("sanity opening")
-                || err.to_string().contains("no block headers"),
-            "expected sanity-check failure, got: {err}"
-        );
-    }
-
-    #[test]
-    fn import_rejects_existing_non_empty_data_dir_without_force() {
-        let src_keep = TempDirBuilder::new().build();
-        let src_dir = src_keep.path().to_path_buf();
-        build_source(&src_dir);
-
-        let out_dir = TempDirBuilder::new().build();
-        let archive_path = out_dir.path().join("snap.tar.zst");
-        run_export(ExportOpts {
-            data_dir: src_dir,
-            output: archive_path.clone(),
-            include_caches: false,
-            chain_id: 11,
-            copy_flags: irys_database::snapshot::CopyFlags {
-                compact: true,
-                throttle_mvcc: true,
-            },
-        })
-        .expect("export");
-
-        let target_keep = TempDirBuilder::new().build();
-        let target_dir = target_keep.path().join("populated");
-        std::fs::create_dir(&target_dir).expect("mk target");
-        std::fs::write(target_dir.join("preexisting"), b"x").expect("squat");
-
-        let err = run_import(ImportOpts {
-            input: archive_path,
-            data_dir: target_dir,
-            force: false,
-            expected_chain_id: 11,
-            expected_irys_schema_version: irys_types::DatabaseVersion::CURRENT.into(),
-        })
+        let err = run_import(import_opts(
+            archive.clone(),
+            target_dir.clone(),
+            false,
+            4243,
+        ))
         .unwrap_err();
-        assert!(err.to_string().contains("not empty"), "got: {err}");
-    }
+        assert!(err.to_string().contains("not empty"), "{err}");
 
-    #[test]
-    fn forced_import_of_v6_with_a_data_transaction_leaves_the_target_unchanged() {
-        let src_keep = TempDirBuilder::new().build();
-        build_v6_source(src_keep.path(), true);
-        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4242);
-        let err = assert_forced_import_refused(
-            archive_path,
-            4242,
-            "a snapshot with a data transaction must be refused",
-        );
+        run_import(import_opts(archive, target_dir.clone(), true, 4243)).unwrap();
+        assert!(!target_dir.join(IRYS_CACHE_SUBDIR).exists());
+        assert!(!target_dir.join("storage_modules").exists());
         assert_eq!(
-            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
-            Some(
-                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-            ),
-            "{err}"
+            std::fs::read(target_dir.join(SUBMODULES_FILE)).unwrap(),
+            b"submodule_paths = [\"/mnt/drive-a\"]"
         );
+        assert!(target_dir.join("irys_consensus_data/mdbx.dat").is_file());
     }
 
-    /// A declared path under a genesis file, or a declared node-local Reth file,
-    /// is refused before the target changes.
+    /// Archives that smuggle undeclared files, declare forbidden/node-local
+    /// paths (in any letter case), place a bare `block_index` file, or corrupt
+    /// the consensus DB must be refused before any target file changes.
     #[test]
-    fn forced_import_refuses_a_genesis_descendant_and_a_declared_jwt() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4246);
+    fn import_refuses_smuggled_forbidden_and_corrupt_archives_without_touching_target() {
+        let src = TempDirBuilder::new().build();
+        build_source(src.path());
+        let (_orig_keep, original) = build_snapshot(src.path(), 4246, false);
 
-        let cases: &[(&str, Box<dyn Fn(&Path)>)] = &[
+        // 1. CDX-1: smuggled undeclared file (`reth/jwt.hex` not in manifest.files).
+        let (_k, smuggled) = repack_archive(
+            &original,
+            false,
+            |s| std::fs::write(s.join("reth/jwt.hex"), b"ATTACKER_CONTROLLED_SECRET").unwrap(),
+            |_| {},
+        );
+        let victim_keep = TempDirBuilder::new().build();
+        let victim = victim_keep.path().join("victim");
+        let err = run_import(import_opts(smuggled, victim.clone(), false, 4246)).unwrap_err();
+        assert!(err.to_string().contains("reth/jwt.hex") && err.to_string().contains("undeclared"));
+        assert!(!victim.join("reth/db/mdbx.dat").exists());
+
+        // 2. Declared forbidden paths & CDX-4 corrupt DB (rebuilt manifest checksums).
+        let write_cases: &[(&str, &[u8], &[&str])] = &[
             (
-                ".irys_genesis.json/part",
-                Box::new(|staging: &Path| {
-                    let genesis = staging.join(".irys_genesis.json");
-                    std::fs::remove_file(&genesis).expect("remove genesis file");
-                    std::fs::create_dir(&genesis).expect("genesis dir");
-                    std::fs::write(genesis.join("part"), b"part").expect("write part");
-                }),
+                SUBMODULES_FILE,
+                b"submodule_paths = [\"/a\"]",
+                &["not shared chain state"],
             ),
             (
-                "reth/jwt.hex",
-                Box::new(|staging: &Path| {
-                    std::fs::write(staging.join("reth/jwt.hex"), b"secret").expect("write jwt");
-                }),
+                ".IRYS_SUBMODULES.TOML",
+                b"submodule_paths = [\"/a\"]",
+                &["not shared chain state"],
             ),
             (
-                "reth/db/other",
-                Box::new(|staging: &Path| {
-                    std::fs::write(staging.join("reth/db/other"), b"sidecar")
-                        .expect("write sidecar");
-                }),
+                "irys_consensus_data/mdbx.dat",
+                b"not-a-real-mdbx",
+                &["sanity opening", "no block headers"],
             ),
+            ("reth/jwt.hex", b"secret", &["not an exported Reth path"]),
+            ("reth/db/other", b"sidecar", &["not an exported Reth path"]),
+            ("reth/JWT.HEX", b"secret", &["not an exported Reth path"]),
+            (
+                "reth/db/MDBX.DAT",
+                b"secret",
+                &["not an exported Reth path"],
+            ),
+            ("block_index", b"not-a-directory", &["block_index"]),
         ];
-        for (label, edit) in cases {
-            let (_crafted_keep, crafted) =
-                repack_with_rebuilt_manifest(&archive_path, edit.as_ref());
-            let err = assert_forced_import_refused(crafted, 4246, label);
-            if label.starts_with("reth/") {
-                assert!(
-                    err.to_string().contains("not an exported Reth path"),
-                    "{label}: {err}"
-                );
-            } else {
-                assert!(err.to_string().contains("plain file"), "{label}: {err}");
+        for (rel, payload, expected_any) in write_cases {
+            let (_k, crafted) = repack_archive(
+                &original,
+                true,
+                |s| std::fs::write(s.join(rel), payload).unwrap(),
+                |_| {},
+            );
+            let msg = assert_forced_import_refused(crafted, 4246).to_string();
+            assert!(expected_any.iter().any(|n| msg.contains(n)), "{rel}: {msg}");
+            if *rel == "block_index" {
+                assert!(msg.contains("directory"), "{rel}: {msg}");
             }
         }
-    }
 
-    /// A bare `block_index` file is not the block-index directory. Forced import
-    /// must refuse it before the target changes.
-    #[test]
-    fn forced_import_refuses_a_bare_block_index_file() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4251);
-        let (_crafted_keep, crafted) =
-            repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
-                std::fs::write(staging.join("block_index"), b"not-a-directory").expect("bare file");
-            });
-
-        let err =
-            assert_forced_import_refused(crafted, 4251, "a bare block_index file must be refused");
-        assert!(
-            err.to_string().contains("block_index") && err.to_string().contains("directory"),
-            "{err}"
-        );
-    }
-
-    /// Export writes `reth/db/mdbx.dat` and files under `reth/static_files/`.
-    /// Forced import must refuse `reth/JWT.HEX` and `reth/db/MDBX.DAT`.
-    #[test]
-    fn forced_import_refuses_a_mixed_case_reth_jwt() {
-        let src_keep = TempDirBuilder::new().build();
-        build_source(src_keep.path());
-        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4252);
-        for rel in ["reth/JWT.HEX", "reth/db/MDBX.DAT"] {
-            let (_crafted_keep, crafted) =
-                repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
-                    std::fs::write(staging.join(rel), b"secret").expect("write path");
-                });
-
-            let err = assert_forced_import_refused(crafted, 4252, rel);
-            assert!(
-                err.to_string().contains("not an exported Reth path"),
-                "{rel}: {err}"
-            );
-        }
-    }
-
-    /// A V3 manifest that says it includes a cache, and that carries a cache
-    /// directory, is refused by cache validation. The target stays unchanged.
-    #[test]
-    fn forced_import_of_v3_with_a_cache_leaves_the_target_unchanged() {
-        let src_keep = TempDirBuilder::new().build();
-        let src_dir = src_keep.path();
-        let db = open_or_create_db(
-            src_dir.join(IRYS_CONSENSUS_SUBDIR),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open consensus");
-        db.update(|tx| set_database_schema_version(tx, DatabaseVersion::V3))
-            .expect("stamp outer")
-            .expect("stamp inner");
-        drop(db);
-        write_genesis_and_reth(src_dir);
-
-        let out = TempDirBuilder::new().build();
-        let archive_path = out.path().join("snap.tar.zst");
-        run_export(ExportOpts {
-            data_dir: src_dir.to_path_buf(),
-            output: archive_path.clone(),
-            include_caches: true,
-            chain_id: 4253,
-            copy_flags: irys_database::snapshot::CopyFlags {
-                compact: true,
-                throttle_mvcc: true,
+        // 3. Declared descendant under a genesis plain file (`.irys_genesis.json/part`).
+        let (_k, crafted) = repack_archive(
+            &original,
+            true,
+            |s| {
+                let g = s.join(".irys_genesis.json");
+                std::fs::remove_file(&g).unwrap();
+                std::fs::create_dir(&g).unwrap();
+                std::fs::write(g.join("part"), b"part").unwrap();
             },
-        })
-        .expect("export");
-
-        let (_crafted_keep, crafted) =
-            repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
-                let cache = staging.join(IRYS_CACHE_SUBDIR);
-                std::fs::create_dir(&cache).expect("cache dir");
-                std::fs::write(cache.join("mdbx.dat"), b"cache").expect("cache file");
-            });
-
-        let err = assert_forced_import_refused(
-            crafted,
-            4253,
-            "a V3 archive with a cache directory must be refused",
-        );
-        assert!(err.to_string().contains("cache directory"), "{err}");
-    }
-
-    /// The manifest schema is not the store's schema. A blocks-only V6 database
-    /// whose manifest says the current version must be refused before placement.
-    #[test]
-    fn forced_import_refuses_a_manifest_schema_that_differs_from_the_database() {
-        let src_keep = TempDirBuilder::new().build();
-        let src_dir = src_keep.path().to_path_buf();
-        build_v6_source(&src_dir, false);
-        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
-        let (_crafted_keep, crafted) = repack_archive(
-            &archive_path,
             |_| {},
-            Some(Box::new(|_, manifest| {
-                manifest.irys_schema_version = u32::from(DatabaseVersion::CURRENT);
-            })),
-        );
-
-        let err = assert_forced_import_refused(
-            crafted,
-            4242,
-            "a manifest schema that differs from the database must be refused",
         );
         assert!(
-            err.to_string().contains("does not match"),
-            "expected a schema mismatch, got: {err}"
+            assert_forced_import_refused(crafted, 4246)
+                .to_string()
+                .contains("plain file")
         );
     }
 
     #[test]
-    fn forced_import_of_blocks_only_v6_succeeds() {
-        let src_keep = TempDirBuilder::new().build();
-        let src_dir = src_keep.path().to_path_buf();
-        let block_hash = build_v6_source(&src_dir, false);
-        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+    fn forced_import_schema_v6_v7_and_v3_edge_cases() {
+        // 1. V6 with a data transaction is refused without touching the target.
+        let src_v6_tx = TempDirBuilder::new().build();
+        build_v6_source(src_v6_tx.path(), true);
+        let (_k, v6_tx_archive) = build_snapshot(src_v6_tx.path(), 4242, false);
+        assert_eq!(
+            assert_forced_import_refused(v6_tx_archive, 4242)
+                .downcast_ref::<DatabaseMigrationError>(),
+            Some(&DatabaseMigrationError::DataTransactionsBeforeCurrentHeader),
+        );
+
+        // 2. Blocks-only V6: manifest schema mismatch is refused; valid V6 succeeds.
+        let src_v6 = TempDirBuilder::new().build();
+        let block_hash = build_v6_source(src_v6.path(), false);
+        let (_k, v6_archive) = build_snapshot(src_v6.path(), 4242, false);
+        let (_k2, bad_manifest) = repack_archive(
+            &v6_archive,
+            false,
+            |_| {},
+            |m| m.irys_schema_version = u32::from(DatabaseVersion::CURRENT),
+        );
+        assert!(
+            assert_forced_import_refused(bad_manifest, 4242)
+                .to_string()
+                .contains("does not match")
+        );
 
         let (_target_keep, target_dir) = populated_target();
-        run_import(ImportOpts {
-            input: archive_path,
-            data_dir: target_dir.clone(),
-            force: true,
-            expected_chain_id: 4242,
-            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
-        })
-        .expect("a blocks-only V6 snapshot can still be imported");
-
-        let imported = open_or_create_db(
-            target_dir.join(IRYS_CONSENSUS_SUBDIR),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open imported db");
+        run_import(import_opts(v6_archive, target_dir.clone(), true, 4242)).unwrap();
+        let imported = open_db(&target_dir, false);
         assert_eq!(count_table::<IrysBlockHeaders>(&imported), 1);
-        let tx = imported.tx().expect("ro tx");
-        assert!(
-            tx.get::<IrysBlockHeaders>(block_hash)
-                .expect("read block")
-                .is_some()
-        );
-        let mut schema_tx = imported.tx().expect("schema tx");
+        let mut tx = imported.tx().unwrap();
+        assert!(tx.get::<IrysBlockHeaders>(block_hash).unwrap().is_some());
         assert_eq!(
-            irys_database::database_schema_version(&mut schema_tx).expect("schema"),
+            irys_database::database_schema_version(&mut tx).unwrap(),
             Some(u32::from(DatabaseVersion::V6))
         );
-    }
 
-    /// A V7 cache with a tagged root must not replace the target.
-    #[test]
-    fn v7_bad_cache_root_import_leaves_the_target_and_stamps() {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
-        use irys_database::reth_db::transaction::DbTxMut as _;
-        use irys_types::H256;
+        // 3. V3 archive carrying a cache directory is refused by cache validation.
+        let src_v3 = TempDirBuilder::new().build();
+        open_db(src_v3.path(), false)
+            .update(|tx| set_database_schema_version(tx, DatabaseVersion::V3))
+            .unwrap()
+            .unwrap();
+        init_reth_and_genesis(src_v3.path(), false);
+        let (_k3, v3_archive) = build_snapshot(src_v3.path(), 4253, true);
+        let (_k4, v3_with_cache) = repack_archive(
+            &v3_archive,
+            true,
+            |s| {
+                let cache = s.join(IRYS_CACHE_SUBDIR);
+                std::fs::create_dir(&cache).unwrap();
+                std::fs::write(cache.join("mdbx.dat"), b"cache").unwrap();
+            },
+            |_| {},
+        );
+        assert!(
+            assert_forced_import_refused(v3_with_cache, 4253)
+                .to_string()
+                .contains("cache directory")
+        );
 
-        let src_keep = TempDirBuilder::new().build();
-        let src_dir = src_keep.path().to_path_buf();
-        let consensus = open_or_create_db(
-            src_dir.join(IRYS_CONSENSUS_SUBDIR),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("consensus");
+        // 4. V7 cache with a tagged root must not replace the target or alter source stamps.
+        let src_v7 = TempDirBuilder::new().build();
         let header = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1::default());
-        consensus
+        open_db(src_v7.path(), false)
             .update_eyre(|tx| {
-                let mut bytes = Vec::new();
-                Compact::to_compact(&header, &mut bytes);
-                tx.put::<RawTable<IrysBlockHeaders>>(
-                    RawKey::new(header.block_hash),
-                    RawValue::from_vec(bytes),
-                )?;
+                put_legacy_header(tx, &header)?;
                 set_database_schema_version(tx, DatabaseVersion::V7)?;
                 Ok(())
             })
-            .expect("seed consensus");
-        drop(consensus);
-        let cache = open_or_create_db(
-            src_dir.join(IRYS_CACHE_SUBDIR),
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("cache");
-        cache
+            .unwrap();
+        open_db(src_v7.path(), true)
             .update_eyre(|tx| {
                 irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
                 tx.put::<RawTable<CachedDataRoots>>(
@@ -896,48 +547,27 @@ mod round_trip_tests {
                 )?;
                 Ok(())
             })
-            .expect("seed cache");
-        drop(cache);
-        write_genesis_and_reth(&src_dir);
+            .unwrap();
+        init_reth_and_genesis(src_v7.path(), false);
 
-        let out = TempDirBuilder::new().build();
-        let archive_path = out.path().join("snap.tar.zst");
-        run_export(ExportOpts {
-            data_dir: src_dir.clone(),
-            output: archive_path.clone(),
-            include_caches: true,
-            chain_id: 4242,
-            copy_flags: irys_database::snapshot::CopyFlags {
-                compact: true,
-                throttle_mvcc: true,
-            },
-        })
-        .expect("export");
-
-        let err =
-            assert_forced_import_refused(archive_path, 4242, "a bad V7 cache root must be refused");
-        assert!(err.to_string().contains("CachedDataRoots"), "{err}");
-
-        let consensus = open_or_create_db(
-            src_dir.join(IRYS_CONSENSUS_SUBDIR),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("reopen consensus"),
-        )
-        .expect("reopen consensus");
-        let cache = open_or_create_db(
-            src_dir.join(IRYS_CACHE_SUBDIR),
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing().expect("reopen cache"),
-        )
-        .expect("reopen cache");
-        let mut consensus_tx = consensus.tx().expect("consensus tx");
-        let mut cache_tx = cache.tx().expect("cache tx");
+        let (_k5, v7_archive) = build_snapshot(src_v7.path(), 4242, true);
+        assert!(
+            assert_forced_import_refused(v7_archive, 4242)
+                .to_string()
+                .contains("CachedDataRoots")
+        );
         assert_eq!(
-            irys_database::database_schema_version(&mut consensus_tx).expect("stamp"),
+            irys_database::database_schema_version(
+                &mut open_db(src_v7.path(), false).tx().unwrap()
+            )
+            .unwrap(),
             Some(u32::from(DatabaseVersion::V7)),
         );
         assert_eq!(
-            irys_database::cache_database_schema_version(&mut cache_tx).expect("cache stamp"),
+            irys_database::cache_database_schema_version(
+                &mut open_db(src_v7.path(), true).tx().unwrap()
+            )
+            .unwrap(),
             Some(u32::from(DatabaseVersion::V7)),
         );
     }

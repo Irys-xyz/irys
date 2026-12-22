@@ -1,26 +1,17 @@
-use crate::db_cache::{GlobalChunkOffset, PartitionHashes};
+use crate::db_cache::{
+    CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressChunkRoot,
+    CachedIngressChunkRootKey,
+};
 use crate::metadata::MetadataKey;
-use crate::submodule::tables::{
-    DataRootInfo, DataRootInfoFlags, DataRootInfos, PendingBodyMigration, TxLeafBinding,
-    TxLeafBindingFlags,
-};
-use crate::{
-    db_cache::{
-        CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressChunkRoot,
-        CachedIngressChunkRootKey,
-    },
-    submodule::tables::{ChunkPathHashes, TxPathInterval},
-};
 use alloy_primitives::B512;
 use irys_types::ingress::{CachedIngressProof, IngressProofV2};
 use irys_types::{
     Base64, BlockHeight, DataLedger, IrysAddress, IrysPeerId, LedgerIndexItem, PeerListItemInner,
-    RelativeChunkOffset, chunk::RelativeChunkOffsetFlags,
 };
 use irys_types::{
-    ChunkKey, DataCommitment, DataRoot, H256, PartitionChunkOffset, TxChunkOffset, decode_address,
+    ChunkKey, CommitmentTransactionMetadata, DataCommitment, DataTransactionMetadata, H256,
+    TxChunkOffset, decode_address,
 };
-use irys_types::{CommitmentTransactionMetadata, DataTransactionMetadata};
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
 use reth_db::{TableType, TableViewer};
@@ -166,13 +157,6 @@ impl_compression_for_compact!(
     CachedChunkIndexEntry,
     CachedChunk,
     CachedIngressChunkRoot,
-    ChunkPathHashes,
-    TxPathInterval,
-    PartitionHashes,
-    DataRootInfos,
-    TxLeafBinding,
-    PendingBodyMigration,
-    GlobalChunkOffset,
     CompactBase64,
     CompactCachedIngressProof,
     CompactLedgerIndexItem,
@@ -212,58 +196,7 @@ impl CompactRowCheck for CompactCachedIngressProof {
     }
 }
 
-impl_compact_row_check_for_flag_header!(ChunkPathHashes, PendingBodyMigration);
-
-/// Longest varint `usize` the walk accepts. `decode_varuint` reads up to 33 bytes, but its
-/// shift overflows (and panics in debug builds) from the 11th byte on, and no valid length
-/// needs more than `usize::BITS` bits.
-const MAX_COMPACT_VARUINT_LEN: usize = (usize::BITS as usize).div_ceil(7);
-
-/// Non-panicking twin of the Reth `Vec` codec's `decode_varuint`. Returns the value and the
-/// bytes after it.
-fn read_compact_varuint(buf: &[u8]) -> Result<(usize, &[u8]), String> {
-    let mut value = 0_usize;
-    for (index, &byte) in buf.iter().take(MAX_COMPACT_VARUINT_LEN).enumerate() {
-        value |= usize::from(byte & 0x7F) << (index * 7);
-        if byte < 0x80 {
-            return Ok((value, &buf[index + 1..]));
-        }
-    }
-    Err("truncated or over-long varint".to_string())
-}
-
-/// Walks a compact-encoded `Vec<T>` (`count`, then per element `len` and `len` bytes) and
-/// runs `check_element` on each element slice, exactly as `Vec::from_compact` slices them.
-/// Fails on every input that makes `Vec::from_compact` panic or over-allocate: a truncated
-/// varint, an element longer than the rest of the row, or a count above the remaining
-/// bytes (each element needs at least its length prefix). Trailing bytes are tolerated.
-fn check_compact_vec_row(
-    buf: &[u8],
-    check_element: impl Fn(&[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    let (count, mut rest) =
-        read_compact_varuint(buf).map_err(|reason| format!("count: {reason}"))?;
-    if count > rest.len() {
-        return Err(format!(
-            "element count {count} exceeds the {} remaining bytes",
-            rest.len()
-        ));
-    }
-    for index in 0..count {
-        let (len, after_len) = read_compact_varuint(rest)
-            .map_err(|reason| format!("element {index} length: {reason}"))?;
-        if len > after_len.len() {
-            return Err(format!(
-                "element {index} length {len} exceeds the {} remaining bytes",
-                after_len.len()
-            ));
-        }
-        let (element, after_element) = after_len.split_at(len);
-        check_element(element).map_err(|reason| format!("element {index}: {reason}"))?;
-        rest = after_element;
-    }
-    Ok(())
-}
+impl_compact_row_check_for_flag_header!(CachedDataRoot);
 
 // `Base64` is a raw byte string, so every buffer (including an empty one) is a valid row.
 impl CompactRowCheck for CompactBase64 {}
@@ -277,103 +210,9 @@ impl_compact_row_check_for_min_len!(
     CompactLedgerIndexItem => LedgerIndexItem::bitflag_encoded_bytes() + size_of::<H256>() + DATA_LEDGER_MIN_ENCODED_LEN,
     CompactCommitmentTxMetadata => CommitmentTransactionMetadata::bitflag_encoded_bytes(),
     CompactDataTxMetadata => DataTransactionMetadata::bitflag_encoded_bytes(),
-    // `end` (its own flag header) and `tx_path_hash`
-    TxPathInterval => PartitionChunkOffset::bitflag_encoded_bytes() + size_of::<H256>(),
     // flag header, `data_commitment` and `tx_offset` (fixed 4 bytes, read unconditionally)
     CachedChunk => CachedChunk::bitflag_encoded_bytes() + size_of::<DataCommitment>() + size_of::<TxChunkOffset>(),
 );
-
-// The wrapper derive emits no flag header, so the row is the bare `Vec` encoding.
-impl CompactRowCheck for PartitionHashes {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        // `[u8; 32]::from_compact` returns zeroes for a zero length and reads 32 bytes otherwise.
-        check_compact_vec_row(buf, |element| {
-            if element.is_empty() {
-                return Ok(());
-            }
-            require_min_compact_row_len(element, size_of::<H256>())
-        })
-    }
-}
-
-impl CompactRowCheck for DataRootInfos {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        check_compact_vec_row(buf, DataRootInfo::check_compact_row)
-    }
-}
-
-/// Layout: flag header, `ledger_id`, two 32-byte hashes, `data_size`, `prefix_size`,
-/// `metadata_format`. Each integer length lives in the flag header. A length above the
-/// integer width makes `from_compact` subtract through zero.
-impl CompactRowCheck for TxLeafBinding {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        const LEDGER_ID_MAX_LEN: usize = size_of::<u32>();
-        const DATA_SIZE_MAX_LEN: usize = size_of::<u64>();
-        const PREFIX_SIZE_MAX_LEN: usize = size_of::<u64>();
-        const METADATA_FORMAT_MAX_LEN: usize = size_of::<u8>();
-        require_min_compact_row_len(buf, Self::bitflag_encoded_bytes())?;
-        let (flags, rest) = TxLeafBindingFlags::from(buf);
-        let ledger_id_len = usize::from(flags.ledger_id_len());
-        if ledger_id_len > LEDGER_ID_MAX_LEN {
-            return Err(format!(
-                "ledger_id length {ledger_id_len} exceeds {LEDGER_ID_MAX_LEN}"
-            ));
-        }
-        let data_size_len = usize::from(flags.data_size_len());
-        if data_size_len > DATA_SIZE_MAX_LEN {
-            return Err(format!(
-                "data_size length {data_size_len} exceeds {DATA_SIZE_MAX_LEN}"
-            ));
-        }
-        let prefix_size_len = usize::from(flags.prefix_size_len());
-        if prefix_size_len > PREFIX_SIZE_MAX_LEN {
-            return Err(format!(
-                "prefix_size length {prefix_size_len} exceeds {PREFIX_SIZE_MAX_LEN}"
-            ));
-        }
-        let metadata_format_len = usize::from(flags.metadata_format_len());
-        if metadata_format_len > METADATA_FORMAT_MAX_LEN {
-            return Err(format!(
-                "metadata_format length {metadata_format_len} exceeds {METADATA_FORMAT_MAX_LEN}"
-            ));
-        }
-        require_min_compact_row_len(
-            rest,
-            ledger_id_len
-                + 2 * size_of::<H256>()
-                + data_size_len
-                + prefix_size_len
-                + metadata_format_len,
-        )
-    }
-}
-
-/// Layout: flag header (holds the `data_size` byte length), the nested `start_offset` (its
-/// own flag header holding the `i32` byte length, then those bytes), then `data_size`, then
-/// the 32-byte `data_root`.
-impl CompactRowCheck for DataRootInfo {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        const OFFSET_MAX_LEN: usize = size_of::<i32>();
-        const DATA_SIZE_MAX_LEN: usize = size_of::<u64>();
-        require_min_compact_row_len(buf, Self::bitflag_encoded_bytes())?;
-        let (flags, rest) = DataRootInfoFlags::from(buf);
-        let data_size_len = usize::from(flags.data_size_len());
-        if data_size_len > DATA_SIZE_MAX_LEN {
-            return Err(format!(
-                "data_size length {data_size_len} exceeds {DATA_SIZE_MAX_LEN}"
-            ));
-        }
-        require_min_compact_row_len(rest, RelativeChunkOffset::bitflag_encoded_bytes())?;
-        let (offset_flags, rest) = RelativeChunkOffsetFlags::from(rest);
-        let offset_len = usize::from(offset_flags.placeholder_len());
-        if offset_len > OFFSET_MAX_LEN {
-            return Err(format!(
-                "start_offset length {offset_len} exceeds {OFFSET_MAX_LEN}"
-            ));
-        }
-        require_min_compact_row_len(rest, offset_len + data_size_len + size_of::<DataRoot>())
-    }
-}
 
 /// `PeerListItemInner::from_compact` decodes a row that ends right after the 4-byte
 /// score/response-time prefix with default fields, but reads the Reth peer id (a `B512`) after
@@ -702,7 +541,6 @@ mod marker_trait_sanity {
 #[cfg(test)]
 mod compact_row_check_tests {
     use super::*;
-    use crate::db_cache::GlobalChunkOffset;
     use irys_types::{
         CommitmentTransaction, CommitmentTransactionV1, IrysBlockHeader, IrysBlockHeaderV1,
         Versioned as _,
@@ -741,22 +579,15 @@ mod compact_row_check_tests {
     #[case::data_tx_header(row_case(CompactTxHeader::default(), 4, Some(0)))]
     #[case::commitment_v2(row_case(CompactCommitment::default(), 3, Some(0)))]
     #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 27, Some(24)))]
-    #[case::global_chunk_offset(row_case(GlobalChunkOffset::default(), 29, None))]
     #[case::cached_ingress_chunk_root(row_case(CachedIngressChunkRoot { tx_offset: 7.into(), signer_chunk_root: H256::repeat_byte(1) }, 36, None))]
     #[case::cached_chunk_index_entry(row_case(CachedChunkIndexEntry::default(), 5, None))]
     #[case::cached_data_root(row_case(CachedDataRoot::default(), 2, None))]
     #[case::cached_chunk(row_case(CachedChunk::default(), 37, None))]
-    #[case::chunk_path_hashes(row_case(ChunkPathHashes::default(), 1, None))]
-    #[case::pending_body_migration(row_case(PendingBodyMigration::default(), 2, None))]
     #[case::peer_list_item(row_case(CompactPeerListItem::default(), 4, None))]
     #[case::base64(row_case(CompactBase64::default(), 0, None))]
     #[case::ledger_index_item(row_case(CompactLedgerIndexItem::default(), 34, None))]
     #[case::commitment_metadata(row_case(CompactCommitmentTxMetadata::default(), 1, None))]
     #[case::data_metadata(row_case(CompactDataTxMetadata::default(), 1, None))]
-    #[case::tx_path_interval(row_case(TxPathInterval::default(), 33, None))]
-    #[case::tx_leaf_binding(row_case(TxLeafBinding::default(), 66, None))]
-    #[case::data_root_infos(row_case(DataRootInfos::default(), 1, None))]
-    #[case::partition_hashes(row_case(PartitionHashes::default(), 1, None))]
     #[case::h256(row_case(H256::repeat_byte(1), 32, None))]
     fn malformed_rows_are_decode_errors(#[case] case: RowCase) {
         assert!(
@@ -805,7 +636,6 @@ mod compact_row_check_tests {
         assert_round_trip(CompactTxHeader::default());
         assert_round_trip(CompactCommitment::default());
         assert_round_trip(CompactCachedIngressProof::default());
-        assert_round_trip(GlobalChunkOffset::default());
         assert_round_trip(CachedIngressChunkRoot {
             tx_offset: 7.into(),
             signer_chunk_root: H256::repeat_byte(1),
@@ -813,17 +643,11 @@ mod compact_row_check_tests {
         assert_round_trip(CachedChunkIndexEntry::default());
         assert_round_trip(CachedDataRoot::default());
         assert_round_trip(CachedChunk::default());
-        assert_round_trip(ChunkPathHashes::default());
-        assert_round_trip(PendingBodyMigration::default());
         assert_round_trip(CompactPeerListItem::default());
         assert_round_trip(CompactBase64::default());
         assert_round_trip(CompactLedgerIndexItem::default());
         assert_round_trip(CompactCommitmentTxMetadata::default());
         assert_round_trip(CompactDataTxMetadata::default());
-        assert_round_trip(TxPathInterval::default());
-        assert_round_trip(TxLeafBinding::default());
-        assert_round_trip(DataRootInfos::default());
-        assert_round_trip(PartitionHashes::default());
         assert_round_trip(H256::repeat_byte(1));
     }
 
@@ -840,97 +664,6 @@ mod compact_row_check_tests {
         assert_eq!(
             ledger_row.len(),
             LedgerIndexItem::bitflag_encoded_bytes() + size_of::<H256>() + 1
-        );
-    }
-
-    fn data_root_info(start_offset: i32, data_size: u64) -> crate::submodule::tables::DataRootInfo {
-        crate::submodule::tables::DataRootInfo {
-            start_offset: RelativeChunkOffset(start_offset),
-            data_size,
-            data_root: DataRoot(H256::repeat_byte(4)),
-        }
-    }
-
-    /// Rows that would panic `Vec::from_compact` must be decode errors, not panics.
-    fn assert_vec_row_rejections<T>(one_element_row: Vec<u8>)
-    where
-        T: Compress<Compressed = Vec<u8>> + Decompress,
-    {
-        let rejected = |row: &[u8]| T::decompress(row).is_err();
-        // count 1, no element
-        assert!(rejected(&[1]));
-        // count above the remaining bytes
-        assert!(rejected(&[5, 0]));
-        // element length above the remaining bytes
-        assert!(rejected(&[1, 9, 0, 0]));
-        // length varints cut after a continuation byte
-        assert!(rejected(&[0x80]));
-        assert!(rejected(&[1, 0x80]));
-        // varint longer than any usize
-        assert!(rejected(&[0xFF; 40]));
-        // u32::MAX count returns without allocating
-        assert!(rejected(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]));
-        // every strict prefix of a valid row is a decode error or a clean decode
-        for cut in 0..one_element_row.len() {
-            let _ = T::decompress(&one_element_row[..cut]);
-        }
-    }
-
-    #[test]
-    fn partition_hashes_malformed_rows_are_decode_errors() {
-        let one = PartitionHashes(vec![H256::repeat_byte(1)]).compress();
-        assert_vec_row_rejections::<PartitionHashes>(one.clone());
-        // element shorter than an H256 but not empty
-        assert!(PartitionHashes::decompress(&[1, 5, 1, 1, 1, 1, 1]).is_err());
-        // element cut inside the hash
-        assert!(PartitionHashes::decompress(&one[..one.len() - 1]).is_err());
-    }
-
-    /// A flag length above the integer width panics inside `from_compact`.
-    /// The row check must turn that into a decode error.
-    #[test]
-    fn tx_leaf_binding_overwide_flag_is_a_decode_error() {
-        use crate::submodule::tables::TxLeafBindingFlags;
-
-        let mut overwide_ledger = TxLeafBindingFlags::default();
-        overwide_ledger.set_ledger_id_len(7);
-        let mut row = overwide_ledger.into_bytes().to_vec();
-        // Seven ledger bytes plus two hashes is 71. A shorter payload fails the
-        // length check and hides a missing width check.
-        row.extend_from_slice(&[0_u8; 80]);
-        let error =
-            TxLeafBinding::check_compact_row(&row).expect_err("ledger_id length 7 is above u32");
-        assert!(error.contains("ledger_id length 7 exceeds 4"), "{error}");
-        assert!(TxLeafBinding::decompress(&row).is_err());
-
-        let mut overwide_size = TxLeafBindingFlags::default();
-        overwide_size.set_data_size_len(9);
-        let mut row = overwide_size.into_bytes().to_vec();
-        row.extend_from_slice(&[0_u8; 80]);
-        let error =
-            TxLeafBinding::check_compact_row(&row).expect_err("data_size length 9 is above u64");
-        assert!(error.contains("data_size length 9 exceeds 8"), "{error}");
-        assert!(TxLeafBinding::decompress(&row).is_err());
-
-        let mut overwide_prefix = TxLeafBindingFlags::default();
-        overwide_prefix.set_prefix_size_len(9);
-        let mut row = overwide_prefix.into_bytes().to_vec();
-        row.extend_from_slice(&[0_u8; 80]);
-        let error =
-            TxLeafBinding::check_compact_row(&row).expect_err("prefix_size length 9 is above u64");
-        assert!(error.contains("prefix_size length 9 exceeds 8"), "{error}");
-        assert!(TxLeafBinding::decompress(&row).is_err());
-
-        // `metadata_format` length is one flag bit. A stored row cannot carry a length above 1.
-
-        // Length 4 fits a u32, but these bytes are taken from the hash region.
-        let mut wide_ledger = TxLeafBindingFlags::default();
-        wide_ledger.set_ledger_id_len(4);
-        let mut short = wide_ledger.into_bytes().to_vec();
-        short.extend_from_slice(&[0_u8; 64]);
-        assert!(
-            TxLeafBinding::decompress(&short).is_err(),
-            "a u32 length still needs its own bytes plus both hashes"
         );
     }
 
@@ -956,56 +689,6 @@ mod compact_row_check_tests {
             "one byte under a well-formed header is a decode error"
         );
     }
-
-    #[test]
-    fn data_root_infos_malformed_rows_are_decode_errors() {
-        let one = DataRootInfos(vec![data_root_info(70_000, u64::MAX)]).compress();
-        assert_vec_row_rejections::<DataRootInfos>(one.clone());
-        // element cut inside the fields, with a consistent outer length
-        assert!(DataRootInfos::decompress(&[1, 1, 8]).is_err());
-        assert!(DataRootInfos::decompress(&[1, 2, 8, 3]).is_err());
-        // data_size length above 8 bytes
-        assert!(DataRootInfos::decompress(&[1, 3, 9, 0, 0]).is_err());
-        // start_offset length above 4 bytes
-        assert!(DataRootInfos::decompress(&[1, 7, 0, 5, 0, 0, 0, 0, 0]).is_err());
-        assert!(DataRootInfos::decompress(&one[..one.len() - 1]).is_err());
-        // element cut inside `data_root`, with a consistent outer length
-        let element = &one[2..];
-        let mut cut_root = vec![1, u8::try_from(element.len() - 1).unwrap()];
-        cut_root.extend_from_slice(&element[..element.len() - 1]);
-        assert!(DataRootInfos::decompress(&cut_root).is_err());
-    }
-
-    #[test]
-    fn vec_rows_round_trip() {
-        let hashes = [
-            PartitionHashes(vec![]),
-            PartitionHashes(vec![H256::repeat_byte(1)]),
-            PartitionHashes(vec![
-                H256::repeat_byte(1),
-                H256::zero(),
-                H256::repeat_byte(9),
-            ]),
-        ];
-        for value in hashes {
-            let decoded = PartitionHashes::decompress(&value.clone().compress()).unwrap();
-            assert_eq!(decoded, value);
-        }
-        let infos = [
-            DataRootInfos(vec![]),
-            DataRootInfos(vec![data_root_info(0, 0)]),
-            DataRootInfos(vec![
-                data_root_info(-1, 300),
-                data_root_info(70_000, u64::MAX),
-                data_root_info(i32::MIN, 1),
-            ]),
-        ];
-        for value in infos {
-            let decoded = DataRootInfos::decompress(&value.clone().compress()).unwrap();
-            assert_eq!(decoded, value);
-        }
-    }
-
     #[test]
     fn peer_list_item_rows_between_prefix_and_peer_id_are_rejected() {
         let valid = CompactPeerListItem::default().compress();
@@ -1173,7 +856,7 @@ mod compact_golden_vectors {
             id: H256::repeat_byte(0x10),
             anchor: H256::repeat_byte(0x11),
             signer: IrysAddress::from([0x12_u8; 20]),
-            data_root: DataRoot(H256::repeat_byte(0x13)),
+            data_root: irys_types::DataRoot(H256::repeat_byte(0x13)),
             data_size: 262_144,
             prefix_size: 64,
             term_fee: BoundedFee::from(12_345_u64),
@@ -1285,7 +968,7 @@ mod compact_golden_vectors {
             id: H256::repeat_byte(0x15),
             anchor: H256::repeat_byte(0x16),
             signer: IrysAddress::from([0x17_u8; 20]),
-            data_root: DataRoot(H256::repeat_byte(0x18)),
+            data_root: irys_types::DataRoot(H256::repeat_byte(0x18)),
             data_size: 524_288,
             prefix_size: 128,
             term_fee: BoundedFee::from(12_345_u64),
@@ -1383,8 +1066,9 @@ mod compact_golden_vectors {
 
     #[test]
     fn pinned_compact_golden_commitment_tx_metadata() {
-        let commitment_meta =
-            CompactCommitmentTxMetadata(CommitmentTransactionMetadata::with_included_height(123));
+        let commitment_meta = CompactCommitmentTxMetadata(CommitmentTransactionMetadata {
+            included_height: Some(123),
+        });
         assert_compact_golden(&commitment_meta, "01017b");
     }
 

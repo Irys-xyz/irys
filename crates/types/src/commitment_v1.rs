@@ -1,89 +1,22 @@
-use crate::Versioned;
+use crate::CommitmentTypeV2;
+use crate::commitment_common::{
+    COMMITMENT_TYPE_PLEDGE, COMMITMENT_TYPE_STAKE, COMMITMENT_TYPE_UNPLEDGE,
+    COMMITMENT_TYPE_UNSTAKE, PARTITION_HASH_SIZE, define_commitment_transaction,
+};
 pub use crate::{
     Base64, CommitmentValidationError, ConsensusConfig, H256, IrysAddress, IrysSignature,
     IrysTransactionId, Node, PledgeDataProvider, Proof, Signature, U256, address_base58_stringify,
     compare_commitment_transactions, ingress::IngressProof, optional_string_u64, string_u64,
 };
 use alloy_rlp::{Decodable, Encodable, Error as RlpError};
-use alloy_rlp::{RlpDecodable, RlpEncodable};
 use bytes::Buf as _;
-use reth_codecs::Compact;
 use serde::{Deserialize, Serialize};
 
-#[derive(
-    Clone,
-    Debug,
-    Default,
-    Eq,
-    Serialize,
-    Deserialize,
-    PartialEq,
-    RlpEncodable,
-    RlpDecodable,
-    Hash,
-    Compact,
-)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[rlp(trailing)]
-/// Stores deserialized fields from a JSON formatted commitment transaction.
-/// NOTE: be CAREFUL with using serde(default) it should ONLY be for `Option`al fields.
-#[serde(rename_all = "camelCase")]
-pub struct CommitmentTransactionV1 {
-    // NOTE: both rlp skip AND rlp default must be present in order for field skipping to work
-    #[rlp(skip)]
-    #[rlp(default)]
-    /// A SHA-256 hash of the transaction signature.
-    pub id: H256,
-
-    /// block_hash of a recent (last 50) blocks or the a recent transaction id
-    /// from the signer. Multiple transactions can share the same anchor.
-    pub anchor: H256,
-
-    /// The ecdsa/secp256k1 public key of the transaction signer
-    // #[serde(with = "address_base58_stringify")]
-    pub signer: IrysAddress,
-
-    /// The type of commitment Stake/UnStake Pledge/UnPledge
-    pub commitment_type: CommitmentTypeV1,
-
-    /// EVM chain ID - used to prevent cross-chain replays
-    #[serde(with = "string_u64")]
-    pub chain_id: u64,
-
-    /// Pay the fee required to mitigate tx spam
-    #[serde(with = "string_u64")]
-    pub fee: u64,
-
-    /// The value being staked, pledged, unstaked or unpledged
-    pub value: U256,
-
-    /// Transaction signature bytes
-    #[rlp(skip)]
-    #[rlp(default)]
-    pub signature: IrysSignature,
-}
-
-impl Ord for CommitmentTransactionV1 {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        compare_commitment_transactions(
-            &self.commitment_type.into(),
-            self.user_fee(),
-            self.id,
-            &other.commitment_type.into(),
-            other.user_fee(),
-            other.id,
-        )
-    }
-}
-
-impl PartialOrd for CommitmentTransactionV1 {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
+define_commitment_transaction!(CommitmentTransactionV1, CommitmentTypeV1, version = 1);
 
 impl CommitmentTransactionV1 {
     /// Create a new CommitmentTransaction with default values from config
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new(config: &ConsensusConfig) -> Self {
         Self {
             id: H256::zero(),
@@ -96,225 +29,7 @@ impl CommitmentTransactionV1 {
             signature: IrysSignature::new(Signature::test_signature()),
         }
     }
-
-    /// Calculate the value for a pledge at the given count
-    /// For pledge N, use count = N
-    /// For unpledge refund, use count = N - 1 (to get the value of the most recent pledge)
-    pub fn calculate_pledge_value_at_count(config: &ConsensusConfig, pledge_count: u64) -> U256 {
-        config
-            .pledge_base_value
-            .apply_pledge_decay(pledge_count, config.pledge_decay)
-            .map(|a| a.amount)
-            .unwrap_or(config.pledge_base_value.amount)
-    }
-
-    /// Create a new stake transaction with the configured stake fee as value
-    pub fn new_stake(config: &ConsensusConfig, anchor: H256) -> Self {
-        Self {
-            commitment_type: CommitmentTypeV1::Stake,
-            anchor,
-            fee: config.mempool.commitment_fee,
-            value: config.stake_value.amount,
-            ..Self::new(config)
-        }
-    }
-
-    /// Create a new unstake transaction with the configured stake fee as value
-    pub fn new_unstake(config: &ConsensusConfig, anchor: H256) -> Self {
-        Self {
-            commitment_type: CommitmentTypeV1::Unstake,
-            anchor,
-            fee: config.mempool.commitment_fee,
-            value: config.stake_value.amount,
-            ..Self::new(config)
-        }
-    }
-
-    /// Create a new pledge transaction with decreasing cost per pledge.
-    /// Cost = pledge_base_fee / ((existing_pledges + 1) ^ pledge_decay)
-    /// The calculated cost is stored in the transaction's `value` field.
-    pub async fn new_pledge(
-        config: &ConsensusConfig,
-        anchor: H256,
-        provider: &impl PledgeDataProvider,
-        signer_address: IrysAddress,
-    ) -> Self {
-        let count = provider.pledge_count(signer_address).await;
-        let value = Self::calculate_pledge_value_at_count(config, count);
-
-        Self {
-            commitment_type: CommitmentTypeV1::Pledge {
-                pledge_count_before_executing: count,
-            },
-            anchor,
-            fee: config.mempool.commitment_fee,
-            value,
-            ..Self::new(config)
-        }
-    }
-
-    /// Create a new unpledge transaction that refunds the most recent pledge's cost.
-    /// Refund = cost of the last pledge made (existing_pledges - 1)
-    /// Returns 0 if user has no pledges. The refund is in the `value` field.
-    pub async fn new_unpledge(
-        config: &ConsensusConfig,
-        anchor: H256,
-        provider: &impl PledgeDataProvider,
-        signer_address: IrysAddress,
-        partition_hash: H256,
-    ) -> Self {
-        let count = provider.pledge_count(signer_address).await;
-        let value = Self::calculate_pledge_value_at_count(config, count.saturating_sub(1));
-
-        Self {
-            commitment_type: CommitmentTypeV1::Unpledge {
-                pledge_count_before_executing: count,
-                partition_hash,
-            },
-            anchor,
-            fee: config.mempool.commitment_fee,
-            value,
-            ..Self::new(config)
-        }
-    }
-
-    /// Rely on RLP encoding for signing
-    pub fn encode_for_signing(&self, out: &mut dyn alloy_rlp::BufMut) {
-        self.encode(out)
-    }
-
-    /// Returns the value stored in the transaction
-    pub fn commitment_value(&self) -> U256 {
-        self.value
-    }
-
-    /// Returns the user fee for prioritization
-    pub fn user_fee(&self) -> U256 {
-        U256::from(self.fee)
-    }
-
-    /// Returns the total cost including value
-    pub fn total_cost(&self) -> U256 {
-        let additional_fee = match &self.commitment_type {
-            CommitmentTypeV1::Stake => self.value,
-            CommitmentTypeV1::Pledge { .. } => self.value,
-            CommitmentTypeV1::Unpledge { .. } => U256::zero(),
-            CommitmentTypeV1::Unstake => U256::zero(),
-        };
-        U256::from(self.fee).saturating_add(additional_fee)
-    }
-
-    /// Simple getter methods for IrysTransaction compatibility
-    pub fn id(&self) -> IrysTransactionId {
-        self.id
-    }
-
-    pub fn signer(&self) -> IrysAddress {
-        self.signer
-    }
-
-    pub fn signature(&self) -> &IrysSignature {
-        &self.signature
-    }
-
-    pub fn anchor(&self) -> H256 {
-        self.anchor
-    }
-
-    /// Validates that the commitment transaction has a sufficient fee
-    pub fn validate_fee(&self, config: &ConsensusConfig) -> Result<(), CommitmentValidationError> {
-        let required_fee = config.mempool.commitment_fee;
-
-        if self.fee < required_fee {
-            return Err(CommitmentValidationError::InsufficientFee {
-                provided: self.fee,
-                required: required_fee,
-            });
-        }
-
-        Ok(())
-    }
-
-    /// Validates the value field based on commitment type
-    pub fn validate_value(
-        &self,
-        config: &ConsensusConfig,
-    ) -> Result<(), CommitmentValidationError> {
-        match &self.commitment_type {
-            CommitmentTypeV1::Stake | CommitmentTypeV1::Unstake => {
-                // For stake/unstake, value must match configured stake value
-                let expected_value = config.stake_value.amount;
-                if self.value != expected_value {
-                    return Err(CommitmentValidationError::InvalidStakeValue {
-                        provided: self.value,
-                        expected: expected_value,
-                    });
-                }
-            }
-            CommitmentTypeV1::Pledge {
-                pledge_count_before_executing,
-            } => {
-                // Reject u64::MAX before computing decay: count + 1 overflows u64 and
-                // calculate_pledge_value_at_count would otherwise fall back to base value.
-                if pledge_count_before_executing.checked_add(1).is_none() {
-                    return Err(CommitmentValidationError::InvalidPledgeValue {
-                        provided: self.value,
-                        expected: U256::zero(),
-                        pledge_count: *pledge_count_before_executing,
-                    });
-                }
-
-                // For pledge, validate using the embedded pledge count
-                let expected_value =
-                    Self::calculate_pledge_value_at_count(config, *pledge_count_before_executing);
-
-                if self.value != expected_value {
-                    return Err(CommitmentValidationError::InvalidPledgeValue {
-                        provided: self.value,
-                        expected: expected_value,
-                        pledge_count: *pledge_count_before_executing,
-                    });
-                }
-            }
-            CommitmentTypeV1::Unpledge {
-                pledge_count_before_executing,
-                ..
-            } => {
-                // Unpledge must reference an existing pledge (count > 0)
-                if *pledge_count_before_executing == 0 {
-                    return Err(CommitmentValidationError::InvalidUnpledgeCountZero);
-                }
-
-                // Calculate expected refund value: value of the most recent pledge (count-1)
-                let expected_value = Self::calculate_pledge_value_at_count(
-                    config,
-                    *pledge_count_before_executing - 1,
-                );
-
-                if self.value != expected_value {
-                    return Err(CommitmentValidationError::InvalidUnpledgeValue {
-                        provided: self.value,
-                        expected: expected_value,
-                        pledge_count: *pledge_count_before_executing,
-                    });
-                }
-            }
-        }
-
-        Ok(())
-    }
 }
-
-// Type discriminants for CommitmentType encoding
-const COMMITMENT_TYPE_STAKE: u8 = 1;
-const COMMITMENT_TYPE_PLEDGE: u8 = 2;
-const COMMITMENT_TYPE_UNPLEDGE: u8 = 3;
-const COMMITMENT_TYPE_UNSTAKE: u8 = 4;
-
-// Size constants
-const TYPE_DISCRIMINANT_SIZE: usize = 1;
-const U64_SIZE: usize = 8;
-const PARTITION_HASH_SIZE: usize = 32;
 
 #[derive(
     PartialEq, Debug, Default, Eq, Clone, Copy, Hash, serde::Serialize, serde::Deserialize,
@@ -416,114 +131,45 @@ impl Decodable for CommitmentTypeV1 {
     }
 }
 
-impl Versioned for CommitmentTransactionV1 {
-    const VERSION: u8 = 1;
-}
-
-// Manual implementation of Compact for CommitmentType
+// Compact encoding for V1 shares the exact wire layout of V2's variants 1..=4.
 impl reth_codecs::Compact for CommitmentTypeV1 {
     fn to_compact<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) -> usize {
-        match self {
-            Self::Stake => {
-                buf.put_u8(COMMITMENT_TYPE_STAKE);
-                TYPE_DISCRIMINANT_SIZE
-            }
-            Self::Pledge {
-                pledge_count_before_executing,
-            } => {
-                buf.put_u8(COMMITMENT_TYPE_PLEDGE);
-                buf.put_u64_le(*pledge_count_before_executing);
-                TYPE_DISCRIMINANT_SIZE + U64_SIZE
-            }
-            Self::Unpledge {
-                pledge_count_before_executing,
-                partition_hash,
-            } => {
-                buf.put_u8(COMMITMENT_TYPE_UNPLEDGE);
-                buf.put_u64_le(*pledge_count_before_executing);
-                buf.put_slice(&partition_hash.0);
-                TYPE_DISCRIMINANT_SIZE + U64_SIZE + PARTITION_HASH_SIZE
-            }
-            Self::Unstake => {
-                buf.put_u8(COMMITMENT_TYPE_UNSTAKE);
-                TYPE_DISCRIMINANT_SIZE
-            }
-        }
+        CommitmentTypeV2::from(*self).to_compact(buf)
     }
 
-    fn from_compact(buf: &[u8], _len: usize) -> (Self, &[u8]) {
-        // Check minimum buffer size
-        if buf.is_empty() {
-            panic!(
-                "CommitmentType::from_compact: buffer too short, expected at least 1 byte for type discriminant"
-            );
+    fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
+        if let Some(&type_id) = buf.first()
+            && !matches!(
+                type_id,
+                COMMITMENT_TYPE_STAKE
+                    | COMMITMENT_TYPE_PLEDGE
+                    | COMMITMENT_TYPE_UNPLEDGE
+                    | COMMITMENT_TYPE_UNSTAKE
+            )
+        {
+            panic!("CommitmentType::from_compact: unknown commitment type discriminant: {type_id}");
         }
-
-        let type_id = buf[0];
-
-        match type_id {
-            COMMITMENT_TYPE_STAKE => (Self::Stake, &buf[TYPE_DISCRIMINANT_SIZE..]),
-            COMMITMENT_TYPE_PLEDGE => {
-                let required_size = TYPE_DISCRIMINANT_SIZE + U64_SIZE;
-                if buf.len() < required_size {
-                    panic!(
-                        "CommitmentType::from_compact: buffer too short for Pledge variant, \
-                         expected at least {} bytes but got {}",
-                        required_size,
-                        buf.len()
-                    );
-                }
-
-                let count_bytes: [u8; 8] = buf[TYPE_DISCRIMINANT_SIZE..required_size]
-                    .try_into()
-                    .expect("slice has correct length");
-                let count = u64::from_le_bytes(count_bytes);
-
-                (
-                    Self::Pledge {
-                        pledge_count_before_executing: count,
-                    },
-                    &buf[required_size..],
-                )
+        let (v2, rest) = CommitmentTypeV2::from_compact(buf, len);
+        let v1 = match v2 {
+            CommitmentTypeV2::Stake => Self::Stake,
+            CommitmentTypeV2::Pledge {
+                pledge_count_before_executing,
+            } => Self::Pledge {
+                pledge_count_before_executing,
+            },
+            CommitmentTypeV2::Unpledge {
+                pledge_count_before_executing,
+                partition_hash,
+            } => Self::Unpledge {
+                pledge_count_before_executing,
+                partition_hash,
+            },
+            CommitmentTypeV2::Unstake => Self::Unstake,
+            CommitmentTypeV2::UpdateRewardAddress { .. } => {
+                unreachable!("UpdateRewardAddress discriminant filtered above")
             }
-            COMMITMENT_TYPE_UNPLEDGE => {
-                let required_size = TYPE_DISCRIMINANT_SIZE + U64_SIZE;
-                if buf.len() < required_size {
-                    panic!(
-                        "CommitmentType::from_compact: buffer too short for Unpledge variant, \
-                         expected at least {} bytes but got {}",
-                        required_size,
-                        buf.len()
-                    );
-                }
-
-                let count_bytes: [u8; 8] = buf[TYPE_DISCRIMINANT_SIZE..required_size]
-                    .try_into()
-                    .expect("slice has correct length");
-                let count = u64::from_le_bytes(count_bytes);
-                let rem = &buf[required_size..];
-                if rem.len() < PARTITION_HASH_SIZE {
-                    panic!(
-                        "CommitmentType::from_compact: buffer too short for Unpledge partition hash, expected at least {} bytes but got {}",
-                        PARTITION_HASH_SIZE,
-                        rem.len()
-                    );
-                }
-                let mut ph = [0_u8; 32];
-                ph.copy_from_slice(&rem[..PARTITION_HASH_SIZE]);
-                (
-                    Self::Unpledge {
-                        pledge_count_before_executing: count,
-                        partition_hash: ph.into(),
-                    },
-                    &rem[PARTITION_HASH_SIZE..],
-                )
-            }
-            COMMITMENT_TYPE_UNSTAKE => (Self::Unstake, &buf[TYPE_DISCRIMINANT_SIZE..]),
-            _ => panic!(
-                "CommitmentType::from_compact: unknown commitment type discriminant: {type_id}"
-            ),
-        }
+        };
+        (v1, rest)
     }
 }
 
@@ -531,6 +177,7 @@ impl reth_codecs::Compact for CommitmentTypeV1 {
 mod tests {
     use super::*;
     use bytes::BytesMut;
+    use reth_codecs::Compact as _;
     use rstest::rstest;
 
     #[rstest]

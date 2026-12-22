@@ -159,32 +159,18 @@ impl std::fmt::Display for DatabaseVersion {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u32)]
 pub enum ProtocolVersion {
-    /// Original gossip handshake.
-    ///
-    /// Nodes identify by mining address with ECDSA signature proof. Uses
-    /// `reth_codecs::Compact` encoding (Rust-only). Data messages
-    /// authenticated by IP matching against handshake registration. No
-    /// consensus compatibility check at connection time.
-    ///
-    /// * Compact-encoded signing preimage
-    ///   ([`crate::HandshakeRequestV1`] / [`crate::HandshakeResponseV1`]).
-    /// * Peers identified solely by `mining_address`.
-    V1 = 1,
-
-    /// Extended handshake with peer identity and config validation.
+    /// Extended handshake with peer identity and config validation (V1 retired).
     ///
     /// Adds a dedicated random `peer_id` separate from mining address, so
     /// nodes can detect multiple peers mining the same address (often from
-    /// copy-pasting a config). Switches to standard RLP encoding for
-    /// cross-language compatibility on signed handshake messages. Includes
+    /// copy-pasting a config). Uses standard RLP encoding for cross-language
+    /// compatibility on signed handshake messages. Includes
     /// `consensus_config_hash`. Peers exchange it and log a mismatch. It is
     /// advisory and does not reject the peer.
     ///
-    /// * Added `peer_id` ([`crate::IrysPeerId`]) for independent P2P identity.
-    /// * Added `consensus_config_hash`. Peers exchange it and log a mismatch.
-    ///   It is advisory and does not reject the peer.
-    /// * Switched signing preimage to RLP encoding for consistency with the
-    ///   rest of the wire format.
+    /// * Dedicated `peer_id` ([`crate::IrysPeerId`]) for independent P2P identity.
+    /// * `consensus_config_hash` exchanged and logged on mismatch (advisory).
+    /// * RLP-encoded signing preimage ([`crate::HandshakeRequestV2`] / [`crate::HandshakeResponseV2`]).
     V2 = 2,
 }
 
@@ -212,7 +198,6 @@ impl TryFrom<u32> for ProtocolVersion {
 
     fn try_from(v: u32) -> Result<Self, Self::Error> {
         match v {
-            1 => Ok(Self::V1),
             2 => Ok(Self::V2),
             _ => Err(ProtocolVersionParseError(v)),
         }
@@ -225,11 +210,11 @@ impl ProtocolVersion {
     }
 
     pub fn supported_versions() -> &'static [Self] {
-        &[Self::V1, Self::V2]
+        &[Self::V2]
     }
 
     pub fn supported_versions_u32() -> &'static [u32] {
-        &[Self::V1 as u32, Self::V2 as u32]
+        &[Self::V2 as u32]
     }
 }
 

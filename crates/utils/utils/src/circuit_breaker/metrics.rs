@@ -120,14 +120,25 @@ mod tests {
     fn health_ratio_returns_one_for_empty() {
         let metrics: CircuitBreakerMetrics<u32> = CircuitBreakerMetrics::default();
         assert!((metrics.health_ratio() - 1.0).abs() < f64::EPSILON);
+        assert_eq!(
+            metrics.summary(),
+            "Circuit Breakers: 0 total (0 closed, 0 open, 0 half-open)"
+        );
     }
 
     #[test]
     fn has_open_circuits_reflects_open_count() {
         let mut metrics: CircuitBreakerMetrics<u32> = CircuitBreakerMetrics::default();
         assert!(!metrics.has_open_circuits());
+        metrics.total_count = 3;
+        metrics.closed_count = 1;
         metrics.open_count = 1;
+        metrics.half_open_count = 1;
         assert!(metrics.has_open_circuits());
+        assert_eq!(
+            metrics.summary(),
+            "Circuit Breakers: 3 total (1 closed, 1 open, 1 half-open)"
+        );
     }
 
     #[test]

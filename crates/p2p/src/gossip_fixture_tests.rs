@@ -11,12 +11,12 @@
 //!
 //! To regenerate fixtures: `cargo test -p irys-p2p generate_fixture_json -- --ignored`
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use irys_types::{
     IrysPeerId, U256,
     block::{BlockIndexQuery, DataLedger},
-    version::{PeerAddress, ProtocolVersion},
+    version::ProtocolVersion,
 };
 use reth::revm::primitives::B256;
 use reth_ethereum_primitives::Block as RethBlock;
@@ -35,12 +35,12 @@ fn test_peer_id(byte: u8) -> IrysPeerId {
     IrysPeerId::from(test_address(byte))
 }
 
-fn test_peer_address() -> PeerAddress {
-    crate::wire_types::test_helpers::test_peer_address(0x01)
+fn test_peer_address() -> wire::PeerAddress {
+    crate::wire_types::test_helpers::test_peer_address(0x01).into()
 }
 
 fn fixture_unpacked_chunk() -> wire::UnpackedChunk {
-    canonical_unpacked_chunk().into()
+    canonical_unpacked_chunk()
 }
 
 fn fixture_chunk_announcement() -> wire::ChunkAnnouncement {
@@ -48,55 +48,55 @@ fn fixture_chunk_announcement() -> wire::ChunkAnnouncement {
 }
 
 fn fixture_data_tx_header() -> wire::DataTransactionHeader {
-    canonical_data_tx_header().into()
+    canonical_data_tx_header()
 }
 
 fn fixture_commitment_v1_stake() -> wire::CommitmentTransaction {
-    canonical_commitment_v1_stake().into()
+    canonical_commitment_v1_stake()
 }
 
 fn fixture_commitment_v1_pledge() -> wire::CommitmentTransaction {
-    canonical_commitment_v1_pledge().into()
+    canonical_commitment_v1_pledge()
 }
 
 fn fixture_commitment_v1_unpledge() -> wire::CommitmentTransaction {
-    canonical_commitment_v1_unpledge().into()
+    canonical_commitment_v1_unpledge()
 }
 
 fn fixture_commitment_v1_unstake() -> wire::CommitmentTransaction {
-    canonical_commitment_v1_unstake().into()
+    canonical_commitment_v1_unstake()
 }
 
 fn fixture_commitment_v2_stake() -> wire::CommitmentTransaction {
-    canonical_commitment_v2_stake().into()
+    canonical_commitment_v2_stake()
 }
 
 fn fixture_commitment_v2_pledge() -> wire::CommitmentTransaction {
-    canonical_commitment_v2_pledge().into()
+    canonical_commitment_v2_pledge()
 }
 
 fn fixture_commitment_v2_unpledge() -> wire::CommitmentTransaction {
-    canonical_commitment_v2_unpledge().into()
+    canonical_commitment_v2_unpledge()
 }
 
 fn fixture_commitment_v2_unstake() -> wire::CommitmentTransaction {
-    canonical_commitment_v2_unstake().into()
+    canonical_commitment_v2_unstake()
 }
 
 fn fixture_commitment_v2_update_reward_address() -> wire::CommitmentTransaction {
-    canonical_commitment_v2_update_reward_address().into()
+    canonical_commitment_v2_update_reward_address()
 }
 
 fn fixture_block_header() -> wire::IrysBlockHeader {
-    canonical_block_header().into()
+    canonical_block_header()
 }
 
 fn fixture_ingress_proof() -> wire::IngressProof {
-    canonical_ingress_proof().into()
+    canonical_ingress_proof()
 }
 
 fn fixture_block_body() -> wire::BlockBody {
-    canonical_block_body().into()
+    canonical_block_body()
 }
 
 // --- None-variant helpers (optional fields cleared) ---
@@ -106,12 +106,10 @@ fn fixture_data_tx_header_none() -> wire::DataTransactionHeader {
     let mut inner = canonical_data_tx_header_v1_inner();
     inner.metadata_format = 0;
     inner.perm_fee = None;
-    let canonical =
-        irys_types::DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-            tx: inner,
-            metadata: Default::default(),
-        });
-    canonical.into()
+    irys_types::DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
+        tx: inner,
+        metadata: Default::default(),
+    })
 }
 
 /// IrysBlockHeader with all nested optional fields set to None:
@@ -123,7 +121,7 @@ fn fixture_block_header_none() -> wire::IrysBlockHeader {
     use irys_types::serialization::H256List;
     use irys_types::{DataTransactionLedger, SystemTransactionLedger};
 
-    let header = irys_types::IrysBlockHeader::V1(IrysBlockHeaderV1 {
+    irys_types::IrysBlockHeader::V1(IrysBlockHeaderV1 {
         block_hash: test_h256(0xBB),
         signature: test_signature(),
         height: 42,
@@ -176,8 +174,7 @@ fn fixture_block_header_none() -> wire::IrysBlockHeader {
         oracle_irys_price: irys_types::storage_pricing::Amount::new(U256::from(100_u64)),
         ema_irys_price: irys_types::storage_pricing::Amount::new(U256::from(95_u64)),
         treasury: U256::from(999_999_u64),
-    });
-    header.into()
+    })
 }
 
 /// Golden-byte pin: canonical `irys_types::VDFLimiterInfo` serialises to the
@@ -240,16 +237,8 @@ fn fixture_execution_payload() -> RethBlock {
     canonical_execution_payload()
 }
 
-fn fixture_node_info() -> wire::NodeInfoV1 {
-    canonical_node_info().into()
-}
-
 fn fixture_node_info_v2() -> wire::NodeInfoV2 {
     canonical_node_info().into()
-}
-
-fn fixture_block_index_item_v1() -> wire::BlockIndexItemV1 {
-    canonical_block_index_item().into()
 }
 
 fn fixture_block_index_item() -> wire::BlockIndexItemV2 {
@@ -257,11 +246,11 @@ fn fixture_block_index_item() -> wire::BlockIndexItemV2 {
 }
 
 fn fixture_irys_tx_response_storage() -> wire::IrysTransactionResponse {
-    canonical_irys_tx_response_storage().into()
+    canonical_irys_tx_response_storage()
 }
 
 fn fixture_irys_tx_response_commitment() -> wire::IrysTransactionResponse {
-    canonical_irys_tx_response_commitment().into()
+    canonical_irys_tx_response_commitment()
 }
 
 // =============================================================================
@@ -351,53 +340,21 @@ macro_rules! fixture_tests {
 fixture_tests! {
     chunk_announcement => fixture_chunk_announcement(),
 
-    // V1 Gossip Data variants
-    v1_gossip_data_chunk =>
-        wire::GossipDataV1::Chunk(fixture_unpacked_chunk()),
-    v1_gossip_data_transaction =>
-        wire::GossipDataV1::Transaction(fixture_data_tx_header()),
-    v1_gossip_data_transaction_none =>
-        wire::GossipDataV1::Transaction(fixture_data_tx_header_none()),
-    v1_gossip_data_commitment_stake =>
-        wire::GossipDataV1::CommitmentTransaction(fixture_commitment_v1_stake()),
-    v1_gossip_data_commitment_pledge =>
-        wire::GossipDataV1::CommitmentTransaction(fixture_commitment_v1_pledge()),
-    v1_gossip_data_commitment_unpledge =>
-        wire::GossipDataV1::CommitmentTransaction(fixture_commitment_v1_unpledge()),
-    v1_gossip_data_commitment_unstake =>
-        wire::GossipDataV1::CommitmentTransaction(fixture_commitment_v1_unstake()),
-    v1_gossip_data_block =>
-        wire::GossipDataV1::Block(fixture_block_header()),
-    v1_gossip_data_block_none =>
-        wire::GossipDataV1::Block(fixture_block_header_none()),
-    v1_gossip_data_ingress_proof =>
-        wire::GossipDataV1::IngressProof(fixture_ingress_proof()),
-    v1_gossip_data_execution_payload =>
-        wire::GossipDataV1::ExecutionPayload(fixture_execution_payload()),
-
-    // V1 Data Requests
-    v1_data_request_execution_payload =>
-        wire::GossipDataRequestV1::ExecutionPayload(B256::from([0xEE; 32])),
-    v1_data_request_block =>
-        wire::GossipDataRequestV1::Block(test_h256(0xBB)),
-    v1_data_request_chunk =>
-        wire::GossipDataRequestV1::Chunk(irys_types::ChunkKey(test_h256(0xCC))),
-    v1_data_request_transaction =>
-        wire::GossipDataRequestV1::Transaction(test_h256(0xDD)),
-
-    // V1 Request Wrapper
-    v1_gossip_request => wire::GossipRequestV1 {
-        miner_address: test_address(0xAA),
-        data: wire::GossipDataV1::Chunk(fixture_unpacked_chunk()),
-    },
-
-    // V2 Gossip Data variants
+    // V2 Gossip Data variants (canonical DTOs pinned byte-for-byte against golden fixtures)
     v2_gossip_data_chunk =>
-        wire::GossipDataV2::Chunk(fixture_unpacked_chunk()),
+        wire::GossipDataV2::Chunk(Arc::new(fixture_unpacked_chunk())),
     v2_gossip_data_transaction =>
         wire::GossipDataV2::Transaction(fixture_data_tx_header()),
     v2_gossip_data_transaction_none =>
         wire::GossipDataV2::Transaction(fixture_data_tx_header_none()),
+    v1_gossip_data_commitment_stake =>
+        wire::GossipDataV2::CommitmentTransaction(fixture_commitment_v1_stake()),
+    v1_gossip_data_commitment_pledge =>
+        wire::GossipDataV2::CommitmentTransaction(fixture_commitment_v1_pledge()),
+    v1_gossip_data_commitment_unpledge =>
+        wire::GossipDataV2::CommitmentTransaction(fixture_commitment_v1_unpledge()),
+    v1_gossip_data_commitment_unstake =>
+        wire::GossipDataV2::CommitmentTransaction(fixture_commitment_v1_unstake()),
     v2_gossip_data_commitment_v2_stake =>
         wire::GossipDataV2::CommitmentTransaction(fixture_commitment_v2_stake()),
     v2_gossip_data_commitment_v2_pledge =>
@@ -409,13 +366,13 @@ fixture_tests! {
     v2_gossip_data_commitment_v2_update_reward_address =>
         wire::GossipDataV2::CommitmentTransaction(fixture_commitment_v2_update_reward_address()),
     v2_gossip_data_block_header =>
-        wire::GossipDataV2::BlockHeader(fixture_block_header()),
+        wire::GossipDataV2::BlockHeader(Arc::new(fixture_block_header())),
     v2_gossip_data_block_header_none =>
-        wire::GossipDataV2::BlockHeader(fixture_block_header_none()),
+        wire::GossipDataV2::BlockHeader(Arc::new(fixture_block_header_none())),
     v2_gossip_data_block_body =>
-        wire::GossipDataV2::BlockBody(fixture_block_body()),
+        wire::GossipDataV2::BlockBody(Arc::new(fixture_block_body())),
     v2_gossip_data_block_body_none =>
-        wire::GossipDataV2::BlockBody(fixture_block_body_none()),
+        wire::GossipDataV2::BlockBody(Arc::new(fixture_block_body_none())),
     v2_gossip_data_ingress_proof =>
         wire::GossipDataV2::IngressProof(fixture_ingress_proof()),
     v2_gossip_data_execution_payload =>
@@ -437,82 +394,48 @@ fixture_tests! {
     v2_gossip_request => wire::GossipRequestV2 {
         peer_id: test_peer_id(0xBB),
         miner_address: test_address(0xAA),
-        data: wire::GossipDataV2::Chunk(fixture_unpacked_chunk()),
+        data: wire::GossipDataV2::Chunk(Arc::new(fixture_unpacked_chunk())),
     },
 
-    // Handshakes
-    handshake_request_v1 => wire::HandshakeRequestV1 {
-        version: Version::new(1, 2, 3),
-        protocol_version: ProtocolVersion::V1,
-        mining_address: test_address(0xAA),
-        chain_id: 1270,
-        address: test_peer_address().into(),
-        timestamp: 1700000000000,
-        user_agent: Some("irys-node/1.2.3".to_string()),
-        signature: test_signature(),
-    },
+    // Handshakes (V2 only)
     handshake_request_v2 => wire::HandshakeRequestV2 {
         version: Version::new(1, 2, 3),
         protocol_version: ProtocolVersion::V2,
         mining_address: test_address(0xAA),
         peer_id: test_peer_id(0xBB),
         chain_id: 1270,
-        address: test_peer_address().into(),
+        address: test_peer_address(),
         timestamp: 1700000000000,
         user_agent: Some("irys-node/1.2.3".to_string()),
         consensus_config_hash: test_h256(0xFF),
         signature: test_signature(),
     },
-    handshake_response_v1 => wire::HandshakeResponseV1 {
-        version: Version::new(1, 2, 3),
-        protocol_version: ProtocolVersion::V1,
-        peers: vec![test_peer_address().into()],
-        timestamp: 1700000000000,
-        message: Some("Welcome".to_string()),
-    },
     handshake_response_v2 => wire::HandshakeResponseV2 {
         version: Version::new(1, 2, 3),
         protocol_version: ProtocolVersion::V2,
-        peers: vec![test_peer_address().into()],
+        peers: vec![test_peer_address()],
         timestamp: 1700000000000,
         message: Some("Welcome".to_string()),
         consensus_config_hash: test_h256(0xFF),
     },
 
     // Handshakes with optional fields set to None
-    handshake_request_v1_none => wire::HandshakeRequestV1 {
-        version: Version::new(1, 2, 3),
-        protocol_version: ProtocolVersion::V1,
-        mining_address: test_address(0xAA),
-        chain_id: 1270,
-        address: test_peer_address().into(),
-        timestamp: 1700000000000,
-        user_agent: None,
-        signature: test_signature(),
-    },
     handshake_request_v2_none => wire::HandshakeRequestV2 {
         version: Version::new(1, 2, 3),
         protocol_version: ProtocolVersion::V2,
         mining_address: test_address(0xAA),
         peer_id: test_peer_id(0xBB),
         chain_id: 1270,
-        address: test_peer_address().into(),
+        address: test_peer_address(),
         timestamp: 1700000000000,
         user_agent: None,
         consensus_config_hash: test_h256(0xFF),
         signature: test_signature(),
     },
-    handshake_response_v1_none => wire::HandshakeResponseV1 {
-        version: Version::new(1, 2, 3),
-        protocol_version: ProtocolVersion::V1,
-        peers: vec![test_peer_address().into()],
-        timestamp: 1700000000000,
-        message: None,
-    },
     handshake_response_v2_none => wire::HandshakeResponseV2 {
         version: Version::new(1, 2, 3),
         protocol_version: ProtocolVersion::V2,
-        peers: vec![test_peer_address().into()],
+        peers: vec![test_peer_address()],
         timestamp: 1700000000000,
         message: None,
         consensus_config_hash: test_h256(0xFF),
@@ -555,33 +478,19 @@ fixture_tests! {
         GossipResponse::<()>::Rejected(RejectionReason::ChainIdMismatch),
 
     // GossipResponse with typed payloads (not just unit)
-    gossip_response_accepted_handshake_v1 =>
-        GossipResponse::Accepted(wire::HandshakeResponseV1 {
-            version: Version::new(1, 2, 3),
-            protocol_version: ProtocolVersion::V1,
-            peers: vec![test_peer_address().into()],
-            timestamp: 1700000000000,
-            message: Some("Welcome".to_string()),
-        }),
     gossip_response_accepted_handshake_v2 =>
         GossipResponse::Accepted(wire::HandshakeResponseV2 {
             version: Version::new(1, 2, 3),
             protocol_version: ProtocolVersion::V2,
-            peers: vec![test_peer_address().into()],
+            peers: vec![test_peer_address()],
             timestamp: 1700000000000,
             message: Some("Welcome".to_string()),
             consensus_config_hash: test_h256(0xFF),
         }),
-    gossip_response_accepted_gossip_data_v1 =>
-        GossipResponse::Accepted(Some(
-            wire::GossipDataV1::Chunk(fixture_unpacked_chunk()),
-        )),
     gossip_response_accepted_gossip_data_v2 =>
         GossipResponse::Accepted(Some(
-            wire::GossipDataV2::Chunk(fixture_unpacked_chunk()),
+            wire::GossipDataV2::Chunk(Arc::new(fixture_unpacked_chunk())),
         )),
-    gossip_response_accepted_gossip_data_v1_none =>
-        GossipResponse::Accepted(None::<wire::GossipDataV1>),
     gossip_response_accepted_gossip_data_v2_none =>
         GossipResponse::Accepted(None::<wire::GossipDataV2>),
     gossip_response_accepted_bool =>
@@ -595,19 +504,16 @@ fixture_tests! {
     leaf_irys_peer_id => test_peer_id(0xDD),
     leaf_irys_signature => test_signature(),
     leaf_peer_address => test_peer_address(),
-    leaf_protocol_version_v1 => ProtocolVersion::V1,
     leaf_protocol_version_v2 => ProtocolVersion::V2,
 
     // Standalone ExecutionPayload (RethBlock)
     execution_payload => fixture_execution_payload(),
 
-    // NodeInfo (canonical HTTP shape) and gossip wire types
+    // NodeInfo (canonical HTTP shape) and gossip V2 wire type
     node_info => canonical_node_info(),
-    wire_node_info => fixture_node_info(),
     wire_node_info_v2 => fixture_node_info_v2(),
 
-    // BlockIndexItem / LedgerIndexItem
-    block_index_item_v1 => fixture_block_index_item_v1(),
+    // BlockIndexItem / LedgerIndexItem (V2)
     block_index_item => fixture_block_index_item(),
     block_index_query => BlockIndexQuery { height: 100, limit: 50 },
 
@@ -620,19 +526,18 @@ fixture_tests! {
     irys_transaction_response_commitment => fixture_irys_tx_response_commitment(),
 
     // GossipResponse envelope variants for GET endpoints
-    gossip_response_accepted_node_info =>
-        GossipResponse::Accepted(fixture_node_info()),
     gossip_response_accepted_peer_list =>
         GossipResponse::Accepted(vec![test_peer_address()]),
-    gossip_response_accepted_block_index_v1 =>
-        GossipResponse::Accepted(vec![fixture_block_index_item_v1()]),
     gossip_response_accepted_block_index =>
         GossipResponse::Accepted(vec![fixture_block_index_item()]),
     gossip_response_accepted_whitelist =>
         GossipResponse::Accepted(vec![test_address(0xAA), test_address(0xBB)]),
+}
 
-    // Protocol versions (returned by /protocol_version as bare Vec<u32>)
-    protocol_versions => ProtocolVersion::supported_versions_u32().to_vec(),
+#[test]
+fn protocol_versions_wire_format_is_v2_only() {
+    let actual = serde_json::to_value(ProtocolVersion::supported_versions_u32()).unwrap();
+    assert_eq!(actual, serde_json::json!([2]));
 }
 
 // =============================================================================
@@ -728,17 +633,6 @@ assert_fixture_coverage!(
 );
 
 assert_fixture_coverage!(
-    test_all_gossip_data_v1_variants_covered,
-    wire::GossipDataV1,
-    wire::GossipDataV1::Chunk(_) => "v1_gossip_data_chunk",
-    wire::GossipDataV1::Transaction(_) => "v1_gossip_data_transaction",
-    wire::GossipDataV1::CommitmentTransaction(_) => "v1_gossip_data_commitment_stake",
-    wire::GossipDataV1::Block(_) => "v1_gossip_data_block",
-    wire::GossipDataV1::ExecutionPayload(_) => "v1_gossip_data_execution_payload",
-    wire::GossipDataV1::IngressProof(_) => "v1_gossip_data_ingress_proof",
-);
-
-assert_fixture_coverage!(
     test_all_gossip_data_v2_variants_covered,
     wire::GossipDataV2,
     wire::GossipDataV2::Chunk(_) => "v2_gossip_data_chunk",
@@ -748,15 +642,6 @@ assert_fixture_coverage!(
     wire::GossipDataV2::BlockBody(_) => "v2_gossip_data_block_body",
     wire::GossipDataV2::ExecutionPayload(_) => "v2_gossip_data_execution_payload",
     wire::GossipDataV2::IngressProof(_) => "v2_gossip_data_ingress_proof",
-);
-
-assert_fixture_coverage!(
-    test_all_gossip_data_request_v1_variants_covered,
-    wire::GossipDataRequestV1,
-    wire::GossipDataRequestV1::ExecutionPayload(_) => "v1_data_request_execution_payload",
-    wire::GossipDataRequestV1::Block(_) => "v1_data_request_block",
-    wire::GossipDataRequestV1::Chunk(_) => "v1_data_request_chunk",
-    wire::GossipDataRequestV1::Transaction(_) => "v1_data_request_transaction",
 );
 
 assert_fixture_coverage!(
@@ -853,36 +738,39 @@ fn all_wire_types_have_fixture_coverage() {
     // Types intentionally excluded from direct fixture coverage.
     // Inner types are always tested through their version-tagged wrapper enum;
     // the fixture snapshot will break if their serialization changes.
-    const EXCLUDED: &[(&str, &str)] = &[
-        (
-            "BlockIndexItemV2ConversionError",
-            "error type, not a wire message",
-        ),
-        (
-            "IrysBlockHeaderV1Inner",
-            "tested via IrysBlockHeader version-tagged enum",
-        ),
-        (
-            "CommitmentTransactionV1Inner",
-            "tested via CommitmentTransaction version-tagged enum",
-        ),
-        (
-            "CommitmentTransactionV2Inner",
-            "tested via CommitmentTransaction version-tagged enum",
-        ),
-        (
-            "DataTransactionHeaderV1Inner",
-            "tested via DataTransactionHeader version-tagged enum",
-        ),
-        (
-            "IngressProofV2Inner",
-            "tested via IngressProof version-tagged enum",
-        ),
-    ];
+    const EXCLUDED: &[(&str, &str)] = &[(
+        "BlockIndexItemV2ConversionError",
+        "error type, not a wire message",
+    )];
     let excluded_names: std::collections::HashSet<&str> =
         EXCLUDED.iter().map(|(name, _)| *name).collect();
 
-    // Parse all wire type source files (skip mod.rs, tests.rs, test_helpers.rs).
+    // Parse all wire type source files (including canonical DTO re-exports in mod.rs;
+    // skip tests.rs and test_helpers.rs).
+    fn collect_use_tree_types(tree: &syn::UseTree, out: &mut Vec<String>) {
+        match tree {
+            syn::UseTree::Path(p) => collect_use_tree_types(&p.tree, out),
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    collect_use_tree_types(item, out);
+                }
+            }
+            syn::UseTree::Name(n) => {
+                let ident = n.ident.to_string();
+                if ident.chars().next().is_some_and(char::is_uppercase) {
+                    out.push(ident);
+                }
+            }
+            syn::UseTree::Rename(r) => {
+                let ident = r.rename.to_string();
+                if ident.chars().next().is_some_and(char::is_uppercase) {
+                    out.push(ident);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+
     let mut all_source_types = std::collections::HashSet::new();
     let mut missing = Vec::new();
 
@@ -891,11 +779,7 @@ fn all_wire_types_have_fixture_coverage() {
         let path = entry.path();
         let filename = path.file_name().unwrap().to_str().unwrap().to_string();
 
-        if !filename.ends_with(".rs")
-            || filename == "mod.rs"
-            || filename == "tests.rs"
-            || filename == "test_helpers.rs"
-        {
+        if !filename.ends_with(".rs") || filename == "tests.rs" || filename == "test_helpers.rs" {
             continue;
         }
 
@@ -905,24 +789,32 @@ fn all_wire_types_have_fixture_coverage() {
             syn::parse_file(&content).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
 
         for item in &file.items {
-            let name = match item {
+            let mut names = Vec::new();
+            match item {
                 syn::Item::Struct(s) if matches!(s.vis, syn::Visibility::Public(_)) => {
-                    s.ident.to_string()
+                    names.push(s.ident.to_string());
                 }
                 syn::Item::Enum(e) if matches!(e.vis, syn::Visibility::Public(_)) => {
-                    e.ident.to_string()
+                    names.push(e.ident.to_string());
+                }
+                syn::Item::Use(u)
+                    if filename == "mod.rs" && matches!(u.vis, syn::Visibility::Public(_)) =>
+                {
+                    collect_use_tree_types(&u.tree, &mut names);
                 }
                 _ => continue,
-            };
-
-            all_source_types.insert(name.clone());
-
-            if excluded_names.contains(name.as_str()) {
-                continue;
             }
 
-            if !contains_word(&test_sources, &name) {
-                missing.push(format!("  {name} (in wire_types/{filename})"));
+            for name in names {
+                all_source_types.insert(name.clone());
+
+                if excluded_names.contains(name.as_str()) {
+                    continue;
+                }
+
+                if !contains_word(&test_sources, &name) {
+                    missing.push(format!("  {name} (in wire_types/{filename})"));
+                }
             }
         }
     }

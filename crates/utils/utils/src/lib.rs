@@ -51,11 +51,18 @@ pub fn make_fmt_layer<S>() -> Box<dyn tracing_subscriber::Layer<S> + Send + Sync
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
+    make_fmt_layer_for(std::env::var("IRYS_LOG_FORMAT").ok().as_deref())
+}
+
+pub(crate) fn make_fmt_layer_for<S>(
+    format: Option<&str>,
+) -> Box<dyn tracing_subscriber::Layer<S> + Send + Sync>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
     use tracing_subscriber::{Layer as _, fmt::format::FmtSpan};
 
-    let use_json = std::env::var("IRYS_LOG_FORMAT")
-        .map(|v| v.eq_ignore_ascii_case("json"))
-        .unwrap_or(false);
+    let use_json = format.is_some_and(|v| v.eq_ignore_ascii_case("json"));
 
     if use_json {
         tracing_subscriber::fmt::layer()

@@ -5,12 +5,12 @@
 //! recall does not hold the disk: `recall_holds` stays clear and every IO
 //! that otherwise waits for a recall shares the disk with its preads.
 //!
-//! Presence rows and packed checksums are written only after this gap's
-//! `fdatasync`. `min_durable_interval_ms` can defer that pair. `0`, force,
-//! shutdown, drop, and the pending-byte headroom or ceiling do not. Recall
-//! does not wait on a deferred pair. `intervals.json` gets an `Interrupted`
-//! mark before the `pwrite`s. A completion is rewritten with the next
-//! write-ahead, on the persist interval, or on shutdown.
+//! Presence rows, packed checksums, and completed chunk-type intervals are
+//! committed atomically to RocksDB only after this gap's `fdatasync`.
+//! `min_durable_interval_ms` can defer that commit; `0`, force, shutdown, drop,
+//! and the pending-byte headroom or ceiling do not. Recall does not wait on a
+//! deferred commit. RocksDB records `Interrupted` for the written runs before
+//! the `pwrite`s so a crash before `fdatasync` reloads them as `Uninitialized`.
 //!
 //! Reset, a partition-hash change, `pause_data_writes`, and a write at the
 //! offset drop cached read-ahead pads. The generation has to match.
@@ -26,13 +26,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use irys_database::submodule::SubmoduleStore as _;
 use irys_packing::packing_xor_vec_u8;
 use irys_types::{ChunkDataPath, ChunkPathHash, PartitionChunkOffset, UnpackedChunk};
 use nodit::Interval;
 use std::os::unix::fs::FileExt as _;
 
-use super::{BatchEnqueueItem, ChunkType, StorageModule, WriteDataChunkError, WriteRun};
+use super::{
+    BatchEnqueueItem, ChunkType, IngressEnqueueError, IngressEnqueueOutcome, StorageModule,
+    WriteDataChunkError, WriteRun,
+};
 
 /// How long a caller waits for its entropy read before it gives up.
 const SWEEP_WAIT: Duration = Duration::from_secs(30);
@@ -44,7 +46,7 @@ const WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const INFLIGHT_DISK_OPS: usize = 3;
 /// Commands one storage module may have in the kernel at once. This is the
 /// block-queue depth. The service-time budget can stop earlier.
-const INFLIGHT_WRITES: usize = 64;
+pub(super) const INFLIGHT_WRITES: usize = 64;
 /// Pending chunks sorted by offset before one flush. A larger
 /// `num_writes_before_sync` widens the scan so later chunks are still joined.
 pub(super) const WRITE_REORDER_CHUNKS: usize = 1_000;
@@ -62,6 +64,17 @@ const SEEK_US: u64 = 2_600;
 const MEDIA_BYTES_PER_SEC: u64 = 182 * 1024 * 1024;
 /// In-flight packed writes and entropy reads must fit in this service time.
 const SERVICE_BUDGET_US: u64 = 500_000;
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn group_outcome(failed: Option<WriteDataChunkError>) -> Result<(), WriteDataChunkError> {
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
 
 fn service_us(count: u64, bytes: u64) -> u64 {
     let transfer = bytes.saturating_mul(1_000_000) / MEDIA_BYTES_PER_SEC;
@@ -118,7 +131,7 @@ impl DiskWake {
     }
 
     fn lock(&self) -> MutexGuard<'_, ()> {
-        self.inner.mu.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_unpoison(&self.inner.mu)
     }
 
     fn epoch(&self) -> u64 {
@@ -331,6 +344,17 @@ struct OccupiedChunk {
     waited: bool,
     notify: Option<SweepNotify>,
     selected: Vec<SelectedOffset>,
+}
+
+enum OccupyOutcome {
+    /// Reserved one or more entropy offsets for packing.
+    Occupied(OccupiedChunk),
+    /// No eligible live `Entropy` placement existed on this module.
+    NotWriteable,
+    /// At least one placement had a live `Entropy` interval, yet none could
+    /// be reserved (for example, pending packed `Data` is waiting to flush or
+    /// funding changed concurrently).
+    BlockedEntropy,
 }
 
 enum OccupyFailure {
@@ -562,7 +586,7 @@ impl LaneHandoff {
     }
 
     fn lock(&self) -> MutexGuard<'_, LaneHandoffState> {
-        self.mu.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_unpoison(&self.mu)
     }
 
     fn post(&self, force: bool, persist: bool) -> u64 {
@@ -709,61 +733,46 @@ struct SpanLoad {
 /// Test hold after an inflight entropy pread returns. Production builds omit it.
 #[cfg(test)]
 struct InflightPreadHold {
-    armed: Mutex<bool>,
-    arrived: Mutex<usize>,
-    arrived_cv: Condvar,
-    release: Mutex<bool>,
-    release_cv: Condvar,
+    state: Mutex<(bool, usize, bool)>,
+    cv: Condvar,
 }
 
 #[cfg(test)]
 impl InflightPreadHold {
     fn new() -> Self {
         Self {
-            armed: Mutex::new(false),
-            arrived: Mutex::new(0),
-            arrived_cv: Condvar::new(),
-            release: Mutex::new(false),
-            release_cv: Condvar::new(),
+            state: Mutex::new((false, 0, false)),
+            cv: Condvar::new(),
         }
     }
 
     fn arm(&self) {
-        *self.release.lock().unwrap_or_else(PoisonError::into_inner) = false;
-        *self.arrived.lock().unwrap_or_else(PoisonError::into_inner) = 0;
-        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        *lock_unpoison(&self.state) = (true, 0, false);
     }
 
     fn wait_after_pread(&self) {
-        if !*self.armed.lock().unwrap_or_else(PoisonError::into_inner) {
+        let mut s = lock_unpoison(&self.state);
+        if !s.0 {
             return;
         }
-        {
-            let mut arrived = self.arrived.lock().unwrap_or_else(PoisonError::into_inner);
-            *arrived = arrived.saturating_add(1);
-            self.arrived_cv.notify_all();
-        }
-        let mut release = self.release.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*release {
-            release = self
-                .release_cv
-                .wait(release)
-                .unwrap_or_else(PoisonError::into_inner);
+        s.1 = s.1.saturating_add(1);
+        self.cv.notify_all();
+        while !s.2 {
+            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     fn wait_arrived(&self, count: usize, timeout: Duration) -> bool {
-        let guard = self.arrived.lock().unwrap_or_else(PoisonError::into_inner);
-        let (guard, _) = self
-            .arrived_cv
-            .wait_timeout_while(guard, timeout, |arrived| *arrived < count)
+        let (s, _) = self
+            .cv
+            .wait_timeout_while(lock_unpoison(&self.state), timeout, |s| s.1 < count)
             .unwrap_or_else(PoisonError::into_inner);
-        *guard >= count
+        s.1 >= count
     }
 
     fn release(&self) {
-        *self.release.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.release_cv.notify_all();
+        lock_unpoison(&self.state).2 = true;
+        self.cv.notify_all();
     }
 }
 
@@ -887,18 +896,12 @@ impl DiskGate {
     /// Test drain bound. Production uses `SWEEP_WAIT`.
     #[cfg(test)]
     pub(super) fn set_sweep_wait_for_test(&self, wait: Duration) {
-        *self
-            .sweep_wait_override
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(wait);
+        *lock_unpoison(&self.sweep_wait_override) = Some(wait);
     }
 
     #[cfg(test)]
     fn sweep_wait_for_test(&self) -> Option<Duration> {
-        *self
-            .sweep_wait_override
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        *lock_unpoison(&self.sweep_wait_override)
     }
 
     /// The next sweep waits see a wake that arrived after `seen` was sampled.
@@ -908,47 +911,27 @@ impl DiskGate {
     }
 
     pub(super) fn bind_lane_thread(&self) {
-        let mut guard = self
-            .lane_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(std::thread::current().id());
+        *lock_unpoison(&self.lane_thread) = Some(std::thread::current().id());
     }
 
     pub(super) fn unbind_lane_thread(&self) {
-        let mut guard = self
-            .lane_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = None;
+        *lock_unpoison(&self.lane_thread) = None;
     }
 
     /// True on the thread that is inside `run_disk_lane`.
     pub(super) fn on_lane_thread(&self) -> bool {
-        let guard = self
-            .lane_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.as_ref() == Some(&std::thread::current().id())
+        lock_unpoison(&self.lane_thread).as_ref() == Some(&std::thread::current().id())
     }
 
     #[cfg(test)]
     pub(super) fn lane_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let guard = self
-            .lane_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard
+        *lock_unpoison(&self.lane_thread)
     }
 
     #[cfg(test)]
     pub(super) fn record_commit_thread(&self) {
         self.commit_calls.fetch_add(1, Ordering::SeqCst);
-        let mut guard = self
-            .last_commit_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(std::thread::current().id());
+        *lock_unpoison(&self.last_commit_thread) = Some(std::thread::current().id());
     }
 
     /// Commits that reached the `pwrite` section.
@@ -982,11 +965,7 @@ impl DiskGate {
 
     #[cfg(test)]
     pub(super) fn last_commit_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let guard = self
-            .last_commit_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard
+        *lock_unpoison(&self.last_commit_thread)
     }
 
     /// Ask the lane to drain every pending run. `Stopped` means this caller
@@ -1111,13 +1090,7 @@ impl DiskGate {
     /// Zero is not pending: the lane wait drops a zero timeout and then
     /// waits with no timeout, so an expired deadline must look unset.
     pub(super) fn write_retry_remaining(&self) -> Option<Duration> {
-        let at = {
-            let guard = self
-                .write_retry_at
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            (*guard)?
-        };
+        let at = (*lock_unpoison(&self.write_retry_at))?;
         let remain = at.saturating_duration_since(Instant::now());
         if remain.is_zero() { None } else { Some(remain) }
     }
@@ -1128,18 +1101,11 @@ impl DiskGate {
     }
 
     fn arm_write_retry(&self) {
-        let at = Instant::now() + WRITE_RETRY_BACKOFF;
-        *self
-            .write_retry_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(at);
+        *lock_unpoison(&self.write_retry_at) = Some(Instant::now() + WRITE_RETRY_BACKOFF);
     }
 
     fn clear_write_retry(&self) {
-        *self
-            .write_retry_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        *lock_unpoison(&self.write_retry_at) = None;
     }
 
     /// One tiny in-flight write. Tests use it so a short command stays queued.
@@ -1193,6 +1159,24 @@ impl DiskGate {
     /// A write hold also blocks a read: the flush already owns the disk.
     fn try_submit_read(&self, limit: usize, next_bytes: u64) -> bool {
         self.try_submit(limit, true, next_bytes)
+    }
+
+    /// Wait until exclusive I/O and in-flight ops finish, then reserve one read
+    /// slot of `next_bytes`. Returns `false` immediately if a mining recall or
+    /// packed-write hold takes priority before or during the wait.
+    fn submit_read_blocking(&self, next_bytes: u64) -> bool {
+        let mut guard = self.lock_wake();
+        loop {
+            if self.recall_holds() || self.writes_active() {
+                return false;
+            }
+            if !self.submit_blocked(1, true, next_bytes) {
+                self.disk_ops.fetch_add(1, Ordering::SeqCst);
+                self.inflight_bytes.fetch_add(next_bytes, Ordering::SeqCst);
+                return true;
+            }
+            guard = self.wake.wait(guard);
+        }
     }
 
     fn try_submit_write(&self, limit: usize, next_bytes: u64) -> bool {
@@ -1279,11 +1263,11 @@ impl DiskGate {
         }
     }
 
-    /// Block until `next_bytes` can be submitted, or a recall holds the disk.
-    /// The check and the wait share the wake lock.
-    fn wait_for_write_slot(&self, next_bytes: u64) {
+    /// Block until `next_bytes` can be submitted within `limit`, or a recall
+    /// holds the disk. The check and the wait share the wake lock.
+    fn wait_for_write_slot(&self, limit: usize, next_bytes: u64) {
         let mut guard = self.lock_wake();
-        while !self.recall_holds() && self.submit_blocked(INFLIGHT_WRITES, false, next_bytes) {
+        while !self.recall_holds() && self.submit_blocked(limit, false, next_bytes) {
             guard = self.wake.wait(guard);
         }
     }
@@ -1340,7 +1324,7 @@ impl DiskGate {
     }
 
     fn queue(&self) -> std::sync::MutexGuard<'_, SweepQueue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_unpoison(&self.queue)
     }
 
     #[cfg(feature = "bench")]
@@ -1414,7 +1398,7 @@ impl StorageModule {
     ) -> eyre::Result<super::RecallChunks> {
         let (chunks, rows) = {
             let _recall = self.disk.begin_recall();
-            self.read_chunks_inner(chunk_range, true, true)?
+            self.read_recall_inner(chunk_range, true)?
         };
         if let Err(error) = self.flush_after_recall() {
             tracing::error!(
@@ -1470,9 +1454,9 @@ impl StorageModule {
         }
         self.fold_memory_entropy();
         if self.disk.lane_running() {
-            self.sweep_inflight();
+            let _ = self.sweep_spans(INFLIGHT_WRITES, false);
         } else {
-            self.sweep_one();
+            let _ = self.sweep_one();
         }
     }
 
@@ -1501,6 +1485,103 @@ impl StorageModule {
         self.enqueue_unpacked_batch(chunks, WritePriority::Ingress)
     }
 
+    /// Single-lookup ingress enqueue for [`ModuleWritePolicy::Enqueue`].
+    ///
+    /// Resolves `partition_offsets_for_commitment_chunk` once and reuses those
+    /// offsets for occupancy / ceiling / pause / enqueue checks, eliminating
+    /// the duplicate RocksDB reads previously incurred by calling
+    /// `get_writeable_offsets`, `has_in_flight_index_for`, and
+    /// `enqueue_ingress_batch` separately.
+    pub fn enqueue_ingress_chunk(
+        &self,
+        chunk: &UnpackedChunk,
+    ) -> Result<IngressEnqueueOutcome, IngressEnqueueError> {
+        let Some(partition_offsets) = super::index_read_metrics::trace_index_read(
+            super::index_read_metrics::PLACEMENT,
+            || {
+                self.partition_offsets_for_commitment_chunk(
+                    chunk.data_commitment(&self.config.data_tree_geometry()),
+                    chunk.tx_offset,
+                )
+            },
+        )
+        .map_err(IngressEnqueueError::Lookup)?
+        else {
+            return Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false });
+        };
+
+        if partition_offsets.is_empty() {
+            return Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false });
+        }
+
+        // Preserve exact ceiling / pause semantics: modules with no writeable
+        // entropy offsets for this chunk return `NotWriteable` rather than
+        // reporting `AtMemoryCeiling` or `WritesPaused`.
+        let at_ceiling = self.pending_write_bytes() >= self.pending_memory_ceiling_bytes();
+        let writes_paused = self.data_writes_paused();
+        if at_ceiling || writes_paused {
+            let (has_writeable, in_flight) = self.inspect_offset_writeability(&partition_offsets);
+            if !has_writeable {
+                return Ok(IngressEnqueueOutcome::NotWriteable { in_flight });
+            }
+            return Ok(if at_ceiling {
+                IngressEnqueueOutcome::AtMemoryCeiling
+            } else {
+                IngressEnqueueOutcome::WritesPaused
+            });
+        }
+
+        match self.occupy_unpacked_with_offsets(
+            chunk,
+            partition_offsets,
+            WritePriority::Ingress,
+            false,
+            None,
+        ) {
+            Ok(OccupyOutcome::Occupied(occupied)) => match self.push_occupied(vec![occupied]) {
+                Ok(_) => Ok(IngressEnqueueOutcome::Queued),
+                Err(WriteDataChunkError::WritesPaused) => Ok(IngressEnqueueOutcome::WritesPaused),
+                Err(error) => Err(IngressEnqueueError::Write(error)),
+            },
+            Ok(OccupyOutcome::NotWriteable) => {
+                Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false })
+            }
+            Ok(OccupyOutcome::BlockedEntropy) | Err(OccupyFailure::InFlight) => {
+                Ok(IngressEnqueueOutcome::NotWriteable { in_flight: true })
+            }
+            Err(OccupyFailure::Write(WriteDataChunkError::WritesPaused)) => {
+                Ok(IngressEnqueueOutcome::WritesPaused)
+            }
+            Err(OccupyFailure::Write(error)) => Err(IngressEnqueueError::Write(error)),
+        }
+    }
+
+    fn inspect_offset_writeability(
+        &self,
+        partition_offsets: &[PartitionChunkOffset],
+    ) -> (bool, bool) {
+        let intervals = self.intervals.read().unwrap();
+        let entropy_offsets: Vec<_> = partition_offsets
+            .iter()
+            .copied()
+            .filter(|offset| {
+                intervals
+                    .get_at_point(*offset)
+                    .is_some_and(|ty| *ty == ChunkType::Entropy)
+            })
+            .collect();
+        drop(intervals);
+        let pending = self.pending_writes.read().unwrap();
+        let has_writeable = entropy_offsets
+            .iter()
+            .any(|offset| !pending.occupancy.contains_key(offset));
+        let in_flight = !has_writeable
+            && partition_offsets
+                .iter()
+                .any(|offset| pending.occupancy.contains_key(offset));
+        (has_writeable, in_flight)
+    }
+
     pub(super) fn enqueue_unpacked(
         &self,
         chunk: &UnpackedChunk,
@@ -1518,11 +1599,11 @@ impl StorageModule {
         notify: Option<SweepNotify>,
     ) -> Result<Option<u64>, WriteDataChunkError> {
         match self.occupy_unpacked(chunk, priority, waited, notify) {
-            Ok(Some(occupied)) => {
+            Ok(OccupyOutcome::Occupied(occupied)) => {
                 let groups = self.push_occupied(vec![occupied])?;
                 Ok(groups.into_iter().next())
             }
-            Ok(None) => Ok(None),
+            Ok(OccupyOutcome::NotWriteable | OccupyOutcome::BlockedEntropy) => Ok(None),
             Err(OccupyFailure::InFlight) => Err(WriteDataChunkError::Backpressure),
             Err(OccupyFailure::Write(error)) => Err(error),
         }
@@ -1538,7 +1619,7 @@ impl StorageModule {
         let mut items = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             match self.occupy_unpacked(chunk, priority, false, None) {
-                Ok(Some(occupied)) => {
+                Ok(OccupyOutcome::Occupied(occupied)) => {
                     let offsets = occupied
                         .selected
                         .iter()
@@ -1547,7 +1628,9 @@ impl StorageModule {
                     held.push(occupied);
                     items.push(BatchEnqueueItem::Queued(offsets));
                 }
-                Ok(None) => items.push(BatchEnqueueItem::NotQueued),
+                Ok(OccupyOutcome::NotWriteable | OccupyOutcome::BlockedEntropy) => {
+                    items.push(BatchEnqueueItem::NotQueued);
+                }
                 // Nothing was reserved. The caller retries this body.
                 Err(OccupyFailure::InFlight) => items.push(BatchEnqueueItem::NotQueued),
                 Err(OccupyFailure::Write(WriteDataChunkError::DataRootNotFound)) => {
@@ -1576,7 +1659,7 @@ impl StorageModule {
         priority: WritePriority,
         waited: bool,
         notify: Option<SweepNotify>,
-    ) -> Result<Option<OccupiedChunk>, OccupyFailure> {
+    ) -> Result<OccupyOutcome, OccupyFailure> {
         if self.data_writes_paused() {
             return Err(OccupyFailure::Write(WriteDataChunkError::WritesPaused));
         }
@@ -1595,12 +1678,19 @@ impl StorageModule {
             }
             Err(error) => return Err(OccupyFailure::Write(error.into())),
         };
+        self.occupy_unpacked_with_offsets(chunk, partition_offsets, priority, waited, notify)
+    }
+
+    fn occupy_unpacked_with_offsets(
+        &self,
+        chunk: &UnpackedChunk,
+        partition_offsets: Vec<PartitionChunkOffset>,
+        priority: WritePriority,
+        waited: bool,
+        notify: Option<SweepNotify>,
+    ) -> Result<OccupyOutcome, OccupyFailure> {
         #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_sync_paused(super::SyncPausePoint::AfterOccupyResolved);
-
-        let data_path = Arc::new(chunk.data_path.0.clone());
-        let path_hash = UnpackedChunk::hash_data_path(&data_path);
-        let unpacked = Arc::new(chunk.bytes.0.clone());
 
         let chunk_size = self.config.consensus.chunk_size;
         let num_chunks_in_partition = self.partition_chunks();
@@ -1734,11 +1824,21 @@ impl StorageModule {
                 ));
             }
             if selected.is_empty() {
-                return Ok(None);
+                return Ok(if !disk_entropy.is_empty() {
+                    OccupyOutcome::BlockedEntropy
+                } else {
+                    OccupyOutcome::NotWriteable
+                });
             }
-            let queued = unpacked.len() as u64 * selected.len() as u64;
+            let queued = chunk.bytes.0.len() as u64 * selected.len() as u64;
             pending.queued_unpacked_bytes = pending.queued_unpacked_bytes.saturating_add(queued);
         }
+
+        // Only clone the 256 KiB body and hash the proof once at least one
+        // offset was actually reserved (and outside `pending_writes`).
+        let data_path = Arc::new(chunk.data_path.0.clone());
+        let path_hash = UnpackedChunk::hash_data_path(&data_path);
+        let unpacked = Arc::new(chunk.bytes.0.clone());
 
         // Not queued yet. A newer entropy write can durable-point in this gap.
         #[cfg(any(test, feature = "test-utils"))]
@@ -1746,7 +1846,7 @@ impl StorageModule {
             .entropy_pack_pause
             .wait_if(EntropyPackPause::AfterEntropyCopied);
 
-        Ok(Some(OccupiedChunk {
+        Ok(OccupyOutcome::Occupied(OccupiedChunk {
             unpacked,
             data_path,
             path_hash,
@@ -1873,13 +1973,10 @@ impl StorageModule {
             if let Some(result) = self.take_group_result(group) {
                 return result;
             }
-            let wake_by = self
-                .read_grace_remaining()
-                .filter(|delay| !delay.is_zero())
-                .and_then(|delay| Instant::now().checked_add(delay))
-                .map(|at| at.min(deadline))
-                .unwrap_or(deadline);
-            self.wait_until_epoch_advances(seen, wake_by);
+            if self.can_sweep_now() {
+                continue;
+            }
+            self.wait_for_sweep_wake(seen, deadline);
         }
     }
 
@@ -1968,21 +2065,38 @@ impl StorageModule {
             if self.entropy_idle() {
                 return;
             }
+            if self.can_sweep_now() {
+                continue;
+            }
             // A young short span is not eligible yet. Sleep only until the
             // grace ends, then issue it. The sweep give-up is still the bound
             // when the span never becomes eligible.
-            let wake_by = self
-                .read_grace_remaining()
-                .filter(|delay| !delay.is_zero())
-                .and_then(|delay| Instant::now().checked_add(delay))
-                .map(|at| at.min(overall))
-                .unwrap_or(overall);
-            self.wait_until_epoch_advances(seen, wake_by);
+            self.wait_for_sweep_wake(seen, overall);
             if Instant::now() >= overall {
                 tracing::warn!("entropy queue did not drain");
                 return;
             }
         }
+    }
+
+    /// True if the disk and sweep lock are free and queued entropy work is
+    /// already eligible. Checked after sampling the wake epoch so a blocker
+    /// clearing between `sweep_one` returning `false` and sampling `seen`
+    /// cannot cause a lost wake.
+    fn can_sweep_now(&self) -> bool {
+        self.disk.chunk_disk_idle()
+            && self.disk.sweep_lock_free()
+            && (self.memory_entropy_can_fold() || self.has_ready_disk_span())
+    }
+
+    fn wait_for_sweep_wake(&self, seen: u64, deadline: Instant) {
+        let wake_by = self
+            .read_grace_remaining()
+            .filter(|delay| !delay.is_zero())
+            .and_then(|delay| Instant::now().checked_add(delay))
+            .map(|at| at.min(deadline))
+            .unwrap_or(deadline);
+        self.wait_until_epoch_advances(seen, wake_by);
     }
 
     /// Pack a reread that was blocked on rows a force flush just committed,
@@ -2090,10 +2204,7 @@ impl StorageModule {
             return None;
         }
         let entry = queue.groups.remove(&group)?;
-        Some(match entry.failed {
-            Some(error) => Err(error),
-            None => Ok(()),
-        })
+        Some(group_outcome(entry.failed))
     }
 
     fn take_group_result(&self, group: u64) -> Option<Result<(), WriteDataChunkError>> {
@@ -2106,10 +2217,7 @@ impl StorageModule {
             return None;
         }
         let entry = queue.groups.remove(&group)?;
-        Some(match entry.failed {
-            Some(error) => Err(error),
-            None => Ok(()),
-        })
+        Some(group_outcome(entry.failed))
     }
 
     /// XOR entropy that is already buffered. No `chunks.dat` read.
@@ -2172,6 +2280,17 @@ impl StorageModule {
     /// A short span waits out the read grace. Recall and a packed-write hold
     /// still gate it.
     fn sweep_one(&self) -> bool {
+        self.sweep_spans(1, true)
+    }
+
+    /// Entropy preads up to `max_inflight` (bounded by the service budget), in
+    /// offset order. A short span is included once it is past the read grace or
+    /// it already meets the batch target. Recall, a packed-write hold, and the
+    /// in-flight budget still stop the pass. Synchronous callers (`synchronous
+    /// = true`) wait for exclusive file I/O instead of returning early so they
+    /// cannot miss its release wake. XOR and index submits run only after the
+    /// preads return.
+    fn sweep_spans(&self, max_inflight: usize, synchronous: bool) -> bool {
         let Some(_busy) = self.disk.try_sweep_busy() else {
             return false;
         };
@@ -2179,80 +2298,10 @@ impl StorageModule {
             return false;
         }
         let chunk_size = self.config.consensus.chunk_size.max(1);
-        let Some(span) = self.take_ready_span() else {
-            return false;
-        };
-        if self.span_blocked_on_pending(&span) {
-            self.restore_span(span);
-            return false;
-        }
-        if self.disk.recall_holds() || self.disk.writes_active() {
-            self.restore_span(span);
-            return false;
-        }
-
-        let start = span[0].offset;
-        let read_end = self.issued_read_end(&span);
-        let chunk_len = chunk_size as usize;
-        let span_chunks = (read_end.0 - start.0 + 1) as usize;
-        let (file_arc, file_offset) = match self.locate_io(start, true) {
-            Ok((file, offset, _)) => (file, offset),
-            Err(error) => {
-                let error = WriteDataChunkError::Other(error);
-                self.fail_span(span, &error);
-                return true;
-            }
-        };
-        let mut buf = vec![0_u8; span_chunks.saturating_mul(chunk_len)];
-        // A recall or flush that arrived after the span was taken goes
-        // first. Put the span back and let the caller wait, so this sweep
-        // does not sit inside a recall that never goes idle.
-        if self.disk.writes_active() || self.disk.recall_holds() {
-            self.restore_span(span);
-            return false;
-        }
-        let file = self.disk.lock_chunks(&file_arc);
-        if self.disk.recall_holds() || self.disk.writes_active() {
-            drop(file);
-            self.restore_span(span);
-            return false;
-        }
-        self.note_issued_entropy_pread(span.len(), buf.len() as u64);
-        if let Err(error) = file.read_exact_at(&mut buf, file_offset) {
-            drop(file);
-            let error = WriteDataChunkError::Other(eyre::eyre!(
-                "entropy sweep at offset {start} count {span_chunks}: {error}"
-            ));
-            self.fail_span(span, &error);
-            return true;
-        }
-        // The pread has returned. A pause or a later span's XOR is not part
-        // of this span's queue time.
-        let read_done = Instant::now();
-        // Captured before the file lock drops. A later entropy pwrite needs
-        // that lock, so it cannot land and then hide behind this value.
-        let entropy_epoch = self.entropy_write_epoch.load(Ordering::SeqCst);
-        drop(file);
-        #[cfg(test)]
-        self.wait_if_sync_paused(super::SyncPausePoint::AfterEntropyPread);
-        self.finish_span_read(span, start, &buf, entropy_epoch, read_done);
-        true
-    }
-
-    /// Entropy preads up to the service budget, in offset order. A short span
-    /// is included once it is past the read grace or it already meets the
-    /// batch target. Recall, a packed-write hold, and the in-flight budget
-    /// still stop the pass. The lane thread XORs and submits the index only
-    /// after those calls return.
-    fn sweep_inflight(&self) {
-        if self.disk.recall_holds() || self.disk.writes_active() {
-            return;
-        }
-        let chunk_size = self.config.consensus.chunk_size.max(1);
         let mut spans = Vec::new();
         let mut read_ends = Vec::new();
-        let mut guards = Vec::with_capacity(INFLIGHT_WRITES);
-        while spans.len() < INFLIGHT_WRITES {
+        let mut guards = Vec::with_capacity(max_inflight);
+        while spans.len() < max_inflight {
             if self.disk.recall_holds() || self.disk.writes_active() {
                 break;
             }
@@ -2271,7 +2320,12 @@ impl StorageModule {
                 span[span.len() - 1].offset
             };
             let bytes = span_command_bytes(span[0].offset.0, read_end.0, chunk_size);
-            if !self.disk.try_submit_read(INFLIGHT_WRITES, bytes) {
+            let submitted = if synchronous {
+                self.disk.submit_read_blocking(bytes)
+            } else {
+                self.disk.try_submit_read(max_inflight, bytes)
+            };
+            if !submitted {
                 self.restore_span(span);
                 break;
             }
@@ -2283,21 +2337,35 @@ impl StorageModule {
             });
         }
         if spans.is_empty() {
-            return;
+            return false;
         }
-        let results = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(spans.len());
-            for ((span, read_end), guard) in spans.iter().zip(read_ends).zip(guards) {
-                handles.push(scope.spawn(move || {
-                    let _guard = guard;
-                    self.read_span_inflight(span, read_end)
-                }));
+        let results = if spans.len() == 1 {
+            let read_end = read_ends.pop().expect("single read_end");
+            let guard = guards.pop().expect("single guard");
+            let result = {
+                let _guard = guard;
+                self.read_span_inflight(&spans[0], read_end)
+            };
+            #[cfg(test)]
+            if synchronous && result.is_ok() {
+                self.wait_if_sync_paused(super::SyncPausePoint::AfterEntropyPread);
             }
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("entropy pread"))
-                .collect::<Vec<_>>()
-        });
+            vec![result]
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(spans.len());
+                for ((span, read_end), guard) in spans.iter().zip(read_ends).zip(guards) {
+                    handles.push(scope.spawn(move || {
+                        let _guard = guard;
+                        self.read_span_inflight(span, read_end)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("entropy pread"))
+                    .collect::<Vec<_>>()
+            })
+        };
         for (span, result) in spans.into_iter().zip(results) {
             match result {
                 Ok(load) => self.finish_span_read(
@@ -2310,6 +2378,12 @@ impl StorageModule {
                 Err(error) => self.fail_span(span, &error),
             }
         }
+        true
+    }
+
+    #[cfg(test)]
+    fn sweep_inflight(&self) {
+        let _ = self.sweep_spans(INFLIGHT_WRITES, false);
     }
 
     fn read_span_inflight(
@@ -2342,11 +2416,7 @@ impl StorageModule {
         // note and before the test hold. The hold is after the pread, and
         // the join waits for every span, so a stamp here is this span's return.
         #[cfg(test)]
-        self.disk
-            .span_pread_returned
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((start.0, Instant::now()));
+        lock_unpoison(&self.disk.span_pread_returned).push((start.0, Instant::now()));
         let read_done = Instant::now();
         #[cfg(test)]
         self.disk.inflight_pread_hold.wait_after_pread();
@@ -2367,11 +2437,7 @@ impl StorageModule {
         read_done: Instant,
     ) {
         #[cfg(test)]
-        self.disk
-            .span_read_done
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((start.0, read_done));
+        lock_unpoison(&self.disk.span_read_done).push((start.0, read_done));
         let chunk_len = self.config.consensus.chunk_size.max(1) as usize;
         let mut failed_groups = std::collections::HashSet::new();
         let mut accepted = Vec::new();
@@ -2384,8 +2450,7 @@ impl StorageModule {
             }
             if let Some(error) = self.injected_entropy_read_error() {
                 failed_groups.insert(group);
-                self.fail_slot(slot, error);
-                self.fail_queued_group(group);
+                self.fail_slot_and_group(slot, error);
                 continue;
             }
             let start_index = (slot.offset.0 - start.0) as usize * chunk_len;
@@ -2397,8 +2462,7 @@ impl StorageModule {
                     }
                 } else {
                     failed_groups.insert(group);
-                    self.fail_slot(slot, error);
-                    self.fail_queued_group(group);
+                    self.fail_slot_and_group(slot, error);
                 }
                 continue;
             }
@@ -2407,9 +2471,7 @@ impl StorageModule {
         let mut pending_submit = Vec::with_capacity(accepted.len());
         for (slot, entropy) in accepted {
             if failed_groups.contains(&slot.group) {
-                let group = slot.group;
-                self.fail_slot(slot, WriteDataChunkError::WritesPaused);
-                self.fail_queued_group(group);
+                self.fail_slot_and_group(slot, WriteDataChunkError::WritesPaused);
                 continue;
             }
             pending_submit.push((slot, entropy));
@@ -2422,9 +2484,7 @@ impl StorageModule {
             Err(error) => {
                 let error = WriteDataChunkError::Other(error);
                 for (slot, _) in pending_submit {
-                    let group = slot.group;
-                    self.fail_slot(slot, clone_error(&error));
-                    self.fail_queued_group(group);
+                    self.fail_slot_and_group(slot, clone_error(&error));
                 }
                 return;
             }
@@ -2665,9 +2725,7 @@ impl StorageModule {
 
     fn fail_span(&self, span: Vec<SweepSlot>, error: &WriteDataChunkError) {
         for slot in span {
-            let group = slot.group;
-            self.fail_slot(slot, clone_error(error));
-            self.fail_queued_group(group);
+            self.fail_slot_and_group(slot, clone_error(error));
         }
     }
 
@@ -2823,13 +2881,11 @@ impl StorageModule {
     }
 
     fn pack_one(&self, slot: SweepSlot) {
-        let group = slot.group;
         if let Err(error) = self.slot_still_valid(&slot, None) {
             if matches!(error, WriteDataChunkError::Backpressure) {
                 let _ = self.reject_backpressure(slot, true);
             } else {
-                self.fail_slot(slot, error);
-                self.fail_queued_group(group);
+                self.fail_slot_and_group(slot, error);
             }
             return;
         }
@@ -2838,11 +2894,10 @@ impl StorageModule {
             .clone()
             .or_else(|| slot.cached_entropy.clone())
         else {
-            self.fail_slot(
+            self.fail_slot_and_group(
                 slot,
                 WriteDataChunkError::Other(eyre::eyre!("missing buffered entropy")),
             );
-            self.fail_queued_group(group);
             return;
         };
         self.submit_packed(slot, entropy, None);
@@ -2868,8 +2923,7 @@ impl StorageModule {
             if matches!(error, WriteDataChunkError::Backpressure) {
                 let _ = self.reject_backpressure(slot, true);
             } else {
-                self.fail_slot(slot, error);
-                self.fail_queued_group(group);
+                self.fail_slot_and_group(slot, error);
             }
             return;
         }
@@ -2882,23 +2936,21 @@ impl StorageModule {
         // Failing here leaves no pending bytes and no index row.
         #[cfg(any(test, feature = "test-utils"))]
         if self.take_index_commit_failure() {
-            self.fail_slot(
+            self.fail_slot_and_group(
                 slot,
                 WriteDataChunkError::Other(eyre::eyre!("injected index commit failure")),
             );
-            self.fail_queued_group(group);
             return;
         }
         let offset = slot.offset;
         let copied_pad = slot.pending_entropy.is_none();
         if self.submodules.get_key_value_at_point(offset).is_err() {
-            self.fail_slot(
+            self.fail_slot_and_group(
                 slot,
                 WriteDataChunkError::Other(eyre::eyre!(
                     "No submodule found for Partition Offset {offset:?}"
                 )),
             );
-            self.fail_queued_group(group);
             return;
         }
         let pack_started = Instant::now();
@@ -2906,8 +2958,7 @@ impl StorageModule {
         let packed = match packing_xor_vec_u8(entropy, &slot.unpacked) {
             Ok(packed) => packed,
             Err(error) => {
-                self.fail_slot(slot, WriteDataChunkError::Other(error));
-                self.fail_queued_group(group);
+                self.fail_slot_and_group(slot, WriteDataChunkError::Other(error));
                 return;
             }
         };
@@ -2963,11 +3014,7 @@ impl StorageModule {
     fn note_ingress_stage(&self, stage: &'static str, elapsed: Duration) {
         super::super::index_read_metrics::note_ingest_stage(stage, elapsed);
         #[cfg(test)]
-        self.disk
-            .ingest_stages
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((stage, elapsed));
+        lock_unpoison(&self.disk.ingest_stages).push((stage, elapsed));
     }
 
     fn slot_still_valid(
@@ -3040,6 +3087,12 @@ impl StorageModule {
         self.mark_group_slot_done(slot.group, Some(error));
     }
 
+    fn fail_slot_and_group(&self, slot: SweepSlot, error: WriteDataChunkError) {
+        let group = slot.group;
+        self.fail_slot(slot, error);
+        self.fail_queued_group(group);
+    }
+
     fn fail_queued_group(&self, group: u64) {
         self.fail_slots(
             |slot| slot.group == group,
@@ -3103,13 +3156,9 @@ impl StorageModule {
             if let Some((notify, failed)) = finish {
                 queue.groups.remove(&group);
                 if let Some(tx) = notify {
-                    let result = match failed {
-                        Some(error) => Err(error),
-                        None => Ok(()),
-                    };
                     // Send before the queue lock drops so a timed-out waiter
                     // that then calls try_recv cannot miss this result.
-                    let _ = tx.send(result);
+                    let _ = tx.send(group_outcome(failed));
                 }
             }
         }
@@ -3193,6 +3242,7 @@ impl StorageModule {
             }
             pending.insert(offset, (packed, ChunkType::Data));
             pending.priorities.insert(offset, priority);
+            pending.skipped_uncovered.remove(&offset);
             self.entropy_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3282,8 +3332,7 @@ impl StorageModule {
             Ok(()) => true,
             Err(slot) => {
                 if occupancy_held {
-                    self.fail_slot(slot, WriteDataChunkError::Backpressure);
-                    self.fail_queued_group(group);
+                    self.fail_slot_and_group(slot, WriteDataChunkError::Backpressure);
                 } else {
                     self.mark_group_slot_done(group, Some(WriteDataChunkError::Backpressure));
                 }
@@ -3407,10 +3456,7 @@ impl StorageModule {
 
     #[cfg(test)]
     pub(super) fn entropy_cache_offsets_for_test(&self) -> Vec<u32> {
-        let cache = self
-            .entropy_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let cache = lock_unpoison(&self.entropy_cache);
         let mut offsets: Vec<u32> = cache.pads.keys().map(|offset| offset.0).collect();
         offsets.sort_unstable();
         offsets
@@ -3421,17 +3467,24 @@ impl StorageModule {
         self.disk.queue().slots.len()
     }
 
-    /// Lane path. Up to `INFLIGHT_WRITES` pwrites share the module file.
-    /// A recall that holds the disk stops new submits. Calls already
-    /// submitted keep running.
-    pub(super) fn write_runs_window(&self, runs: &[WriteRun]) -> eyre::Result<()> {
+    /// Up to `max_inflight` (clamped to `1..=INFLIGHT_WRITES`) pwrites share
+    /// the module file. No-lane callers pass `1`, preserving sequential failure
+    /// propagation and recall preemption between runs; the lane passes
+    /// `INFLIGHT_WRITES`. A recall that holds the disk stops new submits; calls
+    /// already submitted keep running.
+    pub(super) fn write_runs_window(
+        &self,
+        runs: &[WriteRun],
+        max_inflight: usize,
+    ) -> eyre::Result<()> {
+        let limit = max_inflight.clamp(1, INFLIGHT_WRITES);
         self.disk.wait_until_idle();
         let mut next = 0;
         while next < runs.len() {
-            let mut guards = Vec::with_capacity(INFLIGHT_WRITES);
-            while guards.len() < INFLIGHT_WRITES && next + guards.len() < runs.len() {
+            let mut guards = Vec::with_capacity(limit);
+            while guards.len() < limit && next + guards.len() < runs.len() {
                 let bytes = runs[next + guards.len()].bytes.len() as u64;
-                if self.disk.recall_holds() || !self.disk.try_submit_write(INFLIGHT_WRITES, bytes) {
+                if self.disk.recall_holds() || !self.disk.try_submit_write(limit, bytes) {
                     break;
                 }
                 guards.push(OpGuard {
@@ -3444,7 +3497,7 @@ impl StorageModule {
                     self.disk.yield_to_recall();
                 } else {
                     let bytes = runs[next].bytes.len() as u64;
-                    self.disk.wait_for_write_slot(bytes);
+                    self.disk.wait_for_write_slot(limit, bytes);
                 }
                 continue;
             }
@@ -3453,23 +3506,30 @@ impl StorageModule {
             // A worker panic must return here. `commit_pending_runs` still
             // holds `sync_in_progress`. Unwinding that guard poisons it, and
             // later flushes and `reset` cannot take the lock.
-            let results = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(reserved);
-                for (run, guard) in batch.iter().zip(guards) {
-                    handles.push(scope.spawn(move || {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.pwrite_run_inflight(run, guard)
-                        }))
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|handle| match handle.join() {
-                        Ok(Ok(result)) => result,
-                        Ok(Err(_)) | Err(_) => Err(eyre::eyre!("chunk write panicked")),
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let run_one = |run: &WriteRun, guard: OpGuard<'_>| match std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| self.pwrite_run_inflight(run, guard)),
+            ) {
+                Ok(result) => result,
+                Err(_) => Err(eyre::eyre!("chunk write panicked")),
+            };
+            let results = if reserved == 1 {
+                let guard = guards.pop().expect("single guard");
+                vec![run_one(&batch[0], guard)]
+            } else {
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(reserved);
+                    for (run, guard) in batch.iter().zip(guards) {
+                        handles.push(scope.spawn(move || run_one(run, guard)));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| match handle.join() {
+                            Ok(result) => result,
+                            Err(_) => Err(eyre::eyre!("chunk write panicked")),
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
             next += reserved;
             for result in results {
                 result?;
@@ -3685,6 +3745,9 @@ impl StorageModule {
         if let Some(remain) = self.disk.write_retry_remaining() {
             return Some(remain);
         }
+        if let Some(remain) = self.deferred_write_window_remaining(&pending) {
+            return Some(remain);
+        }
         if self.disk.chunk_disk_idle() {
             return Some(Duration::ZERO);
         }
@@ -3743,13 +3806,12 @@ impl StorageModule {
         }
     }
 
-    /// Soonest of the write grace, the read grace, and a due interval
-    /// completion. `None` only when nothing is waiting on a timer.
+    /// Soonest of the write grace, the read grace, and a deferred durable point.
+    /// `None` only when nothing is waiting on a timer.
     fn lane_grace_remaining(&self) -> Option<Duration> {
         [
             self.write_grace_remaining(),
             self.read_grace_remaining(),
-            self.interval_flush_remaining(),
             self.durable_point_remaining(),
         ]
         .into_iter()
@@ -3768,12 +3830,6 @@ impl StorageModule {
             || self.pending_run_ready()
             || self.has_ready_disk_span()
         {
-            return true;
-        }
-        // A due interval completion rewrites even when no chunk is queued.
-        // Zero remaining must count as ready: `wait_until_lane_event` treats
-        // a zero grace as "wait for a notify".
-        if self.interval_flush_remaining() == Some(Duration::ZERO) {
             return true;
         }
         // A deferred durable point becomes ready when its interval elapses,
@@ -3804,22 +3860,9 @@ impl StorageModule {
         if self.disk.recall_holds() {
             return;
         }
-        // Completion rewrites wait out an active recall, so a recall that is
-        // already waiting is not blocked on the interval file.
-        if let Err(error) = self.flush_interval_completions_locked(false) {
-            tracing::error!(
-                "Couldn't rewrite intervals for storage_module {}: {error}",
-                self.id
-            );
-        }
-        // A recall can arrive during the interval rewrite. It owns the disk
-        // before this pass writes or reads entropy.
-        if self.disk.recall_holds() {
-            return;
-        }
-        // An external flush or interval rewrite runs here, before this pass
+        // An external flush or interval write runs here, before this pass
         // chooses a chunk command. A recall above skips it until the `pread`
-        // returns, so the mining read is not cut by the file update.
+        // returns, so the mining read is not cut by the index update.
         self.service_lane_handoff();
         // Capture this before the flush clears it. Entropy stays behind an
         // owed recall flush so the waiting recall gets the disk next.
@@ -3902,7 +3945,7 @@ impl StorageModule {
                 }
             }
             if request.persist
-                && let Err(cause) = self.persist_intervals_authoritative(false)
+                && let Err(cause) = self.persist_intervals_to_db()
             {
                 tracing::error!(
                     "Couldn't write intervals for storage_module {}: {cause}",
@@ -3925,7 +3968,7 @@ impl StorageModule {
         self.service_lane_handoff();
         match self.force_sync_pending_chunks() {
             Ok(()) => {
-                if let Err(error) = self.persist_intervals_authoritative(false) {
+                if let Err(error) = self.persist_intervals_to_db() {
                     tracing::error!(
                         "Couldn't persist intervals for storage module {} on disk lane stop: {error}",
                         self.id
@@ -4031,8 +4074,8 @@ fn clone_error(error: &WriteDataChunkError) -> WriteDataChunkError {
 
 #[cfg(test)]
 mod tests {
-    use irys_types::DataRoot;
     use std::{
+        os::unix::fs::FileExt as _,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -4042,482 +4085,37 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{DiskGate, INFLIGHT_DISK_OPS, INFLIGHT_WRITES};
+    use super::super::{
+        BatchEnqueueItem, ChunkType, IngressEnqueueOutcome, StorageModule, SyncPausePoint,
+        WriteDataChunkError, WrittenAhead,
+    };
+    use super::{DiskGate, EntropyPackPause, INFLIGHT_DISK_OPS, INFLIGHT_WRITES, WritePriority};
+    use irys_testing_utils::utils::tempfile::TempDir;
     use irys_types::{
-        ConsensusConfig, ConsensusOptions, DataTransactionHeader, DataTransactionHeaderV1, H256,
-        LedgerChunkOffset, LedgerChunkRange, NodeConfig, PartitionChunkOffset, StorageSyncConfig,
-        TxChunkOffset, UnpackedChunk, ledger_chunk_offset_ii,
+        ConsensusConfig, ConsensusOptions, DataRoot, DataTransactionHeader,
+        DataTransactionHeaderV1, H256, LedgerChunkOffset, LedgerChunkRange, NodeConfig,
+        PartitionChunkOffset, StorageSyncConfig, TxChunkOffset, UnpackedChunk,
+        ledger_chunk_offset_ii,
     };
     use nodit::interval::ii;
+    use rstest::rstest;
 
-    /// An `Instant` this far in the past. The clock cannot go backwards.
+    use EntropyPackPause::{AfterEntropyCopied as CopyPause, BeforePackXor as XorPause};
+
+    fn off(n: u32) -> PartitionChunkOffset {
+        PartitionChunkOffset(n)
+    }
+
     fn ago(age: Duration) -> Instant {
-        Instant::now()
-            .checked_sub(age)
-            .expect("test age fits in Instant")
+        Instant::now().checked_sub(age).expect("test age fits")
     }
 
-    #[test]
-    fn write_window_stops_at_the_inflight_limit() {
-        let disk = DiskGate::new(true);
-        for _ in 0..INFLIGHT_WRITES {
-            assert!(disk.try_submit_write(INFLIGHT_WRITES, 0));
-        }
-        assert!(!disk.try_submit_write(INFLIGHT_WRITES, 0));
-        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), INFLIGHT_WRITES);
-        for _ in 0..INFLIGHT_WRITES {
-            disk.finish_op(0);
-        }
-        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), 0);
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
     }
 
-    #[test]
-    fn recall_starts_while_a_write_is_inflight() {
-        let disk = Arc::new(DiskGate::new(true));
-        assert!(disk.try_submit_write(INFLIGHT_WRITES, 0));
-        let waiting = Arc::clone(&disk);
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let recall = thread::spawn(move || {
-            let hold = waiting.begin_recall();
-            entered_tx.send(()).expect("recall entered");
-            release_rx.recv().expect("release");
-            drop(hold);
-        });
-
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("recall waited for the inflight write");
-        assert!(disk.recall_holds());
-        assert!(!disk.try_submit_write(INFLIGHT_WRITES, 0));
-        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), 1);
-        release_tx.send(()).expect("release send");
-        recall.join().expect("recall thread");
-        assert!(!disk.recall_holds());
-        disk.finish_op(0);
-        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), 0);
-    }
-
-    /// A recall that does not hold the disk is not waited on: other IO
-    /// shares the disk with the recall preads and the yields return at once.
-    #[test]
-    fn shared_disk_recall_does_not_hold_the_disk() {
-        let disk = DiskGate::new(false);
-        let _recall = disk.begin_recall();
-        assert_eq!(disk.recall_waiters.load(Ordering::SeqCst), 1);
-        assert!(!disk.recall_holds());
-        // No recall hold means the disk is idle for grace purposes and open
-        // for new submits while the recall preads run.
-        assert!(disk.chunk_disk_idle());
-        assert!(disk.disk_available());
-        assert!(disk.try_submit_write(INFLIGHT_WRITES, 0));
-        assert!(disk.try_submit_read(INFLIGHT_DISK_OPS, 0));
-        disk.finish_op(0);
-        disk.finish_op(0);
-        disk.yield_to_recall();
-        assert!(disk.yield_to_recall_until(Instant::now()));
-        drop(_recall);
-        assert_eq!(disk.recall_waiters.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn write_hold_blocks_entropy_reads() {
-        let disk = DiskGate::new(true);
-        let _hold = disk.hold_writes();
-        assert!(!disk.try_submit_read(INFLIGHT_DISK_OPS, 0));
-        assert!(disk.try_submit_write(INFLIGHT_DISK_OPS, 0));
-        assert!(disk.try_submit_write(INFLIGHT_DISK_OPS, 0));
-        assert!(disk.try_submit_write(INFLIGHT_DISK_OPS, 0));
-        assert!(!disk.try_submit_write(INFLIGHT_DISK_OPS, 0));
-        disk.finish_op(0);
-        disk.finish_op(0);
-        disk.finish_op(0);
-    }
-
-    #[test]
-    fn exclusive_io_waits_for_inflight_and_rejects_submit() {
-        let disk = Arc::new(DiskGate::new(true));
-        assert!(disk.try_submit_read(INFLIGHT_DISK_OPS, 0));
-        let waiting = Arc::clone(&disk);
-        let (done_tx, done_rx) = mpsc::channel();
-        let exclusive = thread::spawn(move || {
-            waiting.begin_exclusive_io();
-            waiting.end_exclusive_io();
-            done_tx.send(()).expect("exclusive done");
-        });
-
-        let started = Instant::now();
-        while disk.io_exclusive.load(Ordering::SeqCst) == 0 {
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "exclusive io did not start"
-            );
-            thread::yield_now();
-        }
-        assert!(!disk.try_submit_write(INFLIGHT_DISK_OPS, 0));
-        assert!(done_rx.try_recv().is_err());
-        disk.finish_op(0);
-        done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("exclusive io did not drain inflight ops");
-        exclusive.join().expect("exclusive thread");
-        assert_eq!(disk.io_exclusive.load(Ordering::SeqCst), 0);
-        assert!(disk.try_submit_read(INFLIGHT_DISK_OPS, 0));
-        disk.finish_op(0);
-    }
-
-    #[test]
-    fn begin_recall_waits_for_owed_flush_without_holding_the_disk() {
-        let disk = Arc::new(DiskGate::new(true));
-        disk.arm_recall_flush();
-        let waiting = Arc::clone(&disk);
-        let (started_tx, started_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let recall = thread::spawn(move || {
-            started_tx.send(()).expect("recall thread");
-            let _hold = waiting.begin_recall();
-            done_tx.send(()).expect("recall entered");
-        });
-        started_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("recall thread did not start");
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(50) {
-            assert_eq!(
-                disk.recall_waiters.load(Ordering::SeqCst),
-                0,
-                "recall held the disk while a flush was owed"
-            );
-            assert!(
-                done_rx.try_recv().is_err(),
-                "recall started during the owed flush"
-            );
-            thread::yield_now();
-        }
-        disk.clear_recall_flush();
-        done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("recall did not start after the flush cleared");
-        recall.join().expect("recall thread");
-        assert!(!disk.recall_holds());
-    }
-
-    /// An unlimited sync must not report the batch durable while a recall
-    /// flush still owes a window. The owed window writes its own runs. The
-    /// next unlimited sync writes the rest, and those bytes stay readable.
-    #[test]
-    fn unlimited_sync_errors_while_recall_flush_is_owed() -> eyre::Result<()> {
-        // One chunk per run, so the owed window cannot swallow the tail.
-        let (_tmp, module) = span_fixture_timed("recall_owed_unlimited_sync", 16, 1, 0, 0, 0, 0)?;
-        let total = u32::try_from(INFLIGHT_DISK_OPS).expect("window") + 3;
-        for offset in 0..total {
-            assert!(module.write_chunk(
-                PartitionChunkOffset::from(offset),
-                vec![u8::try_from(offset + 1).expect("byte"); 32],
-                super::super::ChunkType::Data,
-            ));
-        }
-        module.disk.arm_recall_flush();
-
-        let err = module
-            .force_sync_pending_chunks()
-            .expect_err("unlimited sync reported success while a recall flush is owed");
-        assert!(err.to_string().contains("recall flush"), "{err}");
-        assert!(module.disk.recall_flush_is_owed());
-        assert!(module.has_pending_writes());
-        for offset in 0..total {
-            assert!(
-                !module.is_data_chunk_durable_at(PartitionChunkOffset::from(offset)),
-                "offset {offset} was durable before the owed window"
-            );
-        }
-
-        module.flush_packed_window()?;
-        assert!(!module.disk.recall_flush_is_owed());
-        let window = u32::try_from(INFLIGHT_DISK_OPS).expect("window");
-        for offset in 0..window {
-            let at = PartitionChunkOffset::from(offset);
-            assert!(
-                module.is_data_chunk_durable_at(at),
-                "window skipped offset {offset}"
-            );
-            assert_eq!(
-                module.read_chunk_internal(at)?,
-                vec![u8::try_from(offset + 1).expect("byte"); 32]
-            );
-        }
-        for offset in window..total {
-            assert!(
-                !module.is_data_chunk_durable_at(PartitionChunkOffset::from(offset)),
-                "offset {offset} was durable before the unlimited sync"
-            );
-        }
-
-        module.force_sync_pending_chunks()?;
-        assert!(!module.has_pending_writes());
-        for offset in 0..total {
-            let at = PartitionChunkOffset::from(offset);
-            assert!(module.is_data_chunk_durable_at(at));
-            assert_eq!(
-                module.read_chunk_internal(at)?,
-                vec![u8::try_from(offset + 1).expect("byte"); 32]
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn write_budget_stops_before_five_hundred_ms() {
-        let disk = DiskGate::new(true);
-        let ten_mib = 10 * 1024 * 1024;
-        for _ in 0..8 {
-            assert!(disk.try_submit_write(INFLIGHT_WRITES, ten_mib));
-        }
-        assert!(!disk.try_submit_write(INFLIGHT_WRITES, ten_mib));
-        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), 8);
-        for _ in 0..8 {
-            disk.finish_op(ten_mib);
-        }
-        assert_eq!(disk.inflight_bytes.load(Ordering::SeqCst), 0);
-        let huge = 200 * 1024 * 1024;
-        assert!(disk.try_submit_write(INFLIGHT_WRITES, huge));
-        assert!(!disk.try_submit_write(INFLIGHT_WRITES, 1));
-        disk.finish_op(huge);
-        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), 0);
-        assert_eq!(disk.inflight_bytes.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn take_disk_span_orders_slots_by_offset() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("span_order", 8, 8, 8)?;
-        insert_slots(&module, &[2, 0, 1], Instant::now());
-        assert_eq!(taken_offsets(&module).expect("span"), vec![0, 1, 2]);
-        Ok(())
-    }
-
-    fn sweep_slot(offset: u32) -> super::SweepSlot {
-        sweep_slot_at(offset, Instant::now())
-    }
-
-    fn sweep_slot_at(offset: u32, enqueued_at: Instant) -> super::SweepSlot {
-        super::SweepSlot {
-            group: 1,
-            offset: PartitionChunkOffset::from(offset),
-            unpacked: Arc::new(vec![0; 32]),
-            data_path: Arc::new(Vec::new()),
-            path_hash: H256::zero(),
-            generation: 0,
-            priority: super::WritePriority::Ingress,
-            pending_entropy: None,
-            cached_entropy: None,
-            entropy_epoch: 0,
-            byte_len: 32,
-            enqueued_at,
-        }
-    }
-
-    fn insert_slots(module: &super::super::StorageModule, offsets: &[u32], enqueued_at: Instant) {
-        let mut queue = module.disk.queue();
-        for &offset in offsets {
-            queue.insert_slot(sweep_slot_at(offset, enqueued_at));
-        }
-    }
-
-    fn age_queued(module: &super::super::StorageModule, enqueued_at: Instant) {
-        let mut queue = module.disk.queue();
-        for slot in queue.slots.values_mut() {
-            slot.enqueued_at = enqueued_at;
-        }
-    }
-
-    fn taken_offsets(module: &super::super::StorageModule) -> Option<Vec<u32>> {
-        module
-            .take_disk_span()
-            .map(|span| span.iter().map(|slot| slot.offset.0).collect())
-    }
-
-    #[test]
-    fn young_short_span_waits_out_the_entropy_read_grace() -> eyre::Result<()> {
-        let grace = Duration::from_millis(80);
-        let (_tmp, module) =
-            span_fixture_grace("span_grace", 8, 8, 0, grace.as_millis() as u64, 0)?;
-        let now = Instant::now();
-        insert_slots(&module, &[0, 1], now);
-        assert!(
-            taken_offsets(&module).is_none(),
-            "a short span younger than the grace stays queued"
-        );
-        age_queued(&module, ago(grace + Duration::from_millis(1)));
-        assert_eq!(
-            taken_offsets(&module).expect("an aged short span is issued"),
-            vec![0, 1]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn span_at_the_batch_target_is_issued_while_young() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_grace("span_target", 8, 8, 0, 80, 0)?;
-        insert_slots(&module, &(0..8).collect::<Vec<_>>(), Instant::now());
-        assert_eq!(
-            taken_offsets(&module)
-                .expect("a span at the batch target does not wait")
-                .len(),
-            8
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn packing_span_is_issued_while_young() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_grace("span_pack", 8, 8, 0, 80, 0)?;
-        {
-            let mut queue = module.disk.queue();
-            let mut slot = sweep_slot_at(0, Instant::now());
-            slot.priority = super::WritePriority::Packing;
-            queue.insert_slot(slot);
-        }
-        assert!(
-            module.take_disk_span().is_some(),
-            "a packing span does not wait out the ingest grace"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn lone_chunk_becomes_eligible_when_the_grace_ends() -> eyre::Result<()> {
-        let grace = Duration::from_millis(80);
-        let (_tmp, module) = span_fixture_grace("span_lone", 8, 8, 0, grace.as_millis() as u64, 0)?;
-        insert_slots(&module, &[3], Instant::now());
-        let remain = module
-            .read_grace_remaining()
-            .expect("a queued span has a grace");
-        assert!(remain > Duration::from_millis(40), "remain {remain:?}");
-        assert!(remain <= grace);
-        assert!(taken_offsets(&module).is_none());
-        age_queued(&module, ago(grace + Duration::from_millis(1)));
-        assert_eq!(module.read_grace_remaining(), Some(Duration::ZERO));
-        assert_eq!(taken_offsets(&module).expect("aged lone chunk"), vec![3]);
-        Ok(())
-    }
-
-    #[test]
-    fn adjacent_chunks_inside_the_grace_are_one_entropy_read() -> eyre::Result<()> {
-        let grace = Duration::from_millis(80);
-        let (_tmp, module) =
-            span_fixture_grace("span_burst", 8, 8, 0, grace.as_millis() as u64, 0)?;
-        insert_slots(&module, &[0], Instant::now());
-        assert!(!module.sweep_one());
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 0);
-        insert_slots(&module, &[1], Instant::now());
-        assert!(!module.sweep_one());
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 0);
-        age_queued(&module, ago(grace + Duration::from_millis(1)));
-        assert!(module.sweep_one());
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 1);
-        assert_eq!(module.disk.entropy_pread_slots.load(Ordering::SeqCst), 2);
-        assert_eq!(module.disk.entropy_pread_bytes.load(Ordering::SeqCst), 64);
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn recall_preempts_an_aged_entropy_span() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_grace("span_recall", 8, 8, 0, 80, 0)?;
-        insert_slots(&module, &[0], ago(Duration::from_millis(81)));
-        let hold = module.disk.begin_recall();
-        assert!(!module.sweep_one());
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 0);
-        assert_eq!(module.sweep_slot_count_for_test(), 1);
-        drop(hold);
-        assert!(module.sweep_one());
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn young_lone_chunk_drains_inside_the_grace() -> eyre::Result<()> {
-        let grace = Duration::from_millis(40);
-        let (_tmp, module) =
-            span_fixture_grace("span_drain", 8, 8, 0, grace.as_millis() as u64, 0)?;
-        insert_slots(&module, &[0], Instant::now());
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(20),
-            "drain took {elapsed:?}, before the grace"
-        );
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 1);
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn reorder_grace_covers_one_scan_of_full_runs() {
-        let small = super::reorder_grace(32);
-        let production = super::reorder_grace(256 * 1024);
-        assert!(small > Duration::from_millis(50));
-        assert!(small < Duration::from_millis(200));
-        assert!(production > Duration::from_secs(1));
-        assert!(production < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn due_reads_issue_the_lower_offset_first() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("span_rank", 8, 8, 1)?;
-        insert_slots(&module, &[0, 3, 4, 5], Instant::now());
-        module.disk.arm_recall_flush();
-        let offsets = taken_offsets(&module).expect("span");
-        module.disk.clear_recall_flush();
-        assert_eq!(offsets, vec![0]);
-        Ok(())
-    }
-
-    #[test]
-    fn young_short_span_is_issued_in_offset_order() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("span_young", 8, 8, 1)?;
-        insert_slots(&module, &[0, 3, 4, 5], Instant::now());
-        module.disk.occupy_for_test();
-        assert_eq!(
-            taken_offsets(&module).expect("a short span is eligible while the disk is busy"),
-            vec![0]
-        );
-        assert_eq!(
-            taken_offsets(&module).expect("the later span stays queued"),
-            vec![3, 4, 5]
-        );
-        module.disk.release_for_test();
-        Ok(())
-    }
-
-    #[test]
-    fn full_span_is_read_while_young() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("span_full", 8, 8, 1)?;
-        insert_slots(&module, &(0..8).collect::<Vec<_>>(), Instant::now());
-        assert_eq!(
-            taken_offsets(&module).expect("span"),
-            (0..8).collect::<Vec<_>>()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn full_span_stays_ahead_of_an_aged_short_span() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("span_short_first", 16, 8, 1)?;
-        let now = Instant::now();
-        insert_slots(&module, &(0..8).collect::<Vec<_>>(), now);
-        insert_slots(&module, &[10], now);
-        // Offset order keeps the full span ahead of the later short span.
-        // The short span is still eligible while the disk is busy.
-        module.disk.occupy_for_test();
-        assert_eq!(
-            taken_offsets(&module).expect("full"),
-            (0..8).collect::<Vec<_>>()
-        );
-        assert_eq!(taken_offsets(&module).expect("short"), vec![10]);
-        module.disk.release_for_test();
-        Ok(())
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
     }
 
     fn span_fixture(
@@ -4525,33 +4123,19 @@ mod tests {
         chunks: u64,
         max_chunks: u64,
         hole_chunks: u64,
-    ) -> eyre::Result<(
-        irys_testing_utils::utils::tempfile::TempDir,
-        super::super::StorageModule,
-    )> {
-        span_fixture_grace(prefix, chunks, max_chunks, hole_chunks, 0, 0)
+    ) -> eyre::Result<(TempDir, StorageModule)> {
+        span_fixture_timed(prefix, chunks, max_chunks, hole_chunks, 0, 0, 0)
     }
 
     fn span_fixture_grace(
         prefix: &str,
         chunks: u64,
-        max_chunks: u64,
-        hole_chunks: u64,
-        grace_ms: u64,
-        cache_bytes: u64,
-    ) -> eyre::Result<(
-        irys_testing_utils::utils::tempfile::TempDir,
-        super::super::StorageModule,
-    )> {
-        span_fixture_timed(
-            prefix,
-            chunks,
-            max_chunks,
-            hole_chunks,
-            grace_ms,
-            cache_bytes,
-            0,
-        )
+        max: u64,
+        hole: u64,
+        grace: u64,
+        cache: u64,
+    ) -> eyre::Result<(TempDir, StorageModule)> {
+        span_fixture_timed(prefix, chunks, max, hole, grace, cache, 0)
     }
 
     fn span_fixture_timed(
@@ -4562,1880 +4146,290 @@ mod tests {
         grace_ms: u64,
         cache_bytes: u64,
         durable_ms: u64,
-    ) -> eyre::Result<(
-        irys_testing_utils::utils::tempfile::TempDir,
-        super::super::StorageModule,
-    )> {
+    ) -> eyre::Result<(TempDir, StorageModule)> {
         let tmp_dir = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix(prefix)
             .with_tracing()
             .build();
-        let chunk_size = 32;
-        let last = chunks.saturating_sub(1);
+        let cs = 32;
+        let last = u32::try_from(chunks.saturating_sub(1)).expect("span fixture");
         let node_config = NodeConfig {
             consensus: ConsensusOptions::Custom(ConsensusConfig {
-                chunk_size,
+                chunk_size: cs,
                 num_chunks_in_partition: chunks,
                 ..ConsensusConfig::testing()
             }),
             storage: StorageSyncConfig {
                 num_writes_before_sync: 1000,
-                max_pending_write_bytes: None,
                 entropy_sweep_interval_millis: 60_000,
-                entropy_sweep_max_bytes: chunk_size * max_chunks,
-                entropy_coalesce_hole_bytes: chunk_size * hole_chunks,
+                entropy_sweep_max_bytes: cs * max_chunks,
+                entropy_coalesce_hole_bytes: cs * hole_chunks,
                 entropy_read_grace_ms: grace_ms,
-                entropy_read_batch_bytes: chunk_size * max_chunks,
+                entropy_read_batch_bytes: cs * max_chunks,
                 entropy_readahead_bytes: 0,
                 entropy_readahead_cache_bytes: cache_bytes,
-                drop_recall_page_cache: false,
                 recall_direct_io: false,
-                recall_io_priority: true,
                 intervals_persist_secs: 0,
-                index_wal_backstop_ms: irys_types::DEFAULT_INDEX_WAL_BACKSTOP_MS,
-                tx_path_derive_threads: irys_types::DEFAULT_TX_PATH_DERIVE_THREADS,
                 min_durable_interval_ms: durable_ms,
-                durable_headroom_permille: irys_types::DEFAULT_DURABLE_HEADROOM_PERMILLE,
+                ..StorageSyncConfig::default()
             },
             base_directory: tmp_dir.path().to_path_buf(),
             ..NodeConfig::testing()
         };
         let config = irys_types::Config::new_with_random_peer_id(node_config);
-        let module = super::super::StorageModule::new(
+        let module = StorageModule::new(
             &super::super::StorageModuleInfo {
                 id: 0,
                 partition_assignment: Some(irys_types::partition::PartitionAssignment::default()),
-                submodules: vec![(
-                    ii(
-                        PartitionChunkOffset::from(0),
-                        PartitionChunkOffset::from(u32::try_from(last).expect("span fixture")),
-                    ),
-                    "chunks".into(),
-                )],
+                submodules: vec![(ii(off(0), off(last)), "chunks".into())],
             },
             &config,
         )?;
         Ok((tmp_dir, module))
     }
 
-    fn entropy_on_disk(module: &super::super::StorageModule) -> eyre::Result<()> {
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        Ok(())
+    fn sweep_slot_at(offset: u32, enqueued_at: Instant) -> super::SweepSlot {
+        super::SweepSlot {
+            group: 1,
+            offset: off(offset),
+            unpacked: Arc::new(vec![0; 32]),
+            data_path: Arc::new(Vec::new()),
+            path_hash: H256::zero(),
+            generation: 0,
+            priority: WritePriority::Ingress,
+            pending_entropy: None,
+            cached_entropy: None,
+            entropy_epoch: 0,
+            byte_len: 32,
+            enqueued_at,
+        }
+    }
+
+    fn sweep_slot(offset: u32) -> super::SweepSlot {
+        sweep_slot_at(offset, Instant::now())
+    }
+
+    fn unpacked_slot(offset: u32, byte: u8, group: u64, at: Instant) -> super::SweepSlot {
+        let mut s = sweep_slot_at(offset, at);
+        s.group = group;
+        s.unpacked = Arc::new(vec![byte; 32]);
+        s
     }
 
     fn slot_holding_zero_pad(unpacked: u8) -> super::SweepSlot {
-        let mut slot = sweep_slot(0);
-        slot.unpacked = Arc::new(vec![unpacked; 32]);
-        slot.cached_entropy = Some(vec![0; 32]);
-        slot.byte_len = 32;
-        slot.generation = 0;
-        slot
+        let mut s = unpacked_slot(0, unpacked, 1, Instant::now());
+        s.cached_entropy = Some(vec![0; 32]);
+        s
     }
 
-    fn pack_queued_slot(
-        module: &super::super::StorageModule,
-        slot: super::SweepSlot,
-    ) -> Result<(), super::super::WriteDataChunkError> {
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let offset = slot.offset;
-        let generation = slot.generation;
-        module.disk.queue().groups.insert(
-            slot.group,
-            super::SweepGroup {
-                remaining: 1,
-                failed: None,
-                waited: true,
-                notify: Some(tx),
-            },
-        );
-        module
-            .pending_writes
-            .write()
-            .unwrap()
-            .occupancy
-            .insert(offset, generation);
-        module.pack_one(slot);
-        rx.try_recv().expect("the slot must finish")
-    }
-
-    fn arm_slot_group(
-        module: &super::super::StorageModule,
-        slot: super::SweepSlot,
-    ) -> tokio::sync::oneshot::Receiver<Result<(), super::super::WriteDataChunkError>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut queue = module.disk.queue();
-            queue.groups.insert(
-                slot.group,
-                super::SweepGroup {
-                    remaining: 1,
-                    failed: None,
-                    waited: true,
-                    notify: Some(tx),
-                },
-            );
-        }
-        module
-            .pending_writes
-            .write()
-            .unwrap()
-            .occupancy
-            .insert(slot.offset, slot.generation);
-        module.disk.queue().insert_slot(slot);
-        rx
-    }
-
-    /// A later occupy at the same offset must finish the group it displaces.
-    /// The old oneshot and its unpacked length belong to that group.
-    #[test]
-    fn replacing_a_queued_sweep_slot_finishes_the_old_group() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("sweep_replace", 4, 4, 0)?;
-        let mut slot = sweep_slot(0);
-        slot.byte_len = 32;
-        let mut rx = arm_slot_group(&module, slot);
-        module.index_write_generation.fetch_add(1, Ordering::SeqCst);
-        {
-            let mut pending = module.pending_writes.write().unwrap();
-            pending.occupancy.clear();
-            // Occupy counted the original slot and the replacement.
-            pending.queued_unpacked_bytes = 64;
-        }
-        let occupied = super::OccupiedChunk {
-            unpacked: Arc::new(vec![1; 32]),
-            data_path: Arc::new(Vec::new()),
-            path_hash: H256::zero(),
-            priority: super::WritePriority::Ingress,
-            waited: false,
-            notify: None,
-            selected: vec![(PartitionChunkOffset::from(0), 1, None, None, 0)],
-        };
-        module
-            .push_occupied(vec![occupied])
-            .expect("replacement queued");
-        module.fail_queued_sweeps();
-        match rx.try_recv() {
-            Ok(Err(super::super::WriteDataChunkError::Backpressure)) => {}
-            other => eyre::bail!("original sweep group was not finished: {other:?}"),
-        }
-        assert!(
-            !module.disk.queue().groups.contains_key(&1),
-            "original group is still queued"
-        );
-        assert_eq!(
-            module.pending_writes.read().unwrap().queued_unpacked_bytes,
-            0,
-            "replaced slot bytes stayed in the pending total"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn copied_pad_is_not_packed_over_written_ahead() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("stale_pad_ahead", 4, 4, 0)?;
-        entropy_on_disk(&module)?;
-        let offset = PartitionChunkOffset::from(0);
-        {
-            let mut pending = module.pending_writes.write().unwrap();
-            pending.written_ahead.insert(
-                offset,
-                super::super::WrittenAhead {
-                    bytes: vec![0xAB; 32],
-                    chunk_type: super::super::ChunkType::Entropy,
-                    priority: super::WritePriority::Packing,
-                    queued_at: Instant::now(),
-                    pwrite_at: None,
-                    parked_at: Instant::now(),
-                },
-            );
-        }
-        let finished = pack_queued_slot(&module, slot_holding_zero_pad(0x11));
-        assert!(
-            matches!(
-                finished,
-                Err(super::super::WriteDataChunkError::Backpressure)
-            ),
-            "{finished:?}"
-        );
-        let pending = module.pending_writes.read().unwrap();
-        assert!(
-            pending.written_ahead.contains_key(&offset),
-            "commit_packed dropped a written_ahead entry it did not write"
-        );
-        assert!(
-            pending.get(&offset).is_none(),
-            "packed the copied pad into pending: {:?}",
-            pending
-                .get(&offset)
-                .map(|(bytes, kind)| (kind, bytes.first().copied()))
-        );
-        drop(pending);
-        // `pack_one` can refuse before `commit_packed`. This call is the
-        // commit itself: occupancy matches, and the entry must stay.
-        module
-            .pending_writes
-            .write()
-            .unwrap()
-            .occupancy
-            .insert(offset, 0);
-        let mut disk_compare = Duration::ZERO;
-        let refused = module.commit_packed(
-            offset,
-            vec![0x11; 32],
-            0,
-            super::WritePriority::Ingress,
-            32,
-            (H256::zero(), Vec::new()),
-            true,
-            module.entropy_write_epoch.load(Ordering::SeqCst),
-            None,
-            &[],
-            &mut disk_compare,
-        );
-        assert!(
-            matches!(
-                refused,
-                Err(super::super::WriteDataChunkError::Backpressure)
-            ),
-            "{refused:?}"
-        );
-        let pending = module.pending_writes.read().unwrap();
-        assert!(pending.written_ahead.contains_key(&offset));
-        assert!(pending.get(&offset).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn copied_pad_is_not_packed_over_pending_entropy() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("stale_pad_pending", 4, 4, 0)?;
-        entropy_on_disk(&module)?;
-        let offset = PartitionChunkOffset::from(0);
-        {
-            let mut pending = module.pending_writes.write().unwrap();
-            pending.insert(offset, (vec![0xAB; 32], super::super::ChunkType::Entropy));
-        }
-        let finished = pack_queued_slot(&module, slot_holding_zero_pad(0x11));
-        assert!(
-            matches!(
-                finished,
-                Err(super::super::WriteDataChunkError::Backpressure)
-            ),
-            "{finished:?}"
-        );
-        let pending = module.pending_writes.read().unwrap();
-        let (bytes, kind) = pending.get(&offset).expect("the new entropy stays queued");
-        assert_eq!(*kind, super::super::ChunkType::Entropy);
-        assert_eq!(bytes.first().copied(), Some(0xAB));
-        Ok(())
-    }
-
-    /// The sweep already read `0x11`. A newer entropy durable point lands
-    /// `0x22` and clears `pending` and `written_ahead` before the XOR. The
-    /// sweep must not queue `Data` packed with the old pad (`0x11 ^ 0x01`).
-    #[test]
-    fn pread_does_not_pack_entropy_replaced_before_submit() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("stale_pread", 4, 4, 0)?;
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x11; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        module.pause_next_sync_at(super::super::SyncPausePoint::AfterEntropyPread);
-        let mut slot = sweep_slot(0);
-        slot.unpacked = Arc::new(vec![0x01; 32]);
-        slot.byte_len = 32;
-        let mut rx = arm_slot_group(&module, slot);
-        std::thread::scope(|scope| {
-            let sweep = scope.spawn(|| module.sweep_one());
-            assert!(
-                module.wait_for_sync_pause(Duration::from_secs(5)),
-                "sweep did not pause after the entropy pread"
-            );
-            assert!(module.write_chunk(offset, vec![0x22; 32], super::super::ChunkType::Entropy));
-            module
-                .sync_pending_chunks_inner(true)
-                .expect("replacement sync");
-            {
-                let pending = module.pending_writes.read().unwrap();
-                assert!(
-                    pending.get(&offset).is_none(),
-                    "replacement entropy is still pending"
-                );
-                assert!(
-                    !pending.written_ahead.contains_key(&offset),
-                    "replacement entropy is still write-ahead"
-                );
-            }
-            assert_eq!(
-                module
-                    .intervals
-                    .read()
-                    .unwrap()
-                    .get_at_point(offset)
-                    .copied(),
-                Some(super::super::ChunkType::Entropy)
-            );
-            module.release_sync_pause();
-            assert!(sweep.join().expect("sweep thread"), "sweep did not read");
-        });
-        let pending_byte = module
-            .pending_writes
-            .read()
-            .unwrap()
-            .get(&offset)
-            .map(|(bytes, kind)| (*kind, bytes.first().copied()));
-        match rx.try_recv() {
-            Ok(Err(super::super::WriteDataChunkError::Backpressure)) => {}
-            other => eyre::bail!(
-                "stale entropy pread was packed: result {other:?} pending {pending_byte:?}"
-            ),
-        }
-        assert_ne!(
-            pending_byte,
-            Some((super::super::ChunkType::Data, Some(0x10))),
-            "packed the entropy from before the replacement"
-        );
-        Ok(())
-    }
-
-    /// No newer entropy pwrite. The sweep packs the pad it just read.
-    #[test]
-    fn pread_packs_the_entropy_it_read() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("fresh_pread", 4, 4, 0)?;
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x11; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        let mut slot = sweep_slot(0);
-        slot.unpacked = Arc::new(vec![0x01; 32]);
-        slot.byte_len = 32;
-        let mut rx = arm_slot_group(&module, slot);
-        assert!(module.sweep_one(), "sweep did not read");
-        rx.try_recv().expect("slot finished").expect("pack");
-        let pending = module.pending_writes.read().unwrap();
-        let (bytes, kind) = pending.get(&offset).expect("packed data");
-        assert_eq!(*kind, super::super::ChunkType::Data);
-        assert_eq!(bytes.first().copied(), Some(0x10));
-        Ok(())
-    }
-
-    /// A read-ahead hole from before an entropy pwrite must not stay cached.
-    /// The same buffer is cached when the epoch still matches.
-    #[test]
-    fn remember_readahead_drops_entropy_from_before_a_later_write() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_grace("stale_readahead", 4, 4, 0, 0, 32 * 4)?;
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x11; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        let epoch = module.entropy_write_epoch.load(Ordering::SeqCst);
-        let buf = vec![0x11; 32];
-        let verdicts = [super::super::chunk_crc::CrcVerdict::Match];
-        module.remember_readahead(offset, &buf, std::iter::empty(), &verdicts, epoch);
-        assert_eq!(
-            module.entropy_cache_offsets_for_test(),
-            vec![0],
-            "a current entropy read was not cached"
-        );
-        module.entropy_cache.lock().unwrap().clear();
-        assert!(module.write_chunk(offset, vec![0x22; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        module.remember_readahead(offset, &buf, std::iter::empty(), &verdicts, epoch);
-        assert!(
-            module.entropy_cache_offsets_for_test().is_empty(),
-            "cached entropy from before the later pwrite"
-        );
-        Ok(())
-    }
-
-    /// Taking the front of a fragmented queue must not rescan the tail.
-    /// Thirty-two one-slot takes on a 16× longer queue stay well under 16× the cost.
-    #[test]
-    fn fragmented_span_take_does_not_rescan_the_tail() -> eyre::Result<()> {
-        fn queue_fragmented(
-            prefix: &str,
-            slots: u32,
-        ) -> eyre::Result<(
-            irys_testing_utils::utils::tempfile::TempDir,
-            super::super::StorageModule,
-        )> {
-            let last = u64::from(slots) * 2;
-            let queued = span_fixture(prefix, last + 1, 1, 0)?;
-            {
-                let mut queue = queued.1.disk.queue();
-                for index in 0..slots {
-                    queue.insert_slot(sweep_slot(index * 2));
-                }
-            }
-            Ok(queued)
-        }
-        fn take_front(module: &super::super::StorageModule, takes: usize) -> (Duration, u64) {
-            module.disk.span_walk_slots.store(0, Ordering::SeqCst);
-            let started = Instant::now();
-            for _ in 0..takes {
-                let span = module.take_disk_span().expect("fragmented span");
-                assert_eq!(span.len(), 1, "hole of 0 must not coalesce");
-            }
-            (
-                started.elapsed(),
-                module.disk.span_walk_slots.load(Ordering::SeqCst),
-            )
-        }
-
-        let (_small_dir, small) = queue_fragmented("span_scale_small", 2_000)?;
-        let (_large_dir, large) = queue_fragmented("span_scale_large", 32_000)?;
-        let (small_time, small_visits) = take_front(&small, 32);
-        let (large_time, large_visits) = take_front(&large, 32);
-        eprintln!(
-            "fragmented take 32 spans: queue 2000 {small_time:?} visits {small_visits}, queue 32000 {large_time:?} visits {large_visits}"
-        );
-        // Each take looks at the closed span plus the next slot that ends it.
-        assert!(
-            large_visits < 1_000,
-            "front span take walked the backlog: 2000 slots {small_visits} visits, 32000 slots {large_visits} visits"
-        );
-        assert!(large_visits >= 32, "span walk counter did not move");
-        assert!(
-            large_time < small_time.saturating_mul(8) || large_time < Duration::from_millis(80),
-            "front span take rescanned the queue: 2000 slots {small_time:?}, 32000 slots {large_time:?}"
-        );
-        Ok(())
-    }
-
-    /// Newest-first removal must not scan the FIFO.
-    #[test]
-    fn entropy_cache_newest_remove_scales() {
-        fn remove_newest_first(pads: u32) -> Duration {
-            let mut cache = super::EntropyPadCache::default();
-            let cap = u64::from(pads) * 32;
-            for index in 0..pads {
-                assert!(cache.insert(PartitionChunkOffset::from(index), vec![1; 32], 1, cap, 0,));
-            }
-            let started = Instant::now();
-            for index in (0..pads).rev() {
-                assert!(cache.take(PartitionChunkOffset::from(index), 1).is_some());
-            }
-            started.elapsed()
-        }
-
-        let small = remove_newest_first(2_000);
-        let large = remove_newest_first(8_000);
-        eprintln!("entropy cache newest-first remove: 2000 pads {small:?}, 8000 pads {large:?}");
-        assert!(
-            large < small.saturating_mul(8) || large < Duration::from_millis(50),
-            "cache remove scanned the FIFO: 2000 pads {small:?}, 8000 pads {large:?}"
-        );
-    }
-
-    /// A reinserted pad is the newest. Eviction must not treat the stale
-    /// FIFO row as the live pad.
-    #[test]
-    fn entropy_cache_reinsert_evicts_the_oldest_live_pad() {
-        let mut cache = super::EntropyPadCache::default();
-        let cap = 32 * 2;
-        for index in 0..2_u32 {
-            assert!(cache.insert(PartitionChunkOffset::from(index), vec![1; 32], 1, cap, 0,));
-        }
-        assert!(cache.insert(PartitionChunkOffset::from(0), vec![2; 32], 1, cap, 0));
-        assert!(cache.take(PartitionChunkOffset::from(0), 1).is_some());
-        assert!(cache.insert(PartitionChunkOffset::from(2), vec![3; 32], 1, cap, 0));
-        assert!(cache.insert(PartitionChunkOffset::from(3), vec![4; 32], 1, cap, 0));
-        assert!(
-            cache.take(PartitionChunkOffset::from(1), 1).is_none(),
-            "the stale front row evicted a newer pad, or the oldest live pad survived"
-        );
-        assert!(cache.take(PartitionChunkOffset::from(2), 1).is_some());
-        assert!(cache.take(PartitionChunkOffset::from(3), 1).is_some());
-    }
-
-    #[test]
-    fn rewrite_fails_a_queued_pad_before_fold() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("stale_pad_rewrite", 4, 4, 0)?;
-        entropy_on_disk(&module)?;
-        let offset = PartitionChunkOffset::from(0);
-        let mut rx = arm_slot_group(&module, slot_holding_zero_pad(0x11));
-        assert!(module.write_chunk(offset, vec![0xAB; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        module.fold_memory_entropy();
-        let pending = module.pending_writes.read().unwrap();
-        if let Some((bytes, kind)) = pending.get(&offset) {
-            assert_ne!(
-                (*kind, bytes.first().copied()),
-                (super::super::ChunkType::Data, Some(0x11)),
-                "packed with the pre-rewrite pad"
-            );
-        }
-        drop(pending);
-        let finished = rx
-            .try_recv()
-            .expect("the rewrite must fail the queued slot");
-        assert!(
-            matches!(
-                finished,
-                Err(super::super::WriteDataChunkError::Backpressure)
-            ),
-            "{finished:?}"
-        );
-        Ok(())
-    }
-
-    /// One indexed chunk. Bytes are `0x01`, so packing entropy `0x11` yields `0x10`.
-    fn index_unpacked_byte(module: &super::super::StorageModule) -> eyre::Result<UnpackedChunk> {
-        let data_root = H256::repeat_byte(0x42);
-        let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                data_root: DataRoot(data_root),
-                data_size: 32,
-                ..Default::default()
-            },
-            metadata: irys_types::DataTransactionMetadata::new(),
-        });
-        module.index_transaction_data(
-            &header,
-            &vec![5, 6, 7, 8],
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
-            0,
-            irys_types::DataLedger::Publish,
-        )?;
-        Ok(UnpackedChunk {
-            data_root: DataRoot(data_root),
-            data_size: 32,
-            data_path: vec![4, 3, 2, 1].into(),
-            bytes: vec![0x01; 32].into(),
-            tx_offset: TxChunkOffset::from(0),
-        })
-    }
-
-    fn cache_module(
-        prefix: &str,
-    ) -> eyre::Result<(
-        irys_testing_utils::utils::tempfile::TempDir,
-        super::super::StorageModule,
-        UnpackedChunk,
-    )> {
-        let (tmp, module) = span_fixture_grace(prefix, 4, 4, 0, 0, 32 * 4)?;
-        let chunk = index_unpacked_byte(&module)?;
-        Ok((tmp, module, chunk))
-    }
-
-    /// Durable entropy `byte`, then the same bytes in the read-ahead cache.
-    fn cache_durable_entropy(module: &super::super::StorageModule, byte: u8) -> eyre::Result<()> {
-        let offset = PartitionChunkOffset::from(0);
-        let bytes = vec![byte; 32];
-        assert!(module.write_chunk(offset, bytes.clone(), super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        let epoch = module.entropy_write_epoch.load(Ordering::SeqCst);
-        let verdicts = [super::super::chunk_crc::CrcVerdict::Match];
-        module.remember_readahead(offset, &bytes, std::iter::empty(), &verdicts, epoch);
-        assert_eq!(
-            module.entropy_cache_offsets_for_test(),
-            vec![0],
-            "durable entropy was not cached"
-        );
-        Ok(())
-    }
-
-    fn pending_head(
-        module: &super::super::StorageModule,
-    ) -> Option<(super::super::ChunkType, Option<u8>)> {
-        module
-            .pending_writes
-            .read()
-            .unwrap()
-            .get(&PartitionChunkOffset::from(0))
-            .map(|(bytes, kind)| (*kind, bytes.first().copied()))
-    }
-
-    struct StopLane {
-        module: Arc<super::super::StorageModule>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl StopLane {
-        fn start(module: Arc<super::super::StorageModule>) -> eyre::Result<Self> {
-            let handle = module
-                .spawn_disk_lane()?
-                .ok_or_else(|| eyre::eyre!("disk lane did not start"))?;
-            Ok(Self {
-                module,
-                handle: Some(handle),
-            })
-        }
-    }
-
-    impl Drop for StopLane {
-        fn drop(&mut self) {
-            self.module.stop_disk_lane();
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    /// Spin until the first commit has failed and armed a retry.
-    /// Panics when a second commit lands first: that is the tight retry.
-    fn wait_for_failed_commit(module: &super::super::StorageModule) -> Duration {
-        let started = Instant::now();
-        loop {
-            let calls = module.disk.commit_calls();
-            if calls > 1 {
-                panic!("lane retried a failed pwrite with no backoff: calls={calls}");
-            }
-            if calls == 1 && module.disk.write_retry_pending() {
-                return module
-                    .disk
-                    .write_retry_remaining()
-                    .expect("a pending retry has time left");
-            }
-            // The injected error builds a backtrace before the commit returns.
-            // A full nextest run can spend more than 10s inside that backtrace
-            // while the retry is still unarmed. The tight retry is a second
-            // commit after that return, not a commit that is still inside the
-            // first failure.
-            if started.elapsed() > Duration::from_secs(30) {
-                panic!(
-                    "failed pwrite did not arm a retry: calls={calls} durable={} idle={} ready={}",
-                    module.is_data_chunk_durable_at(PartitionChunkOffset::from(0)),
-                    module.disk.chunk_disk_idle(),
-                    module.pending_run_ready()
-                );
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    /// A failed `pwrite` keeps the bytes queued. The lane does not commit
-    /// again until the retry instant, including after a wake. It does commit
-    /// once that instant has passed.
-    #[test]
-    fn failed_pwrite_waits_out_backoff_before_the_next_commit() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_timed("pwrite_backoff", 4, 4, 0, 0, 0, 0)?;
-        let module = Arc::new(module);
-        let lane = StopLane::start(Arc::clone(&module))?;
-        module.disk.fail_next_pwrites(1);
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x11; 32], super::super::ChunkType::Data));
-        let remain = wait_for_failed_commit(&module);
-        module.wake_disk_lane();
-        thread::sleep(remain / 2);
-        assert_eq!(
-            module.disk.commit_calls(),
-            1,
-            "lane committed again before the backoff"
-        );
-        assert!(
-            !module.is_data_chunk_durable_at(offset),
-            "a failed pwrite became durable during the backoff"
-        );
-        let started = Instant::now();
-        loop {
-            if module.disk.commit_calls() >= 2 && module.is_data_chunk_durable_at(offset) {
-                break;
-            }
-            if started.elapsed() > Duration::from_millis(1500) {
-                panic!(
-                    "lane did not commit after the backoff: calls={} durable={}",
-                    module.disk.commit_calls(),
-                    module.is_data_chunk_durable_at(offset)
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            module.disk.write_retry_remaining().is_none(),
-            "a successful write left a retry deadline"
-        );
-        drop(lane);
-        Ok(())
-    }
-
-    /// `force_sync` writes the failed bytes at once and clears the deadline,
-    /// so the next packed write does not wait out the old backoff.
-    #[test]
-    fn force_sync_commits_a_failed_pwrite_before_the_backoff() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_timed("pwrite_force", 4, 4, 0, 0, 0, 0)?;
-        let module = Arc::new(module);
-        let lane = StopLane::start(Arc::clone(&module))?;
-        module.disk.fail_next_pwrites(1);
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x11; 32], super::super::ChunkType::Data));
-        let remain = wait_for_failed_commit(&module);
-        assert!(
-            remain > Duration::from_millis(200),
-            "backoff was already almost over: {remain:?}"
-        );
-        let retry_at = Instant::now() + remain;
-        let started = Instant::now();
-        module.force_sync_pending_chunks()?;
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < remain && Instant::now() < retry_at,
-            "force waited out the backoff: elapsed={elapsed:?} remain={remain:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(800),
-            "force took {elapsed:?}"
-        );
-        assert!(
-            module.is_data_chunk_durable_at(offset),
-            "force did not make the failed chunk durable"
-        );
-        assert_eq!(
-            module.disk.commit_calls(),
-            2,
-            "force did not commit the failed run once"
-        );
-        assert!(
-            module.disk.write_retry_remaining().is_none(),
-            "force left the retry deadline set"
-        );
-        let next = PartitionChunkOffset::from(1);
-        assert!(module.write_chunk(next, vec![0x22; 32], super::super::ChunkType::Data));
-        let started = Instant::now();
-        loop {
-            if module.disk.commit_calls() >= 3 && module.is_data_chunk_durable_at(next) {
-                break;
-            }
-            if Instant::now() >= retry_at || started.elapsed() > Duration::from_millis(500) {
-                panic!(
-                    "the next write waited on the old deadline: calls={} durable={} elapsed={:?}",
-                    module.disk.commit_calls(),
-                    module.is_data_chunk_durable_at(next),
-                    started.elapsed()
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        drop(lane);
-        Ok(())
-    }
-
-    struct ReleasePause<'a>(&'a super::DiskGate);
-
-    impl Drop for ReleasePause<'_> {
-        fn drop(&mut self) {
-            self.0.entropy_pack_pause.release();
-        }
-    }
-
-    /// `during` runs while the copied pad is off the sweep queue.
-    fn ingress_during_pause(
-        module: &Arc<super::super::StorageModule>,
-        chunk: &UnpackedChunk,
-        pause: super::EntropyPackPause,
-        during: impl FnOnce(),
-    ) -> Result<(), super::super::WriteDataChunkError> {
-        module.disk.entropy_pack_pause.arm(pause);
-        thread::scope(|scope| {
-            let writing = Arc::clone(module);
-            let chunk = chunk.clone();
-            let handle = scope.spawn(move || writing.write_data_chunk(&chunk));
-            let release = ReleasePause(&module.disk);
-            assert!(
-                module
-                    .disk
-                    .entropy_pack_pause
-                    .wait_arrived(Duration::from_secs(5)),
-                "ingress did not reach {pause:?}"
-            );
-            assert_eq!(
-                module.sweep_slot_count_for_test(),
-                0,
-                "the copied pad is still queued, so a write can cancel it"
-            );
-            during();
-            drop(release);
-            handle.join().expect("ingress thread")
-        })
-    }
-
-    fn assert_old_pad_not_packed(
-        result: Result<(), super::super::WriteDataChunkError>,
-        module: &super::super::StorageModule,
-        context: &str,
-    ) {
-        let head = pending_head(module);
-        assert!(
-            matches!(result, Err(super::super::WriteDataChunkError::Backpressure)),
-            "{context}: {result:?} pending {head:?}"
-        );
-        assert_ne!(
-            head,
-            Some((super::super::ChunkType::Data, Some(0x10))),
-            "{context}: packed the entropy copied before the replacement"
-        );
-    }
-
-    fn assert_fresh_pad_packed(module: &super::super::StorageModule) {
-        let head = pending_head(module);
-        assert_eq!(
-            head,
-            Some((super::super::ChunkType::Data, Some(0x10))),
-            "fresh entropy did not pack: {head:?}"
-        );
-    }
-
-    /// The lane can pwrite and durable-point the packed bytes before this
-    /// thread reads the pending map. Force the durable point, then check the
-    /// file.
-    fn assert_lane_packed_fresh_pad(module: &super::super::StorageModule) -> eyre::Result<()> {
-        module.force_sync_pending_chunks()?;
-        assert_data_byte_durable(module, 0, 0x10)
-    }
-
-    /// The cache still holds the pread pad after the epoch moves. The file
-    /// already has the replacement bytes: the bump is published before the
-    /// cache invalidate. Occupy must not pack the old pad.
-    #[test]
-    fn cached_pad_is_not_packed_after_the_epoch_moves() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_epoch_gap")?;
-        cache_durable_entropy(&module, 0x11)?;
-        overwrite_chunk_file(&module, PartitionChunkOffset::from(0), 0x22)?;
-        let stored = module.entropy_write_epoch.load(Ordering::SeqCst);
-        module.entropy_write_epoch.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(
-            module.entropy_cache_offsets_for_test(),
-            vec![0],
-            "the epoch bump dropped the pad before occupy"
-        );
-        let wrote = module.write_data_chunk(&chunk);
-        assert_old_pad_not_packed(wrote, &module, "epoch moved before the cache take");
-        assert!(
-            stored < module.entropy_write_epoch.load(Ordering::SeqCst),
-            "the test did not move the epoch"
-        );
-        Ok(())
-    }
-
-    /// Occupy has the cached pad and has not queued it. A durable point then
-    /// replaces the entropy. The lane is down, so this thread syncs.
-    #[test]
-    fn cached_pad_is_not_packed_after_a_durable_point_without_a_lane() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_durable_down")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let module = Arc::new(module);
-        let offset = PartitionChunkOffset::from(0);
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::AfterEntropyCopied,
-            || {
-                assert!(module.write_chunk(
-                    offset,
-                    vec![0x22; 32],
-                    super::super::ChunkType::Entropy
-                ));
-                module
-                    .sync_pending_chunks_inner(true)
-                    .expect("replacement sync");
-                assert!(
-                    pending_head(&module).is_none(),
-                    "replacement is still pending"
-                );
-                assert!(
-                    !module
-                        .pending_writes
-                        .read()
-                        .unwrap()
-                        .written_ahead
-                        .contains_key(&offset),
-                    "replacement is still write-ahead"
-                );
-            },
-        );
-        assert_old_pad_not_packed(wrote, &module, "durable point before push, lane down");
-        Ok(())
-    }
-
-    /// Same gap, with the lane thread committing the replacement.
-    #[test]
-    fn cached_pad_is_not_packed_after_a_durable_point_on_the_lane() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_durable_lane")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let module = Arc::new(module);
-        let lane = StopLane::start(Arc::clone(&module))?;
-        let offset = PartitionChunkOffset::from(0);
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::AfterEntropyCopied,
-            || {
-                assert!(module.write_chunk(
-                    offset,
-                    vec![0x22; 32],
-                    super::super::ChunkType::Entropy
-                ));
-                module
-                    .sync_pending_chunks_inner(true)
-                    .expect("lane replacement sync");
-                assert!(
-                    pending_head(&module).is_none(),
-                    "replacement is still pending"
-                );
-            },
-        );
-        assert_old_pad_not_packed(wrote, &module, "durable point before push, lane up");
-        drop(lane);
-        Ok(())
-    }
-
-    /// The fold already removed the slot and the pre-XOR check passed. A
-    /// durable point on this thread (no lane) then clears both maps.
-    #[test]
-    fn cached_pad_is_not_packed_when_a_durable_point_lands_during_xor() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_xor_down")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let module = Arc::new(module);
-        let offset = PartitionChunkOffset::from(0);
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::BeforePackXor,
-            || {
-                assert!(module.write_chunk(
-                    offset,
-                    vec![0x22; 32],
-                    super::super::ChunkType::Entropy
-                ));
-                module
-                    .sync_pending_chunks_inner(true)
-                    .expect("replacement sync during xor");
-                assert!(
-                    pending_head(&module).is_none(),
-                    "replacement is still pending"
-                );
-                assert!(
-                    !module
-                        .pending_writes
-                        .read()
-                        .unwrap()
-                        .written_ahead
-                        .contains_key(&offset)
-                );
-            },
-        );
-        assert_old_pad_not_packed(wrote, &module, "durable point during xor, lane down");
-        Ok(())
-    }
-
-    /// No later entropy write. The cached pad packs.
-    #[test]
-    fn fresh_cached_entropy_still_packs() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_fresh")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let hits = module.disk.entropy_readahead_hits.load(Ordering::SeqCst);
-        module.write_data_chunk(&chunk)?;
-        assert!(
-            module.disk.entropy_readahead_hits.load(Ordering::SeqCst) > hits,
-            "the pack did not use the cached pad"
-        );
-        assert_fresh_pad_packed(&module);
-        Ok(())
-    }
-
-    /// The lane packs the same fresh pad.
-    #[test]
-    fn fresh_cached_entropy_still_packs_on_the_lane() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_fresh_lane")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let module = Arc::new(module);
-        let lane = StopLane::start(Arc::clone(&module))?;
-        let hits = module.disk.entropy_readahead_hits.load(Ordering::SeqCst);
-        module.write_data_chunk(&chunk)?;
-        assert!(
-            module.disk.entropy_readahead_hits.load(Ordering::SeqCst) > hits,
-            "the lane pack did not use the cached pad"
-        );
-        assert_lane_packed_fresh_pad(&module)?;
-        drop(lane);
-        Ok(())
-    }
-
-    fn queue_entropy(module: &super::super::StorageModule, byte: u8) {
-        assert!(
-            module.write_chunk(
-                PartitionChunkOffset::from(0),
-                vec![byte; 32],
-                super::super::ChunkType::Entropy
-            ),
-            "entropy enqueue failed"
-        );
-    }
-
-    /// Replace the copied entropy. `sync` finishes the durable point on this
-    /// thread, or on the lane when that thread is running.
-    fn replace_entropy(module: &super::super::StorageModule, sync: bool) {
-        queue_entropy(module, 0x22);
-        if sync {
-            module
-                .sync_pending_chunks_inner(true)
-                .expect("replacement sync");
-            assert!(
-                pending_head(module).is_none(),
-                "replacement is still pending"
-            );
-        }
-    }
-
-    fn assert_newer_entropy_kept(module: &super::super::StorageModule) {
-        assert_eq!(
-            pending_head(module),
-            Some((super::super::ChunkType::Entropy, Some(0x22))),
-            "the newer entropy write is no longer pending"
-        );
-    }
-
-    /// Occupy copied pending entropy `0x11`. A newer pending write replaces
-    /// that map entry before the slot is queued. The lane is down.
-    #[test]
-    fn pending_entropy_is_not_packed_over_a_newer_write() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_newer")?;
-        queue_entropy(&module, 0x11);
-        let module = Arc::new(module);
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::AfterEntropyCopied,
-            || replace_entropy(&module, false),
-        );
-        assert_old_pad_not_packed(wrote, &module, "newer pending entropy before push");
-        assert_newer_entropy_kept(&module);
-        Ok(())
-    }
-
-    /// The fold already accepted the clone. The newer bytes land during the
-    /// XOR, while the lane is down, and stay pending.
-    #[test]
-    fn pending_entropy_is_not_packed_when_a_newer_write_lands_during_xor() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_xor")?;
-        queue_entropy(&module, 0x11);
-        let module = Arc::new(module);
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::BeforePackXor,
-            || replace_entropy(&module, false),
-        );
-        assert_old_pad_not_packed(wrote, &module, "newer pending entropy during xor");
-        assert_newer_entropy_kept(&module);
-        Ok(())
-    }
-
-    /// Same gap as the queued-body case. The replacement reaches a durable
-    /// point, so both maps are empty. The lane is down.
-    #[test]
-    fn pending_entropy_is_not_packed_after_a_durable_point_without_a_lane() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_durable_down")?;
-        queue_entropy(&module, 0x11);
-        let module = Arc::new(module);
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::AfterEntropyCopied,
-            || replace_entropy(&module, true),
-        );
-        assert_old_pad_not_packed(wrote, &module, "durable point before push, lane down");
-        assert!(pending_head(&module).is_none());
-        Ok(())
-    }
-
-    /// The pre-XOR check passed on the original bytes. A durable point then
-    /// clears them. No lane is running, so this thread syncs during the XOR.
-    #[test]
-    fn pending_entropy_is_not_packed_when_a_durable_point_lands_during_xor() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_xor_durable")?;
-        queue_entropy(&module, 0x11);
-        let module = Arc::new(module);
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::BeforePackXor,
-            || replace_entropy(&module, true),
-        );
-        assert_old_pad_not_packed(wrote, &module, "durable point during xor, lane down");
-        assert!(pending_head(&module).is_none());
-        Ok(())
-    }
-
-    /// The lane commits the replacement while the clone is still off the queue.
-    /// The lane starts after occupy copies `0x11`, for the reason given on
-    /// `pending_entropy_is_not_packed_over_a_newer_write_on_the_lane`.
-    #[test]
-    fn pending_entropy_is_not_packed_after_a_durable_point_on_the_lane() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_durable_lane")?;
-        queue_entropy(&module, 0x11);
-        let module = Arc::new(module);
-        let mut lane = None;
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::AfterEntropyCopied,
-            || {
-                lane = Some(StopLane::start(Arc::clone(&module)).expect("lane start"));
-                replace_entropy(&module, true);
-            },
-        );
-        assert_old_pad_not_packed(wrote, &module, "durable point before push, lane up");
-        assert!(pending_head(&module).is_none());
-        drop(lane);
-        Ok(())
-    }
-
-    /// The lane is up and the replacement stays unsynced until the lane pass.
-    /// That pass may durable-point the new bytes before the fold, or the fold
-    /// may see them still pending. Neither order may pack the old clone.
-    /// The lane starts after occupy copies `0x11`. A lane that starts earlier
-    /// can durable-point `0x11` before occupy. Occupy then copies no pad, and
-    /// the disk read packs the replacement: correct, but not this case.
-    #[test]
-    fn pending_entropy_is_not_packed_over_a_newer_write_on_the_lane() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_newer_lane")?;
-        queue_entropy(&module, 0x11);
-        let module = Arc::new(module);
-        let mut lane = None;
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::AfterEntropyCopied,
-            || {
-                lane = Some(StopLane::start(Arc::clone(&module)).expect("lane start"));
-                replace_entropy(&module, false);
-            },
-        );
-        assert_old_pad_not_packed(wrote, &module, "newer pending entropy, lane up");
-        // The lane may already have written the replacement, so check the
-        // file after the lane stop flushes every pending chunk.
-        drop(lane);
-        let head = pending_head(&module);
-        assert!(head.is_none(), "lane stop left {head:?} pending");
-        assert_eq!(
-            chunk_file_byte(&module, PartitionChunkOffset::from(0))?,
-            0x22,
-            "the replacement entropy is not on disk"
-        );
-        Ok(())
-    }
-
-    /// Pending entropy with no later write still packs. The interval may not
-    /// be Entropy yet: the bytes are only queued.
-    #[test]
-    fn fresh_pending_entropy_still_packs() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_fresh")?;
-        queue_entropy(&module, 0x11);
-        module.write_data_chunk(&chunk)?;
-        assert_fresh_pad_packed(&module);
-        Ok(())
-    }
-
-    /// A sync tries to finish while occupy is between the interval read and
-    /// the pending read. Occupy must still see the entropy in one of them: a
-    /// write that returns `Ok` has stored the chunk.
-    #[test]
-    fn entropy_synced_between_the_occupy_reads_still_packs() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("occupy_sync_gap")?;
-        queue_entropy(&module, 0x11);
-        module.pause_next_sync_at(super::super::SyncPausePoint::AfterOccupyIntervalRead);
-        let module = &module;
-        let wrote = std::thread::scope(|scope| {
-            let write = scope.spawn(|| module.write_data_chunk(&chunk));
-            let paused = module.wait_for_sync_pause(Duration::from_secs(5));
-            // While occupy holds the interval map, a sync cannot finish, so
-            // occupy must continue first. If occupy does not hold it, let the
-            // sync finish in the gap.
-            let interval_map_held = module.intervals.try_write().is_err();
-            let sync = scope.spawn(|| module.force_sync_pending_chunks());
-            let synced = if interval_map_held {
-                module.release_sync_pause();
-                sync.join()
+    fn wait_until(timeout: Duration, step: Duration, mut pred: impl FnMut() -> bool, msg: &str) {
+        let deadline = Instant::now() + timeout;
+        while !pred() {
+            assert!(Instant::now() < deadline, "{msg}");
+            if step.is_zero() {
+                thread::yield_now();
             } else {
-                let synced = sync.join();
-                module.release_sync_pause();
-                synced
-            };
-            assert!(paused, "occupy did not pause after the interval read");
-            synced.expect("sync thread").expect("entropy sync");
-            write.join().expect("write thread")
-        });
-        // The sync can replace the copied pad before the fold. That call
-        // returns backpressure, and the retry reads the pad from disk.
-        if matches!(wrote, Err(super::super::WriteDataChunkError::Backpressure)) {
-            module.write_data_chunk(&chunk)?;
-        } else {
-            wrote?;
+                thread::sleep(step);
+            }
         }
-        module.force_sync_pending_chunks()?;
-        assert_data_byte_durable(module, 0, 0x10)
     }
 
-    /// The lane may durable-point that entropy before the fold. The first
-    /// call then returns backpressure and the retry reads the new bytes.
-    #[test]
-    fn fresh_pending_entropy_still_packs_on_the_lane() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_fresh_lane")?;
-        let module = Arc::new(module);
-        let lane = StopLane::start(Arc::clone(&module))?;
-        queue_entropy(&module, 0x11);
-        let first = module.write_data_chunk(&chunk);
-        if matches!(first, Err(super::super::WriteDataChunkError::Backpressure)) {
-            module.write_data_chunk(&chunk)?;
-        } else {
-            first?;
-        }
-        assert_lane_packed_fresh_pad(&module)?;
-        drop(lane);
-        Ok(())
-    }
-
-    fn overwrite_chunk_file(
-        module: &super::super::StorageModule,
-        offset: PartitionChunkOffset,
-        byte: u8,
-    ) -> eyre::Result<()> {
-        use std::os::unix::fs::FileExt as _;
-        let len = module.config.consensus.chunk_size.max(1) as usize;
-        let (file, at, _) = module.locate_io(offset, true)?;
-        let file = module.disk.lock_chunks(&file);
-        file.write_all_at(&vec![byte; len], at)?;
-        Ok(())
-    }
-
-    /// The epoch moved and the cached bytes are still the bytes on disk.
-    /// A write at another offset bumps the same counter. This pad still packs.
-    #[test]
-    fn cached_pad_still_packs_when_only_the_epoch_changes() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_epoch_same_bytes")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let hits = module.disk.entropy_readahead_hits.load(Ordering::SeqCst);
-        module.entropy_write_epoch.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(module.entropy_cache_offsets_for_test(), vec![0]);
-        module.write_data_chunk(&chunk)?;
-        assert_fresh_pad_packed(&module);
-        assert!(
-            module.disk.entropy_readahead_hits.load(Ordering::SeqCst) > hits,
-            "a packed cache pad was not counted"
-        );
-        Ok(())
-    }
-
-    /// Entropy at offset 1 reaches a durable point. The pad at offset 0 is
-    /// still the file bytes and must pack. The hit is counted at the pack.
-    #[test]
-    fn unrelated_entropy_write_still_packs_the_cached_pad() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_unrelated")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let epoch = module.entropy_write_epoch.load(Ordering::SeqCst);
-        let hits = module.disk.entropy_readahead_hits.load(Ordering::SeqCst);
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.sync_pending_chunks_inner(true)?;
-        assert!(module.entropy_write_epoch.load(Ordering::SeqCst) > epoch);
-        assert_eq!(
-            module.entropy_cache_offsets_for_test(),
-            vec![0],
-            "the other offset's write dropped this pad"
-        );
-        module.write_data_chunk(&chunk)?;
-        assert_fresh_pad_packed(&module);
-        assert!(
-            module.disk.entropy_readahead_hits.load(Ordering::SeqCst) > hits,
-            "a packed cache pad was not counted"
-        );
-        Ok(())
-    }
-
-    /// The pre-XOR check passed. An entropy durable point at another offset
-    /// lands during the XOR. The pad bytes are still on disk and must pack.
-    #[test]
-    fn unrelated_entropy_write_during_xor_still_packs_the_cached_pad() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_xor_unrelated")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let module = Arc::new(module);
-        let wrote = ingress_during_pause(
-            &module,
-            &chunk,
-            super::EntropyPackPause::BeforePackXor,
-            || {
-                assert!(module.write_chunk(
-                    PartitionChunkOffset::from(1),
-                    vec![0x22; 32],
-                    super::super::ChunkType::Entropy
-                ));
-                module
-                    .sync_pending_chunks_inner(true)
-                    .expect("unrelated sync during xor");
-            },
-        );
-        wrote.expect("unrelated epoch move during xor rejected the pad");
-        assert_fresh_pad_packed(&module);
-        Ok(())
-    }
-
-    /// One lane pass pwrites the unrelated entropy, then folds the pad.
-    /// The fold runs after that bump and must still pack the pad.
-    #[test]
-    fn lane_pass_packs_a_cached_pad_after_an_unrelated_entropy_write() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_lane_pass")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let epoch = module.entropy_write_epoch.load(Ordering::SeqCst);
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&chunk))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        module.disk_lane_pass();
-        assert!(
-            module.entropy_write_epoch.load(Ordering::SeqCst) > epoch,
-            "the lane pass did not durable-point the unrelated entropy"
-        );
-        assert_fresh_pad_packed(&module);
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        Ok(())
-    }
-
-    /// The sweep already read offset 0. A durable point at offset 1 bumps
-    /// the epoch before the XOR. Offset 0's bytes did not change.
-    #[test]
-    fn pread_packs_when_another_offset_is_rewritten() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("pread_unrelated", 4, 4, 0)?;
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x11; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        module.pause_next_sync_at(super::super::SyncPausePoint::AfterEntropyPread);
-        let mut slot = sweep_slot(0);
-        slot.unpacked = Arc::new(vec![0x01; 32]);
-        slot.byte_len = 32;
-        let mut rx = arm_slot_group(&module, slot);
-        std::thread::scope(|scope| {
-            let sweep = scope.spawn(|| module.sweep_one());
-            assert!(
-                module.wait_for_sync_pause(Duration::from_secs(5)),
-                "sweep did not pause after the entropy pread"
-            );
-            assert!(module.write_chunk(
-                PartitionChunkOffset::from(1),
-                vec![0x22; 32],
-                super::super::ChunkType::Entropy
-            ));
-            module
-                .sync_pending_chunks_inner(true)
-                .expect("unrelated sync");
-            module.release_sync_pause();
-            assert!(sweep.join().expect("sweep thread"), "sweep did not read");
-        });
-        rx.try_recv()
-            .expect("slot finished")
-            .expect("unrelated epoch move rejected the pread");
-        let pending = module.pending_writes.read().unwrap();
-        let (bytes, kind) = pending.get(&offset).expect("packed data");
-        assert_eq!(*kind, super::super::ChunkType::Data);
-        assert_eq!(bytes.first().copied(), Some(0x10));
-        Ok(())
-    }
-
-    /// The batch caller has already returned. A same-offset rewrite must not
-    /// drop the body. The slot is read again and packs the new entropy.
-    #[test]
-    fn ingress_batch_rereads_a_pad_after_the_same_offset_is_rewritten() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("batch_reread")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let hits = module.disk.entropy_readahead_hits.load(Ordering::SeqCst);
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&chunk))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x22; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        assert_eq!(
-            module.sweep_slot_count_for_test(),
-            1,
-            "the rejected pad was dropped instead of queued for a read"
-        );
-        module.drive_entropy_queue_for_test();
-        assert_eq!(
-            pending_head(&module),
-            Some((super::super::ChunkType::Data, Some(0x23))),
-            "the reread did not pack the replacement entropy"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        assert_eq!(
-            module.disk.entropy_readahead_hits.load(Ordering::SeqCst),
-            hits,
-            "a pad that was read from disk was counted as a cache hit"
-        );
-        Ok(())
-    }
-
-    /// A disk slot waiting on a newer pending write must not hold the drain
-    /// open. The write lands on a later pass, and this call returns.
-    #[test]
-    fn drain_returns_while_a_reread_waits_on_pending_entropy() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("drain_blocked")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&chunk))?;
-        assert!(matches!(
-            queued.first(),
-            Some(super::super::BatchEnqueueItem::Queued(_))
-        ));
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        assert_eq!(module.sweep_slot_count_for_test(), 1);
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "drain waited {elapsed:?} on a slot blocked by pending entropy"
-        );
-        assert_eq!(
-            module.sweep_slot_count_for_test(),
-            1,
-            "the blocked reread was dropped"
-        );
-        assert_ne!(
-            pending_head(&module),
-            Some((super::super::ChunkType::Data, Some(0x10))),
-            "packed the pad while the replacement entropy was still pending"
-        );
-        Ok(())
-    }
-
-    /// A young span is not eligible, so the drain waits. Notifies during that
-    /// wait must not push the give-up out. The span stays queued.
-    #[test]
-    fn drain_returns_by_the_give_up_while_notifies_keep_waking_it() -> eyre::Result<()> {
-        let grace = Duration::from_millis(1_500);
-        let give_up = Duration::from_millis(200);
-        let (_tmp, module) =
-            span_fixture_grace("drain_notify_give_up", 8, 8, 0, grace.as_millis() as u64, 0)?;
-        module.disk.set_sweep_wait_for_test(give_up);
-        // A wake after `seen` was sampled and before the deadline check.
-        // A sleeping notifier loses that race and the give-up still runs.
-        module.disk.set_notify_on_wait_for_test(true);
-        insert_slots(&module, &[0, 1], Instant::now());
-        let module = Arc::new(module);
+    fn spawn_drain(m: &Arc<StorageModule>) -> (thread::JoinHandle<()>, mpsc::Receiver<Duration>) {
         let (tx, rx) = mpsc::channel();
-        let worker = {
-            let module = Arc::clone(&module);
-            thread::spawn(move || {
-                let started = Instant::now();
-                module.drive_entropy_queue_for_test();
-                let _ = tx.send(started.elapsed());
-            })
-        };
-        let result = rx.recv_timeout(Duration::from_millis(1_000));
-        let elapsed = match result {
-            Ok(elapsed) => elapsed,
-            Err(timeout) => {
-                module.disk.set_notify_on_wait_for_test(false);
-                let late = rx.recv_timeout(grace + Duration::from_secs(2));
-                let _ = worker.join();
-                panic!("drain did not return under notifies: {timeout} late={late:?}");
-            }
-        };
-        module.disk.set_notify_on_wait_for_test(false);
-        worker.join().expect("drain thread");
-        assert!(
-            elapsed >= give_up,
-            "drain returned in {elapsed:?}, before the give-up"
-        );
-        assert!(
-            elapsed < Duration::from_millis(800),
-            "drain ran {elapsed:?} while notifies kept waking it"
-        );
-        assert_eq!(
-            module.sweep_slot_count_for_test(),
-            2,
-            "the give-up dropped the span"
-        );
-        module.fail_queued_sweeps();
-        Ok(())
-    }
-
-    /// A notify before the give-up is not a reason to stop. The span is still
-    /// swept once the read grace ends.
-    #[test]
-    fn drain_still_sweeps_when_a_notify_arrives_before_the_give_up() -> eyre::Result<()> {
-        let grace = Duration::from_millis(150);
-        let (_tmp, module) = span_fixture_grace(
-            "drain_notify_continues",
-            8,
-            8,
-            0,
-            grace.as_millis() as u64,
-            0,
-        )?;
-        insert_slots(&module, &[0, 1], Instant::now());
-        let module = Arc::new(module);
-        let stop = Arc::new(AtomicBool::new(false));
-        let notifier = {
-            let module = Arc::clone(&module);
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    module.disk.notify();
-                    thread::sleep(Duration::from_millis(5));
-                }
-            })
-        };
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        stop.store(true, Ordering::SeqCst);
-        notifier.join().expect("notifier");
-        assert!(
-            elapsed >= Duration::from_millis(100),
-            "drain returned in {elapsed:?}, before the span was eligible"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "a notify before the give-up ended the drain: {elapsed:?}"
-        );
-        assert_eq!(
-            module.sweep_slot_count_for_test(),
-            0,
-            "the notify ended the drain before the sweep"
-        );
-        assert!(
-            module.disk.entropy_preads.load(Ordering::SeqCst) >= 1,
-            "the span was dropped without a pread"
-        );
-        Ok(())
-    }
-
-    /// A recall that stays up is the same give-up. The drain must not block
-    /// in `yield_to_recall` until the recall drops.
-    #[test]
-    fn drain_returns_when_a_recall_holds_past_the_give_up() -> eyre::Result<()> {
-        let give_up = Duration::from_millis(200);
-        let (_tmp, module) = span_fixture_grace("drain_recall_give_up", 8, 8, 0, 0, 0)?;
-        module.disk.set_sweep_wait_for_test(give_up);
-        {
-            let mut queue = module.disk.queue();
-            let mut slot = sweep_slot(0);
-            slot.pending_entropy = Some(vec![0x11; 32]);
-            queue.insert_slot(slot);
-        }
-        let module = Arc::new(module);
-        let hold = module.disk.begin_recall();
-        let (tx, rx) = mpsc::channel();
-        let worker = {
-            let module = Arc::clone(&module);
-            thread::spawn(move || {
-                let started = Instant::now();
-                module.drive_entropy_queue_for_test();
-                let _ = tx.send(started.elapsed());
-            })
-        };
-        let result = rx.recv_timeout(Duration::from_millis(1_000));
-        drop(hold);
-        let elapsed = match result {
-            Ok(elapsed) => elapsed,
-            Err(timeout) => {
-                let late = rx.recv_timeout(Duration::from_secs(3));
-                let _ = worker.join();
-                panic!(
-                    "drain did not return while a recall held the disk: {timeout} late={late:?}"
-                );
-            }
-        };
-        worker.join().expect("drain thread");
-        assert!(
-            elapsed >= give_up,
-            "drain returned in {elapsed:?}, before the give-up"
-        );
-        assert!(
-            elapsed < Duration::from_millis(800),
-            "drain waited {elapsed:?} while a recall held the disk"
-        );
-        assert_eq!(
-            module.sweep_slot_count_for_test(),
-            1,
-            "the drain packed while the recall still held the disk"
-        );
-        module.fail_queued_sweeps();
-        Ok(())
-    }
-
-    /// A reread waiting on a queued write is not due. Another span still is.
-    /// After that write leaves the map, the waiting span is due again.
-    #[test]
-    fn blocked_reread_does_not_hide_another_span() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("blocked_ready", 8, 1, 0)?;
-        insert_slots(&module, &[0, 1], Instant::now());
-        assert_eq!(module.read_grace_remaining(), Some(Duration::ZERO));
-        {
-            let mut pending = module.pending_writes.write().unwrap();
-            pending.insert(
-                PartitionChunkOffset::from(0),
-                (vec![0x22; 32], super::super::ChunkType::Entropy),
-            );
-        }
-        assert!(
-            module.has_ready_disk_span(),
-            "a blocked offset hid the other span"
-        );
-        assert_eq!(taken_offsets(&module).expect("the unblocked span"), vec![1]);
-        assert_eq!(module.sweep_slot_count_for_test(), 1);
-        assert!(
-            module.read_grace_remaining().is_none(),
-            "the blocked span is still due"
-        );
-        assert!(
-            !module.has_ready_disk_span(),
-            "the blocked span kept the lane ready"
-        );
-        module
-            .pending_writes
-            .write()
-            .unwrap()
-            .remove(&PartitionChunkOffset::from(0));
-        assert!(module.has_ready_disk_span());
-        assert_eq!(module.read_grace_remaining(), Some(Duration::ZERO));
-        assert_eq!(taken_offsets(&module).expect("the write landed"), vec![0]);
-        Ok(())
-    }
-
-    fn ingress_stage_names(module: &super::super::StorageModule) -> Vec<&'static str> {
-        module
-            .disk
-            .ingest_stages
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(stage, _)| *stage)
-            .collect()
-    }
-
-    fn assert_memory_pack_staged(module: &super::super::StorageModule) {
-        let stages = ingress_stage_names(module);
-        assert!(
-            stages.contains(&"entropy_to_packed"),
-            "memory pack did not record entropy_to_packed: {stages:?}"
-        );
-        assert!(
-            !stages.contains(&"queue_to_entropy"),
-            "memory pack recorded queue_to_entropy: {stages:?}"
-        );
-    }
-
-    /// A cache hit does the XOR and the packed insert. It did not pread.
-    #[test]
-    fn cached_pack_records_entropy_to_packed_only() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("cache_stage")?;
-        cache_durable_entropy(&module, 0x11)?;
-        module.write_data_chunk(&chunk)?;
-        assert_fresh_pad_packed(&module);
-        assert_memory_pack_staged(&module);
-        Ok(())
-    }
-
-    /// Pending entropy takes the same fold. It did not pread.
-    #[test]
-    fn pending_pack_records_entropy_to_packed_only() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("pending_stage")?;
-        queue_entropy(&module, 0x11);
-        module.write_data_chunk(&chunk)?;
-        assert_fresh_pad_packed(&module);
-        assert_memory_pack_staged(&module);
-        Ok(())
-    }
-
-    /// Each inflight span's queue stage ends when that pread returns.
-    /// A stamp taken before `read_exact_at` returns fails. The join, and
-    /// the XOR of an earlier span, are not part of it.
-    #[test]
-    fn each_inflight_span_stamps_its_pread_return() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("span_stamp", 8, 1, 0)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(2),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.sync_pending_chunks_inner(true)?;
-        insert_slots(&module, &[0, 2], Instant::now());
-        module.disk.inflight_pread_hold.arm();
-        std::thread::scope(|scope| {
-            let sweep = scope.spawn(|| module.sweep_inflight());
-            assert!(
-                module
-                    .disk
-                    .inflight_pread_hold
-                    .wait_arrived(2, Duration::from_secs(5)),
-                "the inflight preads did not both return"
-            );
-            let release_at = Instant::now();
-            module.disk.inflight_pread_hold.release();
-            sweep.join().expect("inflight sweep");
-            let stamps = module.disk.span_read_done.lock().unwrap().clone();
-            let returned = module.disk.span_pread_returned.lock().unwrap().clone();
-            assert_eq!(stamps.len(), 2, "{stamps:?}");
-            for (offset, at) in stamps {
-                let pread_returned = returned
-                    .iter()
-                    .find(|(start_offset, _)| *start_offset == offset)
-                    .map(|(_, returned_at)| *returned_at)
-                    .unwrap_or_else(|| panic!("offset {offset} has no pread return"));
-                assert!(
-                    at >= pread_returned,
-                    "offset {offset} was stamped at {at:?}, before read_exact_at returned at {pread_returned:?}"
-                );
-                assert!(
-                    at < release_at,
-                    "offset {offset} was stamped at {at:?}, after the preads were released at {release_at:?}"
-                );
-            }
+        let bg = Arc::clone(m);
+        let h = thread::spawn(move || {
+            let s = Instant::now();
+            bg.drive_entropy_queue_for_test();
+            let _ = tx.send(s.elapsed());
         });
-        Ok(())
+        (h, rx)
     }
 
-    fn chunk_file_byte(
-        module: &super::super::StorageModule,
-        offset: PartitionChunkOffset,
-    ) -> eyre::Result<u8> {
-        use std::os::unix::fs::FileExt as _;
-        let (file, at, _) = module.locate_io(offset, true)?;
-        let file = module.disk.lock_chunks(&file);
-        let mut buf = [0_u8; 1];
-        file.read_exact_at(&mut buf, at)?;
-        Ok(buf[0])
-    }
+    type SweepRx = tokio::sync::oneshot::Receiver<Result<(), WriteDataChunkError>>;
 
-    /// Cached pad `0x11`, then an ingress body `0x01`, then entropy `0x22`
-    /// at the same offset. The batch has no waiter, so the slot stays queued
-    /// for a disk read and that read waits on the new entropy.
-    fn queue_blocked_reread(
-        prefix: &str,
-    ) -> eyre::Result<(
-        irys_testing_utils::utils::tempfile::TempDir,
-        super::super::StorageModule,
-        UnpackedChunk,
-    )> {
-        let (tmp, module, chunk) = cache_module(prefix)?;
-        cache_durable_entropy(&module, 0x11)?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&chunk))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        assert_eq!(module.sweep_slot_count_for_test(), 1);
-        Ok((tmp, module, chunk))
-    }
-
-    fn assert_replacement_body_durable(module: &super::super::StorageModule) -> eyre::Result<()> {
-        let offset = PartitionChunkOffset::from(0);
-        let durable = module.is_data_chunk_durable_at(offset);
-        let persisted = module.is_data_chunk_persisted_at(offset);
-        let slots = module.sweep_slot_count_for_test();
-        let pending = pending_head(module);
-        let ahead = module
-            .pending_writes
-            .read()
-            .unwrap()
-            .written_ahead
-            .contains_key(&offset);
-        let byte = chunk_file_byte(module, offset)?;
-        assert!(
-            durable && persisted && slots == 0 && pending.is_none() && !ahead && byte == 0x23,
-            "flush durable={durable} persisted={persisted} slots={slots} pending={pending:?} ahead={ahead} file={byte:#x}"
-        );
-        Ok(())
-    }
-
-    /// The blocking entropy is still in `pending.chunks`. `force_sync` must
-    /// commit it, then read and flush the body, before it returns.
-    #[test]
-    fn force_sync_packs_a_reread_blocked_on_pending_entropy() -> eyre::Result<()> {
-        let (_tmp, module, _chunk) = queue_blocked_reread("force_blocked_pending")?;
-        module.force_sync_pending_chunks()?;
-        assert_replacement_body_durable(&module)
-    }
-
-    /// Same body, after the blocking entropy has been pwritten and parked.
-    /// The reread stays queued until that durable point.
-    #[test]
-    fn force_sync_packs_a_reread_blocked_on_written_ahead() -> eyre::Result<()> {
-        let (tmp, module) = span_fixture_timed("force_blocked_ahead", 4, 4, 0, 0, 32 * 4, 60_000)?;
-        let chunk = index_unpacked_byte(&module)?;
-        cache_durable_entropy(&module, 0x11)?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&chunk))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x22; 32], super::super::ChunkType::Entropy));
-        module.commit_pending_runs(false, Some(1), false)?;
-        assert!(
-            module
-                .pending_writes
+    impl StorageModule {
+        fn preads(&self) -> u64 {
+            self.disk.entropy_preads.load(Ordering::SeqCst)
+        }
+        fn ra_hits(&self) -> u64 {
+            self.disk.entropy_readahead_hits.load(Ordering::SeqCst)
+        }
+        fn epoch(&self) -> u64 {
+            self.entropy_write_epoch.load(Ordering::SeqCst)
+        }
+        fn slots(&self) -> usize {
+            self.sweep_slot_count_for_test()
+        }
+        fn insert_slots(&self, offsets: &[u32], at: Instant) {
+            let mut q = self.disk.queue();
+            for &o in offsets {
+                q.insert_slot(sweep_slot_at(o, at));
+            }
+        }
+        fn age_queued(&self, at: Instant) {
+            for s in self.disk.queue().slots.values_mut() {
+                s.enqueued_at = at;
+            }
+        }
+        fn taken(&self) -> Option<Vec<u32>> {
+            self.take_disk_span()
+                .map(|s| s.iter().map(|slot| slot.offset.0).collect())
+        }
+        fn write_entropy(&self, o: u32, byte: u8) {
+            assert!(self.write_chunk(off(o), vec![byte; 32], ChunkType::Entropy));
+        }
+        fn sync_entropy(&self, o: u32, byte: u8) -> eyre::Result<()> {
+            self.write_entropy(o, byte);
+            self.sync_pending_chunks_inner(true)
+        }
+        fn pending(&self, o: u32) -> Option<(ChunkType, Option<u8>)> {
+            self.pending_writes
+                .read()
+                .unwrap()
+                .get(&off(o))
+                .map(|(b, k)| (*k, b.first().copied()))
+        }
+        fn ahead(&self, o: u32) -> bool {
+            self.pending_writes
                 .read()
                 .unwrap()
                 .written_ahead
-                .contains_key(&offset),
-            "the blocking entropy was not parked"
-        );
-        assert!(
-            pending_head(&module).is_none(),
-            "parked entropy is still in pending.chunks"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 1);
-        module.force_sync_pending_chunks()?;
-        assert_replacement_body_durable(&module)?;
-        drop(module);
-        drop(tmp);
-        Ok(())
-    }
-
-    /// Clears a sweep queue the test left behind. `Drop` drains that queue,
-    /// and a blocked disk slot beside a lower memory slot would wait out
-    /// `SWEEP_WAIT` before the assertion failure is reported.
-    struct FailSweepOnDrop<'a> {
-        module: &'a super::super::StorageModule,
-        armed: bool,
-    }
-
-    impl Drop for FailSweepOnDrop<'_> {
-        fn drop(&mut self) {
-            if self.armed {
-                self.module.fail_queued_sweeps();
+                .contains_key(&off(o))
+        }
+        fn park_ahead(&self, o: u32, byte: u8, with_pwrite: bool) {
+            let now = Instant::now();
+            self.pending_writes.write().unwrap().written_ahead.insert(
+                off(o),
+                WrittenAhead {
+                    bytes: vec![byte; 32],
+                    chunk_type: ChunkType::Entropy,
+                    priority: WritePriority::Packing,
+                    queued_at: now,
+                    pwrite_at: with_pwrite.then_some(now),
+                    parked_at: now,
+                },
+            );
+        }
+        fn cache_entropy(&self, byte: u8) -> eyre::Result<()> {
+            self.sync_entropy(0, byte)?;
+            let v = [super::super::chunk_crc::CrcVerdict::Match];
+            self.remember_readahead(off(0), &[byte; 32], std::iter::empty(), &v, self.epoch());
+            assert_eq!(self.entropy_cache_offsets_for_test(), vec![0]);
+            Ok(())
+        }
+        fn enqueue_one(&self, chunk: &UnpackedChunk) -> eyre::Result<()> {
+            let q = self.enqueue_ingress_batch(std::slice::from_ref(chunk))?;
+            assert!(
+                matches!(q.first(), Some(BatchEnqueueItem::Queued(_))),
+                "{q:?}"
+            );
+            Ok(())
+        }
+        fn register_group(
+            &self,
+            offset: PartitionChunkOffset,
+            generation: u64,
+            group: u64,
+            waited: bool,
+            with_notify: bool,
+        ) -> Option<SweepRx> {
+            let (tx, rx) = with_notify
+                .then(tokio::sync::oneshot::channel)
+                .map_or((None, None), |(tx, rx)| (Some(tx), Some(rx)));
+            self.disk.queue().groups.insert(
+                group,
+                super::SweepGroup {
+                    remaining: 1,
+                    failed: None,
+                    waited,
+                    notify: tx,
+                },
+            );
+            self.pending_writes
+                .write()
+                .unwrap()
+                .occupancy
+                .insert(offset, generation);
+            rx
+        }
+        fn arm_group(&self, slot: super::SweepSlot) -> SweepRx {
+            let rx = self.register_group(slot.offset, slot.generation, slot.group, true, true);
+            self.disk.queue().insert_slot(slot);
+            rx.unwrap()
+        }
+        fn pack_slot(&self, slot: super::SweepSlot) -> Result<(), WriteDataChunkError> {
+            let mut rx = self
+                .register_group(slot.offset, slot.generation, slot.group, true, true)
+                .unwrap();
+            self.pack_one(slot);
+            rx.try_recv().expect("the slot must finish")
+        }
+        fn file_byte(&self, o: u32) -> eyre::Result<u8> {
+            let (file, at, _) = self.locate_io(off(o), true)?;
+            let mut buf = [0_u8; 1];
+            self.disk.lock_chunks(&file).read_exact_at(&mut buf, at)?;
+            Ok(buf[0])
+        }
+        fn assert_data(&self, o: u32, byte: u8) {
+            assert_eq!(
+                self.pending(o),
+                Some((ChunkType::Data, Some(byte))),
+                "o={o}"
+            );
+        }
+        fn assert_durable(&self, pairs: &[(u32, u8)]) -> eyre::Result<()> {
+            for &(o, byte) in pairs {
+                let po = off(o);
+                assert!(
+                    self.is_data_chunk_durable_at(po)
+                        && self.is_data_chunk_persisted_at(po)
+                        && self.pending(o).is_none()
+                        && !self.ahead(o)
+                        && self.file_byte(o)? == byte,
+                    "offset {o} want {byte:#x}"
+                );
             }
+            Ok(())
+        }
+        fn assert_slot(&self, o: u32, prio: WritePriority, mem: bool) {
+            let q = self.disk.queue();
+            let s = q.slots.get(&off(o)).expect("offset not queued");
+            assert_eq!(s.priority, prio, "offset {o}");
+            assert_eq!(
+                s.pending_entropy.is_some() || s.cached_entropy.is_some(),
+                mem,
+                "o={o}"
+            );
+        }
+        fn assert_idle(&self, want: &str) {
+            assert_eq!(
+                (self.disk_idle_reason(), self.lane_sleep_reason()),
+                (want, Some(want))
+            );
+        }
+        fn stages(&self) -> Vec<&'static str> {
+            self.disk
+                .ingest_stages
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(s, _)| *s)
+                .collect()
+        }
+        fn pause_wait(&self) {
+            assert!(self.disk.entropy_pack_pause.wait_arrived(secs(5)));
         }
     }
 
+    fn two_chunks(m: &StorageModule) -> eyre::Result<(UnpackedChunk, UnpackedChunk)> {
+        Ok((
+            indexed_chunk(m, 0, 0x42, 0x01)?,
+            indexed_chunk(m, 1, 0x43, 0x05)?,
+        ))
+    }
+
     fn indexed_chunk(
-        module: &super::super::StorageModule,
+        m: &StorageModule,
         ledger_offset: u64,
         root_byte: u8,
         body: u8,
@@ -6450,7 +4444,7 @@ mod tests {
             },
             metadata: irys_types::DataTransactionMetadata::new(),
         });
-        module.index_transaction_data(
+        m.index_transaction_data(
             &header,
             &path,
             LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
@@ -6466,822 +4460,1261 @@ mod tests {
         })
     }
 
-    fn assert_slot_shape(
-        module: &super::super::StorageModule,
-        offset: u32,
-        priority: super::WritePriority,
-        memory: bool,
+    fn cache_module(prefix: &str) -> eyre::Result<(TempDir, StorageModule, UnpackedChunk)> {
+        let (tmp, m) = span_fixture_grace(prefix, 4, 4, 0, 0, 128)?;
+        let chunk = indexed_chunk(&m, 0, 0x42, 0x01)?;
+        Ok((tmp, m, chunk))
+    }
+
+    fn overwrite_chunk_file(m: &StorageModule, o: u32, byte: u8) -> eyre::Result<()> {
+        let len = m.config.consensus.chunk_size.max(1) as usize;
+        let (file, at, _) = m.locate_io(off(o), true)?;
+        m.disk
+            .lock_chunks(&file)
+            .write_all_at(&vec![byte; len], at)?;
+        Ok(())
+    }
+
+    struct StopLane(Arc<StorageModule>, Option<thread::JoinHandle<()>>);
+    impl StopLane {
+        fn start(m: Arc<StorageModule>) -> eyre::Result<Self> {
+            let h = m
+                .spawn_disk_lane()?
+                .ok_or_else(|| eyre::eyre!("lane did not start"))?;
+            Ok(Self(m, Some(h)))
+        }
+    }
+    impl Drop for StopLane {
+        fn drop(&mut self) {
+            self.0.stop_disk_lane();
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct ReleasePause<'a>(&'a DiskGate);
+    impl Drop for ReleasePause<'_> {
+        fn drop(&mut self) {
+            self.0.entropy_pack_pause.release();
+        }
+    }
+
+    struct FailSweepOnDrop<'a>(&'a StorageModule, bool);
+    impl Drop for FailSweepOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.fail_queued_sweeps();
+            }
+        }
+    }
+
+    fn ingress_during_pause(
+        m: &Arc<StorageModule>,
+        chunk: &UnpackedChunk,
+        pause: EntropyPackPause,
+        during: impl FnOnce(),
+    ) -> Result<(), WriteDataChunkError> {
+        m.disk.entropy_pack_pause.arm(pause);
+        thread::scope(|scope| {
+            let (writing, chunk) = (Arc::clone(m), chunk.clone());
+            let h = scope.spawn(move || writing.write_data_chunk(&chunk));
+            let rel = ReleasePause(&m.disk);
+            m.pause_wait();
+            assert_eq!(m.slots(), 0);
+            during();
+            drop(rel);
+            h.join().expect("ingress thread")
+        })
+    }
+
+    fn assert_old_pad_not_packed(
+        res: Result<(), WriteDataChunkError>,
+        m: &StorageModule,
+        ctx: &str,
     ) {
-        let queue = module.disk.queue();
-        let slot = queue
-            .slots
-            .get(&PartitionChunkOffset::from(offset))
-            .unwrap_or_else(|| panic!("offset {offset} is not queued"));
-        assert_eq!(slot.priority, priority, "offset {offset}");
-        assert_eq!(
-            slot.pending_entropy.is_some() || slot.cached_entropy.is_some(),
-            memory,
-            "offset {offset} memory={memory} pending={:?} cached={}",
-            slot.pending_entropy
-                .as_ref()
-                .map(|bytes| bytes.first().copied()),
-            slot.cached_entropy.is_some()
+        let head = m.pending(0);
+        assert!(
+            matches!(res, Err(WriteDataChunkError::Backpressure)),
+            "{ctx}: {res:?} {head:?}"
+        );
+        assert_ne!(
+            head,
+            Some((ChunkType::Data, Some(0x10))),
+            "{ctx}: packed stale pad"
         );
     }
 
-    fn assert_data_byte_durable(
-        module: &super::super::StorageModule,
-        offset: u32,
-        byte: u8,
+    fn queue_blocked_reread(prefix: &str) -> eyre::Result<(TempDir, StorageModule, UnpackedChunk)> {
+        let (tmp, m, chunk) = cache_module(prefix)?;
+        m.cache_entropy(0x11)?;
+        m.enqueue_one(&chunk)?;
+        m.write_entropy(0, 0x22);
+        assert_eq!(m.slots(), 1);
+        Ok((tmp, m, chunk))
+    }
+
+    fn wait_for_failed_commit(m: &StorageModule) -> Duration {
+        wait_until(
+            Duration::from_secs(30),
+            ms(1),
+            || {
+                let c = m.disk.commit_calls();
+                assert!(c <= 1, "retried failed pwrite without backoff: calls={c}");
+                c == 1 && m.disk.write_retry_pending()
+            },
+            "failed pwrite did not arm retry",
+        );
+        m.disk.write_retry_remaining().expect("retry remaining")
+    }
+
+    #[test]
+    fn disk_gate_limits_holds_and_shared_recall() {
+        let disk = DiskGate::new(true);
+        for _ in 0..INFLIGHT_WRITES {
+            assert!(disk.try_submit_write(INFLIGHT_WRITES, 0));
+        }
+        assert!(!disk.try_submit_write(INFLIGHT_WRITES, 0));
+        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), INFLIGHT_WRITES);
+        for _ in 0..INFLIGHT_WRITES {
+            disk.finish_op(0);
+        }
+        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), 0);
+
+        // Service-time budget stops before 500ms; idle disk still admits one huge op.
+        let ten_mib = 10 * 1024 * 1024;
+        for _ in 0..8 {
+            assert!(disk.try_submit_write(INFLIGHT_WRITES, ten_mib));
+        }
+        assert!(!disk.try_submit_write(INFLIGHT_WRITES, ten_mib));
+        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), 8);
+        for _ in 0..8 {
+            disk.finish_op(ten_mib);
+        }
+        assert_eq!(disk.inflight_bytes.load(Ordering::SeqCst), 0);
+        let huge = 200 * 1024 * 1024;
+        assert!(disk.try_submit_write(INFLIGHT_WRITES, huge));
+        assert!(!disk.try_submit_write(INFLIGHT_WRITES, 1));
+        disk.finish_op(huge);
+        assert_eq!(
+            (
+                disk.disk_ops.load(Ordering::SeqCst),
+                disk.inflight_bytes.load(Ordering::SeqCst)
+            ),
+            (0, 0)
+        );
+
+        // Write hold blocks entropy reads while allowing writes up to limit.
+        {
+            let _hold = disk.hold_writes();
+            assert!(!disk.try_submit_read(INFLIGHT_DISK_OPS, 0));
+            for _ in 0..INFLIGHT_DISK_OPS {
+                assert!(disk.try_submit_write(INFLIGHT_DISK_OPS, 0));
+            }
+            assert!(!disk.try_submit_write(INFLIGHT_DISK_OPS, 0));
+            for _ in 0..INFLIGHT_DISK_OPS {
+                disk.finish_op(0);
+            }
+        }
+
+        // Shared-disk recall (recall_io_priority=false) does not hold the disk or block yields.
+        let shared = DiskGate::new(false);
+        let recall = shared.begin_recall();
+        assert_eq!(shared.recall_waiters.load(Ordering::SeqCst), 1);
+        assert!(!shared.recall_holds() && shared.chunk_disk_idle() && shared.disk_available());
+        assert!(shared.try_submit_write(INFLIGHT_WRITES, 0));
+        assert!(shared.try_submit_read(INFLIGHT_DISK_OPS, 0));
+        shared.finish_op(0);
+        shared.finish_op(0);
+        shared.yield_to_recall();
+        assert!(shared.yield_to_recall_until(Instant::now()));
+        drop(recall);
+        assert_eq!(shared.recall_waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn disk_gate_concurrent_recall_exclusive_and_owed_flush() {
+        let disk = Arc::new(DiskGate::new(true));
+        let two_s = Duration::from_secs(2);
+
+        // 1. Recall starts while a write is inflight, blocking new writes until released.
+        assert!(disk.try_submit_write(INFLIGHT_WRITES, 0));
+        let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
+        let d = Arc::clone(&disk);
+        let t = thread::spawn(move || {
+            let hold = d.begin_recall();
+            etx.send(()).unwrap();
+            rrx.recv().unwrap();
+            drop(hold);
+        });
+        erx.recv_timeout(two_s).expect("recall entered");
+        assert!(disk.recall_holds() && !disk.try_submit_write(INFLIGHT_WRITES, 0));
+        assert_eq!(disk.disk_ops.load(Ordering::SeqCst), 1);
+        rtx.send(()).unwrap();
+        t.join().unwrap();
+        assert!(!disk.recall_holds());
+        disk.finish_op(0);
+
+        // 2. Exclusive I/O rejects new submits and drains inflight ops before completing.
+        assert!(disk.try_submit_read(INFLIGHT_DISK_OPS, 0));
+        let (dtx, drx) = mpsc::channel();
+        let d = Arc::clone(&disk);
+        let t = thread::spawn(move || {
+            d.begin_exclusive_io();
+            d.end_exclusive_io();
+            dtx.send(()).unwrap();
+        });
+        wait_until(
+            two_s,
+            Duration::ZERO,
+            || disk.io_exclusive.load(Ordering::SeqCst) > 0,
+            "excl",
+        );
+        assert!(!disk.try_submit_write(INFLIGHT_DISK_OPS, 0) && drx.try_recv().is_err());
+        disk.finish_op(0);
+        drx.recv_timeout(two_s).expect("exclusive drained");
+        t.join().unwrap();
+        assert_eq!(disk.io_exclusive.load(Ordering::SeqCst), 0);
+        assert!(disk.try_submit_read(INFLIGHT_DISK_OPS, 0));
+        disk.finish_op(0);
+
+        // 3. begin_recall waits for owed flush without incrementing recall_waiters.
+        disk.arm_recall_flush();
+        let ((stx, srx), (dtx, drx)) = (mpsc::channel(), mpsc::channel());
+        let d = Arc::clone(&disk);
+        let t = thread::spawn(move || {
+            stx.send(()).unwrap();
+            let _hold = d.begin_recall();
+            dtx.send(()).unwrap();
+        });
+        srx.recv_timeout(two_s).unwrap();
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < ms(50) {
+            assert_eq!(disk.recall_waiters.load(Ordering::SeqCst), 0);
+            assert!(drx.try_recv().is_err());
+            thread::yield_now();
+        }
+        disk.clear_recall_flush();
+        drx.recv_timeout(two_s).expect("recall entered after clear");
+        t.join().unwrap();
+        assert!(!disk.recall_holds());
+    }
+
+    #[test]
+    fn unlimited_sync_errors_while_recall_flush_is_owed() -> eyre::Result<()> {
+        let (_tmp, m) = span_fixture_timed("recall_owed_sync", 16, 1, 0, 0, 0, 0)?;
+        let window = u32::try_from(INFLIGHT_DISK_OPS)?;
+        let total = window + 3;
+        for o in 0..total {
+            assert!(m.write_chunk(off(o), vec![(o + 1) as u8; 32], ChunkType::Data));
+        }
+        m.disk.arm_recall_flush();
+        let err = m.force_sync_pending_chunks().unwrap_err();
+        assert!(err.to_string().contains("recall flush"), "{err}");
+        assert!(m.disk.recall_flush_is_owed() && m.has_pending_writes());
+        for o in 0..total {
+            assert!(!m.is_data_chunk_durable_at(off(o)));
+        }
+        m.flush_packed_window()?;
+        assert!(!m.disk.recall_flush_is_owed());
+        for o in 0..total {
+            assert_eq!(m.is_data_chunk_durable_at(off(o)), o < window);
+            if o < window {
+                assert_eq!(m.read_chunk_internal(off(o))?, vec![(o + 1) as u8; 32]);
+            }
+        }
+        m.force_sync_pending_chunks()?;
+        assert!(!m.has_pending_writes());
+        for o in 0..total {
+            assert!(m.is_data_chunk_durable_at(off(o)));
+            assert_eq!(m.read_chunk_internal(off(o))?, vec![(o + 1) as u8; 32]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disk_span_scheduling_grace_priority_and_recall_preemption() -> eyre::Result<()> {
+        let (small, prod) = (super::reorder_grace(32), super::reorder_grace(256 * 1024));
+        assert!(small > ms(50) && small < ms(200));
+        assert!(prod > Duration::from_secs(1) && prod < Duration::from_secs(2));
+
+        // 1. Grace=80ms: young short waits, batch target & Packing issue immediately,
+        // lone grace countdown, adjacent burst coalesces into 1 pread, recall preempts aged span.
+        let grace = ms(80);
+        let (_t1, m) = span_fixture_grace("span_grace_all", 8, 8, 0, 80, 0)?;
+        m.insert_slots(&[0, 1], Instant::now());
+        assert!(m.taken().is_none());
+        m.age_queued(ago(grace + ms(1)));
+        assert_eq!(m.taken(), Some(vec![0, 1]));
+
+        m.insert_slots(&(0..8).collect::<Vec<_>>(), Instant::now());
+        assert_eq!(m.taken().map(|v| v.len()), Some(8));
+
+        let mut slot = sweep_slot(0);
+        slot.priority = WritePriority::Packing;
+        m.disk.queue().insert_slot(slot);
+        assert!(m.take_disk_span().is_some());
+
+        m.insert_slots(&[3], Instant::now());
+        let remain = m.read_grace_remaining().expect("lone grace");
+        assert!(remain > ms(40) && remain <= grace && m.taken().is_none());
+        m.age_queued(ago(grace + ms(1)));
+        assert_eq!(m.read_grace_remaining(), Some(Duration::ZERO));
+        assert_eq!(m.taken(), Some(vec![3]));
+
+        m.insert_slots(&[0], Instant::now());
+        assert!(!m.sweep_one() && m.preads() == 0);
+        m.insert_slots(&[1], Instant::now());
+        assert!(!m.sweep_one() && m.preads() == 0);
+        m.age_queued(ago(grace + ms(1)));
+        assert!(m.sweep_one());
+        assert_eq!(
+            (
+                m.preads(),
+                m.disk.entropy_pread_slots.load(Ordering::SeqCst),
+                m.disk.entropy_pread_bytes.load(Ordering::SeqCst),
+                m.slots()
+            ),
+            (1, 2, 64, 0)
+        );
+
+        m.insert_slots(&[0], ago(ms(81)));
+        let hold = m.disk.begin_recall();
+        assert!(!m.sweep_one() && m.preads() == 1 && m.slots() == 1);
+        drop(hold);
+        assert!(m.sweep_one() && m.preads() == 2);
+
+        // 2. Young lone chunk drains inside read grace.
+        let (_td, md) = span_fixture_grace("span_drain", 8, 8, 0, 40, 0)?;
+        md.insert_slots(&[0], Instant::now());
+        let started = Instant::now();
+        md.drive_entropy_queue_for_test();
+        assert!(started.elapsed() >= ms(20) && md.preads() == 1 && md.slots() == 0);
+
+        // 3. Grace=0, hole=1: offset order, due_reads lower offset, occupied order, full before short.
+        let (_t2, m2) = span_fixture("span_order_rank", 16, 8, 1)?;
+        m2.insert_slots(&[2, 0, 1], Instant::now());
+        assert_eq!(m2.taken(), Some(vec![0, 1, 2]));
+
+        m2.insert_slots(&[0, 3, 4, 5], Instant::now());
+        m2.disk.arm_recall_flush();
+        let lower = m2.taken();
+        m2.disk.clear_recall_flush();
+        assert_eq!(lower, Some(vec![0]));
+        let _ = m2.taken();
+
+        m2.insert_slots(&[0, 3, 4, 5], Instant::now());
+        m2.disk.occupy_for_test();
+        assert_eq!(m2.taken(), Some(vec![0]));
+        assert_eq!(m2.taken(), Some(vec![3, 4, 5]));
+        m2.disk.release_for_test();
+
+        m2.insert_slots(&(0..8).collect::<Vec<_>>(), Instant::now());
+        assert_eq!(m2.taken(), Some((0..8).collect()));
+
+        let now = Instant::now();
+        m2.insert_slots(&(0..8).collect::<Vec<_>>(), now);
+        m2.insert_slots(&[10], now);
+        m2.disk.occupy_for_test();
+        assert_eq!(m2.taken(), Some((0..8).collect()));
+        assert_eq!(m2.taken(), Some(vec![10]));
+        m2.disk.release_for_test();
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_queued_sweep_slot_finishes_the_old_group() -> eyre::Result<()> {
+        let (_tmp, m) = span_fixture("sweep_replace", 4, 4, 0)?;
+        let mut rx = m.arm_group(sweep_slot(0));
+        m.index_write_generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut p = m.pending_writes.write().unwrap();
+            p.occupancy.clear();
+            p.queued_unpacked_bytes = 64;
+        }
+        m.push_occupied(vec![super::OccupiedChunk {
+            unpacked: Arc::new(vec![1; 32]),
+            data_path: Arc::new(Vec::new()),
+            path_hash: H256::zero(),
+            priority: WritePriority::Ingress,
+            waited: false,
+            notify: None,
+            selected: vec![(off(0), 1, None, None, 0)],
+        }])
+        .expect("replacement queued");
+        m.fail_queued_sweeps();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(WriteDataChunkError::Backpressure))
+        ));
+        assert!(!m.disk.queue().groups.contains_key(&1));
+        assert_eq!(m.pending_writes.read().unwrap().queued_unpacked_bytes, 0);
+        Ok(())
+    }
+
+    /// Copied pad is rejected over `written_ahead` (both `pack_one` and direct `commit_packed`),
+    /// over `pending` entropy, and when rewritten before `fold_memory_entropy`.
+    #[test]
+    fn stale_copied_pad_rejected_over_written_ahead_pending_and_rewrite() -> eyre::Result<()> {
+        let (_t1, m1) = span_fixture("stale_pad_ahead", 4, 4, 0)?;
+        m1.sync_entropy(0, 0)?;
+        m1.park_ahead(0, 0xAB, false);
+        assert!(matches!(
+            m1.pack_slot(slot_holding_zero_pad(0x11)),
+            Err(WriteDataChunkError::Backpressure)
+        ));
+        assert!(m1.ahead(0) && m1.pending(0).is_none());
+
+        m1.pending_writes
+            .write()
+            .unwrap()
+            .occupancy
+            .insert(off(0), 0);
+        let mut cmp = Duration::ZERO;
+        let refused = m1.commit_packed(
+            off(0),
+            vec![0x11; 32],
+            0,
+            WritePriority::Ingress,
+            32,
+            (H256::zero(), Vec::new()),
+            true,
+            m1.epoch(),
+            None,
+            &[],
+            &mut cmp,
+        );
+        assert!(matches!(refused, Err(WriteDataChunkError::Backpressure)));
+        assert!(m1.ahead(0) && m1.pending(0).is_none());
+
+        let (_t2, m2) = span_fixture("stale_pad_pending", 4, 4, 0)?;
+        m2.sync_entropy(0, 0)?;
+        m2.pending_writes
+            .write()
+            .unwrap()
+            .insert(off(0), (vec![0xAB; 32], ChunkType::Entropy));
+        assert!(matches!(
+            m2.pack_slot(slot_holding_zero_pad(0x11)),
+            Err(WriteDataChunkError::Backpressure)
+        ));
+        assert_eq!(m2.pending(0), Some((ChunkType::Entropy, Some(0xAB))));
+
+        let (_t3, m3) = span_fixture("stale_pad_rewrite", 4, 4, 0)?;
+        m3.sync_entropy(0, 0)?;
+        let mut rx = m3.arm_group(slot_holding_zero_pad(0x11));
+        m3.sync_entropy(0, 0xAB)?;
+        m3.fold_memory_entropy();
+        assert_ne!(m3.pending(0), Some((ChunkType::Data, Some(0x11))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(WriteDataChunkError::Backpressure))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn pread_entropy_fresh_vs_same_and_other_offset_replacement() -> eyre::Result<()> {
+        let (_t1, m1) = span_fixture("fresh_pread", 4, 4, 0)?;
+        m1.sync_entropy(0, 0x11)?;
+        let mut rx = m1.arm_group(unpacked_slot(0, 0x01, 1, Instant::now()));
+        assert!(m1.sweep_one());
+        rx.try_recv().expect("finished").expect("pack");
+        m1.assert_data(0, 0x10);
+
+        for same_offset in [true, false] {
+            let (_t, m) = span_fixture("pread_race", 4, 4, 0)?;
+            m.sync_entropy(0, 0x11)?;
+            m.pause_next_sync_at(SyncPausePoint::AfterEntropyPread);
+            let mut rx = m.arm_group(unpacked_slot(0, 0x01, 1, Instant::now()));
+            thread::scope(|scope| {
+                let sweep = scope.spawn(|| m.sweep_one());
+                assert!(m.wait_for_sync_pause(Duration::from_secs(5)));
+                m.sync_entropy(u32::from(!same_offset), 0x22).expect("sync");
+                if same_offset {
+                    assert!(m.pending(0).is_none() && !m.ahead(0));
+                    assert_eq!(
+                        m.intervals.read().unwrap().get_at_point(off(0)).copied(),
+                        Some(ChunkType::Entropy)
+                    );
+                }
+                m.release_sync_pause();
+                assert!(sweep.join().unwrap());
+            });
+            let res = rx.try_recv().expect("finished");
+            if same_offset {
+                assert_old_pad_not_packed(res, &m, "same-offset pread replacement");
+            } else {
+                res.expect("unrelated rewrite must still pack");
+                m.assert_data(0, 0x10);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn entropy_pad_cache_epoch_eviction_and_scaling() -> eyre::Result<()> {
+        let (_t, m) = span_fixture_grace("stale_readahead", 4, 4, 0, 0, 128)?;
+        m.sync_entropy(0, 0x11)?;
+        let epoch = m.epoch();
+        let v = [super::super::chunk_crc::CrcVerdict::Match];
+        m.remember_readahead(off(0), &[0x11; 32], std::iter::empty(), &v, epoch);
+        assert_eq!(m.entropy_cache_offsets_for_test(), vec![0]);
+        m.entropy_cache.lock().unwrap().clear();
+        m.sync_entropy(0, 0x22)?;
+        m.remember_readahead(off(0), &[0x11; 32], std::iter::empty(), &v, epoch);
+        assert!(m.entropy_cache_offsets_for_test().is_empty());
+
+        let mut cache = super::EntropyPadCache::default();
+        for (o, b) in [(0, 1), (1, 1), (0, 2)] {
+            assert!(cache.insert(off(o), vec![b; 32], 1, 64, 0));
+        }
+        assert!(cache.take(off(0), 1).is_some());
+        assert!(cache.insert(off(2), vec![3; 32], 1, 64, 0));
+        assert!(cache.insert(off(3), vec![4; 32], 1, 64, 0));
+        assert!(cache.take(off(1), 1).is_none());
+        assert!(cache.take(off(2), 1).is_some() && cache.take(off(3), 1).is_some());
+
+        let remove_newest = |pads: u32| {
+            let mut c = super::EntropyPadCache::default();
+            let cap = u64::from(pads) * 32;
+            for i in 0..pads {
+                assert!(c.insert(off(i), vec![1; 32], 1, cap, 0));
+            }
+            let started = Instant::now();
+            for i in (0..pads).rev() {
+                assert!(c.take(off(i), 1).is_some());
+            }
+            started.elapsed()
+        };
+        let (small, large) = (remove_newest(2_000), remove_newest(8_000));
+        assert!(
+            large < small.saturating_mul(8) || large < ms(50),
+            "2k={small:?} 8k={large:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_span_take_does_not_rescan_the_tail() -> eyre::Result<()> {
+        let run = |prefix: &str, slots: u32| -> eyre::Result<(Duration, u64)> {
+            let (_d, m) = span_fixture(prefix, u64::from(slots) * 2 + 1, 1, 0)?;
+            {
+                let mut q = m.disk.queue();
+                for i in 0..slots {
+                    q.insert_slot(sweep_slot(i * 2));
+                }
+            }
+            m.disk.span_walk_slots.store(0, Ordering::SeqCst);
+            let started = Instant::now();
+            for _ in 0..32 {
+                assert_eq!(m.take_disk_span().expect("span").len(), 1);
+            }
+            Ok((
+                started.elapsed(),
+                m.disk.span_walk_slots.load(Ordering::SeqCst),
+            ))
+        };
+        let (small_t, _) = run("span_scale_s", 2_000)?;
+        let (large_t, large_v) = run("span_scale_l", 32_000)?;
+        assert!((32..1_000).contains(&large_v), "visits={large_v}");
+        assert!(large_t < small_t.saturating_mul(8) || large_t < ms(80));
+        Ok(())
+    }
+
+    #[test]
+    fn pwrite_failure_stops_no_lane_run_and_backs_off_until_force_sync() -> eyre::Result<()> {
+        // Phase 1: without lane, first failed run stops before second disjoint run mutates disk.
+        let (_t0, m0) = span_fixture("nolane_seq_fail", 4, 4, 0)?;
+        m0.write_entropy(0, 0xAA);
+        m0.write_entropy(2, 0xBB);
+        assert!(!m0.disk.lane_running());
+        m0.disk.fail_next_pwrites(1);
+        let err = m0.sync_pending_chunks_inner(true).unwrap_err();
+        assert!(err.to_string().contains("injected pwrite failure"), "{err}");
+        let (file, at, _) = m0.locate_io(off(2), true)?;
+        let mut on_disk = vec![0xFF; 32];
+        file.file().read_exact_at(&mut on_disk, at)?;
+        assert_eq!(on_disk, vec![0x00; 32]);
+        assert!(m0.pending(0).is_some() && m0.pending(2).is_some());
+        assert_ne!(
+            m0.intervals.read().unwrap().get_at_point(off(2)).copied(),
+            Some(ChunkType::Entropy)
+        );
+
+        // Phase 2: lane failed pwrite waits out backoff even after wake, then commits once expired.
+        let (_t1, m1) = span_fixture_timed("pwrite_backoff", 4, 4, 0, 0, 0, 0)?;
+        let m1 = Arc::new(m1);
+        let lane1 = StopLane::start(Arc::clone(&m1))?;
+        m1.disk.fail_next_pwrites(1);
+        assert!(m1.write_chunk(off(0), vec![0x11; 32], ChunkType::Data));
+        let remain = wait_for_failed_commit(&m1);
+        m1.wake_disk_lane();
+        thread::sleep(remain / 2);
+        assert_eq!(m1.disk.commit_calls(), 1);
+        assert!(!m1.is_data_chunk_durable_at(off(0)));
+        wait_until(
+            ms(1500),
+            ms(5),
+            || m1.disk.commit_calls() >= 2 && m1.is_data_chunk_durable_at(off(0)),
+            "did not commit after backoff",
+        );
+        assert!(m1.disk.write_retry_remaining().is_none());
+        drop(lane1);
+
+        // Phase 3: force_sync commits immediately before backoff and clears deadline for next write.
+        let (_t2, m2) = span_fixture_timed("pwrite_force", 4, 4, 0, 0, 0, 0)?;
+        let m2 = Arc::new(m2);
+        let lane2 = StopLane::start(Arc::clone(&m2))?;
+        m2.disk.fail_next_pwrites(1);
+        assert!(m2.write_chunk(off(0), vec![0x11; 32], ChunkType::Data));
+        let remain = wait_for_failed_commit(&m2);
+        assert!(remain > ms(200), "remain={remain:?}");
+        let retry_at = Instant::now() + remain;
+        let started = Instant::now();
+        m2.force_sync_pending_chunks()?;
+        assert!(
+            started.elapsed() < remain && Instant::now() < retry_at && started.elapsed() < ms(800)
+        );
+        assert!(
+            m2.is_data_chunk_durable_at(off(0))
+                && m2.disk.commit_calls() == 2
+                && m2.disk.write_retry_remaining().is_none()
+        );
+        assert!(m2.write_chunk(off(1), vec![0x22; 32], ChunkType::Data));
+        wait_until(
+            ms(500),
+            ms(5),
+            || {
+                assert!(
+                    Instant::now() < retry_at,
+                    "next write waited on old deadline"
+                );
+                m2.disk.commit_calls() >= 3 && m2.is_data_chunk_durable_at(off(1))
+            },
+            "next write did not commit",
+        );
+        drop(lane2);
+        Ok(())
+    }
+
+    /// Neither a cached pad nor a pending-entropy copy may pack after a newer
+    /// write or durable point lands during `AfterEntropyCopied` or `BeforePackXor`,
+    /// with or without the disk lane running.
+    #[rstest]
+    #[case::cached_after_copy_durable_no_lane(true, CopyPause, true, false)]
+    #[case::cached_after_copy_durable_lane(true, CopyPause, true, true)]
+    #[case::cached_before_xor_durable_no_lane(true, XorPause, true, false)]
+    #[case::pending_after_copy_unsynced_no_lane(false, CopyPause, false, false)]
+    #[case::pending_before_xor_unsynced_no_lane(false, XorPause, false, false)]
+    #[case::pending_after_copy_durable_no_lane(false, CopyPause, true, false)]
+    #[case::pending_before_xor_durable_no_lane(false, XorPause, true, false)]
+    #[case::pending_after_copy_durable_lane(false, CopyPause, true, true)]
+    #[case::pending_after_copy_unsynced_lane(false, CopyPause, false, true)]
+    fn stale_entropy_pad_is_not_packed_on_replacement(
+        #[case] cached: bool,
+        #[case] pause: EntropyPackPause,
+        #[case] sync_replacement: bool,
+        #[case] with_lane: bool,
     ) -> eyre::Result<()> {
-        let offset = PartitionChunkOffset::from(offset);
-        let durable = module.is_data_chunk_durable_at(offset);
-        let persisted = module.is_data_chunk_persisted_at(offset);
-        let pending = module.pending_writes.read().unwrap();
-        let queued = pending
-            .get(&offset)
-            .map(|(bytes, kind)| (*kind, bytes.first().copied()));
-        let ahead = pending.written_ahead.contains_key(&offset);
-        drop(pending);
-        let file = chunk_file_byte(module, offset)?;
-        assert!(
-            durable && persisted && queued.is_none() && !ahead && file == byte,
-            "offset {offset} durable={durable} persisted={persisted} pending={queued:?} ahead={ahead} file={file:#x} want={byte:#x}"
-        );
-        Ok(())
-    }
-
-    /// Migration at offset 0 is a disk reread: its entropy is parked in
-    /// `written_ahead` and the interval is already `Entropy`, so occupy does
-    /// not copy a pad. Ingress at offset 1 still holds pending entropy.
-    /// Migration outranks ingress, so the memory pad cannot fold.
-    fn queue_written_ahead_reread_and_lower_memory(
-        prefix: &str,
-    ) -> eyre::Result<(
-        irys_testing_utils::utils::tempfile::TempDir,
-        super::super::StorageModule,
-    )> {
-        let (tmp, module) = span_fixture_timed(prefix, 4, 4, 0, 0, 0, 60_000)?;
-        let migration = indexed_chunk(&module, 0, 0x42, 0x01)?;
-        let ingress = indexed_chunk(&module, 1, 0x43, 0x05)?;
-        // The first durable point always commits. A point just taken makes
-        // the next non-force window park instead.
-        *module.last_durable_at.lock().unwrap() = Some(Instant::now());
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.commit_pending_runs(false, Some(1), false)?;
-        {
-            let pending = module.pending_writes.read().unwrap();
-            assert!(
-                pending
-                    .written_ahead
-                    .contains_key(&PartitionChunkOffset::from(0)),
-                "the blocking entropy was not parked"
-            );
-            assert!(
-                pending.get(&PartitionChunkOffset::from(0)).is_none(),
-                "parked entropy is still in pending.chunks"
-            );
+        let (_tmp, m, chunk) = cache_module("stale_matrix")?;
+        if cached {
+            m.cache_entropy(0x11)?;
+        } else {
+            m.write_entropy(0, 0x11);
         }
-        assert_eq!(
-            module.get_chunk_type(&PartitionChunkOffset::from(0)),
-            Some(super::super::ChunkType::Entropy),
-            "the parked write did not label the interval"
-        );
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.deposit_data_chunk(&migration)?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&ingress))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 2);
-        assert_slot_shape(&module, 0, super::WritePriority::Migration, false);
-        assert_slot_shape(&module, 1, super::WritePriority::Ingress, true);
-        Ok((tmp, module))
-    }
-
-    /// Same shape, with the blocking entropy still in `pending.chunks`.
-    /// The migration slot is queued against durable entropy, then the rewrite
-    /// drops its pad and leaves a disk reread.
-    fn queue_pending_reread_and_lower_memory(
-        prefix: &str,
-    ) -> eyre::Result<(
-        irys_testing_utils::utils::tempfile::TempDir,
-        super::super::StorageModule,
-    )> {
-        let (tmp, module) = span_fixture_timed(prefix, 4, 4, 0, 0, 0, 60_000)?;
-        let migration = indexed_chunk(&module, 0, 0x42, 0x01)?;
-        let ingress = indexed_chunk(&module, 1, 0x43, 0x05)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.sync_pending_chunks_inner(true)?;
-        module.deposit_data_chunk(&migration)?;
-        assert_eq!(module.sweep_slot_count_for_test(), 1);
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        assert!(
-            module
-                .pending_writes
-                .read()
-                .unwrap()
-                .contains_key(&PartitionChunkOffset::from(0)),
-            "the blocking entropy is not pending"
-        );
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&ingress))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 2);
-        assert_slot_shape(&module, 0, super::WritePriority::Migration, false);
-        assert_slot_shape(&module, 1, super::WritePriority::Ingress, true);
-        Ok((tmp, module))
-    }
-
-    fn assert_mixed_queue_cannot_pack(module: &super::super::StorageModule) {
-        assert!(
-            !module.memory_entropy_can_fold(),
-            "the lower memory pad can fold while the disk reread is best"
-        );
-        assert!(
-            module.read_grace_remaining().is_none(),
-            "a blocked disk span is inside the read grace"
-        );
-        assert!(
-            !module.fold_memory_entropy(),
-            "fold packed a slot this queue cannot fold"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 2);
-        assert!(
-            !module.sweep_one(),
-            "sweep read a span that is waiting on a write"
-        );
-        assert_eq!(
-            module.sweep_slot_count_for_test(),
-            2,
-            "sweep dropped a slot it could not read"
-        );
-    }
-
-    /// The blocked disk reread and the lower memory pad stay queued. The
-    /// drain must return so the force flush can commit the parked entropy.
-    /// Both bodies are durable when that flush returns.
-    #[test]
-    fn mixed_written_ahead_reread_and_lower_memory_does_not_hold_the_drain() -> eyre::Result<()> {
-        let (_tmp, module) = queue_written_ahead_reread_and_lower_memory("mixed_ahead_drain")?;
-        let mut guard = FailSweepOnDrop {
-            module: &module,
-            armed: true,
-        };
-        assert_mixed_queue_cannot_pack(&module);
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "drain waited {elapsed:?} on a blocked disk reread beside a lower memory pad"
-        );
-        assert_eq!(
-            module.sweep_slot_count_for_test(),
-            2,
-            "the drain dropped slots the parked write still blocks"
-        );
-        assert!(
-            module.only_pending_blocked_disk_slots(),
-            "the mixed queue is not an early drain"
-        );
-        guard.armed = false;
-        module.force_sync_pending_chunks()?;
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        // 0x01 XOR parked entropy 0x22. 0x05 XOR pending entropy 0x11.
-        assert_data_byte_durable(&module, 0, 0x23)?;
-        assert_data_byte_durable(&module, 1, 0x14)?;
-        Ok(())
-    }
-
-    /// The blocking bytes are still in `pending.chunks`. Same early return,
-    /// then the force flush commits them and packs both bodies.
-    #[test]
-    fn mixed_pending_reread_and_lower_memory_does_not_hold_the_drain() -> eyre::Result<()> {
-        let (_tmp, module) = queue_pending_reread_and_lower_memory("mixed_pending_drain")?;
-        let mut guard = FailSweepOnDrop {
-            module: &module,
-            armed: true,
-        };
-        assert_mixed_queue_cannot_pack(&module);
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "drain waited {elapsed:?} on a pending-blocked disk reread beside a lower memory pad"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 2);
-        assert!(module.only_pending_blocked_disk_slots());
-        guard.armed = false;
-        module.force_sync_pending_chunks()?;
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        assert_data_byte_durable(&module, 0, 0x23)?;
-        assert_data_byte_durable(&module, 1, 0x14)?;
-        Ok(())
-    }
-
-    /// The disk span is not blocked. It is only young. The lower memory pad
-    /// does not make this a blocked reread, so the drain waits out the grace
-    /// and packs both slots.
-    #[test]
-    fn young_disk_span_still_waits_beside_lower_memory() -> eyre::Result<()> {
-        let grace = Duration::from_millis(40);
-        let (_tmp, module) = span_fixture_timed(
-            "young_beside_memory",
-            4,
-            4,
-            0,
-            grace.as_millis() as u64,
-            0,
-            0,
-        )?;
-        let migration = indexed_chunk(&module, 0, 0x42, 0x01)?;
-        let ingress = indexed_chunk(&module, 1, 0x43, 0x05)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.sync_pending_chunks_inner(true)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.deposit_data_chunk(&migration)?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&ingress))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        assert_slot_shape(&module, 0, super::WritePriority::Migration, false);
-        assert_slot_shape(&module, 1, super::WritePriority::Ingress, true);
-        assert!(!module.memory_entropy_can_fold());
-        assert!(!module.only_pending_blocked_disk_slots());
-        let _guard = FailSweepOnDrop {
-            module: &module,
-            armed: true,
-        };
-        // Sample immediately before the drain. The floor is the grace still
-        // left, not a later clock. A span that is already almost due fails
-        // here instead of after a short wait.
-        let remain = module
-            .read_grace_remaining()
-            .expect("the young disk span is a read wait");
-        assert!(
-            remain >= Duration::from_millis(20),
-            "the young span is already almost due: {remain:?}"
-        );
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        // The sample is a few instructions before the drain reads the grace
-        // again. The wait can be that much shorter than `remain`.
-        let slack = Duration::from_millis(5);
-        assert!(
-            elapsed.saturating_add(slack) >= remain,
-            "drain took {elapsed:?}, before the remaining grace {remain:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "drain waited {elapsed:?} on a span that became eligible"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 1);
-        let pending = module.pending_writes.read().unwrap();
-        let disk = pending
-            .get(&PartitionChunkOffset::from(0))
-            .map(|(bytes, kind)| (*kind, bytes.first().copied()));
-        let memory = pending
-            .get(&PartitionChunkOffset::from(1))
-            .map(|(bytes, kind)| (*kind, bytes.first().copied()));
-        assert_eq!(disk, Some((super::super::ChunkType::Data, Some(0x23))));
-        assert_eq!(memory, Some((super::super::ChunkType::Data, Some(0x14))));
-        Ok(())
-    }
-
-    /// One disk span can be read. Another is blocked, and a lower memory pad
-    /// cannot fold. The drain reads the ready span and returns. It does not
-    /// wait out the sweep give-up, and it does not drop the blocked reread.
-    #[test]
-    fn ready_span_drains_beside_a_blocked_slot_and_lower_memory() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_timed("ready_beside_blocked", 4, 4, 0, 0, 0, 60_000)?;
-        let blocked = indexed_chunk(&module, 0, 0x42, 0x01)?;
-        let ingress = indexed_chunk(&module, 1, 0x43, 0x05)?;
-        let ready = indexed_chunk(&module, 2, 0x44, 0x07)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(2),
-            vec![0x33; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.sync_pending_chunks_inner(true)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.commit_pending_runs(false, Some(1), false)?;
-        assert!(
-            module
-                .pending_writes
-                .read()
-                .unwrap()
-                .written_ahead
-                .contains_key(&PartitionChunkOffset::from(0)),
-            "the blocked offset was not parked"
-        );
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.deposit_data_chunks(&[blocked, ready])?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&ingress))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 3);
-        assert_slot_shape(&module, 0, super::WritePriority::Migration, false);
-        assert_slot_shape(&module, 1, super::WritePriority::Ingress, true);
-        assert_slot_shape(&module, 2, super::WritePriority::Migration, false);
-        assert!(!module.only_pending_blocked_disk_slots());
-        let mut guard = FailSweepOnDrop {
-            module: &module,
-            armed: true,
-        };
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "drain waited {elapsed:?} after the ready span was the only progress"
-        );
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 1);
-        let pending = module.pending_writes.read().unwrap();
-        let packed = pending
-            .get(&PartitionChunkOffset::from(2))
-            .map(|(bytes, kind)| (*kind, bytes.first().copied()));
-        assert_eq!(
-            packed,
-            Some((super::super::ChunkType::Data, Some(0x34))),
-            "the ready span was not packed: {packed:?}"
-        );
-        drop(pending);
-        assert_slot_shape(&module, 0, super::WritePriority::Migration, false);
-        assert_slot_shape(&module, 1, super::WritePriority::Ingress, true);
-        assert_eq!(module.sweep_slot_count_for_test(), 2);
-        guard.armed = false;
-        module.force_sync_pending_chunks()?;
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        assert_data_byte_durable(&module, 0, 0x23)?;
-        assert_data_byte_durable(&module, 1, 0x14)?;
-        assert_data_byte_durable(&module, 2, 0x34)?;
-        Ok(())
-    }
-
-    /// A one-chunk hole joins a parked offset to a durable neighbor. The
-    /// memory slot between them does not split the span. The per-slot check
-    /// stays false because the neighbor is not in `pending` or
-    /// `written_ahead`. The whole span still waits on the parked write, so
-    /// the drain must return. The force flush then commits that write and
-    /// packs every body.
-    #[test]
-    fn coalesced_blocked_neighbor_does_not_hold_the_drain() -> eyre::Result<()> {
-        let (_tmp, module) =
-            span_fixture_timed("coalesced_blocked_neighbor", 4, 4, 1, 0, 0, 60_000)?;
-        let parked = indexed_chunk(&module, 0, 0x42, 0x01)?;
-        let ingress = indexed_chunk(&module, 1, 0x43, 0x05)?;
-        let neighbor = indexed_chunk(&module, 2, 0x44, 0x07)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(2),
-            vec![0x33; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.sync_pending_chunks_inner(true)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.commit_pending_runs(false, Some(1), false)?;
-        {
-            let pending = module.pending_writes.read().unwrap();
-            assert!(
-                pending
-                    .written_ahead
-                    .contains_key(&PartitionChunkOffset::from(0)),
-                "the parked offset was not parked"
-            );
-            assert!(
-                !pending
-                    .written_ahead
-                    .contains_key(&PartitionChunkOffset::from(2)),
-                "the neighbor is parked"
-            );
-            assert!(
-                pending.get(&PartitionChunkOffset::from(2)).is_none(),
-                "the neighbor is still in pending.chunks"
-            );
+        let m = Arc::new(m);
+        // For cached+lane start lane before occupy; for pending+lane start after occupy copies 0x11.
+        let mut lane = (cached && with_lane)
+            .then(|| StopLane::start(Arc::clone(&m)))
+            .transpose()?;
+        let wrote = ingress_during_pause(&m, &chunk, pause, || {
+            if !cached && with_lane {
+                lane = Some(StopLane::start(Arc::clone(&m)).expect("lane start"));
+            }
+            m.write_entropy(0, 0x22);
+            if sync_replacement {
+                m.sync_pending_chunks_inner(true).expect("replacement sync");
+                assert!(m.pending(0).is_none());
+                if !with_lane {
+                    assert!(!m.ahead(0));
+                }
+            }
+        });
+        assert_old_pad_not_packed(wrote, &m, "stale replacement matrix");
+        if !sync_replacement && !with_lane {
+            assert_eq!(m.pending(0), Some((ChunkType::Entropy, Some(0x22))));
+        } else if sync_replacement {
+            assert!(m.pending(0).is_none());
         }
-        let durable_left = module
-            .durable_point_remaining()
-            .expect("parked bytes wait on the durable point");
-        assert!(
-            !durable_left.is_zero(),
-            "the durable point is already due: {durable_left:?}"
-        );
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.deposit_data_chunks(&[parked, neighbor])?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&ingress))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        assert_eq!(module.sweep_slot_count_for_test(), 3);
-        assert_slot_shape(&module, 0, super::WritePriority::Migration, false);
-        assert_slot_shape(&module, 1, super::WritePriority::Ingress, true);
-        assert_slot_shape(&module, 2, super::WritePriority::Migration, false);
-        assert!(
-            !module.only_pending_blocked_disk_slots(),
-            "the per-slot check saw the coalesced neighbor"
-        );
-        assert!(
-            module.read_grace_remaining().is_none(),
-            "a coalesced span that waits on a write is inside the read grace"
-        );
-        assert!(
-            !module.memory_entropy_can_fold(),
-            "the lower memory pad can fold ahead of the disk span"
-        );
-        assert!(
-            !module.has_ready_disk_span(),
-            "the coalesced span is ready to read"
-        );
-        assert!(
-            !module.sweep_one(),
-            "sweep read a span that waits on a write"
-        );
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 0);
-        assert_eq!(module.sweep_slot_count_for_test(), 3);
-        let mut guard = FailSweepOnDrop {
-            module: &module,
-            armed: true,
-        };
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "drain waited {elapsed:?} on a coalesced span that waits on a write"
-        );
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            module.sweep_slot_count_for_test(),
-            3,
-            "the drain dropped a slot the parked write still blocks"
-        );
-        guard.armed = false;
-        module.force_sync_pending_chunks()?;
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        assert_data_byte_durable(&module, 0, 0x23)?;
-        assert_data_byte_durable(&module, 1, 0x14)?;
-        assert_data_byte_durable(&module, 2, 0x34)?;
-        Ok(())
-    }
-
-    /// Memory at the best priority still folds while a lower disk slot is
-    /// blocked. The drain packs that pad and returns without the sweep wait.
-    #[test]
-    fn higher_memory_still_folds_while_a_lower_disk_slot_is_blocked() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_timed("higher_memory_fold", 4, 4, 0, 0, 0, 0)?;
-        let ingress = indexed_chunk(&module, 0, 0x42, 0x01)?;
-        let migration = indexed_chunk(&module, 1, 0x43, 0x05)?;
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.sync_pending_chunks_inner(true)?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&ingress))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
-        );
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0x22; 32],
-            super::super::ChunkType::Entropy
-        ));
-        assert!(module.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![0x11; 32],
-            super::super::ChunkType::Entropy
-        ));
-        module.deposit_data_chunk(&migration)?;
-        assert_eq!(module.sweep_slot_count_for_test(), 2);
-        assert_slot_shape(&module, 0, super::WritePriority::Ingress, false);
-        assert_slot_shape(&module, 1, super::WritePriority::Migration, true);
-        assert!(module.memory_entropy_can_fold());
-        assert!(!module.only_pending_blocked_disk_slots());
-        let _guard = FailSweepOnDrop {
-            module: &module,
-            armed: true,
-        };
-        let started = Instant::now();
-        module.drive_entropy_queue_for_test();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "drain waited {elapsed:?} on a memory pad it could fold"
-        );
-        let pending = module.pending_writes.read().unwrap();
-        let packed = pending
-            .get(&PartitionChunkOffset::from(1))
-            .map(|(bytes, kind)| (*kind, bytes.first().copied()));
-        assert_eq!(
-            packed,
-            Some((super::super::ChunkType::Data, Some(0x14))),
-            "the higher memory pad was not packed: {packed:?}"
-        );
-        drop(pending);
-        assert_eq!(module.sweep_slot_count_for_test(), 1);
-        assert_slot_shape(&module, 0, super::WritePriority::Ingress, false);
-        assert_eq!(module.disk.entropy_preads.load(Ordering::SeqCst), 0);
-        Ok(())
-    }
-
-    /// Lane shutdown's last flush is the crash window. The body has to be
-    /// on disk when the lane thread returns, before `StorageModule::drop`.
-    #[test]
-    fn finish_disk_lane_packs_a_blocked_reread() -> eyre::Result<()> {
-        let (_tmp, module, _chunk) = queue_blocked_reread("finish_blocked")?;
-        module.finish_disk_lane();
-        assert_replacement_body_durable(&module)
-    }
-
-    /// The lane signals the force caller when the handoff finishes. The
-    /// reread has to be durable at that return, not after a later pass.
-    #[test]
-    fn lane_force_sync_finishes_a_blocked_reread_before_return() -> eyre::Result<()> {
-        let (_tmp, module, _chunk) = queue_blocked_reread("lane_force_blocked")?;
-        let module = Arc::new(module);
-        let lane = StopLane::start(Arc::clone(&module))?;
-        module.force_sync_pending_chunks()?;
-        assert_replacement_body_durable(&module)?;
         drop(lane);
+        if !cached && !sync_replacement && with_lane {
+            assert!(m.pending(0).is_none() && m.file_byte(0)? == 0x22);
+        }
         Ok(())
     }
 
-    /// A cached pad with no later write at its offset still packs and the
-    /// force flush still makes that body durable.
     #[test]
-    fn force_sync_still_durably_packs_an_unblocked_cached_pad() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("force_unblocked")?;
-        cache_durable_entropy(&module, 0x11)?;
-        let queued = module.enqueue_ingress_batch(std::slice::from_ref(&chunk))?;
-        assert!(
-            matches!(
-                queued.first(),
-                Some(super::super::BatchEnqueueItem::Queued(_))
-            ),
-            "{queued:?}"
+    fn cached_pad_epoch_gap_and_unrelated_writes() -> eyre::Result<()> {
+        // 1. File overwritten + epoch bumped before cache take -> rejected.
+        let (_t1, m1, c1) = cache_module("cache_epoch_gap")?;
+        m1.cache_entropy(0x11)?;
+        overwrite_chunk_file(&m1, 0, 0x22)?;
+        let e0 = m1.epoch();
+        m1.entropy_write_epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(m1.entropy_cache_offsets_for_test(), vec![0]);
+        assert_old_pad_not_packed(
+            m1.write_data_chunk(&c1),
+            &m1,
+            "epoch moved with changed file",
         );
-        module.force_sync_pending_chunks()?;
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.is_data_chunk_durable_at(offset));
-        assert!(module.is_data_chunk_persisted_at(offset));
-        assert_eq!(module.sweep_slot_count_for_test(), 0);
-        assert!(pending_head(&module).is_none());
-        assert_eq!(chunk_file_byte(&module, offset)?, 0x10);
+        assert!(m1.epoch() > e0);
+
+        // 2. Only epoch bumped (file unchanged) -> still packs and counts cache hit.
+        let (_t2, m2, c2) = cache_module("cache_epoch_same")?;
+        m2.cache_entropy(0x11)?;
+        let h2 = m2.ra_hits();
+        m2.entropy_write_epoch.fetch_add(1, Ordering::SeqCst);
+        m2.write_data_chunk(&c2)?;
+        m2.assert_data(0, 0x10);
+        assert!(m2.ra_hits() > h2);
+
+        // 3. Unrelated offset-1 durable write -> cached offset-0 pad still packs & counts hit.
+        let (_t3, m3, c3) = cache_module("cache_unrelated")?;
+        m3.cache_entropy(0x11)?;
+        let (e3, h3) = (m3.epoch(), m3.ra_hits());
+        m3.sync_entropy(1, 0x22)?;
+        assert!(m3.epoch() > e3 && m3.entropy_cache_offsets_for_test() == vec![0]);
+        m3.write_data_chunk(&c3)?;
+        m3.assert_data(0, 0x10);
+        assert!(m3.ra_hits() > h3);
+
+        // 4. Unrelated offset-1 durable write during BeforePackXor -> still packs.
+        let (_t4, m4, c4) = cache_module("cache_xor_unrelated")?;
+        m4.cache_entropy(0x11)?;
+        let m4 = Arc::new(m4);
+        ingress_during_pause(&m4, &c4, XorPause, || {
+            m4.sync_entropy(1, 0x22).expect("unrelated sync");
+        })?;
+        m4.assert_data(0, 0x10);
+
+        // 5. One lane pass pwrites unrelated offset-1 entropy, then folds offset-0 cached pad.
+        let (_t5, m5, c5) = cache_module("cache_lane_pass")?;
+        m5.cache_entropy(0x11)?;
+        let e5 = m5.epoch();
+        m5.write_entropy(1, 0x22);
+        m5.enqueue_one(&c5)?;
+        m5.disk_lane_pass();
+        assert!(m5.epoch() > e5 && m5.slots() == 0);
+        m5.assert_data(0, 0x10);
         Ok(())
     }
 
-    /// Parked entropy blocks the only disk slot. No read is due. The lane
-    /// sleeps until the durable point, so that wait is not read grace.
-    #[test]
-    fn blocked_slot_idle_reason_is_durable_point() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_timed("idle_blocked", 4, 4, 0, 0, 0, 60_000)?;
-        let offset = PartitionChunkOffset::from(0);
-        {
-            let mut pending = module.pending_writes.write().unwrap();
-            pending.written_ahead.insert(
-                offset,
-                super::super::WrittenAhead {
-                    bytes: vec![0x22; 32],
-                    chunk_type: super::super::ChunkType::Entropy,
-                    priority: super::WritePriority::Packing,
-                    queued_at: Instant::now(),
-                    pwrite_at: Some(Instant::now()),
-                    parked_at: Instant::now(),
-                },
+    #[rstest]
+    #[case::cached_no_lane(true, false)]
+    #[case::cached_lane(true, true)]
+    #[case::pending_no_lane(false, false)]
+    #[case::pending_lane(false, true)]
+    fn fresh_entropy_still_packs_and_records_stage(
+        #[case] cached: bool,
+        #[case] with_lane: bool,
+    ) -> eyre::Result<()> {
+        let (_tmp, m, chunk) = cache_module("fresh_pack")?;
+        let m = Arc::new(m);
+        let _lane = with_lane
+            .then(|| StopLane::start(Arc::clone(&m)))
+            .transpose()?;
+        if cached {
+            m.cache_entropy(0x11)?;
+        } else {
+            m.write_entropy(0, 0x11);
+        }
+        let hits = m.ra_hits();
+        let first = m.write_data_chunk(&chunk);
+        if !cached && with_lane && matches!(first, Err(WriteDataChunkError::Backpressure)) {
+            m.write_data_chunk(&chunk)?;
+        } else {
+            first?;
+        }
+        if cached {
+            assert!(m.ra_hits() > hits);
+        }
+        if with_lane {
+            m.force_sync_pending_chunks()?;
+            m.assert_durable(&[(0, 0x10)])?;
+        } else {
+            m.assert_data(0, 0x10);
+            let s = m.stages();
+            assert!(
+                s.contains(&"entropy_to_packed") && !s.contains(&"queue_to_entropy"),
+                "{s:?}"
             );
         }
-        insert_slots(&module, &[0], Instant::now());
-        *module.last_durable_at.lock().unwrap() = Some(Instant::now());
-        assert!(
-            module.read_grace_remaining().is_none(),
-            "a blocked slot is not a due read"
-        );
-        let remain = module
-            .durable_point_remaining()
-            .expect("parked bytes wait on the durable point");
-        assert!(
-            !remain.is_zero(),
-            "the durable point is already due: {remain:?}"
-        );
-        assert_eq!(
-            module.disk_idle_reason(),
-            "durable_point",
-            "idle reason {} while read grace is None",
-            module.disk_idle_reason()
-        );
-        assert_eq!(module.lane_sleep_reason(), Some("durable_point"));
         Ok(())
     }
 
-    /// A young short span is a real read wait. The label stays `read_grace`.
     #[test]
-    fn young_span_idle_reason_stays_read_grace() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture_grace("idle_young", 4, 4, 0, 1_000, 0)?;
-        insert_slots(&module, &[0], Instant::now());
-        let remain = module.read_grace_remaining().expect("the span is young");
-        assert!(!remain.is_zero(), "the young span is already due");
-        assert_eq!(module.disk_idle_reason(), "read_grace");
-        assert_eq!(module.lane_sleep_reason(), Some("read_grace"));
-        // Drop drains the queue. Leave it empty so that drain does not wait
-        // out this span's grace.
-        module.fail_queued_sweeps();
-        Ok(())
+    fn entropy_synced_between_the_occupy_reads_still_packs() -> eyre::Result<()> {
+        let (_tmp, m, chunk) = cache_module("occupy_sync_gap")?;
+        m.write_entropy(0, 0x11);
+        m.pause_next_sync_at(SyncPausePoint::AfterOccupyIntervalRead);
+        let wrote = thread::scope(|scope| {
+            let write = scope.spawn(|| m.write_data_chunk(&chunk));
+            let paused = m.wait_for_sync_pause(Duration::from_secs(5));
+            let held = m.intervals.try_write().is_err();
+            let sync = scope.spawn(|| m.force_sync_pending_chunks());
+            let synced = if held {
+                m.release_sync_pause();
+                sync.join()
+            } else {
+                let s = sync.join();
+                m.release_sync_pause();
+                s
+            };
+            assert!(paused);
+            synced.unwrap().unwrap();
+            write.join().unwrap()
+        });
+        if matches!(wrote, Err(WriteDataChunkError::Backpressure)) {
+            m.write_data_chunk(&chunk)?;
+        } else {
+            wrote?;
+        }
+        m.force_sync_pending_chunks()?;
+        m.assert_durable(&[(0, 0x10)])
     }
 
-    /// A span whose grace has elapsed is due. That is still a read, not a
-    /// durable-point wait.
     #[test]
-    fn due_read_idle_reason_stays_read_grace() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("idle_due", 4, 4, 0)?;
-        insert_slots(&module, &[0], Instant::now());
-        assert_eq!(module.read_grace_remaining(), Some(Duration::ZERO));
-        assert_eq!(module.disk_idle_reason(), "read_grace");
-        assert_eq!(module.lane_sleep_reason(), Some("read_grace"));
+    fn reread_after_rewrite_and_blocked_reread_flush_paths() -> eyre::Result<()> {
+        // 1. Batch reread after same-offset durable rewrite packs new entropy without cache hit.
+        let (_t1, m1, c1) = cache_module("batch_reread")?;
+        m1.cache_entropy(0x11)?;
+        let hits = m1.ra_hits();
+        m1.enqueue_one(&c1)?;
+        m1.sync_entropy(0, 0x22)?;
+        assert_eq!(m1.slots(), 1);
+        m1.drive_entropy_queue_for_test();
+        m1.assert_data(0, 0x23);
+        assert_eq!((m1.slots(), m1.ra_hits()), (0, hits));
+
+        // 2. Drain returns promptly while reread waits on pending entropy, then force_sync completes.
+        let (_t2, m2, _) = queue_blocked_reread("drain_force_pending")?;
+        let started = Instant::now();
+        m2.drive_entropy_queue_for_test();
+        assert!(started.elapsed() < Duration::from_secs(2) && m2.slots() == 1);
+        assert_ne!(m2.pending(0), Some((ChunkType::Data, Some(0x10))));
+        m2.force_sync_pending_chunks()?;
+        assert_eq!(m2.slots(), 0);
+        m2.assert_durable(&[(0, 0x23)])?;
+
+        // 3. Blocked on written_ahead -> force_sync commits & packs.
+        let (_t3, m3) = span_fixture_timed("force_blocked_ahead", 4, 4, 0, 0, 128, 60_000)?;
+        let c3 = indexed_chunk(&m3, 0, 0x42, 0x01)?;
+        m3.cache_entropy(0x11)?;
+        m3.enqueue_one(&c3)?;
+        m3.write_entropy(0, 0x22);
+        m3.commit_pending_runs(false, Some(1), false)?;
+        assert!(m3.ahead(0) && m3.pending(0).is_none() && m3.slots() == 1);
+        m3.force_sync_pending_chunks()?;
+        assert_eq!(m3.slots(), 0);
+        m3.assert_durable(&[(0, 0x23)])?;
+
+        // 4. finish_disk_lane and lane force_sync both complete a blocked reread before returning.
+        let (_t4, m4, _) = queue_blocked_reread("finish_blocked")?;
+        m4.finish_disk_lane();
+        assert_eq!(m4.slots(), 0);
+        m4.assert_durable(&[(0, 0x23)])?;
+
+        let (_t5, m5, _) = queue_blocked_reread("lane_force_blocked")?;
+        let m5 = Arc::new(m5);
+        let lane = StopLane::start(Arc::clone(&m5))?;
+        m5.force_sync_pending_chunks()?;
+        assert_eq!(m5.slots(), 0);
+        m5.assert_durable(&[(0, 0x23)])?;
+        drop(lane);
+
+        // 5. Unblocked cached pad still durably packs under force_sync.
+        let (_t6, m6, c6) = cache_module("force_unblocked")?;
+        m6.cache_entropy(0x11)?;
+        m6.enqueue_one(&c6)?;
+        m6.force_sync_pending_chunks()?;
+        assert_eq!(m6.slots(), 0);
+        m6.assert_durable(&[(0, 0x10)])
+    }
+
+    #[test]
+    fn drain_give_up_under_notifies_and_recall_hold() -> eyre::Result<()> {
+        let give_up = ms(200);
+        // 1. Notifies during read grace do not push out give_up.
+        let (_t1, m1) = span_fixture_grace("drain_notify_give_up", 8, 8, 0, 1_500, 0)?;
+        m1.disk.set_sweep_wait_for_test(give_up);
+        m1.disk.set_notify_on_wait_for_test(true);
+        m1.insert_slots(&[0, 1], Instant::now());
+        let m1 = Arc::new(m1);
+        let (w, rx) = spawn_drain(&m1);
+        let elapsed = rx.recv_timeout(ms(1_000)).expect("drain gave up");
+        m1.disk.set_notify_on_wait_for_test(false);
+        w.join().unwrap();
+        assert!(elapsed >= give_up && elapsed < ms(800) && m1.slots() == 2);
+        m1.fail_queued_sweeps();
+
+        // 2. Notify before give_up does not end drain early; span sweeps once grace ends.
+        let (_t2, m2) = span_fixture_grace("drain_notify_ok", 8, 8, 0, 150, 0)?;
+        m2.insert_slots(&[0, 1], Instant::now());
+        let (m2, stop) = (Arc::new(m2), Arc::new(AtomicBool::new(false)));
+        let (bm, bs) = (Arc::clone(&m2), Arc::clone(&stop));
+        let notifier = thread::spawn(move || {
+            while !bs.load(Ordering::SeqCst) {
+                bm.disk.notify();
+                thread::sleep(ms(5));
+            }
+        });
+        let started = Instant::now();
+        m2.drive_entropy_queue_for_test();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        notifier.join().unwrap();
+        assert!(elapsed >= ms(100) && elapsed < Duration::from_secs(2));
+        assert!(m2.slots() == 0 && m2.preads() >= 1);
+
+        // 3. Recall held past give_up returns without packing.
+        let (_t3, m3) = span_fixture_grace("drain_recall_give_up", 8, 8, 0, 0, 0)?;
+        m3.disk.set_sweep_wait_for_test(give_up);
+        let mut slot = sweep_slot(0);
+        slot.pending_entropy = Some(vec![0x11; 32]);
+        m3.disk.queue().insert_slot(slot);
+        let m3 = Arc::new(m3);
+        let hold = m3.disk.begin_recall();
+        let (w, rx) = spawn_drain(&m3);
+        let res = rx.recv_timeout(ms(1_000));
+        drop(hold);
+        let elapsed = res.expect("drain returned under recall hold");
+        w.join().unwrap();
+        assert!(elapsed >= give_up && elapsed < ms(800) && m3.slots() == 1);
+        m3.fail_queued_sweeps();
         Ok(())
     }
 
-    fn ingress_stage_elapsed(module: &super::super::StorageModule, stage: &str) -> Vec<Duration> {
-        module
+    #[test]
+    fn mixed_queue_reread_priority_coalescing_and_visibility() -> eyre::Result<()> {
+        // 1. Blocked reread at offset 0 does not hide unblocked span at offset 1; unblocks on remove.
+        let (_t0, m0) = span_fixture("blocked_ready", 8, 1, 0)?;
+        m0.insert_slots(&[0, 1], Instant::now());
+        assert_eq!(m0.read_grace_remaining(), Some(Duration::ZERO));
+        m0.pending_writes
+            .write()
+            .unwrap()
+            .insert(off(0), (vec![0x22; 32], ChunkType::Entropy));
+        assert!(m0.has_ready_disk_span());
+        assert_eq!(m0.taken(), Some(vec![1]));
+        assert!(
+            m0.slots() == 1 && m0.read_grace_remaining().is_none() && !m0.has_ready_disk_span()
+        );
+        m0.pending_writes.write().unwrap().remove(&off(0));
+        assert!(m0.has_ready_disk_span() && m0.read_grace_remaining() == Some(Duration::ZERO));
+        assert_eq!(m0.taken(), Some(vec![0]));
+
+        // 2. Mixed Migration blocked reread (written_ahead OR pending) + lower Ingress memory slot.
+        for parked in [true, false] {
+            let (_t, m) = span_fixture_timed("mixed_reread", 4, 4, 0, 0, 0, 60_000)?;
+            let (mig, ing) = two_chunks(&m)?;
+            if parked {
+                *m.last_durable_at.lock().unwrap() = Some(Instant::now());
+                m.write_entropy(0, 0x22);
+                m.commit_pending_runs(false, Some(1), false)?;
+                assert!(m.ahead(0) && m.pending(0).is_none());
+                assert_eq!(m.get_chunk_type(&off(0)), Some(ChunkType::Entropy));
+                m.write_entropy(1, 0x11);
+                m.deposit_data_chunk(&mig)?;
+            } else {
+                m.sync_entropy(0, 0x11)?;
+                m.deposit_data_chunk(&mig)?;
+                m.write_entropy(0, 0x22);
+                m.write_entropy(1, 0x11);
+            }
+            m.enqueue_one(&ing)?;
+            assert_eq!(m.slots(), 2);
+            m.assert_slot(0, WritePriority::Migration, false);
+            m.assert_slot(1, WritePriority::Ingress, true);
+            assert!(
+                !m.memory_entropy_can_fold()
+                    && m.read_grace_remaining().is_none()
+                    && !m.fold_memory_entropy()
+                    && !m.sweep_one()
+                    && m.only_pending_blocked_disk_slots()
+            );
+            let mut guard = FailSweepOnDrop(&m, true);
+            let s = Instant::now();
+            m.drive_entropy_queue_for_test();
+            assert!(s.elapsed() < secs(2) && m.slots() == 2);
+            guard.1 = false;
+            m.force_sync_pending_chunks()?;
+            assert_eq!(m.slots(), 0);
+            m.assert_durable(&[(0, 0x23), (1, 0x14)])?;
+        }
+
+        // 3. Young (unblocked) disk span still waits out read grace beside lower memory, then packs.
+        let (_t3, m3) = span_fixture_timed("young_beside_mem", 4, 4, 0, 40, 0, 0)?;
+        let (mig, ing) = two_chunks(&m3)?;
+        m3.sync_entropy(0, 0x22)?;
+        m3.write_entropy(1, 0x11);
+        m3.deposit_data_chunk(&mig)?;
+        m3.enqueue_one(&ing)?;
+        m3.assert_slot(0, WritePriority::Migration, false);
+        m3.assert_slot(1, WritePriority::Ingress, true);
+        assert!(!m3.memory_entropy_can_fold() && !m3.only_pending_blocked_disk_slots());
+        let _g3 = FailSweepOnDrop(&m3, true);
+        let remain = m3.read_grace_remaining().expect("young read wait");
+        assert!(remain >= ms(20));
+        let s = Instant::now();
+        m3.drive_entropy_queue_for_test();
+        assert!(s.elapsed() + ms(5) >= remain && s.elapsed() < secs(2));
+        assert_eq!((m3.slots(), m3.preads()), (0, 1));
+        m3.assert_data(0, 0x23);
+        m3.assert_data(1, 0x14);
+
+        // 4. Ready span drains beside blocked slot & lower memory (hole=0);
+        // with hole=1, coalesced blocked neighbor does NOT hold drain; force_sync packs all 3.
+        for hole in [0_u64, 1] {
+            let (_t, m) = span_fixture_timed("ready_or_coalesced", 4, 4, hole, 0, 0, 60_000)?;
+            let (parked, ing) = two_chunks(&m)?;
+            let neighbor = indexed_chunk(&m, 2, 0x44, 0x07)?;
+            m.sync_entropy(2, 0x33)?;
+            m.write_entropy(0, 0x22);
+            m.commit_pending_runs(false, Some(1), false)?;
+            assert!(m.ahead(0) && !m.ahead(2) && m.pending(2).is_none());
+            m.write_entropy(1, 0x11);
+            m.deposit_data_chunks(&[parked, neighbor])?;
+            m.enqueue_one(&ing)?;
+            assert!(m.slots() == 3 && !m.only_pending_blocked_disk_slots());
+            if hole == 1 {
+                assert!(
+                    m.read_grace_remaining().is_none()
+                        && !m.memory_entropy_can_fold()
+                        && !m.has_ready_disk_span()
+                        && !m.sweep_one()
+                );
+            }
+            let mut guard = FailSweepOnDrop(&m, true);
+            let s = Instant::now();
+            m.drive_entropy_queue_for_test();
+            assert!(s.elapsed() < secs(2));
+            if hole == 0 {
+                assert_eq!((m.preads(), m.slots()), (1, 2));
+                m.assert_data(2, 0x34);
+            } else {
+                assert_eq!((m.preads(), m.slots()), (0, 3));
+            }
+            guard.1 = false;
+            m.force_sync_pending_chunks()?;
+            assert_eq!(m.slots(), 0);
+            m.assert_durable(&[(0, 0x23), (1, 0x14), (2, 0x34)])?;
+        }
+
+        // 5. Higher-priority memory folds while a lower-priority disk slot is blocked.
+        let (_t5, m5) = span_fixture_timed("higher_mem_fold", 4, 4, 0, 0, 0, 0)?;
+        let (ing, mig) = two_chunks(&m5)?;
+        m5.sync_entropy(0, 0x11)?;
+        m5.enqueue_one(&ing)?;
+        m5.write_entropy(0, 0x22);
+        m5.write_entropy(1, 0x11);
+        m5.deposit_data_chunk(&mig)?;
+        m5.assert_slot(0, WritePriority::Ingress, false);
+        m5.assert_slot(1, WritePriority::Migration, true);
+        assert!(m5.memory_entropy_can_fold() && !m5.only_pending_blocked_disk_slots());
+        let _g5 = FailSweepOnDrop(&m5, true);
+        let s = Instant::now();
+        m5.drive_entropy_queue_for_test();
+        assert!(s.elapsed() < secs(2) && m5.slots() == 1 && m5.preads() == 0);
+        m5.assert_data(1, 0x14);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_idle_and_lane_sleep_reasons() -> eyre::Result<()> {
+        let (_t1, m1) = span_fixture_timed("idle_blocked", 4, 4, 0, 0, 0, 60_000)?;
+        m1.park_ahead(0, 0x22, true);
+        m1.insert_slots(&[0], Instant::now());
+        *m1.last_durable_at.lock().unwrap() = Some(Instant::now());
+        assert!(m1.read_grace_remaining().is_none());
+        assert!(m1.durable_point_remaining().is_some_and(|d| !d.is_zero()));
+        m1.assert_idle("durable_point");
+
+        let (_t2, m2) = span_fixture_grace("idle_young", 4, 4, 0, 1_000, 0)?;
+        m2.insert_slots(&[0], Instant::now());
+        assert!(m2.read_grace_remaining().is_some_and(|d| !d.is_zero()));
+        m2.assert_idle("read_grace");
+        m2.fail_queued_sweeps();
+
+        let (_t3, m3) = span_fixture("idle_due", 4, 4, 0)?;
+        m3.insert_slots(&[0], Instant::now());
+        assert_eq!(m3.read_grace_remaining(), Some(Duration::ZERO));
+        m3.assert_idle("read_grace");
+        Ok(())
+    }
+
+    #[test]
+    fn each_inflight_span_stamps_its_pread_return() -> eyre::Result<()> {
+        let (_tmp, m) = span_fixture("span_stamp", 8, 1, 0)?;
+        m.write_entropy(0, 0x11);
+        m.write_entropy(2, 0x11);
+        m.sync_pending_chunks_inner(true)?;
+        m.insert_slots(&[0, 2], Instant::now());
+        m.disk.inflight_pread_hold.arm();
+        thread::scope(|scope| {
+            let sweep = scope.spawn(|| m.sweep_inflight());
+            assert!(
+                m.disk
+                    .inflight_pread_hold
+                    .wait_arrived(2, Duration::from_secs(5))
+            );
+            let rel = Instant::now();
+            m.disk.inflight_pread_hold.release();
+            sweep.join().unwrap();
+            let stamps = m.disk.span_read_done.lock().unwrap().clone();
+            let returned = m.disk.span_pread_returned.lock().unwrap().clone();
+            assert_eq!(stamps.len(), 2);
+            for (o, at) in stamps {
+                let ret = returned.iter().find(|(k, _)| *k == o).unwrap().1;
+                assert!(
+                    at >= ret && at < rel,
+                    "offset={o} ret={ret:?} at={at:?} rel={rel:?}"
+                );
+            }
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn ingress_stage_accounting_excludes_compare_and_rejected_reads() -> eyre::Result<()> {
+        // 1. entropy_to_packed excludes the disk-compare pread wait under the file lock.
+        let (_t1, m1, c1) = cache_module("stage_compare")?;
+        m1.cache_entropy(0x11)?;
+        m1.entropy_write_epoch.fetch_add(1, Ordering::SeqCst);
+        let m1 = Arc::new(m1);
+        m1.disk.entropy_pack_pause.arm(XorPause);
+        let hold = ms(200);
+        thread::scope(|scope| -> eyre::Result<()> {
+            let worker = scope.spawn(|| m1.write_data_chunk(&c1));
+            m1.pause_wait();
+            let (file, _, _) = m1.locate_io(off(0), true)?;
+            let locked = m1.disk.lock_chunks(&file);
+            m1.disk.entropy_pack_pause.release();
+            thread::sleep(hold);
+            drop(locked);
+            worker.join().unwrap()?;
+            Ok(())
+        })?;
+        m1.assert_data(0, 0x10);
+        let samples: Vec<Duration> = m1
             .disk
             .ingest_stages
             .lock()
             .unwrap()
             .iter()
-            .filter(|(name, _)| *name == stage)
-            .map(|(_, elapsed)| *elapsed)
-            .collect()
-    }
-
-    /// The disk compare runs after the XOR, under the chunk-file lock.
-    /// That wait is not part of `entropy_to_packed`.
-    #[test]
-    fn entropy_to_packed_excludes_the_disk_compare() -> eyre::Result<()> {
-        let (_tmp, module, chunk) = cache_module("stage_compare")?;
-        cache_durable_entropy(&module, 0x11)?;
-        module.entropy_write_epoch.fetch_add(1, Ordering::SeqCst);
-        let module = Arc::new(module);
-        module
-            .disk
-            .entropy_pack_pause
-            .arm(super::EntropyPackPause::BeforePackXor);
-        let hold = Duration::from_millis(200);
-        thread::scope(|scope| -> eyre::Result<()> {
-            let worker = scope.spawn(|| module.write_data_chunk(&chunk));
-            assert!(
-                module
-                    .disk
-                    .entropy_pack_pause
-                    .wait_arrived(Duration::from_secs(5)),
-                "the pack did not reach the pre-XOR pause"
-            );
-            let (file, _, _) = module.locate_io(PartitionChunkOffset::from(0), true)?;
-            let locked = module.disk.lock_chunks(&file);
-            module.disk.entropy_pack_pause.release();
-            thread::sleep(hold);
-            drop(locked);
-            worker.join().expect("pack thread")?;
-            Ok(())
-        })?;
-        assert_fresh_pad_packed(&module);
-        let samples = ingress_stage_elapsed(&module, "entropy_to_packed");
-        assert_eq!(samples.len(), 1, "{samples:?}");
+            .filter_map(|&(n, d)| (n == "entropy_to_packed").then_some(d))
+            .collect();
+        assert_eq!(samples.len(), 1);
         assert!(
             samples[0] < hold / 2,
-            "entropy_to_packed included the disk compare: {:?} hold {hold:?}",
+            "sample={:?} hold={hold:?}",
             samples[0]
         );
+
+        // 2. Rejected disk read requeues and records queue_to_entropy once on succeeding read.
+        let (_t2, m2) = span_fixture("stage_reject", 4, 4, 0)?;
+        m2.sync_entropy(0, 0x11)?;
+        let at = Instant::now();
+        let slot = unpacked_slot(0, 0x01, 1, at);
+        m2.register_group(slot.offset, slot.generation, slot.group, false, false);
+        m2.disk.ingest_stages.lock().unwrap().clear();
+        m2.submit_packed(slot, vec![0x99; 32], Some(at));
+        assert!(m2.slots() == 1 && !m2.stages().contains(&"queue_to_entropy"));
+        assert!(m2.sweep_one());
+        let st = m2.stages();
+        assert_eq!(st.iter().filter(|&&s| s == "queue_to_entropy").count(), 1);
+        assert_eq!(st.iter().filter(|&&s| s == "entropy_to_packed").count(), 1);
         Ok(())
     }
 
-    /// A disk read that fails the byte check is queued again. Only the
-    /// read that packs records `queue_to_entropy`.
     #[test]
-    fn rejected_disk_read_records_queue_to_entropy_once() -> eyre::Result<()> {
-        let (_tmp, module) = span_fixture("stage_reject", 4, 4, 0)?;
-        let offset = PartitionChunkOffset::from(0);
-        assert!(module.write_chunk(offset, vec![0x11; 32], super::super::ChunkType::Entropy));
-        module.sync_pending_chunks_inner(true)?;
-        let enqueued_at = Instant::now();
-        let mut slot = sweep_slot_at(0, enqueued_at);
-        slot.unpacked = Arc::new(vec![0x01; 32]);
-        slot.byte_len = 32;
-        slot.entropy_epoch = 0;
-        {
-            let mut queue = module.disk.queue();
-            queue.groups.insert(
-                slot.group,
-                super::SweepGroup {
-                    remaining: 1,
-                    failed: None,
-                    waited: false,
-                    notify: None,
-                },
-            );
-        }
-        module
-            .pending_writes
+    fn synchronous_sweep_does_not_miss_exclusive_io_release() -> eyre::Result<()> {
+        let (_tmp, m) = span_fixture("sync_sweep_excl_io", 4, 4, 0)?;
+        m.write_entropy(0, 0x11);
+        m.write_entropy(1, 0x22);
+        m.sync_pending_chunks_inner(true)?;
+        let (file, _, _) = m.locate_io(off(0), true)?;
+
+        let run_under_exclusive = |f: Box<dyn FnOnce() + Send + '_>| {
+            let excl = m.disk.lock_chunks(&file);
+            let started = Instant::now();
+            thread::scope(|scope| {
+                let worker = scope.spawn(f);
+                wait_until(
+                    Duration::from_secs(2),
+                    ms(2),
+                    || !m.disk.sweep_lock_free(),
+                    "did not enter sweep_one under exclusive I/O",
+                );
+                drop(excl);
+                worker.join().unwrap();
+            });
+            assert!(started.elapsed() < Duration::from_secs(2));
+        };
+
+        // Part 1: drive_group under exclusive I/O.
+        let s0 = unpacked_slot(0, 0x01, 1, Instant::now());
+        m.register_group(s0.offset, s0.generation, s0.group, true, false);
+        m.disk.queue().insert_slot(s0);
+        run_under_exclusive(Box::new(|| m.drive_group(1).unwrap()));
+        m.assert_data(0, 0x10);
+
+        // Part 2: drain_entropy_queue under exclusive I/O.
+        let rx1 = m.arm_group(unpacked_slot(1, 0x02, 2, Instant::now()));
+        run_under_exclusive(Box::new(|| m.drain_entropy_queue()));
+        assert!(m.entropy_idle());
+        rx1.blocking_recv().expect("slot1 finished")?;
+        m.assert_data(1, 0x20);
+        Ok(())
+    }
+
+    /// Perf #2 regressions: concurrent `pause_data_writes` before `push_occupied`
+    /// returns `WritesPaused`, and pending packed `Data` over a live `Entropy`
+    /// interval classifies as `NotWriteable { in_flight: true }`.
+    #[test]
+    fn enqueue_ingress_chunk_writes_paused_and_pending_data_in_flight() -> eyre::Result<()> {
+        // 1. Pending packed Data over live Entropy -> NotWriteable { in_flight: true }.
+        let (_t1, m1) = span_fixture("ingress_pending_in_flight", 4, 4, 0)?;
+        m1.sync_entropy(0, 0xAA)?;
+        let c1 = indexed_chunk(&m1, 0, 0x42, 0x01)?;
+        m1.pending_writes
             .write()
             .unwrap()
-            .occupancy
-            .insert(offset, slot.generation);
-        module.disk.ingest_stages.lock().unwrap().clear();
-        module.submit_packed(slot, vec![0x99; 32], Some(enqueued_at));
+            .chunks
+            .insert(off(0), (vec![0x33; 32], ChunkType::Data));
         assert_eq!(
-            module.sweep_slot_count_for_test(),
-            1,
-            "the rejected read was not queued again"
+            m1.enqueue_ingress_chunk(&c1)
+                .expect("enqueue_ingress_chunk"),
+            IngressEnqueueOutcome::NotWriteable { in_flight: true }
         );
-        let after_reject = ingress_stage_names(&module);
-        assert!(
-            !after_reject.contains(&"queue_to_entropy"),
-            "the rejected read recorded queue_to_entropy: {after_reject:?}"
+
+        // 2. Concurrent pause between occupy and push_occupied -> WritesPaused (not Write error).
+        let (_t2, m2) = span_fixture("ingress_pause_race", 4, 4, 0)?;
+        let m2 = Arc::new(m2);
+        m2.sync_entropy(0, 0xAA)?;
+        let c2 = indexed_chunk(&m2, 0, 0x42, 0x01)?;
+        m2.disk.entropy_pack_pause.arm(CopyPause);
+        let bg = Arc::clone(&m2);
+        let worker = thread::spawn(move || bg.enqueue_ingress_chunk(&c2));
+        m2.pause_wait();
+        m2.pause_data_writes();
+        m2.disk.entropy_pack_pause.release();
+        assert_eq!(
+            worker
+                .join()
+                .unwrap()
+                .expect("pause must map to WritesPaused"),
+            IngressEnqueueOutcome::WritesPaused
         );
-        assert!(module.sweep_one(), "the reread did not pack");
-        let stages = ingress_stage_names(&module);
-        let queue_samples = stages
-            .iter()
-            .filter(|stage| **stage == "queue_to_entropy")
-            .count();
-        let packed_samples = stages
-            .iter()
-            .filter(|stage| **stage == "entropy_to_packed")
-            .count();
-        assert_eq!(queue_samples, 1, "{stages:?}");
-        assert_eq!(packed_samples, 1, "{stages:?}");
         Ok(())
     }
 }

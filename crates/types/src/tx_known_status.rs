@@ -16,6 +16,7 @@ impl TxKnownStatus {
     }
 
     // true if a transaction is known, valid, and we have a copy locally
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn is_known_valid_and_present(&self) -> bool {
         matches!(self, Self::Valid | Self::Migrated)
     }

@@ -256,14 +256,6 @@ fn assert_hex(actual: &[u8], hex_str: &str) {
     assert_eq!(actual, expected.as_slice(), "{hex_str}");
 }
 
-fn concat_hex(lines: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for line in lines {
-        out.extend(hex::decode(line).unwrap_or_else(|err| panic!("hex {line}: {err}")));
-    }
-    out
-}
-
 /// `empty(k)` at a height the test knows is at most `MAX_SUBTREE_HEIGHT`.
 fn empty_at_height(height: u32) -> NodeHash {
     empty(SubtreeHeight::new(height).expect("test height is at most MAX_SUBTREE_HEIGHT"))

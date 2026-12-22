@@ -7,7 +7,6 @@ use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 use arbitrary::Unstructured;
 use bytes::Buf as _;
 use derive_more::Deref;
-use eyre::Error;
 use eyre::eyre;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
@@ -21,7 +20,7 @@ use serde::{
     de::{self, Error as _},
 };
 use std::fmt;
-use std::{ops::Index, slice::SliceIndex, str::FromStr};
+use std::{ops::Index, str::FromStr};
 use uint::construct_uint;
 
 //==============================================================================
@@ -255,10 +254,8 @@ impl Compact for U256 {
 
     #[inline]
     fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-        // Disambiguate and call the correct H256::from method
         let (v, remaining_buf) = <[u8; 32]>::from_compact(buf, len);
-        // Fully qualify this call to avoid calling DecodeHash::from
-        (<Self as From<[u8; 32]>>::from(v), remaining_buf)
+        (Self::from(v), remaining_buf)
     }
 }
 
@@ -411,42 +408,6 @@ pub mod address_base58_stringify {
         Ok(Address::from(bytes))
     }
 }
-pub mod option_address_base58_stringify {
-    use super::address_base58_stringify;
-    use alloy_primitives::Address;
-    use serde::{Deserialize as _, Deserializer, Serializer};
-
-    pub fn serialize<S>(value: &Option<Address>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(address) => address_base58_stringify::serialize(address, serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Address>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        match Option::deserialize(deserializer)? {
-            None => Ok(None),
-            Some(s) => {
-                // re-deserialize the string to an Address
-                let s_deserializer =
-                    serde::de::value::StringDeserializer::<serde::de::value::Error>::new(s);
-                match address_base58_stringify::deserialize(s_deserializer) {
-                    Ok(address) => Ok(Some(address)),
-                    Err(e) => Err(serde::de::Error::custom(format!(
-                        "Failed to deserialize address: {}",
-                        e
-                    ))),
-                }
-            }
-        }
-    }
-}
 
 //==============================================================================
 // Option<u64>
@@ -537,25 +498,9 @@ impl<'de> Deserialize<'de> for H256 {
         D: Deserializer<'de>,
     {
         let s: String = Deserialize::deserialize(deserializer)?;
-        DecodeHash::from(&s).map_err(D::Error::custom)
-    }
-}
-
-/// Decode from encoded base58 string into H256 bytes.
-pub trait DecodeHash: Sized {
-    fn from(base58_string: &str) -> Result<Self, String>;
-    fn empty() -> Self;
-}
-
-impl DecodeHash for H256 {
-    fn from(base58_string: &str) -> Result<Self, String> {
-        decode_base58_exact(base58_string)
+        decode_base58_exact(&s)
             .map(Self)
-            .map_err(|e| format!("Failed to decode H256: {e}"))
-    }
-
-    fn empty() -> Self {
-        Self::zero()
+            .map_err(|e| D::Error::custom(format!("Failed to decode H256: {e}")))
     }
 }
 
@@ -570,10 +515,8 @@ impl Compact for H256 {
 
     #[inline]
     fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-        // Disambiguate and call the correct H256::from method
         let (v, remaining_buf) = <[u8; 32]>::from_compact(buf, len);
-        // Fully qualify this call to avoid calling DecodeHash::from
-        (<Self as From<[u8; 32]>>::from(v), remaining_buf)
+        (Self::from(v), remaining_buf)
     }
 }
 
@@ -669,11 +612,9 @@ impl AsRef<[u8]> for Base64 {
 }
 
 impl Base64 {
-    pub fn from_utf8_str(str: &str) -> Result<Self, Error> {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_utf8_str(str: &str) -> eyre::Result<Self> {
         Ok(Self(str.as_bytes().to_vec()))
-    }
-    pub fn to_utf8_string(&self) -> Result<String, Error> {
-        Ok(String::from_utf8(self.0.clone())?)
     }
 
     pub fn len(&self) -> usize {
@@ -684,16 +625,8 @@ impl Base64 {
         self.0.is_empty()
     }
 
-    pub fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-
     pub fn split_at(&self, mid: usize) -> (&[u8], &[u8]) {
         self.0.split_at(mid)
-    }
-
-    pub fn to_vec(self) -> Vec<u8> {
-        self.0
     }
 }
 
@@ -737,17 +670,8 @@ impl H256List {
         Self(Vec::new())
     }
 
-    // Constructor for an initialized H256List
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self(Vec::with_capacity(capacity))
-    }
-
     pub fn push(&mut self, value: H256) {
         self.0.push(value)
-    }
-
-    pub fn reverse(&mut self) {
-        self.0.reverse()
     }
 
     pub fn len(&self) -> usize {
@@ -760,10 +684,6 @@ impl H256List {
 
     pub fn iter(&self) -> std::slice::Iter<'_, H256> {
         self.0.iter()
-    }
-
-    pub fn get(&self, index: usize) -> Option<&<usize as SliceIndex<[H256]>>::Output> {
-        self.0.get(index)
     }
 }
 
@@ -833,25 +753,6 @@ impl<'de> Deserialize<'de> for H256List {
 //==============================================================================
 // Uint <-> string HTTP/JSON serialization/deserialization
 //------------------------------------------------------------------------------
-
-/// Module containing serialization/deserialization for usize to/from a string
-pub mod string_usize {
-    use super::*;
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<usize, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        string_or_number_to_int(deserializer)
-    }
-
-    pub fn serialize<S>(value: &usize, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&value.to_string())
-    }
-}
 
 /// Module containing serialization/deserialization for u64 to/from a string
 pub mod string_u64 {

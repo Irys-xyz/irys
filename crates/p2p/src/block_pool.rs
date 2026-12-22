@@ -2,7 +2,9 @@ use crate::block_status_provider::{BlockStatus, BlockStatusProvider};
 use crate::chain_sync::SyncChainServiceMessage;
 use crate::types::InternalGossipError;
 use crate::{GossipDataHandler, GossipError, GossipResult};
-use irys_actors::block_discovery::{BlockDiscoveryError, BlockDiscoveryFacade};
+use irys_actors::block_discovery::{
+    BlockDiscoveryError, BlockDiscoveryFacade, BlockDiscoveryInternalError,
+};
 use irys_actors::block_tree_service::BlockTreeServiceMessage;
 use irys_actors::block_validation::{ErrorClass, PreValidationError};
 use irys_actors::mempool_guard::MempoolReadGuard;
@@ -18,8 +20,8 @@ use irys_domain::ExecutionPayloadCache;
 use irys_domain::execution_payload_cache::PayloadBodyMismatchError;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
-    BlockBody, BlockHash, DataLedger, EvmBlockHash, H256, IrysBlockHeader, IrysTransactionResponse,
-    PeerNetworkError, SealedBlock, SendTraced as _, SystemLedger,
+    BlockBody, BlockHash, DataLedger, EvmBlockHash, IrysBlockHeader, PeerNetworkError, SealedBlock,
+    SendTraced as _, SystemLedger,
 };
 use lru::LruCache;
 use reth::revm::primitives::B256;
@@ -87,8 +89,6 @@ pub(crate) enum BlockDedupStatus {
 pub enum CriticalBlockPoolError {
     #[error("Database error: {0}")]
     DatabaseError(String),
-    #[error("Mempool error: {0}")]
-    MempoolError(String),
     #[error("Internal BlockPool error: {0}")]
     OtherInternal(String),
     #[error("Block error: {0}")]
@@ -106,34 +106,14 @@ pub enum CriticalBlockPoolError {
     /// does not penalise an honest peer for our own cache pruning timing.
     #[error("Parent block not in cache: {0}")]
     ParentNotInCache(String),
-    #[error("Block {0:?} is already being fast tracked")]
-    AlreadyFastTracking(BlockHash),
     #[error("Block {0:?} is already being processed or has been processed")]
     TryingToReprocessFinalizedBlock(BlockHash),
-    #[error("Block mismatch: {0}")]
-    PreviousBlockDoesNotMatch(String),
-    #[error("VDF Fast Forward error: {0}")]
-    VdfFFError(String),
     #[error("Reth ForkChoiceUpdate failed: {0}")]
     ForkChoiceFailed(String),
     #[error("Previous block {0:?} not found")]
     PreviousBlockNotFound(BlockHash),
     #[error("Block {0:?} is a part of a pruned fork")]
     ForkedBlock(BlockHash),
-    #[error("Transaction validation for the block {0:?} failed: {1:?}")]
-    TransactionValidationFailed(BlockHash, TxIngressError),
-    #[error("Trying to reprocess block {0:?} that is not in the pool")]
-    TryingToReprocessBlockThatIsNotInPool(BlockHash),
-    #[error(
-        "Header/body mismatch in block {block_hash:?}: {ledger} ledger expects {expected} txs but found {found}. Missing tx IDs: {missing_ids:?}"
-    )]
-    HeaderBodyMismatch {
-        block_hash: BlockHash,
-        ledger: String,
-        expected: usize,
-        found: usize,
-        missing_ids: Vec<H256>,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -223,8 +203,6 @@ struct BlockCacheInner {
     pub(crate) orphaned_blocks_by_parent: LruCache<BlockHash, HashSet<BlockHash>>,
     pub(crate) blocks: LruCache<BlockHash, CachedBlock>,
     pub(crate) requested_blocks: HashSet<BlockHash>,
-    /// Per-block fetched transactions cache. Groups transactions by the block they belong to.
-    pub(crate) txs_by_block: LruCache<BlockHash, Vec<IrysTransactionResponse>>,
     /// Recently processed blocks kept for serving to peers after removal from the in-flight cache.
     pub(crate) recently_processed: LruCache<BlockHash, Arc<SealedBlock>>,
 }
@@ -258,7 +236,6 @@ pub(crate) enum FailureReason {
     ParentIsAPartOfAPrunedFork,
     WasNotAbleToFetchRethPayload,
     BlockPrevalidationFailed,
-    FailedToPull(GossipError),
 }
 
 impl Display for FailureReason {
@@ -272,9 +249,6 @@ impl Display for FailureReason {
             }
             Self::BlockPrevalidationFailed => {
                 write!(f, "Block prevalidation failed")
-            }
-            Self::FailedToPull(err) => {
-                write!(f, "Failed to pull block because: {}", err)
             }
         }
     }
@@ -312,19 +286,6 @@ impl BlockCacheGuard {
     async fn remove_block(&self, block_hash: &BlockHash, reason: BlockRemovalReason) {
         debug!("Block {block_hash:?} has been removed from BlockPool because {reason}",);
         self.inner.write().await.remove_block(block_hash, &reason);
-    }
-
-    /// Remove the entry only when it is not in `blocks` or
-    /// `recently_processed`. The check and the remove share this write lock.
-    async fn remove_block_unless_cached(&self, block_hash: &BlockHash, reason: BlockRemovalReason) {
-        let mut cache = self.inner.write().await;
-        if cache.blocks.contains(block_hash) || cache.recently_processed.contains(block_hash) {
-            return;
-        }
-        cache.remove_block(block_hash, &reason);
-        // `remove_block` pops transactions only when a block entry existed.
-        // A hash that was never stored can still have fetched transactions.
-        cache.txs_by_block.pop(block_hash);
     }
 
     async fn get_block_cloned(&self, block_hash: &BlockHash) -> Option<CachedBlock> {
@@ -394,14 +355,6 @@ impl BlockCacheGuard {
     ) -> Option<BlockDedupStatus> {
         self.inner.write().await.cache_dedup_status(block_hash, now)
     }
-
-    async fn take_txs_for_block(&self, block_hash: &BlockHash) -> Vec<IrysTransactionResponse> {
-        self.inner.write().await.take_txs_for_block(block_hash)
-    }
-
-    async fn add_txs_for_block(&self, block_hash: BlockHash, txs: Vec<IrysTransactionResponse>) {
-        self.inner.write().await.add_txs_for_block(block_hash, txs);
-    }
 }
 
 impl BlockCacheInner {
@@ -412,7 +365,6 @@ impl BlockCacheInner {
             ),
             blocks: LruCache::new(NonZeroUsize::new(BLOCK_POOL_CACHE_SIZE).unwrap()),
             requested_blocks: HashSet::new(),
-            txs_by_block: LruCache::new(NonZeroUsize::new(BLOCK_POOL_CACHE_SIZE).unwrap()),
             recently_processed: LruCache::new(
                 NonZeroUsize::new(RECENTLY_PROCESSED_CACHE_SIZE).unwrap(),
             ),
@@ -536,8 +488,6 @@ impl BlockCacheInner {
             if set_is_empty {
                 self.orphaned_blocks_by_parent.pop(&parent_hash);
             }
-            // Remove any transactions cached for this block (if present)
-            self.txs_by_block.pop(block_hash);
         }
     }
 
@@ -547,14 +497,6 @@ impl BlockCacheInner {
 
     fn get_block_header_cloned(&mut self, block_hash: &BlockHash) -> Option<CachedBlock> {
         self.blocks.get(block_hash).cloned()
-    }
-
-    fn take_txs_for_block(&mut self, block_hash: &BlockHash) -> Vec<IrysTransactionResponse> {
-        self.txs_by_block.pop(block_hash).unwrap_or_default()
-    }
-
-    fn add_txs_for_block(&mut self, block_hash: BlockHash, txs: Vec<IrysTransactionResponse>) {
-        self.txs_by_block.put(block_hash, txs);
     }
 }
 
@@ -851,33 +793,10 @@ where
         }
 
         if !previous_block_status.is_in_tree() {
-            // For orphan blocks, we already have ordered transactions from SealedBlock
-            let block_transactions = block.transactions();
-
+            // The parked SealedBlock already holds the ordered transactions for reprocessing.
             self.blocks_cache
                 .change_block_processing_status(block_hash, false)
                 .await;
-
-            // Cache transactions for this orphan block so they're available when reprocessed
-            let txs_to_cache: Vec<IrysTransactionResponse> = block_transactions
-                .all_data_txs()
-                .map(|tx| IrysTransactionResponse::Storage(tx.clone()))
-                .chain(
-                    block_transactions
-                        .all_system_txs()
-                        .map(|tx| IrysTransactionResponse::Commitment(tx.clone())),
-                )
-                .collect();
-            if !txs_to_cache.is_empty() {
-                debug!(
-                    "Caching {} transactions for orphan block {:?}",
-                    txs_to_cache.len(),
-                    current_block_hash
-                );
-                self.blocks_cache
-                    .add_txs_for_block(current_block_hash, txs_to_cache)
-                    .await;
-            }
 
             debug!(
                 "Parent block for block {:?} is not found in the db",
@@ -1065,6 +984,22 @@ where
             .handle_block(Arc::clone(&block), skip_validation_for_fast_track)
             .await
         {
+            if let BlockDiscoveryError::InternalError(BlockDiscoveryInternalError::ShuttingDown) =
+                &block_discovery_error
+            {
+                // Local node is shutting down; the peer is innocent and must not
+                // be penalized or have the block recorded as a validation fault.
+                debug!(
+                    block.hash = ?block_hash,
+                    "Block pool: block discovery is shutting down; ignoring block without peer penalty"
+                );
+                self.blocks_cache
+                    .change_block_processing_status(block_hash, false)
+                    .await;
+                return Err(BlockPoolError::Advisory(
+                    AdvisoryBlockPoolError::TransientInternal(block_discovery_error.to_string()),
+                ));
+            }
             // Cache poisoning is unrecoverable; surface as critical so the
             // service can escalate. `ParentNotInCache` is a local
             // prune/reorg race — the peer is innocent — so it gets its own
@@ -1621,11 +1556,6 @@ where
         self.blocks_cache.remove_requested_block(block_hash).await;
     }
 
-    /// Remove block from cache - for orphan block processing.
-    ///
-    /// Test-only: remove unconditionally. Production uses
-    /// [`Self::remove_block_from_cache_unless_known_locally`] so a block stored
-    /// by another path is not evicted.
     #[cfg(test)]
     pub(crate) async fn remove_block_from_cache(
         &self,
@@ -1633,39 +1563,6 @@ where
         reason: BlockRemovalReason,
     ) {
         self.blocks_cache.remove_block(block_hash, reason).await;
-        // Remove associated transactions as well
-        self.blocks_cache.take_txs_for_block(block_hash).await;
-    }
-
-    /// Remove the cache entry only when the block is not known locally.
-    ///
-    /// The cache check uses the same sets as [`Self::is_block_known_locally`]:
-    /// `blocks`, `recently_processed`, and the block tree. The two cache
-    /// checks and the remove share one write lock, so a store that arrives
-    /// after a failed pull and before this call keeps the block. The block
-    /// tree is a separate lock. A tree-only block is not a cache entry, so
-    /// it is checked first, and this method does not hold the cache lock
-    /// across that read.
-    pub(crate) async fn remove_block_from_cache_unless_known_locally(
-        &self,
-        block_hash: &BlockHash,
-        reason: BlockRemovalReason,
-    ) {
-        if self.block_status_provider.is_block_in_the_tree(block_hash) {
-            return;
-        }
-        self.blocks_cache
-            .remove_block_unless_cached(block_hash, reason)
-            .await;
-    }
-
-    /// Take cached transactions for a block (removes them from cache).
-    /// Used by GossipDataHandler for network-enabled tx fetching.
-    pub async fn take_cached_txs_for_block(
-        &self,
-        block_hash: &BlockHash,
-    ) -> Vec<IrysTransactionResponse> {
-        self.blocks_cache.take_txs_for_block(block_hash).await
     }
 
     /// Get a cached block header by hash.
@@ -1744,8 +1641,7 @@ fn check_block_status(
 mod tests {
     use super::*;
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
-    use irys_types::DataRoot;
-    use irys_types::{DataTransactionHeader, IrysBlockHeaderV1, SystemLedger};
+    use irys_types::{DataRoot, DataTransactionHeader, H256, IrysBlockHeaderV1, SystemLedger};
     use std::sync::Arc;
 
     /// Helper to create a test data transaction with proper signature
@@ -2580,5 +2476,108 @@ mod tests {
 
         // And NOT present in recently_processed
         assert!(cache.recently_processed.get(&block_hash).is_none());
+    }
+
+    #[tokio::test]
+    async fn process_block_maps_shutting_down_to_advisory_transient_internal() {
+        use crate::tests::util::MempoolStub;
+        use irys_actors::mempool_service::{AtomicMempoolState, create_state};
+        use irys_database::DatabaseProviderTestExt as _;
+        use irys_domain::PeerList;
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{Config, MempoolConfig, NodeConfig, PeerNetworkSender};
+        use std::collections::HashMap;
+        use std::sync::RwLock;
+
+        #[derive(Debug, Clone)]
+        struct ShuttingDownBlockDiscovery;
+
+        #[async_trait::async_trait]
+        impl BlockDiscoveryFacade for ShuttingDownBlockDiscovery {
+            async fn handle_block(
+                &self,
+                _block: Arc<SealedBlock>,
+                _skip_vdf: bool,
+            ) -> Result<(), BlockDiscoveryError> {
+                Err(BlockDiscoveryError::InternalError(
+                    BlockDiscoveryInternalError::ShuttingDown,
+                ))
+            }
+        }
+
+        let temp_dir = TempDirBuilder::new().with_tracing().build();
+        let cache_dir = TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = temp_dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(temp_dir.path(), cache_dir.path()).expect("test db");
+        let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let peer_list = PeerList::new(
+            &config,
+            &db,
+            PeerNetworkSender::new(peer_tx),
+            tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(16).0,
+        )
+        .expect("peer list");
+        let (service_senders, _service_receivers) =
+            irys_actors::test_helpers::build_test_service_senders();
+        let mempool_state = AtomicMempoolState::new(create_state(&MempoolConfig::testing(), &[]));
+        let mempool_stub =
+            MempoolStub::new(service_senders.gossip_broadcast.clone(), mempool_state);
+        let block_status_provider_mock = BlockStatusProvider::mock(&config.node_config, db.clone());
+        let execution_payload_cache = ExecutionPayloadCache::new(
+            peer_list,
+            RethBlockProvider::Mock(Arc::new(RwLock::new(HashMap::new()))),
+            Duration::from_secs(5),
+        );
+        let (sync_sender, _sync_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sync_state = ChainSyncState::new(false, false);
+        let pool = BlockPool::new(
+            db,
+            ShuttingDownBlockDiscovery,
+            mempool_stub,
+            sync_sender,
+            sync_state,
+            block_status_provider_mock.clone(),
+            execution_payload_cache,
+            service_senders,
+            MempoolReadGuard::stub(),
+            tokio::runtime::Handle::current(),
+        );
+
+        let genesis = block_status_provider_mock.genesis_header();
+        let block_header =
+            BlockStatusProvider::produce_mock_chain(1, Some(&genesis), &config.consensus)
+                .pop()
+                .expect("mock child");
+        let block_hash = block_header.block_hash;
+        let sealed = Arc::new(
+            SealedBlock::new(
+                block_header,
+                BlockBody {
+                    block_hash,
+                    data_transactions: vec![],
+                    commitment_transactions: vec![],
+                },
+                config.consensus.chain_id,
+            )
+            .expect("sealed block"),
+        );
+
+        let err = pool
+            .process_block(sealed, false)
+            .await
+            .expect_err("shutting down discovery must return an error");
+        assert!(
+            matches!(
+                err,
+                BlockPoolError::Advisory(AdvisoryBlockPoolError::TransientInternal(_))
+            ),
+            "ShuttingDown must map to Advisory(TransientInternal) so the peer is not penalized, got: {err:?}"
+        );
+        assert!(
+            !pool.is_block_processing(&block_hash).await,
+            "processing flag must be cleared on ShuttingDown"
+        );
     }
 }

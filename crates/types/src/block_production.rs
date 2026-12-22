@@ -30,7 +30,7 @@ pub struct SolutionContext {
 
     pub mining_address: IrysAddress,
     /// Capacity chunks use [`TxPathSource::Stored`]`(None)`. A data chunk uses
-    /// the stored path when the index has one, and a shared derive otherwise.
+    /// a shared derive started when the solution is found.
     pub tx_path: TxPathSource,
     pub data_path: Option<ChunkDataPath>,
     pub chunk: Vec<u8>,
@@ -42,12 +42,11 @@ pub struct SolutionContext {
 
 /// Where the PoA tx path comes from.
 ///
-/// Schema v2 stores the bytes. An index with no stored path carries one job,
-/// started when the solution is found. Every block rebuild awaits that job.
+/// Capacity chunks use [`Self::Stored`]`(None)`. Data chunks carry one derive
+/// job started when the solution is found; every block rebuild awaits that job.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TxPathSource {
-    /// The index stored the path. `None` is a capacity chunk.
-    // MDBX-SUBMODULE-INDEX: Stored(Some) is the MDBX data-chunk path; delete that use. Stored(None) stays: capacity chunks on RocksDB still use it.
+    /// Pre-supplied path bytes, or `None` for a capacity chunk.
     Stored(Option<TxPath>),
     /// One derive shared by every rebuild of this solution.
     Derive(TxPathJob),

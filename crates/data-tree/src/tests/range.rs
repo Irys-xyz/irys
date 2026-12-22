@@ -1,5 +1,7 @@
 //! Consecutive segment range proofs (spec §5, §9).
 
+use std::cell::Cell;
+
 use proptest::prelude::*;
 
 use super::strategies;
@@ -19,703 +21,159 @@ use crate::{
 
 const RANGE_CASES: u32 = 512;
 
-proptest! {
-    #![proptest_config(strategies::case_config(RANGE_CASES))]
-
-    #[test]
-    fn every_derived_range_round_trips(upload in strategies::honest_upload()) {
-        check_round_trip(&upload);
-    }
-
-    #[test]
-    fn range_and_individual_proofs_agree(upload in strategies::honest_upload()) {
-        check_differential(&upload);
-    }
-
-    #[test]
-    fn a_range_from_zero_covers_each_prefix(upload in strategies::honest_upload()) {
-        check_prefix(&upload);
-    }
+fn to_usize(n: u64) -> usize {
+    usize::try_from(n).unwrap()
 }
 
-fn selected_range(upload: &strategies::HonestUpload) -> (u64, u64) {
-    let segment_count = u64::try_from(upload.bytes.len())
-        .expect("test upload length fits u64")
-        .div_ceil(upload.geometry.segment_size());
-    let first = upload.probe % segment_count;
-    let remaining = segment_count - first;
-    let count = upload.probe.rotate_left(23) % remaining + 1;
-    (first, count)
+struct Fixture {
+    g: Geometry,
+    data: Vec<u8>,
+    tree: DataTree,
+    com: DataCommitment,
 }
 
-fn check_round_trip(upload: &strategies::HonestUpload) {
-    let tree = DataTree::from_bytes(upload.geometry, &upload.bytes).unwrap();
-    let (first, count) = selected_range(upload);
-    let bytes = range_bytes(&upload.geometry, &upload.bytes, first, count);
-    let (first_chunk, last_chunk) =
-        range_chunk_bytes(&upload.geometry, &upload.bytes, first, count);
-    let proof = tree
-        .segment_range_proof(first, count, first_chunk, last_chunk)
-        .unwrap();
-    verify_segment_range(
-        &upload.geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        first,
-        bytes,
-        &proof,
-    )
-    .unwrap();
-}
+impl Fixture {
+    fn new(g: Geometry, data: Vec<u8>) -> Self {
+        let tree = DataTree::from_bytes(g, &data).unwrap();
+        let com = tree.data_commitment();
+        Self { g, data, tree, com }
+    }
 
-fn check_differential(upload: &strategies::HonestUpload) {
-    let tree = DataTree::from_bytes(upload.geometry, &upload.bytes).unwrap();
-    let (first, count) = selected_range(upload);
-    let range_bytes = range_bytes(&upload.geometry, &upload.bytes, first, count);
-    let (first_chunk, last_chunk) =
-        range_chunk_bytes(&upload.geometry, &upload.bytes, first, count);
-    let range_proof = tree
-        .segment_range_proof(first, count, first_chunk, last_chunk)
-        .unwrap();
-    let range_result = verify_segment_range(
-        &upload.geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        first,
-        range_bytes,
-        &range_proof,
-    );
+    fn seq(len: usize) -> Self {
+        Self::new(Geometry::TESTING, (0..len).map(|v| v as u8).collect())
+    }
 
-    let per_chunk = u64::from(upload.geometry.segments_per_chunk());
-    let mut individual_result = Ok(());
-    for global in first..first + count {
-        let chunk_index = u32::try_from(global / per_chunk).unwrap();
-        let segment_index = u32::try_from(global % per_chunk).unwrap();
-        let chunk = chunk_bytes(&upload.geometry, &upload.bytes, chunk_index);
-        let segment = segment_bytes(&upload.geometry, tree.data_size(), global, &upload.bytes);
-        let proof = tree
-            .segment_proof(chunk_index, segment_index, chunk)
-            .unwrap();
-        individual_result = verify_segment(
-            &upload.geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            chunk_index,
-            segment_index,
-            segment,
-            &proof,
+    fn pattern(len: usize) -> Self {
+        Self::new(Geometry::TESTING, super::pattern(len))
+    }
+
+    fn size(&self) -> u64 {
+        self.tree.data_size()
+    }
+
+    fn seg_count(&self) -> u64 {
+        u64::try_from(self.data.len())
+            .expect("upload fits u64")
+            .div_ceil(self.g.segment_size())
+    }
+
+    fn spc(&self) -> u64 {
+        u64::from(self.g.segments_per_chunk())
+    }
+
+    fn chunk(&self, idx: u32) -> &[u8] {
+        let cs = to_usize(self.g.chunk_size());
+        let start = usize::try_from(idx).unwrap() * cs;
+        &self.data[start..start.saturating_add(cs).min(self.data.len())]
+    }
+
+    fn segment(&self, global: u64) -> &[u8] {
+        let (c, s) = (
+            u32::try_from(global / self.spc()).unwrap(),
+            u32::try_from(global % self.spc()).unwrap(),
         );
-        if individual_result.is_err() {
-            break;
-        }
-    }
-    assert_eq!(range_result.is_ok(), individual_result.is_ok());
-}
-
-fn check_prefix(upload: &strategies::HonestUpload) {
-    let tree = DataTree::from_bytes(upload.geometry, &upload.bytes).unwrap();
-    let prefix_size = usize::try_from(
-        upload.probe % u64::try_from(upload.bytes.len()).expect("length fits u64") + 1,
-    )
-    .unwrap();
-    let segment_count = u64::try_from(prefix_size)
-        .unwrap()
-        .div_ceil(upload.geometry.segment_size());
-    let bytes = range_bytes(&upload.geometry, &upload.bytes, 0, segment_count);
-    let (first_chunk, last_chunk) =
-        range_chunk_bytes(&upload.geometry, &upload.bytes, 0, segment_count);
-    let proof = tree
-        .segment_range_proof(0, segment_count, first_chunk, last_chunk)
-        .unwrap();
-    verify_segment_range(
-        &upload.geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        0,
-        bytes,
-        &proof,
-    )
-    .unwrap();
-    assert!(bytes.starts_with(&upload.bytes[..prefix_size]));
-}
-
-#[test]
-fn one_segment_range_proof_is_the_segment_proof_without_the_index() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let segment_count = u64::try_from(data.len())
-        .unwrap()
-        .div_ceil(geometry.segment_size());
-    let per_chunk = u64::from(geometry.segments_per_chunk());
-    for global in 0..segment_count {
-        let chunk_index = u32::try_from(global / per_chunk).unwrap();
-        let segment_index = u32::try_from(global % per_chunk).unwrap();
-        let chunk = chunk_bytes(&geometry, &data, chunk_index);
-        let range_proof = tree.segment_range_proof(global, 1, chunk, chunk).unwrap();
-        let segment_proof = tree
-            .segment_proof(chunk_index, segment_index, chunk)
-            .unwrap();
-        let embedded = u16::try_from(segment_index).unwrap().to_be_bytes();
-        assert_eq!(
-            &segment_proof[..size_of::<u16>()],
-            &embedded,
-            "global segment {global}"
-        );
-        assert_eq!(
-            &segment_proof[size_of::<u16>()..],
-            range_proof.as_bytes(),
-            "global segment {global}"
-        );
-    }
-}
-
-#[test]
-fn one_segment_has_the_existing_verifier_acceptance() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let commitment = tree.data_commitment();
-    let segment_count = u64::try_from(data.len())
-        .unwrap()
-        .div_ceil(geometry.segment_size());
-    let per_chunk = u64::from(geometry.segments_per_chunk());
-    for global in 0..segment_count {
-        let chunk_index = u32::try_from(global / per_chunk).unwrap();
-        let segment_index = u32::try_from(global % per_chunk).unwrap();
-        let bytes = segment_bytes(&geometry, tree.data_size(), global, &data);
-        let chunk = chunk_bytes(&geometry, &data, chunk_index);
-        let proof = tree.segment_range_proof(global, 1, chunk, chunk).unwrap();
-        assert_same_acceptance(
-            &geometry,
-            &commitment,
-            tree.data_size(),
-            global,
-            chunk_index,
-            segment_index,
-            bytes,
-            &proof,
-        );
-
-        let mut changed_bytes = bytes.to_vec();
-        changed_bytes[0] ^= 1;
-        assert_same_acceptance(
-            &geometry,
-            &commitment,
-            tree.data_size(),
-            global,
-            chunk_index,
-            segment_index,
-            &changed_bytes,
-            &proof,
-        );
-        for byte_index in 0..proof.len() {
-            let mut changed_proof = proof.clone().into_bytes();
-            changed_proof[byte_index] ^= 1;
-            assert_same_acceptance(
-                &geometry,
-                &commitment,
-                tree.data_size(),
-                global,
-                chunk_index,
-                segment_index,
-                bytes,
-                &changed_proof,
-            );
-        }
-    }
-}
-
-#[test]
-fn ranges_cover_boundaries_and_the_whole_data() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let cases = [
-        (0, 1),  // first segment
-        (2, 2),  // inside one chunk
-        (3, 2),  // across a chunk boundary
-        (4, 4),  // one whole chunk
-        (0, 8),  // whole chunks
-        (14, 1), // partial last segment
-        (0, 15), // whole data
-    ];
-    for (first, count) in cases {
-        let bytes = range_bytes(&geometry, &data, first, count);
-        let (first_chunk, last_chunk) = range_chunk_bytes(&geometry, &data, first, count);
-        let proof = tree
-            .segment_range_proof(first, count, first_chunk, last_chunk)
-            .unwrap();
-        verify_segment_range(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            first,
-            bytes,
-            &proof,
-        )
-        .unwrap();
-    }
-}
-
-#[test]
-fn maximum_upload_tail_ranges_verify_without_large_allocations() {
-    let geometry = Geometry::MAINNET;
-    let max_data_size = geometry.max_data_size();
-    assert_eq!(
-        max_data_size,
-        u64::from(MAX_CHUNK_COUNT) * geometry.chunk_size()
-    );
-
-    for data_size in [max_data_size - 1, max_data_size] {
-        for segment_count in [1_u32, 2] {
-            let (first_segment, bytes, proof, commitment) =
-                synthetic_tail_range(&geometry, data_size, segment_count);
-            verify_segment_range(
-                &geometry,
-                &commitment,
-                data_size,
-                first_segment,
-                &bytes,
-                &proof,
-            )
-            .unwrap_or_else(|err| {
-                panic!(
-                    "max tail range n={data_size} first={first_segment} count={segment_count}: {err}"
-                )
-            });
-        }
-    }
-}
-
-#[test]
-fn overflowing_segment_end_inputs_are_rejected_before_multiplication() {
-    let geometry = Geometry::MAINNET;
-    let commitment = data_commitment(
-        &geometry,
-        &DataRoot::from_hash(NodeHash::from([0_u8; HASH_SIZE])),
-        geometry.max_data_size(),
-    );
-    let bytes = vec![0_u8; usize::try_from(2 * geometry.segment_size()).unwrap()];
-    let first_segment = u64::MAX / geometry.segment_size();
-    assert!(
-        (first_segment + 2)
-            .checked_mul(geometry.segment_size())
-            .is_none(),
-        "the unchecked end-byte calculation would overflow"
-    );
-    assert!(matches!(
-        verify_segment_range(
-            &geometry,
-            &commitment,
-            geometry.max_data_size(),
-            first_segment,
-            &bytes,
-            &[],
-        ),
-        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange {
-            first_segment: rejected_first,
-            segment_count: 2,
-            ..
-        })) if rejected_first == first_segment
-    ));
-
-    assert!(matches!(
-        verify_segment_range(
-            &geometry,
-            &commitment,
-            geometry.max_data_size(),
-            u64::MAX,
-            &bytes[..usize::try_from(geometry.segment_size()).unwrap()],
-            &[],
-        ),
-        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange {
-            first_segment: u64::MAX,
-            segment_count: 1,
-            ..
-        }))
-    ));
-}
-
-#[test]
-fn range_ending_in_padding_pins_a_higher_empty_subtree() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..141).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    // Chunk count 5. The range crosses from chunk 3 into the two data segments
-    // of the short last chunk. Its last segment has five bytes, and the other
-    // half of the chunk is the required empty(1) boundary subtree.
-    let first_segment = 15_u64;
-    let segment_count = 3_u64;
-    let bytes = range_bytes(&geometry, &data, first_segment, segment_count);
-    let (first_chunk, last_chunk) =
-        range_chunk_bytes(&geometry, &data, first_segment, segment_count);
-    let proof = tree
-        .segment_range_proof(first_segment, segment_count, first_chunk, last_chunk)
-        .unwrap();
-    assert_eq!(
-        bytes.len(),
-        2 * usize::try_from(geometry.segment_size()).unwrap() + 5
-    );
-    assert_eq!(
-        &proof[2 * HASH_SIZE..3 * HASH_SIZE],
-        empty(SubtreeHeight::new(1).unwrap()).as_bytes()
-    );
-    verify_segment_range(
-        &geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        first_segment,
-        bytes,
-        &proof,
-    )
-    .unwrap();
-}
-
-#[test]
-fn invalid_ranges_and_lengths_fail_before_hashing() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let first = 3_u64;
-    let count = 7_u64;
-    let bytes = range_bytes(&geometry, &data, first, count);
-    let (first_chunk, last_chunk) = range_chunk_bytes(&geometry, &data, first, count);
-    let proof = tree
-        .segment_range_proof(first, count, first_chunk, last_chunk)
-        .unwrap();
-    let commitment = tree.data_commitment();
-
-    assert!(matches!(
-        tree.segment_range_proof(0, 0, first_chunk, first_chunk),
-        Err(ProofError::Size(SizeError::SegmentRangeOutOfRange { .. }))
-    ));
-    assert!(matches!(
-        tree.segment_range_proof(14, 2, last_chunk, last_chunk),
-        Err(ProofError::Size(SizeError::SegmentRangeOutOfRange { .. }))
-    ));
-    assert!(matches!(
-        verify_segment_range(&geometry, &commitment, tree.data_size(), 0, &[], &proof),
-        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }))
-    ));
-
-    for shifted in [first + 1, first + u64::from(geometry.segments_per_chunk())] {
-        assert!(
-            verify_segment_range(
-                &geometry,
-                &commitment,
-                tree.data_size(),
-                shifted,
-                bytes,
-                &proof,
-            )
-            .is_err()
-        );
+        let start = to_usize(global * self.g.segment_size());
+        let len = to_usize(self.g.segment_len(self.size(), c, s).unwrap());
+        &self.data[start..start + len]
     }
 
-    let mut flipped_bytes = bytes.to_vec();
-    flipped_bytes[0] ^= 1;
-    assert_eq!(
-        verify_segment_range(
-            &geometry,
-            &commitment,
-            tree.data_size(),
-            first,
-            &flipped_bytes,
-            &proof,
-        ),
-        Err(VerifyError::ChunkRootMismatch)
-    );
-
-    for byte_index in 0..proof.len() {
-        let mut flipped = proof.clone().into_bytes();
-        flipped[byte_index] ^= 1;
-        assert!(
-            verify_segment_range(
-                &geometry,
-                &commitment,
-                tree.data_size(),
-                first,
-                bytes,
-                &flipped,
-            )
-            .is_err()
-        );
+    fn range_bytes(&self, first: u64, count: u64) -> &[u8] {
+        let start = to_usize(first * self.g.segment_size());
+        let end = usize::try_from((first + count) * self.g.segment_size())
+            .unwrap_or(usize::MAX)
+            .min(self.data.len());
+        &self.data[start..end]
     }
-    assert!(matches!(
-        verify_segment_range(
-            &geometry,
-            &commitment,
-            tree.data_size(),
-            first,
-            bytes,
-            &proof[..proof.len() - HASH_SIZE],
-        ),
-        Err(VerifyError::InvalidProofLength { .. })
-    ));
-    let mut long_proof = proof.clone().into_bytes();
-    long_proof.extend([0; HASH_SIZE]);
-    assert!(matches!(
-        verify_segment_range(
-            &geometry,
-            &commitment,
-            tree.data_size(),
-            first,
-            bytes,
-            &long_proof,
-        ),
-        Err(VerifyError::InvalidProofLength { .. })
-    ));
 
-    assert!(matches!(
-        verify_segment_range(
-            &geometry,
-            &commitment,
-            tree.data_size(),
-            first,
-            &bytes[..bytes.len() - 1],
-            &proof,
-        ),
-        Err(VerifyError::InvalidSegmentRangeLength { .. })
-    ));
-    let mut long_bytes = bytes.to_vec();
-    long_bytes.push(0);
-    assert!(
-        verify_segment_range(
-            &geometry,
-            &commitment,
-            tree.data_size(),
-            first,
-            &long_bytes,
-            &proof,
-        )
-        .is_err()
-    );
-    assert!(
-        verify_segment_range(
-            &geometry,
-            &commitment,
-            tree.data_size() - 1,
-            first,
-            bytes,
-            &proof,
-        )
-        .is_err()
-    );
-    let wrong_geometry = Geometry::new(32, 2).unwrap();
-    assert!(
-        verify_segment_range(
-            &wrong_geometry,
-            &commitment,
-            tree.data_size(),
-            first,
-            bytes,
-            &proof,
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn a_prehashed_builder_makes_the_same_range_proof() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let byte_tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let mut builder = crate::DataTreeBuilder::new(geometry);
-    for chunk_index in 0..byte_tree.chunk_count() {
-        let chunk = chunk_bytes(&geometry, &data, chunk_index);
-        let root = crate::chunk_root(&geometry, chunk).unwrap();
-        builder
-            .push_chunk_root(root, u64::try_from(chunk.len()).unwrap())
-            .unwrap();
+    fn range_chunks(&self, first: u64, count: u64) -> (&[u8], &[u8]) {
+        let c0 = u32::try_from(first / self.spc()).unwrap();
+        let c1 = u32::try_from((first + count - 1) / self.spc()).unwrap();
+        (self.chunk(c0), self.chunk(c1))
     }
-    let prehashed_tree = builder.finish().unwrap();
-    let first = 3;
-    let count = 7;
-    let (first_chunk, last_chunk) = range_chunk_bytes(&geometry, &data, first, count);
-    assert_eq!(
-        prehashed_tree
-            .segment_range_proof(first, count, first_chunk, last_chunk)
-            .unwrap(),
-        byte_tree
-            .segment_range_proof(first, count, first_chunk, last_chunk)
-            .unwrap()
-    );
-}
 
-#[test]
-fn stored_chunk_paths_make_the_full_tree_proof_for_every_range() {
-    let geometry = Geometry::TESTING;
-    // These sizes cover partial and complete last chunks in trees with one to
-    // five chunks. The odd widths exercise the pair-and-carry levels.
-    for data_size in [1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 117, 129] {
-        let data: Vec<u8> = (0..data_size).map(|value| value as u8).collect();
-        let tree = DataTree::from_bytes(geometry, &data).unwrap();
-        let segment_count = u64::try_from(data.len())
-            .unwrap()
-            .div_ceil(geometry.segment_size());
-
-        for first in 0..segment_count {
-            for count in 1..=segment_count - first {
-                let per_chunk = u64::from(geometry.segments_per_chunk());
-                let first_index = u32::try_from(first / per_chunk).unwrap();
-                let last_index = u32::try_from((first + count - 1) / per_chunk).unwrap();
-                let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
-                let chunk_paths = stored_paths(&tree, first_index, last_index + 1);
-                let from_paths = segment_range_proof_from_chunk_proofs(
-                    &geometry,
-                    &tree.data_commitment(),
-                    tree.data_size(),
-                    first,
-                    count,
-                    &chunk_paths,
-                    first_bytes,
-                    last_bytes,
-                )
-                .unwrap();
-                let from_tree = tree
-                    .segment_range_proof(first, count, first_bytes, last_bytes)
-                    .unwrap();
-                assert_eq!(
-                    from_paths, from_tree,
-                    "data_size={data_size} first={first} count={count}"
-                );
-            }
-        }
+    fn range_proof(&self, first: u64, count: u64) -> DataPath {
+        let (a, b) = self.range_chunks(first, count);
+        self.tree.segment_range_proof(first, count, a, b).unwrap()
     }
-}
 
-#[test]
-fn a_full_interior_chunk_adds_no_boundary_sibling() {
-    assert_eq!(boundary_hash_count(0, 64, 64), 0);
-    assert_eq!(boundary_hash_count(0, 4, 4), 0);
-}
+    fn verify_range(&self, first: u64, bytes: &[u8], proof: &[u8]) -> Result<(), VerifyError> {
+        verify_segment_range(&self.g, &self.com, self.size(), first, bytes, proof)
+    }
 
-#[test]
-fn large_range_hash_count_uses_the_endpoints_only() {
-    let geometry = Geometry::MAINNET;
-    // 5 TiB at the mainnet chunk size. Counting boundary siblings by walking
-    // every chunk would visit 20,971,520 interiors that add nothing. The v2
-    // part also carries one chunk-root item per covered chunk. That item list
-    // is the format. The boundary walk stays on the two ends.
-    let chunk_count: u32 = 20_971_520;
-    let data_size = u64::from(chunk_count) * geometry.chunk_size();
-    let segment_count = data_size / geometry.segment_size();
-    let first = 1_u64;
-    let count = segment_count - 2;
-    let range = validate_segment_range(&geometry, data_size, first, count).unwrap();
-    let width = geometry.segments_per_chunk();
-    let first_chunk = range.first_chunk(&geometry);
-    let last_chunk = range.last_chunk(&geometry);
-    let (first_start, first_end) = range.in_chunk(&geometry, first_chunk);
-    let (last_start, last_end) = range.in_chunk(&geometry, last_chunk);
-    let in_chunk_hashes = boundary_hash_count(first_start, first_end, width)
-        + boundary_hash_count(last_start, last_end, width);
-    assert_eq!(
-        in_chunk_boundary_len(&geometry, range),
-        in_chunk_hashes * HASH_SIZE
-    );
-    let chunk_boundary = boundary_hash_count(first_chunk, last_chunk + 1, chunk_count);
-    let chunks = range.chunks(&geometry);
-    let part = chunk_range_part_len(chunk_count, chunks).unwrap();
-    let items = usize::try_from(chunks.end - chunks.start).unwrap() * CHUNK_ROOT_ITEM_SIZE;
-    assert_eq!(part, items + chunk_boundary * HASH_SIZE);
-    assert!(last_chunk - first_chunk > 1_000_000);
-    assert!(
-        in_chunk_hashes + chunk_boundary < 128,
-        "a span of {chunk_count} chunks counted {} boundary siblings",
-        in_chunk_hashes + chunk_boundary
-    );
-}
+    fn verify_chunk_range(
+        &self,
+        start: u32,
+        count: u32,
+        part: &[u8],
+    ) -> Result<Vec<NodeHash>, VerifyError> {
+        verify_chunk_root_range(&self.g, &self.com, self.size(), start, count, part)
+    }
 
-#[test]
-fn stored_chunk_path_builder_rejects_changed_bytes_and_paths() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let (first, count) = (3, 7);
-    let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
-    let paths = stored_paths(&tree, 0, 3);
-    let build = |paths: &[DataPath], first_bytes: &[u8], last_bytes: &[u8]| {
+    /// Stored paths of chunks `[start, end)`.
+    fn stored_paths(&self, start: u32, end: u32) -> Vec<DataPath> {
+        (start..end)
+            .map(|c| self.tree.chunk_proof(c).unwrap())
+            .collect()
+    }
+
+    fn range_from_paths<P: AsRef<[u8]>>(
+        &self,
+        first: u64,
+        count: u64,
+        paths: &[P],
+        a: &[u8],
+        b: &[u8],
+    ) -> Result<DataPath, VerifyError> {
         segment_range_proof_from_chunk_proofs(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
+            &self.g,
+            &self.com,
+            self.size(),
             first,
             count,
             paths,
-            first_bytes,
-            last_bytes,
+            a,
+            b,
         )
-    };
-    build(&paths, first_bytes, last_bytes).unwrap();
+    }
 
-    for chunk in [first_bytes, last_bytes] {
-        let mut changed = chunk.to_vec();
-        changed[0] ^= 1;
-        let (first_bytes, last_bytes) = if chunk == first_bytes {
-            (changed.as_slice(), last_bytes)
-        } else {
-            (first_bytes, changed.as_slice())
-        };
+    fn chunk_range_from_paths<P: AsRef<[u8]>>(
+        &self,
+        start: u32,
+        paths: &[P],
+    ) -> Result<DataPath, VerifyError> {
+        chunk_root_range_proof(&self.g, &self.com, self.size(), start, paths)
+    }
+
+    fn assert_same_acceptance(&self, global: u64, c: u32, s: u32, bytes: &[u8], proof: &[u8]) {
+        let range = self.verify_range(global, bytes, proof);
+        // A one-segment range proof is the single-segment proof without `be16(s)`.
+        let mut seg_proof = u16::try_from(s).unwrap().to_be_bytes().to_vec();
+        seg_proof.extend_from_slice(proof);
+        let seg = verify_segment(&self.g, &self.com, self.size(), c, s, bytes, &seg_proof);
         assert_eq!(
-            build(&paths, first_bytes, last_bytes),
-            Err(VerifyError::ChunkRootMismatch)
+            range.is_ok(),
+            seg.is_ok(),
+            "seg {global}: {range:?} vs {seg:?}"
         );
     }
-
-    // The index and the root of every path reach the result.
-    for path_index in 0..paths.len() {
-        for byte_index in [0, size_of::<u32>()] {
-            let mut changed = paths.clone();
-            let mut bytes = changed[path_index].clone().into_bytes();
-            bytes[byte_index] ^= 1;
-            changed[path_index] = DataPath::from_untrusted_bytes(bytes);
-            assert!(
-                build(&changed, first_bytes, last_bytes).is_err(),
-                "path {path_index} byte {byte_index}"
-            );
-        }
-    }
-    let mut short = paths.clone();
-    short[1] = DataPath::from_untrusted_bytes(paths[1][..CHUNK_ROOT_ITEM_SIZE].to_vec());
-    assert!(matches!(
-        build(&short, first_bytes, last_bytes),
-        Err(VerifyError::InvalidProofLength { .. })
-    ));
-
-    // Exactly one path per covered chunk, in order.
-    for wrong_count in [&paths[..2], &stored_paths(&tree, 0, 4)] {
-        assert_eq!(
-            build(wrong_count, first_bytes, last_bytes),
-            Err(VerifyError::ChunkPathCountMismatch {
-                expected: 3,
-                actual: wrong_count.len()
-            })
-        );
-    }
-    let swapped = [paths[1].clone(), paths[0].clone(), paths[2].clone()];
-    assert!(build(&swapped, first_bytes, last_bytes).is_err());
 }
 
 #[test]
 fn chunk_range_part_makes_the_same_segment_range_proof() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let f = Fixture::seq(117);
     // One chunk, a range that crosses a chunk boundary, and the partial last segment.
     for (first, count) in [(1, 2), (3, 3), (12, 3)] {
-        let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
-        let per_chunk = u64::from(geometry.segments_per_chunk());
-        let first_chunk = u32::try_from(first / per_chunk).unwrap();
-        let last_chunk = u32::try_from((first + count - 1) / per_chunk).unwrap();
-        let part = tree
+        let (first_bytes, last_bytes) = f.range_chunks(first, count);
+        let first_chunk = u32::try_from(first / f.spc()).unwrap();
+        let last_chunk = u32::try_from((first + count - 1) / f.spc()).unwrap();
+        let part = f
+            .tree
             .chunk_root_range_proof(first_chunk, last_chunk - first_chunk + 1)
             .unwrap();
         let from_part = segment_range_proof_from_chunk_range_part(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
+            &f.g,
+            &f.com,
+            f.size(),
             first,
             count,
             &part,
@@ -723,38 +181,27 @@ fn chunk_range_part_makes_the_same_segment_range_proof() {
             last_bytes,
         )
         .unwrap();
-        let from_tree = tree
+        let from_tree = f
+            .tree
             .segment_range_proof(first, count, first_bytes, last_bytes)
             .unwrap();
         assert_eq!(from_part, from_tree, "first={first} count={count}");
-        let bytes = range_bytes(&geometry, &data, first, count);
-        assert!(
-            verify_segment_range(
-                &geometry,
-                &tree.data_commitment(),
-                tree.data_size(),
-                first,
-                bytes,
-                &from_part,
-            )
-            .is_ok()
-        );
+        let bytes = f.range_bytes(first, count);
+        assert!(f.verify_range(first, bytes, &from_part).is_ok());
     }
 }
 
 #[test]
 fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let f = Fixture::seq(117);
     let (first, count) = (3_u64, 3_u64);
-    let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
-    let part = tree.chunk_root_range_proof(0, 2).unwrap();
+    let (first_bytes, last_bytes) = f.range_chunks(first, count);
+    let part = f.tree.chunk_root_range_proof(0, 2).unwrap();
     let build = |part: &[u8], last: &[u8]| {
         segment_range_proof_from_chunk_range_part(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
+            &f.g,
+            &f.com,
+            f.size(),
             first,
             count,
             part,
@@ -793,37 +240,23 @@ fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part()
 /// Both entry points do this. Equal but wrong slices of one chunk still fail.
 #[test]
 fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let commitment = tree.data_commitment();
-    let data_size = tree.data_size();
-    let one_paths = stored_paths(&tree, 0, 1);
-    let one_part = tree.chunk_root_range_proof(0, 1).unwrap();
-    let (one_first, one_last) = range_chunk_bytes(&geometry, &data, 0, 4);
+    let f = Fixture::seq(117);
+    let one_paths = f.stored_paths(0, 1);
+    let one_part = f.tree.chunk_root_range_proof(0, 1).unwrap();
+    let (one_first, one_last) = f.range_chunks(0, 4);
     assert_eq!(one_first, one_last);
-    let two_paths = stored_paths(&tree, 0, 2);
-    let two_part = tree.chunk_root_range_proof(0, 2).unwrap();
-    let (two_first, two_last) = range_chunk_bytes(&geometry, &data, 0, 8);
+    let two_paths = f.stored_paths(0, 2);
+    let two_part = f.tree.chunk_root_range_proof(0, 2).unwrap();
+    let (two_first, two_last) = f.range_chunks(0, 8);
     assert_ne!(two_first, two_last);
 
-    let from_paths = |count, paths: &[DataPath], first, last| {
-        segment_range_proof_from_chunk_proofs(
-            &geometry,
-            &commitment,
-            data_size,
-            0,
-            count,
-            paths,
-            first,
-            last,
-        )
-    };
+    let from_paths =
+        |count, paths: &[DataPath], first, last| f.range_from_paths(0, count, paths, first, last);
     let from_part = |count, part: &[u8], first, last| {
         segment_range_proof_from_chunk_range_part(
-            &geometry,
-            &commitment,
-            data_size,
+            &f.g,
+            &f.com,
+            f.size(),
             0,
             count,
             part,
@@ -882,68 +315,21 @@ fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
     );
 }
 
-#[test]
-fn chunk_range_part_opens_every_root_without_bytes() {
-    let geometry = Geometry::TESTING;
-    for tree_chunks in 1_u32..=9 {
-        let data_size = u64::from(tree_chunks) * geometry.chunk_size() - 5;
-        let data = super::pattern(usize::try_from(data_size).unwrap());
-        let tree = DataTree::from_bytes(geometry, &data).unwrap();
-        let commitment = tree.data_commitment();
-        for start in 0..tree_chunks {
-            for end in start + 1..=tree_chunks {
-                let count = end - start;
-                let part = tree.chunk_root_range_proof(start, count).unwrap();
-                let from_paths = chunk_root_range_proof(
-                    &geometry,
-                    &commitment,
-                    data_size,
-                    start,
-                    &stored_paths(&tree, start, end),
-                )
-                .unwrap();
-                assert_eq!(from_paths, part, "C={tree_chunks} [{start}, {end})");
-                if count == 1 {
-                    assert_eq!(part, tree.chunk_proof(start).unwrap());
-                }
-                let roots: Vec<NodeHash> = (start..end)
-                    .map(|chunk_index| tree.chunk_root(chunk_index).unwrap())
-                    .collect();
-                assert_eq!(
-                    verify_chunk_root_range(&geometry, &commitment, data_size, start, count, &part),
-                    Ok(roots),
-                    "C={tree_chunks} [{start}, {end})"
-                );
-                // The part does not verify for a moved or resized range.
-                for (other_start, other_count) in [
-                    (start + 1, count),
-                    (start.wrapping_sub(1), count),
-                    (start, count + 1),
-                    (start, count - 1),
-                ] {
-                    assert!(
-                        verify_chunk_root_range(
-                            &geometry,
-                            &commitment,
-                            data_size,
-                            other_start,
-                            other_count,
-                            &part
-                        )
-                        .is_err(),
-                        "C={tree_chunks} [{start}, {end}) as {other_start} + {other_count}"
-                    );
-                }
-            }
-        }
-    }
-}
-
 /// Returns `first` on the first call and `second` on every later call.
 struct AlternatingBytes<'a> {
     first: &'a [u8],
     second: &'a [u8],
-    calls: std::cell::Cell<usize>,
+    calls: Cell<usize>,
+}
+
+impl<'a> AlternatingBytes<'a> {
+    fn new(first: &'a [u8], second: &'a [u8]) -> Self {
+        Self {
+            first,
+            second,
+            calls: Cell::new(0),
+        }
+    }
 }
 
 impl AsRef<[u8]> for AlternatingBytes<'_> {
@@ -954,640 +340,403 @@ impl AsRef<[u8]> for AlternatingBytes<'_> {
     }
 }
 
-#[test]
-fn one_read_of_a_path_fixes_the_chunk_range_part() {
-    let geometry = Geometry::TESTING;
-    let data = super::pattern(64);
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    // The last hash is chunk 1's left sibling. A second `as_ref` flips its last byte.
-    // The check uses the first read only.
-    let honest = tree.chunk_proof(1).unwrap().into_bytes();
-    let mut flipped = honest.clone();
-    *flipped.last_mut().unwrap() ^= 1;
-    let paths = [AlternatingBytes {
-        first: &honest,
-        second: &flipped,
-        calls: std::cell::Cell::new(0),
-    }];
-    chunk_root_range_proof(
-        &geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        1,
-        &paths,
-    )
-    .expect("the first read is the path used for every check");
-    assert_eq!(paths[0].calls.get(), 1);
-}
+proptest! {
+    #![proptest_config(strategies::case_config(RANGE_CASES))]
 
-#[test]
-fn one_read_of_a_path_fixes_the_segment_range() {
-    let geometry = Geometry::TESTING;
-    let data = super::pattern(64);
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let honest = tree.chunk_proof(0).unwrap().into_bytes();
-    let mut flipped = honest.clone();
-    flipped[size_of::<u32>()] ^= 1;
-    let paths = [AlternatingBytes {
-        first: &honest,
-        second: &flipped,
-        calls: std::cell::Cell::new(0),
-    }];
-    let chunk = &data[..usize::try_from(geometry.chunk_size()).unwrap()];
-    segment_range_proof_from_chunk_proofs(
-        &geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        0,
-        u64::from(geometry.segments_per_chunk()),
-        &paths,
-        chunk,
-        chunk,
-    )
-    .expect("the first read is the path used for every check");
-    assert_eq!(paths[0].calls.get(), 1);
-}
+    #[test]
+    fn range_proofs_round_trip_match_individual_proofs_and_cover_prefixes(
+        upload in strategies::honest_upload()
+    ) {
+        let f = Fixture::new(upload.geometry, upload.bytes);
+        let segs = f.seg_count();
+        let first = upload.probe % segs;
+        let count = upload.probe.rotate_left(23) % (segs - first) + 1;
 
-#[test]
-fn three_chunk_slice_reads_each_input_once_and_a_rejection_reads_none() {
-    let geometry = Geometry::TESTING;
-    let data = super::pattern(96);
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let honest: Vec<Vec<u8>> = (0..3)
-        .map(|index| tree.chunk_proof(index).unwrap().into_bytes())
-        .collect();
-    let flipped: Vec<Vec<u8>> = honest
-        .iter()
-        .map(|path| {
-            let mut path = path.clone();
-            *path.last_mut().unwrap() ^= 1;
-            path
-        })
-        .collect();
-    let adapters: Vec<AlternatingBytes<'_>> = honest
-        .iter()
-        .zip(&flipped)
-        .map(|(first, second)| AlternatingBytes {
-            first,
-            second,
-            calls: std::cell::Cell::new(0),
-        })
-        .collect();
-    let reset = |adapters: &[AlternatingBytes<'_>]| {
-        for adapter in adapters {
-            adapter.calls.set(0);
+        // Round-trip & differential against individual segment proofs.
+        let rp = f.range_proof(first, count);
+        f.verify_range(first, f.range_bytes(first, count), &rp).unwrap();
+        for global in first..first + count {
+            let (c, s) = (
+                u32::try_from(global / f.spc()).unwrap(),
+                u32::try_from(global % f.spc()).unwrap(),
+            );
+            let proof = f.tree.segment_proof(c, s, f.chunk(c)).unwrap();
+            verify_segment(&f.g, &f.com, f.size(), c, s, f.segment(global), &proof).unwrap();
         }
-    };
 
-    chunk_root_range_proof(
-        &geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        0,
-        &adapters,
-    )
-    .expect("three honest paths");
-    assert!(
-        adapters.iter().all(|adapter| adapter.calls.get() == 1),
-        "one read of each chunk path"
-    );
-
-    reset(&adapters);
-    let too_wide = [&adapters[0], &adapters[1], &adapters[2], &adapters[0]];
-    assert!(
-        chunk_root_range_proof(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            0,
-            &too_wide,
-        )
-        .is_err(),
-        "four paths pass the end of a three-chunk upload"
-    );
-    assert!(
-        adapters.iter().all(|adapter| adapter.calls.get() == 0),
-        "a range past the upload reads no path"
-    );
-
-    let (first_chunk, last_chunk) = range_chunk_bytes(&geometry, &data, 0, 12);
-    reset(&adapters);
-    segment_range_proof_from_chunk_proofs(
-        &geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        0,
-        12,
-        &adapters,
-        first_chunk,
-        last_chunk,
-    )
-    .expect("a three-chunk segment range");
-    assert!(
-        adapters.iter().all(|adapter| adapter.calls.get() == 1),
-        "one read of each path in the segment range"
-    );
-
-    reset(&adapters);
-    assert!(matches!(
-        segment_range_proof_from_chunk_proofs(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            0,
-            12,
-            &adapters[..2],
-            first_chunk,
-            last_chunk,
-        ),
-        Err(VerifyError::ChunkPathCountMismatch { .. })
-    ));
-    assert!(
-        adapters.iter().all(|adapter| adapter.calls.get() == 0),
-        "a short path list reads no path"
-    );
-
-    reset(&adapters);
-    assert!(matches!(
-        segment_range_proof_from_chunk_proofs(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            0,
-            0,
-            &adapters,
-            first_chunk,
-            last_chunk,
-        ),
-        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }))
-    ));
-    assert!(
-        adapters.iter().all(|adapter| adapter.calls.get() == 0),
-        "an empty segment range reads no path"
-    );
+        // Prefix from segment 0 covers an arbitrary byte prefix.
+        let prefix_size = to_usize(upload.probe % u64::try_from(f.data.len()).unwrap() + 1);
+        let prefix_segs = u64::try_from(prefix_size).unwrap().div_ceil(f.g.segment_size());
+        let prefix_bytes = f.range_bytes(0, prefix_segs);
+        let prefix_proof = f.range_proof(0, prefix_segs);
+        f.verify_range(0, prefix_bytes, &prefix_proof).unwrap();
+        assert!(prefix_bytes.starts_with(&f.data[..prefix_size]));
+    }
 }
 
 #[test]
-fn one_chunk_segment_range_proof_hashes_the_chunk_once() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let first = chunk_bytes(&geometry, &data, 0);
-    let last = chunk_bytes(&geometry, &data, 1);
-    let per_chunk = u64::from(geometry.segments_per_chunk());
-
-    let _ = crate::chunk::take_chunk_root_calls();
-    tree.segment_range_proof(0, per_chunk * 2, first, last)
-        .unwrap();
-    assert_eq!(
-        crate::chunk::take_chunk_root_calls(),
-        2,
-        "each end chunk is hashed"
-    );
-
-    let _ = crate::chunk::take_chunk_root_calls();
-    tree.segment_range_proof(0, 1, first, first).unwrap();
-    assert_eq!(
-        crate::chunk::take_chunk_root_calls(),
-        1,
-        "a one-chunk range hashes that chunk once"
-    );
-}
-
-#[test]
-fn chunk_range_part_rejects_bad_indexes_roots_and_lengths() {
-    let geometry = Geometry::TESTING;
-    let data = super::pattern(6 * 32);
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let commitment = tree.data_commitment();
-    let check =
-        |part: &[u8]| verify_chunk_root_range(&geometry, &commitment, tree.data_size(), 1, 3, part);
-    let part = tree.chunk_root_range_proof(1, 3).unwrap().into_bytes();
-    check(&part).unwrap();
-
-    let mut wrong_middle_index = part.clone();
-    wrong_middle_index[CHUNK_ROOT_ITEM_SIZE + 3] = 9;
-    assert_eq!(
-        check(&wrong_middle_index),
-        Err(VerifyError::ChunkIndexMismatch {
-            expected: 2,
-            actual: 9
-        })
-    );
-    let mut wrong_middle_root = part.clone();
-    wrong_middle_root[CHUNK_ROOT_ITEM_SIZE + size_of::<u32>()] ^= 1;
-    assert_eq!(
-        check(&wrong_middle_root),
-        Err(VerifyError::CommitmentMismatch)
-    );
-    let boundary = 3 * CHUNK_ROOT_ITEM_SIZE;
-    assert_eq!(part.len(), boundary + 2 * HASH_SIZE, "left and right");
-    let mut swapped_boundary = part.clone();
-    swapped_boundary[boundary..].rotate_left(HASH_SIZE);
-    assert_ne!(swapped_boundary, part);
-    assert_eq!(
-        check(&swapped_boundary),
-        Err(VerifyError::CommitmentMismatch)
-    );
-    for length in [
-        0,
-        part.len() - HASH_SIZE,
-        part.len() - 1,
-        part.len() + HASH_SIZE,
-    ] {
-        let mut resized = part.clone();
-        resized.resize(length, 0);
-        assert_eq!(
-            check(&resized),
-            Err(VerifyError::InvalidProofLength {
-                expected: part.len(),
-                actual: length
-            })
+fn one_segment_range_proof_matches_segment_proof_and_verifier_acceptance() {
+    let f = Fixture::seq(117);
+    for global in 0..f.seg_count() {
+        let (c, s) = (
+            u32::try_from(global / f.spc()).unwrap(),
+            u32::try_from(global % f.spc()).unwrap(),
         );
-    }
-}
+        let (chunk, bytes) = (f.chunk(c), f.segment(global));
+        let rp = f.tree.segment_range_proof(global, 1, chunk, chunk).unwrap();
+        let sp = f.tree.segment_proof(c, s, chunk).unwrap();
+        let embedded = u16::try_from(s).unwrap().to_be_bytes();
+        assert_eq!(&sp[..size_of::<u16>()], &embedded, "seg {global}");
+        assert_eq!(&sp[size_of::<u16>()..], rp.as_bytes(), "seg {global}");
 
-#[test]
-fn range_proof_rejects_swapped_boundaries_and_a_wrong_middle_root() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    // Segments 3..=8: the last of chunk 0, all of chunk 1, the first of chunk 2.
-    let (first, count) = (3, 6);
-    let bytes = range_bytes(&geometry, &data, first, count);
-    let (first_chunk, last_chunk) = range_chunk_bytes(&geometry, &data, first, count);
-    let proof = tree
-        .segment_range_proof(first, count, first_chunk, last_chunk)
-        .unwrap()
-        .into_bytes();
-    let check = |bytes: &[u8], proof: &[u8]| {
-        verify_segment_range(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            first,
-            bytes,
-            proof,
-        )
-    };
-    check(bytes, &proof).unwrap();
-
-    // `b(first)` and `b(last)` are two hashes each.
-    let in_chunk = 4 * HASH_SIZE;
-    assert_eq!(
-        proof[in_chunk..in_chunk + size_of::<u32>()],
-        0_u32.to_be_bytes()
-    );
-    let mut swapped = proof.clone();
-    swapped[..in_chunk].rotate_left(2 * HASH_SIZE);
-    assert_ne!(swapped, proof);
-    assert_eq!(check(bytes, &swapped), Err(VerifyError::ChunkRootMismatch));
-
-    let middle_root = in_chunk + CHUNK_ROOT_ITEM_SIZE + size_of::<u32>();
-    let mut wrong_middle = proof.clone();
-    wrong_middle[middle_root] ^= 1;
-    assert_eq!(
-        check(bytes, &wrong_middle),
-        Err(VerifyError::CommitmentMismatch)
-    );
-
-    // Wrong bytes and a wrong part together: the part is checked first.
-    let mut wrong_bytes = bytes.to_vec();
-    wrong_bytes[0] ^= 1;
-    assert_eq!(
-        check(&wrong_bytes, &proof),
-        Err(VerifyError::ChunkRootMismatch)
-    );
-    assert_eq!(
-        check(&wrong_bytes, &wrong_middle),
-        Err(VerifyError::CommitmentMismatch)
-    );
-
-    // The part and the in-chunk hashes in the other order.
-    let mut reordered = proof;
-    reordered.rotate_left(in_chunk);
-    assert!(check(bytes, &reordered).is_err());
-}
-
-#[test]
-fn segments_of_one_chunk_verify_under_one_opened_root() {
-    let geometry = Geometry::TESTING;
-    let data = super::pattern(117);
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    for (chunk, chunk_index) in data.chunks(32).zip(0_u32..) {
-        let path = tree.chunk_proof(chunk_index).unwrap();
-        let root = crate::verify_chunk_root(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            chunk_index,
-            &path,
-        )
-        .unwrap();
-        for segment_index in 0..geometry.segments_per_chunk() {
-            let siblings = crate::segment_in_chunk_siblings(
-                &geometry,
-                tree.data_size(),
-                chunk_index,
-                segment_index,
-                chunk,
-            )
-            .unwrap();
-            let embedded = u16::try_from(segment_index).unwrap().to_be_bytes();
-            let mut segment_proof = embedded.to_vec();
-            segment_proof.extend(siblings.clone().into_bytes());
-            segment_proof.extend_from_slice(&path);
-            assert_eq!(
-                segment_proof,
-                tree.segment_proof(chunk_index, segment_index, chunk)
-                    .unwrap()
-                    .into_bytes()
-            );
-            let start = (usize::try_from(segment_index).unwrap() * 8).min(chunk.len());
-            let segment = &chunk[start..(start + 8).min(chunk.len())];
-            let check = |root: &NodeHash, segment: &[u8], siblings: &[u8]| {
-                crate::verify_segment_in_chunk(
-                    &geometry,
-                    root,
-                    tree.data_size(),
-                    chunk_index,
-                    segment_index,
-                    segment,
-                    siblings,
-                )
-            };
-            check(&root, segment, &siblings).unwrap();
-            assert_eq!(
-                check(&NodeHash::from([7; HASH_SIZE]), segment, &siblings),
-                Err(VerifyError::ChunkRootMismatch)
-            );
-            assert_eq!(
-                check(&root, segment, &siblings[..HASH_SIZE]),
-                Err(VerifyError::InvalidProofLength {
-                    expected: 2 * HASH_SIZE,
-                    actual: HASH_SIZE
-                })
-            );
+        f.assert_same_acceptance(global, c, s, bytes, &rp);
+        let mut flipped_b = bytes.to_vec();
+        flipped_b[0] ^= 1;
+        f.assert_same_acceptance(global, c, s, &flipped_b, &rp);
+        for i in 0..rp.len() {
+            let mut flipped_p = rp.clone().into_bytes();
+            flipped_p[i] ^= 1;
+            f.assert_same_acceptance(global, c, s, bytes, &flipped_p);
         }
     }
 }
 
-/// 20 bytes in testing geometry: one chunk, three data segments, one empty leaf.
-fn partial_last_chunk() -> (Geometry, DataTree, Vec<u8>) {
-    let geometry = Geometry::TESTING;
-    let data = super::pattern(20);
-    let tree = DataTree::from_bytes(geometry, &data).expect("20 bytes build one chunk");
-    assert_eq!(tree.data_size(), 20);
-    assert_eq!(geometry.chunk_count(tree.data_size()).unwrap(), 1);
-    (geometry, tree, data)
-}
-
 #[test]
-fn segment_in_chunk_siblings_rejects_a_chunk_index_past_the_tree() {
-    let (geometry, tree, _) = partial_last_chunk();
-    let full_chunk = vec![0x11; usize::try_from(geometry.chunk_size()).unwrap()];
-    assert_eq!(
-        crate::segment_in_chunk_siblings(&geometry, tree.data_size(), 1, 0, &full_chunk),
-        Err(ProofError::Size(SizeError::ChunkIndexOutOfRange {
-            chunk_index: 1,
-            chunk_count: 1,
-        }))
-    );
-}
+fn ranges_cover_boundaries_prehashed_builder_and_padding_empty_subtree() {
+    let f = Fixture::seq(117);
+    for (first, count) in [
+        (0, 1),  // first segment
+        (2, 2),  // inside one chunk
+        (3, 2),  // across a chunk boundary
+        (4, 4),  // one whole chunk
+        (0, 8),  // whole chunks
+        (14, 1), // partial last segment
+        (0, 15), // whole data
+    ] {
+        f.verify_range(
+            first,
+            f.range_bytes(first, count),
+            &f.range_proof(first, count),
+        )
+        .unwrap();
+    }
 
-#[test]
-fn segment_in_chunk_siblings_rejects_a_segment_index_past_the_chunk() {
-    let (geometry, tree, data) = partial_last_chunk();
-    let segment_index = geometry.segments_per_chunk();
-    assert_eq!(
-        crate::segment_in_chunk_siblings(&geometry, tree.data_size(), 0, segment_index, &data),
-        Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
-            segment_index,
-            segments_per_chunk: geometry.segments_per_chunk(),
-        }))
-    );
-}
-
-#[test]
-fn segment_in_chunk_siblings_rejects_short_and_long_chunk_bytes() {
-    let (geometry, tree, data) = partial_last_chunk();
-    let short = &data[..data.len() - 1];
-    let mut long = data.clone();
-    long.push(0);
-    assert_eq!(
-        crate::segment_in_chunk_siblings(&geometry, tree.data_size(), 0, 0, short),
-        Err(ProofError::InvalidChunkLength {
-            expected: 20,
-            actual: 19,
-        })
-    );
-    assert_eq!(
-        crate::segment_in_chunk_siblings(&geometry, tree.data_size(), 0, 0, &long),
-        Err(ProofError::InvalidChunkLength {
-            expected: 20,
-            actual: 21,
-        })
-    );
-}
-
-#[test]
-fn verify_segment_in_chunk_rejects_a_chunk_index_past_the_tree() {
-    let (geometry, tree, _) = partial_last_chunk();
-    let root = NodeHash::from([0x5a; HASH_SIZE]);
-    assert_eq!(
-        crate::verify_segment_in_chunk(
-            &geometry,
-            &root,
-            tree.data_size(),
-            1,
-            0,
-            &[1, 2, 3, 4],
-            &[],
-        ),
-        Err(VerifyError::Size(SizeError::ChunkIndexOutOfRange {
-            chunk_index: 1,
-            chunk_count: 1,
-        }))
-    );
-}
-
-#[test]
-fn verify_segment_in_chunk_rejects_a_segment_index_past_the_chunk() {
-    let (geometry, tree, _) = partial_last_chunk();
-    let root = NodeHash::from([0x5a; HASH_SIZE]);
-    let segment_index = geometry.segments_per_chunk();
-    assert_eq!(
-        crate::verify_segment_in_chunk(
-            &geometry,
-            &root,
-            tree.data_size(),
-            0,
-            segment_index,
-            &[1, 2, 3, 4],
-            &[],
-        ),
-        Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
-            segment_index,
-            segments_per_chunk: geometry.segments_per_chunk(),
-        }))
-    );
-}
-
-#[test]
-fn verify_segment_in_chunk_rejects_short_and_long_segment_bytes() {
-    let (geometry, tree, data) = partial_last_chunk();
-    let root = NodeHash::from([0x5a; HASH_SIZE]);
-    let short = &data[..7];
-    let long = &data[..9];
-    assert_eq!(
-        crate::verify_segment_in_chunk(&geometry, &root, tree.data_size(), 0, 0, short, &[]),
-        Err(VerifyError::InvalidSegmentLength {
-            expected: 8,
-            actual: 7,
-        })
-    );
-    assert_eq!(
-        crate::verify_segment_in_chunk(&geometry, &root, tree.data_size(), 0, 0, long, &[]),
-        Err(VerifyError::InvalidSegmentLength {
-            expected: 8,
-            actual: 9,
-        })
-    );
-}
-
-#[test]
-fn verify_segment_in_chunk_rejects_a_filled_sibling_where_empty_is_required() {
-    let (geometry, tree, data) = partial_last_chunk();
-    let path = tree.chunk_proof(0).unwrap();
-    let root = crate::verify_chunk_root(
-        &geometry,
-        &tree.data_commitment(),
-        tree.data_size(),
-        0,
-        &path,
-    )
-    .unwrap();
-    // Segment 2 is the last data segment. Its level-0 sibling is leaf 3, past the data.
-    let segment_index = 2;
-    let level = 0_u32;
-    let data_segments = 3_u32;
-    let sibling_start = (segment_index ^ 1) << level;
-    assert!(
-        sibling_start >= data_segments,
-        "the level-0 sibling must be empty(0)"
-    );
-    let siblings =
-        crate::segment_in_chunk_siblings(&geometry, tree.data_size(), 0, segment_index, &data)
+    // A prehashed builder produces the same range proof.
+    let mut builder = crate::DataTreeBuilder::new(f.g);
+    for c in 0..f.tree.chunk_count() {
+        let chunk = f.chunk(c);
+        let root = crate::chunk_root(&f.g, chunk).unwrap();
+        builder
+            .push_chunk_root(root, u64::try_from(chunk.len()).unwrap())
             .unwrap();
-    let segment = &data[16..20];
-    crate::verify_segment_in_chunk(
-        &geometry,
-        &root,
-        tree.data_size(),
-        0,
-        segment_index,
-        segment,
-        &siblings,
-    )
-    .unwrap();
-    let mut filled = siblings.into_bytes();
-    let offset = usize::try_from(level).unwrap() * HASH_SIZE;
-    filled[offset] ^= 0xff;
+    }
+    let (a, b) = f.range_chunks(3, 7);
     assert_eq!(
-        crate::verify_segment_in_chunk(
-            &geometry,
-            &root,
-            tree.data_size(),
-            0,
-            segment_index,
-            segment,
-            &filled,
-        ),
-        Err(VerifyError::CommitmentMismatch)
+        builder
+            .finish()
+            .unwrap()
+            .segment_range_proof(3, 7, a, b)
+            .unwrap(),
+        f.range_proof(3, 7)
     );
+
+    // Chunk count 5 (141 bytes). The range crosses from chunk 3 into the two data
+    // segments of the short last chunk. Its last segment has five bytes, and the
+    // other half of the chunk is the required empty(1) boundary subtree.
+    let pad = Fixture::seq(141);
+    let (bytes, proof) = (pad.range_bytes(15, 3), pad.range_proof(15, 3));
+    assert_eq!(bytes.len(), 2 * to_usize(pad.g.segment_size()) + 5);
+    assert_eq!(
+        &proof[2 * HASH_SIZE..3 * HASH_SIZE],
+        empty(SubtreeHeight::new(1).unwrap()).as_bytes()
+    );
+    pad.verify_range(15, bytes, &proof).unwrap();
 }
 
 #[test]
-fn boundary_chunk_bytes_are_checked_before_proof_generation() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let first = 3;
-    let count = 7;
-    let first_chunk = chunk_bytes(&geometry, &data, 0);
-    let another_full_chunk = chunk_bytes(&geometry, &data, 1);
-    let last_chunk = chunk_bytes(&geometry, &data, 2);
+fn mainnet_max_tail_ranges_overflow_guards_and_endpoint_boundary_counts() {
+    let g = Geometry::MAINNET;
+    let max_n = g.max_data_size();
+    assert_eq!(max_n, u64::from(MAX_CHUNK_COUNT) * g.chunk_size());
 
-    for (wrong_first, wrong_last) in [
-        (&first_chunk[..first_chunk.len() - 1], last_chunk),
-        (first_chunk, &last_chunk[..last_chunk.len() - 1]),
+    // Maximum upload tail ranges verify without large allocations.
+    for n in [max_n - 1, max_n] {
+        for count in [1_u32, 2] {
+            let (first, bytes, proof, com) = synthetic_tail_range(&g, n, count);
+            verify_segment_range(&g, &com, n, first, &bytes, &proof)
+                .unwrap_or_else(|e| panic!("max tail n={n} first={first} count={count}: {e}"));
+        }
+    }
+
+    // Overflowing segment end inputs are rejected before multiplication.
+    let com = data_commitment(
+        &g,
+        &DataRoot::from_hash(NodeHash::from([0_u8; HASH_SIZE])),
+        max_n,
+    );
+    let seg_len = to_usize(g.segment_size());
+    let bytes = vec![0_u8; 2 * seg_len];
+    let overflow_first = u64::MAX / g.segment_size();
+    assert!((overflow_first + 2).checked_mul(g.segment_size()).is_none());
+    for (first, slice, expected_count) in [
+        (overflow_first, bytes.as_slice(), 2_u64),
+        (u64::MAX, &bytes[..seg_len], 1_u64),
     ] {
         assert!(matches!(
-            tree.segment_range_proof(first, count, wrong_first, wrong_last),
-            Err(ProofError::InvalidChunkLength { .. })
+            verify_segment_range(&g, &com, max_n, first, slice, &[]),
+            Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange {
+                first_segment, segment_count, ..
+            })) if first_segment == first && segment_count == expected_count
         ));
     }
 
-    let mut changed_first = first_chunk.to_vec();
-    changed_first[0] ^= 1;
-    let mut changed_last = last_chunk.to_vec();
-    changed_last[0] ^= 1;
-    for (wrong_first, wrong_last) in [
-        (changed_first.as_slice(), last_chunk),
-        (first_chunk, changed_last.as_slice()),
-        (another_full_chunk, last_chunk),
-        (first_chunk, another_full_chunk),
-    ] {
-        assert_eq!(
-            tree.segment_range_proof(first, count, wrong_first, wrong_last),
-            Err(ProofError::ChunkRootMismatch)
-        );
+    // Full interior chunks add no boundary sibling; 5 TiB walks endpoints only.
+    assert_eq!(boundary_hash_count(0, 64, 64), 0);
+    assert_eq!(boundary_hash_count(0, 4, 4), 0);
+    // 5 TiB at mainnet chunk size: walking 20,971,520 interiors would add nothing.
+    // The v2 part lists one chunk-root item per chunk, while boundary hashing stays at the ends.
+    let cc: u32 = 20_971_520;
+    let n = u64::from(cc) * g.chunk_size();
+    let range = validate_segment_range(&g, n, 1, n / g.segment_size() - 2).unwrap();
+    let w = g.segments_per_chunk();
+    let (c0, c1) = (range.first_chunk(&g), range.last_chunk(&g));
+    let ((s0, e0), (s1, e1)) = (range.in_chunk(&g, c0), range.in_chunk(&g, c1));
+    let in_chunk = boundary_hash_count(s0, e0, w) + boundary_hash_count(s1, e1, w);
+    assert_eq!(in_chunk_boundary_len(&g, range), in_chunk * HASH_SIZE);
+    let chunk_b = boundary_hash_count(c0, c1 + 1, cc);
+    let chunks = range.chunks(&g);
+    let items = usize::try_from(chunks.end - chunks.start).unwrap() * CHUNK_ROOT_ITEM_SIZE;
+    assert_eq!(
+        chunk_range_part_len(cc, chunks).unwrap(),
+        items + chunk_b * HASH_SIZE
+    );
+    assert!(c1 - c0 > 1_000_000 && in_chunk + chunk_b < 128);
+}
+
+#[test]
+fn invalid_ranges_mutations_swapped_boundaries_and_fake_empty_are_rejected() {
+    let f = Fixture::seq(117);
+    let (first, count) = (3_u64, 7_u64);
+    let (bytes, proof) = (f.range_bytes(first, count), f.range_proof(first, count));
+    let (a, b) = f.range_chunks(first, count);
+
+    for (s, c, ca, cb) in [(0, 0, a, a), (14, 2, b, b)] {
+        assert!(matches!(
+            f.tree.segment_range_proof(s, c, ca, cb),
+            Err(ProofError::Size(SizeError::SegmentRangeOutOfRange { .. }))
+        ));
+    }
+    assert!(matches!(
+        f.verify_range(0, &[], &proof),
+        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }))
+    ));
+    for shifted in [first + 1, first + f.spc()] {
+        assert!(f.verify_range(shifted, bytes, &proof).is_err());
+    }
+
+    let mut flipped_b = bytes.to_vec();
+    flipped_b[0] ^= 1;
+    assert_eq!(
+        f.verify_range(first, &flipped_b, &proof),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+    for i in 0..proof.len() {
+        let mut flipped = proof.clone().into_bytes();
+        flipped[i] ^= 1;
+        assert!(f.verify_range(first, bytes, &flipped).is_err());
+    }
+    let mut long_p = proof.clone().into_bytes();
+    long_p.extend([0; HASH_SIZE]);
+    for bad in [&proof[..proof.len() - HASH_SIZE], long_p.as_slice()] {
+        assert!(matches!(
+            f.verify_range(first, bytes, bad),
+            Err(VerifyError::InvalidProofLength { .. })
+        ));
+    }
+    assert!(matches!(
+        f.verify_range(first, &bytes[..bytes.len() - 1], &proof),
+        Err(VerifyError::InvalidSegmentRangeLength { .. })
+    ));
+    let mut long_b = bytes.to_vec();
+    long_b.push(0);
+    assert!(f.verify_range(first, &long_b, &proof).is_err());
+    assert!(verify_segment_range(&f.g, &f.com, f.size() - 1, first, bytes, &proof).is_err());
+    let wrong_g = Geometry::new(32, 2).unwrap();
+    assert!(verify_segment_range(&wrong_g, &f.com, f.size(), first, bytes, &proof).is_err());
+
+    // Segments 3..=8: last of chunk 0, all of chunk 1, first of chunk 2.
+    let (b6, p6) = (f.range_bytes(3, 6), f.range_proof(3, 6).into_bytes());
+    f.verify_range(3, b6, &p6).unwrap();
+    // `b(first)` and `b(last)` are two hashes each.
+    let in_chunk = 4 * HASH_SIZE;
+    assert_eq!(
+        p6[in_chunk..in_chunk + size_of::<u32>()],
+        0_u32.to_be_bytes()
+    );
+    let mut swapped = p6.clone();
+    swapped[..in_chunk].rotate_left(2 * HASH_SIZE);
+    assert_ne!(swapped, p6);
+    assert_eq!(
+        f.verify_range(3, b6, &swapped),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+    let mut wrong_mid = p6.clone();
+    wrong_mid[in_chunk + CHUNK_ROOT_ITEM_SIZE + size_of::<u32>()] ^= 1;
+    assert_eq!(
+        f.verify_range(3, b6, &wrong_mid),
+        Err(VerifyError::CommitmentMismatch)
+    );
+    // Wrong bytes and a wrong part together: the part is checked first.
+    let mut wrong_b = b6.to_vec();
+    wrong_b[0] ^= 1;
+    assert_eq!(
+        f.verify_range(3, &wrong_b, &p6),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+    assert_eq!(
+        f.verify_range(3, &wrong_b, &wrong_mid),
+        Err(VerifyError::CommitmentMismatch)
+    );
+    let mut reordered = p6;
+    reordered.rotate_left(in_chunk);
+    assert!(f.verify_range(3, b6, &reordered).is_err());
+
+    // A non-empty hash cannot replace a required empty(0) boundary even under a
+    // forged commitment rebuilt from that stand-in hash.
+    let seg14 = f.range_bytes(14, 1);
+    let mut forged = f.range_proof(14, 1).into_bytes();
+    let stand_in = NodeHash::from([0xAB; HASH_SIZE]);
+    forged[..HASH_SIZE].copy_from_slice(stand_in.as_bytes());
+    let lvl1 =
+        NodeHash::from(<[u8; HASH_SIZE]>::try_from(&forged[HASH_SIZE..2 * HASH_SIZE]).unwrap());
+    let root = node(&lvl1, &node(&leaf(seg14), &stand_in));
+    let (ps, ss) = (2 * HASH_SIZE, 2 * HASH_SIZE + CHUNK_ROOT_ITEM_SIZE);
+    forged[ps..ss].copy_from_slice(&chunk_root_item(3, &root));
+    let climbed = climb(chunk_leaf(3, &root), 3, f.tree.chunk_count(), &forged[ss..]).unwrap();
+    let mal_com = data_commitment(&f.g, &DataRoot::from_hash(climbed), f.size());
+    assert_eq!(
+        verify_segment_range(&f.g, &mal_com, f.size(), 14, seg14, &forged),
+        Err(VerifyError::CommitmentMismatch)
+    );
+}
+
+#[test]
+fn stored_chunk_paths_make_the_full_tree_proof_for_every_range() {
+    // Sizes cover partial/complete last chunks in 1..=5 chunk trees (odd widths hit pair-and-carry).
+    for n in [1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 117, 129] {
+        let f = Fixture::seq(n);
+        let segs = f.seg_count();
+        for first in 0..segs {
+            for count in 1..=segs - first {
+                let c0 = u32::try_from(first / f.spc()).unwrap();
+                let c1 = u32::try_from((first + count - 1) / f.spc()).unwrap();
+                let (a, b) = f.range_chunks(first, count);
+                let paths = f.stored_paths(c0, c1 + 1);
+                let from_paths = f.range_from_paths(first, count, &paths, a, b).unwrap();
+                assert_eq!(
+                    from_paths,
+                    f.range_proof(first, count),
+                    "n={n} {first}+{count}"
+                );
+            }
+        }
     }
 }
 
-/// A one-chunk range takes that chunk's bytes twice across all three builders.
-/// Equal length is not enough, and unequal slices fail before reading a truncated path.
 #[test]
-fn one_chunk_range_builders_reject_unequal_end_slices() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let commitment = tree.data_commitment();
-    let data_size = tree.data_size();
-    let chunk = chunk_bytes(&geometry, &data, 0);
-    let mut different = chunk.to_vec();
-    different[0] ^= 1;
-    assert_eq!(different.len(), chunk.len());
+fn chunk_path_builder_and_boundary_chunk_inputs_reject_tampering() {
+    let f = Fixture::seq(117);
+    let (first, count) = (3, 7);
+    let (a, b) = f.range_chunks(first, count);
+    let other = f.chunk(1);
+    let paths = f.stored_paths(0, 3);
+    let build = |p: &[DataPath], fa: &[u8], fb: &[u8]| f.range_from_paths(first, count, p, fa, fb);
+    build(&paths, a, b).unwrap();
 
-    assert_eq!(
-        tree.segment_range_proof(1, 2, chunk, &different),
-        Err(ProofError::ChunkRootMismatch)
-    );
-
-    let path = tree.chunk_proof(0).unwrap();
-    let mut truncated = path.clone().into_bytes();
-    truncated.pop();
-    for paths in [vec![path], vec![DataPath::from_untrusted_bytes(truncated)]] {
+    // Boundary chunk lengths and contents are checked before proof generation.
+    for (fa, fb) in [(&a[..a.len() - 1], b), (a, &b[..b.len() - 1])] {
+        assert!(matches!(
+            f.tree.segment_range_proof(first, count, fa, fb),
+            Err(ProofError::InvalidChunkLength { .. })
+        ));
+    }
+    let (mut bad_a, mut bad_b) = (a.to_vec(), b.to_vec());
+    bad_a[0] ^= 1;
+    bad_b[0] ^= 1;
+    for (fa, fb) in [(bad_a.as_slice(), b), (a, bad_b.as_slice())] {
+        assert_eq!(build(&paths, fa, fb), Err(VerifyError::ChunkRootMismatch));
+    }
+    for (fa, fb) in [
+        (bad_a.as_slice(), b),
+        (a, bad_b.as_slice()),
+        (other, b),
+        (a, other),
+    ] {
         assert_eq!(
-            segment_range_proof_from_chunk_proofs(
-                &geometry,
-                &commitment,
-                data_size,
-                1,
-                2,
-                &paths,
-                chunk,
-                &different,
-            ),
-            Err(VerifyError::ChunkRootMismatch)
+            f.tree.segment_range_proof(first, count, fa, fb),
+            Err(ProofError::ChunkRootMismatch)
         );
     }
 
-    let part = tree.chunk_root_range_proof(0, 1).unwrap();
+    // The index and root of every path reach the result.
+    for pi in 0..paths.len() {
+        for bi in [0, size_of::<u32>()] {
+            let mut changed = paths.clone();
+            let mut raw = changed[pi].clone().into_bytes();
+            raw[bi] ^= 1;
+            changed[pi] = DataPath::from_untrusted_bytes(raw);
+            assert!(build(&changed, a, b).is_err(), "path {pi} byte {bi}");
+        }
+    }
+    let mut short = paths.clone();
+    short[1] = DataPath::from_untrusted_bytes(paths[1][..CHUNK_ROOT_ITEM_SIZE].to_vec());
+    assert!(matches!(
+        build(&short, a, b),
+        Err(VerifyError::InvalidProofLength { .. })
+    ));
+
+    // Exactly one path per covered chunk, in order.
+    for wrong in [&paths[..2], &f.stored_paths(0, 4)] {
+        assert_eq!(
+            build(wrong, a, b),
+            Err(VerifyError::ChunkPathCountMismatch {
+                expected: 3,
+                actual: wrong.len()
+            })
+        );
+    }
+    assert!(
+        build(
+            &[paths[1].clone(), paths[0].clone(), paths[2].clone()],
+            a,
+            b
+        )
+        .is_err()
+    );
+
+    // One-chunk range: unequal endpoint slices fail on all three builders, before a truncated path.
+    let f64 = Fixture::seq(64);
+    let chunk = f64.chunk(0);
+    let mut diff = chunk.to_vec();
+    diff[0] ^= 1;
+    assert_eq!(
+        f64.tree.segment_range_proof(1, 2, chunk, &diff),
+        Err(ProofError::ChunkRootMismatch)
+    );
+    let path = f64.tree.chunk_proof(0).unwrap();
+    let mut trunc = path.clone().into_bytes();
+    trunc.pop();
+    for p in [path, DataPath::from_untrusted_bytes(trunc)] {
+        assert_eq!(
+            f64.range_from_paths(1, 2, &[p], chunk, &diff),
+            Err(VerifyError::ChunkRootMismatch)
+        );
+    }
+    let part = f64.tree.chunk_root_range_proof(0, 1).unwrap();
     segment_range_proof_from_chunk_range_part(
-        &geometry,
-        &commitment,
-        data_size,
+        &f64.g,
+        &f64.com,
+        f64.size(),
         1,
         2,
         &part,
@@ -1597,107 +746,322 @@ fn one_chunk_range_builders_reject_unequal_end_slices() {
     .expect("equal end slices");
     assert_eq!(
         segment_range_proof_from_chunk_range_part(
-            &geometry,
-            &commitment,
-            data_size,
+            &f64.g,
+            &f64.com,
+            f64.size(),
             1,
             2,
             &part,
             chunk,
-            &different,
+            &diff,
         ),
         Err(VerifyError::ChunkRootMismatch)
     );
 }
 
 #[test]
-fn a_non_empty_hash_cannot_replace_a_required_empty_boundary() {
-    let geometry = Geometry::TESTING;
-    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
-    let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let first = 14_u64;
-    let bytes = range_bytes(&geometry, &data, first, 1);
-    let chunk = chunk_bytes(&geometry, &data, 3);
-    let mut proof = tree
-        .segment_range_proof(first, 1, chunk, chunk)
-        .unwrap()
-        .into_bytes();
-    let stand_in = NodeHash::from([0xAB; HASH_SIZE]);
-    proof[..HASH_SIZE].copy_from_slice(stand_in.as_bytes());
+fn chunk_range_part_opens_every_root_and_rejects_bad_indexes_roots_and_lengths() {
+    for cc in 1_u32..=9 {
+        let f = Fixture::pattern(to_usize(u64::from(cc) * Geometry::TESTING.chunk_size() - 5));
+        for start in 0..cc {
+            for end in start + 1..=cc {
+                let count = end - start;
+                let part = f.tree.chunk_root_range_proof(start, count).unwrap();
+                assert_eq!(
+                    f.chunk_range_from_paths(start, &f.stored_paths(start, end))
+                        .unwrap(),
+                    part
+                );
+                if count == 1 {
+                    assert_eq!(part, f.tree.chunk_proof(start).unwrap());
+                }
+                let roots: Vec<NodeHash> = (start..end)
+                    .map(|c| f.tree.chunk_root(c).unwrap())
+                    .collect();
+                assert_eq!(f.verify_chunk_range(start, count, &part), Ok(roots));
+                // The part does not verify for a moved or resized range.
+                for (os, oc) in [
+                    (start + 1, count),
+                    (start.wrapping_sub(1), count),
+                    (start, count + 1),
+                    (start, count - 1),
+                ] {
+                    assert!(f.verify_chunk_range(os, oc, &part).is_err());
+                }
+            }
+        }
+    }
 
-    // Rebuild the commitment that the changed boundary would open if the
-    // verifier did not pin the subtree to empty(0).
-    let mut root = node(&leaf(bytes), &stand_in);
-    let level_one =
-        NodeHash::from(<[u8; HASH_SIZE]>::try_from(&proof[HASH_SIZE..2 * HASH_SIZE]).unwrap());
-    root = node(&level_one, &root);
-    let path_start = 2 * HASH_SIZE;
-    let siblings_start = path_start + CHUNK_ROOT_ITEM_SIZE;
-    proof[path_start..siblings_start].copy_from_slice(&chunk_root_item(3, &root));
-    let climbed = climb(
-        chunk_leaf(3, &root),
-        3,
-        tree.chunk_count(),
-        &proof[siblings_start..],
-    )
-    .unwrap();
-    let malicious_root = DataRoot::from_hash(climbed);
-    let malicious_commitment = data_commitment(&geometry, &malicious_root, tree.data_size());
+    // Negative checks on a 6-chunk tree, range [1, 4).
+    let f = Fixture::pattern(6 * 32);
+    let part = f.tree.chunk_root_range_proof(1, 3).unwrap().into_bytes();
+    f.verify_chunk_range(1, 3, &part).unwrap();
+
+    let mut wrong_idx = part.clone();
+    wrong_idx[CHUNK_ROOT_ITEM_SIZE + 3] = 9;
     assert_eq!(
-        verify_segment_range(
-            &geometry,
-            &malicious_commitment,
-            tree.data_size(),
-            first,
-            bytes,
-            &proof,
-        ),
+        f.verify_chunk_range(1, 3, &wrong_idx),
+        Err(VerifyError::ChunkIndexMismatch {
+            expected: 2,
+            actual: 9
+        })
+    );
+    let mut wrong_root = part.clone();
+    wrong_root[CHUNK_ROOT_ITEM_SIZE + size_of::<u32>()] ^= 1;
+    assert_eq!(
+        f.verify_chunk_range(1, 3, &wrong_root),
+        Err(VerifyError::CommitmentMismatch)
+    );
+    let boundary = 3 * CHUNK_ROOT_ITEM_SIZE;
+    assert_eq!(part.len(), boundary + 2 * HASH_SIZE, "left and right");
+    let mut swapped = part.clone();
+    swapped[boundary..].rotate_left(HASH_SIZE);
+    assert_ne!(swapped, part);
+    assert_eq!(
+        f.verify_chunk_range(1, 3, &swapped),
+        Err(VerifyError::CommitmentMismatch)
+    );
+    for len in [
+        0,
+        part.len() - HASH_SIZE,
+        part.len() - 1,
+        part.len() + HASH_SIZE,
+    ] {
+        let mut resized = part.clone();
+        resized.resize(len, 0);
+        assert_eq!(
+            f.verify_chunk_range(1, 3, &resized),
+            Err(VerifyError::InvalidProofLength {
+                expected: part.len(),
+                actual: len
+            })
+        );
+    }
+}
+
+#[test]
+fn path_inputs_are_read_once_and_one_chunk_range_hashes_chunk_once() {
+    let flip = |mut v: Vec<u8>, idx: usize| {
+        v[idx] ^= 1;
+        v
+    };
+    let f64 = Fixture::pattern(64);
+    let h1 = f64.tree.chunk_proof(1).unwrap().into_bytes();
+    let f1 = flip(h1.clone(), h1.len() - 1);
+    let p1 = [AlternatingBytes::new(&h1, &f1)];
+    f64.chunk_range_from_paths(1, &p1).expect("first read only");
+    assert_eq!(p1[0].calls.get(), 1);
+
+    let h0 = f64.tree.chunk_proof(0).unwrap().into_bytes();
+    let f0 = flip(h0.clone(), size_of::<u32>());
+    let p0 = [AlternatingBytes::new(&h0, &f0)];
+    let c0 = f64.chunk(0);
+    f64.range_from_paths(0, f64.spc(), &p0, c0, c0)
+        .expect("first read only");
+    assert_eq!(p0[0].calls.get(), 1);
+
+    // Three-chunk slice reads each input once; pre-validation rejections read none.
+    let f96 = Fixture::pattern(96);
+    let honest: Vec<Vec<u8>> = (0..3)
+        .map(|i| f96.tree.chunk_proof(i).unwrap().into_bytes())
+        .collect();
+    let flipped: Vec<Vec<u8>> = honest
+        .iter()
+        .map(|p| flip(p.clone(), p.len() - 1))
+        .collect();
+    let adapters: Vec<_> = honest
+        .iter()
+        .zip(&flipped)
+        .map(|(a, b)| AlternatingBytes::new(a, b))
+        .collect();
+    let reset = || adapters.iter().for_each(|a| a.calls.set(0));
+    let expect_calls = |n: usize| assert!(adapters.iter().all(|a| a.calls.get() == n));
+
+    f96.chunk_range_from_paths(0, &adapters).unwrap();
+    expect_calls(1);
+    reset();
+    assert!(
+        f96.chunk_range_from_paths(0, &[&adapters[0], &adapters[1], &adapters[2], &adapters[0]])
+            .is_err()
+    );
+    expect_calls(0);
+
+    let (a, b) = f96.range_chunks(0, 12);
+    reset();
+    f96.range_from_paths(0, 12, &adapters, a, b).unwrap();
+    expect_calls(1);
+    reset();
+    assert!(matches!(
+        f96.range_from_paths(0, 12, &adapters[..2], a, b),
+        Err(VerifyError::ChunkPathCountMismatch { .. })
+    ));
+    expect_calls(0);
+    reset();
+    assert!(matches!(
+        f96.range_from_paths(0, 0, &adapters, a, b),
+        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }))
+    ));
+    expect_calls(0);
+
+    // One-chunk segment range proof hashes the chunk once; two-chunk hashes both ends.
+    let fseq = Fixture::seq(64);
+    let (ch0, ch1) = (fseq.chunk(0), fseq.chunk(1));
+    let _ = crate::chunk::take_chunk_root_calls();
+    fseq.tree
+        .segment_range_proof(0, fseq.spc() * 2, ch0, ch1)
+        .unwrap();
+    assert_eq!(crate::chunk::take_chunk_root_calls(), 2);
+    let _ = crate::chunk::take_chunk_root_calls();
+    fseq.tree.segment_range_proof(0, 1, ch0, ch0).unwrap();
+    assert_eq!(crate::chunk::take_chunk_root_calls(), 1);
+}
+
+#[test]
+fn segment_in_chunk_openings_and_rejections() {
+    let f = Fixture::pattern(117);
+    for (chunk, c) in f.data.chunks(32).zip(0_u32..) {
+        let path = f.tree.chunk_proof(c).unwrap();
+        let root = crate::verify_chunk_root(&f.g, &f.com, f.size(), c, &path).unwrap();
+        for s in 0..f.g.segments_per_chunk() {
+            let sibs = crate::segment_in_chunk_siblings(&f.g, f.size(), c, s, chunk).unwrap();
+            let mut sp = u16::try_from(s).unwrap().to_be_bytes().to_vec();
+            sp.extend(sibs.clone().into_bytes());
+            sp.extend_from_slice(&path);
+            assert_eq!(sp, f.tree.segment_proof(c, s, chunk).unwrap().into_bytes());
+            let start = (usize::try_from(s).unwrap() * 8).min(chunk.len());
+            let seg = &chunk[start..(start + 8).min(chunk.len())];
+            let check = |r: &NodeHash, sb: &[u8]| {
+                crate::verify_segment_in_chunk(&f.g, r, f.size(), c, s, seg, sb)
+            };
+            check(&root, &sibs).unwrap();
+            assert_eq!(
+                check(&NodeHash::from([7; HASH_SIZE]), &sibs),
+                Err(VerifyError::ChunkRootMismatch)
+            );
+            assert_eq!(
+                check(&root, &sibs[..HASH_SIZE]),
+                Err(VerifyError::InvalidProofLength {
+                    expected: 2 * HASH_SIZE,
+                    actual: HASH_SIZE
+                })
+            );
+        }
+    }
+
+    // 20 bytes in testing geometry: one chunk, three data segments, one empty leaf.
+    let p = Fixture::pattern(20);
+    assert_eq!((p.size(), p.g.chunk_count(p.size()).unwrap()), (20, 1));
+    let spc = p.g.segments_per_chunk();
+    let sibs = |c, s, bytes: &[u8]| crate::segment_in_chunk_siblings(&p.g, 20, c, s, bytes);
+    let vseg = |r: &NodeHash, c, s, bytes: &[u8], sb: &[u8]| {
+        crate::verify_segment_in_chunk(&p.g, r, 20, c, s, bytes, sb)
+    };
+    let full_chunk = vec![0x11; to_usize(p.g.chunk_size())];
+    let mut long_chunk = p.data.clone();
+    long_chunk.push(0);
+
+    assert_eq!(
+        sibs(1, 0, &full_chunk),
+        Err(ProofError::Size(SizeError::ChunkIndexOutOfRange {
+            chunk_index: 1,
+            chunk_count: 1
+        }))
+    );
+    assert_eq!(
+        sibs(0, spc, &p.data),
+        Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index: spc,
+            segments_per_chunk: spc
+        }))
+    );
+    for (bytes, actual) in [(&p.data[..19], 19_u64), (long_chunk.as_slice(), 21_u64)] {
+        assert_eq!(
+            sibs(0, 0, bytes),
+            Err(ProofError::InvalidChunkLength {
+                expected: 20,
+                actual
+            })
+        );
+    }
+
+    let dummy = NodeHash::from([0x5a; HASH_SIZE]);
+    assert_eq!(
+        vseg(&dummy, 1, 0, &[1, 2, 3, 4], &[]),
+        Err(VerifyError::Size(SizeError::ChunkIndexOutOfRange {
+            chunk_index: 1,
+            chunk_count: 1
+        }))
+    );
+    assert_eq!(
+        vseg(&dummy, 0, spc, &[1, 2, 3, 4], &[]),
+        Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index: spc,
+            segments_per_chunk: spc
+        }))
+    );
+    for (bytes, actual) in [(&p.data[..7], 7_u64), (&p.data[..9], 9_u64)] {
+        assert_eq!(
+            vseg(&dummy, 0, 0, bytes, &[]),
+            Err(VerifyError::InvalidSegmentLength {
+                expected: 8,
+                actual
+            })
+        );
+    }
+
+    // Segment 2 is the last data segment. Its level-0 sibling is leaf 3, past the
+    // data, so replacing the required empty(0) with a non-empty hash must fail.
+    let root =
+        crate::verify_chunk_root(&p.g, &p.com, 20, 0, &p.tree.chunk_proof(0).unwrap()).unwrap();
+    let (s, level, data_segs) = (2_u32, 0_u32, 3_u32);
+    assert!(((s ^ 1) << level) >= data_segs);
+    let honest = sibs(0, s, &p.data).unwrap();
+    vseg(&root, 0, s, &p.data[16..20], &honest).unwrap();
+    let mut filled = honest.into_bytes();
+    filled[usize::try_from(level).unwrap() * HASH_SIZE] ^= 0xff;
+    assert_eq!(
+        vseg(&root, 0, s, &p.data[16..20], &filled),
         Err(VerifyError::CommitmentMismatch)
     );
 }
 
 fn synthetic_tail_range(
-    geometry: &Geometry,
+    g: &Geometry,
     data_size: u64,
-    segment_count: u32,
+    seg_count: u32,
 ) -> (u64, Vec<u8>, Vec<u8>, DataCommitment) {
-    assert!((1..=2).contains(&segment_count));
-    let chunk_count = geometry.chunk_count(data_size).unwrap();
-    let chunk_index = chunk_count - 1;
-    let local_start = geometry.segments_per_chunk() - segment_count;
-    let first_segment =
-        u64::from(chunk_index) * u64::from(geometry.segments_per_chunk()) + u64::from(local_start);
+    assert!((1..=2).contains(&seg_count));
+    let cc = g.chunk_count(data_size).unwrap();
+    let c = cc - 1;
+    let local_start = g.segments_per_chunk() - seg_count;
+    let first = u64::from(c) * u64::from(g.segments_per_chunk()) + u64::from(local_start);
 
-    let mut bytes = Vec::new();
-    let mut nodes = Vec::new();
-    for segment_index in local_start..geometry.segments_per_chunk() {
-        let length = usize::try_from(
-            geometry
-                .segment_len(data_size, chunk_index, segment_index)
-                .unwrap(),
-        )
-        .unwrap();
-        let segment = vec![u8::try_from(segment_index).unwrap(); length];
-        nodes.push(leaf(&segment));
-        bytes.extend_from_slice(&segment);
+    let (mut bytes, mut nodes) = (Vec::new(), Vec::new());
+    for s in local_start..g.segments_per_chunk() {
+        let len = to_usize(g.segment_len(data_size, c, s).unwrap());
+        let seg = vec![u8::try_from(s).unwrap(); len];
+        nodes.push(leaf(&seg));
+        bytes.extend_from_slice(&seg);
     }
 
     let mut proof = Vec::new();
-    let mut start = local_start;
-    let mut end = geometry.segments_per_chunk();
-    let mut width = geometry.segments_per_chunk();
-    let mut level = 0_u32;
+    let (mut start, mut end, mut width, mut level) = (
+        local_start,
+        g.segments_per_chunk(),
+        g.segments_per_chunk(),
+        0_u32,
+    );
     while width > 1 {
         if start & 1 == 1 {
-            let sibling = NodeHash::from([u8::try_from(level + 1).unwrap(); HASH_SIZE]);
-            proof.extend_from_slice(sibling.as_bytes());
-            nodes.insert(0, sibling);
+            let sib = NodeHash::from([u8::try_from(level + 1).unwrap(); HASH_SIZE]);
+            proof.extend_from_slice(sib.as_bytes());
+            nodes.insert(0, sib);
             start -= 1;
         }
         if end & 1 == 1 && end < width {
-            let sibling = NodeHash::from([u8::try_from(level + 65).unwrap(); HASH_SIZE]);
-            proof.extend_from_slice(sibling.as_bytes());
-            nodes.push(sibling);
+            let sib = NodeHash::from([u8::try_from(level + 65).unwrap(); HASH_SIZE]);
+            proof.extend_from_slice(sib.as_bytes());
+            nodes.push(sib);
             end += 1;
         }
         let mut parents = Vec::with_capacity(nodes.len().div_ceil(2));
@@ -1716,102 +1080,13 @@ fn synthetic_tail_range(
     }
     assert_eq!(nodes.len(), 1);
 
-    proof.extend(chunk_root_item(chunk_index, &nodes[0]));
-    let chunk_leaf = chunk_leaf(chunk_index, &nodes[0]);
-    let chunk_sibling_count = depth(chunk_index, chunk_count).unwrap();
-    let mut chunk_siblings = Vec::new();
-    for sibling_index in 0..chunk_sibling_count {
-        let sibling = NodeHash::from([u8::try_from(sibling_index + 97).unwrap(); HASH_SIZE]);
-        proof.extend_from_slice(sibling.as_bytes());
-        chunk_siblings.extend_from_slice(sibling.as_bytes());
+    proof.extend(chunk_root_item(c, &nodes[0]));
+    let mut chunk_sibs = Vec::new();
+    for i in 0..depth(c, cc).unwrap() {
+        let sib = NodeHash::from([u8::try_from(i + 97).unwrap(); HASH_SIZE]);
+        proof.extend_from_slice(sib.as_bytes());
+        chunk_sibs.extend_from_slice(sib.as_bytes());
     }
-    let root = climb(chunk_leaf, chunk_index, chunk_count, &chunk_siblings).unwrap();
-    let root = DataRoot::from_hash(root);
-    let commitment = data_commitment(geometry, &root, data_size);
-    (first_segment, bytes, proof, commitment)
-}
-
-/// Stored paths of chunks `[start, end)`.
-fn stored_paths(tree: &DataTree, start: u32, end: u32) -> Vec<DataPath> {
-    (start..end)
-        .map(|chunk_index| tree.chunk_proof(chunk_index).unwrap())
-        .collect()
-}
-
-fn range_bytes<'a>(geometry: &Geometry, data: &'a [u8], first: u64, count: u64) -> &'a [u8] {
-    let start = usize::try_from(first * geometry.segment_size()).unwrap();
-    let end = usize::try_from((first + count) * geometry.segment_size())
-        .unwrap_or(usize::MAX)
-        .min(data.len());
-    &data[start..end]
-}
-
-fn segment_bytes<'a>(geometry: &Geometry, data_size: u64, global: u64, data: &'a [u8]) -> &'a [u8] {
-    let per_chunk = u64::from(geometry.segments_per_chunk());
-    let chunk_index = u32::try_from(global / per_chunk).unwrap();
-    let segment_index = u32::try_from(global % per_chunk).unwrap();
-    let start = usize::try_from(global * geometry.segment_size()).unwrap();
-    let length = usize::try_from(
-        geometry
-            .segment_len(data_size, chunk_index, segment_index)
-            .unwrap(),
-    )
-    .unwrap();
-    &data[start..start + length]
-}
-
-fn chunk_bytes<'a>(geometry: &Geometry, data: &'a [u8], chunk_index: u32) -> &'a [u8] {
-    let chunk_size = usize::try_from(geometry.chunk_size()).unwrap();
-    let start = usize::try_from(chunk_index).unwrap() * chunk_size;
-    let end = start.saturating_add(chunk_size).min(data.len());
-    &data[start..end]
-}
-
-fn range_chunk_bytes<'a>(
-    geometry: &Geometry,
-    data: &'a [u8],
-    first: u64,
-    count: u64,
-) -> (&'a [u8], &'a [u8]) {
-    let per_chunk = u64::from(geometry.segments_per_chunk());
-    let first_chunk = u32::try_from(first / per_chunk).unwrap();
-    let last_chunk = u32::try_from((first + count - 1) / per_chunk).unwrap();
-    (
-        chunk_bytes(geometry, data, first_chunk),
-        chunk_bytes(geometry, data, last_chunk),
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the helper mirrors both verifier signatures"
-)]
-fn assert_same_acceptance(
-    geometry: &Geometry,
-    commitment: &crate::DataCommitment,
-    data_size: u64,
-    global: u64,
-    chunk_index: u32,
-    segment_index: u32,
-    bytes: &[u8],
-    proof: &[u8],
-) {
-    let range = verify_segment_range(geometry, commitment, data_size, global, bytes, proof);
-    // A one-segment range proof is the single-segment proof without `be16(s)`.
-    let mut segment_proof = u16::try_from(segment_index).unwrap().to_be_bytes().to_vec();
-    segment_proof.extend_from_slice(proof);
-    let segment = verify_segment(
-        geometry,
-        commitment,
-        data_size,
-        chunk_index,
-        segment_index,
-        bytes,
-        &segment_proof,
-    );
-    assert_eq!(
-        range.is_ok(),
-        segment.is_ok(),
-        "global segment {global}: range={range:?}, segment={segment:?}"
-    );
+    let root = DataRoot::from_hash(climb(chunk_leaf(c, &nodes[0]), c, cc, &chunk_sibs).unwrap());
+    (first, bytes, proof, data_commitment(g, &root, data_size))
 }

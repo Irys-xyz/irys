@@ -1021,32 +1021,37 @@ mod tests {
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
 
-    #[test]
-    fn skips_tx_that_cannot_be_covered_and_keeps_the_other() {
-        let candidates = vec![candidate_for_tx(2, 1, 0, 10, 1)];
-        let txs = vec![
+    /// One candidate covers only tx 2. Tx 1 fails `required_count`, or it fails
+    /// the assignee set. Either way the selection is tx 2.
+    #[rstest]
+    #[case::required_count(
+        vec![candidate_for_tx(2, 1, 0, 10, 1)],
+        vec![
             coverage_tx(1, 0, 2, vec![0], vec![BTreeSet::new()]),
             coverage_tx(2, 0, 1, vec![0], vec![BTreeSet::new()]),
-        ];
-
+        ],
+        None
+    )]
+    #[case::assignee_rule(
+        vec![candidate_for_tx(2, 3, 0, 10, 1)],
+        vec![
+            coverage_tx(1, 25, 1, vec![1, 1], vec![assignees(&[2]), assignees(&[3])]),
+            coverage_tx(2, 30, 1, vec![1], vec![assignees(&[3])]),
+        ],
+        Some(vec![proof_for_tx(2, 0, 10, 1)])
+    )]
+    fn skips_the_uncovered_tx_and_keeps_the_other(
+        #[case] candidates: Vec<(IngressProof, IrysAddress)>,
+        #[case] txs: Vec<CoverageTx>,
+        #[case] expected_proofs: Option<Vec<IngressProof>>,
+    ) {
         let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
 
         assert_eq!(tx_indices, vec![1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
-    }
-
-    #[test]
-    fn drops_tx_failing_the_assignee_rule_and_keeps_the_other() {
-        let candidates = vec![candidate_for_tx(2, 3, 0, 10, 1)];
-        let txs = vec![
-            coverage_tx(1, 25, 1, vec![1, 1], vec![assignees(&[2]), assignees(&[3])]),
-            coverage_tx(2, 30, 1, vec![1], vec![assignees(&[3])]),
-        ];
-
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
-
-        assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 1)]);
-        assert_eq!(tx_indices, vec![1]);
+        if let Some(expected_proofs) = expected_proofs {
+            assert_eq!(selected, expected_proofs);
+        }
     }
 
     /// A 10-chunk tx crosses two Submit slots.
@@ -1088,23 +1093,34 @@ mod tests {
         assert!(select_coverage(&candidates[..1], std::slice::from_ref(&tx), 80, 8).is_none());
     }
 
-    #[test]
-    fn group_is_not_split_across_the_publish_limit() {
+    /// Same two txs. The cap and the tx count decide which whole groups stay.
+    #[rstest]
+    #[case::wide_cap_keeps_both(80, 2, vec![0, 1])]
+    #[case::one_tx_is_not_split(80, 1, vec![0])]
+    #[case::both_fit_the_group_cap(2, 2, vec![0, 1])]
+    #[case::second_tx_exceeds_the_group_cap(1, 2, vec![0])]
+    fn publish_group_cap_keeps_whole_groups(
+        #[case] max_proofs: usize,
+        #[case] tx_count: usize,
+        #[case] expected_tx_indices: Vec<usize>,
+    ) {
         let candidates = vec![candidate(1, 0, 10, 1), candidate_for_tx(2, 2, 0, 10, 2)];
         let txs = vec![
             coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]),
             coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
         ];
 
-        let (all_proofs, all_tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
-        assert_eq!(all_tx_indices, vec![0, 1]);
-        assert_eq!(all_proofs.len(), 2);
+        let (selected, tx_indices) =
+            select_coverage(&candidates, &txs[..tx_count], max_proofs, 8).unwrap();
 
-        let (limited_proofs, limited_tx_indices) =
-            select_coverage(&candidates, &txs[..1], 80, 8).unwrap();
-        assert_eq!(limited_tx_indices, vec![0]);
-        assert_eq!(limited_proofs, vec![proof(0, 10, 1)]);
-        assert_valid_selection(&limited_proofs, &limited_tx_indices, &candidates, &txs);
+        let expected_proofs = if expected_tx_indices.len() == 2 {
+            vec![proof(0, 10, 1), proof_for_tx(2, 0, 10, 2)]
+        } else {
+            vec![proof(0, 10, 1)]
+        };
+        assert_eq!(selected, expected_proofs);
+        assert_eq!(tx_indices, expected_tx_indices);
+        assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
 
     #[test]
@@ -1124,36 +1140,6 @@ mod tests {
 
         assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 4)]);
         assert_eq!(tx_indices, vec![1]);
-        assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
-    }
-
-    #[test]
-    fn keeps_the_existing_result_when_all_txs_fit_the_group_cap() {
-        let candidates = vec![candidate(1, 0, 10, 1), candidate_for_tx(2, 2, 0, 10, 2)];
-        let txs = vec![
-            coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]),
-            coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
-        ];
-
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, 2, 8).unwrap();
-
-        assert_eq!(selected, vec![proof(0, 10, 1), proof_for_tx(2, 0, 10, 2)]);
-        assert_eq!(tx_indices, vec![0, 1]);
-        assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
-    }
-
-    #[test]
-    fn keeps_the_first_tx_when_the_next_tx_exceeds_the_group_cap() {
-        let candidates = vec![candidate(1, 0, 10, 1), candidate_for_tx(2, 2, 0, 10, 2)];
-        let txs = vec![
-            coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]),
-            coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
-        ];
-
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, 1, 8).unwrap();
-
-        assert_eq!(selected, vec![proof(0, 10, 1)]);
-        assert_eq!(tx_indices, vec![0]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
 

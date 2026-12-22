@@ -107,7 +107,7 @@ pub(super) async fn post_push(
     let body = crate::wire_types::GossipRequestV2 {
         peer_id: from.peer_id,
         miner_address: from.mining_address,
-        data: crate::wire_types::UnpackedChunk::from(chunk),
+        data: chunk,
     };
     reqwest::Client::new()
         .post(format!("http://{to}/gossip/v2/chunk"))

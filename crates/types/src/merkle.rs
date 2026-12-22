@@ -282,62 +282,6 @@ pub fn validate_path(
     })
 }
 
-/// Utility method for logging a proof out to the terminal.
-pub fn print_debug(
-    proof: &[u8],
-    target_byte_position: u128,
-) -> Result<([u8; 32], u128, u128), Error> {
-    // Split proof into branches and leaf. Leaf is at the end and branches are
-    // ordered from root to leaf.
-    let branches_len = ensure_proof_layout(proof)?;
-    let (branches, leaf) = proof.split_at(branches_len);
-
-    // Deserialize proof.
-    let branch_proofs: Vec<BranchProof> = branches
-        .chunks(BRANCH_PROOF_LEN)
-        .map(BranchProof::try_from_proof_slice)
-        .collect::<Result<Vec<_>, _>>()?;
-    let leaf_proof = LeafProof::try_from_proof_slice(leaf)?;
-
-    let mut min_byte_range: u128 = 0;
-
-    // Validate branches.
-    for branch_proof in branch_proofs.iter() {
-        // Calculate the id from the proof.
-        let path_hash = hash_all_sha256(vec![
-            &branch_proof.left_id,
-            &branch_proof.right_id,
-            &branch_proof.offset().to_note_vec(),
-        ]);
-
-        let pivot = branch_proof.offset() as u128;
-        let is_right_of_pivot = target_byte_position >= pivot;
-
-        // Keep track of byte ranges as we traverse down the proof
-        if is_right_of_pivot {
-            min_byte_range = pivot;
-        }
-
-        debug!(
-            "BranchProof: left: {}{}, right: {}{},pivot: {} => path_hash: {}",
-            if is_right_of_pivot { "" } else { "✅" },
-            base64_url::encode(&branch_proof.left_id),
-            if is_right_of_pivot { "✅" } else { "" },
-            base64_url::encode(&branch_proof.right_id),
-            branch_proof.offset(),
-            base64_url::encode(&path_hash)
-        );
-    }
-    debug!(
-        "  LeafProof: data_hash: {:?}, max_byte_range: {}",
-        base64_url::encode(&leaf_proof.data_hash),
-        usize::from_be_bytes(leaf_proof.offset)
-    );
-
-    let max_byte_range = leaf_proof.offset() as u128;
-    Ok((leaf_proof.data_hash, min_byte_range, max_byte_range))
-}
-
 #[cfg(test)]
 struct LegacyIngressLeaf {
     data_root: H256,

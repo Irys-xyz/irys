@@ -1,11 +1,9 @@
 //! Opt-in group commit for one submodule index.
 //!
 //! The group stays off until a caller enables it. A registration is visible
-//! when its write returns. MDBX syncs every `txs_per_sync` registrations, on
-//! a later durable write, on an explicit sync, or 50 ms after the first
-//! unsynced write. RocksDB ignores that count. The next synced write on that
-//! database, the configured backstop, or clean shutdown makes the WAL
-//! durable. The clock is [`Instant`]: this bound is in-process only.
+//! when its write returns. The next synced write on that database, the
+//! configured backstop, or clean shutdown makes the WAL durable. The clock is
+//! [`Instant`]: this bound is in-process only.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,9 +12,7 @@ use std::time::{Duration, Instant};
 
 use eyre::WrapErr as _;
 
-/// How long a quiet MDBX index may leave a registration unsynced.
-///
-/// Also the pause after a failed sync, so a zero Rocks backstop cannot spin.
+/// Pause after a failed sync, so a zero Rocks backstop cannot spin.
 const DELAY: Duration = Duration::from_millis(50);
 
 /// How long [`GroupCommit::wait_until_synced`] waits after the group stops.
@@ -68,8 +64,8 @@ struct State {
     /// First unsynced registration in the open group. The delay bound starts
     /// here and does not move forward when more writes arrive.
     dirty_since: Option<Instant>,
-    /// How long a quiet group waits. MDBX stays at [`DELAY`]. RocksDB sets
-    /// this from `index_wal_backstop_ms` before the delay thread starts.
+    /// How long a quiet group waits. Set from `index_wal_backstop_ms` before
+    /// the delay thread starts.
     delay: Duration,
     /// [`GroupCommit::set_delay`] has run. Rocks enable uses its default
     /// only when this is false, so a caller-supplied bound is kept.
@@ -220,22 +216,16 @@ impl GroupCommit {
         self.enabled.store(true, Ordering::Release);
     }
 
-    /// Record one visible registration. `true` when the group is full.
-    ///
-    /// MDBX syncs when this returns `true`. RocksDB ignores the bool: the
-    /// next synced write or the backstop covers the record.
-    // MDBX-SUBMODULE-INDEX: the true result is the MDBX sync trigger in MdbxSubmoduleStore::update_registration. RocksDB ignores the bool. Delete that caller with the MDBX store.
-    pub(super) fn note_visible(&self) -> bool {
+    /// Record one visible registration. The next synced write or the backstop
+    /// covers the record.
+    pub(super) fn note_visible(&self) {
         let mut state = self.lock();
         state.generation = state.generation.wrapping_add(1);
         if state.dirty_since.is_none() {
             state.dirty_since = Some(Instant::now());
         }
-        let outstanding = state.generation.wrapping_sub(state.synced_generation);
-        let due = outstanding >= u64::from(state.txs_per_sync);
         drop(state);
         self.wake.notify_all();
-        due
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -316,9 +306,8 @@ impl GroupCommit {
 
     /// The caller just did its own synced write, which also covers the open group.
     ///
-    /// Rocks only. A synced `WriteBatch` already flushed the WAL, so this does
-    /// not sync again and does not count a backstop sync. MDBX commits are
-    /// not synced that way.
+    /// A synced `WriteBatch` already flushed the WAL, so this does not sync
+    /// again and does not count a backstop sync.
     pub(super) fn cover_durable(&self) {
         if !self.is_enabled() {
             return;

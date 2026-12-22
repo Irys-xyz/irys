@@ -9,6 +9,7 @@ use irys_types::{BlockHash, ChunkKey, GossipCacheKey, H256, IrysPeerId, IrysTran
 use moka::sync::Cache;
 use reth::revm::primitives::B256;
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::sync::{Arc, RwLock};
 
 /// TTL duration for cache entries
@@ -24,15 +25,33 @@ const GOSSIP_CACHE_MAX_PAYLOADS: u64 = 1_000;
 // Twice 110 publish txs times 10 proofs per tx over 25 blocks, rounded up.
 const GOSSIP_CACHE_MAX_INGRESS_PROOFS: u64 = 64_000;
 
-/// Tracks which peers have seen what data to avoid sending duplicates
+type SeenPeers = Arc<RwLock<HashSet<IrysPeerId>>>;
+type PeerCache<K> = Cache<K, SeenPeers>;
+
+fn peer_cache<K: Hash + Eq + Send + Sync + 'static>(capacity: u64) -> PeerCache<K> {
+    Cache::builder()
+        .time_to_live(GOSSIP_CACHE_TTL)
+        .max_capacity(capacity)
+        .build()
+}
+
+fn peers_for<K: Hash + Eq + Send + Sync + 'static>(cache: &PeerCache<K>, key: K) -> SeenPeers {
+    cache.get(&key).unwrap_or_else(|| {
+        let peers = SeenPeers::default();
+        cache.insert(key, Arc::clone(&peers));
+        peers
+    })
+}
+
+/// Tracks which peers have seen what data to avoid sending duplicates.
+/// Each kind has an independent eviction budget.
 #[derive(Debug)]
 pub struct GossipCache {
-    /// Maps data identifiers to a set of peer IDs that have seen the data
-    chunks: Cache<ChunkKey, Arc<RwLock<HashSet<IrysPeerId>>>>,
-    transactions: Cache<IrysTransactionId, Arc<RwLock<HashSet<IrysPeerId>>>>,
-    blocks: Cache<BlockHash, Arc<RwLock<HashSet<IrysPeerId>>>>,
-    payloads: Cache<B256, Arc<RwLock<HashSet<IrysPeerId>>>>,
-    ingress_proofs: Cache<H256, Arc<RwLock<HashSet<IrysPeerId>>>>,
+    chunks: PeerCache<ChunkKey>,
+    transactions: PeerCache<IrysTransactionId>,
+    blocks: PeerCache<BlockHash>,
+    payloads: PeerCache<B256>,
+    ingress_proofs: PeerCache<H256>,
 }
 
 impl Default for GossipCache {
@@ -45,26 +64,11 @@ impl GossipCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            chunks: Cache::builder()
-                .time_to_live(GOSSIP_CACHE_TTL)
-                .max_capacity(GOSSIP_CACHE_MAX_CHUNKS)
-                .build(),
-            transactions: Cache::builder()
-                .time_to_live(GOSSIP_CACHE_TTL)
-                .max_capacity(GOSSIP_CACHE_MAX_TRANSACTIONS)
-                .build(),
-            blocks: Cache::builder()
-                .time_to_live(GOSSIP_CACHE_TTL)
-                .max_capacity(GOSSIP_CACHE_MAX_BLOCKS)
-                .build(),
-            payloads: Cache::builder()
-                .time_to_live(GOSSIP_CACHE_TTL)
-                .max_capacity(GOSSIP_CACHE_MAX_PAYLOADS)
-                .build(),
-            ingress_proofs: Cache::builder()
-                .time_to_live(GOSSIP_CACHE_TTL)
-                .max_capacity(GOSSIP_CACHE_MAX_INGRESS_PROOFS)
-                .build(),
+            chunks: peer_cache(GOSSIP_CACHE_MAX_CHUNKS),
+            transactions: peer_cache(GOSSIP_CACHE_MAX_TRANSACTIONS),
+            blocks: peer_cache(GOSSIP_CACHE_MAX_BLOCKS),
+            payloads: peer_cache(GOSSIP_CACHE_MAX_PAYLOADS),
+            ingress_proofs: peer_cache(GOSSIP_CACHE_MAX_INGRESS_PROOFS),
         }
     }
 
@@ -93,94 +97,33 @@ impl GossipCache {
         Ok(self.ingress_proofs.contains_key(ingress_proof_id))
     }
 
-    /// Record that a peer has seen some data
-    ///
-    /// # Errors
-    ///
-    /// This function will return an error if the cache cannot be accessed.
+    /// Record that a peer has seen some data.
     pub(crate) fn record_seen(&self, peer_id: IrysPeerId, key: GossipCacheKey) -> GossipResult<()> {
-        match key {
-            GossipCacheKey::Chunk(chunk_key) => {
-                let peer_set = self.chunks.get(&chunk_key).unwrap_or_else(|| {
-                    let new_set = Arc::new(RwLock::new(HashSet::new()));
-                    self.chunks.insert(chunk_key, new_set.clone());
-                    new_set
-                });
-                peer_set.write().unwrap().insert(peer_id);
-            }
-            GossipCacheKey::Transaction(irys_transaction_hash) => {
-                let peer_set = self
-                    .transactions
-                    .get(&irys_transaction_hash)
-                    .unwrap_or_else(|| {
-                        let new_set = Arc::new(RwLock::new(HashSet::new()));
-                        self.transactions
-                            .insert(irys_transaction_hash, new_set.clone());
-                        new_set
-                    });
-                peer_set.write().unwrap().insert(peer_id);
-            }
-            GossipCacheKey::Block(irys_block_hash) => {
-                let peer_set = self.blocks.get(&irys_block_hash).unwrap_or_else(|| {
-                    let new_set = Arc::new(RwLock::new(HashSet::new()));
-                    self.blocks.insert(irys_block_hash, new_set.clone());
-                    new_set
-                });
-                peer_set.write().unwrap().insert(peer_id);
-            }
-            GossipCacheKey::ExecutionPayload(payload_block_hash) => {
-                let peer_set = self.payloads.get(&payload_block_hash).unwrap_or_else(|| {
-                    let new_set = Arc::new(RwLock::new(HashSet::new()));
-                    self.payloads.insert(payload_block_hash, new_set.clone());
-                    new_set
-                });
-                peer_set.write().unwrap().insert(peer_id);
-            }
-            GossipCacheKey::IngressProof(proof_hash) => {
-                let peer_set = self.ingress_proofs.get(&proof_hash).unwrap_or_else(|| {
-                    let new_set = Arc::new(RwLock::new(HashSet::new()));
-                    self.ingress_proofs.insert(proof_hash, new_set.clone());
-                    new_set
-                });
-                peer_set.write().unwrap().insert(peer_id);
-            }
-        }
+        let peers = match key {
+            GossipCacheKey::Chunk(key) => peers_for(&self.chunks, key),
+            GossipCacheKey::Transaction(key) => peers_for(&self.transactions, key),
+            GossipCacheKey::Block(key) => peers_for(&self.blocks, key),
+            GossipCacheKey::ExecutionPayload(key) => peers_for(&self.payloads, key),
+            GossipCacheKey::IngressProof(key) => peers_for(&self.ingress_proofs, key),
+        };
+        peers.write().unwrap().insert(peer_id);
         Ok(())
     }
 
     pub(crate) fn peers_that_have_seen(
         &self,
-        cache_key: &GossipCacheKey,
+        key: &GossipCacheKey,
     ) -> GossipResult<HashSet<IrysPeerId>> {
-        let result = match cache_key {
-            GossipCacheKey::Chunk(chunk_key) => self
-                .chunks
-                .get(chunk_key)
-                .map(|arc| arc.read().unwrap().clone())
-                .unwrap_or_default(),
-            GossipCacheKey::Transaction(transaction_id) => self
-                .transactions
-                .get(transaction_id)
-                .map(|arc| arc.read().unwrap().clone())
-                .unwrap_or_default(),
-            GossipCacheKey::Block(block_hash) => self
-                .blocks
-                .get(block_hash)
-                .map(|arc| arc.read().unwrap().clone())
-                .unwrap_or_default(),
-            GossipCacheKey::ExecutionPayload(evm_block_hash) => self
-                .payloads
-                .get(evm_block_hash)
-                .map(|arc| arc.read().unwrap().clone())
-                .unwrap_or_default(),
-            GossipCacheKey::IngressProof(proof_hash) => self
-                .ingress_proofs
-                .get(proof_hash)
-                .map(|arc| arc.read().unwrap().clone())
-                .unwrap_or_default(),
+        let peers = match key {
+            GossipCacheKey::Chunk(key) => self.chunks.get(key),
+            GossipCacheKey::Transaction(key) => self.transactions.get(key),
+            GossipCacheKey::Block(key) => self.blocks.get(key),
+            GossipCacheKey::ExecutionPayload(key) => self.payloads.get(key),
+            GossipCacheKey::IngressProof(key) => self.ingress_proofs.get(key),
         };
-
-        Ok(result)
+        Ok(peers
+            .map(|set| set.read().unwrap().clone())
+            .unwrap_or_default())
     }
 }
 
@@ -266,6 +209,46 @@ mod tests {
                 .seen_ingress_proof_from_any_peer(&reanchored.id(&geometry))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn each_kind_has_its_own_capacity_and_five_minute_ttl() {
+        let cache = GossipCache::new();
+        for (policy, capacity) in [
+            (cache.chunks.policy(), 50_000),
+            (cache.transactions.policy(), 20_000),
+            (cache.blocks.policy(), 1_000),
+            (cache.payloads.policy(), 1_000),
+            (cache.ingress_proofs.policy(), 64_000),
+        ] {
+            assert_eq!(policy.max_capacity(), Some(capacity));
+            assert_eq!(policy.time_to_live(), Some(Duration::from_secs(300)));
+            assert_eq!(policy.time_to_idle(), None);
+        }
+    }
+
+    #[test]
+    fn seen_peers_are_independent_per_kind() {
+        let cache = GossipCache::new();
+        let hash = H256::zero();
+        let keys = [
+            GossipCacheKey::Chunk(ChunkKey(hash)),
+            GossipCacheKey::Transaction(hash),
+            GossipCacheKey::Block(hash),
+            GossipCacheKey::ExecutionPayload(B256::ZERO),
+            GossipCacheKey::IngressProof(hash),
+        ];
+        let mut expected = Vec::new();
+        for (key, byte) in keys.into_iter().zip(1_u8..) {
+            let peer = IrysPeerId::from([byte; 20]);
+            cache.record_seen(peer, key).unwrap();
+            cache.record_seen(peer, key).unwrap();
+            cache.record_seen(IrysPeerId::ZERO, key).unwrap();
+            expected.push(HashSet::from([peer, IrysPeerId::ZERO]));
+        }
+        for (key, peers) in keys.iter().zip(expected) {
+            assert_eq!(cache.peers_that_have_seen(key).unwrap(), peers);
+        }
     }
 
     #[test]

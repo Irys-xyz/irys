@@ -13,7 +13,6 @@ telemetry = ["irys-utils/telemetry", "irys-testing-utils/telemetry"]
 [dev-dependencies]
 workspace-hack.workspace = true
 irys-vdf = { workspace = true, features = ["test-utils"] }
-irys-storage = { workspace = true, features = ["test-utils"] }
 irys-domain = { workspace = true, features = ["bench", "test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }
 irys-api-client = { workspace = true, features = ["test-utils"] }
@@ -28,7 +27,6 @@ futures.workspace = true
 irys-actors = { workspace = true, features = ["test-utils"] }
 irys-api-server.workspace = true
 irys-chain.workspace = true
-irys-config.workspace = true
 irys-data-tree.workspace = true
 irys-macros-diag-slow.workspace = true
 irys-p2p.workspace = true

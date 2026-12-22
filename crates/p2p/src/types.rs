@@ -16,8 +16,6 @@ pub enum GossipError {
     CircuitBreakerOpen(irys_types::IrysPeerId),
     #[error("Invalid peer: {0}")]
     InvalidPeer(String),
-    #[error("Cache error: {0}")]
-    Cache(String),
     #[error("Internal error: {0}")]
     Internal(InternalGossipError),
     #[error("Invalid data: {0}")]
@@ -99,9 +97,9 @@ impl From<ChunkIngressError> for GossipError {
             ChunkIngressError::Advisory(err) => match err {
                 // Retryable local conditions map to `RateLimited`. Otherwise
                 // gossip reports invalid data and can blame the sender.
-                AdvisoryChunkIngressError::Overloaded | AdvisoryChunkIngressError::PartialWrite => {
-                    Self::RateLimited
-                }
+                AdvisoryChunkIngressError::Overloaded
+                | AdvisoryChunkIngressError::PartialWrite
+                | AdvisoryChunkIngressError::NoLocalPlacement => Self::RateLimited,
                 other @ (AdvisoryChunkIngressError::PreHeaderOversizedBytes
                 | AdvisoryChunkIngressError::PreHeaderOversizedDataPath
                 | AdvisoryChunkIngressError::PreHeaderMalformedDataPath
@@ -251,8 +249,6 @@ pub enum InvalidDataError {
     InvalidBlock(String),
     #[error("Invalid block signature")]
     InvalidBlockSignature,
-    #[error("Execution payload hash mismatch")]
-    ExecutionPayloadHashMismatch,
     #[error("Invalid execution payload structure")]
     ExecutionPayloadInvalidStructure,
     #[error("Execution payload body does not match its header: {0}")]
@@ -261,8 +257,6 @@ pub enum InvalidDataError {
     IngressProofSignature,
     #[error("Invalid ingress proof anchor: {0}")]
     IngressProofAnchor(irys_types::BlockHash),
-    #[error("Block body transactions do not match the header")]
-    BlockBodyTransactionsMismatch,
     #[error("Invalid transaction version {version}, minimum required is {minimum}")]
     TransactionInvalidVersion { version: u8, minimum: u8 },
     #[error("Commitment type not allowed before hardfork activation")]
@@ -281,18 +275,8 @@ pub enum InternalGossipError {
     FundMisalignment(String),
     #[error("Service uninitialized")]
     ServiceUninitialized,
-    #[error("Cache cleanup error")]
-    CacheCleanup(String),
-    #[error("Server already running")]
-    ServerAlreadyRunning,
     #[error("Broadcast receiver has been already shutdown")]
     BroadcastReceiverShutdown,
-    #[error("Trying to shutdown a server that is already shutdown: {0}")]
-    AlreadyShutdown(String),
-    #[error("Failed to perform repair task for reth payloads: {0}")]
-    PayloadRepair(BlockPoolError),
-    #[error("Failed to ingress a chunk: {0:?}")]
-    ChunkIngress(ChunkIngressError),
 }
 
 #[derive(Debug, Error, Clone)]
@@ -510,46 +494,12 @@ impl<'de> Deserialize<'de> for RejectionReason {
                         let n: u32 = map.next_value()?;
                         RejectionReason::UnsupportedProtocolVersion(n)
                     }
-                    // Older peers may have serialized these as objects when
-                    // they were derived; tolerate that on input even though
-                    // we never emit it.
-                    "GossipDisabled" => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        RejectionReason::GossipDisabled
-                    }
-                    "InvalidData" => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        RejectionReason::InvalidData
-                    }
-                    "RateLimited" => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        RejectionReason::RateLimited
-                    }
-                    "UnableToVerifyOrigin" => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        RejectionReason::UnableToVerifyOrigin
-                    }
-                    "InvalidCredentials" => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        RejectionReason::InvalidCredentials
-                    }
-                    "ProtocolMismatch" => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        RejectionReason::ProtocolMismatch
-                    }
-                    "UnsupportedFeature" => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        RejectionReason::UnsupportedFeature
-                    }
-                    "ChainIdMismatch" => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        RejectionReason::ChainIdMismatch
-                    }
+                    // Older peers may have serialized unit variants as objects when
+                    // they were derived; tolerate that on input even though we never emit it.
                     other => {
-                        return Err(serde::de::Error::unknown_variant(
-                            other,
-                            REJECTION_REASON_VARIANTS,
-                        ));
+                        let parsed = self.visit_str(other)?;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        parsed
                     }
                 };
                 if map.next_key::<String>()?.is_some() {
@@ -584,7 +534,6 @@ pub enum GossipRoutes {
     Info,
     PeerList,
     BlockIndex,
-    Version,
     ProtocolVersion,
 }
 
@@ -608,7 +557,6 @@ impl GossipRoutes {
             Self::Info => "/info",
             Self::PeerList => "/peer-list",
             Self::BlockIndex => "/block-index",
-            Self::Version => "/version",
             Self::ProtocolVersion => "/protocol_version",
         }
     }
@@ -644,7 +592,6 @@ mod tests {
     #[case(GossipRoutes::Info, "/info")]
     #[case(GossipRoutes::PeerList, "/peer-list")]
     #[case(GossipRoutes::BlockIndex, "/block-index")]
-    #[case(GossipRoutes::Version, "/version")]
     #[case(GossipRoutes::ProtocolVersion, "/protocol_version")]
     fn route_as_str_and_display(#[case] route: GossipRoutes, #[case] expected: &str) {
         assert_eq!(route.as_str(), expected);

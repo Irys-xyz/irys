@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use irys_chain::IrysNodeCtx;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::{ChunkType, PACKING_PARAMS_FILE_NAME, PACKING_PARAMS_VERSION, PackingParams};
 use irys_types::storage::Interval;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{DataLedger, H256, LedgerChunkOffset, NodeConfig, PartitionChunkOffset};
 
 use crate::utils::IrysNodeTest;

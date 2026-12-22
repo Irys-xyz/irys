@@ -26,20 +26,17 @@ impl BoundedFee {
     }
 
     #[inline]
-    pub const fn is_zero(&self) -> bool {
-        self.0.is_zero()
-    }
-
-    #[inline]
     pub const fn get(&self) -> U256 {
         self.0
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     #[inline]
     pub const fn from_u64(amount: u64) -> Self {
         Self(U256([amount, 0, 0, 0]))
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     #[inline]
     pub const fn max_value() -> Self {
         Self(U256::MAX)

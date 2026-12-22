@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use irys_types::{DataCommitment, DataRoot, H256, RelativeChunkOffset};
+use irys_types::{DataCommitment, H256, PartitionChunkOffset};
 
-use super::tables::{OffsetMeta, PendingBodyMigration};
+use super::tables::OffsetMeta;
 
 /// Format byte at the end of a RocksDB v1 offset value.
 const OFFSET_META_FORMAT: u8 = 1;
@@ -56,8 +56,8 @@ pub fn encode_offset_meta(meta: &OffsetMeta) -> eyre::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode one RocksDB v1 offset value.
-pub fn decode_offset_meta(bytes: &[u8]) -> eyre::Result<OffsetMeta> {
+/// Validate and slice one RocksDB v1 offset value without allocating.
+fn parse_offset_meta_parts(bytes: &[u8]) -> eyre::Result<(Option<u32>, Option<&[u8]>)> {
     if bytes.len() < 2 {
         eyre::bail!("offset row is {} bytes", bytes.len());
     }
@@ -90,13 +90,237 @@ pub fn decode_offset_meta(bytes: &[u8]) -> eyre::Result<OffsetMeta> {
         if head == 0 {
             eyre::bail!("offset row proof is empty");
         }
-        Some(bytes[..head].to_vec())
+        Some(&bytes[..head])
     } else if head != 0 {
         eyre::bail!("offset row has {head} bytes before a checksum-only trailer");
     } else {
         None
     };
-    Ok(OffsetMeta { crc, proof })
+    Ok((crc, proof))
+}
+
+/// Validate one RocksDB v1 offset value in place without copying proof bytes.
+pub(super) fn validate_offset_meta(bytes: &[u8]) -> eyre::Result<()> {
+    parse_offset_meta_parts(bytes).map(|_| ())
+}
+
+/// Decode one RocksDB v1 offset value.
+pub fn decode_offset_meta(bytes: &[u8]) -> eyre::Result<OffsetMeta> {
+    let (crc, proof) = parse_offset_meta_parts(bytes)?;
+    Ok(OffsetMeta {
+        crc,
+        proof: proof.map(<[u8]>::to_vec),
+    })
+}
+
+/// Stored chunk-type interval label in the RocksDB `Metadata` family.
+///
+/// Key layout: `b'I' (1 byte) | start offset (u32 BE)` = 5 bytes, disjoint from
+/// 4-byte little-endian `MetadataKey` keys.
+/// Value layout: `end offset (u32 BE) | chunk_type (u8)` = 5 bytes.
+pub(super) const CHUNK_INTERVAL_PREFIX: u8 = b'I';
+pub(super) const CHUNK_INTERVAL_START: [u8; 1] = *b"I";
+pub(super) const CHUNK_INTERVAL_END: [u8; 1] = *b"J";
+pub(super) const CHUNK_INTERVAL_KEY_LEN: usize = 5;
+pub(super) const CHUNK_INTERVAL_VAL_LEN: usize = 5;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkIntervalType {
+    Uninitialized = 0,
+    Entropy = 1,
+    Data = 2,
+    Interrupted = 3,
+}
+
+impl ChunkIntervalType {
+    pub fn from_byte(byte: u8) -> eyre::Result<Self> {
+        match byte {
+            0 => Ok(Self::Uninitialized),
+            1 => Ok(Self::Entropy),
+            2 => Ok(Self::Data),
+            3 => Ok(Self::Interrupted),
+            _ => eyre::bail!("unknown chunk interval type byte {byte}"),
+        }
+    }
+}
+
+/// Inclusive chunk-type interval stored in a submodule's RocksDB index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkIntervalRow {
+    pub start: PartitionChunkOffset,
+    pub end: PartitionChunkOffset,
+    pub chunk_type: ChunkIntervalType,
+}
+
+pub(super) fn has_chunk_interval_prefix(key: &[u8]) -> bool {
+    key.first() == Some(&CHUNK_INTERVAL_PREFIX)
+}
+
+pub(super) fn is_chunk_interval_key(key: &[u8]) -> bool {
+    key.len() == CHUNK_INTERVAL_KEY_LEN && has_chunk_interval_prefix(key)
+}
+
+pub(super) fn chunk_interval_key(start: u32) -> [u8; CHUNK_INTERVAL_KEY_LEN] {
+    let mut key = [0_u8; CHUNK_INTERVAL_KEY_LEN];
+    key[0] = CHUNK_INTERVAL_PREFIX;
+    key[1..5].copy_from_slice(&start.to_be_bytes());
+    key
+}
+
+pub(super) fn decode_chunk_interval_key(bytes: &[u8]) -> eyre::Result<u32> {
+    if !is_chunk_interval_key(bytes) {
+        eyre::bail!("invalid chunk interval key of {} bytes", bytes.len());
+    }
+    Ok(u32::from_be_bytes(bytes[1..5].try_into().expect("4")))
+}
+
+pub(super) fn encode_chunk_interval_value(
+    end: u32,
+    chunk_type: ChunkIntervalType,
+) -> [u8; CHUNK_INTERVAL_VAL_LEN] {
+    let mut out = [0_u8; CHUNK_INTERVAL_VAL_LEN];
+    out[0..4].copy_from_slice(&end.to_be_bytes());
+    out[4] = chunk_type as u8;
+    out
+}
+
+pub(super) fn decode_chunk_interval_value(bytes: &[u8]) -> eyre::Result<(u32, ChunkIntervalType)> {
+    if bytes.len() != CHUNK_INTERVAL_VAL_LEN {
+        eyre::bail!(
+            "chunk interval value is {} bytes, expected {CHUNK_INTERVAL_VAL_LEN}",
+            bytes.len()
+        );
+    }
+    let end = u32::from_be_bytes(bytes[0..4].try_into().expect("4"));
+    let chunk_type = ChunkIntervalType::from_byte(bytes[4])?;
+    Ok((end, chunk_type))
+}
+
+/// Validate that `rows` contains no inverted, duplicate-start, or overlapping
+/// intervals, then sort and coalesce adjacent equal-type runs.
+pub(super) fn validate_and_coalesce_chunk_intervals(
+    mut rows: Vec<ChunkIntervalRow>,
+) -> eyre::Result<Vec<ChunkIntervalRow>> {
+    for row in &rows {
+        if row.start > row.end {
+            eyre::bail!("inverted chunk interval [{}, {}]", row.start.0, row.end.0);
+        }
+    }
+    rows.sort_by_key(|row| (row.start.0, row.end.0));
+    let mut merged: Vec<ChunkIntervalRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(prev) = merged.last_mut() {
+            if row.start == prev.start {
+                eyre::bail!("duplicate chunk interval start {}", row.start.0);
+            }
+            if row.start <= prev.end {
+                eyre::bail!(
+                    "overlapping chunk intervals [{}, {}] and [{}, {}]",
+                    prev.start.0,
+                    prev.end.0,
+                    row.start.0,
+                    row.end.0
+                );
+            }
+            if prev.chunk_type == row.chunk_type && prev.end.0.checked_add(1) == Some(row.start.0) {
+                prev.end = row.end;
+                continue;
+            }
+        }
+        merged.push(row);
+    }
+    Ok(merged)
+}
+
+/// Apply `(start, end, chunk_type)` replacements over `existing`, coalesce
+/// adjacent equal-type runs, and return `(delete_starts, put_rows)`.
+///
+/// Runs in `O((E + U) log(E + U))` via an ordered disjoint interval map: each
+/// update splits or evicts only the intervals it overlaps, then a single linear
+/// pass coalesces touching equal-type runs and diffs against `existing`.
+pub(super) fn plan_chunk_intervals(
+    existing: &[ChunkIntervalRow],
+    updates: &[(u32, u32, ChunkIntervalType)],
+) -> (Vec<u32>, Vec<ChunkIntervalRow>) {
+    let mut current: BTreeMap<u32, (u32, ChunkIntervalType)> = BTreeMap::new();
+    for row in existing {
+        if row.start <= row.end {
+            current.insert(row.start.0, (row.end.0, row.chunk_type));
+        }
+    }
+    let mut to_remove = Vec::new();
+    for &(start, end, chunk_type) in updates {
+        if start > end {
+            continue;
+        }
+        to_remove.clear();
+        if let Some((&r_start, &(r_end, _))) = current.range(..=start).next_back()
+            && r_end >= start
+        {
+            to_remove.push(r_start);
+        }
+        for (&r_start, _) in current.range(start..=end) {
+            if to_remove.last() != Some(&r_start) {
+                to_remove.push(r_start);
+            }
+        }
+        let mut left_remnant = None;
+        let mut right_remnant = None;
+        for r_start in to_remove.drain(..) {
+            let (r_end, r_type) = current.remove(&r_start).expect("collected key exists");
+            if r_start < start {
+                left_remnant = Some((r_start, start - 1, r_type));
+            }
+            if r_end > end {
+                right_remnant = Some((end + 1, r_end, r_type));
+            }
+        }
+        if let Some((ls, le, lt)) = left_remnant {
+            current.insert(ls, (le, lt));
+        }
+        if let Some((rs, re, rt)) = right_remnant {
+            current.insert(rs, (re, rt));
+        }
+        current.insert(start, (end, chunk_type));
+    }
+
+    let mut merged: Vec<ChunkIntervalRow> = Vec::with_capacity(current.len());
+    for (start, (end, chunk_type)) in current {
+        let row = ChunkIntervalRow {
+            start: PartitionChunkOffset(start),
+            end: PartitionChunkOffset(end),
+            chunk_type,
+        };
+        if let Some(prev) = merged.last_mut()
+            && prev.chunk_type == row.chunk_type
+            && prev.end.0.checked_add(1) == Some(row.start.0)
+        {
+            prev.end = row.end;
+            continue;
+        }
+        merged.push(row);
+    }
+
+    let mut old: BTreeMap<u32, ChunkIntervalRow> =
+        existing.iter().map(|row| (row.start.0, *row)).collect();
+    let mut put = Vec::new();
+    for row in merged {
+        match old.remove(&row.start.0) {
+            Some(previous) if previous == row => {}
+            Some(_) | None => put.push(row),
+        }
+    }
+    let delete: Vec<u32> = old.into_keys().collect();
+    (delete, put)
+}
+
+pub(super) fn finish_placement_plan(
+    existing: &[PlacementSpan],
+    kept: Vec<PlacementSpan>,
+) -> (Vec<u32>, Vec<PlacementSpan>) {
+    let merged = merge_adjacent(kept);
+    diff(existing, &merged)
 }
 
 /// Fixed placement fields (64 bytes), then the `data_commitment` (32 bytes).
@@ -104,21 +328,11 @@ pub(super) const PLACEMENT_LEN: usize = 96;
 pub(super) const DATA_ROOT_KEY_LEN: usize = 36;
 /// End, tx start and `data_size` (16 bytes), then the data tree root (32 bytes).
 pub(super) const DATA_ROOT_VALUE_LEN: usize = 48;
-/// Commitment (32), size (8), tx start (4), height (8), attempts (4), then the
-/// data tree root (32).
-pub(super) const PENDING_LEN: usize = 88;
 /// Stored when the writer did not name a ledger, a height, or a tx index.
 pub(super) const UNSET_U32: u32 = u32::MAX;
 pub(super) const UNSET_U64: u64 = u64::MAX;
 /// A zero root is legal in a signed header; a zero commitment marks no placement.
 const ABSENT_DATA_COMMITMENT: [u8; 32] = [0; 32];
-
-/// The only RocksDB layout this process opens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IndexLayout {
-    /// Fixed records. Tx paths are not stored.
-    RocksV1,
-}
 
 /// Locator copied onto intervals assigned after a RocksDB v1 open sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +370,17 @@ pub(super) struct DataRootPlacement {
     pub tx_start: i32,
     pub data_size: u64,
     pub data_root: [u8; 32],
+}
+
+impl From<PlacementRecord> for DataRootPlacement {
+    fn from(record: PlacementRecord) -> Self {
+        Self {
+            end: record.end,
+            tx_start: record.tx_start,
+            data_size: record.data_size,
+            data_root: record.data_root,
+        }
+    }
 }
 
 pub(super) fn encode_placement(value: &PlacementRecord) -> [u8; PLACEMENT_LEN] {
@@ -238,36 +463,6 @@ pub(super) fn decode_data_root(bytes: &[u8]) -> eyre::Result<DataRootPlacement> 
     })
 }
 
-pub(super) fn encode_pending(job: &PendingBodyMigration) -> [u8; PENDING_LEN] {
-    let mut out = [0_u8; PENDING_LEN];
-    out[0..32].copy_from_slice(&job.data_commitment.0.0);
-    out[32..40].copy_from_slice(&job.data_size.to_be_bytes());
-    out[40..44].copy_from_slice(&job.start_offset.0.to_be_bytes());
-    out[44..52].copy_from_slice(&job.block_height.to_be_bytes());
-    out[52..56].copy_from_slice(&job.attempts.to_be_bytes());
-    out[56..88].copy_from_slice(&job.data_root.0.0);
-    out
-}
-
-pub(super) fn decode_pending(bytes: &[u8]) -> eyre::Result<PendingBodyMigration> {
-    if bytes.len() != PENDING_LEN {
-        eyre::bail!(
-            "pending body value is {} bytes, expected {PENDING_LEN}",
-            bytes.len()
-        );
-    }
-    let mut data_commitment = [0_u8; 32];
-    data_commitment.copy_from_slice(&bytes[..32]);
-    Ok(PendingBodyMigration {
-        data_commitment: DataCommitment(H256(data_commitment)),
-        data_size: u64::from_be_bytes(bytes[32..40].try_into().expect("8")),
-        start_offset: RelativeChunkOffset(i32::from_be_bytes(bytes[40..44].try_into().expect("4"))),
-        block_height: u64::from_be_bytes(bytes[44..52].try_into().expect("8")),
-        attempts: u32::from_be_bytes(bytes[52..56].try_into().expect("4")),
-        data_root: DataRoot(H256(bytes[56..88].try_into().expect("32"))),
-    })
-}
-
 pub(super) fn fresh_placement(
     end: u32,
     data_root: H256,
@@ -341,8 +536,7 @@ pub(super) fn plan_placement(
         value.end = end;
         kept.push(PlacementSpan { start, value });
     }
-    let merged = merge_adjacent(kept);
-    diff(existing, &merged)
+    finish_placement_plan(existing, kept)
 }
 
 fn merge_adjacent(mut rows: Vec<PlacementSpan>) -> Vec<PlacementSpan> {
@@ -568,19 +762,168 @@ mod tests {
         );
     }
 
+    fn apply_plan(
+        existing: &[ChunkIntervalRow],
+        delete: &[u32],
+        put: &[ChunkIntervalRow],
+    ) -> Vec<ChunkIntervalRow> {
+        let mut map: BTreeMap<u32, ChunkIntervalRow> =
+            existing.iter().map(|row| (row.start.0, *row)).collect();
+        for start in delete {
+            map.remove(start);
+        }
+        for row in put {
+            map.insert(row.start.0, *row);
+        }
+        map.into_values().collect()
+    }
+
     #[test]
-    fn pending_bytes_round_trip() {
-        let job = PendingBodyMigration {
-            data_commitment: DataCommitment(H256::repeat_byte(3)),
-            data_root: DataRoot(H256::repeat_byte(4)),
-            data_size: 64,
-            start_offset: RelativeChunkOffset(-2),
-            block_height: 8,
-            attempts: 1,
-        };
-        let decoded = decode_pending(&encode_pending(&job)).unwrap();
-        assert_eq!(decoded.data_commitment, job.data_commitment);
-        assert_eq!(decoded.data_root, job.data_root);
-        assert_eq!(decoded, job);
+    fn plan_chunk_intervals_handles_splits_overlaps_coalescing_and_u32_max() {
+        let existing = vec![
+            ChunkIntervalRow {
+                start: PartitionChunkOffset(0),
+                end: PartitionChunkOffset(10),
+                chunk_type: ChunkIntervalType::Entropy,
+            },
+            ChunkIntervalRow {
+                start: PartitionChunkOffset(11),
+                end: PartitionChunkOffset(20),
+                chunk_type: ChunkIntervalType::Data,
+            },
+            ChunkIntervalRow {
+                start: PartitionChunkOffset(u32::MAX - 5),
+                end: PartitionChunkOffset(u32::MAX),
+                chunk_type: ChunkIntervalType::Entropy,
+            },
+        ];
+        // Inverted update (ignored), middle split, out-of-order overlap, adjacent coalesce, u32::MAX touch.
+        let updates = vec![
+            (9, 4, ChunkIntervalType::Data),
+            (3, 5, ChunkIntervalType::Interrupted),
+            (8, 12, ChunkIntervalType::Data),
+            (6, 7, ChunkIntervalType::Interrupted),
+            (u32::MAX - 2, u32::MAX, ChunkIntervalType::Data),
+            (u32::MAX - 3, u32::MAX - 3, ChunkIntervalType::Data),
+        ];
+        let (delete, put) = plan_chunk_intervals(&existing, &updates);
+        let result = apply_plan(&existing, &delete, &put);
+        assert_eq!(
+            result,
+            vec![
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(0),
+                    end: PartitionChunkOffset(2),
+                    chunk_type: ChunkIntervalType::Entropy,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(3),
+                    end: PartitionChunkOffset(7),
+                    chunk_type: ChunkIntervalType::Interrupted,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(8),
+                    end: PartitionChunkOffset(20),
+                    chunk_type: ChunkIntervalType::Data,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(u32::MAX - 5),
+                    end: PartitionChunkOffset(u32::MAX - 4),
+                    chunk_type: ChunkIntervalType::Entropy,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(u32::MAX - 3),
+                    end: PartitionChunkOffset(u32::MAX),
+                    chunk_type: ChunkIntervalType::Data,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_chunk_intervals_scales_subquadratically() {
+        let n = 4_000_u32;
+        let existing: Vec<ChunkIntervalRow> = (0..n)
+            .map(|i| ChunkIntervalRow {
+                start: PartitionChunkOffset(i * 2),
+                end: PartitionChunkOffset(i * 2),
+                chunk_type: ChunkIntervalType::Entropy,
+            })
+            .collect();
+        let updates: Vec<(u32, u32, ChunkIntervalType)> = (0..n)
+            .rev()
+            .map(|i| (i * 2, i * 2 + 1, ChunkIntervalType::Data))
+            .collect();
+        let started = std::time::Instant::now();
+        let (delete, put) = plan_chunk_intervals(&existing, &updates);
+        let elapsed = started.elapsed();
+        let result = apply_plan(&existing, &delete, &put);
+        assert_eq!(
+            result,
+            vec![ChunkIntervalRow {
+                start: PartitionChunkOffset(0),
+                end: PartitionChunkOffset(n * 2 - 1),
+                chunk_type: ChunkIntervalType::Data,
+            }]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "plan_chunk_intervals took {elapsed:?} for {n} updates"
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn plan_chunk_intervals_matches_pointwise_reference(
+            init in proptest::collection::vec(0_u8..=4, 1..=64),
+            updates in proptest::collection::vec((0_u32..64, 0_u32..64, 0_u8..4), 0..=32),
+        ) {
+            let byte_to_type = |b: u8| match b {
+                0 => ChunkIntervalType::Uninitialized,
+                1 => ChunkIntervalType::Entropy,
+                2 => ChunkIntervalType::Data,
+                _ => ChunkIntervalType::Interrupted,
+            };
+            let mut model: Vec<Option<ChunkIntervalType>> = init
+                .iter()
+                .map(|&b| (b < 4).then(|| byte_to_type(b)))
+                .collect();
+            let to_rows = |cells: &[Option<ChunkIntervalType>]| -> Vec<ChunkIntervalRow> {
+                let mut rows: Vec<ChunkIntervalRow> = Vec::new();
+                for (i, cell) in cells.iter().enumerate() {
+                    let Some(ct) = *cell else { continue; };
+                    let pos = u32::try_from(i).unwrap();
+                    if let Some(last) = rows.last_mut()
+                        && last.chunk_type == ct
+                        && last.end.0 + 1 == pos
+                    {
+                        last.end = PartitionChunkOffset(pos);
+                    } else {
+                        rows.push(ChunkIntervalRow {
+                            start: PartitionChunkOffset(pos),
+                            end: PartitionChunkOffset(pos),
+                            chunk_type: ct,
+                        });
+                    }
+                }
+                rows
+            };
+            let existing = to_rows(&model);
+            let limit = u32::try_from(model.len()).unwrap();
+            let mapped_updates: Vec<(u32, u32, ChunkIntervalType)> = updates
+                .into_iter()
+                .map(|(s, e, t)| (s % limit, e % limit, byte_to_type(t)))
+                .collect();
+            for &(s, e, ct) in &mapped_updates {
+                if s <= e {
+                    for cell in &mut model[s as usize..=e as usize] {
+                        *cell = Some(ct);
+                    }
+                }
+            }
+            let (delete, put) = plan_chunk_intervals(&existing, &mapped_updates);
+            let actual = apply_plan(&existing, &delete, &put);
+            proptest::prop_assert_eq!(actual, to_rows(&model));
+        }
     }
 }

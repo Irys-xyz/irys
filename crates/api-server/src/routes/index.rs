@@ -1,10 +1,10 @@
 use crate::{ApiState, error::ApiError};
+use actix_web::http::StatusCode;
 use actix_web::{
     HttpResponse, ResponseError as _,
     http::header::ContentType,
     web::{self},
 };
-use awc::http::StatusCode;
 use irys_domain::get_node_info;
 
 pub async fn info_route(state: web::Data<ApiState>) -> HttpResponse {

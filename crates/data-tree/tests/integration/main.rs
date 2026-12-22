@@ -8,6 +8,7 @@ mod ingress_proof_signature;
 mod segment_receipt;
 mod spec_reference;
 mod vectors;
+mod vectors_schema;
 
 use irys_data_tree::{
     DataCommitment, DataPath, DataRoot, Geometry, IngressPath, IngressRoot, NodeHash, VerifyError,

@@ -1,6 +1,6 @@
 use crate::{ApiState, error::ApiError};
+use actix_web::http::StatusCode;
 use actix_web::{HttpResponse, ResponseError as _, http::header::ContentType, web};
-use awc::http::StatusCode;
 use irys_domain::PeerList;
 use irys_types::{
     Config, H256, IrysAddress, PeerAddress, PeerListItem, ProtocolVersion,

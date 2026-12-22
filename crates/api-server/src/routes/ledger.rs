@@ -1,8 +1,8 @@
 use crate::ApiState;
 use crate::error::ApiError;
 use crate::routes::parse_ledger_id;
+use actix_web::http::StatusCode;
 use actix_web::web::{Data, Json, Path, Query};
-use awc::http::StatusCode;
 use irys_database::{block_header_by_hash, database, db::IrysDatabaseExt as _};
 use irys_domain::{BlockBounds, BlockBoundsError, BlockIndex};
 use irys_types::partition_resize::PartitionGeometry;
@@ -84,11 +84,7 @@ fn analyze_partition_hashes(assignments: &[PartitionAssignment]) -> HashAnalysis
     }
 }
 
-fn determine_assignment_status(
-    node_assignments: &[PartitionAssignment],
-    _epoch_snapshot: &irys_domain::EpochSnapshot,
-    _node_address: irys_types::IrysAddress,
-) -> AssignmentStatus {
+fn determine_assignment_status(node_assignments: &[PartitionAssignment]) -> AssignmentStatus {
     if node_assignments.is_empty() {
         return AssignmentStatus::Unassigned;
     }
@@ -190,26 +186,26 @@ pub async fn get_publish_summary(
 async fn get_partition_assignments(
     miner_address: Path<IrysAddress>,
     app_state: Data<ApiState>,
-    ledger_type: DataLedger,
+    ledger_type: Option<DataLedger>,
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    let (filtered_assignments, epoch_height) = {
+    let (assignments, epoch_height) = {
         let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
         let all_assignments = epoch_snapshot.get_partition_assignments(*miner_address);
-        let filtered =
-            filter_assignments_by_ledger_type(*miner_address, all_assignments, ledger_type)?;
-        (filtered, epoch_snapshot.epoch_height)
+        let assignments = match ledger_type {
+            Some(ledger_type) => {
+                filter_assignments_by_ledger_type(*miner_address, all_assignments, ledger_type)?
+            }
+            None => all_assignments,
+        };
+        (assignments, epoch_snapshot.epoch_height)
     };
 
-    let assignment_status = determine_assignment_status(
-        &filtered_assignments,
-        &get_canonical_epoch_snapshot(&app_state),
-        *miner_address,
-    );
-    let hash_analysis = analyze_partition_hashes(&filtered_assignments);
+    let assignment_status = determine_assignment_status(&assignments);
+    let hash_analysis = analyze_partition_hashes(&assignments);
 
     Ok(Json(PartitionAssignmentsResponse {
         miner_address: miner_address.to_string(),
-        assignments: filtered_assignments,
+        assignments,
         epoch_height,
         assignment_status,
         hash_analysis,
@@ -220,40 +216,21 @@ pub async fn get_submit_assignments(
     miner_address: Path<IrysAddress>,
     app_state: Data<ApiState>,
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    get_partition_assignments(miner_address, app_state, DataLedger::Submit).await
+    get_partition_assignments(miner_address, app_state, Some(DataLedger::Submit)).await
 }
 
 pub async fn get_publish_assignments(
     miner_address: Path<IrysAddress>,
     app_state: Data<ApiState>,
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    get_partition_assignments(miner_address, app_state, DataLedger::Publish).await
+    get_partition_assignments(miner_address, app_state, Some(DataLedger::Publish)).await
 }
 
 pub async fn get_all_assignments(
     state: Data<ApiState>,
     miner_address: Path<IrysAddress>,
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    let (partition_assignments, epoch_height) = {
-        let epoch_snapshot = get_canonical_epoch_snapshot(&state);
-        let assignments = epoch_snapshot.get_partition_assignments(*miner_address);
-        (assignments, epoch_snapshot.epoch_height)
-    };
-
-    let assignment_status = determine_assignment_status(
-        &partition_assignments,
-        &get_canonical_epoch_snapshot(&state),
-        *miner_address,
-    );
-    let hash_analysis = analyze_partition_hashes(&partition_assignments);
-
-    Ok(Json(PartitionAssignmentsResponse {
-        miner_address: miner_address.to_string(),
-        assignments: partition_assignments,
-        epoch_height,
-        assignment_status,
-        hash_analysis,
-    }))
+    get_partition_assignments(miner_address, state, None).await
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -673,6 +650,18 @@ pub struct SlotOffsetPath {
     slot_offset: u64,
 }
 
+/// Restates 404 errors in the client's slot coordinates — the absolute offset
+/// in the inner message never appeared in the request, so on its own it can't
+/// be correlated with it.
+fn with_slot_not_found_context(err: ApiError, context: impl std::fmt::Display) -> ApiError {
+    match err {
+        ApiError::CustomWithStatus(msg, StatusCode::NOT_FOUND) => {
+            ApiError::CustomWithStatus(format!("{msg} ({context})"), StatusCode::NOT_FOUND)
+        }
+        other => other,
+    }
+}
+
 pub async fn get_tx_by_slot_offset(
     state: Data<ApiState>,
     path: Path<SlotOffsetPath>,
@@ -684,18 +673,14 @@ pub async fn get_tx_by_slot_offset(
             .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
     resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset)
         .map(Json)
-        .map_err(|err| match err {
-            // Restate not-found errors in the client's slot coordinates — the
-            // absolute offset in the inner message never appeared in the
-            // request, so on its own it can't be correlated with it.
-            ApiError::CustomWithStatus(msg, StatusCode::NOT_FOUND) => ApiError::CustomWithStatus(
-                format!(
-                    "{msg} (requested slot {}, slot offset {})",
+        .map_err(|err| {
+            with_slot_not_found_context(
+                err,
+                format_args!(
+                    "requested slot {}, slot offset {}",
                     path.slot_index, path.slot_offset
                 ),
-                StatusCode::NOT_FOUND,
-            ),
-            other => other,
+            )
         })
 }
 
@@ -744,15 +729,14 @@ pub async fn get_txs_by_slot_offset_range(
     .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
     resolve_txs_by_ledger_range(&state, geometry, ledger, from, to)
         .map(Json)
-        .map_err(|err| match err {
-            ApiError::CustomWithStatus(msg, StatusCode::NOT_FOUND) => ApiError::CustomWithStatus(
-                format!(
-                    "{msg} (requested slot {}, slot offsets [{}, {}))",
+        .map_err(|err| {
+            with_slot_not_found_context(
+                err,
+                format_args!(
+                    "requested slot {}, slot offsets [{}, {})",
                     path.slot_index, query.from, query.to
                 ),
-                StatusCode::NOT_FOUND,
-            ),
-            other => other,
+            )
         })
 }
 
@@ -831,92 +815,54 @@ fn validate_ledger_tx_range(from: u64, to: u64, max_window: u64) -> Result<(), S
 }
 
 /// Resolves a canonical ledger chunk offset to the data transaction that owns
-/// it. Works for any [`DataLedger`], including the Cascade term ledgers
-/// (OneYear/ThirtyDay): before activation (or before any data lands) the
-/// lookup reports the offset as unallocated, which maps to 404.
-///
-/// Every read — the bounds binary search, the block header, and the tx-header
-/// walk — happens inside one MDBX view transaction, i.e. one consistent
-/// snapshot: a concurrent deep-reorg truncation of the block index can't mix
-/// states mid-request, and the walk costs one transaction instead of one per
-/// tx. (Indexed blocks are migrated, and migration persists the block header
-/// and its tx headers atomically with the index entry, so the header/tx
-/// lookups below can't miss for in-snapshot index entries.)
+/// it by delegating to the shared range resolver over the single-chunk window
+/// `[ledger_offset, ledger_offset + 1)`. Works for any [`DataLedger`],
+/// including the Cascade term ledgers (OneYear/ThirtyDay): before activation
+/// (or before any data lands) the lookup reports the offset as unallocated,
+/// which maps to 404.
 fn resolve_tx_by_ledger_offset(
     state: &ApiState,
     geometry: PartitionGeometry,
     ledger: DataLedger,
     ledger_offset: u64,
 ) -> Result<LedgerOffsetTxResponse, ApiError> {
-    let consensus = &state.config.consensus;
-    let chunk_size = consensus.chunk_size;
     let num_chunks_in_partition = geometry.partition_chunks;
+    let item = resolve_txs_in_window(
+        state,
+        geometry,
+        ledger,
+        ledger_offset,
+        u128::from(ledger_offset) + 1,
+        WindowStopMode::StopWhenCovered,
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| {
+        internal(format!(
+            "No transaction attributed to {:?} ledger offset {ledger_offset}",
+            ledger
+        ))
+    })?;
 
-    state
-        .db
-        .view_eyre(|tx| {
-            let bounds = match BlockIndex::block_bounds_in_tx(
-                tx,
-                ledger,
-                LedgerChunkOffset::from(ledger_offset),
-            ) {
-                Ok(bounds) => bounds,
-                Err(e) => return Ok(Err(bounds_error_to_api(ledger, ledger_offset, e))),
-            };
-
-            let Some(block) = block_header_by_hash(tx, &bounds.block_hash, false)? else {
-                return Ok(Err(internal(format!(
-                    "Block {} at height {} is in the block index but its header was not found",
-                    bounds.block_hash, bounds.height
-                ))));
-            };
-
-            let ledger_entry = match validate_block_against_index(&bounds, &block) {
-                Ok(entry) => entry,
-                Err(msg) => return Ok(Err(internal(msg))),
-            };
-
-            let attribution = match attribute_tx_at_offset(
-                bounds.height,
-                (bounds.start_chunk_offset, bounds.end_chunk_offset),
-                &ledger_entry.tx_ids.0,
-                chunk_size,
-                ledger_offset,
-                |tx_id| database::tx_header_by_txid(tx, tx_id),
-            ) {
-                Ok(attribution) => attribution,
-                Err(e) => return Ok(Err(internal(e.to_string()))),
-            };
-
-            let tx_index = match u32::try_from(attribution.tx_index) {
-                Ok(tx_index) => tx_index,
-                Err(_) => {
-                    return Ok(Err(internal(format!(
-                        "tx index {} exceeds u32",
-                        attribution.tx_index
-                    ))));
-                }
-            };
-
-            Ok(Ok(LedgerOffsetTxResponse {
-                ledger_id: ledger.get_id(),
-                ledger,
-                ledger_offset,
-                slot_index: ledger_offset / num_chunks_in_partition,
-                slot_offset: ledger_offset % num_chunks_in_partition,
-                block_height: bounds.height,
-                block_hash: bounds.block_hash,
-                block_start_offset: bounds.start_chunk_offset,
-                block_end_offset: bounds.end_chunk_offset,
-                tx_id: attribution.header.id,
-                data_root: attribution.header.data_root.0,
-                tx_index,
-                tx_start_offset: attribution.tx_start_offset,
-                tx_end_offset: attribution.tx_end_offset,
-                chunks_in_tx: attribution.chunks_in_tx,
-            }))
-        })
-        .map_err(|e| internal(format!("Database read failed: {e}")))?
+    Ok(LedgerOffsetTxResponse {
+        ledger_id: item.ledger_id,
+        ledger: item.ledger,
+        ledger_offset,
+        // Point queries report the queried offset's slot coordinates (a tx
+        // spanning a slot boundary starts in an earlier slot than `ledger_offset`).
+        slot_index: ledger_offset / num_chunks_in_partition,
+        slot_offset: ledger_offset % num_chunks_in_partition,
+        block_height: item.block_height,
+        block_hash: item.block_hash,
+        block_start_offset: item.block_start_offset,
+        block_end_offset: item.block_end_offset,
+        tx_id: item.tx_id,
+        data_root: item.data_root,
+        tx_index: item.tx_index,
+        tx_start_offset: item.tx_start_offset,
+        tx_end_offset: item.tx_end_offset,
+        chunks_in_tx: item.chunks_in_tx,
+    })
 }
 
 /// Lists unique txs whose `[txStart, txEnd)` overlaps `[from, to)`. Starts at
@@ -931,23 +877,53 @@ fn resolve_txs_by_ledger_range(
     from: u64,
     to: u64,
 ) -> Result<LedgerOffsetTxsResponse, ApiError> {
-    let consensus = &state.config.consensus;
-    let chunk_size = consensus.chunk_size;
-    let num_chunks_in_partition = geometry.partition_chunks;
-
-    validate_ledger_tx_range(from, to, num_chunks_in_partition)
+    validate_ledger_tx_range(from, to, geometry.partition_chunks)
         .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
 
     if from == to {
         return Ok(LedgerOffsetTxsResponse { txs: vec![] });
     }
 
+    let txs = resolve_txs_in_window(
+        state,
+        geometry,
+        ledger,
+        from,
+        u128::from(to),
+        WindowStopMode::StopPastWindow,
+    )?;
+    Ok(LedgerOffsetTxsResponse { txs })
+}
+
+/// Core single-snapshot MDBX range attribution over `[from, to)`.
+///
+/// Every read — the bounds binary search, the block header, and the tx-header
+/// walk — happens inside one MDBX view transaction, i.e. one consistent
+/// snapshot: a concurrent deep-reorg truncation of the block index can't mix
+/// states mid-request, and the walk costs one transaction instead of one per
+/// tx. (Indexed blocks are migrated, and migration persists the block header
+/// and its tx headers atomically with the index entry, so the header/tx
+/// lookups below can't miss for in-snapshot index entries.)
+///
+/// `to` is `u128` so point queries at `u64::MAX` can still represent
+/// `[ledger_offset, ledger_offset + 1)` without overflow.
+fn resolve_txs_in_window(
+    state: &ApiState,
+    geometry: PartitionGeometry,
+    ledger: DataLedger,
+    from: u64,
+    to: u128,
+    stop_mode: WindowStopMode,
+) -> Result<Vec<LedgerTxRangeItem>, ApiError> {
+    let chunk_size = state.config.consensus.chunk_size;
+    let num_chunks_in_partition = geometry.partition_chunks;
+
     state
         .db
         .view_eyre(|tx| {
             let mut txs = Vec::new();
             let mut cursor = from;
-            while cursor < to {
+            while u128::from(cursor) < to {
                 let bounds = match BlockIndex::block_bounds_in_tx(
                     tx,
                     ledger,
@@ -977,12 +953,13 @@ fn resolve_txs_by_ledger_range(
                     Err(msg) => return Ok(Err(internal(msg))),
                 };
 
-                let overlapping = match overlapping_txs_in_block(
+                let overlapping = match overlapping_txs_in_block_window(
                     bounds.height,
                     (bounds.start_chunk_offset, bounds.end_chunk_offset),
                     &ledger_entry.tx_ids.0,
                     chunk_size,
                     (from, to),
+                    stop_mode,
                     |tx_id| database::tx_header_by_txid(tx, tx_id),
                 ) {
                     Ok(overlapping) => overlapping,
@@ -1012,7 +989,7 @@ fn resolve_txs_by_ledger_range(
                 }
                 cursor = bounds.end_chunk_offset;
             }
-            Ok(Ok(LedgerOffsetTxsResponse { txs }))
+            Ok(Ok(txs))
         })
         .map_err(|e| internal(format!("Database read failed: {e}")))?
 }
@@ -1197,48 +1174,25 @@ fn walk_block_txs(
     Ok(cursor)
 }
 
-/// Returns the tx whose range contains `ledger_offset`.
-fn attribute_tx_at_offset(
-    height: u64,
-    block_range: (u64, u64),
-    tx_ids: &[H256],
-    chunk_size: u64,
-    ledger_offset: u64,
-    load_tx_header: impl FnMut(&H256) -> eyre::Result<Option<DataTransactionHeader>>,
-) -> Result<TxAttribution, AttributionError> {
-    let (block_start, block_end) = block_range;
-    let mut found = None;
-    let cursor = walk_block_txs(
-        height,
-        block_range,
-        tx_ids,
-        chunk_size,
-        load_tx_header,
-        |attr| {
-            if (attr.tx_start_offset..attr.tx_end_offset).contains(&ledger_offset) {
-                found = Some(attr.clone());
-                false
-            } else {
-                true
-            }
-        },
-    )?;
-    found.ok_or(AttributionError::RangeNotCovered {
-        height,
-        block_start,
-        block_end,
-        cursor,
-        ledger_offset,
-    })
+/// Controls when `overlapping_txs_in_block_window` stops walking a block's txs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowStopMode {
+    /// Point lookup: stop as soon as the queried window is covered without
+    /// loading subsequent tx headers in the block.
+    StopWhenCovered,
+    /// Range lookup: keep advancing until a subsequent tx starts at or past
+    /// `to`, preserving consistency checks on the boundary tx.
+    StopPastWindow,
 }
 
 /// Unique txs in this block whose `[txStart, txEnd)` overlaps `[from, to)`.
-fn overlapping_txs_in_block(
+fn overlapping_txs_in_block_window(
     height: u64,
     block_range: (u64, u64),
     tx_ids: &[H256],
     chunk_size: u64,
-    (from, to): (u64, u64),
+    (from, to): (u64, u128),
+    stop_mode: WindowStopMode,
     load_tx_header: impl FnMut(&H256) -> eyre::Result<Option<DataTransactionHeader>>,
 ) -> Result<Vec<TxAttribution>, AttributionError> {
     let (block_start, block_end) = block_range;
@@ -1250,17 +1204,20 @@ fn overlapping_txs_in_block(
         chunk_size,
         load_tx_header,
         |attr| {
-            if attr.tx_start_offset >= to {
+            if u128::from(attr.tx_start_offset) >= to {
                 return false;
             }
             if attr.tx_end_offset > from {
                 overlapping.push(attr.clone());
             }
-            true
+            match stop_mode {
+                WindowStopMode::StopWhenCovered => u128::from(attr.tx_end_offset) < to,
+                WindowStopMode::StopPastWindow => true,
+            }
         },
     )?;
     // Hole at the end of the block that still overlaps the query window.
-    if cursor < block_end && cursor < to && block_end > from {
+    if cursor < block_end && u128::from(cursor) < to && block_end > from {
         return Err(AttributionError::RangeNotCovered {
             height,
             block_start,
@@ -1276,13 +1233,59 @@ fn overlapping_txs_in_block(
 mod tests {
     use super::*;
     use actix_web::ResponseError;
-    use awc::http::StatusCode;
+    use actix_web::http::StatusCode;
     use irys_database::Ledgers;
     use irys_domain::PartitionAssignments;
     use irys_types::ConsensusConfig;
     use irys_types::DataRoot;
     use irys_types::hardfork_config::ForBlock;
     use rstest::rstest;
+
+    fn overlapping_txs_in_block(
+        height: u64,
+        block_range: (u64, u64),
+        tx_ids: &[H256],
+        chunk_size: u64,
+        (from, to): (u64, u64),
+        load_tx_header: impl FnMut(&H256) -> eyre::Result<Option<DataTransactionHeader>>,
+    ) -> Result<Vec<TxAttribution>, AttributionError> {
+        overlapping_txs_in_block_window(
+            height,
+            block_range,
+            tx_ids,
+            chunk_size,
+            (from, u128::from(to)),
+            WindowStopMode::StopPastWindow,
+            load_tx_header,
+        )
+    }
+
+    fn attribute_tx_at_offset(
+        height: u64,
+        block_range: (u64, u64),
+        tx_ids: &[H256],
+        chunk_size: u64,
+        ledger_offset: u64,
+        load_tx_header: impl FnMut(&H256) -> eyre::Result<Option<DataTransactionHeader>>,
+    ) -> Result<TxAttribution, AttributionError> {
+        let (block_start, block_end) = block_range;
+        let mut txs = overlapping_txs_in_block_window(
+            height,
+            block_range,
+            tx_ids,
+            chunk_size,
+            (ledger_offset, u128::from(ledger_offset) + 1),
+            WindowStopMode::StopWhenCovered,
+            load_tx_header,
+        )?;
+        txs.pop().ok_or(AttributionError::RangeNotCovered {
+            height,
+            block_start,
+            block_end,
+            cursor: block_end,
+            ledger_offset,
+        })
+    }
 
     fn make_test_ledgers(publish_epoch_length: Option<u64>) -> Ledgers {
         let mut config = ConsensusConfig::testing();
@@ -1965,6 +1968,37 @@ mod tests {
                 ledger_offset: 2,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn window_stop_mode_distinguishes_point_early_stop_from_range_lookahead() {
+        let tx0 = data_tx(1, 2 * CHUNK_SIZE);
+        let missing_tx1 = H256::from([99; 32]);
+        let stored = vec![tx0.clone()];
+        let block_tx_ids = [tx0.id, missing_tx1];
+
+        // Point query stops as soon as offset 1 is covered without loading missing_tx1.
+        let point =
+            attribute_tx_at_offset(4, (0, 4), &block_tx_ids, CHUNK_SIZE, 1, lookup(&stored))
+                .expect("point query should stop once matching tx is found");
+        assert_eq!(point.header.id, tx0.id);
+
+        // Range query [0, 2) keeps walking to the boundary tx and surfaces its missing header.
+        let range = overlapping_txs_in_block(
+            4,
+            (0, 4),
+            &block_tx_ids,
+            CHUNK_SIZE,
+            (0, 2),
+            lookup(&stored),
+        );
+        assert!(matches!(
+            range,
+            Err(AttributionError::MissingTxHeader {
+                tx_id,
+                height: 4,
+            }) if tx_id == missing_tx1
         ));
     }
 

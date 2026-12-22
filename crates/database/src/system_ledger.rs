@@ -1,4 +1,4 @@
-use irys_config::submodules::StorageSubmodulesConfig;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     CommitmentTransaction, Config, H256, IrysBlockHeader, U256, irys::IrysSigner,
     transaction::PledgeDataProvider,

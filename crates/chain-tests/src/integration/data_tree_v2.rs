@@ -8,7 +8,7 @@ use irys_domain::ChunkType;
 use irys_p2p::{GossipResponse, RejectionReason};
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, DataTransaction, H256, NodeConfig, TxChunkOffset, UnpackedChunk, irys::IrysSigner,
+    DataLedger, H256, NodeConfig, TxChunkOffset, UnpackedChunk, irys::IrysSigner,
     serialization::Base64,
 };
 use std::time::Duration;
@@ -21,13 +21,11 @@ const WAIT_SECONDS: usize = 30;
 fn single_node_config() -> NodeConfig {
     NodeConfig::testing()
         .with_consensus(|consensus| {
-            consensus.chunk_size = CHUNK_SIZE as u64;
-            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-            consensus.num_chunks_in_partition = 10;
-            consensus.num_chunks_in_recall_range = 2;
-            consensus.entropy_packing_iterations = 1_000;
+            assert_eq!(
+                consensus.chunk_size, CHUNK_SIZE as u64,
+                "chunk_bytes assumes the testing chunk size"
+            );
             consensus.block_migration_depth = 1;
-            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
             consensus.hardforks.cascade = None;
         })
         .with_genesis_peer_discovery_timeout(1000)
@@ -36,52 +34,6 @@ fn single_node_config() -> NodeConfig {
 fn chunk_bytes(data: &[u8], chunk_index: usize) -> &[u8] {
     let start = chunk_index * CHUNK_SIZE;
     &data[start..(start + CHUNK_SIZE).min(data.len())]
-}
-
-/// POST one chunk to the node's public API. The caller picks the claimed
-/// `data_size` and the bytes, so a test can post a chunk that does not match
-/// its header.
-async fn post_chunk_claiming(
-    node: &IrysNodeTest<IrysNodeCtx>,
-    tx: &DataTransaction,
-    chunk_index: usize,
-    bytes: &[u8],
-    claimed_data_size: u64,
-) -> reqwest::StatusCode {
-    let tx_offset = TxChunkOffset::from(u32::try_from(chunk_index).expect("chunk index fits u32"));
-    let chunk = UnpackedChunk {
-        data_root: tx.header.data_root,
-        data_size: claimed_data_size,
-        data_path: tx.chunk_proof(tx_offset).expect("chunk proof"),
-        bytes: Base64(bytes.to_vec()),
-        tx_offset,
-    };
-    let url = format!(
-        "{}/v1/chunk",
-        node.node_ctx.config.node_config.local_api_url()
-    );
-    reqwest::Client::new()
-        .post(&url)
-        .json(&chunk)
-        .send()
-        .await
-        .expect("chunk POST")
-        .status()
-}
-
-/// Upload every chunk of `data`, short last chunk included.
-async fn upload_all_chunks(node: &IrysNodeTest<IrysNodeCtx>, tx: &DataTransaction, data: &[u8]) {
-    for chunk_index in 0..data.len().div_ceil(CHUNK_SIZE) {
-        let status = post_chunk_claiming(
-            node,
-            tx,
-            chunk_index,
-            chunk_bytes(data, chunk_index),
-            tx.header.data_size,
-        )
-        .await;
-        assert_eq!(status, reqwest::StatusCode::OK, "chunk {chunk_index}");
-    }
 }
 
 async fn publish_block_ids(
@@ -134,7 +86,7 @@ async fn slow_heavy_two_nodes_upload_promote_migrate_sync_and_mine_v2_data() -> 
     let tx = genesis
         .post_publish_data_tx(&genesis_signer, data.clone())
         .await?;
-    upload_all_chunks(&genesis, &tx, &data).await;
+    genesis.upload_chunks(&tx).await?;
     genesis
         .wait_for_ingress_proofs(vec![tx.header.id], WAIT_SECONDS)
         .await?;
@@ -238,7 +190,7 @@ async fn heavy_identical_chunk_upload_completes() -> eyre::Result<()> {
 
     let data = vec![0_u8; 4 * CHUNK_SIZE];
     let tx = node.post_publish_data_tx(&signer, data.clone()).await?;
-    upload_all_chunks(&node, &tx, &data).await;
+    node.upload_chunks(&tx).await?;
 
     node.wait_for_ingress_proofs(vec![tx.header.id], WAIT_SECONDS)
         .await?;
@@ -331,7 +283,7 @@ async fn heavy_same_root_two_sizes_do_not_block_each_other(
         Ok(())
     })?;
 
-    upload_all_chunks(&node, &honest, &honest_data).await;
+    node.upload_chunks(&honest).await?;
 
     node.wait_for_ingress_proofs(vec![honest.header.id], WAIT_SECONDS)
         .await?;

@@ -5,7 +5,7 @@ use actix_web::{
     web::{self},
 };
 
-use awc::http::StatusCode;
+use actix_web::http::StatusCode;
 use irys_types::{ChunkFormat, DataCommitment, H256};
 use serde::Deserialize;
 use tracing::debug;

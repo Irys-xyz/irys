@@ -2,8 +2,8 @@ use crate::ApiState;
 #[path = "storage_capacity.rs"]
 pub mod capacity;
 use crate::error::ApiError;
+use actix_web::http::StatusCode;
 use actix_web::web::{self, Data, Json, Path, Query};
-use awc::http::StatusCode;
 use irys_actors::chunk_fetcher::{
     MAX_PERSISTED_QUERY_ENTRIES, PersistedOffsetsResponse, PersistedQueryEntry,
 };

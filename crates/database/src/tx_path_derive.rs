@@ -10,9 +10,8 @@ use std::time::{Duration, Instant};
 
 use eyre::eyre;
 use irys_types::{
-    ChunkDataPath, DataCommitment, DataLedger, DataRoot, DataTransactionHeader,
-    DataTransactionLedger, H256, PartitionChunkOffset, TxChunkOffset, TxPath, TxRootProof,
-    checked_tx_chunk_count,
+    DataCommitment, DataLedger, DataRoot, DataTransactionHeader, DataTransactionLedger, H256,
+    TxChunkOffset, TxRootProof, checked_tx_chunk_count,
     data_tree::{
         Geometry, NotedProof, NotedRoot, NotedTree, TxRootDomain, TxRootEntry, data_commitment,
         verify_data_chunk,
@@ -24,7 +23,6 @@ use reth_db::cursor::DbCursorRO as _;
 use reth_db::transaction::DbTx;
 
 use crate::db::IrysDatabaseExt as _;
-use crate::submodule::{SubmoduleIndex, SubmoduleStore as _};
 use crate::tables::{IrysBlockIndexItems, MigratedBlockHashes};
 use crate::{
     block_header_by_hash, block_index_item_by_height, block_index_latest_height,
@@ -516,20 +514,6 @@ pub fn consensus_is_behind(err: &eyre::Report) -> bool {
     err.downcast_ref::<DeriveError>().is_some()
 }
 
-/// Chunk count of `ledger` at the latest migrated height.
-///
-/// An empty block index is an error. A ledger with no row at that height is
-/// an error. An offset is covered only when it is strictly below this total,
-/// the same bound [`locate_block`] uses.
-pub(crate) fn ledger_frontier(db: &DatabaseEnv, ledger: DataLedger) -> eyre::Result<u64> {
-    db.view_eyre(|tx| {
-        let anchor = block_index_latest_height(tx)?.ok_or_else(|| eyre!("block index is empty"))?;
-        let anchor_item = block_index_item_by_height(tx, &anchor)?;
-        ledger_total(&anchor_item.ledgers, ledger)
-            .ok_or_else(|| eyre!("ledger {ledger} is inactive at anchor height {anchor}"))
-    })
-}
-
 fn ledger_tx_ids(header: &irys_types::IrysBlockHeader, ledger: DataLedger) -> Vec<H256> {
     header
         .data_ledgers
@@ -709,28 +693,6 @@ pub fn collect_data_spans(db: &DatabaseEnv) -> eyre::Result<Vec<LedgerSpan>> {
             }
         }
         spans_from_index(&hashes, &mut rows_by_height)
-    })
-}
-
-/// Mining's one-offset path read: interval row, tx-path bytes, data-path bytes.
-///
-/// An offset with a tx-path interval but no data-path hash yields `(None, None)`,
-/// because `path_hashes_in_inclusive_range` omits that offset.
-pub fn read_stored_tx_data_path(
-    index: &SubmoduleIndex,
-    offset: PartitionChunkOffset,
-) -> eyre::Result<(Option<TxPath>, Option<ChunkDataPath>)> {
-    index.view(|read| {
-        let rows = read.path_hashes_in_inclusive_range(offset, offset)?;
-        let Some((_, hashes)) = rows.into_iter().next() else {
-            return Ok((None, None));
-        };
-        let tx_path = match hashes.tx_path_hash {
-            Some(path_hash) => read.get_full_tx_path(path_hash)?,
-            None => None,
-        };
-        let data_path = read.get_data_path_by_offset(offset)?;
-        Ok((tx_path, data_path))
     })
 }
 
@@ -1166,454 +1128,361 @@ pub fn tx_path_hash(tx_entry_hash: H256, proof: &[u8]) -> H256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        TxPathBlockCache, build_tx_root_proof, consensus_is_behind, derive_tx_path_at_offset,
-        derive_tx_path_at_offset_cached, derive_tx_path_synthetic, read_stored_tx_data_path,
-        tx_header_schema, tx_path_hash,
-    };
-    use crate::db::IrysDatabaseExt as _;
-    use crate::submodule::{SubmoduleIndex, SubmoduleStore as _};
-    use crate::tables::ConsensusTables;
+    use super::*;
+    use crate::metadata::MetadataKey;
+    use crate::tables::{ConsensusTables, IrysBlockHeaders, IrysDataTxHeaders, Metadata};
     use crate::{
         IrysDatabaseArgs as _, insert_block_header, insert_block_index_items_for_block,
         insert_tx_header, open_or_create_db,
     };
     use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::DataRoot;
-    use irys_types::data_tree::Geometry;
-    use irys_types::{
-        DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List, IrysBlockHeader,
-        PartitionChunkOffset, TxChunkOffset, TxRootProof, expected_chunk_byte_range,
-    };
+    use irys_types::{DatabaseVersion, H256List, IrysBlockHeader};
     use reth_db::mdbx::DatabaseArguments;
+    use reth_db::transaction::DbTxMut as _;
+    use reth_db_api::tables::{RawKey, RawTable, RawValue};
 
-    const TEST_CHUNK_SIZE: u64 = 32;
+    const CS: u64 = 32;
 
     fn hid(n: u64) -> H256 {
-        let mut bytes = [0_u8; 32];
-        bytes[..8].copy_from_slice(&n.to_be_bytes());
-        H256::from(bytes)
+        H256::from_low_u64_be(n)
     }
 
     fn tx_at(n: u64, size: u64) -> DataTransactionHeader {
-        let mut header = DataTransactionHeader::default();
-        header.id = hid(n);
-        header.data_root = DataRoot(hid(n.saturating_add(100)));
-        header.data_size = size;
-        header
+        let mut h = DataTransactionHeader::default();
+        h.id = hid(n);
+        h.data_root = DataRoot(hid(n.saturating_add(100)));
+        h.data_size = size;
+        h
     }
 
-    #[test]
-    fn assign_tx_index_rejects_a_span_that_differs_from_the_tree_total() {
-        let chunk_size = 32;
-        let headers = vec![tx_at(1, 32), tx_at(2, 32)];
-        // Two chunks end at ledger total 12. A previous index of 9 makes the
-        // span 3. Offset 10 is inside that overlap: the stale walk would give
-        // it to the second tx.
-        let shifted = super::BlockBounds {
-            height: 1,
-            block_hash: hid(1),
-            start: 9,
-            end: 12,
-        };
-        let overlap = super::assign_tx_index(&headers, &shifted, 10, chunk_size)
-            .expect_err("span 3 is not the tree total 2");
-        assert!(overlap.to_string().contains("index span"), "{overlap}");
-        assert!(!consensus_is_behind(&overlap), "{overlap}");
-
-        let wide = super::BlockBounds {
-            height: 1,
-            block_hash: hid(1),
-            start: 10,
-            end: 14,
-        };
-        let wide_err = super::assign_tx_index(&headers, &wide, 10, chunk_size)
-            .expect_err("span 4 is not the tree total 2");
-        assert!(wide_err.to_string().contains("index span"), "{wide_err}");
-
-        let exact = super::BlockBounds {
-            height: 1,
-            block_hash: hid(1),
-            start: 10,
-            end: 12,
-        };
-        assert_eq!(
-            super::assign_tx_index(&headers, &exact, 10, chunk_size).expect("first"),
-            (0, 10)
-        );
-        assert_eq!(
-            super::assign_tx_index(&headers, &exact, 11, chunk_size).expect("second"),
-            (1, 11)
-        );
-    }
-
-    fn publish_chain(previous: u64, total: u64) -> (tempfile::TempDir, reth_db::DatabaseEnv) {
+    fn open_db() -> (irys_testing_utils::utils::tempfile::TempDir, DatabaseEnv) {
         let dir = TempDirBuilder::new().build();
         let db = open_or_create_db(
             dir.path(),
             ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
+            DatabaseArguments::irys_testing().unwrap(),
         )
-        .expect("open db");
-        let txs = [tx_at(1, 32), tx_at(2, 32)];
-        let blocks = [
-            block_with(0, &[], previous, &[], 0),
-            block_with(1, &txs, total, &[], 0),
-        ];
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
-            for header in &txs {
-                insert_tx_header(tx, header)?;
-            }
-            for block in &blocks {
-                insert_block_header(tx, block)?;
-                insert_block_index_items_for_block(tx, block)?;
-            }
-            Ok(())
-        })
-        .expect("write chain");
+        .unwrap();
         (dir, db)
     }
 
-    #[test]
-    fn shifted_index_start_is_rejected_cached_and_uncached() {
-        let (_dir, shifted) = publish_chain(9, 12);
-        let uncached = derive_tx_path_at_offset(&shifted, DataLedger::Publish, 10, 32)
-            .expect_err("uncached stale start");
-        assert!(uncached.to_string().contains("index span"), "{uncached}");
-        assert!(!consensus_is_behind(&uncached), "{uncached}");
-        let mut cache = TxPathBlockCache::new();
-        let cached =
-            derive_tx_path_at_offset_cached(&shifted, &mut cache, DataLedger::Publish, 10, 32)
-                .expect_err("cached stale start");
-        assert!(cached.to_string().contains("index span"), "{cached}");
+    fn set_ledger(
+        block: &mut IrysBlockHeader,
+        ledger: DataLedger,
+        txs: &[DataTransactionHeader],
+        total: u64,
+    ) {
+        let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, CS).unwrap();
+        let slot = block
+            .data_ledgers
+            .iter_mut()
+            .find(|item| item.ledger_id == ledger.get_id())
+            .unwrap();
+        slot.tx_ids = H256List(txs.iter().map(|h| h.id).collect());
+        slot.tx_root = root;
+        slot.total_chunks = total;
+    }
 
-        let (_honest_dir, honest) = publish_chain(10, 12);
-        for (offset, tx_index) in [(10_u64, 0_usize), (11, 1)] {
-            let derived =
-                derive_tx_path_at_offset(&honest, DataLedger::Publish, offset, 32).expect("derive");
-            assert_eq!(derived.tx_index, tx_index, "offset {offset}");
-            let mut cache = TxPathBlockCache::new();
-            let derived = derive_tx_path_at_offset_cached(
-                &honest,
-                &mut cache,
-                DataLedger::Publish,
-                offset,
-                32,
-            )
-            .expect("cached derive");
-            assert_eq!(derived.tx_index, tx_index, "cached offset {offset}");
+    fn block_with(
+        height: u64,
+        publish: &[DataTransactionHeader],
+        pub_total: u64,
+        submit: &[DataTransactionHeader],
+        sub_total: u64,
+    ) -> IrysBlockHeader {
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = height;
+        block.block_hash = hid(height.saturating_add(1));
+        set_ledger(&mut block, DataLedger::Publish, publish, pub_total);
+        set_ledger(&mut block, DataLedger::Submit, submit, sub_total);
+        block
+    }
+
+    fn write_chain(db: &DatabaseEnv, txs: &[DataTransactionHeader], blocks: &[IrysBlockHeader]) {
+        db.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+            for h in txs {
+                insert_tx_header(tx, h)?;
+            }
+            for b in blocks {
+                insert_block_header(tx, b)?;
+                insert_block_index_items_for_block(tx, b)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn put_legacy_header<T: reth_db::table::Table<Key: Clone>>(
+        tx: &impl reth_db_api::transaction::DbTxMut,
+        key: T::Key,
+        value: &impl irys_types::Compact,
+    ) -> eyre::Result<()> {
+        let mut bytes = Vec::new();
+        irys_types::Compact::to_compact(value, &mut bytes);
+        tx.put::<RawTable<T>>(RawKey::new(key), RawValue::from_vec(bytes))?;
+        Ok(())
+    }
+
+    fn data_tree(size: u64) -> (H256, Vec<Vec<u8>>) {
+        let bytes = vec![0x5A_u8; usize::try_from(size).unwrap_or(0)];
+        let tree = irys_data_tree::DataTree::from_bytes(Geometry::TESTING, &bytes).unwrap();
+        let proofs = (0..tree.chunk_count())
+            .map(|i| tree.chunk_proof(i).unwrap().into_bytes())
+            .collect();
+        (H256(*tree.data_root().as_bytes()), proofs)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "test fixture builder")]
+    fn make_derived(
+        height: u64,
+        tx_index: usize,
+        tx_count: usize,
+        h: &DataTransactionHeader,
+        data_root: H256,
+        tx_root: H256,
+        ledger_start: u64,
+        tx_ledger_start: u64,
+        tx_chunk_start: u64,
+        proof: TxRootProof,
+    ) -> DerivedTxPath {
+        DerivedTxPath {
+            height,
+            block_hash: hid(height),
+            ledger: DataLedger::Publish,
+            tx_index,
+            tx_id: h.id,
+            tx_count,
+            data_root,
+            tx_root,
+            ledger_start,
+            tx_ledger_start,
+            tx_chunk_start,
+            data_size: h.data_size,
+            prefix_size: h.prefix_size,
+            metadata_format: h.metadata_format,
+            proof,
+            db_nanos: 0,
+            cpu_nanos: 0,
         }
     }
 
     #[test]
-    fn index_end_must_match_the_header_total() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let txs = [tx_at(1, 32), tx_at(2, 32)];
-        // Index end 13 and start 11 keep a span of 2, equal to the tree.
-        // The stored header total is 12.
-        let mut indexed = block_with(1, &txs, 13, &[], 0);
-        let genesis = block_with(0, &[], 11, &[], 0);
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
-            for header in &txs {
-                insert_tx_header(tx, header)?;
-            }
-            insert_block_header(tx, &genesis)?;
-            insert_block_index_items_for_block(tx, &genesis)?;
-            insert_block_header(tx, &indexed)?;
-            insert_block_index_items_for_block(tx, &indexed)?;
-            indexed
-                .data_ledgers
-                .iter_mut()
-                .find(|item| item.ledger_id == DataLedger::Publish.get_id())
-                .expect("publish ledger")
-                .total_chunks = 12;
-            insert_block_header(tx, &indexed)?;
-            Ok(())
-        })
-        .expect("write mismatched end");
+    fn index_span_and_header_end_validation() {
+        let headers = [tx_at(1, CS), tx_at(2, CS)];
+        let bounds = |start, end| BlockBounds {
+            height: 1,
+            block_hash: hid(1),
+            start,
+            end,
+        };
+        // Shifted or overly wide spans fail assign_tx_index; exact span maps each offset.
+        for (start, end) in [(9, 12), (10, 14)] {
+            let err = assign_tx_index(&headers, &bounds(start, end), 10, CS).unwrap_err();
+            assert!(err.to_string().contains("index span") && !consensus_is_behind(&err));
+        }
+        assert_eq!(
+            assign_tx_index(&headers, &bounds(10, 12), 10, CS).unwrap(),
+            (0, 10)
+        );
+        assert_eq!(
+            assign_tx_index(&headers, &bounds(10, 12), 11, CS).unwrap(),
+            (1, 11)
+        );
 
-        let uncached = derive_tx_path_at_offset(&db, DataLedger::Publish, 11, 32)
-            .expect_err("index end differs");
-        assert!(uncached.to_string().contains("index end"), "{uncached}");
+        let check_err = |db: &DatabaseEnv, off: u64, needle: &str| {
+            let err = derive_tx_path_at_offset(db, DataLedger::Publish, off, CS).unwrap_err();
+            assert!(err.to_string().contains(needle) && !consensus_is_behind(&err));
+            let mut cache = TxPathBlockCache::new();
+            let err = derive_tx_path_at_offset_cached(db, &mut cache, DataLedger::Publish, off, CS)
+                .unwrap_err();
+            assert!(err.to_string().contains(needle));
+        };
+
+        // Shifted start rejected both uncached and cached; honest chain succeeds both ways.
+        let (_d1, shifted) = open_db();
+        write_chain(
+            &shifted,
+            &headers,
+            &[
+                block_with(0, &[], 9, &[], 0),
+                block_with(1, &headers, 12, &[], 0),
+            ],
+        );
+        check_err(&shifted, 10, "index span");
+
+        let (_d2, honest) = open_db();
+        write_chain(
+            &honest,
+            &headers,
+            &[
+                block_with(0, &[], 10, &[], 0),
+                block_with(1, &headers, 12, &[], 0),
+            ],
+        );
         let mut cache = TxPathBlockCache::new();
-        let cached = derive_tx_path_at_offset_cached(&db, &mut cache, DataLedger::Publish, 11, 32)
-            .expect_err("cached index end differs");
-        assert!(cached.to_string().contains("index end"), "{cached}");
+        for (off, idx) in [(10_u64, 0_usize), (11, 1)] {
+            assert_eq!(
+                derive_tx_path_at_offset(&honest, DataLedger::Publish, off, CS)
+                    .unwrap()
+                    .tx_index,
+                idx
+            );
+            assert_eq!(
+                derive_tx_path_at_offset_cached(&honest, &mut cache, DataLedger::Publish, off, CS)
+                    .unwrap()
+                    .tx_index,
+                idx
+            );
+        }
+
+        // Index end 13 != header total 12 (even with valid span 2) fails both cached and uncached.
+        let (_d3, mismatched) = open_db();
+        let mut indexed = block_with(1, &headers, 13, &[], 0);
+        write_chain(
+            &mismatched,
+            &headers,
+            &[block_with(0, &[], 11, &[], 0), indexed.clone()],
+        );
+        indexed.data_ledgers[DataLedger::Publish].total_chunks = 12;
+        mismatched
+            .update_eyre(|tx| insert_block_header(tx, &indexed))
+            .unwrap();
+        check_err(&mismatched, 11, "index end");
     }
 
-    /// Frontier skip is a typed error. The same words in another report are not.
     #[test]
     fn consensus_behind_is_typed_not_a_substring() {
-        let decoy =
-            eyre::eyre!("block header storage inconsistent: the previous header is missing");
-        assert!(
-            !consensus_is_behind(&decoy),
-            "an unrelated missing-header report is a hard error"
-        );
-        let words = eyre::eyre!("offset 9 is past ledger publish frontier 4 at height 2");
-        assert!(
-            !consensus_is_behind(&words),
-            "those words in a plain report are not a frontier skip"
-        );
+        for msg in [
+            "block header storage inconsistent: the previous header is missing",
+            "offset 9 is past ledger publish frontier 4 at height 2",
+        ] {
+            assert!(!consensus_is_behind(&eyre!("{msg}")));
+        }
 
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-
-        let empty =
-            derive_tx_path_at_offset(&db, DataLedger::Publish, 0, 32).expect_err("empty index");
-        assert!(
-            consensus_is_behind(&empty),
-            "an empty block index is behind: {empty}"
-        );
-        assert!(
-            empty.to_string().contains("block index is empty"),
-            "{empty}"
-        );
+        let (_dir, db) = open_db();
+        let empty = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, CS).unwrap_err();
+        assert!(consensus_is_behind(&empty) && empty.to_string().contains("block index is empty"));
 
         let block = block_with(0, &[], 4, &[], 0);
-        let block_hash = block.block_hash;
-        db.update_eyre(|tx| {
-            insert_block_header(tx, &block)?;
-            insert_block_index_items_for_block(tx, &block)?;
-            Ok(())
-        })
-        .expect("write one block");
+        write_chain(&db, &[], std::slice::from_ref(&block));
 
-        let past = derive_tx_path_at_offset(&db, DataLedger::Publish, 5, 32)
-            .expect_err("past the frontier");
-        assert!(
-            consensus_is_behind(&past),
-            "an offset past the frontier is behind: {past}"
-        );
-        assert!(past.to_string().contains("is past ledger"), "{past}");
+        let past = derive_tx_path_at_offset(&db, DataLedger::Publish, 5, CS).unwrap_err();
+        assert!(consensus_is_behind(&past) && past.to_string().contains("is past ledger"));
 
-        let inactive = derive_tx_path_at_offset(&db, DataLedger::OneYear, 0, 32)
-            .expect_err("ledger has no row");
-        assert!(
-            !consensus_is_behind(&inactive),
-            "an inactive ledger is a hard error: {inactive}"
-        );
-        assert!(inactive.to_string().contains("inactive"), "{inactive}");
+        let inactive = derive_tx_path_at_offset(&db, DataLedger::OneYear, 0, CS).unwrap_err();
+        assert!(!consensus_is_behind(&inactive) && inactive.to_string().contains("inactive"));
 
         db.update_eyre(|tx| {
-            use crate::tables::IrysBlockHeaders;
-            use reth_db::transaction::DbTxMut as _;
-            tx.delete::<IrysBlockHeaders>(block_hash, None)?;
+            tx.delete::<IrysBlockHeaders>(block.block_hash, None)?;
             Ok(())
         })
-        .expect("drop the header");
-        let missing = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, 32)
-            .expect_err("header row is gone");
+        .unwrap();
+        let missing = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, CS).unwrap_err();
         assert!(
-            consensus_is_behind(&missing),
-            "a missing block header is behind: {missing}"
+            consensus_is_behind(&missing)
+                && missing.to_string().contains("block header")
+                && missing.to_string().contains("missing")
         );
-        assert!(missing.to_string().contains("block header"), "{missing}");
-        assert!(missing.to_string().contains("missing"), "{missing}");
     }
 
     #[test]
     fn cross_check_accepts_the_miners_data_path_and_rejects_a_mismatch() {
-        let chunk_size = 32_u64;
-        let tree = irys_data_tree::DataTree::from_bytes(
-            Geometry::TESTING,
-            &vec![7_u8; chunk_size as usize],
-        )
-        .expect("data tree");
+        let chunk_data = vec![7_u8; CS as usize];
+        let tree = irys_data_tree::DataTree::from_bytes(Geometry::TESTING, &chunk_data).unwrap();
         let data_root = H256(*tree.data_root().as_bytes());
-        let data_path = tree.chunk_proof(0).expect("chunk proof");
-        let mut header = tx_at(1, chunk_size);
+        let data_path = tree.chunk_proof(0).unwrap();
+        let mut header = tx_at(1, CS);
         header.data_root = DataRoot(data_root);
         let (tx_root, proof, _) = build_tx_root_proof(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&header),
             0,
-            chunk_size,
+            CS,
         )
-        .expect("tx path");
-        let derived = super::DerivedTxPath {
-            height: 4,
-            block_hash: hid(4),
-            ledger: DataLedger::Publish,
-            tx_index: 0,
-            tx_id: header.id,
-            tx_count: 1,
-            data_root,
-            tx_root,
-            ledger_start: 8,
-            tx_ledger_start: 8,
-            tx_chunk_start: 0,
-            data_size: chunk_size,
-            prefix_size: header.prefix_size,
-            metadata_format: header.metadata_format,
-            proof,
-            db_nanos: 0,
-            cpu_nanos: 0,
-        };
-        let placement = super::PlacementCheck {
-            data_commitment: super::data_commitment(
-                &Geometry::TESTING,
-                DataRoot(data_root),
-                chunk_size,
-            ),
+        .unwrap();
+        let derived = make_derived(4, 0, 1, &header, data_root, tx_root, 8, 8, 0, proof);
+        let placement = PlacementCheck {
+            data_commitment: data_commitment(&Geometry::TESTING, DataRoot(data_root), CS),
             ledger: Some(DataLedger::Publish.get_id()),
             block_height: Some(4),
             tx_index: Some(0),
         };
-        let geometry = Geometry::TESTING;
-        let chunk_data = vec![7_u8; chunk_size as usize];
-        super::cross_check_derived(
-            &derived,
-            8,
-            &geometry,
-            &data_path,
-            &chunk_data,
-            Some(placement),
-        )
-        .expect("matching path");
+        let check = |d: &DerivedTxPath, path: &[u8], bytes: &[u8], p: PlacementCheck| {
+            cross_check_derived(d, 8, &Geometry::TESTING, path, bytes, Some(p))
+        };
 
-        let mut inconsistent_start = derived.clone();
-        inconsistent_start.tx_ledger_start += 1;
-        let mismatch = super::cross_check_derived(
-            &inconsistent_start,
-            8,
-            &geometry,
-            &data_path,
-            &chunk_data,
-            Some(placement),
-        )
-        .expect_err("inconsistent transaction start");
+        check(&derived, &data_path, &chunk_data, placement).unwrap();
+
+        let mut bad_start = derived.clone();
+        bad_start.tx_ledger_start += 1;
         assert!(
-            mismatch.to_string().contains("tx ledger start"),
-            "{mismatch}"
+            check(&bad_start, &data_path, &chunk_data, placement)
+                .unwrap_err()
+                .to_string()
+                .contains("tx ledger start")
         );
 
-        let wrong = super::cross_check_derived(
-            &derived,
-            8,
-            &geometry,
-            &[1, 2, 3],
-            &chunk_data,
-            Some(placement),
-        )
-        .expect_err("bad data path");
-        assert!(wrong.to_string().contains("data_root mismatch"), "{wrong}");
-        // The drop counter label matches on this text.
+        let wrong_path = check(&derived, &[1, 2, 3], &chunk_data, placement).unwrap_err();
+        assert!(wrong_path.to_string().contains("data_root mismatch"));
         assert_eq!(
-            irys_types::block_production::TxPathError::Failed(wrong.to_string()).metric_reason(),
+            irys_types::block_production::TxPathError::Failed(wrong_path.to_string())
+                .metric_reason(),
             "data_root_mismatch"
         );
-
-        let other_bytes = vec![8_u8; chunk_size as usize];
-        let wrong_bytes = super::cross_check_derived(
-            &derived,
-            8,
-            &geometry,
-            &data_path,
-            &other_bytes,
-            Some(placement),
-        )
-        .expect_err("other chunk bytes");
         assert!(
-            wrong_bytes.to_string().contains("data_root mismatch"),
-            "{wrong_bytes}"
+            check(&derived, &data_path, &vec![8_u8; CS as usize], placement)
+                .unwrap_err()
+                .to_string()
+                .contains("data_root mismatch")
         );
 
-        let moved = super::PlacementCheck {
-            tx_index: Some(1),
-            ..placement
-        };
-        let mismatch = super::cross_check_derived(
-            &derived,
-            8,
-            &geometry,
-            &data_path,
-            &chunk_data,
-            Some(moved),
-        )
-        .expect_err("placement");
-        assert!(
-            mismatch.to_string().contains("placement mismatch"),
-            "{mismatch}"
-        );
-
-        // Same root under another data_size is another commitment.
-        let other_size = super::PlacementCheck {
-            data_commitment: super::data_commitment(&geometry, DataRoot(data_root), chunk_size * 2),
+        let other_size = PlacementCheck {
+            data_commitment: data_commitment(&Geometry::TESTING, DataRoot(data_root), CS * 2),
             ..placement
         };
         assert_ne!(other_size.data_commitment, placement.data_commitment);
-        let mismatch = super::cross_check_derived(
-            &derived,
-            8,
-            &geometry,
-            &data_path,
-            &chunk_data,
-            Some(other_size),
-        )
-        .expect_err("same root, other size");
-        assert!(
-            mismatch.to_string().contains("placement mismatch"),
-            "{mismatch}"
-        );
-    }
-
-    fn headers_sized(count: usize) -> Vec<DataTransactionHeader> {
-        (0..count)
-            .map(|index| {
-                let size = 1 + u64::try_from((index * 13) % 200).unwrap_or(1);
-                tx_at(u64::try_from(index).unwrap_or(0).saturating_add(1), size)
-            })
-            .collect()
+        for bad_placement in [
+            PlacementCheck {
+                tx_index: Some(1),
+                ..placement
+            },
+            other_size,
+        ] {
+            assert!(
+                check(&derived, &data_path, &chunk_data, bad_placement)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("placement mismatch")
+            );
+        }
     }
 
     #[test]
     fn proof_at_matches_merklize_tx_root() {
         for count in 1..=64 {
-            let headers = headers_sized(count);
-            let (root, all) = DataTransactionLedger::merklize_tx_root(
-                DataLedger::Publish.get_id(),
-                &headers,
-                TEST_CHUNK_SIZE,
-            )
-            .expect("tree");
+            let headers: Vec<_> = (0..count)
+                .map(|i| tx_at(i as u64 + 1, 1 + ((i * 13) % 200) as u64))
+                .collect();
+            let (root, all) =
+                DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers, CS)
+                    .unwrap();
             assert_eq!(all.len(), count);
-            for index in 0..count {
-                let (one_root, one, _) = build_tx_root_proof(
-                    DataLedger::Publish.get_id(),
-                    &headers,
-                    index,
-                    TEST_CHUNK_SIZE,
-                )
-                .expect("one proof");
-                assert_eq!(one_root, root);
-                assert_eq!(one, all[index], "count {count} index {index}");
+            for (i, expected) in all.iter().enumerate() {
+                let (one_root, one, _) =
+                    build_tx_root_proof(DataLedger::Publish.get_id(), &headers, i, CS).unwrap();
+                assert_eq!(
+                    (one_root, &one),
+                    (root, expected),
+                    "count {count} index {i}"
+                );
             }
         }
     }
 
-    /// Producer cross-check versus the validator's whole-chunk mapping.
-    ///
-    /// Every chunk of an honest layout passes both, however unaligned the txs
-    /// before it. The proof bytes match `merklize_tx_root`, the addressed data
-    /// chunk is the chunk `assign_tx_index` selected, and the miner prefix
-    /// length equals the validator's chunk span.
+    /// Producer cross-check versus the validator's whole-chunk mapping across unaligned sizes.
     #[test]
     fn unaligned_offsets_agree_with_the_validator() {
-        let chunk_size = 32_u64;
         let patterns: &[(&str, &[u64], u64, Option<&[bool]>)] = &[
             ("one-partial", &[40], 0, Some(&[true, true])),
             ("one-byte", &[1], 0, Some(&[true])),
@@ -1634,933 +1503,409 @@ mod tests {
             ("five-leaves", &[40, 32, 1, 64, 33], 3, None),
             ("four-widths", &[10, 20, 32, 31], 10, None),
         ];
+        let geometry = Geometry::TESTING;
         for &(name, sizes, start, expected) in patterns {
-            agree_on_pattern(name, sizes, start, chunk_size, expected);
-        }
-    }
-
-    fn agree_on_pattern(
-        name: &str,
-        sizes: &[u64],
-        start: u64,
-        chunk_size: u64,
-        expected: Option<&[bool]>,
-    ) {
-        let mut headers = Vec::with_capacity(sizes.len());
-        let mut chunk_total = 0_u64;
-        for (index, &size) in sizes.iter().enumerate() {
-            let mut header = tx_at(u64::try_from(index).unwrap_or(0).saturating_add(1), size);
-            if size > 0 {
-                let (data_root, _) = data_tree(size);
-                header.data_root = DataRoot(data_root);
+            let mut headers = Vec::with_capacity(sizes.len());
+            let mut chunk_total = 0_u64;
+            for (i, &size) in sizes.iter().enumerate() {
+                let mut h = tx_at(i as u64 + 1, size);
+                if size > 0 {
+                    h.data_root = DataRoot(data_tree(size).0);
+                }
+                chunk_total += checked_tx_chunk_count(size, CS).unwrap();
+                headers.push(h);
             }
-            chunk_total = chunk_total.saturating_add(
-                irys_types::checked_tx_chunk_count(size, chunk_size)
-                    .expect("test chunk size is positive"),
-            );
-            headers.push(header);
-        }
-        let bounds = super::BlockBounds {
-            height: 1,
-            block_hash: hid(1),
-            start,
-            end: start.saturating_add(chunk_total),
-        };
-        let (merkle_root, merkle_proofs) = DataTransactionLedger::merklize_tx_root(
-            DataLedger::Publish.get_id(),
-            &headers,
-            chunk_size,
-        )
-        .expect("tree");
-        let mut accepted = Vec::new();
-        for offset in start..bounds.end {
-            let (tx_index, tx_start) =
-                super::assign_tx_index(&headers, &bounds, offset, chunk_size)
-                    .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
-            let (tx_root, proof, block_total) =
-                build_tx_root_proof(DataLedger::Publish.get_id(), &headers, tx_index, chunk_size)
-                    .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
-            assert_eq!(
-                block_total, chunk_total,
-                "{name} offset {offset} block total must equal the summed chunk count"
-            );
-            assert_eq!(tx_root, merkle_root, "{name} offset {offset} root");
-            assert_eq!(
-                proof.proof, merkle_proofs[tx_index].proof,
-                "{name} offset {offset} proof bytes"
-            );
-            let local = usize::try_from(offset - tx_start).unwrap_or(usize::MAX);
-            let size = headers[tx_index].data_size;
-            let (data_root, data_proofs) = data_tree(size);
-            assert_eq!(headers[tx_index].data_root, DataRoot(data_root));
-            let data_path = &data_proofs[local];
-            let derived = derived_for(
-                &headers, tx_index, &proof, tx_root, data_root, start, tx_start,
-            );
-            let geometry = Geometry::TESTING;
-            assert_eq!(geometry.chunk_size(), chunk_size);
-            let chunk_range =
-                expected_chunk_byte_range(TxChunkOffset::from(offset - tx_start), size, chunk_size)
-                    .expect("chunk range");
-            // `data_tree` fills every byte with 0x5A.
-            let chunk_data = vec![0x5A_u8; (chunk_range.1 - chunk_range.0) as usize];
-            let cross = super::cross_check_derived(
-                &derived,
-                offset,
-                &geometry,
-                data_path,
-                &chunk_data,
-                None,
-            );
-            // The validator checks the same transaction chunk range, then
-            // checks chunk `local` against the derived data commitment.
-            let block_chunk_start =
-                super::tx_chunk_start(&headers, tx_index, chunk_size).expect("chunk start");
-            let validator = super::verify_tx_root_proof_at_offset(
-                &super::NotedRoot::<super::TxRootDomain>::from_header(tx_root.0),
-                tx_index,
-                headers.len(),
-                &super::NotedProof::<super::TxRootDomain>::from_database(proof.proof.clone()),
-                &DataTransactionLedger::tx_root_entry(
-                    DataLedger::Publish.get_id(),
-                    &headers[tx_index],
-                    chunk_size,
-                ),
-                block_chunk_start,
-            )
-            .map_err(eyre::Report::new)
-            .and_then(|_| {
-                let derived_commitment = irys_data_tree::data_commitment(
-                    &geometry,
-                    &irys_data_tree::DataRoot::from(derived.data_root.0),
-                    derived.data_size,
+            let bounds = BlockBounds {
+                height: 1,
+                block_hash: hid(1),
+                start,
+                end: start + chunk_total,
+            };
+            let (merkle_root, merkle_proofs) =
+                DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers, CS)
+                    .unwrap();
+            let mut accepted = Vec::new();
+            for offset in start..bounds.end {
+                let (tx_index, tx_start) = assign_tx_index(&headers, &bounds, offset, CS).unwrap();
+                let (tx_root, proof, block_total) =
+                    build_tx_root_proof(DataLedger::Publish.get_id(), &headers, tx_index, CS)
+                        .unwrap();
+                assert_eq!(
+                    (block_total, tx_root),
+                    (chunk_total, merkle_root),
+                    "{name} {offset}"
                 );
-                irys_data_tree::verify_chunk(
-                    &geometry,
-                    &derived_commitment,
-                    derived.data_size,
-                    u32::try_from(local)?,
-                    &chunk_data,
-                    &irys_data_tree::DataPath::from_database(data_path.clone()),
-                )?;
-                Ok(())
-            });
-            match (cross, validator) {
-                (Ok(()), Ok(())) => {
-                    // The miner unpacks `chunk_len` bytes for this chunk.
-                    let miner_length = geometry
-                        .chunk_len(size, u32::try_from(local).expect("chunk index"))
-                        .expect("chunk length");
-                    assert_eq!(
-                        miner_length,
-                        chunk_range.1 - chunk_range.0,
-                        "{name} offset {offset} miner chunk length"
+                assert_eq!(proof.proof, merkle_proofs[tx_index].proof);
+                let local = usize::try_from(offset - tx_start).unwrap();
+                let size = headers[tx_index].data_size;
+                let (data_root, data_proofs) = data_tree(size);
+                let data_path = &data_proofs[local];
+                let block_chunk_start = tx_chunk_start(&headers, tx_index, CS).unwrap();
+                let derived = make_derived(
+                    1,
+                    tx_index,
+                    headers.len(),
+                    &headers[tx_index],
+                    data_root,
+                    tx_root,
+                    start,
+                    tx_start,
+                    block_chunk_start,
+                    proof.clone(),
+                );
+                let range =
+                    expected_chunk_byte_range(TxChunkOffset::from(offset - tx_start), size, CS)
+                        .unwrap();
+                let chunk_data = vec![0x5A_u8; (range.1 - range.0) as usize];
+                let cross =
+                    cross_check_derived(&derived, offset, &geometry, data_path, &chunk_data, None);
+                let validator = verify_tx_root_proof_at_offset(
+                    &NotedRoot::<TxRootDomain>::from_header(tx_root.0),
+                    tx_index,
+                    headers.len(),
+                    &NotedProof::<TxRootDomain>::from_database(proof.proof),
+                    &DataTransactionLedger::tx_root_entry(
+                        DataLedger::Publish.get_id(),
+                        &headers[tx_index],
+                        CS,
+                    ),
+                    block_chunk_start,
+                )
+                .map_err(eyre::Report::new)
+                .and_then(|_| {
+                    let dc = irys_data_tree::data_commitment(
+                        &geometry,
+                        &irys_data_tree::DataRoot::from(derived.data_root.0),
+                        derived.data_size,
                     );
-                    accepted.push(true);
-                }
-                (Err(cross_error), Err(_)) => {
-                    let text = cross_error.to_string();
-                    assert!(
-                        text.contains("does not prove offset")
-                            || text.contains("data_root mismatch")
-                            || text.contains("range does not"),
-                        "{name} offset {offset}: {text}"
-                    );
-                    accepted.push(false);
-                }
-                (Ok(()), Err(error)) => {
-                    panic!("{name} offset {offset}: cross ok, validator {error}")
-                }
-                (Err(error), Ok(_)) => {
-                    panic!("{name} offset {offset}: validator ok, cross {error}")
+                    irys_data_tree::verify_chunk(
+                        &geometry,
+                        &dc,
+                        derived.data_size,
+                        u32::try_from(local)?,
+                        &chunk_data,
+                        &irys_data_tree::DataPath::from_database(data_path.clone()),
+                    )?;
+                    Ok(())
+                });
+                match (cross, validator) {
+                    (Ok(()), Ok(())) => {
+                        assert_eq!(
+                            geometry
+                                .chunk_len(size, u32::try_from(local).unwrap())
+                                .unwrap(),
+                            range.1 - range.0
+                        );
+                        accepted.push(true);
+                    }
+                    (Err(e), Err(_)) => {
+                        let t = e.to_string();
+                        assert!(
+                            t.contains("does not prove offset")
+                                || t.contains("data_root mismatch")
+                                || t.contains("range does not"),
+                            "{t}"
+                        );
+                        accepted.push(false);
+                    }
+                    (a, b) => panic!("{name} offset {offset}: cross={a:?}, validator={b:?}"),
                 }
             }
+            if let Some(exp) = expected {
+                assert_eq!(accepted, exp, "{name}");
+            }
         }
-        if let Some(expected) = expected {
-            assert_eq!(accepted, expected, "{name}");
-        }
-    }
-
-    /// The v2 data tree of `size` bytes of 0x5A under the testing geometry:
-    /// its root and every chunk proof.
-    fn data_tree(size: u64) -> (H256, Vec<Vec<u8>>) {
-        let bytes = vec![0x5A_u8; usize::try_from(size).unwrap_or(0)];
-        let tree =
-            irys_data_tree::DataTree::from_bytes(Geometry::TESTING, &bytes).expect("data tree");
-        let proofs = (0..tree.chunk_count())
-            .map(|chunk_index| {
-                tree.chunk_proof(chunk_index)
-                    .expect("chunk proof")
-                    .into_bytes()
-            })
-            .collect();
-        (H256(*tree.data_root().as_bytes()), proofs)
-    }
-
-    fn derived_for(
-        headers: &[DataTransactionHeader],
-        tx_index: usize,
-        proof: &TxRootProof,
-        tx_root: H256,
-        data_root: H256,
-        ledger_start: u64,
-        tx_ledger_start: u64,
-    ) -> super::DerivedTxPath {
-        super::DerivedTxPath {
-            height: 1,
-            block_hash: hid(1),
-            ledger: DataLedger::Publish,
-            tx_index,
-            tx_id: headers[tx_index].id,
-            tx_count: headers.len(),
-            data_root,
-            tx_root,
-            ledger_start,
-            tx_ledger_start,
-            tx_chunk_start: super::tx_chunk_start(headers, tx_index, TEST_CHUNK_SIZE)
-                .expect("chunk start"),
-            data_size: headers[tx_index].data_size,
-            prefix_size: headers[tx_index].prefix_size,
-            metadata_format: headers[tx_index].metadata_format,
-            proof: proof.clone(),
-            db_nanos: 0,
-            cpu_nanos: 0,
-        }
-    }
-
-    fn set_ledger(
-        block: &mut IrysBlockHeader,
-        ledger: DataLedger,
-        txs: &[DataTransactionHeader],
-        total: u64,
-    ) {
-        let (root, _) =
-            DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, TEST_CHUNK_SIZE)
-                .expect("fixture tree");
-        let slot = block
-            .data_ledgers
-            .iter_mut()
-            .find(|item| item.ledger_id == ledger.get_id())
-            .expect("mock header has the ledger");
-        slot.tx_ids = H256List(txs.iter().map(|header| header.id).collect());
-        slot.tx_root = root;
-        slot.total_chunks = total;
-    }
-
-    fn block_with(
-        height: u64,
-        publish: &[DataTransactionHeader],
-        publish_total: u64,
-        submit: &[DataTransactionHeader],
-        submit_total: u64,
-    ) -> IrysBlockHeader {
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.height = height;
-        block.block_hash = hid(height.saturating_add(1));
-        set_ledger(&mut block, DataLedger::Publish, publish, publish_total);
-        set_ledger(&mut block, DataLedger::Submit, submit, submit_total);
-        block
     }
 
     #[test]
-    fn derive_matches_merklize_and_maps_offsets() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-
-        let publish_0 = tx_at(1, 32);
-        let publish_1 = tx_at(2, 64);
-        let publish_2 = tx_at(3, 32);
-        let submit_0 = tx_at(4, 32);
-        let publish_3 = tx_at(5, 32);
-        let publish_h1 = [publish_0.clone(), publish_1.clone(), publish_2.clone()];
+    fn derive_maps_offsets_collects_spans_and_records_tracing() {
+        let (_dir, db) = open_db();
+        let (p0, p1, p2, s0, p3) = (
+            tx_at(1, 32),
+            tx_at(2, 64),
+            tx_at(3, 32),
+            tx_at(4, 32),
+            tx_at(5, 32),
+        );
+        let pub_h1 = [p0.clone(), p1.clone(), p2.clone()];
         let blocks = [
             block_with(0, &[], 0, &[], 0),
-            block_with(1, &publish_h1, 4, std::slice::from_ref(&submit_0), 1),
-            block_with(2, std::slice::from_ref(&publish_3), 5, &[], 1),
+            block_with(1, &pub_h1, 4, std::slice::from_ref(&s0), 1),
+            block_with(2, std::slice::from_ref(&p3), 5, &[], 1),
         ];
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
-            for header in [&publish_0, &publish_1, &publish_2, &submit_0, &publish_3] {
-                insert_tx_header(tx, header)?;
-            }
-            for block in &blocks {
-                insert_block_header(tx, block)?;
-                insert_block_index_items_for_block(tx, block)?;
-            }
-            Ok(())
-        })
-        .expect("write chain");
+        write_chain(&db, &[p0, p1, p2, s0.clone(), p3.clone()], &blocks);
 
-        let spans = super::collect_data_spans(&db).expect("spans");
-        assert!(spans.iter().any(|span| {
-            span.ledger == DataLedger::Publish
-                && span.height == 1
-                && span.start == 0
-                && span.end == 4
-        }));
-        assert!(spans.iter().any(|span| {
-            span.ledger == DataLedger::Publish
-                && span.height == 2
-                && span.start == 4
-                && span.end == 5
-        }));
-        assert!(spans.iter().any(|span| {
-            span.ledger == DataLedger::Submit
-                && span.height == 1
-                && span.start == 0
-                && span.end == 1
-        }));
-
-        let cases = [
-            (DataLedger::Publish, 0, 1, 0),
-            (DataLedger::Publish, 2, 1, 1),
-            (DataLedger::Publish, 3, 1, 2),
-            (DataLedger::Publish, 4, 2, 0),
-            (DataLedger::Submit, 0, 1, 0),
-        ];
-        for (ledger, offset, height, tx_index) in cases {
-            let derived = derive_tx_path_at_offset(&db, ledger, offset, 32).expect("derive");
-            assert_eq!(derived.height, height, "offset {offset}");
-            assert_eq!(derived.tx_index, tx_index, "offset {offset}");
-            let txs: Vec<DataTransactionHeader> = if ledger == DataLedger::Submit {
-                vec![submit_0.clone()]
-            } else if height == 1 {
-                publish_h1.to_vec()
-            } else {
-                vec![publish_3.clone()]
-            };
-            let (_, proofs) =
-                DataTransactionLedger::merklize_tx_root(ledger.get_id(), &txs, TEST_CHUNK_SIZE)
-                    .expect("tree");
-            assert_eq!(derived.proof, proofs[tx_index]);
-            assert_eq!(derived.tx_root, proofs_root(ledger, &txs));
+        let spans = collect_data_spans(&db).unwrap();
+        for (ledger, height, start, end) in [
+            (DataLedger::Publish, 1, 0, 4),
+            (DataLedger::Publish, 2, 4, 5),
+            (DataLedger::Submit, 1, 0, 1),
+        ] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| (s.ledger, s.height, s.start, s.end) == (ledger, height, start, end))
+            );
         }
 
-        let past = derive_tx_path_at_offset(&db, DataLedger::Publish, 5, 32);
-        assert!(past.is_err());
-        // The index span counts chunks at the chain chunk size. A larger size
-        // changes those counts, so the span is no longer the tree total.
-        let wrong_geometry = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, 64)
-            .expect_err("a different chunk size changes the tree total");
-        assert!(
-            wrong_geometry.to_string().contains("index span"),
-            "{wrong_geometry}"
-        );
-    }
-
-    fn proofs_root(ledger: DataLedger, txs: &[DataTransactionHeader]) -> H256 {
-        DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, TEST_CHUNK_SIZE)
-            .expect("tree")
-            .0
-    }
-
-    #[test]
-    // MDBX-SUBMODULE-INDEX: delete this test. It stores a tx path in an MDBX submodule index. RocksDB v1 derives the path and does not store it.
-    fn stored_tx_path_matches_merklize_bytes() {
-        // These two writes are what migration commits for the tx path. The
-        // data-path rows are what the body worker adds before mining's read
-        // returns both paths.
-        let headers = [tx_at(1, 32), tx_at(2, 64), tx_at(3, 32)];
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            DataLedger::Publish.get_id(),
-            &headers,
-            TEST_CHUNK_SIZE,
-        )
-        .expect("tree");
-        let (root, derived, _) =
-            build_tx_root_proof(DataLedger::Publish.get_id(), &headers, 1, TEST_CHUNK_SIZE)
-                .expect("proof");
-        assert_eq!(root, proofs_root(DataLedger::Publish, &headers));
-        assert_eq!(derived, proofs[1]);
-
-        let dir = TempDirBuilder::new().build();
-        let index_dir = dir.path().join("submodule-db.copy");
-        std::fs::create_dir_all(&index_dir).expect("index dir");
-        let index = SubmoduleIndex::open_mdbx(
-            &index_dir,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open index");
-        let path_hash = tx_path_hash(
-            DataTransactionLedger::tx_entry_hash(DataLedger::Publish.get_id(), &headers[1]),
-            &proofs[1].proof,
-        );
-        let start = PartitionChunkOffset(1);
-        let end = PartitionChunkOffset(2);
-        index
-            .update(|write| {
-                write.add_full_tx_path(path_hash, proofs[1].proof.clone())?;
-                write.add_tx_path_hash_to_offset_range(start, end, Some(path_hash))?;
-                Ok(())
-            })
-            .expect("write tx path");
-
-        let stored = index
-            .view(|read| read.get_tx_path_by_offset(start))
-            .expect("read")
-            .expect("interval hit");
-        assert_eq!(stored, proofs[1].proof);
-        let missing = read_stored_tx_data_path(&index, start).expect("mining read");
-        assert!(missing.0.is_none());
-        assert!(missing.1.is_none());
-
-        let data_path = vec![7_u8, 8, 9];
-        let data_hash = H256::from(irys_types::hash_sha256(&data_path));
-        index
-            .update(|write| {
-                write.add_full_data_path(start, data_path.clone())?;
-                write.add_data_path_hash_to_offset_index(start, Some(data_hash))?;
-                Ok(())
-            })
-            .expect("write data path");
-        let (tx_path, data) = read_stored_tx_data_path(&index, start).expect("mining read");
-        assert_eq!(tx_path.expect("tx path"), proofs[1].proof);
-        assert_eq!(data.expect("data path"), data_path);
-    }
-
-    #[test]
-    fn distinct_single_tx_paths_have_distinct_keys_and_are_both_readable() {
-        let first = tx_at(1, TEST_CHUNK_SIZE);
-        let second = tx_at(2, TEST_CHUNK_SIZE);
-        let ledger_id = DataLedger::Publish.get_id();
-        let (_, first_proofs) = DataTransactionLedger::merklize_tx_root(
-            ledger_id,
-            std::slice::from_ref(&first),
-            TEST_CHUNK_SIZE,
-        )
-        .expect("first tree");
-        let (_, second_proofs) = DataTransactionLedger::merklize_tx_root(
-            ledger_id,
-            std::slice::from_ref(&second),
-            TEST_CHUNK_SIZE,
-        )
-        .expect("second tree");
-        let first_path = &first_proofs[0].proof;
-        let second_path = &second_proofs[0].proof;
-        // A one-leaf noted proof contains the entry hash, so two entries differ.
-        assert_ne!(first_path, second_path);
-
-        let first_key = tx_path_hash(
-            DataTransactionLedger::tx_entry_hash(ledger_id, &first),
-            first_path,
-        );
-        let second_key = tx_path_hash(
-            DataTransactionLedger::tx_entry_hash(ledger_id, &second),
-            second_path,
-        );
-        assert_ne!(first_key, second_key);
-
-        let dir = TempDirBuilder::new().build();
-        let index = SubmoduleIndex::open_mdbx(
-            dir.path().join("submodule-db.copy"),
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open index");
-        index
-            .update(|write| {
-                write.add_full_tx_path(first_key, first_path.clone())?;
-                write.add_full_tx_path(second_key, second_path.clone())?;
-                Ok(())
-            })
-            .expect("write both paths");
-
-        assert_eq!(
-            index
-                .view(|read| read.get_full_tx_path(first_key))
-                .expect("read first"),
-            Some(first_path.clone())
-        );
-        assert_eq!(
-            index
-                .view(|read| read.get_full_tx_path(second_key))
-                .expect("read second"),
-            Some(second_path.clone())
-        );
-    }
-
-    #[test]
-    fn parallel_header_fetch_matches_serial_order() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let headers: Vec<_> = (1..=37).map(|id| tx_at(id, 32)).collect();
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
-            for header in &headers {
-                insert_tx_header(tx, header)?;
+        let seen = SpanCapture::default();
+        tracing::subscriber::with_default(seen.clone(), || {
+            for (ledger, offset, height, tx_index) in [
+                (DataLedger::Publish, 0, 1, 0),
+                (DataLedger::Publish, 2, 1, 1),
+                (DataLedger::Publish, 3, 1, 2),
+                (DataLedger::Publish, 4, 2, 0),
+                (DataLedger::Submit, 0, 1, 0),
+            ] {
+                let derived = derive_tx_path_at_offset(&db, ledger, offset, CS).unwrap();
+                assert_eq!((derived.height, derived.tx_index), (height, tx_index));
+                let txs: &[DataTransactionHeader] = match (ledger, height) {
+                    (DataLedger::Submit, _) => std::slice::from_ref(&s0),
+                    (_, 1) => &pub_h1,
+                    _ => std::slice::from_ref(&p3),
+                };
+                let (root, proofs) =
+                    DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, CS).unwrap();
+                assert_eq!(
+                    (derived.tx_root, derived.proof),
+                    (root, proofs[tx_index].clone())
+                );
             }
-            Ok(())
-        })
-        .expect("write headers");
-        let ids: Vec<_> = headers.iter().map(|header| header.id).collect();
-        let serial = super::fetch_tx_headers(&db, &ids, None).expect("serial");
+        });
+        assert!(
+            seen.names
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == "tx_path.derive")
+        );
+        assert!(
+            seen.db_nanos.lock().unwrap().is_some() && seen.cpu_nanos.lock().unwrap().is_some()
+        );
+        assert!(derive_tx_path_at_offset(&db, DataLedger::Publish, 5, CS).is_err());
+        assert!(
+            derive_tx_path_at_offset(&db, DataLedger::Publish, 0, 64)
+                .unwrap_err()
+                .to_string()
+                .contains("index span")
+        );
+    }
+
+    #[test]
+    fn parallel_header_fetch_synthetic_and_v7_fixture_derive() -> eyre::Result<()> {
+        let (_dir, db) = open_db();
+        let headers: Vec<_> = (1..=37)
+            .map(|id| tx_at(id, if id == 2 { 40 } else { 32 }))
+            .collect();
+        let mut block = block_with(1, &[], 0, &[], 0);
+        write_chain(&db, &headers, std::slice::from_ref(&block));
+
+        let ids: Vec<_> = headers.iter().map(|h| h.id).collect();
+        let serial = fetch_tx_headers(&db, &ids, None)?;
         for threads in [2, 4, 8, 64] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
-                .build()
-                .expect("pool");
-            let parallel = super::fetch_tx_headers(&db, &ids, Some(&pool)).expect("parallel");
+                .build()?;
+            let parallel = fetch_tx_headers(&db, &ids, Some(&pool))?;
             assert_eq!(
                 parallel.iter().map(|h| h.id).collect::<Vec<_>>(),
                 serial.iter().map(|h| h.id).collect::<Vec<_>>(),
                 "threads={threads}"
             );
         }
-    }
 
-    #[test]
-    fn tx_header_schema_does_not_treat_v3_to_v6_as_one_layout() {
-        for version in [None, Some(0), Some(1), Some(2)] {
-            let schema = tx_header_schema(version);
-            assert!(!schema.readable);
-            assert!(
-                schema.message.contains("metadata_format"),
-                "{}",
-                schema.message
-            );
-            assert!(
-                schema.message.contains("bundle_format"),
-                "{}",
-                schema.message
-            );
-            assert!(
-                !schema.message.contains("should already read"),
-                "{}",
-                schema.message
-            );
-        }
-        for version in [3, 4, 5] {
-            let schema = tx_header_schema(Some(version));
-            assert!(!schema.readable, "V{version}");
-            assert!(
-                schema.message.contains("not the current"),
-                "{}",
-                schema.message
-            );
-            assert!(
-                schema.message.contains("V3, V4, or V5"),
-                "{}",
-                schema.message
-            );
-        }
-        let v6 = tx_header_schema(Some(6));
-        assert!(!v6.readable);
-        assert!(v6.message.contains("prefix_hash"), "{}", v6.message);
-        assert!(v6.message.contains("not the current"), "{}", v6.message);
-        let previous = tx_header_schema(Some(7));
-        assert!(previous.readable);
-        assert!(
-            previous.message.contains("previous row layout"),
-            "{}",
-            previous.message
+        // Synthetic derivation skips block tx_root, computes tx_ledger_start, rejects bad inputs.
+        let syn_ids: Vec<_> = headers[..3].iter().map(|h| h.id).collect();
+        let derived = derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 1, CS)?;
+        assert_eq!(
+            derived.tx_ledger_start,
+            derived.ledger_start + derived.tx_chunk_start
         );
-        let current = tx_header_schema(Some(8));
-        assert!(current.readable);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Publish.get_id(),
+            &headers[..3],
+            CS,
+        )?;
+        assert_eq!(derived.proof, proofs[1]);
+        assert_ne!(derived.tx_root, block.data_ledgers[0].tx_root);
         assert!(
-            current.message.contains("current stamp"),
-            "{}",
-            current.message
+            derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("chunk_size")
         );
-        let newer = tx_header_schema(Some(9));
-        assert!(!newer.readable);
-        assert!(newer.message.contains("newer"), "{}", newer.message);
-    }
+        block.block_hash = hid(99);
+        assert!(derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, CS).is_err());
 
-    #[test]
-    fn offline_tool_refuses_populated_old_headers_and_reads_current_ones() {
-        fn open() -> (
-            irys_testing_utils::utils::tempfile::TempDir,
-            reth_db::DatabaseEnv,
-        ) {
-            let dir = TempDirBuilder::new().build();
-            let db = open_or_create_db(
-                dir.path(),
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().expect("testing args"),
-            )
-            .expect("open db");
-            (dir, db)
-        }
-
-        let (_empty_dir, empty) = open();
-        empty
-            .update_eyre(|tx| {
-                crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V3)?;
-                Ok(())
-            })
-            .expect("stamp empty V3");
-        super::ensure_offline_consensus_headers(&empty).expect("empty V3 has no header bytes");
-
-        let (_old_dir, old) = open();
-        old.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V3)?;
-            insert_tx_header(tx, &tx_at(1, 32))?;
-            Ok(())
-        })
-        .expect("stamp populated V3");
-        let err = super::ensure_offline_consensus_headers(&old).expect_err("populated V3");
-        assert!(err.to_string().contains("data transactions"), "{err}");
-
-        let (_current_dir, current) = open();
-        current
-            .update_eyre(|tx| {
-                crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
-                insert_tx_header(tx, &tx_at(2, 32))?;
-                Ok(())
-            })
-            .expect("stamp current");
-        super::ensure_offline_consensus_headers(&current).expect("current layout");
-
-        let (_v6_empty_dir, v6_empty) = open();
-        v6_empty
-            .update_eyre(|tx| {
-                crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V6)?;
-                Ok(())
-            })
-            .expect("stamp empty V6");
-        super::ensure_offline_consensus_headers(&v6_empty).expect("empty V6 has no header bytes");
-
-        let (_v6_dir, v6) = open();
-        v6.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V6)?;
-            insert_tx_header(tx, &tx_at(3, 32))?;
-            Ok(())
-        })
-        .expect("stamp populated V6");
-        let v6_err = super::ensure_offline_consensus_headers(&v6).expect_err("populated V6");
-        assert!(v6_err.to_string().contains("data transactions"), "{v6_err}");
-
-        let (_ancient_dir, ancient) = open();
-        ancient
-            .update_eyre(|tx| {
-                crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V2)?;
-                Ok(())
-            })
-            .expect("stamp V2");
-        let ancient_err = super::ensure_offline_consensus_headers(&ancient).expect_err("V2");
-        assert!(
-            ancient_err.to_string().contains("metadata_format"),
-            "{ancient_err}"
-        );
-    }
-
-    #[test]
-    fn typed_header_reads_refuse_populated_v6_in_the_same_transaction() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let header = tx_at(7, 32);
-        let genesis = block_with(0, &[], 0, &[], 0);
-        let block = block_with(1, std::slice::from_ref(&header), 1, &[], 0);
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V6)?;
-            insert_tx_header(tx, &header)?;
-            for block in [&genesis, &block] {
-                insert_block_header(tx, block)?;
-                insert_block_index_items_for_block(tx, block)?;
-            }
-            Ok(())
-        })
-        .expect("stamp populated V6");
-
-        let fetched = super::fetch_tx_headers(&db, &[header.id], None)
-            .expect_err("a typed header read must refuse a V6 store that holds a data transaction");
-        assert!(
-            fetched.to_string().contains("data transaction"),
-            "{fetched}"
-        );
-        let derived = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, TEST_CHUNK_SIZE)
-            .expect_err("derive must refuse the same V6 store inside its header read");
-        assert!(
-            derived.to_string().contains("data transaction"),
-            "{derived}"
-        );
-    }
-
-    fn put_legacy_header<T>(
-        tx: &impl reth_db_api::transaction::DbTxMut,
-        key: T::Key,
-        value: &impl irys_types::Compact,
-    ) -> eyre::Result<()>
-    where
-        T: reth_db::table::Table,
-        T::Key: Clone,
-    {
-        use reth_db_api::tables::{RawKey, RawTable, RawValue};
-
-        let mut bytes = Vec::new();
-        irys_types::Compact::to_compact(value, &mut bytes);
-        tx.put::<RawTable<T>>(RawKey::new(key), RawValue::from_vec(bytes))?;
-        Ok(())
-    }
-
-    #[test]
-    fn v7_fixture_derives_the_same_path_serially_and_in_parallel() -> eyre::Result<()> {
-        use crate::tables::{IrysBlockHeaders, IrysDataTxHeaders};
-
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let txs = [tx_at(1, 32), tx_at(2, 32)];
+        // Legacy V7 fixture derives the same path serially and in parallel.
+        let (_v7_dir, v7_db) = open_db();
+        let txs = [tx_at(1, CS), tx_at(2, CS)];
         let blocks = [
             block_with(0, &[], 0, &[], 0),
             block_with(1, &txs, 2, &[], 0),
         ];
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V7)?;
-            for header in &txs {
-                put_legacy_header::<IrysDataTxHeaders>(tx, header.id, header)?;
+        v7_db.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V7)?;
+            for h in &txs {
+                put_legacy_header::<IrysDataTxHeaders>(tx, h.id, h)?;
             }
-            for block in &blocks {
-                put_legacy_header::<IrysBlockHeaders>(tx, block.block_hash, block)?;
-                insert_block_index_items_for_block(tx, block)?;
+            for b in &blocks {
+                put_legacy_header::<IrysBlockHeaders>(tx, b.block_hash, b)?;
+                insert_block_index_items_for_block(tx, b)?;
             }
             Ok(())
         })?;
-
-        super::ensure_offline_consensus_headers(&db)?;
-        let serial = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, TEST_CHUNK_SIZE)?;
-        let pool = super::tx_path_derive_pool(2)?;
-        let parallel = super::derive_tx_path_at_offset_with(
-            &db,
-            DataLedger::Publish,
-            0,
-            TEST_CHUNK_SIZE,
-            Some(&pool),
-        )?;
+        ensure_offline_consensus_headers(&v7_db)?;
+        let serial = derive_tx_path_at_offset(&v7_db, DataLedger::Publish, 0, CS)?;
+        let pool = tx_path_derive_pool(2)?;
+        let parallel =
+            derive_tx_path_at_offset_with(&v7_db, DataLedger::Publish, 0, CS, Some(&pool))?;
         assert_eq!(serial.tx_id, txs[0].id);
-        assert_eq!(parallel.tx_id, serial.tx_id);
-        assert_eq!(parallel.tx_root, serial.tx_root);
-        assert_eq!(parallel.proof, serial.proof);
-        assert_eq!(parallel.data_root, serial.data_root);
-        assert_eq!(parallel.height, serial.height);
+        assert_eq!(
+            (
+                parallel.tx_id,
+                parallel.tx_root,
+                parallel.proof,
+                parallel.data_root,
+                parallel.height
+            ),
+            (
+                serial.tx_id,
+                serial.tx_root,
+                serial.proof,
+                serial.data_root,
+                serial.height
+            )
+        );
         Ok(())
     }
 
     #[test]
-    fn unstamped_data_transactions_are_refused() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let header = tx_at(1, 32);
-        db.update_eyre(|tx| {
-            insert_tx_header(tx, &header)?;
-            Ok(())
-        })
-        .expect("write an unstamped data transaction");
-        let error = super::fetch_tx_headers(&db, &[header.id], None)
-            .expect_err("data without a stamp is refused");
-        assert!(error.to_string().contains("unstamped"), "{error}");
-    }
-
-    /// A stamp this binary does not know is refused before the empty-table
-    /// shortcut. An empty future store has no rows to decode, and it is still
-    /// not this binary's layout.
-    #[test]
-    fn typed_header_read_refuses_a_future_stamp_with_no_rows() {
-        use crate::metadata::MetadataKey;
-        use crate::tables::Metadata;
-        use reth_db::transaction::DbTxMut as _;
-
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let future = u32::from(irys_types::DatabaseVersion::CURRENT) + 1;
-        db.update_eyre(|tx| {
-            tx.put::<Metadata>(MetadataKey::DBSchemaVersion, future.to_le_bytes().to_vec())?;
-            Ok(())
-        })
-        .expect("stamp a future schema with no data transactions");
-
-        let err = super::fetch_tx_headers(&db, &[], None)
-            .expect_err("a future stamp is refused even when the tx table is empty");
-        assert!(err.to_string().contains("newer"), "{err}");
-        let direct = db
-            .view_eyre(super::refuse_non_current_header_rows)
-            .expect_err("direct stamp check refuses a future stamp");
-        assert!(direct.to_string().contains("newer"), "{direct}");
-    }
-
-    #[test]
-    fn synthetic_skips_block_tx_root() {
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let headers = [tx_at(1, 32), tx_at(2, 40), tx_at(3, 10)];
-        let mut block = block_with(1, &[], 0, &[], 0);
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
-            for header in &headers {
-                insert_tx_header(tx, header)?;
-            }
-            insert_block_header(tx, &block)?;
-            insert_block_index_items_for_block(tx, &block)?;
-            Ok(())
-        })
-        .expect("write");
-
-        let ids = [headers[0].id, headers[1].id, headers[2].id];
-        let derived = derive_tx_path_synthetic(&db, &ids, &block.block_hash, 1, TEST_CHUNK_SIZE)
-            .expect("synthetic");
-        let expected_tx_ledger_start = derived
-            .ledger_start
-            .checked_add(derived.tx_chunk_start)
-            .expect("synthetic tx ledger start");
-        assert_eq!(
-            derived.tx_ledger_start, expected_tx_ledger_start,
-            "later leaf ledger start must be the block start plus the tx chunk start"
-        );
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            DataLedger::Publish.get_id(),
-            &headers,
-            TEST_CHUNK_SIZE,
-        )
-        .expect("tree");
-        assert_eq!(derived.proof, proofs[1]);
-        assert_ne!(derived.tx_root, block.data_ledgers[0].tx_root);
-
-        let zero_chunk_size =
-            derive_tx_path_synthetic(&db, &ids, &block.block_hash, 0, 0).unwrap_err();
+    fn schema_classification_offline_and_typed_header_guards() {
+        for v in [None, Some(0), Some(1), Some(2)] {
+            let s = tx_header_schema(v);
+            assert!(
+                !s.readable
+                    && s.message.contains("metadata_format")
+                    && s.message.contains("bundle_format")
+                    && !s.message.contains("should already read")
+            );
+        }
+        for v in [3, 4, 5] {
+            let s = tx_header_schema(Some(v));
+            assert!(
+                !s.readable
+                    && s.message.contains("not the current")
+                    && s.message.contains("V3, V4, or V5")
+            );
+        }
+        let v6 = tx_header_schema(Some(6));
         assert!(
-            zero_chunk_size.to_string().contains("chunk_size"),
-            "{zero_chunk_size}"
+            !v6.readable
+                && v6.message.contains("prefix_hash")
+                && v6.message.contains("not the current")
         );
+        let v7 = tx_header_schema(Some(7));
+        assert!(v7.readable && v7.message.contains("previous row layout"));
+        let v8 = tx_header_schema(Some(8));
+        assert!(v8.readable && v8.message.contains("current stamp"));
+        let v9 = tx_header_schema(Some(9));
+        assert!(!v9.readable && v9.message.contains("newer"));
 
-        block.block_hash = hid(99);
-        let missing = derive_tx_path_synthetic(&db, &ids, &block.block_hash, 0, TEST_CHUNK_SIZE);
-        assert!(missing.is_err());
-    }
-
-    #[test]
-    // MDBX-SUBMODULE-INDEX: delete this test. It stores a tx path in an MDBX submodule index. The derive against the consensus database stays.
-    fn derived_equals_stored_equals_merklize() {
-        let headers = [tx_at(1, 32), tx_at(2, 64), tx_at(3, 32)];
-        let (root, proofs) = DataTransactionLedger::merklize_tx_root(
-            DataLedger::Publish.get_id(),
-            &headers,
-            TEST_CHUNK_SIZE,
-        )
-        .expect("tree");
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let blocks = [
-            block_with(0, &[], 0, &[], 0),
-            block_with(1, &headers, 4, &[], 0),
-        ];
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
-            for header in &headers {
-                insert_tx_header(tx, header)?;
-            }
-            for block in &blocks {
-                insert_block_header(tx, block)?;
-                insert_block_index_items_for_block(tx, block)?;
-            }
-            Ok(())
-        })
-        .expect("write chain");
-
-        let index_dir = dir.path().join("submodule-db.copy");
-        std::fs::create_dir_all(&index_dir).expect("index dir");
-        let index = SubmoduleIndex::open_mdbx(
-            &index_dir,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open index");
-        let start = PartitionChunkOffset(1);
-        let path_hash = tx_path_hash(
-            DataTransactionLedger::tx_entry_hash(DataLedger::Publish.get_id(), &headers[1]),
-            &proofs[1].proof,
-        );
-        let data_path = vec![7_u8, 8, 9];
-        let data_hash = H256::from(irys_types::hash_sha256(&data_path));
-        index
-            .update(|write| {
-                write.add_full_tx_path(path_hash, proofs[1].proof.clone())?;
-                write.add_tx_path_hash_to_offset_range(start, start, Some(path_hash))?;
-                write.add_full_data_path(start, data_path)?;
-                write.add_data_path_hash_to_offset_index(start, Some(data_hash))?;
+        // Offline consensus header checks across empty/populated V2, V3, V6, CURRENT.
+        let check_offline = |v: DatabaseVersion, with_tx: bool| {
+            let (_dir, db) = open_db();
+            db.update_eyre(|tx| {
+                crate::set_database_schema_version(tx, v)?;
+                if with_tx {
+                    insert_tx_header(tx, &tx_at(1, CS))?;
+                }
                 Ok(())
             })
-            .expect("write stored path");
-
-        let derived = derive_tx_path_at_offset(&db, DataLedger::Publish, 1, 32).expect("derive");
-        let (stored, _) = read_stored_tx_data_path(&index, start).expect("stored");
-        assert_eq!(derived.tx_root, root);
-        assert_eq!(derived.proof.proof, proofs[1].proof);
-        assert_eq!(stored.expect("stored tx path"), proofs[1].proof);
-    }
-
-    #[test]
-    fn derive_span_records_db_and_cpu() {
-        let header = tx_at(1, 32);
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let blocks = [
-            block_with(0, &[], 0, &[], 0),
-            block_with(1, std::slice::from_ref(&header), 1, &[], 0),
-        ];
-        db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
-            insert_tx_header(tx, &header)?;
-            for block in &blocks {
-                insert_block_header(tx, block)?;
-                insert_block_index_items_for_block(tx, block)?;
+            .unwrap();
+            ensure_offline_consensus_headers(&db)
+        };
+        for (v, with_tx, expected_err) in [
+            (DatabaseVersion::V3, false, None),
+            (DatabaseVersion::V6, false, None),
+            (DatabaseVersion::CURRENT, true, None),
+            (DatabaseVersion::V3, true, Some("data transactions")),
+            (DatabaseVersion::V6, true, Some("data transactions")),
+            (DatabaseVersion::V2, false, Some("metadata_format")),
+        ] {
+            match expected_err {
+                None => check_offline(v, with_tx).unwrap(),
+                Some(needle) => assert!(
+                    check_offline(v, with_tx)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(needle)
+                ),
             }
-            Ok(())
-        })
-        .expect("write chain");
+        }
 
-        let seen = SpanCapture::default();
-        tracing::subscriber::with_default(seen.clone(), || {
-            derive_tx_path_at_offset(&db, DataLedger::Publish, 0, 32).expect("derive");
-        });
-        let names = seen.names.lock().expect("names");
+        // Unstamped database with data transactions is refused.
+        let (_dir, unstamped) = open_db();
+        let u_tx = tx_at(1, CS);
+        unstamped
+            .update_eyre(|tx| insert_tx_header(tx, &u_tx))
+            .unwrap();
         assert!(
-            names.iter().any(|name| name == "tx_path.derive"),
-            "{names:?}"
+            fetch_tx_headers(&unstamped, &[u_tx.id], None)
+                .unwrap_err()
+                .to_string()
+                .contains("unstamped")
         );
-        assert!(seen.db_nanos.lock().expect("db").is_some());
-        assert!(seen.cpu_nanos.lock().expect("cpu").is_some());
+
+        // Typed header reads refuse populated V6 in the same transaction.
+        let (_dir, v6_db) = open_db();
+        let h = tx_at(7, CS);
+        write_chain(
+            &v6_db,
+            std::slice::from_ref(&h),
+            &[
+                block_with(0, &[], 0, &[], 0),
+                block_with(1, std::slice::from_ref(&h), 1, &[], 0),
+            ],
+        );
+        v6_db
+            .update_eyre(|tx| Ok(crate::set_database_schema_version(tx, DatabaseVersion::V6)?))
+            .unwrap();
+        assert!(
+            fetch_tx_headers(&v6_db, &[h.id], None)
+                .unwrap_err()
+                .to_string()
+                .contains("data transaction")
+        );
+        assert!(
+            derive_tx_path_at_offset(&v6_db, DataLedger::Publish, 0, CS)
+                .unwrap_err()
+                .to_string()
+                .contains("data transaction")
+        );
+
+        // Future schema stamp refused even on an empty table (both via fetch and directly).
+        let (_dir, fut_db) = open_db();
+        let future = u32::from(DatabaseVersion::CURRENT) + 1;
+        fut_db
+            .update_eyre(|tx| {
+                Ok(tx
+                    .put::<Metadata>(MetadataKey::DBSchemaVersion, future.to_le_bytes().to_vec())?)
+            })
+            .unwrap();
+        assert!(
+            fetch_tx_headers(&fut_db, &[], None)
+                .unwrap_err()
+                .to_string()
+                .contains("newer")
+        );
+        assert!(
+            fut_db
+                .view_eyre(refuse_non_current_header_rows)
+                .unwrap_err()
+                .to_string()
+                .contains("newer")
+        );
     }
 
     #[derive(Clone, Default)]
@@ -2571,54 +1916,38 @@ mod tests {
     }
 
     impl tracing::Subscriber for SpanCapture {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
             true
         }
-
         fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             self.names
                 .lock()
-                .expect("names")
+                .unwrap()
                 .push(span.metadata().name().to_owned());
             tracing::span::Id::from_u64(1)
         }
-
-        fn record(&self, _span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-            values.record(&mut FieldVisit {
-                db_nanos: &self.db_nanos,
-                cpu_nanos: &self.cpu_nanos,
-            });
-        }
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, _event: &tracing::Event<'_>) {}
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
-
-    struct FieldVisit<'a> {
-        db_nanos: &'a std::sync::Mutex<Option<u64>>,
-        cpu_nanos: &'a std::sync::Mutex<Option<u64>>,
-    }
-
-    impl tracing::field::Visit for FieldVisit<'_> {
-        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-            match field.name() {
-                "db_nanos" => *self.db_nanos.lock().expect("db") = Some(value),
-                "cpu_nanos" => *self.cpu_nanos.lock().expect("cpu") = Some(value),
-                _ => {}
+        fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            struct V<'a>(&'a SpanCapture);
+            impl tracing::field::Visit for V<'_> {
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    match field.name() {
+                        "db_nanos" => *self.0.db_nanos.lock().unwrap() = Some(value),
+                        "cpu_nanos" => *self.0.cpu_nanos.lock().unwrap() = Some(value),
+                        _ => {}
+                    }
+                }
+                fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+                    if let Ok(v) = u64::try_from(value) {
+                        self.record_u64(field, v);
+                    }
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
             }
+            values.record(&mut V(self));
         }
-
-        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-            if let Ok(value) = u64::try_from(value) {
-                self.record_u64(field, value);
-            }
-        }
-
-        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
     }
 }

@@ -1,5 +1,5 @@
-use irys_database::open_or_create_db;
-use irys_database::tables::{CacheTables, ConsensusTables};
+use crate::open_or_create_db;
+use crate::tables::{CacheTables, ConsensusTables};
 use reth_db::mdbx::{DatabaseArguments, MaxReadTransactionDuration};
 use reth_db::{ClientVersion, Database as _, DatabaseEnv, DatabaseEnvKind};
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::path::Path;
 // Only the test-gated convenience fns below need these; keep them out of
 // production builds where those fns are `cfg`-compiled away (avoids unused-import).
 #[cfg(any(test, feature = "test-utils"))]
-use irys_database::IrysDatabaseArgs as _;
+use crate::IrysDatabaseArgs as _;
 #[cfg(any(test, feature = "test-utils"))]
 use irys_types::DbSyncMode;
 
@@ -17,9 +17,9 @@ use irys_types::DbSyncMode;
 /// process's virtual address space.
 ///
 /// The node and the CLI do not use this function. They call
-/// [`irys_database::migration::preflight_existing_store_pair`], then
-/// [`open_or_create_db`] with [`irys_database::consensus_db_args`] and
-/// [`irys_database::cache_db_args`]. Those arguments keep the configured sync
+/// [`crate::migration::preflight_existing_store_pair`], then
+/// [`open_or_create_db`] with [`crate::consensus_db_args`] and
+/// [`crate::cache_db_args`]. Those arguments keep the configured sync
 /// mode and `geometry_max_size`.
 ///
 /// [`open_or_create_irys_consensus_data_db_with_args`] opens one consensus store.
@@ -42,7 +42,7 @@ pub fn open_or_create_irys_consensus_data_db(
 
 /// Like [`open_or_create_irys_consensus_data_db`] but the caller supplies fully-
 /// built [`DatabaseArguments`] (sync mode, geometry, etc.) — typically via
-/// [`irys_database::consensus_db_args`] — so DB tuning lives in one place instead
+/// [`crate::consensus_db_args`] — so DB tuning lives in one place instead
 /// of being threaded through as individual parameters.
 pub fn open_or_create_irys_consensus_data_db_with_args(
     path: impl AsRef<Path>,
@@ -65,9 +65,7 @@ pub fn open_or_create_irys_consensus_data_db_with_args(
 /// proof, before the caller creates the cache env. The same checks run again
 /// under the writer lock.
 fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
-    use irys_database::migration::{
-        is_consensus_db_empty, is_missing_named_table, is_wanna_recovery,
-    };
+    use crate::migration::{is_consensus_db_empty, is_missing_named_table, is_wanna_recovery};
 
     if !path.join("mdbx.dat").is_file() {
         return Ok(());
@@ -89,7 +87,7 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
         Err(err) if is_wanna_recovery(&err) => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    match irys_database::database_schema_version(&mut tx) {
+    match crate::database_schema_version(&mut tx) {
         Ok(_raw) => {}
         Err(err) if is_wanna_recovery(&err) => return Ok(()),
         Err(err) if is_missing_named_table(&err) => {
@@ -105,7 +103,7 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
     };
     drop(tx);
     // Same gates as startup, including a V7 row check. A later stamp is refused.
-    irys_database::migration::refuse_unbootable_consensus(&env)?;
+    crate::migration::refuse_unbootable_consensus(&env)?;
     Ok(())
 }
 
@@ -114,8 +112,8 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
 /// [`open_or_create_irys_consensus_data_db`].
 ///
 /// The node and the CLI open the cache after
-/// [`irys_database::migration::preflight_existing_store_pair`], with
-/// [`irys_database::cache_db_args`]. Those arguments keep `cache_sync_mode` and
+/// [`crate::migration::preflight_existing_store_pair`], with
+/// [`crate::cache_db_args`]. Those arguments keep `cache_sync_mode` and
 /// `geometry_max_size`. [`open_or_create_irys_cache_data_db_with_args`] opens one
 /// cache store. It does not preflight the paired consensus store.
 ///
@@ -134,7 +132,7 @@ pub fn open_or_create_irys_cache_data_db(
 }
 
 /// Like [`open_or_create_irys_cache_data_db`] but the caller supplies fully-built
-/// [`DatabaseArguments`] — typically via [`irys_database::cache_db_args`].
+/// [`DatabaseArguments`] — typically via [`crate::cache_db_args`].
 pub fn open_or_create_irys_cache_data_db_with_args(
     path: impl AsRef<Path>,
     args: DatabaseArguments,
@@ -148,7 +146,7 @@ mod tests {
         ClientVersion, DatabaseArguments, DatabaseEnv, DatabaseEnvKind,
         open_or_create_irys_consensus_data_db_with_args,
     };
-    use irys_database::IrysDatabaseArgs as _;
+    use crate::IrysDatabaseArgs as _;
     use irys_testing_utils::utils::TempDirBuilder;
 
     #[test]
@@ -181,8 +179,8 @@ mod tests {
 
         let recovery = DatabaseError::Open(MdbxError::WannaRecovery.into());
         let corrupted = DatabaseError::Open(MdbxError::Corrupted.into());
-        assert!(irys_database::migration::is_wanna_recovery(&recovery));
-        assert!(!irys_database::migration::is_wanna_recovery(&corrupted));
+        assert!(crate::migration::is_wanna_recovery(&recovery));
+        assert!(!crate::migration::is_wanna_recovery(&corrupted));
     }
 
     #[test]

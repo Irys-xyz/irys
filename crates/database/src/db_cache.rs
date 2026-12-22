@@ -1,90 +1,13 @@
 use crate::tables::{CompactRowCheck, require_min_compact_row_len};
-use alloy_primitives::aliases::U232;
-use bytes::Buf as _;
 use irys_types::{
     Base64, ChunkKey, ChunkPathHash, Compact, DataCommitment, DataRoot, H256, IrysAddress,
-    TxChunkOffset, UnixTimestamp, partition::PartitionHash,
+    TxChunkOffset, UnixTimestamp,
 };
 use reth_db::DatabaseError;
 use reth_db::table::{Compress, Decode, Decompress, Encode};
 use serde::{Deserialize, Serialize};
 
 // TODO: move all of these into types
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
-/// partition hashes
-/// TODO: use a custom Compact as the default for `Vec<T>` sucks (make a custom one using const generics so we can optimize for fixed-size types?)
-pub struct PartitionHashes(pub Vec<PartitionHash>);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
-pub struct DataRootLRUEntry {
-    /// The last block height this data_root was used
-    pub last_height: u64,
-}
-
-// """constrained""" by PD: maximum addressable partitions: u200, with a u32 chunk offset
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct GlobalChunkOffset(U232);
-
-// 29 bytes, u232 -> 232 bits, 29 bytes
-pub const GLOBAL_CHUNK_OFFSET_BYTES: usize = 29;
-
-impl Encode for GlobalChunkOffset {
-    type Encoded = [u8; GLOBAL_CHUNK_OFFSET_BYTES];
-
-    fn encode(self) -> Self::Encoded {
-        self.0.to_le_bytes()
-    }
-}
-impl Decode for GlobalChunkOffset {
-    fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
-        Ok(Self(
-            U232::try_from_le_slice(value).ok_or(DatabaseError::Decode)?,
-        ))
-    }
-}
-
-impl Compact for GlobalChunkOffset {
-    fn to_compact<B>(&self, buf: &mut B) -> usize
-    where
-        B: bytes::BufMut + AsMut<[u8]>,
-    {
-        buf.put_slice(&self.0.to_le_bytes::<GLOBAL_CHUNK_OFFSET_BYTES>());
-        GLOBAL_CHUNK_OFFSET_BYTES
-    }
-
-    fn from_compact(mut buf: &[u8], _len: usize) -> (Self, &[u8]) {
-        let o = Self(U232::from_le_slice(&buf[..GLOBAL_CHUNK_OFFSET_BYTES]));
-        buf.advance(GLOBAL_CHUNK_OFFSET_BYTES);
-        (o, buf)
-    }
-}
-impl CompactRowCheck for GlobalChunkOffset {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        require_min_compact_row_len(buf, GLOBAL_CHUNK_OFFSET_BYTES)
-    }
-}
-
-#[cfg(test)]
-mod global_chunk_offset_tests {
-    use super::*;
-    use bytes::BytesMut;
-    use proptest::prelude::*;
-
-    proptest! {
-        #[test]
-        fn global_chunk_offset_compact_roundtrip(bytes in proptest::array::uniform29(0_u8..)) {
-            let original = GlobalChunkOffset(U232::from_le_bytes(bytes));
-            let mut buf = BytesMut::with_capacity(29 + 2);
-            let len = original.to_compact(&mut buf);
-            buf.extend_from_slice(&[0xAA, 0xBB]);
-            let (decoded, rest) = GlobalChunkOffset::from_compact(&buf[..], len);
-            prop_assert_eq!(decoded, original);
-            prop_assert_eq!(rest, &[0xAA, 0xBB]);
-        }
-    }
-}
 
 #[cfg(test)]
 mod cached_chunk_tests {

@@ -37,9 +37,9 @@ use crate::validation::{
     EvilPublishStrategy, is_nc_0042_expiry_rejection, send_block_and_read_state,
 };
 use irys_actors::{BlockProdStrategy as _, ProductionStrategy};
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_reth_node_bridge::irys_reth::shadow_tx::{ShadowTransaction, TransactionPacket};
 use irys_types::ingress::generate_ingress_proof;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     DataLedger, IngressProofsList, NodeConfig, U256, UnixTimestamp, hardfork_config::Cascade,
 };

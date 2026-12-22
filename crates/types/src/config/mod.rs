@@ -5,8 +5,10 @@ use std::{ops::Deref, sync::Arc};
 
 pub mod consensus;
 pub mod node;
+pub mod submodules;
 pub use consensus::*;
 pub use node::*;
+pub use submodules::*;
 
 use crate::hardfork_config::Activation;
 use crate::irys::IrysSigner;
@@ -1396,22 +1398,6 @@ pub mod serde_utils {
         serializer.serialize_u64(*value as u64)
     }
 
-    pub fn duration_from_secs<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let secs = u64::deserialize(deserializer)?;
-        Ok(Duration::from_secs(secs))
-    }
-
-    pub fn duration_from_millis<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let millis = u64::deserialize(deserializer)?;
-        Ok(Duration::from_millis(millis))
-    }
-
     pub fn duration_from_string<'de, D>(deserializer: D) -> Result<Duration, D::Error>
     where
         D: Deserializer<'de>,
@@ -1434,13 +1420,6 @@ pub mod serde_utils {
         } else {
             Err(format!("Duration must end with 's' or 'ms': {s}"))
         }
-    }
-
-    pub fn serialize_duration_secs<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u64(duration.as_secs())
     }
 
     pub fn serialize_duration_string<S>(
@@ -1882,7 +1861,7 @@ mod tests {
         // Omitted headroom stays at two fifths of the pending-byte ceiling.
         expected_config.storage.durable_headroom_permille = node::DEFAULT_DURABLE_HEADROOM_PERMILLE;
         // Omitted `recall_direct_io` is the production default (true); `testing()` pins false.
-        expected_config.storage.recall_direct_io = node::default_recall_direct_io();
+        expected_config.storage.recall_direct_io = StorageSyncConfig::default().recall_direct_io;
         // for debugging purposes
 
         let expected_toml_data = toml::to_string(&expected_config).unwrap();
@@ -3976,5 +3955,20 @@ mod validate_tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn mempool_config_serde_roundtrip_and_strict_fields() {
+        let cfg = MempoolConfig::testing();
+        let toml_str = toml::to_string(&cfg).expect("serialize MempoolConfig");
+        let decoded: MempoolConfig = toml::from_str(&toml_str).expect("deserialize MempoolConfig");
+        assert_eq!(decoded, cfg);
+
+        // Unknown fields must be rejected (`#[serde(deny_unknown_fields)]`).
+        let with_unknown = format!("{toml_str}\nextra_unknown_field = 123\n");
+        assert!(toml::from_str::<MempoolConfig>(&with_unknown).is_err());
+
+        // Required fields must not silently fall back to defaults.
+        assert!(toml::from_str::<MempoolConfig>("").is_err());
     }
 }

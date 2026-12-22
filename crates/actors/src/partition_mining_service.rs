@@ -9,7 +9,6 @@ use irys_database::DatabaseProvider;
 use irys_domain::{ChunkType, RecallChunks, StorageModule};
 use irys_efficient_sampling::Ranges;
 use irys_packing::{compute_entropy, xor_vec_u8_arrays_in_place};
-use irys_storage::ii;
 use irys_types::partition_resize::PartitionGeometry;
 use irys_types::{
     BlockHash, ChunkDataPath, Config, DataLedger, H256List, PartitionChunkOffset, SendTraced as _,
@@ -19,6 +18,7 @@ use irys_types::{
     partition_chunk_offset_ie, u256_from_le_bytes,
 };
 use irys_vdf::state::VdfStateReadonly;
+use nodit::interval::ii;
 use reth::tasks::shutdown::Shutdown;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -149,9 +149,6 @@ impl SolutionPauseGate {
 
 /// What the derive job must compare against the rebuilt path.
 enum DerivePlacement {
-    /// MDBX stores no placement identity on the derive path.
-    // MDBX-SUBMODULE-INDEX: delete this variant. MDBX stores no placement identity on the derive path. RocksDB v1 checks the stored row.
-    Skip,
     /// RocksDB v1 row for this offset.
     Check(irys_database::tx_path_derive::PlacementCheck),
     /// RocksDB v1 has no usable row. The job fails with this text.
@@ -224,14 +221,10 @@ fn check_startup_placement(
         pool.as_deref(),
     )?;
     let check = match placement {
-        DerivePlacement::Skip => None,
-        DerivePlacement::Check(check) => Some(check),
+        DerivePlacement::Check(check) => check,
         DerivePlacement::Missing(reason) => {
             return Err(eyre::eyre!("{reason}"));
         }
-    };
-    let Some(check) = check else {
-        return Ok(());
     };
     let tx_index =
         u32::try_from(derived.tx_index).map_err(|_| eyre::eyre!("tx index exceeds u32"))?;
@@ -499,17 +492,32 @@ impl PartitionMiningServiceInner {
         // its proof. A data proof must bind these bytes: block production copies
         // the paths into the PoA and does not check them, and a packed write
         // between this read and the lookup can pair them with a new path.
-        for (&partition_chunk_offset, (chunk_bytes, chunk_type)) in chunks.iter() {
-            match *chunk_type {
-                ChunkType::Uninitialized => {
-                    return Err(eyre::eyre!("Cannot mine uninitialized chunks"));
-                }
-                ChunkType::Interrupted => {
-                    return Err(eyre::eyre!("Cannot mine interrupted chunks"));
-                }
-                ChunkType::Entropy | ChunkType::Data => {}
-            }
+        //
+        // Stop at the first invalid (`Uninitialized` or `Interrupted`) chunk:
+        // an earlier valid winner in the prefix returns before the invalid
+        // chunk is examined, matching the sequential scan; if no earlier
+        // winner succeeds, return that invalid chunk's error.
+        let slices = chunks.as_slices();
+        let first_invalid = slices
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &(_, _, chunk_type))| {
+                matches!(
+                    chunk_type,
+                    ChunkType::Uninitialized | ChunkType::Interrupted
+                )
+                .then_some((idx, chunk_type))
+            });
+        let valid_prefix = match first_invalid {
+            Some((idx, _)) => &slices[..idx],
+            None => &slices[..],
+        };
 
+        let difficulty = self.difficulty;
+        let hash_slice = |(idx, &(partition_chunk_offset, chunk_bytes, _)): (
+            usize,
+            &(PartitionChunkOffset, &[u8], ChunkType),
+        )| {
             let solution_hash = irys_types::compute_solution_hash(
                 chunk_bytes,
                 *partition_chunk_offset,
@@ -517,11 +525,37 @@ impl PartitionMiningServiceInner {
                 delta,
             );
             let test_solution = u256_from_le_bytes(&solution_hash.0);
-            if test_solution < self.difficulty {
-                continue;
-            }
+            (test_solution >= difficulty).then_some((idx, solution_hash))
+        };
 
-            let (tx_path, data_path) = if *chunk_type == ChunkType::Data {
+        let mut winners: Vec<(usize, irys_types::H256)> = if valid_prefix.len() >= 16
+            && let Some(pool) = self.tx_path_pool.as_ref()
+            && pool.current_num_threads() > 1
+        {
+            use rayon::prelude::*;
+            let mut found: Vec<(usize, irys_types::H256)> = pool.install(|| {
+                valid_prefix
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(hash_slice)
+                    .collect()
+            });
+            // Keep deterministic lowest-offset-first winner selection identical
+            // to the sequential scan.
+            found.sort_unstable_by_key(|(idx, _)| *idx);
+            found
+        } else {
+            valid_prefix
+                .iter()
+                .enumerate()
+                .filter_map(hash_slice)
+                .collect()
+        };
+
+        for (idx, solution_hash) in winners.drain(..) {
+            let (partition_chunk_offset, chunk_bytes, chunk_type) = valid_prefix[idx];
+
+            let (tx_path, data_path) = if chunk_type == ChunkType::Data {
                 let Some((tx_path, data_path)) =
                     self.paths_for_winning_data_chunk(partition_chunk_offset, chunk_bytes)
                 else {
@@ -572,7 +606,7 @@ impl PartitionMiningServiceInner {
                 mining_address: self.config.node_config.miner_address(),
                 tx_path,
                 data_path,
-                chunk: chunk_bytes.clone(),
+                chunk: chunk_bytes.to_vec(),
                 vdf_step,
                 checkpoints: checkpoints.clone(),
                 seed: Seed(mining_seed),
@@ -580,6 +614,16 @@ impl PartitionMiningServiceInner {
             };
 
             return Ok(Some(solution));
+        }
+
+        if let Some((_, bad_type)) = first_invalid {
+            return match bad_type {
+                ChunkType::Uninitialized => Err(eyre::eyre!("Cannot mine uninitialized chunks")),
+                ChunkType::Interrupted => Err(eyre::eyre!("Cannot mine interrupted chunks")),
+                ChunkType::Entropy | ChunkType::Data => {
+                    unreachable!("first_invalid only matches Uninitialized or Interrupted")
+                }
+            };
         }
 
         Ok(None)
@@ -598,19 +642,18 @@ impl PartitionMiningServiceInner {
         self.data_path_lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The index key is the partition offset.
-        let (stored_tx_path, data_path) =
-            match self.storage_module.read_tx_data_paths(offset, offset) {
-                Ok(paths) => paths.get(&offset).cloned().unwrap_or((None, None)),
-                Err(error) => {
-                    warn!(
-                        storage_module.id = self.storage_module.id,
-                        chunk_offset = offset.0,
-                        %error,
-                        "winning data chunk path lookup failed"
-                    );
-                    return None;
-                }
-            };
+        let (_, data_path) = match self.storage_module.read_tx_data_paths(offset, offset) {
+            Ok(paths) => paths.get(&offset).cloned().unwrap_or((None, None)),
+            Err(error) => {
+                warn!(
+                    storage_module.id = self.storage_module.id,
+                    chunk_offset = offset.0,
+                    %error,
+                    "winning data chunk path lookup failed"
+                );
+                return None;
+            }
+        };
         let Some(data_path) = data_path else {
             warn!(
                 storage_module.id = self.storage_module.id,
@@ -627,14 +670,8 @@ impl PartitionMiningServiceInner {
             );
             return None;
         };
-        let tx_path = if let Some(stored) = stored_tx_path {
-            // MDBX-SUBMODULE-INDEX: delete this arm. Only MDBX returns a stored data-chunk tx path. RocksDB v1 derives it.
-            TxPathSource::Stored(Some(stored))
-        } else {
-            let job = self.spawn_tx_path_derive(offset, &data_path, chunk_data)?;
-            TxPathSource::Derive(job)
-        };
-        Some((tx_path, data_path))
+        let job = self.spawn_tx_path_derive(offset, &data_path, chunk_data)?;
+        Some((TxPathSource::Derive(job), data_path))
     }
 
     /// Start a derive for `offset`. `None` when this miner has no consensus
@@ -690,7 +727,6 @@ impl PartitionMiningServiceInner {
                 );
                 return None;
             }
-            Some(DerivePlacement::Skip) => None,
             Some(DerivePlacement::Check(check)) => Some(check),
         };
         let Some(job) = TxPathJob::try_spawn(move || {
@@ -721,31 +757,23 @@ impl PartitionMiningServiceInner {
         Some(job)
     }
 
-    /// MDBX skips the placement check. RocksDB v1 requires the stored row.
+    /// RocksDB v1 requires the stored placement row.
     fn placement_for_derive(&self, offset: PartitionChunkOffset) -> Option<DerivePlacement> {
         let (_, submodule) = self.storage_module.get_submodule_for_offset(offset).ok()?;
-        // MDBX-SUBMODULE-INDEX: delete this arm. MDBX stores the tx path and skips the placement check.
-        if submodule.db.stores_tx_paths() {
-            return Some(DerivePlacement::Skip);
-        }
-        use irys_database::submodule::SubmoduleStore as _;
-        let geometry = self.storage_module.config.data_tree_geometry();
-        Some(
-            match submodule.db.view(|tx| tx.placement_at(offset, &geometry)) {
-                Ok(Some(placement)) => {
-                    DerivePlacement::Check(irys_database::tx_path_derive::PlacementCheck {
-                        data_commitment: placement.data_commitment,
-                        ledger: placement.ledger,
-                        block_height: placement.block_height,
-                        tx_index: placement.tx_index,
-                    })
-                }
-                Ok(None) => DerivePlacement::Missing(
-                    "placement mismatch: no placement covers the winning offset".to_owned(),
-                ),
-                Err(error) => DerivePlacement::Missing(format!("placement mismatch: {error}")),
-            },
-        )
+        Some(match submodule.db.view(|tx| tx.placement_at(offset)) {
+            Ok(Some(placement)) => {
+                DerivePlacement::Check(irys_database::tx_path_derive::PlacementCheck {
+                    data_commitment: placement.data_commitment,
+                    ledger: placement.ledger,
+                    block_height: placement.block_height,
+                    tx_index: placement.tx_index,
+                })
+            }
+            Ok(None) => DerivePlacement::Missing(
+                "placement mismatch: no placement covers the winning offset".to_owned(),
+            ),
+            Err(error) => DerivePlacement::Missing(format!("placement mismatch: {error}")),
+        })
     }
 
     /// Derive one stored data offset once the module is first assigned.
@@ -1116,33 +1144,24 @@ impl PartitionMiningService {
 
         // Broadcast subscription channel
         let broadcast_rx = inner.service_senders.subscribe_mining_broadcast();
-
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-
         let storage_module_id = inner.storage_module.id;
-        let svc = Self {
-            shutdown: shutdown_rx,
-            state: inner,
-            cmd_rx,
-            broadcast_rx,
-        };
 
-        let handle = runtime_handle.spawn(
-            async move {
-                svc.start().await;
-            }
-            .instrument(tracing::info_span!("partition_mining_service", %storage_module_id)),
+        let svc_handle = crate::services::spawn_service_task(
+            "partition_mining_service",
+            &runtime_handle,
+            |shutdown| {
+                let svc = Self {
+                    shutdown,
+                    state: inner,
+                    cmd_rx,
+                    broadcast_rx,
+                };
+                async move { svc.start().await }
+                    .instrument(tracing::info_span!("partition_mining_service", %storage_module_id))
+            },
         );
 
-        let controller = PartitionMiningController { cmd_tx };
-
-        let svc_handle = TokioServiceHandle {
-            name: "partition_mining_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        };
-
-        (controller, svc_handle)
+        (PartitionMiningController { cmd_tx }, svc_handle)
     }
 
     /// `handle_seeds` reads `chunks.dat` and then hashes the recall ranges.
@@ -1780,22 +1799,15 @@ mod tests {
     /// entropy chunk is still a solution.
     #[test]
     fn unplaced_data_chunk_does_not_stop_the_recall_scan() {
-        use irys_database::submodule::SubmoduleStore as _;
-
         let (_tmp, storage, mut inner, _header) =
             open_data_miner_for_index(U256::zero(), true, None, true);
         let first = PartitionChunkOffset::from(0);
         let second = PartitionChunkOffset::from(1);
         let submodule = storage.get_submodule(first).expect("submodule");
-        let geometry = storage.config.data_tree_geometry();
-        assert!(
-            !submodule.db.stores_tx_paths(),
-            "RocksDB v1 stores no tx path, so a data win derives"
-        );
         assert!(
             submodule
                 .db
-                .view(|tx| tx.placement_at(first, &geometry))
+                .view(|tx| tx.placement_at(first))
                 .expect("placement read")
                 .is_some(),
             "the indexed offset starts with a placement"
@@ -1807,14 +1819,14 @@ mod tests {
         assert!(
             submodule
                 .db
-                .view(|tx| tx.placement_at(first, &geometry))
+                .view(|tx| tx.placement_at(first))
                 .expect("placement read")
                 .is_none()
         );
         assert!(
             submodule
                 .db
-                .view(|tx| tx.placement_at(second, &geometry))
+                .view(|tx| tx.placement_at(second))
                 .expect("placement read")
                 .is_some(),
             "only the first offset loses its placement"
@@ -2171,8 +2183,6 @@ mod tests {
     /// A proof for chunk 0 must not bind there.
     #[test]
     fn mining_reads_the_chunk_index_from_the_placement() {
-        use irys_database::submodule::SubmoduleStore as _;
-
         let chunk_size = 32_usize;
         let data = [7_u8, 8, 7, 9]
             .iter()
@@ -2456,8 +2466,6 @@ mod tests {
 
     #[test]
     fn startup_derive_checks_assigned_drive_without_a_seed_and_parked_drive_on_a_seed() {
-        use irys_database::submodule::SubmoduleStore as _;
-
         let (assigned_tmp, assigned_storage, _inner, assigned_header) =
             open_data_miner(U256::zero(), true);
         let assigned_header = assigned_header.expect("indexed header");
@@ -2931,6 +2939,51 @@ mod tests {
         assert!(
             entropy_elapsed < budget && uninit_elapsed < budget && data_elapsed < budget,
             "get_intervals over {CHUNKS} fragments exceeded {budget:?}: entropy={entropy_elapsed:?} uninit={uninit_elapsed:?} data={data_elapsed:?}"
+        );
+    }
+
+    /// A valid winning chunk at offset 0 must return before a later
+    /// `Interrupted` chunk at offset 1 is examined; when no chunk in the valid
+    /// prefix wins, the `Interrupted` error is still returned.
+    #[test]
+    fn earlier_winner_succeeds_before_later_interrupted_chunk() {
+        let (_tmp, config, storage_module, _partition_hash, vdf_state) = open_recall_miner(4);
+        let chunk = vec![0x42_u8; config.consensus.chunk_size as usize];
+        storage_module.write_chunk(
+            PartitionChunkOffset::from(0),
+            chunk.clone(),
+            ChunkType::Entropy,
+        );
+        storage_module.write_chunk(PartitionChunkOffset::from(1), chunk, ChunkType::Entropy);
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync chunks");
+        {
+            let mut intervals = storage_module.intervals().write().expect("intervals");
+            StorageModule::cut_then_insert_interval_if_touching(
+                &mut intervals,
+                PartitionChunkOffset::from(1),
+                ChunkType::Interrupted,
+            );
+        }
+
+        let mut inner = recall_inner(&config, Arc::clone(&storage_module), Arc::clone(&vdf_state));
+        inner.difficulty = U256::zero();
+        let seed = H256::repeat_byte(0x77);
+        let checkpoints = H256List::new();
+        let won = inner
+            .mine_partition_with_seed(seed, 1, 0, &checkpoints)
+            .expect("winner at offset 0 must return before offset 1 Interrupted")
+            .expect("expected solution at offset 0");
+        assert_eq!(won.chunk_offset, 0);
+
+        inner.difficulty = U256::MAX;
+        let err = inner
+            .mine_partition_with_seed(seed, 1, 0, &checkpoints)
+            .expect_err("without an earlier winner, later Interrupted must still error");
+        assert!(
+            err.to_string().contains("Cannot mine interrupted chunks"),
+            "{err}"
         );
     }
 }

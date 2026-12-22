@@ -106,10 +106,23 @@ impl Inner {
         // Check stake/pledge whitelist early - reject if address is not whitelisted
         self.check_commitment_whitelist(commitment_tx).await?;
 
-        // Early out if we already know about this transaction (invalid/recent valid/valid_commitment_tx)
+        // Early out if we already know about this transaction (recent valid or in valid_commitment_tx).
+        // Invalid must not block legitimate re-ingress.
+        let tx_id = commitment_tx.id();
+        let signer = commitment_tx.signer();
         if self
             .mempool_state
-            .is_known_commitment_in_mempool(&commitment_tx.id(), commitment_tx.signer())
+            .read_or(
+                "is_known_commitment_in_mempool",
+                || false,
+                |guard| {
+                    guard.recent_valid_tx.contains(&tx_id)
+                        || guard
+                            .valid_commitment_tx
+                            .get(&signer)
+                            .is_some_and(|txs| txs.iter().any(|c| c.id() == tx_id))
+                },
+            )
             .await
         {
             return Err(TxIngressError::Skipped);
@@ -193,15 +206,8 @@ impl Inner {
         &self,
         commitment_tx: CommitmentTransaction,
     ) -> Result<(), TxIngressError> {
-        let need_to_process_pending_pledges_and_then_gossip =
-            self.ingress_commitment_tx_gossip(&commitment_tx).await?;
-
-        if need_to_process_pending_pledges_and_then_gossip {
-            // Process any pending pledges for this newly staked address
-            self.process_pending_pledges_for_new_stake(commitment_tx.signer())
-                .await;
-            // Gossip transaction
-            self.broadcast_commitment_gossip(&commitment_tx);
+        if self.ingress_commitment_tx_gossip(&commitment_tx).await? {
+            self.finalize_commitment_ingress(&commitment_tx).await;
         }
 
         Ok(())
@@ -277,19 +283,20 @@ impl Inner {
         }
 
         // Post-processing shared with Gossip path (debug-level status, warn on unstaked)
-        let need_to_process_pending_pledges_and_then_gossip = self
+        if self
             .process_commitment_after_prechecks(&commitment_tx)
-            .await?;
-
-        if need_to_process_pending_pledges_and_then_gossip {
-            // Process any pending pledges for this newly staked address
-            self.process_pending_pledges_for_new_stake(commitment_tx.signer())
-                .await;
-            // Gossip transaction
-            self.broadcast_commitment_gossip(&commitment_tx);
+            .await?
+        {
+            self.finalize_commitment_ingress(&commitment_tx).await;
         }
 
         Ok(())
+    }
+
+    async fn finalize_commitment_ingress(&self, commitment_tx: &CommitmentTransaction) {
+        self.process_pending_pledges_for_new_stake(commitment_tx.signer())
+            .await;
+        self.broadcast_commitment_gossip(commitment_tx);
     }
 
     /// Check stake/pledge whitelist; reject if address is not whitelisted.
@@ -298,9 +305,17 @@ impl Inner {
         &self,
         commitment_tx: &CommitmentTransaction,
     ) -> Result<(), TxIngressError> {
+        let signer = commitment_tx.signer();
         if !self
             .mempool_state
-            .is_address_in_a_whitelist(&commitment_tx.signer())
+            .read_or(
+                "is_address_in_a_whitelist",
+                || false,
+                |g| {
+                    let whitelist = &g.stake_and_pledge_whitelist;
+                    whitelist.is_empty() || whitelist.contains(&signer)
+                },
+            )
             .await
         {
             warn!(
@@ -328,7 +343,11 @@ impl Inner {
     async fn process_pending_pledges_for_new_stake(&self, signer: IrysAddress) {
         let pop = self
             .mempool_state
-            .pop_pending_pledges_for_signer(&signer)
+            .write_or(
+                "pop_pending_pledges_for_signer",
+                || None,
+                |g| g.pending_pledges.pop(&signer),
+            )
             .await;
         if let Some(pledges_lru) = pop {
             // Extract all pending pledges as a vector of owned transactions
@@ -426,9 +445,20 @@ impl Inner {
             }
             CommitmentSnapshotStatus::Unstaked => {
                 // For unstaked addresses, check for pending stake transactions
+                let signer = commitment_tx.signer();
                 if self
                     .mempool_state
-                    .is_there_a_pledge_for_unstaked_address(&commitment_tx.signer())
+                    .read_or(
+                        "is_there_a_pledge_for_unstaked_address",
+                        || false,
+                        |g| {
+                            g.valid_commitment_tx.get(&signer).is_some_and(|pending| {
+                                pending
+                                    .iter()
+                                    .any(|c| c.commitment_type() == CommitmentTypeV2::Stake)
+                            })
+                        },
+                    )
                     .await
                 {
                     // Pending local stake makes this pledge/unpledge schedulable; mark as Unknown (fresh)

@@ -406,6 +406,7 @@ mod tests {
         H256, H256List, IrysBlockHeader, NodeConfig, U256,
     };
     use reth_db::transaction::DbTxMut as _;
+    use rstest::rstest;
 
     const TS: u64 = 1_700_000_000;
 
@@ -554,6 +555,54 @@ mod tests {
                 address: signer.address(),
                 proof,
             }))
+        }
+
+        fn staked_signer(&mut self) -> IrysSigner {
+            let signer = self.signer();
+            self.stake(signer.address());
+            signer
+        }
+
+        fn staked_slot_signer(&mut self, slot: usize) -> IrysSigner {
+            let signer = self.staked_signer();
+            self.assign_slot(signer.address(), slot);
+            signer
+        }
+
+        fn setup_tx(&self, chunks: u64) -> eyre::Result<(H256, DataTransactionHeader)> {
+            self.setup_tx_range(chunks, 0, chunks)
+        }
+
+        fn setup_tx_range(
+            &self,
+            chunks: u64,
+            prev_total: u64,
+            total: u64,
+        ) -> eyre::Result<(H256, DataTransactionHeader)> {
+            let root = H256::random();
+            let header = data_header_with_size(root, chunks * self.config.consensus.chunk_size);
+            write_submit_range(&self.db, &header, prev_total, total)?;
+            Ok((root, header))
+        }
+
+        fn proof_range(
+            &self,
+            signer: &IrysSigner,
+            data_root: H256,
+            data_size: u64,
+            chunk_start: u32,
+            chunk_end: u32,
+            marker: u8,
+        ) -> eyre::Result<CompactCachedIngressProof> {
+            self.proof_for_range(
+                signer,
+                data_root,
+                data_size,
+                chunk_start,
+                chunk_end,
+                self.anchor_at(0),
+                marker,
+            )
         }
 
         fn query(&self, secs: u64) -> IngressStatusQuery<'_> {
@@ -916,102 +965,41 @@ mod tests {
     #[test]
     fn ingress_status_readiness_matches_producer_selector() -> eyre::Result<()> {
         let mut enough = Harness::testing()?;
-        let root = H256::random();
-        let header = data_header_with_size(root, enough.config.consensus.chunk_size);
-        write_submit_range(&enough.db, &header, 0, 1)?;
-        let signer = enough.signer();
-        enough.stake(signer.address());
-        let proofs = vec![enough.proof_for_range(
-            &signer,
-            root,
-            header.data_size,
-            0,
-            1,
-            enough.anchor_at(0),
-            1,
-        )?];
+        let (root, header) = enough.setup_tx(1)?;
+        let signer = enough.staked_signer();
+        let proofs = [enough.proof_range(&signer, root, header.data_size, 0, 1, 1)?];
         assert_readiness_matches_selector(&enough, &header, &proofs, true)?;
 
         let mut per_tx_cap = Harness::testing()?;
-        let root = H256::random();
-        let data_size = 81 * per_tx_cap.config.consensus.chunk_size;
-        let header = data_header_with_size(root, data_size);
-        write_submit_range(&per_tx_cap.db, &header, 0, 81)?;
-        let mut proofs = Vec::new();
-        for chunk in 0_u32..81 {
-            let signer = per_tx_cap.signer();
-            per_tx_cap.stake(signer.address());
-            proofs.push(per_tx_cap.proof_for_range(
-                &signer,
-                root,
-                data_size,
-                chunk,
-                chunk + 1,
-                per_tx_cap.anchor_at(0),
-                chunk as u8,
-            )?);
-        }
+        let (root, header) = per_tx_cap.setup_tx(81)?;
+        let proofs = (0_u32..81)
+            .map(|c| {
+                let signer = per_tx_cap.staked_signer();
+                per_tx_cap.proof_range(&signer, root, header.data_size, c, c + 1, c as u8)
+            })
+            .collect::<eyre::Result<Vec<_>>>()?;
         assert_readiness_matches_selector(&per_tx_cap, &header, &proofs, false)?;
 
         let mut per_signer_cap = Harness::testing()?;
-        let root = H256::random();
-        let data_size = 9 * per_signer_cap.config.consensus.chunk_size;
-        let header = data_header_with_size(root, data_size);
-        write_submit_range(&per_signer_cap.db, &header, 0, 9)?;
-        let signer = per_signer_cap.signer();
-        per_signer_cap.stake(signer.address());
+        let (root, header) = per_signer_cap.setup_tx(9)?;
+        let signer = per_signer_cap.staked_signer();
         let proofs = (0_u32..9)
-            .map(|chunk| {
-                per_signer_cap.proof_for_range(
-                    &signer,
-                    root,
-                    data_size,
-                    chunk,
-                    chunk + 1,
-                    per_signer_cap.anchor_at(0),
-                    chunk as u8,
-                )
-            })
+            .map(|c| per_signer_cap.proof_range(&signer, root, header.data_size, c, c + 1, c as u8))
             .collect::<eyre::Result<Vec<_>>>()?;
         assert_readiness_matches_selector(&per_signer_cap, &header, &proofs, false)?;
 
         let mut unstaked_assignee = Harness::open(config_with(1, 1), 0, 5)?;
-        let root = H256::random();
-        let header = data_header_with_size(root, unstaked_assignee.config.consensus.chunk_size);
-        write_submit_range(&unstaked_assignee.db, &header, 0, 1)?;
+        let (root, header) = unstaked_assignee.setup_tx(1)?;
         let signer = unstaked_assignee.signer();
         unstaked_assignee.assign_slot(signer.address(), 0);
-        let proofs = vec![unstaked_assignee.proof_for_range(
-            &signer,
-            root,
-            header.data_size,
-            0,
-            1,
-            unstaked_assignee.anchor_at(0),
-            1,
-        )?];
+        let proofs = [unstaked_assignee.proof_range(&signer, root, header.data_size, 0, 1, 1)?];
         assert_readiness_matches_selector(&unstaked_assignee, &header, &proofs, false)?;
 
         let mut missing_slot = Harness::open(config_with(1, 1), 0, 5)?;
-        let root = H256::random();
-        let data_size = 12 * missing_slot.config.consensus.chunk_size;
-        let header = data_header_with_size(root, data_size);
-        write_submit_range(&missing_slot.db, &header, 0, 12)?;
-        let first = missing_slot.signer();
-        missing_slot.stake(first.address());
-        missing_slot.assign_slot(first.address(), 0);
-        let second = missing_slot.signer();
-        missing_slot.stake(second.address());
-        missing_slot.assign_slot(second.address(), 1);
-        let proofs = vec![missing_slot.proof_for_range(
-            &first,
-            root,
-            data_size,
-            0,
-            12,
-            missing_slot.anchor_at(0),
-            1,
-        )?];
+        let (root, header) = missing_slot.setup_tx(12)?;
+        let first = missing_slot.staked_slot_signer(0);
+        let _second = missing_slot.staked_slot_signer(1);
+        let proofs = [missing_slot.proof_range(&first, root, header.data_size, 0, 12, 1)?];
         assert_readiness_matches_selector(&missing_slot, &header, &proofs, false)?;
         Ok(())
     }
@@ -1051,19 +1039,47 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ingress_status_later_valid_proof_replaces_an_expired_duplicate() -> eyre::Result<()> {
+    #[derive(Clone, Copy)]
+    enum StatusFilter {
+        ExpiredThenValid,
+        ForeignChain,
+        UnknownAnchor,
+    }
+
+    #[rstest]
+    #[case::expired_then_valid(StatusFilter::ExpiredThenValid)]
+    #[case::foreign_chain(StatusFilter::ForeignChain)]
+    #[case::unknown_anchor(StatusFilter::UnknownAnchor)]
+    fn ingress_status_filters_before_eligibility(#[case] kind: StatusFilter) -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
         let header = data_header(data_root);
         let signer = harness.signer();
         harness.stake(signer.address());
-        let expired = harness.proof(&signer, data_root, H256::random(), 1)?;
-        let valid = harness.proof(&signer, data_root, harness.anchor_at(0), 2)?;
-
-        let got = harness.assess(&header, &[expired, valid], TS)?;
-        assert_eq!(got.observed(), 1);
-        assert_eq!(got.eligible(), 1, "expiry runs before signer dedup");
+        match kind {
+            StatusFilter::ExpiredThenValid => {
+                let expired = harness.proof(&signer, data_root, H256::random(), 1)?;
+                let valid = harness.proof(&signer, data_root, harness.anchor_at(0), 2)?;
+                let got = harness.assess(&header, &[expired, valid], TS)?;
+                assert_eq!(got.observed(), 1);
+                assert_eq!(got.eligible(), 1, "expiry runs before signer dedup");
+            }
+            StatusFilter::ForeignChain => {
+                let mut proof = harness.proof(&signer, data_root, harness.anchor_at(0), 1)?;
+                proof.0.proof.chain_id += 1;
+                let got = harness.assess(&header, &[proof], TS)?;
+                assert_eq!(got.observed(), 0);
+                assert_eq!(got.eligible(), 0);
+            }
+            StatusFilter::UnknownAnchor => {
+                let proof = harness.proof(&signer, data_root, H256::random(), 1)?;
+                let got = harness.assess(&header, &[proof], TS)?;
+                assert_eq!(got.observed(), 1);
+                assert_eq!(got.eligible(), 0);
+                assert_eq!(got.unassigned(), 1);
+                assert_eq!(got.assigned(), 0);
+            }
+        }
         Ok(())
     }
 
@@ -1102,39 +1118,6 @@ mod tests {
         assert_eq!(got.observed(), 1);
         assert_eq!(got.eligible(), 1);
         assert_eq!(got.unassigned(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn ingress_status_foreign_chain_proof_is_not_observed() -> eyre::Result<()> {
-        let mut harness = Harness::testing()?;
-        let data_root = H256::random();
-        let header = data_header(data_root);
-        let signer = harness.signer();
-        harness.stake(signer.address());
-        let mut proof = harness.proof(&signer, data_root, harness.anchor_at(0), 1)?;
-        proof.0.proof.chain_id += 1;
-
-        let got = harness.assess(&header, &[proof], TS)?;
-        assert_eq!(got.observed(), 0);
-        assert_eq!(got.eligible(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn ingress_status_unknown_anchor_is_observed_not_eligible() -> eyre::Result<()> {
-        let mut harness = Harness::testing()?;
-        let data_root = H256::random();
-        let header = data_header(data_root);
-        let signer = harness.signer();
-        harness.stake(signer.address());
-        let proof = harness.proof(&signer, data_root, H256::random(), 1)?;
-
-        let got = harness.assess(&header, &[proof], TS)?;
-        assert_eq!(got.observed(), 1);
-        assert_eq!(got.eligible(), 0);
-        assert_eq!(got.unassigned(), 1);
-        assert_eq!(got.assigned(), 0);
         Ok(())
     }
 
@@ -1330,27 +1313,12 @@ mod tests {
     #[test]
     fn status_reports_lowest_chunk_coverage() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(2, 0), 0, 5)?;
-        let data_root = H256::random();
-        let data_size = 10 * harness.config.consensus.chunk_size;
-        let header = data_header_with_size(data_root, data_size);
-        write_submit_range(&harness.db, &header, 0, 10)?;
-        let anchor = harness.anchor_at(0);
-
-        let whole_range_signer = harness.signer();
-        harness.stake(whole_range_signer.address());
-        let partial_range_signer = harness.signer();
-        harness.stake(partial_range_signer.address());
-        let proofs = vec![
-            harness.proof_for_range(&whole_range_signer, data_root, data_size, 0, 10, anchor, 1)?,
-            harness.proof_for_range(
-                &partial_range_signer,
-                data_root,
-                data_size,
-                0,
-                7,
-                anchor,
-                2,
-            )?,
+        let (data_root, header) = harness.setup_tx(10)?;
+        let whole_range_signer = harness.staked_signer();
+        let partial_range_signer = harness.staked_signer();
+        let proofs = [
+            harness.proof_range(&whole_range_signer, data_root, header.data_size, 0, 10, 1)?,
+            harness.proof_range(&partial_range_signer, data_root, header.data_size, 0, 7, 2)?,
         ];
 
         let assessment = harness.assess(&header, &proofs, TS)?;
@@ -1364,25 +1332,15 @@ mod tests {
     #[test]
     fn status_lists_assignees_with_containing_proofs() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(2, 1), 0, 5)?;
-        let data_root = H256::random();
-        let data_size = 12 * harness.config.consensus.chunk_size;
-        let header = data_header_with_size(data_root, data_size);
-        write_submit_range(&harness.db, &header, 8, 20)?;
-        let anchor = harness.anchor_at(0);
+        let (data_root, header) = harness.setup_tx_range(12, 8, 20)?;
+        let first_slot_signer = harness.staked_slot_signer(0);
+        let second_slot_signer = harness.staked_slot_signer(1);
+        let unassigned_signer = harness.staked_signer();
 
-        let first_slot_signer = harness.signer();
-        harness.stake(first_slot_signer.address());
-        harness.assign_slot(first_slot_signer.address(), 0);
-        let second_slot_signer = harness.signer();
-        harness.stake(second_slot_signer.address());
-        harness.assign_slot(second_slot_signer.address(), 1);
-        let unassigned_signer = harness.signer();
-        harness.stake(unassigned_signer.address());
-
-        let proofs = vec![
-            harness.proof_for_range(&first_slot_signer, data_root, data_size, 0, 2, anchor, 1)?,
-            harness.proof_for_range(&second_slot_signer, data_root, data_size, 2, 12, anchor, 2)?,
-            harness.proof_for_range(&unassigned_signer, data_root, data_size, 0, 12, anchor, 3)?,
+        let proofs = [
+            harness.proof_range(&first_slot_signer, data_root, header.data_size, 0, 2, 1)?,
+            harness.proof_range(&second_slot_signer, data_root, header.data_size, 2, 12, 2)?,
+            harness.proof_range(&unassigned_signer, data_root, header.data_size, 0, 12, 3)?,
         ];
 
         let assessment = harness.assess(&header, &proofs, TS)?;
@@ -1416,24 +1374,14 @@ mod tests {
     #[test]
     fn ingress_status_reports_a_missing_assigned_slot() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(2, 1), 0, 5)?;
-        let data_root = H256::random();
-        let data_size = 12 * harness.config.consensus.chunk_size;
-        let header = data_header_with_size(data_root, data_size);
-        write_submit_range(&harness.db, &header, 8, 20)?;
-        let anchor = harness.anchor_at(0);
+        let (data_root, header) = harness.setup_tx_range(12, 8, 20)?;
+        let first_slot_signer = harness.staked_slot_signer(0);
+        let _second_slot_signer = harness.staked_slot_signer(1);
+        let unassigned_signer = harness.staked_signer();
 
-        let first_slot_signer = harness.signer();
-        harness.stake(first_slot_signer.address());
-        harness.assign_slot(first_slot_signer.address(), 0);
-        let second_slot_signer = harness.signer();
-        harness.stake(second_slot_signer.address());
-        harness.assign_slot(second_slot_signer.address(), 1);
-        let unassigned_signer = harness.signer();
-        harness.stake(unassigned_signer.address());
-
-        let proofs = vec![
-            harness.proof_for_range(&first_slot_signer, data_root, data_size, 0, 2, anchor, 1)?,
-            harness.proof_for_range(&unassigned_signer, data_root, data_size, 0, 12, anchor, 2)?,
+        let proofs = [
+            harness.proof_range(&first_slot_signer, data_root, header.data_size, 0, 2, 1)?,
+            harness.proof_range(&unassigned_signer, data_root, header.data_size, 0, 12, 2)?,
         ];
 
         let assessment = harness.assess(&header, &proofs, TS)?;

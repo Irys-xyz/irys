@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use irys_database::{
     DatabaseProvider,
@@ -13,11 +14,10 @@ use irys_domain::{BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModul
 use irys_types::data_tree::Geometry;
 use irys_types::{
     Config, DataCommitment, DataLedger, DataRoot, H256, IngressProof, IrysAddress,
-    PartitionChunkOffset, U256, UnixTimestamp,
+    PartitionChunkOffset, TxChunkOffset, U256, UnixTimestamp,
 };
 use nodit::interval::ii;
 use reth_db::cursor::DbDupCursorRO as _;
-use reth_db::transaction::DbTx as _;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +131,100 @@ pub(crate) fn assigned_slot_ranges_to_prove(
     selected
 }
 
+#[derive(Default)]
+pub(crate) struct ResolvedSubmitPlacements {
+    pub(crate) promoted: BTreeMap<H256, u64>,
+    pub(crate) by_tx: BTreeMap<H256, (u64, u32)>,
+    pub(crate) invalid_geometry: BTreeSet<H256>,
+}
+
+fn all_submit_slots_live(
+    submit_start: u64,
+    chunk_count: u32,
+    epoch_snapshot: &EpochSnapshot,
+) -> bool {
+    touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks())
+        .into_iter()
+        .all(|slot_range| {
+            usize::try_from(slot_range.slot_index)
+                .ok()
+                .and_then(|index| {
+                    epoch_snapshot.ledgers[DataLedger::Submit]
+                        .get_slots()
+                        .get(index)
+                })
+                .is_none_or(|slot| !slot.is_expired)
+        })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared canonical Submit placement resolver across ingress, sweep, and cache pruning"
+)]
+pub(crate) fn resolve_live_submit_placements_by_tx(
+    tx_sizes: &BTreeMap<H256, u64>,
+    latest_hash: H256,
+    latest_height: u64,
+    config: &Config,
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    epoch_snapshot: &EpochSnapshot,
+    allow_invalid_geometry: bool,
+) -> eyre::Result<ResolvedSubmitPlacements> {
+    if tx_sizes.is_empty() {
+        return Ok(ResolvedSubmitPlacements::default());
+    }
+    let txids: Vec<H256> = tx_sizes.keys().copied().collect();
+    let promoted = crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch(
+        &txids,
+        latest_hash,
+        latest_height.saturating_add(1),
+        config,
+        block_tree,
+        db,
+    )?;
+    let submit_starts = crate::tx_inclusion::submit_start_offsets_on_branch(
+        &txids,
+        latest_hash,
+        &[],
+        block_tree,
+        db,
+        config,
+    )?;
+    let geometry = config.data_tree_geometry();
+    let mut by_tx = BTreeMap::new();
+    let mut invalid_geometry = BTreeSet::new();
+    for (&txid, &data_size) in tx_sizes {
+        if promoted.contains_key(&txid) {
+            continue;
+        }
+        let Some(&submit_start) = submit_starts.get(&txid) else {
+            continue;
+        };
+        let chunk_count = match geometry.chunk_count(data_size) {
+            Ok(count) => count,
+            Err(error) if allow_invalid_geometry => {
+                tracing::warn!(
+                    ?txid,
+                    ?error,
+                    "Keeping local ingress proof with invalid geometry"
+                );
+                invalid_geometry.insert(txid);
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if all_submit_slots_live(submit_start, chunk_count, epoch_snapshot) {
+            by_tx.insert(txid, (submit_start, chunk_count));
+        }
+    }
+    Ok(ResolvedSubmitPlacements {
+        promoted,
+        by_tx,
+        invalid_geometry,
+    })
+}
+
 pub(crate) fn resolve_live_canonical_submit_placements(
     txids: &[H256],
     data_size: u64,
@@ -141,49 +235,94 @@ pub(crate) fn resolve_live_canonical_submit_placements(
     db: &DatabaseProvider,
     epoch_snapshot: &EpochSnapshot,
 ) -> eyre::Result<Vec<(u64, u32)>> {
-    let chunk_count = config.data_tree_geometry().chunk_count(data_size)?;
-    let promoted = crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch(
-        txids,
+    let _ = config.data_tree_geometry().chunk_count(data_size)?;
+    let tx_sizes = txids.iter().map(|&txid| (txid, data_size)).collect();
+    let resolved = resolve_live_submit_placements_by_tx(
+        &tx_sizes,
         latest_hash,
-        latest_height.saturating_add(1),
+        latest_height,
         config,
         block_tree,
         db,
+        epoch_snapshot,
+        false,
     )?;
-    let submit_starts = crate::tx_inclusion::submit_start_offsets_on_branch(
-        txids,
-        latest_hash,
-        &[],
-        block_tree,
-        db,
-        config,
-    )?;
-    let mut placements = BTreeSet::new();
-    for txid in txids {
-        if promoted.contains_key(txid) {
+    Ok(resolved
+        .by_tx
+        .into_values()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+pub(crate) fn merge_half_open_u32(mut intervals: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in intervals {
+        if start >= end {
             continue;
         }
-        let Some(&submit_start) = submit_starts.get(txid) else {
-            continue;
-        };
-        let all_slots_live =
-            touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks())
-                .into_iter()
-                .all(|slot_range| {
-                    usize::try_from(slot_range.slot_index)
-                        .ok()
-                        .and_then(|index| {
-                            epoch_snapshot.ledgers[DataLedger::Submit]
-                                .get_slots()
-                                .get(index)
-                        })
-                        .is_none_or(|slot| !slot.is_expired)
-                });
-        if all_slots_live {
-            placements.insert((submit_start, chunk_count));
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
         }
     }
-    Ok(placements.into_iter().collect())
+    merged
+}
+
+pub(crate) fn offsets_to_runs(offsets: impl IntoIterator<Item = u32>) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    let mut start = None;
+    let mut previous = None;
+    for offset in offsets {
+        if previous.is_some_and(|previous| offset != previous + 1) {
+            runs.push((
+                start.take().expect("run has a start"),
+                previous.expect("run has an end") + 1,
+            ));
+        }
+        start.get_or_insert(offset);
+        previous = Some(offset);
+    }
+    if let (Some(start), Some(end)) = (start, previous) {
+        runs.push((start, end + 1));
+    }
+    runs
+}
+
+pub(crate) fn range_is_held(intervals: &[(u32, u32)], chunk_start: u32, chunk_end: u32) -> bool {
+    intervals
+        .iter()
+        .any(|&(start, end)| start <= chunk_start && end >= chunk_end)
+}
+
+pub(crate) fn cached_chunk_index_offsets<T: reth_db::transaction::DbTx>(
+    tx: &T,
+    data_commitment: DataCommitment,
+    chunk_start: Option<u32>,
+    chunk_end: Option<u32>,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<Vec<u32>> {
+    let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
+    let mut walker = cursor.walk_dup(Some(data_commitment), chunk_start)?;
+    let mut offsets = Vec::new();
+    while let Some((walked, entry)) = walker.next().transpose()? {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            eyre::bail!("ingress-proof scan interrupted by shutdown");
+        }
+        if walked != data_commitment {
+            break;
+        }
+        let offset = u32::from(entry.index);
+        if chunk_end.is_some_and(|end| offset >= end) {
+            break;
+        }
+        offsets.push(offset);
+    }
+    Ok(offsets)
 }
 
 pub(crate) fn live_submit_modules(
@@ -208,17 +347,24 @@ pub(crate) fn live_submit_modules(
         .collect()
 }
 
-pub(crate) fn live_submit_module_intervals(
+/// Visits every persisted Submit-module chunk range intersecting `[chunk_start, chunk_end)`
+/// across `modules` and `live_placements`.
+pub(crate) fn for_each_persisted_submit_range(
     modules: &[Arc<StorageModule>],
     data_commitment: DataCommitment,
     live_placements: &[(u64, u32)],
     chunk_start: u32,
     chunk_end: u32,
-    shutdown: Option<&std::sync::atomic::AtomicBool>,
-) -> eyre::Result<Vec<(u32, u32)>> {
-    let mut intervals = Vec::new();
+    shutdown: Option<&AtomicBool>,
+    mut visit: impl FnMut(
+        &Arc<StorageModule>,
+        u64,
+        u64,
+        nodit::Interval<PartitionChunkOffset>,
+    ) -> eyre::Result<()>,
+) -> eyre::Result<()> {
     for module in modules {
-        if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             eyre::bail!("ingress-proof scan interrupted by shutdown");
         }
         let Some(assignment) = module.partition_assignment() else {
@@ -241,7 +387,7 @@ pub(crate) fn live_submit_module_intervals(
             .checked_add(partition_chunks)
             .ok_or_else(|| eyre::eyre!("Submit slot end overflow"))?;
         for &(submit_start, placement_chunks) in live_placements {
-            if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 eyre::bail!("ingress-proof scan interrupted by shutdown");
             }
             if chunk_end > placement_chunks {
@@ -264,27 +410,110 @@ pub(crate) fn live_submit_module_intervals(
                 data_commitment,
                 irys_types::partition_chunk_offset_ii!(partition_start, partition_end),
             )? {
-                let global_start = slot_start + u64::from(persisted.start().0);
-                let global_end = slot_start + u64::from(persisted.end().0) + 1;
-                intervals.push((
-                    u32::try_from(global_start - submit_start)?,
-                    u32::try_from(global_end - submit_start)?,
-                ));
+                visit(module, slot_start, submit_start, persisted)?;
             }
         }
     }
-    intervals.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::new();
-    for (start, end) in intervals {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
+    Ok(())
+}
+
+pub(crate) fn live_submit_module_intervals(
+    modules: &[Arc<StorageModule>],
+    data_commitment: DataCommitment,
+    live_placements: &[(u64, u32)],
+    chunk_start: u32,
+    chunk_end: u32,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<Vec<(u32, u32)>> {
+    let mut intervals = Vec::new();
+    for_each_persisted_submit_range(
+        modules,
+        data_commitment,
+        live_placements,
+        chunk_start,
+        chunk_end,
+        shutdown,
+        |_module, slot_start, submit_start, persisted| {
+            let global_start = slot_start + u64::from(persisted.start().0);
+            let global_end = slot_start + u64::from(persisted.end().0) + 1;
+            intervals.push((
+                u32::try_from(global_start - submit_start)?,
+                u32::try_from(global_end - submit_start)?,
+            ));
+            Ok(())
+        },
+    )?;
+    Ok(merge_half_open_u32(intervals))
+}
+
+pub(crate) fn held_upload_intervals(
+    db: &DatabaseProvider,
+    modules: &[Arc<StorageModule>],
+    data_commitment: DataCommitment,
+    placements: &[(u64, u32)],
+    chunk_start: u32,
+    chunk_end: u32,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<Vec<(u32, u32)>> {
+    let mut intervals = live_submit_module_intervals(
+        modules,
+        data_commitment,
+        placements,
+        chunk_start,
+        chunk_end,
+        shutdown,
+    )?;
+    let offsets = db.view_cache_eyre(|tx| {
+        cached_chunk_index_offsets(
+            tx.inner(),
+            data_commitment,
+            Some(chunk_start),
+            Some(chunk_end),
+            shutdown,
+        )
+    })?;
+    intervals.extend(offsets_to_runs(offsets));
+    Ok(merge_half_open_u32(intervals))
+}
+
+/// True when some cached body in `[chunk_start, chunk_end)` is not yet durable in a storage module.
+pub(crate) fn cached_bodies_unpersisted_in_range(
+    db: &DatabaseProvider,
+    modules: &StorageModulesReadGuard,
+    data_commitment: DataCommitment,
+    chunk_start: Option<u32>,
+    chunk_end: Option<u32>,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<bool> {
+    let offsets: BTreeSet<TxChunkOffset> = db
+        .view_cache_eyre(|tx| {
+            cached_chunk_index_offsets(
+                tx.inner(),
+                data_commitment,
+                chunk_start,
+                chunk_end,
+                shutdown,
+            )
+        })?
+        .into_iter()
+        .map(TxChunkOffset::from)
+        .collect();
+    if offsets.is_empty() {
+        return Ok(false);
     }
-    Ok(merged)
+    // clone: do not hold the module-list lock while reading storage metadata.
+    let modules = modules.read().clone();
+    let mut placed = BTreeSet::new();
+    let mut unpersisted = BTreeSet::new();
+    for module in &modules {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            eyre::bail!("ingress-proof scan interrupted by shutdown");
+        }
+        let status = module.chunk_placement_status(data_commitment, &offsets)?;
+        placed.extend(status.placed);
+        unpersisted.extend(status.unpersisted);
+    }
+    Ok(!unpersisted.is_empty() || offsets.iter().any(|offset| !placed.contains(offset)))
 }
 
 pub(crate) fn live_submit_modules_hold_proof_range(
@@ -312,10 +541,38 @@ pub(crate) fn live_submit_modules_hold_proof_range(
         chunk_end,
         None,
     )?;
-    Ok(intervals
-        .iter()
-        .any(|&(start, end)| start <= chunk_start && end >= chunk_end))
+    Ok(range_is_held(&intervals, chunk_start, chunk_end))
 }
+
+/// Walks `CachedIngressChunkRoots` for `(data_commitment, address)` over `[start, end)`.
+pub(crate) fn cached_ingress_chunk_roots_in_range<T: reth_db::transaction::DbTx>(
+    tx: &T,
+    data_commitment: DataCommitment,
+    address: IrysAddress,
+    start: u32,
+    end: u32,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<BTreeMap<u32, H256>> {
+    let key = CachedIngressChunkRootKey {
+        data_commitment,
+        address,
+    };
+    let mut cursor = tx.cursor_dup_read::<CachedIngressChunkRoots>()?;
+    let mut walker = cursor.walk_dup(Some(key), Some(start))?;
+    let mut leaves = BTreeMap::new();
+    while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            eyre::bail!("ingress-proof scan interrupted by shutdown");
+        }
+        let offset = u32::from(cached_leaf.tx_offset);
+        if walked_key != key || offset >= end {
+            break;
+        }
+        leaves.insert(offset, cached_leaf.signer_chunk_root);
+    }
+    Ok(leaves)
+}
+
 pub(super) fn held_ingress_chunk_roots(
     db: &DatabaseProvider,
     modules: &[Arc<StorageModule>],
@@ -346,42 +603,32 @@ pub(super) fn held_ingress_chunk_roots(
             persisted.extend(held_start..held_end);
         }
     }
-    let leaves = db.view_cache_eyre(|tx| {
+    db.view_cache_eyre(|tx| {
         let mut held = persisted;
-        let mut index_cursor = tx.inner().cursor_dup_read::<CachedChunksIndex>()?;
-        for &(start, end) in load_ranges {
-            eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
-            let mut walker = index_cursor.walk_dup(Some(data_commitment), Some(start))?;
-            while let Some((walked_key, entry)) = walker.next().transpose()? {
-                let offset = u32::from(entry.index);
-                if walked_key != data_commitment || offset >= end {
-                    break;
-                }
-                held.insert(offset);
-            }
-        }
-        let key = CachedIngressChunkRootKey {
-            data_commitment,
-            address: local_address,
-        };
-        let mut cursor = tx.inner().cursor_dup_read::<CachedIngressChunkRoots>()?;
         let mut leaves = BTreeMap::new();
         for &(start, end) in load_ranges {
-            eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
-            let mut walker = cursor.walk_dup(Some(key), Some(start))?;
-            while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
-                let offset = u32::from(cached_leaf.tx_offset);
-                if walked_key != key || offset >= end {
-                    break;
-                }
-                if held.contains(&offset) {
-                    leaves.insert(offset, cached_leaf.signer_chunk_root);
-                }
-            }
+            held.extend(cached_chunk_index_offsets(
+                tx.inner(),
+                data_commitment,
+                Some(start),
+                Some(end),
+                None,
+            )?);
+            leaves.extend(
+                cached_ingress_chunk_roots_in_range(
+                    tx.inner(),
+                    data_commitment,
+                    local_address,
+                    start,
+                    end,
+                    None,
+                )?
+                .into_iter()
+                .filter(|(offset, _)| held.contains(offset)),
+            );
         }
         Ok(leaves)
-    })?;
-    Ok(leaves)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -857,6 +1104,7 @@ mod tests {
         partition_chunk_offset_ie,
     };
     use proptest::prelude::*;
+    use rstest::rstest;
 
     use super::{
         CoverageRequirement, CoverageRuleError, IngressProofGroup, SlotRange, check_group_order,
@@ -983,82 +1231,91 @@ mod tests {
         touched_slot_ranges(25, 10, 10)
     }
 
-    #[test]
-    fn one_slot_tx() {
-        assert_eq!(
-            touched_slot_ranges(2, 3, 10),
-            vec![SlotRange {
-                slot_index: 0,
-                chunk_start: 0,
-                chunk_end: 3,
-            }]
-        );
+    fn run_credit(
+        tx_id: H256,
+        proofs: &[IngressProof],
+        signers: &[IrysAddress],
+        ranges: &[SlotRange],
+        assignees: &[BTreeSet<IrysAddress>],
+        required_count: usize,
+        required_assignee_counts: &[usize],
+    ) -> Result<Vec<u64>, CoverageRuleError> {
+        credit_tx(
+            tx_id,
+            10,
+            1,
+            &group(proofs),
+            signers,
+            ranges,
+            assignees,
+            &CoverageRequirement {
+                required_count,
+                required_assignee_counts: required_assignee_counts.to_vec(),
+            },
+        )
     }
 
-    #[test]
-    fn tx_starting_on_a_slot_boundary_uses_the_next_slot() {
-        assert_eq!(
-            touched_slot_ranges(10, 4, 10),
-            vec![SlotRange {
-                slot_index: 1,
-                chunk_start: 0,
-                chunk_end: 4,
-            }]
-        );
+    fn rank_pair(a: IrysAddress, b: IrysAddress, tx_id: H256) -> (IrysAddress, IrysAddress) {
+        if ingress_proof_credit_order_key(a, tx_id) < ingress_proof_credit_order_key(b, tx_id) {
+            (a, b)
+        } else {
+            (b, a)
+        }
     }
 
-    #[test]
-    fn two_slot_tx_split_at_the_boundary() {
-        assert_eq!(
-            touched_slot_ranges(8, 4, 10),
-            vec![
-                SlotRange {
-                    slot_index: 0,
-                    chunk_start: 0,
-                    chunk_end: 2,
-                },
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 2,
-                    chunk_end: 4,
-                },
-            ]
-        );
+    #[derive(Clone, Copy)]
+    enum SplitCase {
+        RepeatedTx,
+        ProofNotInBlock,
+        MissingGroup,
+        OtherCommitment,
+        AtLimit,
+        OverLimit,
+        TwoTxsOneRoot,
     }
 
-    #[test]
-    fn three_slot_tx_max_size() {
+    #[rstest]
+    #[case::one_slot(2, 3, 10, vec![SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 3 }])]
+    #[case::start_on_boundary(
+        10,
+        4,
+        10,
+        vec![SlotRange { slot_index: 1, chunk_start: 0, chunk_end: 4 }]
+    )]
+    #[case::two_slot_split(
+        8,
+        4,
+        10,
+        vec![
+            SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 2 },
+            SlotRange { slot_index: 1, chunk_start: 2, chunk_end: 4 },
+        ]
+    )]
+    #[case::three_slot_max(
+        3,
+        8,
+        4,
+        vec![
+            SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 1 },
+            SlotRange { slot_index: 1, chunk_start: 1, chunk_end: 5 },
+            SlotRange { slot_index: 2, chunk_start: 5, chunk_end: 8 },
+        ]
+    )]
+    #[case::end_on_boundary(
+        8,
+        2,
+        10,
+        vec![SlotRange { slot_index: 0, chunk_start: 0, chunk_end: 2 }]
+    )]
+    fn touched_slot_ranges_follow_partition_geometry(
+        #[case] submit_start_offset: u64,
+        #[case] chunk_count: u32,
+        #[case] partition_chunks: u64,
+        #[case] expected: Vec<SlotRange>,
+    ) {
         assert_eq!(
-            touched_slot_ranges(3, 8, 4),
-            vec![
-                SlotRange {
-                    slot_index: 0,
-                    chunk_start: 0,
-                    chunk_end: 1,
-                },
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 1,
-                    chunk_end: 5,
-                },
-                SlotRange {
-                    slot_index: 2,
-                    chunk_start: 5,
-                    chunk_end: 8,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn tx_ending_on_a_slot_boundary_touches_no_empty_slot() {
-        assert_eq!(
-            touched_slot_ranges(8, 2, 10),
-            vec![SlotRange {
-                slot_index: 0,
-                chunk_start: 0,
-                chunk_end: 2,
-            }]
+            touched_slot_ranges(submit_start_offset, chunk_count, partition_chunks),
+            expected
         );
     }
 
@@ -1088,24 +1345,19 @@ mod tests {
 
     #[test]
     fn wider_assignee_proof_meets_the_assignee_rule() {
-        let a = address(1);
-        let m = address(2);
-        let proofs = vec![
+        let (a, m) = (address(1), address(2));
+        let proofs = [
             proof(data_root(1), 10, 0, 5),
             proof(data_root(1), 10, 0, 10),
         ];
-        let credited = credit_tx(
+        let credited = run_credit(
             H256::repeat_byte(1),
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[a, m],
             &two_slot_ranges(),
             &[addresses(&[a]), addresses(&[m])],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1, 1],
-            },
+            1,
+            &[1, 1],
         )
         .unwrap();
         assert_eq!(credited, vec![5, 5]);
@@ -1113,59 +1365,48 @@ mod tests {
 
     #[test]
     fn assignee_priority_applies_only_in_its_own_slot() {
-        let a = address(1);
-        let m = address(3);
-        let x = address(2);
+        let (a, m, x) = (address(1), address(3), address(2));
         let tx_id = H256::repeat_byte(1);
-        let key_a = ingress_proof_credit_order_key(a, tx_id);
-        let key_m = ingress_proof_credit_order_key(m, tx_id);
-        let key_x = ingress_proof_credit_order_key(x, tx_id);
-        assert!(key_x < key_m);
-        assert!(key_m < key_a);
-        let proofs = vec![
+        assert!(
+            ingress_proof_credit_order_key(x, tx_id) < ingress_proof_credit_order_key(m, tx_id)
+        );
+        assert!(
+            ingress_proof_credit_order_key(m, tx_id) < ingress_proof_credit_order_key(a, tx_id)
+        );
+        let proofs = [
             proof(data_root(1), 10, 0, 5),
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 10),
         ];
-        let credited = credit_tx(
+        let credited = run_credit(
             tx_id,
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[a, m, x],
             &two_slot_ranges(),
             &[addresses(&[a]), addresses(&[m])],
-            &CoverageRequirement {
-                required_count: 2,
-                required_assignee_counts: vec![1, 1],
-            },
+            2,
+            &[1, 1],
         )
         .unwrap();
-
         assert_eq!(credited, vec![5, 5, 10]);
     }
 
     #[test]
     fn assignee_proof_not_containing_the_slot_does_not_count() {
-        let m = address(2);
-        let x = address(3);
-        let proofs = vec![
+        let (m, x) = (address(2), address(3));
+        let proofs = [
             proof(data_root(1), 10, 6, 10),
             proof(data_root(1), 10, 0, 10),
         ];
         assert_eq!(
-            credit_tx(
+            run_credit(
                 H256::repeat_byte(1),
-                10,
-                1,
-                &group(&proofs),
+                &proofs,
                 &[m, x],
                 &two_slot_ranges(),
                 &[BTreeSet::new(), addresses(&[m])],
-                &CoverageRequirement {
-                    required_count: 1,
-                    required_assignee_counts: vec![0, 1],
-                },
+                1,
+                &[0, 1],
             ),
             Err(CoverageRuleError::AssigneeRuleNotMet {
                 slot_index: 3,
@@ -1177,22 +1418,17 @@ mod tests {
 
     #[test]
     fn non_assignee_does_not_count() {
-        let m = address(2);
-        let x = address(3);
-        let proofs = vec![proof(data_root(1), 10, 0, 10)];
+        let (m, x) = (address(2), address(3));
+        let proofs = [proof(data_root(1), 10, 0, 10)];
         assert_eq!(
-            credit_tx(
+            run_credit(
                 H256::repeat_byte(1),
-                10,
-                1,
-                &group(&proofs),
+                &proofs,
                 &[x],
                 &two_slot_ranges(),
                 &[BTreeSet::new(), addresses(&[m])],
-                &CoverageRequirement {
-                    required_count: 1,
-                    required_assignee_counts: vec![0, 1],
-                },
+                1,
+                &[0, 1],
             ),
             Err(CoverageRuleError::AssigneeRuleNotMet {
                 slot_index: 3,
@@ -1205,19 +1441,15 @@ mod tests {
     #[test]
     fn one_proof_counts_for_two_slots() {
         let m = address(2);
-        let proofs = vec![proof(data_root(1), 10, 0, 10)];
-        let credited = credit_tx(
+        let proofs = [proof(data_root(1), 10, 0, 10)];
+        let credited = run_credit(
             H256::repeat_byte(1),
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[m],
             &two_slot_ranges(),
             &[addresses(&[m]), addresses(&[m])],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1, 1],
-            },
+            1,
+            &[1, 1],
         )
         .unwrap();
         assert_eq!(credited, vec![10]);
@@ -1225,25 +1457,19 @@ mod tests {
 
     #[test]
     fn chunk_under_covered_reports_first_chunk() {
-        let a = address(1);
-        let b = address(2);
-        let proofs = vec![
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 7),
         ];
         assert_eq!(
-            credit_tx(
+            run_credit(
                 H256::repeat_byte(1),
-                10,
-                1,
-                &group(&proofs),
-                &[a, b],
+                &proofs,
+                &[address(1), address(2)],
                 &touched_slot_ranges(0, 10, 10),
                 &[BTreeSet::new()],
-                &CoverageRequirement {
-                    required_count: 2,
-                    required_assignee_counts: vec![0],
-                },
+                2,
+                &[0],
             ),
             Err(CoverageRuleError::ChunkUnderCovered {
                 chunk_index: 7,
@@ -1255,27 +1481,20 @@ mod tests {
 
     #[test]
     fn credit_takes_assignees_first_then_credit_order() {
-        let m = address(10);
-        let x = address(20);
-        let y = address(21);
-        let tx_id = H256::repeat_byte(6);
-        let proofs = vec![
+        let (m, x, y) = (address(10), address(20), address(21));
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 10),
         ];
-        let credited = credit_tx(
-            tx_id,
-            10,
-            1,
-            &group(&proofs),
+        let credited = run_credit(
+            H256::repeat_byte(6),
+            &proofs,
             &[m, x, y],
             &touched_slot_ranges(30, 10, 10),
             &[addresses(&[m])],
-            &CoverageRequirement {
-                required_count: 2,
-                required_assignee_counts: vec![1],
-            },
+            2,
+            &[1],
         )
         .unwrap();
         assert_eq!(credited, vec![10, 10, 0]);
@@ -1296,31 +1515,19 @@ mod tests {
     #[test]
     fn widest_proof_prevents_an_adjacent_narrow_proof_from_receiving_credit() {
         let tx_id = H256::repeat_byte(7);
-        let first = address(30);
-        let second = address(31);
-        let (high_ranked, low_ranked) = if ingress_proof_credit_order_key(first, tx_id)
-            < ingress_proof_credit_order_key(second, tx_id)
-        {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        let proofs = vec![
+        let (high_ranked, low_ranked) = rank_pair(address(30), address(31), tx_id);
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 1),
         ];
-        let credited = credit_tx(
+        let credited = run_credit(
             tx_id,
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[low_ranked, high_ranked],
             &touched_slot_ranges(0, 10, 10),
             &[BTreeSet::new()],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![0],
-            },
+            1,
+            &[0],
         )
         .unwrap();
 
@@ -1337,61 +1544,42 @@ mod tests {
     #[test]
     fn widest_eligible_assignee_proof_receives_credit_first() {
         let tx_id = H256::repeat_byte(8);
-        let first = address(32);
-        let second = address(33);
-        let (high_ranked, low_ranked) = if ingress_proof_credit_order_key(first, tx_id)
-            < ingress_proof_credit_order_key(second, tx_id)
-        {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        let proofs = vec![
+        let (high_ranked, low_ranked) = rank_pair(address(32), address(33), tx_id);
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 2),
         ];
         let signers = [low_ranked, high_ranked];
-        let ranges = touched_slot_ranges(8, 10, 10);
-        let credited = credit_tx(
+        let credited = run_credit(
             tx_id,
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &signers,
-            &ranges,
+            &touched_slot_ranges(8, 10, 10),
             &[addresses(&signers), BTreeSet::new()],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1, 0],
-            },
+            1,
+            &[1, 0],
         )
         .unwrap();
-
         assert_eq!(credited, vec![10, 0]);
     }
 
     #[test]
     fn narrow_proof_receives_credit_where_wide_coverage_is_below_required() {
-        let proofs = vec![
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 7),
             proof(data_root(1), 10, 7, 10),
         ];
-        let credited = credit_tx(
+        let credited = run_credit(
             H256::repeat_byte(9),
-            10,
-            1,
-            &group(&proofs),
+            &proofs,
             &[address(34), address(35), address(36)],
             &touched_slot_ranges(0, 10, 10),
             &[BTreeSet::new()],
-            &CoverageRequirement {
-                required_count: 2,
-                required_assignee_counts: vec![0],
-            },
+            2,
+            &[0],
         )
         .unwrap();
-
         assert_eq!(credited, vec![10, 7, 3]);
     }
 
@@ -1412,39 +1600,31 @@ mod tests {
 
     #[test]
     fn equal_widths_fall_back_to_credit_key() {
-        let x = address(20);
-        let y = address(21);
+        let (x, y) = (address(20), address(21));
         let (first_tx_id, second_tx_id) = rotating_tx_ids(x, y);
-        let proofs = vec![
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 0, 10),
         ];
-        let group = group(&proofs);
         let ranges = touched_slot_ranges(0, 10, 10);
-        let requirement = CoverageRequirement {
-            required_count: 1,
-            required_assignee_counts: vec![0],
-        };
-        let first = credit_tx(
+        let first = run_credit(
             first_tx_id,
-            10,
-            1,
-            &group,
+            &proofs,
             &[x, y],
             &ranges,
             &[BTreeSet::new()],
-            &requirement,
+            1,
+            &[0],
         )
         .unwrap();
-        let second = credit_tx(
+        let second = run_credit(
             second_tx_id,
-            10,
-            1,
-            &group,
+            &proofs,
             &[x, y],
             &ranges,
             &[BTreeSet::new()],
-            &requirement,
+            1,
+            &[0],
         )
         .unwrap();
         assert_ne!(first, second);
@@ -1472,41 +1652,31 @@ mod tests {
 
     #[test]
     fn proof_credited_only_in_second_tx_is_not_idle() {
-        let x = address(20);
-        let y = address(21);
-        let proofs = vec![
+        let (x, y) = (address(20), address(21));
+        let proofs = [
             proof(data_root(1), 10, 0, 10),
             proof(data_root(1), 10, 5, 10),
         ];
-        let group = group(&proofs);
         let first_ranges = touched_slot_ranges(30, 10, 10);
         let second_ranges = touched_slot_ranges(25, 10, 10);
-        let first = credit_tx(
+        let first = run_credit(
             H256::repeat_byte(1),
-            10,
-            1,
-            &group,
+            &proofs,
             &[x, y],
             &first_ranges,
             &[addresses(&[x])],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1],
-            },
+            1,
+            &[1],
         )
         .unwrap();
-        let second = credit_tx(
+        let second = run_credit(
             H256::repeat_byte(2),
-            10,
-            1,
-            &group,
+            &proofs,
             &[x, y],
             &second_ranges,
             &[addresses(&[x]), addresses(&[y])],
-            &CoverageRequirement {
-                required_count: 1,
-                required_assignee_counts: vec![1, 1],
-            },
+            1,
+            &[1, 1],
         )
         .unwrap();
         assert_eq!(first_ranges.len(), 1);
@@ -1550,114 +1720,65 @@ mod tests {
         assert_eq!(groups[2].tx_index, 2);
     }
 
-    #[test]
-    fn repeated_group_is_rejected() {
-        let first_root = data_root(1);
-        let second_root = data_root(2);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), second_root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
-        ];
-        assert_eq!(
-            split_test_groups(
-                &proofs,
-                &[
-                    (H256::repeat_byte(1), first_root, 10),
-                    (H256::repeat_byte(2), second_root, 10),
-                ],
-                80,
+    #[rstest]
+    #[case::repeated_tx_id(SplitCase::RepeatedTx)]
+    #[case::proof_not_in_block(SplitCase::ProofNotInBlock)]
+    #[case::missing_group(SplitCase::MissingGroup)]
+    #[case::other_commitment(SplitCase::OtherCommitment)]
+    #[case::at_limit(SplitCase::AtLimit)]
+    #[case::over_limit(SplitCase::OverLimit)]
+    #[case::two_txs_one_root(SplitCase::TwoTxsOneRoot)]
+    fn split_into_groups_accepts_or_rejects(#[case] kind: SplitCase) {
+        let (r1, r2) = (data_root(1), data_root(2));
+        let tx = |b: u8, r: DataRoot| (H256::repeat_byte(b), r, 10);
+        let p = |b: u8, r: DataRoot| proof_for_tx(H256::repeat_byte(b), r, 10, 0, 10);
+        match kind {
+            SplitCase::RepeatedTx => assert_eq!(
+                split_test_groups(&[p(1, r1), p(2, r2), p(1, r1)], &[tx(1, r1), tx(2, r2)], 80),
+                Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
             ),
-            Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
-        );
-    }
-
-    #[test]
-    fn missing_group_is_rejected() {
-        let first_root = data_root(1);
-        let second_root = data_root(2);
-        let proofs = vec![proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10)];
-        assert_eq!(
-            split_test_groups(
-                &proofs,
-                &[
-                    (H256::repeat_byte(1), first_root, 10),
-                    (H256::repeat_byte(2), second_root, 10),
-                ],
-                80,
+            SplitCase::ProofNotInBlock => assert_eq!(
+                split_test_groups(&[p(1, r1), p(2, r2)], &[tx(1, r1)], 80),
+                Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
             ),
-            Err(CoverageRuleError::MissingGroup {
-                tx_id: H256::repeat_byte(2),
-            })
-        );
-    }
-
-    #[test]
-    fn proof_of_another_commitment_is_rejected() {
-        let proofs = vec![proof_for_tx(H256::repeat_byte(1), data_root(2), 10, 0, 10)];
-        assert_eq!(
-            split_test_groups(&proofs, &[(H256::repeat_byte(1), data_root(1), 10)], 80,),
-            Err(CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 })
-        );
-    }
-
-    #[test]
-    fn proofs_after_last_group_are_rejected() {
-        let root = data_root(1);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), data_root(2), 10, 0, 10),
-        ];
-        assert_eq!(
-            split_test_groups(&proofs, &[(H256::repeat_byte(1), root, 10)], 80,),
-            Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
-        );
-    }
-
-    #[test]
-    fn group_of_limit_accepted_one_more_rejected() {
-        let root = data_root(1);
-        let at_limit = (0..80)
-            .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            split_test_groups(&at_limit, &[(H256::repeat_byte(1), root, 10)], 80,).unwrap()[0]
-                .proofs
-                .len(),
-            80
-        );
-        let over_limit = (0..81)
-            .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            split_test_groups(&over_limit, &[(H256::repeat_byte(1), root, 10)], 80,),
-            Err(CoverageRuleError::GroupTooLarge {
-                group_index: 0,
-                actual: 81,
-                limit: 80,
-            })
-        );
-    }
-
-    #[test]
-    fn two_txs_with_one_commitment_have_independent_groups() {
-        let root = data_root(1);
-        let proofs = vec![
-            proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), root, 10, 0, 10),
-        ];
-        let groups = split_test_groups(
-            &proofs,
-            &[
-                (H256::repeat_byte(1), root, 10),
-                (H256::repeat_byte(2), root, 10),
-            ],
-            80,
-        )
-        .unwrap();
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].tx_index, 0);
-        assert_eq!(groups[1].tx_index, 1);
+            SplitCase::MissingGroup => assert_eq!(
+                split_test_groups(&[p(1, r1)], &[tx(1, r1), tx(2, r2)], 80),
+                Err(CoverageRuleError::MissingGroup {
+                    tx_id: H256::repeat_byte(2),
+                })
+            ),
+            SplitCase::OtherCommitment => assert_eq!(
+                split_test_groups(&[p(1, r2)], &[tx(1, r1)], 80),
+                Err(CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 })
+            ),
+            SplitCase::AtLimit => {
+                let proofs = (0..80).map(|_| p(1, r1)).collect::<Vec<_>>();
+                assert_eq!(
+                    split_test_groups(&proofs, &[tx(1, r1)], 80).unwrap()[0]
+                        .proofs
+                        .len(),
+                    80
+                );
+            }
+            SplitCase::OverLimit => {
+                let proofs = (0..81).map(|_| p(1, r1)).collect::<Vec<_>>();
+                assert_eq!(
+                    split_test_groups(&proofs, &[tx(1, r1)], 80),
+                    Err(CoverageRuleError::GroupTooLarge {
+                        group_index: 0,
+                        actual: 81,
+                        limit: 80,
+                    })
+                );
+            }
+            SplitCase::TwoTxsOneRoot => {
+                let proofs = [p(1, r1), p(2, r1)];
+                let groups = split_test_groups(&proofs, &[tx(1, r1), tx(2, r1)], 80).unwrap();
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[0].tx_index, 0);
+                assert_eq!(groups[1].tx_index, 1);
+            }
+        }
     }
 
     #[test]
@@ -1700,32 +1821,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn signer_proof_cap_is_enforced_per_group() {
+    #[rstest]
+    #[case::at_limit(8)]
+    #[case::over_limit(9)]
+    fn signer_proof_cap_is_enforced_per_group(#[case] count: u32) {
         let signer = address(1);
-        let proofs = (0..9)
+        let proofs = (0..count)
             .map(|chunk_start| proof(data_root(1), 10, chunk_start, chunk_start + 1))
             .collect::<Vec<_>>();
-
-        assert_eq!(
-            check_group_order(0, &group(&proofs), &[signer; 9], 8),
-            Err(CoverageRuleError::TooManyProofsForSigner {
-                group_index: 0,
-                signer,
-                count: 9,
-                limit: 8,
-            })
-        );
-    }
-
-    #[test]
-    fn signer_proof_cap_accepts_exactly_the_limit() {
-        let signer = address(1);
-        let proofs = (0..8)
-            .map(|chunk_start| proof(data_root(1), 10, chunk_start, chunk_start + 1))
-            .collect::<Vec<_>>();
-
-        check_group_order(0, &group(&proofs), &[signer; 8], 8).unwrap();
+        let signers = vec![signer; count as usize];
+        let result = check_group_order(0, &group(&proofs), &signers, 8);
+        if count == 8 {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result,
+                Err(CoverageRuleError::TooManyProofsForSigner {
+                    group_index: 0,
+                    signer,
+                    count: count as usize,
+                    limit: 8,
+                })
+            );
+        }
     }
 
     #[test]

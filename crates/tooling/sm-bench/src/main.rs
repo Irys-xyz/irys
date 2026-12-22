@@ -27,8 +27,7 @@ use tokio::sync::watch;
 
 use crate::drivers::{
     BenchIo, driver_error, fatal_reason, ingest_driver, migration_driver, note_fatal,
-    purge_migrations, recall_driver, resume_frontier, serve_driver, serve_unread_prefix,
-    take_fatal,
+    recall_driver, resume_frontier, serve_driver, serve_unread_prefix, take_fatal,
 };
 use crate::guard::{
     CHUNK_SIZE, check_region_extents, create_small, require_loadtest, require_loadtest_ancestor,
@@ -102,24 +101,17 @@ struct Args {
     /// Synthetic index rows to insert before the run. Idempotent across restarts.
     #[arg(long, default_value_t = 0)]
     prepopulate_index: u64,
-    /// Submodule index engine. `mdbx` is the production engine.
-    #[arg(long, value_enum, default_value_t = IndexEngine::Mdbx)]
-    // MDBX-SUBMODULE-INDEX: change this default to Rocks when MDBX is gone, then remove the flag.
-    index_engine: IndexEngine,
-    /// RocksDB preset. Same names as `RocksTuning::presets`. Default `baseline`
-    /// when `--index-engine rocks`.
+    /// RocksDB preset. Same names as `RocksTuning::presets`. Default `baseline`.
     #[arg(long)]
     rocks_preset: Option<String>,
-    /// Replace the preset block cache, in bytes. Requires `--index-engine rocks`.
+    /// Replace the preset block cache, in bytes.
     #[arg(long)]
     rocks_block_cache: Option<u64>,
     /// Replace the preset small-file compact threshold. `0` turns the hook off.
-    /// Requires `--index-engine rocks`.
     #[arg(long)]
     rocks_small_file_compact_threshold: Option<u64>,
-    /// Arm index group commit. MDBX syncs every N registrations. RocksDB
-    /// does not sync on this count: the next synced write or the WAL
-    /// backstop does.
+    /// Arm index group commit. RocksDB does not sync on this count: the next
+    /// synced write or the WAL backstop does.
     ///
     /// `0` does not call `enable_index_group_commit` (that method rejects 0)
     /// and keeps one durable commit per registration.
@@ -183,7 +175,7 @@ struct Args {
     /// transaction's chunks are paced. Production indexes on the chunk
     /// migration service and writes bodies on another task, so a later index
     /// overlaps chunk writes. `overlap` starts the next commit while this
-    /// transaction's chunks are paced. The submodule MDBX still has one writer.
+    /// transaction's chunks are paced. The submodule index still has one writer.
     #[arg(long, value_enum, default_value_t = IngestIndex::Serial)]
     ingest_index: IngestIndex,
     /// In-flight ingest chunks. Each permit is held until the chunk is durable.
@@ -237,58 +229,27 @@ impl std::fmt::Display for IngestIndex {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-// MDBX-SUBMODULE-INDEX: delete the Mdbx variant and make Rocks the only bench engine.
-enum IndexEngine {
-    Mdbx,
-    Rocks,
-}
-
-impl std::fmt::Display for IndexEngine {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Mdbx => "mdbx",
-            Self::Rocks => "rocks",
-        })
-    }
-}
-
-/// Bench index under `--dir`. Rocks options are refused when the engine is MDBX.
+/// Bench RocksDB index under `--dir`.
 fn resolve_index(
-    engine: IndexEngine,
     preset: Option<&str>,
     block_cache: Option<u64>,
     small_file_compact_threshold: Option<u64>,
 ) -> eyre::Result<BenchIndex> {
-    match engine {
-        // MDBX-SUBMODULE-INDEX: delete this arm.
-        IndexEngine::Mdbx => {
-            if preset.is_some() || block_cache.is_some() || small_file_compact_threshold.is_some() {
-                return Err(eyre!(
-                    "--rocks-preset, --rocks-block-cache, and --rocks-small-file-compact-threshold require --index-engine rocks"
-                ));
-            }
-            Ok(BenchIndex::Mdbx)
+    let mut tuning = RocksTuning::preset(preset.unwrap_or("baseline"))?;
+    if let Some(bytes) = block_cache {
+        if bytes == 0 {
+            return Err(eyre!("--rocks-block-cache must be greater than 0"));
         }
-        IndexEngine::Rocks => {
-            let mut tuning = RocksTuning::preset(preset.unwrap_or("baseline"))?;
-            if let Some(bytes) = block_cache {
-                if bytes == 0 {
-                    return Err(eyre!("--rocks-block-cache must be greater than 0"));
-                }
-                let bytes = usize::try_from(bytes)
-                    .map_err(|_| eyre!("--rocks-block-cache does not fit in usize"))?;
-                tuning = tuning.with_block_cache(bytes);
-            }
-            if let Some(threshold) = small_file_compact_threshold {
-                let threshold = usize::try_from(threshold).map_err(|_| {
-                    eyre!("--rocks-small-file-compact-threshold does not fit in usize")
-                })?;
-                tuning = tuning.with_small_file_compact_threshold(threshold);
-            }
-            Ok(BenchIndex::Rocks(tuning))
-        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| eyre!("--rocks-block-cache does not fit in usize"))?;
+        tuning = tuning.with_block_cache(bytes);
     }
+    if let Some(threshold) = small_file_compact_threshold {
+        let threshold = usize::try_from(threshold)
+            .map_err(|_| eyre!("--rocks-small-file-compact-threshold does not fit in usize"))?;
+        tuning = tuning.with_small_file_compact_threshold(threshold);
+    }
+    Ok(BenchIndex::Rocks(tuning))
 }
 
 fn main() {
@@ -391,7 +352,6 @@ fn run() -> eyre::Result<i32> {
     let delay_margin_us = args.recall_delay_margin_ms.saturating_mul(1_000);
     let latency_margin_us = args.recall_latency_margin_ms.saturating_mul(1_000);
     let index = resolve_index(
-        args.index_engine,
         args.rocks_preset.as_deref(),
         args.rocks_block_cache,
         args.rocks_small_file_compact_threshold,
@@ -425,10 +385,6 @@ fn run() -> eyre::Result<i32> {
         partition_chunks,
         args.prepopulate_index,
     )?;
-    let purged = purge_migrations(&opened.module, partition_chunks)?;
-    if purged > 0 {
-        eprintln!("irys-sm-bench: purged {purged} leftover body-migration row(s)");
-    }
     let ingest_cursor = resume_frontier(&opened.module, write_origin, migrate_origin);
     let migration_cursor = resume_frontier(&opened.module, migrate_origin, write_end);
     preflight(
@@ -441,17 +397,13 @@ fn run() -> eyre::Result<i32> {
         write_end,
     )?;
     let index_dir = dir.join(opened.index.dir_name());
-    let (rocks_preset, rocks_tuning, rocks_block_cache_bytes, rocks_shared_resources) =
-        match opened.index {
-            // MDBX-SUBMODULE-INDEX: delete this arm.
-            BenchIndex::Mdbx => (None, None, None, None),
-            BenchIndex::Rocks(tuning) => (
-                Some(tuning.name),
-                Some(tuning.describe()),
-                Some(tuning.block_cache_bytes),
-                Some(tuning.share_resources),
-            ),
-        };
+    let BenchIndex::Rocks(tuning) = opened.index;
+    let (rocks_preset, rocks_tuning, rocks_block_cache_bytes, rocks_shared_resources) = (
+        Some(tuning.name),
+        Some(tuning.describe()),
+        Some(tuning.block_cache_bytes),
+        Some(tuning.share_resources),
+    );
     let index_line = index_banner(
         opened.index.engine_name(),
         &index_dir,
@@ -515,7 +467,7 @@ fn run() -> eyre::Result<i32> {
             "Ingest and migration use separate halves of the write window.",
             "Startup deletes leftover body-migration rows in this bench database.",
             "Durable latency ends at is_data_chunk_durable_at, after fsync.",
-            "intervals.json write-ahead Interrupted marks are immediate. Completions rewrite at most every intervals_persist_secs, or sooner on the next write-ahead.",
+            "Chunk-type intervals are stored atomically in RocksDB alongside presence rows.",
             "Ingest concurrency is a bench semaphore held until the chunk is durable. It is not a storage-module admission limit.",
             "The offer deadline advances by the chunk interval from the previous deadline. A late release catches up instead of inserting a fresh gap.",
             "ingest_index serial commits index_transaction_data on the generator before that tx is paced. overlap starts the next commit during the current tx. Production indexes on the chunk migration service while another task writes bodies.",
@@ -1038,12 +990,11 @@ async fn run_step(
     accum.add_quiet(&take_buckets(io));
     accum.add_permit_sample(&io.permits.sample());
     let pending_after = io.module.pending_write_bytes();
-    let jobs_after = io.module.pending_body_migrations()?.len();
     if !drained && !interrupted {
         note_fatal(
             io,
             format!(
-                "drain timed out after {}s (pending {pending_after} bytes, {jobs_after} migration rows)",
+                "drain timed out after {}s (pending {pending_after} bytes)",
                 DRAIN.as_secs()
             ),
         );
@@ -1082,7 +1033,7 @@ async fn run_step(
         overloaded_secs: accum.overloaded_secs,
         pending_samples: accum.pending_samples,
         pending_after_drain: pending_after,
-        migration_jobs_after_drain: u64::try_from(jobs_after).unwrap_or(u64::MAX),
+        migration_jobs_after_drain: 0,
         ceiling,
         flush_batch: flush,
         aborted,
@@ -1156,8 +1107,8 @@ fn sample_rocks(module: &irys_domain::StorageModule) -> Option<RocksIngestStats>
         eprintln!("irys-sm-bench: no submodule at offset 0; omitting rocks counters");
         return None;
     };
-    match submodule.db.rocks_ingest_stats() {
-        Ok(stats) => stats,
+    match submodule.db.ingest_stats() {
+        Ok(stats) => Some(stats),
         Err(error) => {
             eprintln!("irys-sm-bench: rocks property read failed: {error:#}");
             None
@@ -1199,11 +1150,10 @@ fn record_second(
     let mut buckets = take_buckets(io);
     fold_permit(&mut buckets.ingest, &io.permits.sample());
     let snap = io.module.bench_queue_snapshot();
-    let jobs = io.module.pending_body_migrations()?.len();
     let inflight =
         io.ingest_inflight.load(Ordering::Acquire) + io.migration_inflight.load(Ordering::Acquire);
     let overloaded = snap.pending_bytes >= io.ceiling;
-    let jobs_u64 = u64::try_from(jobs).unwrap_or(u64::MAX);
+    let jobs_u64 = 0_u64;
     let pending_chunks = u64::try_from(snap.pending_chunks).unwrap_or(u64::MAX);
     let sweep_slots = u64::try_from(snap.sweep_slots).unwrap_or(u64::MAX);
     let inflight_u64 = u64::try_from(inflight).unwrap_or(u64::MAX);
@@ -1265,12 +1215,11 @@ async fn wait_quiet(
             return Ok(false);
         }
         let pending = io.module.pending_write_bytes();
-        let jobs = io.module.pending_body_migrations()?.len();
         let inflight = io.ingest_inflight.load(Ordering::Acquire)
             + io.migration_inflight.load(Ordering::Acquire);
         let open = io.open_txs.load(Ordering::Acquire);
         let busy = io.recall_busy.load(Ordering::Acquire) || io.serve_busy.load(Ordering::Acquire);
-        if pending == 0 && jobs == 0 && inflight == 0 && open == 0 && !busy {
+        if pending == 0 && inflight == 0 && open == 0 && !busy {
             return Ok(true);
         }
         if started.elapsed() >= limit {
@@ -1308,10 +1257,8 @@ mod tests {
     }
 
     #[test]
-    // MDBX-SUBMODULE-INDEX: delete this test when the bench default is Rocks.
-    fn index_engine_defaults_to_mdbx() {
+    fn default_flags_match_production_defaults() {
         let args = parsed(&[]);
-        assert_eq!(args.index_engine, IndexEngine::Mdbx);
         assert_eq!(args.index_group_commit, 8);
         assert_eq!(
             args.intervals_persist_secs,
@@ -1348,85 +1295,30 @@ mod tests {
         assert!(args.rocks_block_cache.is_none());
         assert!(args.rocks_small_file_compact_threshold.is_none());
         assert_eq!(
-            resolve_index(args.index_engine, None, None, None).unwrap(),
-            BenchIndex::Mdbx
-        );
-    }
-
-    #[test]
-    fn rocks_flags_require_the_rocks_engine() {
-        let preset = parsed(&["--rocks-preset", "baseline"]);
-        let err = resolve_index(
-            preset.index_engine,
-            preset.rocks_preset.as_deref(),
-            preset.rocks_block_cache,
-            preset.rocks_small_file_compact_threshold,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("require --index-engine rocks"),
-            "{err}"
-        );
-
-        let cache = parsed(&["--rocks-block-cache", "4096"]);
-        let err = resolve_index(
-            cache.index_engine,
-            cache.rocks_preset.as_deref(),
-            cache.rocks_block_cache,
-            cache.rocks_small_file_compact_threshold,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("require --index-engine rocks"),
-            "{err}"
-        );
-
-        let threshold = parsed(&["--rocks-small-file-compact-threshold", "8"]);
-        let err = resolve_index(
-            threshold.index_engine,
-            threshold.rocks_preset.as_deref(),
-            threshold.rocks_block_cache,
-            threshold.rocks_small_file_compact_threshold,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("require --index-engine rocks"),
-            "{err}"
+            resolve_index(None, None, None).unwrap(),
+            BenchIndex::Rocks(RocksTuning::baseline())
         );
     }
 
     #[test]
     fn rocks_defaults_to_baseline_and_takes_a_cache_override() {
-        let args = parsed(&["--index-engine", "rocks"]);
+        let args = parsed(&[]);
         let BenchIndex::Rocks(tuning) = resolve_index(
-            args.index_engine,
             args.rocks_preset.as_deref(),
             args.rocks_block_cache,
             args.rocks_small_file_compact_threshold,
         )
-        .unwrap() else {
-            panic!("expected rocks");
-        };
+        .unwrap();
         assert_eq!(tuning, RocksTuning::baseline());
         assert!(tuning.share_resources);
 
-        let args = parsed(&[
-            "--index-engine",
-            "rocks",
-            "--rocks-preset",
-            "blobs",
-            "--rocks-block-cache",
-            "1048576",
-        ]);
+        let args = parsed(&["--rocks-preset", "blobs", "--rocks-block-cache", "1048576"]);
         let BenchIndex::Rocks(tuning) = resolve_index(
-            args.index_engine,
             args.rocks_preset.as_deref(),
             args.rocks_block_cache,
             args.rocks_small_file_compact_threshold,
         )
-        .unwrap() else {
-            panic!("expected rocks");
-        };
+        .unwrap();
         assert_eq!(tuning.name, "blobs");
         assert!(tuning.blobs);
         assert_eq!(tuning.block_cache_bytes, 1_048_576);
@@ -1436,8 +1328,6 @@ mod tests {
     #[test]
     fn rocks_small_file_compact_threshold_overrides_the_preset() {
         let args = parsed(&[
-            "--index-engine",
-            "rocks",
             "--rocks-preset",
             "fdatasync-wal-rotate-compact",
             "--rocks-small-file-compact-threshold",
@@ -1445,14 +1335,11 @@ mod tests {
         ]);
         assert_eq!(args.rocks_small_file_compact_threshold, Some(4));
         let BenchIndex::Rocks(tuning) = resolve_index(
-            args.index_engine,
             args.rocks_preset.as_deref(),
             args.rocks_block_cache,
             args.rocks_small_file_compact_threshold,
         )
-        .unwrap() else {
-            panic!("expected rocks");
-        };
+        .unwrap();
         let preset = RocksTuning::preset("fdatasync-wal-rotate-compact").unwrap();
         assert_eq!(tuning.name, preset.name);
         assert_eq!(tuning.small_file_compact_threshold, 4);
@@ -1467,22 +1354,17 @@ mod tests {
         );
 
         let off = parsed(&[
-            "--index-engine",
-            "rocks",
             "--rocks-preset",
             "fdatasync-wal-rotate-compact",
             "--rocks-small-file-compact-threshold",
             "0",
         ]);
         let BenchIndex::Rocks(tuning) = resolve_index(
-            off.index_engine,
             off.rocks_preset.as_deref(),
             off.rocks_block_cache,
             off.rocks_small_file_compact_threshold,
         )
-        .unwrap() else {
-            panic!("expected rocks");
-        };
+        .unwrap();
         assert_eq!(tuning.small_file_compact_threshold, 0);
         assert!(tuning.describe().contains("small_file_compact_threshold=0"));
     }
@@ -1490,22 +1372,18 @@ mod tests {
     #[test]
     fn every_shared_preset_parses_and_bad_values_fail() {
         for name in RocksTuning::preset_names().split(", ") {
-            let args = parsed(&["--index-engine", "rocks", "--rocks-preset", name]);
+            let args = parsed(&["--rocks-preset", name]);
             let BenchIndex::Rocks(tuning) = resolve_index(
-                args.index_engine,
                 args.rocks_preset.as_deref(),
                 None,
                 args.rocks_small_file_compact_threshold,
             )
-            .unwrap() else {
-                panic!("expected rocks");
-            };
+            .unwrap();
             assert_eq!(tuning.name, name);
         }
 
-        let args = parsed(&["--index-engine", "rocks", "--rocks-preset", "nope"]);
+        let args = parsed(&["--rocks-preset", "nope"]);
         let err = resolve_index(
-            args.index_engine,
             args.rocks_preset.as_deref(),
             None,
             args.rocks_small_file_compact_threshold,
@@ -1513,9 +1391,8 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("unknown rocks preset"), "{err}");
 
-        let args = parsed(&["--index-engine", "rocks", "--rocks-block-cache", "0"]);
+        let args = parsed(&["--rocks-block-cache", "0"]);
         let err = resolve_index(
-            args.index_engine,
             args.rocks_preset.as_deref(),
             args.rocks_block_cache,
             args.rocks_small_file_compact_threshold,
@@ -1525,11 +1402,9 @@ mod tests {
     }
 
     #[test]
-    fn index_group_commit_accepts_zero_for_both_engines() {
+    fn index_group_commit_accepts_zero() {
         assert_eq!(parsed(&["--index-group-commit", "0"]).index_group_commit, 0);
-        let rocks = parsed(&["--index-engine", "rocks", "--index-group-commit", "8"]);
-        assert_eq!(rocks.index_engine, IndexEngine::Rocks);
-        assert_eq!(rocks.index_group_commit, 8);
+        assert_eq!(parsed(&["--index-group-commit", "8"]).index_group_commit, 8);
     }
 
     #[test]
@@ -1564,12 +1439,5 @@ mod tests {
             format!("{too_big}").contains("does not fit in u32"),
             "{too_big}"
         );
-    }
-
-    #[test]
-    fn unknown_index_engine_is_rejected_by_the_parser() {
-        let err = Args::try_parse_from(argv(&["--index-engine", "lmdb"])).unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("mdbx") && text.contains("rocks"), "{text}");
     }
 }

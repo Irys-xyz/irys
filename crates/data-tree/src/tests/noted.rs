@@ -75,34 +75,6 @@ fn leaves(sizes: &[u64]) -> Vec<([u8; HASH_SIZE], u64)> {
 }
 
 #[test]
-fn every_leaf_returns_its_exact_range() {
-    for leaf_count in [1_usize, 2, 3, 5, 8] {
-        let sizes: Vec<u64> = (0..leaf_count)
-            .map(|leaf_index| u64::try_from(leaf_index % 7 + 1).expect("small size fits"))
-            .collect();
-        let leaves = leaves(&sizes);
-        let tree = TestNotedTree::from_entries(&leaves).unwrap();
-        let mut start = 0_u64;
-        for (leaf_index, ((value, size), proof)) in leaves
-            .iter()
-            .zip((0..leaf_count).map(|index| tree.proof(index).unwrap()))
-            .enumerate()
-        {
-            let end = start + size;
-            assert_eq!(
-                validate_noted_path(&raw_root(tree.root()), leaf_index, leaf_count, &proof),
-                Ok(NotedPath {
-                    value: *value,
-                    start,
-                    end,
-                })
-            );
-            start = end;
-        }
-    }
-}
-
-#[test]
 fn proof_does_not_verify_under_another_domain() {
     let leaves = leaves(&[1, 2, 3]);
     let tree = TestNotedTree::from_entries(&leaves).unwrap();

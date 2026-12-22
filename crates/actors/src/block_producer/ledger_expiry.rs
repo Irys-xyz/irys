@@ -380,8 +380,10 @@ async fn collect_tx_to_miners_from_range(
     // it as BOTH earliest and latest so both ends of the expired range are trimmed.
     // (Trimming only the start — the old behavior — over-included the next slot's
     // txs, which diverged from the exact per-candidate promotion filter; NC-0042 §4b.)
-    let (earliest_miners, earliest_headers) = process_boundary_block(
-        &block_range.min_block,
+    let (earliest_miners, earliest_headers) = process_block_txs(
+        block_range.min_block.block_hash,
+        block_range.min_block.base,
+        block_range.min_block.chunk_range,
         true,       // is_earliest
         same_block, // is_latest only when this is also the sole (max) block
         ledger_type,
@@ -418,8 +420,10 @@ async fn collect_tx_to_miners_from_range(
 
     // Different blocks: process the latest boundary separately and extend.
     if !same_block {
-        let (latest_miners, latest_headers) = process_boundary_block(
-            &block_range.max_block,
+        let (latest_miners, latest_headers) = process_block_txs(
+            block_range.max_block.block_hash,
+            block_range.max_block.base,
+            block_range.max_block.chunk_range,
             false, // is_earliest
             true,  // is_latest — max block trims only the end
             ledger_type,
@@ -1206,14 +1210,12 @@ fn resolve_ledger_offset_to_block(
 /// Resolve `offset` to its introducing block via the **finalized block index**,
 /// returning `(height, block_hash, base, total)`.
 ///
-/// Uses [`BlockIndex::get_block_bounds`] (anchored at the latest indexed height),
-/// NOT [`BlockIndex::get_block_index_item`]. The two binary-search the same index
-/// but diverge on a probed block whose entry for `ledger` is absent:
-/// `get_block_index_item` errors, while `get_block_bounds` treats it as
+/// [`BlockIndex::get_block_bounds`] anchors at the latest indexed height.
+/// When a probed block lacks an entry for `ledger`, the search uses
 /// `total_chunks = 0` and keeps searching. That tolerance is required for ledgers
 /// introduced after genesis — `OneYear`/`ThirtyDay` at a **mid-chain Cascade
 /// activation**: a pre-activation block carries only `Publish`+`Submit`, so once
-/// a term slot ages into the migrated index and expires, the strict variant would
+/// a term slot ages into the migrated index and expires, a strict lookup would
 /// error the instant the search probes a pre-activation height, bubbling out of
 /// both the producer and validator epoch-block expiry walk → a deterministic
 /// chain stall. Only called for offsets below the migrated index tip (finalized ⇒
@@ -1560,17 +1562,19 @@ fn find_block_range(
     }))
 }
 
-/// Processes transactions from a boundary block (first or last).
+/// Processes transactions from one block (boundary or middle), attributing each
+/// in-range tx to the miners of the slot containing its start offset.
 ///
-/// Boundary blocks require special handling because they may contain transactions
-/// that extend beyond the partition boundaries. This function:
-/// 1. Fetches the block's transactions
-/// 2. Sorts them to match their on-chain order
-/// 3. Applies filtering based on whether it's the earliest or latest block
-///
-/// Returns the attributed txs' miners and their headers.
-async fn process_boundary_block(
-    boundary: &BoundaryBlock,
+/// For boundary blocks, `is_earliest` and `is_latest` trim transactions outside
+/// `chunk_range`; middle blocks pass `(false, false)` because they lie entirely
+/// within the expired range. `base` is the block's branch-correct start offset
+/// carried from [`find_block_range`]'s parent-ancestry resolution (never
+/// re-derived from the migrated-only index — NC-0042 R1).
+#[expect(clippy::too_many_arguments)]
+async fn process_block_txs(
+    block_hash: H256,
+    base: u64,
+    chunk_range: LedgerChunkRange,
     is_earliest: bool,
     is_latest: bool,
     ledger_type: DataLedger,
@@ -1584,29 +1588,13 @@ async fn process_boundary_block(
     BTreeMap<IrysTransactionId, Arc<Vec<IrysAddress>>>,
     Vec<DataTransactionHeader>,
 )> {
-    // The block's transactions, in on-chain order
-    let ledger_data_txs = ledger_tx_headers_of_block(
-        boundary.block_hash,
-        ledger_type,
-        block_tree_guard,
-        mempool_guard,
-        db,
-    )
-    .await?;
-
-    // The boundary block's branch-correct start offset, carried from
-    // `find_block_range`'s parent-ancestry resolution. NOT re-derived from the
-    // migrated-only block index: that read errored when the boundary block's
-    // predecessor was in the un-migrated tail, and could return the canonical
-    // (wrong-branch) total on a side fork — re-introducing the R1 index-lag
-    // divergence in the refund/fee walk (NC-0042).
-    let prev_max_offset = LedgerChunkOffset::from(boundary.base);
-
-    // Filter transactions based on chunk positions
+    let ledger_data_txs =
+        ledger_tx_headers_of_block(block_hash, ledger_type, block_tree_guard, mempool_guard, db)
+            .await?;
     let filtered_txs = filter_transactions_by_chunk_range(
         &ledger_data_txs,
-        prev_max_offset,
-        boundary.chunk_range,
+        LedgerChunkOffset::from(base),
+        chunk_range,
         is_earliest,
         is_latest,
         chunk_size,
@@ -1617,7 +1605,6 @@ async fn process_boundary_block(
         .into_iter()
         .filter(|tx| filtered_txs.contains_key(&tx.id))
         .collect();
-
     Ok((filtered_txs, filtered_headers))
 }
 
@@ -1778,34 +1765,26 @@ async fn process_middle_blocks(
     let mut tx_to_miners = BTreeMap::new();
     let mut tx_headers = Vec::new();
 
-    for (block_hash, base) in middle_blocks {
-        let ledger_data_txs = ledger_tx_headers_of_block(
-            *block_hash,
+    for (&block_hash, &base) in middle_blocks {
+        // No trim (`is_earliest = is_latest = false`): a middle block lies entirely
+        // within the expired range. `global_range` is passed only for logging
+        // parity. Each tx is attributed by the slot containing its start offset.
+        let (filtered, headers) = process_block_txs(
+            block_hash,
+            base,
+            global_range,
+            false,
+            false,
             ledger_type,
+            chunk_size,
+            geometry,
+            slot_miners,
             block_tree_guard,
             mempool_guard,
             db,
         )
         .await?;
-
-        // No trim (`is_earliest = is_latest = false`): a middle block lies entirely
-        // within the expired range. `global_range` is passed only for logging
-        // parity. Each tx is attributed by the slot containing its start offset.
-        let filtered = filter_transactions_by_chunk_range(
-            &ledger_data_txs,
-            LedgerChunkOffset::from(*base),
-            global_range,
-            false,
-            false,
-            chunk_size,
-            geometry.partition_chunks,
-            slot_miners,
-        )?;
-        tx_headers.extend(
-            ledger_data_txs
-                .into_iter()
-                .filter(|tx| filtered.contains_key(&tx.id)),
-        );
+        tx_headers.extend(headers);
         tx_to_miners.extend(filtered);
     }
 
@@ -1951,24 +1930,20 @@ fn aggregate_balance_deltas(
         // (`resolve_promoted_on_branch`); we must NOT consult
         // `data_tx.promoted_height()` here — it is node-local mempool state and
         // would fork the refund set across competing branches (NC-0042 P0).
-        {
-            if !promoted_on_branch.contains(&data_tx.id) {
-                // Only process refund if perm_fee exists (should always be present if tx is expected to be promoted)
-                let perm_fee = data_tx
-                    .perm_fee
-                    .ok_or_eyre("unpromoted tx should have the prem fee present")?;
-                // Add refund to the vector (already sorted by tx_id due to transaction sorting)
-                balance_delta.user_perm_fee_refunds.push((
-                    data_tx.id,
-                    perm_fee.get(),
-                    data_tx.signer,
-                ));
-            } else {
-                tracing::debug!(
-                    tx.id = ?data_tx.id,
-                    "Tx was promoted on this branch, no refund needed",
-                );
-            }
+        if !promoted_on_branch.contains(&data_tx.id) {
+            // Only process refund if perm_fee exists (should always be present if tx is expected to be promoted)
+            let perm_fee = data_tx
+                .perm_fee
+                .ok_or_eyre("unpromoted tx should have the prem fee present")?;
+            // Add refund to the vector (already sorted by tx_id due to transaction sorting)
+            balance_delta
+                .user_perm_fee_refunds
+                .push((data_tx.id, perm_fee.get(), data_tx.signer));
+        } else {
+            tracing::debug!(
+                tx.id = ?data_tx.id,
+                "Tx was promoted on this branch, no refund needed",
+            );
         }
     }
 
@@ -2033,12 +2008,32 @@ struct BlockRange {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{CommitmentState, PartitionAssignments, StakeEntry};
-    use irys_types::{
-        CommitmentStatus, DataTransactionHeaderV1, H256List, NodeConfig, UnixTimestamp,
-        hardfork_config::Cascade,
+    use irys_database::{
+        DatabaseProviderTestExt as _, insert_block_header, insert_tx_header,
+        set_data_tx_included_height, set_data_tx_promoted_height,
     };
+    use irys_domain::{
+        BlockTree, CommitmentSnapshot, CommitmentState, PartitionAssignments, StakeEntry,
+        dummy_ema_snapshot,
+    };
+    use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
+    use irys_types::{
+        BlockBody, BlockTransactions, CommitmentStatus, ConsensusConfig, DataTransactionHeaderV1,
+        DataTransactionHeaderV1WithMetadata, DataTransactionLedger, DataTransactionMetadata,
+        H256List, IrysTransactionCommon as _, LedgerIndexItem, NodeConfig, UnixTimestamp,
+        hardfork_config::Cascade, irys::IrysSigner,
+    };
+    use reth_db::transaction::DbTxMut as _;
+    use std::sync::RwLock;
+
+    fn test_db() -> eyre::Result<(
+        DatabaseProvider,
+        irys_testing_utils::utils::tempfile::TempDir,
+    )> {
+        let dir = TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
+        Ok((db, dir))
+    }
 
     /// Shared fixture: an otherwise-empty `EpochSnapshot` seeded from `config`.
     fn empty_epoch_snapshot(config: &Config) -> EpochSnapshot {
@@ -2057,8 +2052,26 @@ mod tests {
         }
     }
 
-    /// Shared fixture: a mock epoch-boundary header carrying only a Submit
-    /// `total_chunks` update (no txs of its own).
+    fn mk_tx(
+        id: H256,
+        data_size: u64,
+        term_fee: U256,
+        perm_fee: Option<U256>,
+        signer: IrysAddress,
+    ) -> DataTransactionHeader {
+        DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id,
+                signer,
+                data_size,
+                term_fee: term_fee.into(),
+                perm_fee: perm_fee.map(Into::into),
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        })
+    }
+
     fn submit_epoch_header(height: u64, total_chunks: u64) -> IrysBlockHeader {
         let mut h = IrysBlockHeader::new_mock_header();
         h.height = height;
@@ -2068,14 +2081,125 @@ mod tests {
         h
     }
 
+    fn ledger_entry(id: DataLedger, total_chunks: u64, tx_ids: Vec<H256>) -> DataTransactionLedger {
+        DataTransactionLedger {
+            ledger_id: id as u32,
+            tx_root: H256::zero(),
+            tx_ids: H256List(tx_ids),
+            total_chunks,
+            expires: None,
+            proofs: None,
+            required_proof_count: None,
+        }
+    }
+
+    fn mock_ledger_header(
+        height: u64,
+        publish_ids: Vec<H256>,
+        submit_total: u64,
+        submit_ids: Vec<H256>,
+    ) -> IrysBlockHeader {
+        let mut h = IrysBlockHeader::new_mock_header();
+        h.height = height;
+        h.data_ledgers = vec![
+            ledger_entry(DataLedger::Publish, 0, publish_ids),
+            ledger_entry(DataLedger::Submit, submit_total, submit_ids),
+        ];
+        h
+    }
+
+    fn build_chain_tree(
+        headers: &mut [IrysBlockHeader],
+        txs_by_idx: &[(usize, DataLedger, Vec<DataTransactionHeader>)],
+    ) -> eyre::Result<BlockTreeReadGuard> {
+        let genesis = &mut headers[0];
+        genesis.cumulative_diff = 0.into();
+        genesis.test_sign();
+        let mut prev = genesis.block_hash;
+        let mut tree = BlockTree::new(genesis, ConsensusConfig::testing());
+        tree.mark_tip(&prev)?;
+        for (idx, h) in headers.iter_mut().enumerate().skip(1) {
+            h.previous_block_hash = prev;
+            h.cumulative_diff = h.height.into();
+            h.test_sign();
+            prev = h.block_hash;
+            let mut body = BlockTransactions::default();
+            for (target_idx, ledger, txs) in txs_by_idx {
+                if *target_idx == idx {
+                    body.data_txs.insert(*ledger, txs.clone());
+                }
+            }
+            let sealed = Arc::new(SealedBlock::new_unchecked(Arc::new(h.clone()), body));
+            tree.add_block(
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                dummy_ema_snapshot(),
+            )?;
+        }
+        Ok(BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))))
+    }
+
+    fn genesis_guard() -> (BlockTreeReadGuard, H256) {
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.cumulative_diff = 0.into();
+        genesis.test_sign();
+        let hash = genesis.block_hash;
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &genesis,
+            ConsensusConfig::testing(),
+        ))));
+        (guard, hash)
+    }
+
+    fn push_submit_index(block_index: &BlockIndex, items: &[(H256, u64)]) -> eyre::Result<()> {
+        for (height, &(block_hash, submit_total)) in items.iter().enumerate() {
+            block_index.push_item(
+                &BlockIndexItem {
+                    block_hash,
+                    num_ledgers: 2,
+                    ledgers: vec![
+                        LedgerIndexItem {
+                            total_chunks: 0,
+                            tx_root: H256::random(),
+                            ledger: DataLedger::Publish,
+                        },
+                        LedgerIndexItem {
+                            total_chunks: submit_total,
+                            tx_root: H256::random(),
+                            ledger: DataLedger::Submit,
+                        },
+                    ],
+                },
+                height as u64,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_epochs(
+        epoch: &mut EpochSnapshot,
+        steps: &[(u64, u64)],
+    ) -> eyre::Result<IrysBlockHeader> {
+        let mut prev: Option<IrysBlockHeader> = None;
+        for &(height, total_chunks) in steps {
+            let mut hdr = submit_epoch_header(height, total_chunks);
+            hdr.test_sign();
+            epoch.perform_epoch_tasks(&prev, &hdr, vec![])?;
+            prev = Some(hdr);
+        }
+        Ok(prev.expect("at least one epoch step"))
+    }
+
     /// Shared fixture: a `Config` with Cascade active from genesis and small
     /// chunk/partition sizes so tests can drive slot boundaries with tiny data sizes.
     fn config_with_cascade() -> Config {
         let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
-        consensus.chunk_size = 1;
-        consensus.num_chunks_in_partition = 10;
-        consensus.hardforks.cascade = Some(Cascade {
+        let c = node_config.consensus.get_mut();
+        c.chunk_size = 1;
+        c.num_chunks_in_partition = 10;
+        c.hardforks.cascade = Some(Cascade {
             activation_timestamp: UnixTimestamp::from_secs(0),
             one_year_epoch_length: 365,
             thirty_day_epoch_length: 30,
@@ -2084,252 +2208,217 @@ mod tests {
         Config::new_with_random_peer_id(node_config)
     }
 
-    #[test]
-    fn test_aggregate_miner_fees_handles_duplicates() {
-        // Setup config
-        let node_config = irys_types::NodeConfig::testing();
-        let config = Config::new_with_random_peer_id(node_config);
-
-        // Create test transactions
-        let tx1 = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: H256::random(),
-                term_fee: U256::from(1000).into(),
-                data_size: 100,
-                ..Default::default()
-            },
-            metadata: irys_types::DataTransactionMetadata::new(),
-        });
-
-        let tx2 = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: H256::random(),
-                term_fee: U256::from(2000).into(),
-                data_size: 200,
-                ..Default::default()
-            },
-            metadata: irys_types::DataTransactionMetadata::new(),
-        });
-
-        // Create miners with duplicates
-        let miner1 = IrysAddress::random();
-        let miner2 = IrysAddress::random();
-
-        // For tx1: miner1 appears twice (duplicate)
-        let tx1_miners_with_dup = vec![miner1, miner2, miner1];
-
-        // For tx2: only unique miners
-        let tx2_miners = vec![miner1, miner2];
-
-        // Create tx_to_miners mapping
-        let mut tx_to_miners = BTreeMap::new();
-        tx_to_miners.insert(tx1.id, Arc::new(tx1_miners_with_dup));
-        tx_to_miners.insert(tx2.id, Arc::new(tx2_miners));
-
-        // Create a default epoch snapshot (resolve_reward_address will return miner_address
-        // unchanged when there's no stake entry)
-        let epoch_snapshot = EpochSnapshot::default();
-
-        // Call aggregate_miner_fees
-        let result = aggregate_balance_deltas(
-            vec![tx1, tx2],
-            &tx_to_miners,
-            &epoch_snapshot,
-            &config,
-            false,
-            &BTreeSet::new(),
-        )
-        .unwrap();
-
-        // Calculate expected fees
-        // For tx1: term_fee = 1000, treasury = 950 (95%)
-        // With deduplication: 2 unique miners, so each gets 950/2 = 475
-        let tx1_treasury = U256::from(950);
-        let tx1_fee_per_miner = tx1_treasury / U256::from(2);
-
-        // For tx2: term_fee = 2000, treasury = 1900 (95%)
-        // 2 unique miners, so each gets 1900/2 = 950
-        let tx2_treasury = U256::from(1900);
-        let tx2_fee_per_miner = tx2_treasury / U256::from(2);
-
-        // Verify each miner's total fees
-        let miner1_total = tx1_fee_per_miner + tx2_fee_per_miner;
-        let miner2_total = tx1_fee_per_miner + tx2_fee_per_miner;
-
-        assert_eq!(
-            result.reward_balance_increment.get(&miner1).unwrap().0,
-            miner1_total,
-            "Miner1 should receive correct deduplicated fee"
-        );
-        assert_eq!(
-            result.reward_balance_increment.get(&miner2).unwrap().0,
-            miner2_total,
-            "Miner2 should receive correct fee"
-        );
-
-        // Verify total fees distributed equals treasury amounts
-        let total_distributed: U256 = result
-            .reward_balance_increment
-            .values()
-            .map(|(fee, _)| *fee)
-            .fold(U256::from(0), |acc, fee| acc + fee);
-        let expected_total = tx1_treasury + tx2_treasury;
-
-        assert_eq!(
-            total_distributed, expected_total,
-            "Total distributed should equal sum of treasury amounts"
-        );
-    }
-
-    #[test]
-    fn test_aggregate_balance_deltas_with_pooled_miners() {
-        let node_config = irys_types::NodeConfig::testing();
-        let config = Config::new_with_random_peer_id(node_config);
-
-        // term_fee = 3000 → treasury = 2850 (95%) → 950 per miner with 3 miners
-        let tx1 = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: H256::random(),
-                term_fee: U256::from(3000).into(),
-                data_size: 100,
-                ..Default::default()
-            },
-            metadata: irys_types::DataTransactionMetadata::new(),
-        });
-
-        let miner1 = IrysAddress::random();
-        let miner2 = IrysAddress::random();
-        let miner3 = IrysAddress::random();
-        let pool_reward_address = IrysAddress::random();
-
-        let mut epoch_snapshot = EpochSnapshot::default();
-
-        // miner1 and miner2 share pool_reward_address, miner3 is independent
-        for (miner, reward_addr) in [
-            (miner1, pool_reward_address),
-            (miner2, pool_reward_address),
-            (miner3, miner3),
-        ] {
-            epoch_snapshot.commitment_state.stake_commitments.insert(
+    fn stake_miners(snapshot: &mut EpochSnapshot, pairs: &[(IrysAddress, IrysAddress)]) {
+        for &(miner, reward_address) in pairs {
+            snapshot.commitment_state.stake_commitments.insert(
                 miner,
                 StakeEntry {
                     id: H256::random(),
                     commitment_status: CommitmentStatus::Active,
                     signer: miner,
                     amount: U256::from(10_000_u64),
-                    reward_address: reward_addr,
+                    reward_address,
                 },
             );
         }
-
-        let mut tx_to_miners = BTreeMap::new();
-        tx_to_miners.insert(tx1.id, Arc::new(vec![miner1, miner2, miner3]));
-
-        let result = aggregate_balance_deltas(
-            vec![tx1],
-            &tx_to_miners,
-            &epoch_snapshot,
-            &config,
-            false,
-            &BTreeSet::new(),
-        )
-        .unwrap();
-
-        // 2850 split 3 ways = 950 each; pool gets 2x (1900), miner3 gets 1x (950)
-        assert_eq!(result.reward_balance_increment.len(), 2);
-        assert_eq!(
-            result
-                .reward_balance_increment
-                .get(&pool_reward_address)
-                .unwrap()
-                .0,
-            U256::from(1900)
-        );
-        assert_eq!(
-            result.reward_balance_increment.get(&miner3).unwrap().0,
-            U256::from(950)
-        );
     }
 
-    /// NC-0042 R4 amount-attribution: when distinct miners own different expired
-    /// slots (hence different txs), each miner's reward must be exactly the
-    /// treasury slice of ITS slot's txs — never cross-credited to the other
-    /// miner. The straddle MAPPING (tx start offset → slot → miner) is proven by
-    /// `collect_attributes_each_tx_to_its_start_offset_slot_miners`; this composes
-    /// that mapping with `aggregate_balance_deltas` to confirm the resulting
-    /// per-miner reward AMOUNTS. (A full multi-node produced-block variant that
-    /// decodes the on-chain reward shadow-txs is a reasonable follow-up — the
-    /// refund harness is single-miner and cannot place two miners' slots in one
-    /// boundary block without partition-assignment control it does not expose.)
+    // === Fee aggregation, Fission rolling-hash behavior & balance-delta merging ===
+
     #[test]
-    fn aggregate_attributes_each_slots_fee_to_its_own_miner() {
-        let node_config = irys_types::NodeConfig::testing();
-        let config = Config::new_with_random_peer_id(node_config);
+    fn aggregate_balance_deltas_dedup_pooling_slot_attribution_refunds_and_overflow() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let empty_snap = EpochSnapshot::default();
 
-        let miner_a = IrysAddress::repeat_byte(0xAA);
-        let miner_b = IrysAddress::repeat_byte(0xBB);
-
-        // tx0,tx1 stored by miner A (slot 0); tx2,tx3 by miner B (slot 1) — the
-        // outcome of the per-slot start-offset attribution on a straddle block.
-        let mk = |id_byte: u8, term_fee: u64| -> DataTransactionHeader {
-            DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-                tx: DataTransactionHeaderV1 {
-                    id: H256::from([id_byte; 32]),
-                    term_fee: U256::from(term_fee).into(),
-                    data_size: 100,
-                    ..Default::default()
-                },
-                metadata: irys_types::DataTransactionMetadata::new(),
-            })
-        };
-        let txs = [mk(1, 1000), mk(2, 2000), mk(3, 4000), mk(4, 8000)];
-
-        let mut tx_to_miners = BTreeMap::new();
-        tx_to_miners.insert(txs[0].id, Arc::new(vec![miner_a]));
-        tx_to_miners.insert(txs[1].id, Arc::new(vec![miner_a]));
-        tx_to_miners.insert(txs[2].id, Arc::new(vec![miner_b]));
-        tx_to_miners.insert(txs[3].id, Arc::new(vec![miner_b]));
-
-        let epoch_snapshot = EpochSnapshot::default();
-        let result = aggregate_balance_deltas(
-            txs.to_vec(),
-            &tx_to_miners,
-            &epoch_snapshot,
+        // 1. Duplicate miners are deduplicated; total distributed equals treasury slices (95%).
+        let tx1 = mk_tx(
+            H256::random(),
+            100,
+            U256::from(1000),
+            None,
+            IrysAddress::ZERO,
+        );
+        let tx2 = mk_tx(
+            H256::random(),
+            200,
+            U256::from(2000),
+            None,
+            IrysAddress::ZERO,
+        );
+        let (m1, m2) = (IrysAddress::random(), IrysAddress::random());
+        let map = BTreeMap::from([
+            (tx1.id, Arc::new(vec![m1, m2, m1])),
+            (tx2.id, Arc::new(vec![m1, m2])),
+        ]);
+        let res = aggregate_balance_deltas(
+            vec![tx1, tx2],
+            &map,
+            &empty_snap,
             &config,
             false,
             &BTreeSet::new(),
         )
         .unwrap();
+        let expected_each = U256::from(950 / 2 + 1900 / 2);
+        assert_eq!(res.reward_balance_increment[&m1].0, expected_each);
+        assert_eq!(res.reward_balance_increment[&m2].0, expected_each);
+        let total: U256 = res
+            .reward_balance_increment
+            .values()
+            .fold(U256::zero(), |a, (f, _)| a + *f);
+        assert_eq!(total, U256::from(950 + 1900));
 
-        // Single miner per tx ⇒ that miner gets the whole treasury slice. Compute
-        // it via TermFeeCharges so the assertion tracks the real fee model.
-        let treasury = |term_fee: u64| -> U256 {
-            TermFeeCharges::new(U256::from(term_fee).into(), &config.consensus)
+        // 2. Pooled miners sharing a reward address split 3 ways (2x pool, 1x independent).
+        let tx = mk_tx(
+            H256::random(),
+            100,
+            U256::from(3000),
+            None,
+            IrysAddress::ZERO,
+        );
+        let (pm1, pm2, pm3, pool) = (
+            IrysAddress::random(),
+            IrysAddress::random(),
+            IrysAddress::random(),
+            IrysAddress::random(),
+        );
+        let mut snap = EpochSnapshot::default();
+        stake_miners(&mut snap, &[(pm1, pool), (pm2, pool), (pm3, pm3)]);
+        let map = BTreeMap::from([(tx.id, Arc::new(vec![pm1, pm2, pm3]))]);
+        let res = aggregate_balance_deltas(vec![tx], &map, &snap, &config, false, &BTreeSet::new())
+            .unwrap();
+        assert_eq!(res.reward_balance_increment.len(), 2);
+        assert_eq!(res.reward_balance_increment[&pool].0, U256::from(1900));
+        assert_eq!(res.reward_balance_increment[&pm3].0, U256::from(950));
+
+        // 3. Per-slot distinct miners receive only their own slot's treasury slices.
+        let (ma, mb) = (
+            IrysAddress::repeat_byte(0xAA),
+            IrysAddress::repeat_byte(0xBB),
+        );
+        let txs = [
+            mk_tx(
+                H256::repeat_byte(1),
+                100,
+                U256::from(1000),
+                None,
+                IrysAddress::ZERO,
+            ),
+            mk_tx(
+                H256::repeat_byte(2),
+                100,
+                U256::from(2000),
+                None,
+                IrysAddress::ZERO,
+            ),
+            mk_tx(
+                H256::repeat_byte(3),
+                100,
+                U256::from(4000),
+                None,
+                IrysAddress::ZERO,
+            ),
+            mk_tx(
+                H256::repeat_byte(4),
+                100,
+                U256::from(8000),
+                None,
+                IrysAddress::ZERO,
+            ),
+        ];
+        let map = BTreeMap::from([
+            (txs[0].id, Arc::new(vec![ma])),
+            (txs[1].id, Arc::new(vec![ma])),
+            (txs[2].id, Arc::new(vec![mb])),
+            (txs[3].id, Arc::new(vec![mb])),
+        ]);
+        let res = aggregate_balance_deltas(
+            txs.to_vec(),
+            &map,
+            &empty_snap,
+            &config,
+            false,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let treasury = |fee: u64| {
+            TermFeeCharges::new(U256::from(fee).into(), &config.consensus)
                 .unwrap()
                 .distribution_on_expiry(&[IrysAddress::ZERO])
                 .unwrap()[0]
         };
+        assert_eq!(res.reward_balance_increment.len(), 2);
         assert_eq!(
-            result.reward_balance_increment.get(&miner_a).unwrap().0,
-            treasury(1000).saturating_add(treasury(2000)),
-            "miner A receives exactly slot-0 txs' treasury slices"
+            res.reward_balance_increment[&ma].0,
+            treasury(1000) + treasury(2000)
         );
         assert_eq!(
-            result.reward_balance_increment.get(&miner_b).unwrap().0,
-            treasury(4000).saturating_add(treasury(8000)),
-            "miner B receives exactly slot-1 txs' treasury slices"
+            res.reward_balance_increment[&mb].0,
+            treasury(4000) + treasury(8000)
         );
+
+        // 4. NC-0042 P0: refunds follow `promoted_on_branch`, ignoring stale header `promoted_height`.
+        let signer = IrysAddress::random();
+        let mut tx = mk_tx(
+            H256::random(),
+            100,
+            U256::from(1000),
+            Some(U256::from(777)),
+            signer,
+        );
+        tx.set_promoted_height(Some(5));
+        let map = BTreeMap::from([(tx.id, Arc::new(vec![IrysAddress::random()]))]);
+        let res = aggregate_balance_deltas(
+            vec![tx.clone()],
+            &map,
+            &empty_snap,
+            &config,
+            true,
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(
-            result.reward_balance_increment.len(),
-            2,
-            "exactly the two slot owners are credited — no cross-crediting"
+            res.user_perm_fee_refunds,
+            vec![(tx.id, irys_types::BoundedFee::from(777_u64).get(), signer)]
+        );
+
+        // 5. Overflowing per-tx reward sum returns Err instead of saturating.
+        let mut nc = NodeConfig::testing();
+        nc.consensus.get_mut().immediate_tx_inclusion_reward_percent =
+            irys_types::storage_pricing::Amount::new(U256::zero());
+        let zero_imm_cfg = Config::new_with_random_peer_id(nc);
+        let snap = empty_epoch_snapshot(&zero_imm_cfg);
+        let ov1 = mk_tx(
+            H256::repeat_byte(1),
+            100,
+            U256::MAX,
+            None,
+            IrysAddress::ZERO,
+        );
+        let ov2 = mk_tx(
+            H256::repeat_byte(2),
+            100,
+            U256::one(),
+            None,
+            IrysAddress::ZERO,
+        );
+        let miners = Arc::new(vec![ma]);
+        let map = BTreeMap::from([(ov1.id, Arc::clone(&miners)), (ov2.id, miners)]);
+        let err = aggregate_balance_deltas(
+            vec![ov1, ov2],
+            &map,
+            &snap,
+            &zero_imm_cfg,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect_err("reward sum overflow must return Err");
+        assert!(
+            err.to_string().contains("expiry reward sum overflow"),
+            "{err}"
         );
     }
 
-    /// Runs `aggregate_balance_deltas` over one expired tx per byte offset in
-    /// `tx_id_offsets`, each stored by every miner in `miner_reward_addresses`
-    /// (staked with its paired reward address). Returns the tx ids, the per-miner
-    /// fee distribution for one tx, and the aggregated deltas.
     fn term_fee_reward_deltas_for_txs(
         config: &Config,
         miner_reward_addresses: &[(IrysAddress, IrysAddress)],
@@ -2340,40 +2429,22 @@ mod tests {
         let expired_txs: Vec<DataTransactionHeader> = tx_id_offsets
             .iter()
             .map(|&offset| {
-                DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-                    tx: DataTransactionHeaderV1 {
-                        id: H256(std::array::from_fn(|index| {
-                            u8::try_from(index + offset).expect("32 bytes")
-                        })),
-                        term_fee: term_fee.into(),
-                        data_size: 100,
-                        ..Default::default()
-                    },
-                    metadata: irys_types::DataTransactionMetadata::new(),
-                })
+                mk_tx(
+                    H256(std::array::from_fn(|i| u8::try_from(i + offset).unwrap())),
+                    100,
+                    term_fee,
+                    None,
+                    IrysAddress::ZERO,
+                )
             })
             .collect();
-        let mut epoch_snapshot = empty_epoch_snapshot(config);
-        for (miner, reward_address) in miner_reward_addresses {
-            epoch_snapshot.commitment_state.stake_commitments.insert(
-                *miner,
-                StakeEntry {
-                    id: H256::random(),
-                    commitment_status: CommitmentStatus::Active,
-                    signer: *miner,
-                    amount: U256::from(10_000_u64),
-                    reward_address: *reward_address,
-                },
-            );
-        }
+        let mut snap = empty_epoch_snapshot(config);
+        stake_miners(&mut snap, miner_reward_addresses);
         if fission_activated {
-            epoch_snapshot = crate::test_helpers::with_fission_activated(epoch_snapshot);
+            snap = crate::test_helpers::with_fission_activated(snap);
         }
-        let miners: Vec<IrysAddress> = miner_reward_addresses
-            .iter()
-            .map(|(miner, _)| *miner)
-            .collect();
-        let unique_miners: Vec<IrysAddress> = miners
+        let miners: Vec<IrysAddress> = miner_reward_addresses.iter().map(|&(m, _)| m).collect();
+        let unique: Vec<IrysAddress> = miners
             .iter()
             .copied()
             .collect::<BTreeSet<_>>()
@@ -2381,7 +2452,7 @@ mod tests {
             .collect();
         let per_miner_fees = TermFeeCharges::new(term_fee.into(), &config.consensus)
             .unwrap()
-            .distribution_on_expiry(&unique_miners)
+            .distribution_on_expiry(&unique)
             .unwrap();
         let miners_arc = Arc::new(miners);
         let tx_to_miners: BTreeMap<_, _> = expired_txs
@@ -2389,11 +2460,10 @@ mod tests {
             .map(|tx| (tx.id, Arc::clone(&miners_arc)))
             .collect();
         let tx_ids = expired_txs.iter().map(|tx| tx.id).collect();
-
         let deltas = aggregate_balance_deltas(
             expired_txs,
             &tx_to_miners,
-            &epoch_snapshot,
+            &snap,
             config,
             false,
             &BTreeSet::new(),
@@ -2402,1275 +2472,559 @@ mod tests {
         (tx_ids, per_miner_fees, deltas)
     }
 
-    fn term_fee_reward_deltas(
-        config: &Config,
-        miner_reward_addresses: &[(IrysAddress, IrysAddress)],
-        fission_activated: bool,
-    ) -> (H256, U256, LedgerExpiryBalanceDelta) {
-        let (tx_ids, per_miner_fees, deltas) =
-            term_fee_reward_deltas_for_txs(config, miner_reward_addresses, fission_activated, &[1]);
-        let treasury_slice = per_miner_fees
-            .into_iter()
-            .fold(U256::zero(), |sum, fee| sum + fee);
-        (tx_ids[0], treasury_slice, deltas)
-    }
-
-    /// After Fission, two miners that share one reward address and a third
-    /// independent miner all storing one expired tx each put the tx id once, in
-    /// its own byte order, into their respective reward address's rolling hash.
-    #[test]
-    fn fission_hashes_each_expired_tx_once_per_shared_reward_address() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let shared_reward_address = IrysAddress::repeat_byte(0xCC);
-        let independent_reward_address = IrysAddress::repeat_byte(0xDD);
-        let (tx_ids, per_miner_fees, deltas) = term_fee_reward_deltas_for_txs(
-            &config,
-            &[
-                (IrysAddress::repeat_byte(0xAA), shared_reward_address),
-                (IrysAddress::repeat_byte(0xBB), shared_reward_address),
-                (IrysAddress::repeat_byte(0xEE), independent_reward_address),
-            ],
-            true,
-            &[1],
-        );
-        let tx_id = tx_ids[0];
-
-        assert_eq!(deltas.reward_balance_increment.len(), 2);
-        let (shared_amount, shared_hash) = deltas.reward_balance_increment[&shared_reward_address];
-        assert_eq!(shared_amount, per_miner_fees[0] + per_miner_fees[1]);
-        assert_eq!(H256(shared_hash.to_bytes()), tx_id);
-
-        let (ind_amount, ind_hash) = deltas.reward_balance_increment[&independent_reward_address];
-        assert_eq!(ind_amount, per_miner_fees[2]);
-        assert_eq!(H256(ind_hash.to_bytes()), tx_id);
-    }
-
-    /// Before Fission (unscheduled, or scheduled but not activated on the
-    /// branch of the parent epoch), each miner's share XORs the tx id, so two
-    /// shares to one reward address cancel it.
     #[rstest::rstest]
-    #[case::fission_unscheduled(false)]
-    #[case::fission_pending(true)]
-    fn before_fission_shared_reward_address_term_fee_hash_cancels_the_tx(
+    #[case::fission_active(true, false)]
+    #[case::fission_inactive_unscheduled(false, false)]
+    #[case::fission_inactive_pending(false, true)]
+    fn fission_rolling_hash_activation_and_shared_reward_dedup(
+        #[case] fission_activated: bool,
         #[case] fission_scheduled: bool,
     ) {
-        let mut node_config = NodeConfig::testing();
+        let mut nc = NodeConfig::testing();
         if fission_scheduled {
-            let params =
-                crate::test_helpers::fission_params_for_testing(node_config.consensus.get_mut());
-            node_config.consensus.get_mut().hardforks.fission = Some(params);
+            let params = crate::test_helpers::fission_params_for_testing(nc.consensus.get_mut());
+            nc.consensus.get_mut().hardforks.fission = Some(params);
         }
-        let config = Config::new_with_random_peer_id(node_config);
-        let shared_reward_address = IrysAddress::repeat_byte(0xCC);
-        let (_, treasury_slice, deltas) = term_fee_reward_deltas(
-            &config,
-            &[
-                (IrysAddress::repeat_byte(0xAA), shared_reward_address),
-                (IrysAddress::repeat_byte(0xBB), shared_reward_address),
-            ],
-            false,
+        let config = Config::new_with_random_peer_id(nc);
+        let (ma, mb, me) = (
+            IrysAddress::repeat_byte(0xAA),
+            IrysAddress::repeat_byte(0xBB),
+            IrysAddress::repeat_byte(0xEE),
+        );
+        let (shared, ind) = (
+            IrysAddress::repeat_byte(0xCC),
+            IrysAddress::repeat_byte(0xDD),
         );
 
-        assert_eq!(deltas.reward_balance_increment.len(), 1);
-        let (amount, hash) = deltas.reward_balance_increment[&shared_reward_address];
-        assert_eq!(amount, treasury_slice);
-        assert_eq!(hash.0, U256::zero());
-    }
-
-    /// One miner paid once for one expired tx: the reward does not change.
-    /// The reward packet's `irys_ref` (the rolling hash bytes) is the tx id
-    /// from Fission, the same byte order as the ingress proof reward hash, and
-    /// the tx id byte-reversed before Fission.
-    #[rstest::rstest]
-    #[case::fission_active(true)]
-    #[case::fission_inactive(false)]
-    fn single_miner_term_fee_reward_keeps_tx_id_byte_order_after_fission(
-        #[case] fission_activated: bool,
-    ) {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let miner = IrysAddress::repeat_byte(0xAA);
-        let (tx_id, treasury_slice, deltas) =
-            term_fee_reward_deltas(&config, &[(miner, miner)], fission_activated);
-
-        assert_eq!(deltas.reward_balance_increment.len(), 1);
-        let (amount, hash) = deltas.reward_balance_increment[&miner];
-        assert_eq!(amount, treasury_slice);
-        let mut expected_irys_ref = tx_id.0;
+        // Single miner: BE after Fission, byte-reversed LE before Fission.
+        let (tx_ids, fees, deltas) =
+            term_fee_reward_deltas_for_txs(&config, &[(ma, ma)], fission_activated, &[1]);
+        let (amount, hash) = deltas.reward_balance_increment[&ma];
+        assert_eq!(amount, fees[0]);
+        let mut expected_ref = tx_ids[0].0;
         if !fission_activated {
-            expected_irys_ref.reverse();
+            expected_ref.reverse();
         }
-        assert_eq!(hash.to_bytes(), expected_irys_ref);
+        assert_eq!(hash.to_bytes(), expected_ref);
+
+        // Two miners sharing one reward address:
+        // - Before Fission (unscheduled or pending): XOR cancels to 0.
+        // - After Fission: tx id hashed once per (reward_addr, tx) in BE; independent miner unaffected;
+        //   multiple txs XOR both ids once each.
+        if fission_activated {
+            let (tx_ids, fees, deltas) = term_fee_reward_deltas_for_txs(
+                &config,
+                &[(ma, shared), (mb, shared), (me, ind)],
+                true,
+                &[1],
+            );
+            assert_eq!(deltas.reward_balance_increment.len(), 2);
+            let (s_amt, s_hash) = deltas.reward_balance_increment[&shared];
+            assert_eq!(
+                (s_amt, H256(s_hash.to_bytes())),
+                (fees[0] + fees[1], tx_ids[0])
+            );
+            let (i_amt, i_hash) = deltas.reward_balance_increment[&ind];
+            assert_eq!((i_amt, H256(i_hash.to_bytes())), (fees[2], tx_ids[0]));
+
+            let (tx_ids, _, multi) = term_fee_reward_deltas_for_txs(
+                &config,
+                &[(ma, shared), (mb, shared)],
+                true,
+                &[1, 101],
+            );
+            let expected = U256::from_be_bytes(tx_ids[0].0) ^ U256::from_be_bytes(tx_ids[1].0);
+            assert_eq!(
+                multi.reward_balance_increment[&shared].1.to_bytes(),
+                expected.to_be_bytes()
+            );
+        } else {
+            let (_, fees, deltas) =
+                term_fee_reward_deltas_for_txs(&config, &[(ma, shared), (mb, shared)], false, &[1]);
+            assert_eq!(deltas.reward_balance_increment.len(), 1);
+            let (amount, hash) = deltas.reward_balance_increment[&shared];
+            assert_eq!(amount, fees[0] + fees[1]);
+            assert_eq!(hash.0, U256::zero());
+        }
     }
 
-    /// After Fission, dedup is scoped per expired transaction: two distinct
-    /// expired txs stored by two miners sharing one reward address XOR both tx
-    /// ids (once each, big-endian) into that address's rolling hash.
     #[test]
-    fn fission_hashes_multiple_expired_txs_for_shared_reward_address() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let shared_reward = IrysAddress::repeat_byte(0xCC);
-        let (tx_ids, _, deltas) = term_fee_reward_deltas_for_txs(
-            &config,
-            &[
-                (IrysAddress::repeat_byte(0xAA), shared_reward),
-                (IrysAddress::repeat_byte(0xBB), shared_reward),
-            ],
-            true,
-            &[1, 101],
-        );
-
-        assert_eq!(deltas.reward_balance_increment.len(), 1);
-        let (_, hash) = deltas.reward_balance_increment[&shared_reward];
-        let expected_hash = U256::from_be_bytes(tx_ids[0].0) ^ U256::from_be_bytes(tx_ids[1].0);
-        assert_eq!(hash.to_bytes(), expected_hash.to_be_bytes());
-    }
-
-    /// A reward sum that overflows while aggregating expired transactions within
-    /// a single ledger returns an error instead of silently saturating.
-    #[test]
-    fn aggregate_balance_deltas_rejects_an_overflowing_reward_sum() {
-        let mut node_config = NodeConfig::testing();
-        node_config
-            .consensus
-            .get_mut()
-            .immediate_tx_inclusion_reward_percent =
-            irys_types::storage_pricing::Amount::new(U256::zero());
-        let config = Config::new_with_random_peer_id(node_config);
-        let miner = IrysAddress::repeat_byte(0xAA);
-        let epoch_snapshot = empty_epoch_snapshot(&config);
-
-        let make_tx = |id_byte: u8, term_fee: U256| {
-            DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-                tx: DataTransactionHeaderV1 {
-                    id: H256::repeat_byte(id_byte),
-                    term_fee: term_fee.into(),
-                    data_size: 100,
-                    ..Default::default()
-                },
-                metadata: irys_types::DataTransactionMetadata::new(),
-            })
-        };
-        let tx1 = make_tx(1, U256::MAX);
-        let tx2 = make_tx(2, U256::one());
-        let miners = Arc::new(vec![miner]);
-        let tx_to_miners = BTreeMap::from([(tx1.id, Arc::clone(&miners)), (tx2.id, miners)]);
-
-        let err = aggregate_balance_deltas(
-            vec![tx1, tx2],
-            &tx_to_miners,
-            &epoch_snapshot,
-            &config,
-            false,
-            &BTreeSet::new(),
-        )
-        .expect_err("per-tx reward sum overflow must return Err");
+    fn balance_delta_merge_combines_extends_handles_empty_and_rejects_overflow() {
+        // 1. Empty merge stays empty.
+        let mut empty = LedgerExpiryBalanceDelta::default();
+        empty.merge(LedgerExpiryBalanceDelta::default()).unwrap();
         assert!(
-            err.to_string().contains("expiry reward sum overflow"),
-            "unexpected error: {err}"
+            empty.reward_balance_increment.is_empty() && empty.user_perm_fee_refunds.is_empty()
         );
-    }
 
-    #[test]
-    fn test_ledger_expiry_balance_delta_merge_combines_rewards() {
-        use crate::shadow_tx_generator::RollingHash;
-
-        let addr1 = IrysAddress::random();
-        let addr2 = IrysAddress::random();
-
-        let mut delta1 = LedgerExpiryBalanceDelta::default();
-        delta1
-            .reward_balance_increment
+        // 2. Combines overlapping rewards, XORs hashes, preserves disjoint addresses, extends refunds.
+        let (addr1, addr2) = (IrysAddress::random(), IrysAddress::random());
+        let mut d1 = LedgerExpiryBalanceDelta::default();
+        d1.reward_balance_increment
             .insert(addr1, (U256::from(100), RollingHash(U256::from(1))));
-
-        let mut delta2 = LedgerExpiryBalanceDelta::default();
-        delta2
-            .reward_balance_increment
-            .insert(addr1, (U256::from(50), RollingHash(U256::from(2))));
-        delta2
-            .reward_balance_increment
-            .insert(addr2, (U256::from(200), RollingHash(U256::from(4))));
-
-        delta1.merge(delta2).unwrap();
-
-        // addr1: fees are summed and rolling hashes XORed
-        let (fee, hash) = delta1.reward_balance_increment.get(&addr1).unwrap();
-        assert_eq!(*fee, U256::from(150));
-        assert_eq!(hash.0, U256::from(1 ^ 2));
-
-        // addr2: added from delta2 with its rolling hash preserved
-        let (fee, hash) = delta1.reward_balance_increment.get(&addr2).unwrap();
-        assert_eq!(*fee, U256::from(200));
-        assert_eq!(hash.0, U256::from(4));
-    }
-
-    /// A reward sum that overflows while merging is an error, not a silent
-    /// saturation, and leaves the receiver unchanged (no partial merge).
-    #[test]
-    fn merge_rejects_an_overflowing_reward_sum() {
-        let earlier_address = IrysAddress::repeat_byte(0x11);
-        let overflowing_address = IrysAddress::repeat_byte(0xAA);
-        let mut delta1 = LedgerExpiryBalanceDelta::default();
-        delta1.reward_balance_increment.insert(
-            earlier_address,
-            (U256::from(10), RollingHash(U256::from(4))),
-        );
-        delta1
-            .reward_balance_increment
-            .insert(overflowing_address, (U256::MAX, RollingHash(U256::from(1))));
-        let mut delta2 = LedgerExpiryBalanceDelta::default();
-        delta2
-            .reward_balance_increment
-            .insert(earlier_address, (U256::from(7), RollingHash(U256::from(2))));
-        delta2.reward_balance_increment.insert(
-            overflowing_address,
-            (U256::one(), RollingHash(U256::from(2))),
-        );
-        delta2
-            .user_perm_fee_refunds
-            .push((H256::repeat_byte(9), U256::from(5), earlier_address));
-
-        assert!(delta1.merge(delta2).is_err());
-        let (earlier_fee, earlier_hash) = delta1.reward_balance_increment[&earlier_address];
-        assert_eq!(earlier_fee, U256::from(10));
-        assert_eq!(earlier_hash.0, U256::from(4));
-        let (overflow_fee, overflow_hash) = delta1.reward_balance_increment[&overflowing_address];
-        assert_eq!(overflow_fee, U256::MAX);
-        assert_eq!(overflow_hash.0, U256::from(1));
-        assert!(delta1.user_perm_fee_refunds.is_empty());
-    }
-
-    #[test]
-    fn test_ledger_expiry_balance_delta_merge_extends_refunds() {
-        let mut delta1 = LedgerExpiryBalanceDelta::default();
-        delta1
-            .user_perm_fee_refunds
+        d1.user_perm_fee_refunds
             .push((H256::random(), U256::from(1), IrysAddress::random()));
-
-        let mut delta2 = LedgerExpiryBalanceDelta::default();
-        delta2
-            .user_perm_fee_refunds
+        let mut d2 = LedgerExpiryBalanceDelta::default();
+        d2.reward_balance_increment
+            .insert(addr1, (U256::from(50), RollingHash(U256::from(2))));
+        d2.reward_balance_increment
+            .insert(addr2, (U256::from(200), RollingHash(U256::from(4))));
+        d2.user_perm_fee_refunds
             .push((H256::random(), U256::from(2), IrysAddress::random()));
+        d1.merge(d2).unwrap();
+        assert_eq!(d1.reward_balance_increment[&addr1].0, U256::from(150));
+        assert_eq!(d1.reward_balance_increment[&addr1].1.0, U256::from(1 ^ 2));
+        assert_eq!(d1.reward_balance_increment[&addr2].0, U256::from(200));
+        assert_eq!(d1.reward_balance_increment[&addr2].1.0, U256::from(4));
+        assert_eq!(d1.user_perm_fee_refunds.len(), 2);
 
-        delta1.merge(delta2).unwrap();
-        assert_eq!(delta1.user_perm_fee_refunds.len(), 2);
+        // 3. Overflow rejects atomically without mutating receiver.
+        let (early, ov) = (
+            IrysAddress::repeat_byte(0x11),
+            IrysAddress::repeat_byte(0xAA),
+        );
+        let mut lhs = LedgerExpiryBalanceDelta::default();
+        lhs.reward_balance_increment
+            .insert(early, (U256::from(10), RollingHash(U256::from(4))));
+        lhs.reward_balance_increment
+            .insert(ov, (U256::MAX, RollingHash(U256::from(1))));
+        let mut rhs = LedgerExpiryBalanceDelta::default();
+        rhs.reward_balance_increment
+            .insert(early, (U256::from(7), RollingHash(U256::from(2))));
+        rhs.reward_balance_increment
+            .insert(ov, (U256::one(), RollingHash(U256::from(2))));
+        rhs.user_perm_fee_refunds
+            .push((H256::repeat_byte(9), U256::from(5), early));
+        assert!(lhs.merge(rhs).is_err());
+        assert_eq!(lhs.reward_balance_increment[&early].0, U256::from(10));
+        assert_eq!(lhs.reward_balance_increment[&early].1.0, U256::from(4));
+        assert_eq!(lhs.reward_balance_increment[&ov].0, U256::MAX);
+        assert_eq!(lhs.reward_balance_increment[&ov].1.0, U256::from(1));
+        assert!(lhs.user_perm_fee_refunds.is_empty());
     }
 
-    #[test]
-    fn test_ledger_expiry_balance_delta_merge_empty() {
-        let mut delta1 = LedgerExpiryBalanceDelta::default();
-        let delta2 = LedgerExpiryBalanceDelta::default();
-        delta1.merge(delta2).unwrap();
-        assert!(delta1.reward_balance_increment.is_empty());
-        assert!(delta1.user_perm_fee_refunds.is_empty());
-    }
-
-    // --- NC-0042 §4b/§4c per-candidate pure cores. The full DB-backed
-    //     equivalence vs. the `expired_submit_tx_ids` walk oracle is asserted in
-    //     chain-tests; these pin the offset math and boundary rules directly. ---
-
-    // `submit_tx_start_offset`: chunk_size = 1 ⇒ data_size == chunk count unless
-    // noted.
+    // === Pure NC-0042 offset, span verdict, filter guards & ancestry walk ===
 
     #[test]
-    fn start_offset_sums_preceding_txs_from_base() {
-        let a = H256::random();
-        let b = H256::random();
-        // base 8: A occupies chunks [8,10), so B starts at chunk 10.
-        let block = [(a, 2), (b, 5)];
-        assert_eq!(submit_tx_start_offset(a, &block, 8, 1), Some(8));
-        assert_eq!(submit_tx_start_offset(b, &block, 8, 1), Some(10));
-    }
-
-    #[test]
-    fn start_offset_rounds_each_tx_up_to_whole_chunks() {
-        // chunk_size 10: A data_size 15 → 2 chunks (div_ceil), so B starts at 2.
-        let a = H256::random();
-        let b = H256::random();
+    fn pure_offset_span_verdict_and_filter_guards() {
+        let (a, b, absent) = (H256::random(), H256::random(), H256::random());
+        assert_eq!(submit_tx_start_offset(a, &[(a, 2), (b, 5)], 8, 1), Some(8));
+        assert_eq!(submit_tx_start_offset(b, &[(a, 2), (b, 5)], 8, 1), Some(10));
         assert_eq!(
             submit_tx_start_offset(b, &[(a, 15), (b, 5)], 0, 10),
             Some(2)
         );
-    }
-
-    #[test]
-    fn start_offset_none_when_target_absent_or_chunk_size_zero() {
-        let absent = H256::random();
-        assert_eq!(
-            submit_tx_start_offset(absent, &[(H256::random(), 3)], 0, 1),
-            None
-        );
-        let a = H256::random();
+        assert_eq!(submit_tx_start_offset(absent, &[(a, 3)], 0, 1), None);
         assert_eq!(submit_tx_start_offset(a, &[(a, 3)], 0, 0), None);
-    }
 
-    // `submit_span_verdict`: the pure offset decision over an inclusion block's
-    // `[base, total)` Submit chunk span against the expired `range_end`. The
-    // verdict is an exact offset comparison — no block-span over-inclusion (this
-    // is the F4 fix vs. the old `submit_tx_in_expired_range` block-membership).
-
-    #[test]
-    fn span_verdict_block_wholly_before_range_end_is_expired() {
-        // Inclusion block occupies [4, 9); range_end 10 ⇒ whole block expired.
         assert_eq!(submit_span_verdict(4, 9, 10), Some(true));
-        // Exactly touching: total == range_end ⇒ still wholly before.
         assert_eq!(submit_span_verdict(4, 10, 10), Some(true));
-    }
-
-    #[test]
-    fn span_verdict_block_at_or_after_range_end_is_not_expired() {
-        // Inclusion block starts at the boundary ⇒ not expired.
         assert_eq!(submit_span_verdict(10, 14, 10), Some(false));
-        // Entirely past the boundary.
         assert_eq!(submit_span_verdict(20, 25, 10), Some(false));
-    }
-
-    #[test]
-    fn span_verdict_straddle_requires_exact_offset() {
-        // range_end 10 falls strictly inside [8, 12) ⇒ caller must consult the
-        // candidate's exact start offset (no over-inclusion of the whole block).
         assert_eq!(submit_span_verdict(8, 12, 10), None);
-    }
 
-    // `walk_submit_inclusion`: the pure, branch-correct ancestry walk that backs
-    // `resolve_submit_inclusion`'s slow path (un-migrated Submit inclusions). The
-    // NC-0042 F2 (ii) fix and the C1 side-fork guard live here; these exercise
-    // them with in-memory maps (no BlockTree/BlockIndex/db fixtures).
+        // Fail-loud guards in `filter_transactions_by_chunk_range`.
+        let tx = mk_tx(H256::random(), 100, U256::zero(), None, IrysAddress::ZERO);
+        let range = LedgerChunkRange(ledger_chunk_offset_ii!(0, 100));
+        let empty_slots = BTreeMap::new();
+        let err = filter_transactions_by_chunk_range(
+            std::slice::from_ref(&tx),
+            LedgerChunkOffset::from(0_u64),
+            range,
+            false,
+            false,
+            1,
+            10,
+            &empty_slots,
+        )
+        .expect_err("non-expired slot must bail");
+        assert!(err.to_string().contains("non-expired slot"), "{err}");
 
-    /// Build a `header_by_hash` map from `(hash, height, prev, submit_total,
-    /// includes_txid)` rows.
-    fn walk_tree(
-        rows: &[(H256, u64, H256, u64, bool)],
-    ) -> std::collections::HashMap<H256, WalkBlock> {
-        rows.iter()
-            .map(|&(hash, height, prev_hash, submit_total, includes_txid)| {
-                (
-                    hash,
-                    WalkBlock {
-                        height,
-                        prev_hash,
-                        submit_total,
-                        includes_txid,
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn unreachable_index(_height: u64) -> Option<u64> {
-        panic!("index lookup must not be called when the predecessor is in-tree / unneeded")
-    }
-    fn unreachable_canonical(_hash: H256, _height: u64) -> eyre::Result<bool> {
-        panic!("C1 canonical check must not be called when the predecessor is in-tree / unneeded")
+        let one_slot = BTreeMap::from([(SlotIndex::new(0), Arc::new(vec![IrysAddress::ZERO]))]);
+        let err = filter_transactions_by_chunk_range(
+            &[tx],
+            LedgerChunkOffset::from(0_u64),
+            range,
+            false,
+            false,
+            0,
+            10,
+            &one_slot,
+        )
+        .expect_err("chunk_size == 0 must bail");
+        assert!(err.to_string().contains("chunk_size"), "{err}");
     }
 
     #[test]
-    fn walk_finds_tx_with_in_tree_predecessor() {
-        // h2(parent, not incl) → h1(incl, prev h0) → h0(genesis). base from the
-        // in-tree predecessor h0's total; index/canonical never consulted.
-        let h0 = H256::random();
-        let h1 = H256::random();
-        let h2 = H256::random();
-        let tree = walk_tree(&[
+    fn walk_submit_inclusion_branch_resolution_and_c1_guard() {
+        let mk_tree = |rows: &[(H256, u64, H256, u64, bool)]| {
+            rows.iter()
+                .map(|&(hash, height, prev_hash, submit_total, includes_txid)| {
+                    (
+                        hash,
+                        WalkBlock {
+                            height,
+                            prev_hash,
+                            submit_total,
+                            includes_txid,
+                        },
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let no_idx = |_: u64| -> Option<u64> { panic!("unexpected index lookup") };
+        let no_c1 = |_: H256, _: u64| -> eyre::Result<bool> { panic!("unexpected C1 check") };
+
+        let (h0, h1, h2, h3) = (
+            H256::random(),
+            H256::random(),
+            H256::random(),
+            H256::random(),
+        );
+
+        // 1. In-tree predecessor provides base without consulting index or C1.
+        let t = mk_tree(&[
             (h2, 2, h1, 20, false),
             (h1, 1, h0, 15, true),
             (h0, 0, H256::zero(), 8, false),
         ]);
-        let got = walk_submit_inclusion(
-            h2,
-            100,
-            |h| tree.get(h).copied(),
-            unreachable_index,
-            unreachable_canonical,
-        )
-        .unwrap();
-        assert_eq!(got, Some((h1, 8, 15)));
-    }
+        assert_eq!(
+            walk_submit_inclusion(h2, 100, |h| t.get(h).copied(), no_idx, no_c1).unwrap(),
+            Some((h1, 8, 15))
+        );
 
-    #[test]
-    fn walk_tree_bottom_predecessor_uses_canonical_index() {
-        // Inclusion block is the bottom of the retained tree; its predecessor is
-        // below the window → base via the canonical index, gated by the C1 check.
-        let h_bottom = H256::random();
-        let h_below = H256::random();
-        let tree = walk_tree(&[(h_bottom, 5, h_below, 30, true)]);
-        let got = walk_submit_inclusion(
-            h_bottom,
-            100,
-            |h| tree.get(h).copied(),
-            |height| (height == 4).then_some(25),
-            |hash, height| Ok(hash == h_below && height == 4), // C1 passes
-        )
-        .unwrap();
-        assert_eq!(got, Some((h_bottom, 25, 30)));
-    }
+        // 2. Genesis inclusion has base 0 without predecessor lookup.
+        let t = mk_tree(&[(h0, 0, H256::zero(), 5, true)]);
+        assert_eq!(
+            walk_submit_inclusion(h0, 100, |h| t.get(h).copied(), no_idx, no_c1).unwrap(),
+            Some((h0, 0, 5))
+        );
 
-    #[test]
-    fn walk_c1_guard_rejects_non_canonical_predecessor() {
-        // KEY branch-correctness test: predecessor below the window is NOT the
-        // canonical block at its height (a side-fork ancestor) → C1 guard fires,
-        // the walk errors rather than misattributing the canonical block's chunks.
-        let h_bottom = H256::random();
-        let h_below = H256::random();
-        let tree = walk_tree(&[(h_bottom, 5, h_below, 30, true)]);
+        // 3. Tree-bottom predecessor below window uses canonical index gated by C1.
+        let (h_bot, h_below) = (H256::random(), H256::random());
+        let t = mk_tree(&[(h_bot, 5, h_below, 30, true)]);
+        assert_eq!(
+            walk_submit_inclusion(
+                h_bot,
+                100,
+                |h| t.get(h).copied(),
+                |height| (height == 4).then_some(25),
+                |hash, height| Ok(hash == h_below && height == 4),
+            )
+            .unwrap(),
+            Some((h_bot, 25, 30))
+        );
+        // C1 rejects non-canonical side-fork predecessor.
         let err = walk_submit_inclusion(
-            h_bottom,
+            h_bot,
             100,
-            |h| tree.get(h).copied(),
+            |h| t.get(h).copied(),
             |_| Some(25),
-            |_, _| Ok(false), // C1: supplied hash is not canonical at that height
+            |_, _| Ok(false),
         )
         .unwrap_err();
-        assert!(
-            err.to_string().contains("non-canonical ancestor"),
-            "expected the C1 guard message, got: {err}"
-        );
-    }
+        assert!(err.to_string().contains("non-canonical ancestor"), "{err}");
 
-    #[test]
-    fn walk_returns_none_when_tx_absent() {
-        // No block in the window includes the tx; the walk runs off the bottom
-        // (predecessor of genesis absent from the map) → None.
-        let h0 = H256::random();
-        let h1 = H256::random();
-        let h2 = H256::random();
-        let tree = walk_tree(&[
+        // 4. Absent tx and max_walk depth cap return None.
+        let t = mk_tree(&[
             (h2, 2, h1, 20, false),
             (h1, 1, h0, 15, false),
             (h0, 0, H256::zero(), 8, false),
         ]);
-        let got = walk_submit_inclusion(
-            h2,
-            100,
-            |h| tree.get(h).copied(),
-            unreachable_index,
-            unreachable_canonical,
-        )
-        .unwrap();
-        assert_eq!(got, None);
-    }
-
-    #[test]
-    fn walk_genesis_inclusion_has_zero_base() {
-        // Inclusion at height 0 ⇒ base is 0 with no predecessor lookup at all.
-        let h0 = H256::random();
-        let tree = walk_tree(&[(h0, 0, H256::zero(), 5, true)]);
-        let got = walk_submit_inclusion(
-            h0,
-            100,
-            |h| tree.get(h).copied(),
-            unreachable_index,
-            unreachable_canonical,
-        )
-        .unwrap();
-        assert_eq!(got, Some((h0, 0, 5)));
-    }
-
-    #[test]
-    fn walk_stops_at_max_walk_depth() {
-        // The including block sits at depth 2, but max_walk=1 bounds the walk to
-        // depths {0,1}, so it is never reached → None (the anchor-expiry bound).
-        let h0 = H256::random();
-        let h1 = H256::random();
-        let h2 = H256::random();
-        let h3 = H256::random();
-        let tree = walk_tree(&[
-            (h3, 3, h2, 30, false),
-            (h2, 2, h1, 20, false),
-            (h1, 1, h0, 15, true), // depth 2 from h3 — beyond max_walk
-            (h0, 0, H256::zero(), 8, false),
-        ]);
-        let got = walk_submit_inclusion(
-            h3,
-            1,
-            |h| tree.get(h).copied(),
-            unreachable_index,
-            unreachable_canonical,
-        )
-        .unwrap();
-        assert_eq!(got, None);
-    }
-
-    /// NC-0042 determinism regression: `find_block_range` must bound the
-    /// expired chunk range by the *parent block's* recorded ledger size, not
-    /// this node's block-index tip. With a partially-filled expired slot, a
-    /// tip-based bound sweeps in chunks that landed *after* the validated
-    /// block's parent, so the verdict would change with when a node evaluates
-    /// it (live vs. catching up) — a consensus divergence.
-    #[test]
-    fn find_block_range_bounds_by_parent_not_index_tip() -> eyre::Result<()> {
-        use irys_domain::{BlockTree, BlockTreeReadGuard};
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use std::sync::RwLock;
-
-        let mut node_config = irys_types::NodeConfig::testing();
-        node_config.consensus.get_mut().num_chunks_in_partition = 10;
-        let config = Config::new_with_random_peer_id(node_config);
-
-        // Index of 5 blocks with Submit totals 0,4,7,12,15. Slot 0 covers
-        // chunks [0,10). At height 2 (the "parent") slot 0 is only 7/10 full;
-        // heights 3-4 grew the index past the slot boundary into slot 1.
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
-        let block_index = BlockIndex::new_for_testing(db.clone());
-        for (height, submit_total) in [0_u64, 4, 7, 12, 15].into_iter().enumerate() {
-            block_index.push_item(
-                &BlockIndexItem {
-                    block_hash: H256::random(),
-                    num_ledgers: 2,
-                    ledgers: vec![
-                        irys_types::LedgerIndexItem {
-                            total_chunks: 0,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Publish,
-                        },
-                        irys_types::LedgerIndexItem {
-                            total_chunks: submit_total,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Submit,
-                        },
-                    ],
-                },
-                height as u64,
-            )?;
-        }
-        let expired_slot_0 = || {
-            let mut m = BTreeMap::new();
-            m.insert(SlotIndex::new(0), vec![IrysAddress::ZERO]);
-            m
-        };
-
-        // All three cases below resolve offsets that lie BELOW the migrated index
-        // tip (total 15), so they exercise `find_block_range`'s fast path: the block
-        // tree is never walked and `parent_hash` is unused. A genesis-only tree and
-        // an arbitrary parent hash satisfy the signature. The slow/un-migrated-tail
-        // path is covered by `find_block_range_resolves_unmigrated_tail`.
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        genesis.cumulative_diff = 0.into();
-        genesis.test_sign();
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
-            &genesis,
-            irys_types::ConsensusConfig::testing(),
-        ))));
-        let parent_hash = genesis.block_hash;
-
-        // Parent at height 2 (total 7): the range must stop at the block
-        // holding chunk 6 (height 2), even though the index tip (total 15)
-        // covers slot 0's full [0,10) range.
-        let range = find_block_range(
-            expired_slot_0(),
-            PartitionGeometry::legacy(&config.consensus),
-            &block_index,
-            DataLedger::Submit,
-            7,
-            parent_hash,
-            &guard,
-            &db,
-        )?
-        .expect("expired slot 0 holds data");
-        assert_eq!(range.min_block.height, 1, "chunk 0 lands at height 1");
         assert_eq!(
-            range.max_block.height, 2,
-            "parent-bounded range must exclude chunks written after the parent"
+            walk_submit_inclusion(h2, 100, |h| t.get(h).copied(), no_idx, no_c1).unwrap(),
+            None
         );
 
-        // Parent == tip: identical to the old tip-based bound (slot 0 truncated
-        // at the partition end 10 → chunk 9 lands at height 3).
-        let range = find_block_range(
-            expired_slot_0(),
-            PartitionGeometry::legacy(&config.consensus),
-            &block_index,
-            DataLedger::Submit,
-            15,
-            parent_hash,
-            &guard,
-            &db,
-        )?
-        .expect("expired slot 0 holds data");
-        assert_eq!(range.max_block.height, 3);
-
-        // Parent total ahead of the migrated index, but slot 0's data ([0,10)) is
-        // fully migrated, so resolution stays on the fast path — same blocks as
-        // parent == tip, no out-of-range error.
-        let range = find_block_range(
-            expired_slot_0(),
-            PartitionGeometry::legacy(&config.consensus),
-            &block_index,
-            DataLedger::Submit,
-            20,
-            parent_hash,
-            &guard,
-            &db,
-        )?
-        .expect("expired slot 0 holds data");
-        assert_eq!(range.max_block.height, 3);
-
-        Ok(())
+        let t = mk_tree(&[
+            (h3, 3, h2, 30, false),
+            (h2, 2, h1, 20, false),
+            (h1, 1, h0, 15, true), // depth 2 from h3 > max_walk=1
+            (h0, 0, H256::zero(), 8, false),
+        ]);
+        assert_eq!(
+            walk_submit_inclusion(h3, 1, |h| t.get(h).copied(), no_idx, no_c1).unwrap(),
+            None
+        );
     }
 
-    /// NC-0042 (mid-chain Cascade): `find_block_range` must resolve an expired
-    /// OneYear/ThirtyDay chunk offset even though the block index contains
-    /// PRE-activation items that carry only Publish+Submit (no term-ledger entry).
-    ///
-    /// Regression: `resolve_ledger_offset_to_block`'s index fast path used
-    /// `get_block_index_item`, whose binary search errors ("Ledger OneYear not
-    /// found in block at height N") the instant it probes a pre-activation
-    /// 2-ledger block. On a network where Cascade activates mid-chain, once a
-    /// OneYear/ThirtyDay slot ages into the migrated index and expires, that error
-    /// bubbles out of BOTH the producer and the validator epoch-block expiry path
-    /// → a deterministic chain stall. The tolerant `get_block_bounds` treats a
-    /// probed block lacking the ledger as `total_chunks = 0`, so resolution
-    /// converges on the introducing block instead of erroring.
+    // === Block range resolution, unmigrated tail & per-slot straddle attribution ===
+
     #[test]
-    fn find_block_range_resolves_term_ledger_offset_across_preactivation_index() -> eyre::Result<()>
-    {
-        use irys_domain::{BlockTree, BlockTreeReadGuard};
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use std::sync::RwLock;
+    fn find_block_range_parent_bound_and_preactivation_term_index() -> eyre::Result<()> {
+        let mut nc = NodeConfig::testing();
+        nc.consensus.get_mut().num_chunks_in_partition = 10;
+        let config = Config::new_with_random_peer_id(nc);
+        let geom = PartitionGeometry::legacy(&config.consensus);
+        let slot0 = || BTreeMap::from([(SlotIndex::new(0), vec![IrysAddress::ZERO])]);
 
-        let mut node_config = irys_types::NodeConfig::testing();
-        node_config.consensus.get_mut().num_chunks_in_partition = 10;
-        let config = Config::new_with_random_peer_id(node_config);
+        // 1. Range is bounded by parent_total (not index tip): totals 0,4,7,12,15.
+        let (db, _dir) = test_db()?;
+        let idx = BlockIndex::new_for_testing(db.clone());
+        let rows: Vec<_> = [0_u64, 4, 7, 12, 15]
+            .into_iter()
+            .map(|t| (H256::random(), t))
+            .collect();
+        push_submit_index(&idx, &rows)?;
+        let (guard, parent_hash) = genesis_guard();
 
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
-        let block_index = BlockIndex::new_for_testing(db.clone());
-
-        // Heights 0-2: PRE-Cascade — only Publish + Submit, no OneYear entry.
-        for (height, submit_total) in [0_u64, 5, 8].into_iter().enumerate() {
-            block_index.push_item(
-                &BlockIndexItem {
-                    block_hash: H256::random(),
-                    num_ledgers: 2,
-                    ledgers: vec![
-                        irys_types::LedgerIndexItem {
-                            total_chunks: 0,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Publish,
-                        },
-                        irys_types::LedgerIndexItem {
-                            total_chunks: submit_total,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Submit,
-                        },
-                    ],
-                },
-                height as u64,
-            )?;
+        for (parent_total, exp_min, exp_max) in [(7, 1, 2), (15, 1, 3), (20, 1, 3)] {
+            let range = find_block_range(
+                slot0(),
+                geom,
+                &idx,
+                DataLedger::Submit,
+                parent_total,
+                parent_hash,
+                &guard,
+                &db,
+            )?
+            .expect("slot 0 holds data");
+            assert_eq!(
+                (range.min_block.height, range.max_block.height),
+                (exp_min, exp_max)
+            );
         }
-        // Heights 3-5: POST-Cascade — OneYear introduced, cumulative totals 5,12,18.
-        for (idx, one_year_total) in [5_u64, 12, 18].into_iter().enumerate() {
-            block_index.push_item(
+
+        // 2. Mid-chain Cascade: OneYear offset resolves across pre-activation 2-ledger index items.
+        let (db2, _dir2) = test_db()?;
+        let idx2 = BlockIndex::new_for_testing(db2.clone());
+        push_submit_index(
+            &idx2,
+            &[
+                (H256::random(), 0),
+                (H256::random(), 5),
+                (H256::random(), 8),
+            ],
+        )?;
+        for (i, one_year_total) in [5_u64, 12, 18].into_iter().enumerate() {
+            idx2.push_item(
                 &BlockIndexItem {
                     block_hash: H256::random(),
                     num_ledgers: 4,
                     ledgers: vec![
-                        irys_types::LedgerIndexItem {
+                        LedgerIndexItem {
                             total_chunks: 0,
                             tx_root: H256::random(),
                             ledger: DataLedger::Publish,
                         },
-                        irys_types::LedgerIndexItem {
+                        LedgerIndexItem {
                             total_chunks: 8,
                             tx_root: H256::random(),
                             ledger: DataLedger::Submit,
                         },
-                        irys_types::LedgerIndexItem {
+                        LedgerIndexItem {
                             total_chunks: one_year_total,
                             tx_root: H256::random(),
                             ledger: DataLedger::OneYear,
                         },
-                        irys_types::LedgerIndexItem {
+                        LedgerIndexItem {
                             total_chunks: 0,
                             tx_root: H256::random(),
                             ledger: DataLedger::ThirtyDay,
                         },
                     ],
                 },
-                3 + idx as u64,
+                3 + i as u64,
             )?;
         }
-
-        // Expired OneYear slot 0 ([0,10)). Offset 0 < the index-tip OneYear total
-        // (18), so resolution takes the index fast path, whose binary search over
-        // heights [0,5] probes pre-activation height 2 (which has no OneYear entry).
-        let mut expired = BTreeMap::new();
-        expired.insert(SlotIndex::new(0), vec![IrysAddress::ZERO]);
-
-        // All resolved offsets lie below the migrated tip, so the tree/parent are
-        // unused (same setup as `find_block_range_bounds_by_parent_not_index_tip`).
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        genesis.cumulative_diff = 0.into();
-        genesis.test_sign();
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
-            &genesis,
-            irys_types::ConsensusConfig::testing(),
-        ))));
-        let parent_hash = genesis.block_hash;
-
         let range = find_block_range(
-            expired,
-            PartitionGeometry::legacy(&config.consensus),
-            &block_index,
+            slot0(),
+            geom,
+            &idx2,
             DataLedger::OneYear,
-            18, // parent's OneYear total
+            18,
             parent_hash,
             &guard,
-            &db,
+            &db2,
         )?
-        .expect("expired OneYear slot 0 holds data");
-
-        // OneYear slot 0 ([0,10)) spans height 3 (totals 0->5) and height 4 (5->12).
-        assert_eq!(
-            range.min_block.height, 3,
-            "OneYear chunk 0 first appears at height 3"
-        );
-        assert_eq!(
-            range.max_block.height, 4,
-            "OneYear chunk 9 lands at height 4"
-        );
-
+        .expect("OneYear slot 0 holds data");
+        assert_eq!((range.min_block.height, range.max_block.height), (3, 4));
         Ok(())
     }
 
-    /// NC-0042 R1: `find_block_range` must resolve expired chunks in the
-    /// **un-migrated tail** from the parent's block tree, not truncate at the
-    /// migrated block-index tip. Slot 1 (`[10,20)`) extends past the index tip
-    /// (Submit total 14) into tree-only blocks (heights 3,4); the range's max
-    /// block must be the tree block at height 4. Pre-R1 the range was capped at
-    /// the index tip → max block height 2, silently dropping the tail's
-    /// refunds/miner payouts (an epoch-block accounting + determinism gap).
-    ///
-    /// Also covers the R1 boundary-base fix: the resolved boundary blocks must
-    /// carry their branch-correct start offset (`base`), and the downstream
-    /// `collect_tx_to_miners_from_range` walk must succeed on an un-migrated
-    /// boundary block. Pre-fix the boundary base was re-derived from
-    /// `block_index.get_item(height - 1)`, which returned `None` for the
-    /// un-migrated height 3 and errored "previous block must exist".
     #[tokio::test]
-    async fn find_block_range_resolves_unmigrated_tail() -> eyre::Result<()> {
-        use irys_domain::{
-            BlockTree, BlockTreeReadGuard, CommitmentSnapshot, EpochSnapshot, dummy_ema_snapshot,
-        };
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{BlockTransactions, SealedBlock};
-        use std::sync::RwLock;
+    async fn find_block_range_unmigrated_tail_and_per_slot_straddle_attribution() -> eyre::Result<()>
+    {
+        // 1. NC-0042 R1: slot 1 [10,20) extends past migrated index tip (14) into unmigrated tree tail (18, 22).
+        let mut nc = NodeConfig::testing();
+        nc.consensus.get_mut().num_chunks_in_partition = 10;
+        let config = Config::new_with_random_peer_id(nc);
+        let geom = PartitionGeometry::legacy(&config.consensus);
 
-        let mut node_config = irys_types::NodeConfig::testing();
-        node_config.consensus.get_mut().num_chunks_in_partition = 10;
-        let config = Config::new_with_random_peer_id(node_config);
-
-        // A Submit header with a cumulative chunk total at `height`.
-        fn with_submit(height: u64, total_chunks: u64) -> IrysBlockHeader {
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers = vec![irys_types::DataTransactionLedger {
-                ledger_id: DataLedger::Submit as u32,
-                tx_root: H256::zero(),
-                tx_ids: irys_types::H256List(vec![]),
-                total_chunks,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            }];
-            h
-        }
-
-        // Tree holds heights 0..=4 with cumulative Submit totals 0,8,14,18,22, so
-        // block h introduced chunks [total(h-1), total(h)). The migrated index
-        // holds only 0..=2 (tip total 14); heights 3,4 are the un-migrated tail,
-        // present ONLY in the tree.
-        let mut headers: Vec<IrysBlockHeader> = [0_u64, 8, 14, 18, 22]
+        let mut headers: Vec<_> = [0_u64, 8, 14, 18, 22]
             .into_iter()
             .enumerate()
-            .map(|(h, t)| with_submit(h as u64, t))
+            .map(|(h, t)| mock_ledger_header(h as u64, vec![], t, vec![]))
             .collect();
-        let guard = {
-            let mut iter = headers.iter_mut();
-            let genesis = iter.next().unwrap();
-            genesis.cumulative_diff = 0.into();
-            genesis.test_sign();
-            let mut prev = genesis.block_hash;
-            let mut tree = BlockTree::new(genesis, irys_types::ConsensusConfig::testing());
-            tree.mark_tip(&prev).unwrap();
-            for h in iter {
-                h.previous_block_hash = prev;
-                h.cumulative_diff = h.height.into();
-                h.test_sign();
-                prev = h.block_hash;
-                let sealed = Arc::new(SealedBlock::new_unchecked(
-                    Arc::new(h.clone()),
-                    BlockTransactions::default(),
-                ));
-                tree.add_block(
-                    &sealed,
-                    Arc::new(CommitmentSnapshot::default()),
-                    Arc::new(EpochSnapshot::default()),
-                    dummy_ema_snapshot(),
-                )?;
-            }
-            BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
-        };
-        let parent_hash = headers[4].block_hash; // height 4 = tip = the parent
-        let tree_tail_hash = headers[4].block_hash;
-
-        // Migrated index: heights 0..=2 only (Submit totals 0,8,14).
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
-        let block_index = BlockIndex::new_for_testing(db.clone());
-        for (height, submit_total) in [0_u64, 8, 14].into_iter().enumerate() {
-            block_index.push_item(
-                &BlockIndexItem {
-                    // Migrated index agrees with the tree on block hashes (as in
-                    // reality), so the boundary walk can fetch the fast-path block.
-                    block_hash: headers[height].block_hash,
-                    num_ledgers: 2,
-                    ledgers: vec![
-                        irys_types::LedgerIndexItem {
-                            total_chunks: 0,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Publish,
-                        },
-                        irys_types::LedgerIndexItem {
-                            total_chunks: submit_total,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Submit,
-                        },
-                    ],
-                },
-                height as u64,
-            )?;
-        }
-
-        // Expire slot 1 = chunks [10,20); parent's Submit total is 22.
-        let mut expired = BTreeMap::new();
-        expired.insert(SlotIndex::new(1), vec![IrysAddress::ZERO]);
+        let guard = build_chain_tree(&mut headers, &[])?;
+        let (db, _dir) = test_db()?;
+        let idx = BlockIndex::new_for_testing(db.clone());
+        push_submit_index(
+            &idx,
+            &[
+                (headers[0].block_hash, 0),
+                (headers[1].block_hash, 8),
+                (headers[2].block_hash, 14),
+            ],
+        )?;
         let range = find_block_range(
-            expired,
-            PartitionGeometry::legacy(&config.consensus),
-            &block_index,
+            BTreeMap::from([(SlotIndex::new(1), vec![IrysAddress::ZERO])]),
+            geom,
+            &idx,
             DataLedger::Submit,
-            22, // parent_total — slot 1's tail (chunks 14-19) is past the index tip 14
-            parent_hash,
+            22,
+            headers[4].block_hash,
             &guard,
             &db,
         )?
-        .expect("expired slot 1 holds data");
-
-        // chunk 10 (fast path, index) → height 2; chunk 19 (slow path, tree) →
-        // the un-migrated tree block at height 4 — proving the tail was resolved.
+        .expect("slot 1 holds data");
+        assert_eq!((range.min_block.height, range.min_block.base), (2, 8));
         assert_eq!(
-            range.min_block.height, 2,
-            "slot 1 starts at chunk 10, which lives in height 2"
+            (
+                range.max_block.height,
+                range.max_block.block_hash,
+                range.max_block.base
+            ),
+            (4, headers[4].block_hash, 18)
         );
-        assert_eq!(
-            range.max_block.height, 4,
-            "slot 1's tail must resolve to the un-migrated tree block (pre-R1 this was capped at 2)"
-        );
-        assert_eq!(
-            range.max_block.block_hash, tree_tail_hash,
-            "the max boundary block must be the tree block, not an indexed one"
-        );
-
-        // R1 boundary-base fix: each boundary block carries its branch-correct
-        // start offset, resolved from the parent ancestry. min_block (height 2)
-        // base = Submit total through height 1 = 8 (present in the index);
-        // max_block (height 4) base = total through height 3 = 18, which is PAST
-        // the migrated index tip (14) and is obtainable ONLY from the tree walk.
-        assert_eq!(
-            range.min_block.base, 8,
-            "min_block base = Submit total through height 1"
-        );
-        assert_eq!(
-            range.max_block.base, 18,
-            "max_block base = Submit total through the un-migrated height 3 — \
-             tree-only; pre-R1 the index lookup of height 3 errored"
-        );
-
-        // End-to-end: the boundary/middle walk must succeed on the un-migrated
-        // max boundary block. Pre-fix this errored with "previous block must
-        // exist" because the boundary base was read from the migrated-only index.
-        // (Fixture blocks carry no Submit tx_ids, so the result is empty — the
-        // point is that resolution completes without error.)
         let (tx_to_miners, _) = collect_tx_to_miners_from_range(
             range,
             DataLedger::Submit,
             config.consensus.chunk_size,
-            PartitionGeometry::legacy(&config.consensus),
+            geom,
             &guard,
             &MempoolReadGuard::stub(),
             &db,
         )
         .await?;
-        assert!(
-            tx_to_miners.is_empty(),
-            "fixture blocks carry no Submit tx_ids, so no txs are attributed"
-        );
+        assert!(tx_to_miners.is_empty());
 
-        Ok(())
-    }
-
-    /// NC-0042 R4: when two expired slots owned by DIFFERENT miners share one
-    /// block (a block straddling the slot boundary), each tx must be attributed
-    /// to the miners of the slot containing its **start offset** — the module's
-    /// ownership rule — NOT the union of both slots' miners. Pre-fix
-    /// `find_block_range` merged miners per block, so every tx in the straddle
-    /// block was paid to both miner sets (mis-distributed term fees + a wrong
-    /// reward rolling-hash). Deterministic across nodes (not a fork), but a real
-    /// fee-accounting bug invisible to the single-miner heavy fixtures.
-    #[tokio::test]
-    async fn collect_attributes_each_tx_to_its_start_offset_slot_miners() -> eyre::Result<()> {
-        use irys_database::insert_tx_header;
-        use irys_domain::{
-            BlockTree, BlockTreeReadGuard, CommitmentSnapshot, EpochSnapshot, dummy_ema_snapshot,
-        };
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{BlockTransactions, DataTransactionHeaderV1, H256List, SealedBlock};
-        use std::sync::RwLock;
-
-        // chunk_size = 1 ⇒ data_size N occupies N chunks. Partition = 4 chunks, so
-        // slot 0 = [0,4), slot 1 = [4,8). A single block (height 1) holds all 8
-        // chunks, straddling the slot-0/slot-1 boundary.
-        let mut node_config = irys_types::NodeConfig::testing();
-        {
-            let c = node_config.consensus.get_mut();
-            c.chunk_size = 1;
-            c.num_chunks_in_partition = 4;
-        }
-        let config = Config::new_with_random_peer_id(node_config);
-
-        // Four 2-chunk txs: tx0 [0,2) + tx1 [2,4) start in slot 0; tx2 [4,6) +
-        // tx3 [6,8) start in slot 1.
-        let mk_tx = |id_byte: u8| -> DataTransactionHeader {
-            let mut id = [0_u8; 32];
-            id[0] = id_byte;
-            DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-                tx: DataTransactionHeaderV1 {
-                    id: H256::from(id),
-                    data_size: 2,
-                    ..Default::default()
-                },
-                metadata: irys_types::DataTransactionMetadata::new(),
+        // 2. NC-0042 R4: a single block straddling expired slot 0 (miner A) and slot 1 (miner B)
+        // attributes each tx strictly to its start-offset slot's miner, not the block union.
+        let mut nc2 = NodeConfig::testing();
+        nc2.consensus.get_mut().chunk_size = 1;
+        nc2.consensus.get_mut().num_chunks_in_partition = 4;
+        let config2 = Config::new_with_random_peer_id(nc2);
+        let geom2 = PartitionGeometry::legacy(&config2.consensus);
+        let txs: Vec<_> = (1_u8..=4)
+            .map(|b| {
+                let mut id = [0_u8; 32];
+                id[0] = b;
+                mk_tx(H256::from(id), 2, U256::zero(), None, IrysAddress::ZERO)
             })
-        };
-        let txs = [mk_tx(1), mk_tx(2), mk_tx(3), mk_tx(4)];
+            .collect();
         let tx_ids: Vec<H256> = txs.iter().map(|t| t.id).collect();
-
-        fn submit_header(height: u64, total_chunks: u64, tx_ids: Vec<H256>) -> IrysBlockHeader {
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers = vec![irys_types::DataTransactionLedger {
-                ledger_id: DataLedger::Submit as u32,
-                tx_root: H256::zero(),
-                tx_ids: H256List(tx_ids),
-                total_chunks,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            }];
-            h
-        }
-        // Tree: genesis (Submit total 0) → block 1 (Submit total 8, the 4 txs).
-        let mut genesis = submit_header(0, 0, vec![]);
-        genesis.cumulative_diff = 0.into();
-        genesis.test_sign();
-        let mut block1 = submit_header(1, 8, tx_ids.clone());
-        block1.previous_block_hash = genesis.block_hash;
-        block1.cumulative_diff = 1.into();
-        block1.test_sign();
-        let block1_hash = block1.block_hash;
-        let guard = {
-            let mut tree = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
-            tree.mark_tip(&genesis.block_hash).unwrap();
-            let sealed = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(block1.clone()),
-                BlockTransactions {
-                    data_txs: [(DataLedger::Submit, txs.to_vec())].into(),
-                    ..Default::default()
-                },
-            ));
-            tree.add_block(
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                dummy_ema_snapshot(),
-            )?;
-            BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
-        };
-
-        // DB: seeded tx headers + a migrated index agreeing with the tree.
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
-        db.update_eyre(|wtx| {
+        let mut headers2 = vec![
+            mock_ledger_header(0, vec![], 0, vec![]),
+            mock_ledger_header(1, vec![], 8, tx_ids.clone()),
+        ];
+        let guard2 = build_chain_tree(&mut headers2, &[(1, DataLedger::Submit, txs.clone())])?;
+        let (db2, _dir2) = test_db()?;
+        db2.update_eyre(|wtx| {
             for t in &txs {
                 insert_tx_header(wtx, t)?;
             }
             Ok(())
         })?;
-        let block_index = BlockIndex::new_for_testing(db.clone());
-        for (height, (hash, submit_total)) in [(genesis.block_hash, 0_u64), (block1_hash, 8)]
-            .into_iter()
-            .enumerate()
-        {
-            block_index.push_item(
-                &BlockIndexItem {
-                    block_hash: hash,
-                    num_ledgers: 2,
-                    ledgers: vec![
-                        irys_types::LedgerIndexItem {
-                            total_chunks: 0,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Publish,
-                        },
-                        irys_types::LedgerIndexItem {
-                            total_chunks: submit_total,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Submit,
-                        },
-                    ],
-                },
-                height as u64,
-            )?;
-        }
-
-        // Slot 0 stored by miner A, slot 1 by miner B; both expired this epoch.
-        let miner_a = IrysAddress::repeat_byte(0xAA);
-        let miner_b = IrysAddress::repeat_byte(0xBB);
-        let mut expired = BTreeMap::new();
-        expired.insert(SlotIndex::new(0), vec![miner_a]);
-        expired.insert(SlotIndex::new(1), vec![miner_b]);
-
-        let range = find_block_range(
-            expired,
-            PartitionGeometry::legacy(&config.consensus),
-            &block_index,
+        let idx2 = BlockIndex::new_for_testing(db2.clone());
+        push_submit_index(
+            &idx2,
+            &[(headers2[0].block_hash, 0), (headers2[1].block_hash, 8)],
+        )?;
+        let (ma, mb) = (
+            IrysAddress::repeat_byte(0xAA),
+            IrysAddress::repeat_byte(0xBB),
+        );
+        let range2 = find_block_range(
+            BTreeMap::from([(SlotIndex::new(0), vec![ma]), (SlotIndex::new(1), vec![mb])]),
+            geom2,
+            &idx2,
             DataLedger::Submit,
-            8, // parent_total
-            block1_hash,
-            &guard,
-            &db,
+            8,
+            headers2[1].block_hash,
+            &guard2,
+            &db2,
         )?
-        .expect("expired slots hold data");
-
+        .expect("straddle slots hold data");
         let (tx_to_miners, _) = collect_tx_to_miners_from_range(
-            range,
+            range2,
             DataLedger::Submit,
-            config.consensus.chunk_size,
-            PartitionGeometry::legacy(&config.consensus),
-            &guard,
+            config2.consensus.chunk_size,
+            geom2,
+            &guard2,
             &MempoolReadGuard::stub(),
-            &db,
+            &db2,
         )
         .await?;
-
-        // Each tx is attributed to ONLY the miners of its start-offset slot.
-        // Pre-fix every tx in the straddle block was attributed to [A, B].
-        let miners_of = |id: &H256| tx_to_miners.get(id).map(|m| m.to_vec());
-        assert_eq!(
-            miners_of(&tx_ids[0]),
-            Some(vec![miner_a]),
-            "tx0 (offset 0, slot 0) → miner A only"
-        );
-        assert_eq!(
-            miners_of(&tx_ids[1]),
-            Some(vec![miner_a]),
-            "tx1 (offset 2, slot 0) → miner A only"
-        );
-        assert_eq!(
-            miners_of(&tx_ids[2]),
-            Some(vec![miner_b]),
-            "tx2 (offset 4, slot 1) → miner B only"
-        );
-        assert_eq!(
-            miners_of(&tx_ids[3]),
-            Some(vec![miner_b]),
-            "tx3 (offset 6, slot 1) → miner B only"
-        );
-
+        assert_eq!(tx_to_miners[&tx_ids[0]].as_slice(), &[ma]);
+        assert_eq!(tx_to_miners[&tx_ids[1]].as_slice(), &[ma]);
+        assert_eq!(tx_to_miners[&tx_ids[2]].as_slice(), &[mb]);
+        assert_eq!(tx_to_miners[&tx_ids[3]].as_slice(), &[mb]);
         Ok(())
     }
 
-    /// NC-0042 F2 (ii) — real-fixture coverage of `resolve_submit_inclusion`'s
-    /// SLOW path against an actual `BlockTree`: a candidate whose Submit inclusion
-    /// is in the un-migrated tree (absent from the migrated index /
-    /// `MigratedBlockHashes`, so `canonical_submit_height` returns `None`) must
-    /// still be resolved — by the branch-correct by-hash parent walk — with the
-    /// correct `(base, total)` offsets. This is the path the chain-test
-    /// (`block_migration_depth = 1`) never reaches; fast-path resolution of a
-    /// migrated inclusion is covered end-to-end by
-    /// `chain-tests/.../promote_after_submit_expiry.rs`. (The below-tree-window
-    /// predecessor + C1 side-fork rejection are covered by the `walk_*` unit
-    /// tests, which need no heavy tree fixture.)
-    #[test]
-    fn resolve_submit_inclusion_slow_path_walks_untracked_tree() -> eyre::Result<()> {
-        use irys_domain::{
-            BlockTree, BlockTreeReadGuard, CommitmentSnapshot, EpochSnapshot, dummy_ema_snapshot,
-        };
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{BlockTransactions, SealedBlock};
-        use std::sync::RwLock;
+    #[tokio::test]
+    async fn unmigrated_submit_inclusion_slow_path_tree_reads_and_order_checks() -> eyre::Result<()>
+    {
+        use crate::mempool_service::{AtomicMempoolState, create_state};
+        use irys_types::MempoolConfig;
 
-        // A header with one Submit ledger entry: cumulative chunk total + tx_ids.
-        fn with_submit(height: u64, total_chunks: u64, tx_ids: Vec<H256>) -> IrysBlockHeader {
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers = vec![irys_types::DataTransactionLedger {
-                ledger_id: DataLedger::Submit as u32,
-                tx_root: H256::zero(),
-                tx_ids: irys_types::H256List(tx_ids),
-                total_chunks,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            }];
-            h
-        }
-
+        // 1. Slow path resolves unmigrated Submit inclusion from BlockTree with correct (base, total).
         let target = H256::random();
-        // Cumulative Submit totals h0=5, h1=12, h2=20. The target lands in h1, so
-        // its inclusion spans Submit chunks [5, 12): base 5, total 12.
         let mut headers = [
-            with_submit(0, 5, vec![]),
-            with_submit(1, 12, vec![target]),
-            with_submit(2, 20, vec![]),
+            mock_ledger_header(0, vec![], 5, vec![]),
+            mock_ledger_header(1, vec![], 12, vec![target]),
+            mock_ledger_header(2, vec![], 20, vec![]),
         ];
-
-        // Build a real BlockTree from the headers. The shared `genesis_tree`
-        // helper can't be used here: it seals every block with the *checked*
-        // `SealedBlock::new`, which rejects h1 (it declares `target` in its Submit
-        // ledger but has an empty body). `SealedBlock::new_unchecked` (test-only)
-        // skips that body check; genesis (empty ledgers) still seals via
-        // `BlockTree::new`.
-        let guard = {
-            let mut iter = headers.iter_mut();
-            let genesis = iter.next().unwrap();
-            genesis.cumulative_diff = 0.into();
-            genesis.test_sign();
-            let mut prev = genesis.block_hash;
-            let mut tree = BlockTree::new(genesis, irys_types::ConsensusConfig::testing());
-            tree.mark_tip(&prev).unwrap();
-            for h in iter {
-                h.previous_block_hash = prev;
-                h.cumulative_diff = h.height.into();
-                h.test_sign();
-                prev = h.block_hash;
-                let sealed = Arc::new(SealedBlock::new_unchecked(
-                    Arc::new(h.clone()),
-                    BlockTransactions::default(),
-                ));
-                tree.add_block(
-                    &sealed,
-                    Arc::new(CommitmentSnapshot::default()),
-                    Arc::new(EpochSnapshot::default()),
-                    dummy_ema_snapshot(),
-                )?;
-            }
-            BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
-        };
-        let inclusion_hash = headers[1].block_hash; // h1
-        let parent_hash = headers[2].block_hash; // h2 = tip = parent of block @ height 3
-
-        // Empty db ⇒ canonical_submit_height returns None ⇒ the SLOW path runs.
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
-        let block_index = BlockIndex::new_for_testing(db.clone());
-        let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
-
+        let guard = build_chain_tree(&mut headers, &[])?;
+        let (db, _dir) = test_db()?;
+        let idx = BlockIndex::new_for_testing(db.clone());
+        let default_cfg = Config::new_with_random_peer_id(NodeConfig::testing());
         let range = ExpiredSubmitRange {
             block_height: 3,
             range_end: 12,
-            parent_block_hash: parent_hash,
+            parent_block_hash: headers[2].block_hash,
         };
-
-        let inc = resolve_submit_inclusion(target, &range, &config, &block_index, &guard, &db)?
-            .expect("slow path must resolve the un-migrated Submit inclusion");
+        let inc = resolve_submit_inclusion(target, &range, &default_cfg, &idx, &guard, &db)?
+            .expect("slow path resolves unmigrated inclusion");
         assert_eq!(
-            inc.block_hash, inclusion_hash,
-            "resolved the wrong inclusion block"
+            (inc.block_hash, inc.base, inc.total),
+            (headers[1].block_hash, 5, 12)
         );
-        assert_eq!(
-            inc.base, 5,
-            "base = predecessor (h0) cumulative Submit total"
-        );
-        assert_eq!(
-            inc.total, 12,
-            "total = inclusion block (h1) cumulative Submit total"
-        );
-
-        // End-to-end verdict via the pure span decision (no body load needed):
-        // range_end 12 ⇒ block [5,12) wholly before ⇒ expired; range_end 5 ⇒ not.
         assert_eq!(submit_span_verdict(inc.base, inc.total, 12), Some(true));
         assert_eq!(submit_span_verdict(inc.base, inc.total, 5), Some(false));
 
-        Ok(())
-    }
-
-    /// Block tree for the Submit-expiry slow sub-path. h0 (Submit total 5) → h1
-    /// (Submit txs `[first, second]` of 3 and 4 chunks, total 12) → h2 (total 12,
-    /// the parent of the block under test at height 3). h1 is sealed with
-    /// `SealedBlock::new` from a body in reverse order, so its stored tx order
-    /// comes from the header. No block is migrated, and the DB is empty.
-    /// `chunk_size` is 1, so `data_size` is the chunk count.
-    struct UnmigratedInclusionFixture {
-        config: Config,
-        guard: BlockTreeReadGuard,
-        db: DatabaseProvider,
-        _db_dir: irys_testing_utils::utils::tempfile::TempDir,
-        sealed_inclusion_block: Arc<SealedBlock>,
-        parent_hash: H256,
-        first: DataTransactionHeader,
-        second: DataTransactionHeader,
-    }
-
-    fn unmigrated_inclusion_fixture() -> eyre::Result<UnmigratedInclusionFixture> {
-        use irys_domain::{BlockTree, CommitmentSnapshot, dummy_ema_snapshot};
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{BlockBody, IrysTransactionCommon as _, irys::IrysSigner};
-        use std::sync::RwLock;
-
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().chunk_size = 1;
-        let config = Config::new_with_random_peer_id(node_config);
-
-        let consensus = irys_types::ConsensusConfig::testing();
+        // 2. Sealed unmigrated inclusion block (body in reverse order -> stored in header order):
+        // - `submit_tx_expired` reads exact start offsets from tree when DB & mempool are empty.
+        // - Tree tx headers match mempool & DB copies on signed fields and header order.
+        // - Body-order mismatch in `SealedBlock::new_unchecked` returns Err.
+        let mut nc = NodeConfig::testing();
+        nc.consensus.get_mut().chunk_size = 1;
+        let config = Config::new_with_random_peer_id(nc);
+        let consensus = ConsensusConfig::testing();
         let signer = IrysSigner::random_signer(&consensus);
-        let signed_tx = |data_size: u64| -> eyre::Result<DataTransactionHeader> {
+        let signed = |data_size: u64| -> eyre::Result<DataTransactionHeader> {
             let mut tx = DataTransactionHeader::new(&consensus);
             tx.data_size = data_size;
             tx.sign(&signer)
         };
-        let first = signed_tx(3)?;
-        let second = signed_tx(4)?;
+        let first = signed(3)?;
+        let second = signed(4)?;
 
-        let with_submit = |height: u64, total_chunks: u64, tx_ids: Vec<H256>| {
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers = vec![irys_types::DataTransactionLedger {
-                ledger_id: DataLedger::Submit as u32,
-                tx_root: H256::zero(),
-                tx_ids: H256List(tx_ids),
-                total_chunks,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            }];
-            h
-        };
-
-        let mut genesis = with_submit(0, 5, vec![]);
+        let mut genesis = mock_ledger_header(0, vec![], 5, vec![]);
         genesis.cumulative_diff = 0.into();
         genesis.test_sign();
-        let mut inclusion = with_submit(1, 12, vec![first.id, second.id]);
+        let mut inclusion = mock_ledger_header(1, vec![], 12, vec![first.id, second.id]);
         inclusion.previous_block_hash = genesis.block_hash;
         inclusion.cumulative_diff = 1.into();
         inclusion.test_sign();
-        let mut parent = with_submit(2, 12, vec![]);
+        let mut parent = mock_ledger_header(2, vec![], 12, vec![]);
         parent.previous_block_hash = inclusion.block_hash;
         parent.cumulative_diff = 2.into();
         parent.test_sign();
 
-        let sealed_inclusion_block = Arc::new(SealedBlock::new(
+        let sealed_inc = Arc::new(SealedBlock::new(
             inclusion.clone(),
             BlockBody {
                 block_hash: inclusion.block_hash,
@@ -3687,152 +3041,84 @@ mod tests {
             },
             irys_types::ConsensusConfig::testing().chain_id,
         )?);
-        let mut tree = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
         tree.mark_tip(&genesis.block_hash)?;
-        for sealed in [&sealed_inclusion_block, &sealed_parent] {
+        for s in [&sealed_inc, &sealed_parent] {
             tree.add_block(
-                sealed,
+                s,
                 Arc::new(CommitmentSnapshot::default()),
                 Arc::new(EpochSnapshot::default()),
                 dummy_ema_snapshot(),
             )?;
         }
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let (db, _dir) = test_db()?;
+        let idx = BlockIndex::new_for_testing(db.clone());
+        let empty_mp = MempoolReadGuard::stub();
 
-        let db_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(db_dir.path(), &db_dir.path().join("cache"))?;
-
-        Ok(UnmigratedInclusionFixture {
-            config,
-            guard: BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))),
-            db,
-            _db_dir: db_dir,
-            sealed_inclusion_block,
-            parent_hash: parent.block_hash,
-            first,
-            second,
-        })
-    }
-
-    /// When `range_end` falls inside an un-migrated inclusion block, the
-    /// candidate's start offset comes from that block's Submit txs. Here the txs
-    /// are in neither the mempool nor the DB (as after a mempool eviction), and
-    /// the verdict must still come from the block tree, without an error.
-    #[tokio::test]
-    async fn submit_tx_expired_reads_unmigrated_inclusion_block_from_tree() -> eyre::Result<()> {
-        let fixture = unmigrated_inclusion_fixture()?;
-        let block_index = BlockIndex::new_for_testing(fixture.db.clone());
-        let empty_mempool = MempoolReadGuard::stub();
-
-        // h1 holds Submit chunks [5, 12): `first` starts at 5, `second` at 8.
-        // Each `range_end` is strictly inside h1, so each check reads h1's txs.
-        for (range_end, first_expired, second_expired) in
+        // h1 spans [5, 12): first @ 5, second @ 8.
+        for (range_end, exp_first, exp_second) in
             [(6, true, false), (8, true, false), (9, true, true)]
         {
-            let range = ExpiredSubmitRange {
+            let r = ExpiredSubmitRange {
                 block_height: 3,
                 range_end,
-                parent_block_hash: fixture.parent_hash,
+                parent_block_hash: parent.block_hash,
             };
-            for (tx, expected) in [
-                (&fixture.first, first_expired),
-                (&fixture.second, second_expired),
-            ] {
-                let expired = submit_tx_expired(
-                    tx.id,
-                    &range,
-                    &fixture.config,
-                    &block_index,
-                    &fixture.guard,
-                    &empty_mempool,
-                    &fixture.db,
-                )
-                .await?;
-                assert_eq!(expired, expected, "tx {} at range_end {range_end}", tx.id);
+            for (tx, expected) in [(&first, exp_first), (&second, exp_second)] {
+                assert_eq!(
+                    submit_tx_expired(tx.id, &r, &config, &idx, &guard, &empty_mp, &db).await?,
+                    expected
+                );
             }
         }
-        Ok(())
-    }
 
-    /// The block tree gives the same ordered `(id, data_size)` list, and the same
-    /// signed tx fields, as the mempool and DB lookup that it replaces for
-    /// un-migrated blocks. Only the node-local metadata can differ.
-    #[tokio::test]
-    async fn tree_tx_headers_equal_mempool_and_db_tx_headers() -> eyre::Result<()> {
-        use crate::mempool_service::{AtomicMempoolState, create_state};
-        use irys_database::insert_tx_header;
-        use irys_types::{DataTransactionMetadata, MempoolConfig};
-
-        let fixture = unmigrated_inclusion_fixture()?;
-        let ordered_ids = vec![fixture.first.id, fixture.second.id];
-
-        // DB copy, as migration writes it.
-        fixture.db.update_eyre(|wtx| {
-            insert_tx_header(wtx, &fixture.first)?;
-            insert_tx_header(wtx, &fixture.second)?;
+        // Parity with mempool & DB copies.
+        db.update_eyre(|wtx| {
+            insert_tx_header(wtx, &first)?;
+            insert_tx_header(wtx, &second)?;
             Ok(())
         })?;
-        // Mempool copy, with node-local metadata set.
-        let mut state = create_state(&MempoolConfig::testing(), &[]);
-        for tx in [&fixture.first, &fixture.second] {
+        let mut mp_state = create_state(&MempoolConfig::testing(), &[]);
+        for tx in [&first, &second] {
             let mut copy = tx.clone();
             copy.set_metadata(DataTransactionMetadata::with_included_height(1));
-            state
+            mp_state
                 .bounded_insert_data_tx(copy)
                 .map_err(|e| eyre!("mempool insert: {e:?}"))?;
         }
-        let mempool = MempoolReadGuard::new(AtomicMempoolState::new(state));
-
-        let from_sealed_block =
-            ledger_tx_headers_of_sealed_block(&fixture.sealed_inclusion_block, DataLedger::Submit)?;
+        let mp = MempoolReadGuard::new(AtomicMempoolState::new(mp_state));
+        let ordered_ids = vec![first.id, second.id];
+        let from_sealed = ledger_tx_headers_of_sealed_block(&sealed_inc, DataLedger::Submit)?;
         let from_tree = ledger_tx_headers_of_block(
-            fixture.sealed_inclusion_block.header().block_hash,
+            inclusion.block_hash,
             DataLedger::Submit,
-            &fixture.guard,
-            &MempoolReadGuard::stub(),
-            &fixture.db,
+            &guard,
+            &empty_mp,
+            &db,
         )
         .await?;
-        let from_mempool =
-            get_data_tx_in_parallel(ordered_ids.clone(), &mempool, &fixture.db).await?;
-        let from_db =
-            get_data_tx_in_parallel(ordered_ids, &MempoolReadGuard::stub(), &fixture.db).await?;
-
-        let id_and_size = |txs: &[DataTransactionHeader]| -> Vec<(H256, u64)> {
-            txs.iter().map(|tx| (tx.id, tx.data_size)).collect()
+        let from_mp = get_data_tx_in_parallel(ordered_ids.clone(), &mp, &db).await?;
+        let from_db = get_data_tx_in_parallel(ordered_ids, &empty_mp, &db).await?;
+        let id_sz = |txs: &[DataTransactionHeader]| -> Vec<_> {
+            txs.iter().map(|t| (t.id, t.data_size)).collect()
         };
-        assert_eq!(
-            id_and_size(&from_sealed_block),
-            vec![(fixture.first.id, 3), (fixture.second.id, 4)],
-            "header order, not body order"
-        );
-        for other in [&from_tree, &from_mempool, &from_db] {
-            assert_eq!(id_and_size(&from_sealed_block), id_and_size(other));
+        assert_eq!(id_sz(&from_sealed), vec![(first.id, 3), (second.id, 4)]);
+        for other in [&from_tree, &from_mp, &from_db] {
+            assert_eq!(id_sz(&from_sealed), id_sz(other));
             assert!(
-                from_sealed_block
+                from_sealed
                     .iter()
                     .zip(other.iter())
-                    .all(|(a, b)| a.eq_tx(b)),
-                "signed tx fields must be equal"
+                    .all(|(a, b)| a.eq_tx(b))
             );
         }
-        Ok(())
-    }
 
-    /// A sealed block whose body order differs from its header is an error, not
-    /// a silently different chunk offset.
-    #[test]
-    fn sealed_block_tx_headers_reject_body_not_in_header_order() -> eyre::Result<()> {
-        use irys_types::BlockTransactions;
-
-        let fixture = unmigrated_inclusion_fixture()?;
+        // Reordered body in unchecked sealed block is rejected.
         let reordered = SealedBlock::new_unchecked(
-            Arc::clone(fixture.sealed_inclusion_block.header()),
+            Arc::clone(sealed_inc.header()),
             BlockTransactions {
-                data_txs: [(
-                    DataLedger::Submit,
-                    vec![fixture.second.clone(), fixture.first.clone()],
-                )]
-                .into(),
+                data_txs: [(DataLedger::Submit, vec![second, first])].into(),
                 ..Default::default()
             },
         );
@@ -3840,941 +3126,452 @@ mod tests {
         Ok(())
     }
 
-    /// NC-0042 P0 (consensus-fork fix): the perm-fee refund suppression must read
-    /// promotion from the block's OWN branch, never node-local mempool/DB state.
-    /// This proves [`resolve_promoted_on_branch`] answers purely from
-    /// `parent_block_hash` ancestry — the SAME txid resolves as promoted when
-    /// walking the fork that promoted it and as un-promoted when walking the fork
-    /// that did not, so two honest producers on competing branches compute
-    /// matching (branch-determined) refund sets regardless of any local hint.
+    // === Branch-correct promotion resolution (NC-0042 P0) ===
+
     #[test]
-    fn resolve_promoted_on_branch_reads_only_the_blocks_own_branch() -> eyre::Result<()> {
-        use irys_domain::{
-            BlockTree, BlockTreeReadGuard, CommitmentSnapshot, EpochSnapshot, dummy_ema_snapshot,
-        };
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{BlockTransactions, SealedBlock};
-        use std::sync::RwLock;
-
-        // A header carrying `publish_tx_ids` in its Publish ledger (the promotion
-        // signal `block_includes_publish_tx` reads) plus an empty Submit ledger.
-        fn with_publish(height: u64, publish_tx_ids: Vec<H256>) -> IrysBlockHeader {
-            let ledger = |id: DataLedger, tx_ids: Vec<H256>| irys_types::DataTransactionLedger {
-                ledger_id: id as u32,
-                tx_root: H256::zero(),
-                tx_ids: irys_types::H256List(tx_ids),
-                total_chunks: 0,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            };
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers = vec![
-                ledger(DataLedger::Publish, publish_tx_ids),
-                ledger(DataLedger::Submit, vec![]),
-            ];
-            h
-        }
-
+    fn resolve_promoted_on_branch_fork_isolation_and_ignores_in_window_hint() -> eyre::Result<()> {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let target = H256::random();
 
-        // genesis h0 → h1, then a fork at h2: `promoted` includes `target` in its
-        // Publish ledger, `bare` does not. A settlement block at height 3 walks
-        // back from whichever h2 is its parent.
-        let mut genesis = with_publish(0, vec![]);
-        let mut h1 = with_publish(1, vec![]);
-        let mut h2_promoted = with_publish(2, vec![target]);
-        let mut h2_bare = with_publish(2, vec![]);
+        // 1. Competing forks at height 2: `h2_promoted` carries target in Publish, `h2_bare` does not.
+        let mut genesis = mock_ledger_header(0, vec![], 0, vec![]);
+        genesis.cumulative_diff = 0.into();
+        genesis.test_sign();
+        let mut h1 = mock_ledger_header(1, vec![], 0, vec![]);
+        h1.previous_block_hash = genesis.block_hash;
+        h1.cumulative_diff = 1.into();
+        h1.test_sign();
+        let mut h2_promoted = mock_ledger_header(2, vec![target], 0, vec![]);
+        h2_promoted.previous_block_hash = h1.block_hash;
+        h2_promoted.cumulative_diff = 2.into();
+        h2_promoted.test_sign();
+        let mut h2_bare = mock_ledger_header(2, vec![], 0, vec![]);
+        h2_bare.previous_block_hash = h1.block_hash;
+        h2_bare.cumulative_diff = 3.into();
+        h2_bare.test_sign();
 
-        let guard = {
-            genesis.cumulative_diff = 0.into();
-            genesis.test_sign();
-            let mut tree = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
-            tree.mark_tip(&genesis.block_hash).unwrap();
-
-            h1.previous_block_hash = genesis.block_hash;
-            h1.cumulative_diff = 1.into();
-            h1.test_sign();
-
-            h2_promoted.previous_block_hash = h1.block_hash;
-            h2_promoted.cumulative_diff = 2.into();
-            h2_promoted.test_sign();
-
-            // Distinct cumulative_diff so the sibling is a genuine second child of
-            // h1, not a duplicate. We never mark either h2 as tip — the walk is
-            // driven by the explicit `parent_block_hash`, not fork choice.
-            h2_bare.previous_block_hash = h1.block_hash;
-            h2_bare.cumulative_diff = 3.into();
-            h2_bare.test_sign();
-
-            for h in [&h1, &h2_promoted, &h2_bare] {
-                let sealed = Arc::new(SealedBlock::new_unchecked(
-                    Arc::new(h.clone()),
-                    BlockTransactions::default(),
-                ));
-                tree.add_block(
-                    &sealed,
-                    Arc::new(CommitmentSnapshot::default()),
-                    Arc::new(EpochSnapshot::default()),
-                    dummy_ema_snapshot(),
-                )?;
-            }
-            BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
-        };
-
-        // Empty db ⇒ the finalized `canonical_promoted_height` fallback finds
-        // nothing; the by-hash branch walk is the sole decider.
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
-        let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
-
-        // Walking the promoting fork → `target` IS promoted (refund suppressed).
-        let on_promoted =
-            resolve_promoted_on_branch(&[target], h2_promoted.block_hash, 3, &config, &guard, &db)?;
-        assert!(
-            on_promoted.contains(&target),
-            "target IS promoted on the fork whose ancestry includes the Publish inclusion"
-        );
-
-        // Walking the bare fork → `target` is NOT promoted (refund emitted), even
-        // though a sibling branch (and any node-local hint) promoted it.
-        let on_bare =
-            resolve_promoted_on_branch(&[target], h2_bare.block_hash, 3, &config, &guard, &db)?;
-        assert!(
-            on_bare.is_empty(),
-            "target is NOT promoted on the fork whose ancestry never included it"
-        );
-
-        Ok(())
-    }
-
-    /// NC-0042 P0 — the exact trap, as a reintroduction guard. The original bug
-    /// gated the refund on a **node-local** promotion signal. The most tempting
-    /// wrong "fix" is to keep using the node-local `IrysDataTxMetadata`
-    /// `promoted_height` hint via a by-height lookup — which is branch-invariant
-    /// only BELOW the reorg floor. This pins that: with a stale `promoted_height`
-    /// hint planted in the DB **inside the reorg window** (and `MigratedBlockHashes`
-    /// agreeing, so a naive `canonical_promoted_height(parent_height)` WOULD report
-    /// it promoted), `resolve_promoted_on_branch` must STILL report the tx as
-    /// un-promoted because the block's own branch never carried it in a Publish
-    /// ledger. Any regression to a fast-path-first by-height lookup, or a finalized
-    /// fallback whose cap reaches into the reorg window, fails this test.
-    #[test]
-    fn resolve_promoted_on_branch_ignores_in_window_node_local_hint() -> eyre::Result<()> {
-        use irys_database::{
-            canonical_promoted_height, insert_block_header, insert_tx_header,
-            set_data_tx_included_height, set_data_tx_promoted_height, tables::MigratedBlockHashes,
-        };
-        use irys_domain::{BlockTree, BlockTreeReadGuard};
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{
-            BlockTransactions, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
-            DataTransactionLedger, DataTransactionMetadata, H256List, SealedBlock,
-        };
-        use reth_db::transaction::DbTxMut as _;
-        use std::sync::RwLock;
-
-        // Submit-only headers ⇒ `target` is NEVER in a Publish ledger on this
-        // branch, so the branch walk must conclude "not promoted".
-        fn submit_only(height: u64) -> IrysBlockHeader {
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers = vec![irys_types::DataTransactionLedger {
-                ledger_id: DataLedger::Submit as u32,
-                tx_root: H256::zero(),
-                tx_ids: irys_types::H256List(vec![]),
-                total_chunks: 0,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            }];
-            h
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
+        tree.mark_tip(&genesis.block_hash)?;
+        for h in [&h1, &h2_promoted, &h2_bare] {
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(h.clone()),
+                BlockTransactions::default(),
+            ));
+            tree.add_block(
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                dummy_ema_snapshot(),
+            )?;
         }
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let (db, _dir) = test_db()?;
 
-        let target = H256::random();
+        assert!(
+            resolve_promoted_on_branch(&[target], h2_promoted.block_hash, 3, &config, &guard, &db)?
+                .contains(&target)
+        );
+        assert!(
+            resolve_promoted_on_branch(&[target], h2_bare.block_hash, 3, &config, &guard, &db)?
+                .is_empty()
+        );
 
-        // Linear chain genesis h0 → h1 → h2. A settlement block at height 3 walks
-        // back from h2.
-        let mut headers = [submit_only(0), submit_only(1), submit_only(2)];
-        let guard = {
-            let mut iter = headers.iter_mut();
-            let genesis = iter.next().unwrap();
-            genesis.cumulative_diff = 0.into();
-            genesis.test_sign();
-            let mut prev = genesis.block_hash;
-            let mut tree = BlockTree::new(genesis, irys_types::ConsensusConfig::testing());
-            tree.mark_tip(&prev).unwrap();
-            for h in iter {
-                h.previous_block_hash = prev;
-                h.cumulative_diff = h.height.into();
-                h.test_sign();
-                prev = h.block_hash;
-                let sealed = Arc::new(SealedBlock::new_unchecked(
-                    Arc::new(h.clone()),
-                    BlockTransactions::default(),
-                ));
-                tree.add_block(
-                    &sealed,
-                    Arc::new(irys_domain::CommitmentSnapshot::default()),
-                    Arc::new(EpochSnapshot::default()),
-                    irys_domain::dummy_ema_snapshot(),
-                )?;
-            }
-            BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
-        };
-
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
-
-        // Divergent sibling at height 1: `h1_alt` is a *second* child of h0 that
-        // DOES carry `target` in its Publish ledger, and is the node-local
-        // canonical block at height 1 (`MBH[1] = h1_alt`). h2's own branch goes
-        // through the `submit_only` `headers[1]`, which never carried `target`.
-        // This is the reorg-window divergence the resolver must survive: the
-        // node-canonical view (MBH + content) says "promoted", but the block's
-        // own by-hash ancestry says "not promoted". `h1_alt` is reachable only
-        // via MBH (in the DB header table), never by the parent-pointer walk.
-        let mut h1_alt = IrysBlockHeader::new_mock_header();
-        h1_alt.height = 1;
-        h1_alt.previous_block_hash = headers[0].block_hash;
+        // 2. Plant an in-window node-local MBH + promoted_height hint on a divergent sibling `h1_alt`:
+        // naive `canonical_promoted_height(2)` is fooled, but `resolve_promoted_on_branch` on `h2_bare` ignores it.
+        let mut h1_alt = mock_ledger_header(1, vec![target], 0, vec![]);
+        h1_alt.previous_block_hash = genesis.block_hash;
         h1_alt.cumulative_diff = 100.into();
-        h1_alt.data_ledgers = vec![
-            DataTransactionLedger {
-                ledger_id: DataLedger::Publish as u32,
-                tx_root: H256::zero(),
-                tx_ids: H256List(vec![target]),
-                total_chunks: 0,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            },
-            DataTransactionLedger {
-                ledger_id: DataLedger::Submit as u32,
-                tx_root: H256::zero(),
-                tx_ids: H256List(vec![]),
-                total_chunks: 0,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            },
-        ];
         h1_alt.test_sign();
-
-        let target_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: target,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
+        let tx_hdr = mk_tx(target, 0, U256::zero(), None, IrysAddress::ZERO);
         db.update_eyre(|wtx| {
-            insert_tx_header(wtx, &target_header)?;
-            // included_height is a precondition for promoted_height; the inclusion
-            // sits below the reorg floor (slot-lifetime invariant) so its exact
-            // value is immaterial here.
+            insert_tx_header(wtx, &tx_hdr)?;
             set_data_tx_included_height(wtx, &target, 1)?;
             set_data_tx_promoted_height(wtx, &target, 1)?;
-            // The node-local canonical block at height 1 is the divergent sibling,
-            // which carries `target` in Publish — so the by-height content check
-            // is satisfied and a naive lookup is fooled.
             insert_block_header(wtx, &h1_alt)?;
             wtx.put::<MigratedBlockHashes>(1, h1_alt.block_hash)?;
             Ok(())
         })?;
-
-        let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
-
-        // The trap is live: a naive by-height lookup at the parent height WOULD
-        // report `target` promoted — MBH[1] = h1_alt, which genuinely carries
-        // `target` in its Publish ledger, so even the content check passes for
-        // the node-canonical (but off-branch) block.
-        let naive = db.view_eyre(|tx| canonical_promoted_height(tx, &target, 2))?;
         assert_eq!(
-            naive,
+            db.view_eyre(|tx| canonical_promoted_height(tx, &target, 2))?,
             Some(1),
-            "precondition: the in-window node-canonical block fools a parent-height lookup"
+            "precondition: in-window node-canonical block fools a parent-height lookup"
         );
-
-        // The branch-correct resolver ignores it: `target` is not in any Publish
-        // ledger on h2's ancestry, and the finalized fallback is capped below the
-        // walked reorg window.
-        let promoted =
-            resolve_promoted_on_branch(&[target], headers[2].block_hash, 3, &config, &guard, &db)?;
         assert!(
-            promoted.is_empty(),
-            "resolver must ignore the node-local in-window promoted_height hint"
+            resolve_promoted_on_branch(&[target], h2_bare.block_hash, 3, &config, &guard, &db)?
+                .is_empty(),
+            "resolver must ignore node-local in-window promoted_height hint"
         );
-
         Ok(())
     }
 
-    /// NC-0042 P0 regression guard at the settlement layer: `aggregate_balance_deltas`
-    /// bases refund suppression on the branch-resolved `promoted_on_branch` set,
-    /// NOT on the fetched header's node-local `promoted_height`. A tx whose header
-    /// still carries a (branch-variant) `promoted_height = Some` from local mempool
-    /// state must STILL be refunded when it is absent from the branch set. Gating
-    /// the refund on the header's node-local `promoted_height` instead of the
-    /// branch-resolved set would wrongly suppress it — exactly what this guards.
     #[test]
-    fn aggregate_refunds_use_branch_set_not_node_local_promoted_height() {
-        let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
+    fn resolve_promoted_below_walk_window_uses_finalized_fallback() -> eyre::Result<()> {
+        let mut nc = NodeConfig::testing();
+        nc.consensus.get_mut().block_tree_depth = 5;
+        nc.consensus.get_mut().mempool.tx_anchor_expiry_depth = 5;
+        let config = Config::new_with_random_peer_id(nc);
+        let (block_height, promote_height) = (20_u64, 2_u64);
+        let target = H256::random();
 
-        let signer = IrysAddress::random();
-        let mut tx = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: H256::random(),
-                term_fee: U256::from(1000).into(),
-                perm_fee: Some(irys_types::BoundedFee::from(777_u64)),
-                signer,
-                data_size: 100,
-                ..Default::default()
-            },
-            metadata: irys_types::DataTransactionMetadata::new(),
-        });
-        // Stale, branch-variant node-local promotion state on the fetched header.
-        tx.set_promoted_height(Some(5));
-
-        let miner = IrysAddress::random();
-        let mut tx_to_miners = BTreeMap::new();
-        tx_to_miners.insert(tx.id, Arc::new(vec![miner]));
-
-        let epoch_snapshot = EpochSnapshot::default();
-
-        // Branch-resolved set is EMPTY ⇒ tx was NOT promoted on this branch ⇒ refund,
-        // regardless of the header's `promoted_height = Some(5)`.
-        let result = aggregate_balance_deltas(
-            vec![tx.clone()],
-            &tx_to_miners,
-            &epoch_snapshot,
-            &config,
-            true, // expect_txs_to_be_promoted (Submit ledger)
-            &BTreeSet::new(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            result.user_perm_fee_refunds,
-            vec![(tx.id, irys_types::BoundedFee::from(777_u64).get(), signer)],
-            "refund must follow the branch set despite header promoted_height = Some"
-        );
-    }
-
-    /// Canonical P0 repro turned regression: normal epoch-slot allocation
-    /// preallocates future Submit slots, but those unwritten slots must never
-    /// expire. Only slot 0 should expire here; slot 1 remains live because it
-    /// was refreshed by a later write, and slots 2/3 remain live because they
-    /// never held canonical data at all.
-    #[tokio::test]
-    async fn submit_expiry_skips_canonical_unwritten_slots() -> eyre::Result<()> {
-        use irys_database::DatabaseProvider;
-        use irys_database::{insert_block_header, insert_tx_header, set_data_tx_included_height};
-        use irys_domain::{BlockIndex, BlockTree, BlockTreeReadGuard};
-        use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
-        use irys_types::{
-            ConsensusConfig, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
-            DataTransactionMetadata, H256List, LedgerIndexItem,
-        };
-        use reth_db::transaction::DbTxMut as _;
-        use std::sync::{Arc, RwLock};
-
-        fn submit_chain_header(
-            height: u64,
-            total_chunks: u64,
-            tx_ids: Vec<H256>,
-        ) -> IrysBlockHeader {
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers[DataLedger::Submit].total_chunks = total_chunks;
-            h.data_ledgers[DataLedger::Submit].tx_ids = H256List(tx_ids);
-            h
-        }
-
-        let config = config_with_cascade();
-
-        let num_blocks_in_epoch = config.consensus.epoch.num_blocks_in_epoch;
-        let blocks_per_cycle =
-            config.consensus.epoch.submit_ledger_epoch_length * num_blocks_in_epoch;
-        let epoch1_height = num_blocks_in_epoch;
-        let epoch2_height = 2 * num_blocks_in_epoch;
-        let expiry_epoch_height = blocks_per_cycle + num_blocks_in_epoch;
-        let probe_height = expiry_epoch_height + 1;
-
-        // Canonical epoch evolution:
-        //   h=0      : genesis allocates slot 0
-        //   h=N      : total_chunks jumps to 18, so slots 0/1 receive data and
-        //              several future slots are preallocated but untouched
-        //   h=2N     : total_chunks advances only to 19, refreshing slot 1 alone
-        //   h=3N..6N : no new data, so the touched/stale heights persist
-        // At h=6N+1, slot 0 has expired, slot 1 is still live, and untouched
-        // preallocated slots 2/3 must remain unexpired.
-        let mut epoch = empty_epoch_snapshot(&config);
-        let mut epoch0 = submit_epoch_header(0, 0);
-        epoch0.test_sign();
-        epoch.perform_epoch_tasks(&None, &epoch0, vec![])?;
-        let mut epoch1 = submit_epoch_header(epoch1_height, 18);
-        epoch1.test_sign();
-        epoch.perform_epoch_tasks(&Some(epoch0.clone()), &epoch1, vec![])?;
-        let mut epoch2 = submit_epoch_header(epoch2_height, 19);
-        epoch2.test_sign();
-        epoch.perform_epoch_tasks(&Some(epoch1.clone()), &epoch2, vec![])?;
-        let mut prev_epoch = epoch2.clone();
-        for height in
-            (3 * num_blocks_in_epoch..=expiry_epoch_height).step_by(num_blocks_in_epoch as usize)
-        {
-            let mut next_epoch = submit_epoch_header(height, 19);
-            next_epoch.test_sign();
-            epoch.perform_epoch_tasks(&Some(prev_epoch.clone()), &next_epoch, vec![])?;
-            prev_epoch = next_epoch;
-        }
-
-        assert_eq!(
-            epoch.get_all_expired_term_slot_indexes(
-                DataLedger::Submit,
-                probe_height,
-                ForBlock::active(),
-                19
-            ),
-            vec![0],
-            "canonical epoch processing must skip unwritten preallocated Submit slots"
-        );
-
-        let tx_slot_0 = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: H256::random(),
-                data_size: 10, // chunks [0,10) -> slot 0
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        let tx_slot_1 = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: H256::random(),
-                data_size: 9, // chunks [10,19) -> slot 1
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-
-        let mut inclusion_genesis = submit_chain_header(0, 0, vec![]);
-        inclusion_genesis.cumulative_diff = 0.into();
-        inclusion_genesis.test_sign();
-        let mut inclusion_block = submit_chain_header(1, 19, vec![tx_slot_0.id, tx_slot_1.id]);
-        inclusion_block.previous_block_hash = inclusion_genesis.block_hash;
-        inclusion_block.cumulative_diff = 1.into();
-        inclusion_block.test_sign();
-
-        let temp_dir = TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
+        let mut headers: Vec<_> = (0..block_height)
+            .map(|h| {
+                mock_ledger_header(
+                    h,
+                    if h == promote_height {
+                        vec![target]
+                    } else {
+                        vec![]
+                    },
+                    0,
+                    vec![],
+                )
+            })
+            .collect();
+        let guard = build_chain_tree(&mut headers, &[])?;
+        let (db, _dir) = test_db()?;
+        let tx_hdr = mk_tx(target, 0, U256::zero(), None, IrysAddress::ZERO);
         db.update_eyre(|wtx| {
-            insert_tx_header(wtx, &tx_slot_0)?;
-            insert_tx_header(wtx, &tx_slot_1)?;
-            set_data_tx_included_height(wtx, &tx_slot_0.id, 1)?;
-            set_data_tx_included_height(wtx, &tx_slot_1.id, 1)?;
-            insert_block_header(wtx, &inclusion_genesis)?;
-            insert_block_header(wtx, &inclusion_block)?;
-            wtx.put::<irys_database::tables::MigratedBlockHashes>(0, inclusion_genesis.block_hash)?;
-            wtx.put::<irys_database::tables::MigratedBlockHashes>(1, inclusion_block.block_hash)?;
+            insert_tx_header(wtx, &tx_hdr)?;
+            set_data_tx_included_height(wtx, &target, 1)?;
+            set_data_tx_promoted_height(wtx, &target, promote_height)?;
+            insert_block_header(wtx, &headers[promote_height as usize])?;
+            wtx.put::<MigratedBlockHashes>(
+                promote_height,
+                headers[promote_height as usize].block_hash,
+            )?;
             Ok(())
         })?;
 
-        let block_index = BlockIndex::new_for_testing(db.clone());
-        for (height, (hash, submit_total)) in [
-            (inclusion_genesis.block_hash, 0_u64),
-            (inclusion_block.block_hash, 19_u64),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            block_index.push_item(
-                &BlockIndexItem {
-                    block_hash: hash,
-                    num_ledgers: 2,
-                    ledgers: vec![
-                        LedgerIndexItem {
-                            total_chunks: 0,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Publish,
-                        },
-                        LedgerIndexItem {
-                            total_chunks: submit_total,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Submit,
-                        },
-                    ],
-                },
-                height as u64,
-            )?;
+        let parent_hash = headers[(block_height - 1) as usize].block_hash;
+        assert!(
+            resolve_promoted_on_branch(&[target], parent_hash, block_height, &config, &guard, &db)?
+                .contains(&target)
+        );
+        assert!(
+            resolve_promoted_on_branch(
+                &[H256::random()],
+                parent_hash,
+                block_height,
+                &config,
+                &guard,
+                &db
+            )?
+            .is_empty()
+        );
+        Ok(())
+    }
+
+    // === Cascade / Delta epoch & slot expiry transitions and minerless settlement ===
+
+    #[tokio::test]
+    async fn submit_expiry_epoch_transitions_unwritten_and_frontier_slots() -> eyre::Result<()> {
+        let config = config_with_cascade();
+        let n = config.consensus.epoch.num_blocks_in_epoch;
+        let cycle = config.consensus.epoch.submit_ledger_epoch_length * n;
+        let expiry_h = cycle + n;
+        let probe_h = expiry_h + 1;
+
+        // 1. Canonical epoch evolution: h=N writes [0,18), h=2N refreshes slot 1 to 19, h=3N..6N idle.
+        // Only slot 0 expires; slot 1 (refreshed) and preallocated unwritten slots 2/3 stay live.
+        let mut epoch = empty_epoch_snapshot(&config);
+        let mut steps = vec![(0, 0), (n, 18), (2 * n, 19)];
+        for h in (3 * n..=expiry_h).step_by(n as usize) {
+            steps.push((h, 19));
         }
+        let prev_epoch = run_epochs(&mut epoch, &steps)?;
+        assert_eq!(
+            epoch.get_all_expired_term_slot_indexes(
+                DataLedger::Submit,
+                probe_h,
+                ForBlock::active(),
+                19
+            ),
+            vec![0]
+        );
 
-        let tree = BlockTree::new(&inclusion_genesis, ConsensusConfig::testing());
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let tx0 = mk_tx(H256::random(), 10, U256::zero(), None, IrysAddress::ZERO);
+        let tx1 = mk_tx(H256::random(), 9, U256::zero(), None, IrysAddress::ZERO);
+        let mut inc_genesis = mock_ledger_header(0, vec![], 0, vec![]);
+        inc_genesis.cumulative_diff = 0.into();
+        inc_genesis.test_sign();
+        let mut inc_block = mock_ledger_header(1, vec![], 19, vec![tx0.id, tx1.id]);
+        inc_block.previous_block_hash = inc_genesis.block_hash;
+        inc_block.cumulative_diff = 1.into();
+        inc_block.test_sign();
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &inc_genesis,
+            ConsensusConfig::testing(),
+        ))));
+        let (db, _dir) = test_db()?;
+        db.update_eyre(|wtx| {
+            for tx in [&tx0, &tx1] {
+                insert_tx_header(wtx, tx)?;
+                set_data_tx_included_height(wtx, &tx.id, 1)?;
+            }
+            for (h, hdr) in [&inc_genesis, &inc_block].into_iter().enumerate() {
+                insert_block_header(wtx, hdr)?;
+                wtx.put::<MigratedBlockHashes>(h as u64, hdr.block_hash)?;
+            }
+            Ok(())
+        })?;
+        let idx = BlockIndex::new_for_testing(db.clone());
+        push_submit_index(
+            &idx,
+            &[(inc_genesis.block_hash, 0), (inc_block.block_hash, 19)],
+        )?;
 
-        let range = expired_submit_range(probe_height, &epoch, &prev_epoch, ForBlock::active())?
-            .expect("expired Submit slots must produce a range");
+        let range = expired_submit_range(probe_h, &epoch, &prev_epoch, ForBlock::active())?
+            .expect("expired Submit range");
         assert!(
             submit_tx_expired(
-                tx_slot_0.id,
+                tx0.id,
                 &range,
                 &config,
-                &block_index,
+                &idx,
                 &guard,
                 &MempoolReadGuard::stub(),
-                &db,
+                &db
             )
-            .await?,
-            "slot-0 tx must be expired"
+            .await?
         );
         assert!(
             !submit_tx_expired(
-                tx_slot_1.id,
+                tx1.id,
                 &range,
                 &config,
-                &block_index,
+                &idx,
                 &guard,
                 &MempoolReadGuard::stub(),
-                &db,
+                &db
             )
-            .await?,
-            "slot-1 tx must stay live even though later empty slots also expired"
+            .await?
         );
-
-        // Walk-oracle parity + the block-scoped Cascade state: the (now
-        // parameterized) `expired_submit_tx_ids` walk must return EXACTLY the
-        // per-candidate–expired set — only the slot-0 tx — when passed the block's
-        // own Cascade status. Previously the oracle derived Cascade from the parent
-        // epoch snapshot's timestamp, which lags the block and was wrong at the
-        // activation boundary; full mid-chain activation is covered end-to-end by
-        // the `cascade_term_expiry` chain-tests.
+        // Walk-oracle parity with block-scoped Cascade state.
         let oracle = expired_submit_tx_ids(
             &epoch,
             &prev_epoch,
-            probe_height,
+            probe_h,
             &config,
-            ForBlock::active(), // the block-under-test's own Cascade status (activation at genesis here)
-            block_index.clone(),
+            ForBlock::active(),
+            idx,
             &guard,
             &MempoolReadGuard::stub(),
             &db,
         )
         .await?;
-        assert_eq!(
-            oracle,
-            std::collections::BTreeSet::from([tx_slot_0.id]),
-            "walk oracle must equal the per-candidate verdicts (slot-0 expired, slot-1 live)"
-        );
+        assert_eq!(oracle, BTreeSet::from([tx0.id]));
 
-        Ok(())
-    }
-
-    /// NC-0042 fail-loud (commit c300d7ec2): a tx whose start offset maps to a
-    /// slot absent from `slot_miners` (a non-expired slot) must `Err`, not be
-    /// silently dropped — a silent under-refund would strand a refund and break
-    /// Pipeline A ≡ B if the contiguity invariant ever broke.
-    #[test]
-    fn filter_transactions_by_chunk_range_bails_on_non_expired_slot() {
-        let tx = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: H256::random(),
-                data_size: 5,
-                ..Default::default()
-            },
-            metadata: irys_types::DataTransactionMetadata::new(),
-        });
-        // tx starts at offset 0 → slot 0, but `slot_miners` is empty: no expired
-        // slot covers it. Middle-block flags (no trim) so it is not skipped first.
-        let slot_miners: BTreeMap<SlotIndex, Arc<Vec<IrysAddress>>> = BTreeMap::new();
-        let err = filter_transactions_by_chunk_range(
-            &[tx],
-            LedgerChunkOffset::from(0_u64),
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 100)),
-            false, // is_earliest — no start trim
-            false, // is_latest — no end trim
-            1,     // chunk_size
-            10,    // num_chunks_in_partition
-            &slot_miners,
-        )
-        .expect_err("a tx mapping to a non-expired slot must fail loud");
-        assert!(
-            err.to_string().contains("non-expired slot"),
-            "expected the NC-0042 fail-loud message, got: {err}"
-        );
-    }
-
-    /// P2-5: `filter_transactions_by_chunk_range` must bail when `chunk_size == 0`
-    /// rather than panicking. Mirrors the existing `chunk_size == 0` guard in
-    /// `submit_tx_start_offset` and the `num_chunks_in_partition == 0` guard added
-    /// alongside it.
-    #[test]
-    fn filter_transactions_by_chunk_range_bails_on_zero_chunk_size() {
-        let tx = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: H256::random(),
-                data_size: 100,
-                ..Default::default()
-            },
-            metadata: irys_types::DataTransactionMetadata::new(),
-        });
-        let mut slot_miners: BTreeMap<SlotIndex, Arc<Vec<IrysAddress>>> = BTreeMap::new();
-        slot_miners.insert(SlotIndex::new(0), Arc::new(vec![IrysAddress::ZERO]));
-        let err = filter_transactions_by_chunk_range(
-            &[tx],
-            LedgerChunkOffset::from(0_u64),
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 100)),
-            false, // is_earliest
-            false, // is_latest
-            0,     // chunk_size = 0 → must bail
-            10,    // num_chunks_in_partition
-            &slot_miners,
-        )
-        .expect_err("chunk_size == 0 must fail loud");
-        assert!(
-            err.to_string().contains("chunk_size"),
-            "expected the chunk_size guard message, got: {err}"
-        );
-    }
-
-    /// P1-3: `expired_submit_range` must bail when the expired Submit slot set is a
-    /// non-contiguous prefix (e.g. `{0, 2}` with slot 1 unwritten/excluded). The
-    /// contiguity invariant underpins the `[0, range_end)` promotion filter; a hole
-    /// would cause the filter to over-approximate real expired txs (NC-0042).
-    #[test]
-    fn expired_submit_range_bails_on_non_prefix_expired_set() {
-        // Default config: num_blocks_in_epoch=100, submit_ledger_epoch_length=5,
-        // num_chunks_in_partition=10. min_blocks = 5 * 100 = 500.
-        let node_config = NodeConfig::testing();
-        let config = Config::new_with_random_peer_id(node_config);
-
-        let mut epoch = empty_epoch_snapshot(&config);
-
-        // Allocate 4 Submit slots at height 1 (last_height=1 for all).
-        // Slot 3 is the never-expiring last slot.
-        epoch.ledgers[DataLedger::Submit].allocate_slots(4, 1);
-
-        // Touch slots 0 and 2 only (chunks [0,10) and [20,30)); slot 1 stays
-        // unwritten. With Cascade active for the block, unwritten slots are excluded from
-        // expiry, so slot 1 is never returned as expired.
-        let chunks_per_slot = config.consensus.num_chunks_in_partition;
-        epoch.ledgers.touch_filled_slots(
-            DataLedger::Submit,
-            0,
-            chunks_per_slot,
-            chunks_per_slot,
-            1,
-            ForBlock::active(),
-        );
-        epoch.ledgers.touch_filled_slots(
-            DataLedger::Submit,
-            2 * chunks_per_slot,
-            3 * chunks_per_slot,
-            chunks_per_slot,
-            1,
-            ForBlock::active(),
-        );
-
-        // block_height = min_blocks + 50 → expiry_height = 50. Slots 0 and 2 have
-        // last_height=1 ≤ 50, so they expire. Slot 1 is unwritten (excluded by
-        // cascade). Slot 3 is the last slot (never expires). Result: {0, 2} — a hole.
-        let ep = &config.consensus.epoch;
-        let min_blocks = ep.submit_ledger_epoch_length * ep.num_blocks_in_epoch;
-        let block_height = min_blocks + 50;
-
-        // Sanity: fixture produces the non-prefix set before asserting the guard.
-        assert_eq!(
-            epoch.get_all_expired_term_slot_indexes(
-                DataLedger::Submit,
-                block_height,
-                ForBlock::active(),
-                3 * chunks_per_slot
-            ),
-            vec![0, 2],
-            "fixture must produce the non-prefix expired set {{0, 2}}"
-        );
-
-        // Parent header just needs a Submit total that covers at least slot 2's data.
-        let mut parent = IrysBlockHeader::new_mock_header();
-        parent.data_ledgers[DataLedger::Submit].total_chunks = 3 * chunks_per_slot;
-
-        let err = expired_submit_range(block_height, &epoch, &parent, ForBlock::active())
-            .expect_err("a non-prefix expired set must fail loud, not over-approximate");
-        assert!(
-            err.to_string().contains("not a contiguous prefix"),
-            "expected the NC-0042 contiguity guard message, got: {err}"
-        );
-    }
-
-    /// The slot holding the write frontier must survive an idle Submit term.
-    /// Chunk offsets are strictly cumulative, so if the partially-written
-    /// frontier slot expired, every tx appended into its unwritten remainder
-    /// afterwards would be charged yet permanently non-promotable (its start
-    /// offset sits inside `[0, range_end)` forever) and never refunded (the
-    /// refund pipeline settles each slot exactly once, at expiry). Post-Cascade
-    /// only fully-written slots may expire, so the expired range can never
-    /// reach the frontier. Unlike `submit_expiry_skips_canonical_unwritten_slots`
-    /// (where the frontier slot is rescued by a later write refreshing its
-    /// clock), here ingress stalls for a full term and the fully-written rule is
-    /// the only thing keeping the frontier slot alive.
-    #[test]
-    fn submit_expiry_never_covers_the_partially_written_frontier_slot() -> eyre::Result<()> {
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-
-        let config = config_with_cascade();
-
-        let num_blocks_in_epoch = config.consensus.epoch.num_blocks_in_epoch;
-        let blocks_per_cycle =
-            config.consensus.epoch.submit_ledger_epoch_length * num_blocks_in_epoch;
-
-        let mut epoch = empty_epoch_snapshot(&config);
-
-        // h=0: genesis. h=N: data [0, 18) lands — slot 0 full, slot 1 holds the
-        // write frontier (8/10), headroom slots preallocated above. Then ingress
-        // stalls: idle epochs at total 18 until a full term has passed since the
-        // last write.
-        let mut epoch0 = submit_epoch_header(0, 0);
-        epoch0.test_sign();
-        epoch.perform_epoch_tasks(&None, &epoch0, vec![])?;
-        let mut prev_epoch = epoch0;
-        for height in (num_blocks_in_epoch..=blocks_per_cycle + num_blocks_in_epoch)
-            .step_by(num_blocks_in_epoch as usize)
-        {
-            let mut next_epoch = submit_epoch_header(height, 18);
-            next_epoch.test_sign();
-            epoch.perform_epoch_tasks(&Some(prev_epoch.clone()), &next_epoch, vec![])?;
-            prev_epoch = next_epoch;
+        // 2. Partially-written frontier slot survives a full idle term; refill refreshes its clock.
+        let mut stall = empty_epoch_snapshot(&config);
+        let mut stall_steps = vec![(0, 0)];
+        for h in (n..=expiry_h).step_by(n as usize) {
+            stall_steps.push((h, 18));
         }
-
-        // Both written slots are a full term stale, but only the FULL slot 0 may
-        // expire; the frontier slot 1 must stay live.
-        let probe_height = blocks_per_cycle + num_blocks_in_epoch + 1;
+        let prev_stall = run_epochs(&mut stall, &stall_steps)?;
         assert_eq!(
-            epoch.get_all_expired_term_slot_indexes(
+            stall.get_all_expired_term_slot_indexes(
                 DataLedger::Submit,
-                probe_height,
+                probe_h,
                 ForBlock::active(),
                 18
             ),
-            vec![0],
-            "the write frontier's slot must not expire during an ingress stall"
+            vec![0]
         );
-        let slots = epoch.ledgers.get_slots(DataLedger::Submit);
-        assert!(slots[0].is_expired, "the fully-written slot 0 recycles");
-        assert!(!slots[1].is_expired, "the frontier slot 1 must survive");
+        let slots = stall.ledgers.get_slots(DataLedger::Submit);
+        assert!(slots[0].is_expired && !slots[1].is_expired);
 
-        // The non-promotability range must stop at slot 0's boundary: the next
-        // append (offset 18) lies outside it and stays promotable/settleable.
         let mut parent = IrysBlockHeader::new_mock_header();
         parent.data_ledgers[DataLedger::Submit].total_chunks = 18;
-        let range = expired_submit_range(probe_height, &epoch, &parent, ForBlock::active())?
-            .expect("slot 0 expired, so a range must exist");
-        assert_eq!(
-            range.range_end, 10,
-            "expired range must end at the last full slot's boundary, not the frontier"
-        );
+        let range = expired_submit_range(probe_h, &stall, &parent, ForBlock::active())?
+            .expect("slot 0 expired");
+        assert_eq!(range.range_end, 10);
 
-        // Ingress resumes: [18, 25) fills slot 1. Because it never expired, the
-        // touch refreshes its expiry clock instead of freezing it.
-        let resume_height = blocks_per_cycle + 2 * num_blocks_in_epoch;
-        let mut resume_epoch = submit_epoch_header(resume_height, 25);
-        resume_epoch.test_sign();
-        epoch.perform_epoch_tasks(&Some(prev_epoch), &resume_epoch, vec![])?;
-        let slots = epoch.ledgers.get_slots(DataLedger::Submit);
+        let resume_h = cycle + 2 * n;
+        let mut resume_hdr = submit_epoch_header(resume_h, 25);
+        resume_hdr.test_sign();
+        stall.perform_epoch_tasks(&Some(prev_stall), &resume_hdr, vec![])?;
         assert_eq!(
-            slots[1].last_height, resume_height,
-            "surviving the stall lets the refill refresh the frontier slot's clock"
+            stall.ledgers.get_slots(DataLedger::Submit)[1].last_height,
+            resume_h
         );
         assert_eq!(
-            epoch.get_all_expired_term_slot_indexes(
+            stall.get_all_expired_term_slot_indexes(
                 DataLedger::Submit,
-                resume_height + 1,
+                resume_h + 1,
                 ForBlock::active(),
                 25
             ),
-            vec![0],
-            "the refilled slot stays out of the expired set for a fresh term"
+            vec![0]
         );
-
         Ok(())
     }
 
-    /// An expired Submit slot with an EMPTY `partitions` vec — its sole replica
-    /// unpledged before expiry and never backfilled — must still settle: its
-    /// unpromoted txs are perm-fee refunded even though there are no miners to
-    /// pay term fees to (those stay in the treasury). Settlement must be
-    /// slot-keyed, not partition-keyed: the slot is marked `is_expired` and its
-    /// txs are promotion-blocked forever (`get_all_expired_slot_indexes`), so a
-    /// partition-keyed settlement walk that never sees the slot would leave its
-    /// users charged, non-promotable, and unsettled.
-    #[test_log::test(tokio::test)]
-    async fn empty_partition_expired_slot_still_refunds_unpromoted_txs() -> eyre::Result<()> {
-        use irys_database::DatabaseProvider;
-        use irys_database::{insert_block_header, insert_tx_header};
-        use irys_domain::{BlockIndex, BlockTree, BlockTreeReadGuard};
-        use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
-        use irys_types::{
-            ConsensusConfig, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
-            DataTransactionMetadata, H256List, LedgerIndexItem,
-        };
-        use reth_db::transaction::DbTxMut as _;
-        use std::sync::{Arc, RwLock};
-
-        fn submit_chain_header(
-            height: u64,
-            total_chunks: u64,
-            tx_ids: Vec<H256>,
-        ) -> IrysBlockHeader {
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers[DataLedger::Submit].total_chunks = total_chunks;
-            h.data_ledgers[DataLedger::Submit].tx_ids = H256List(tx_ids);
-            h
-        }
-
-        let config = config_with_cascade();
-        let num_blocks_in_epoch = config.consensus.epoch.num_blocks_in_epoch;
-        let blocks_per_cycle =
-            config.consensus.epoch.submit_ledger_epoch_length * num_blocks_in_epoch;
-        // Slot 0 is written (and its expiry clock stamped) at the first epoch;
-        // it expires a full slot lifetime later.
-        let write_epoch_height = num_blocks_in_epoch;
-        let expiry_height = write_epoch_height + blocks_per_cycle;
-        let submit_total = config.consensus.num_chunks_in_partition; // slot 0 exactly full
-
-        // --- Epoch snapshot: slot 0 fully written at the first epoch, then aged
-        //     through the cycle WITHOUT ever holding a partition assignment (no
-        //     pledges in this fixture — the state an unpledged sole replica
-        //     leaves behind). Evolution stops at the last epoch BEFORE expiry:
-        //     the parent snapshot of the expiry epoch block. ---
+    #[test]
+    fn expired_submit_range_non_prefix_bail_and_empty_written_range() -> eyre::Result<()> {
+        // 1. P1-3: non-contiguous expired set {0, 2} bails loudly instead of over-approximating.
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let mut epoch = empty_epoch_snapshot(&config);
-        let mut prev_epoch = submit_epoch_header(0, 0);
-        prev_epoch.test_sign();
-        epoch.perform_epoch_tasks(&None, &prev_epoch, vec![])?;
-        for height in (num_blocks_in_epoch..expiry_height).step_by(num_blocks_in_epoch as usize) {
-            let mut next = submit_epoch_header(height, submit_total);
-            next.test_sign();
-            epoch.perform_epoch_tasks(&Some(prev_epoch.clone()), &next, vec![])?;
-            prev_epoch = next;
-        }
-
-        {
-            let slots = epoch.ledgers.get_slots(DataLedger::Submit);
-            assert!(
-                slots.len() >= 2,
-                "fixture: slot 0 must be non-last (got {} slots)",
-                slots.len()
-            );
-            let slot0 = &slots[0];
-            assert!(slot0.has_been_written && !slot0.is_expired);
-            assert!(
-                slot0.partitions.is_empty(),
-                "fixture: slot 0 must have no partition assignment"
-            );
-        }
-        // The slot IS in the non-promotability set at the expiry epoch (its txs
-        // are blocked) ...
+        epoch.ledgers[DataLedger::Submit].allocate_slots(4, 1);
+        let cps = config.consensus.num_chunks_in_partition;
+        epoch
+            .ledgers
+            .touch_filled_slots(DataLedger::Submit, 0, cps, cps, 1, ForBlock::active());
+        epoch.ledgers.touch_filled_slots(
+            DataLedger::Submit,
+            2 * cps,
+            3 * cps,
+            cps,
+            1,
+            ForBlock::active(),
+        );
+        let ep = &config.consensus.epoch;
+        let block_h = ep.submit_ledger_epoch_length * ep.num_blocks_in_epoch + 50;
         assert_eq!(
             epoch.get_all_expired_term_slot_indexes(
                 DataLedger::Submit,
-                expiry_height,
+                block_h,
+                ForBlock::active(),
+                3 * cps
+            ),
+            vec![0, 2]
+        );
+        let mut parent = IrysBlockHeader::new_mock_header();
+        parent.data_ledgers[DataLedger::Submit].total_chunks = 3 * cps;
+        let err = expired_submit_range(block_h, &epoch, &parent, ForBlock::active())
+            .expect_err("non-prefix expired set must bail");
+        assert!(err.to_string().contains("not a contiguous prefix"), "{err}");
+
+        // 2. Pre-Cascade unwritten slot recycle (0 chunks written) yields None range.
+        let mut nc = NodeConfig::testing();
+        nc.consensus.get_mut().hardforks.cascade = None;
+        let pre_cfg = Config::new_with_random_peer_id(nc);
+        let mut pre_epoch = empty_epoch_snapshot(&pre_cfg);
+        pre_epoch.ledgers[DataLedger::Submit].allocate_slots(2, 1);
+        let expiry_h = pre_cfg.consensus.epoch.submit_ledger_epoch_length
+            * pre_cfg.consensus.epoch.num_blocks_in_epoch
+            + 50;
+        let infos = pre_epoch.ledgers.expire_partitions(
+            expiry_h,
+            ForBlock::inactive(),
+            |_| 0,
+            pre_cfg.consensus.num_chunks_in_partition,
+        );
+        assert!(infos.is_empty());
+        assert!(pre_epoch.ledgers.get_slots(DataLedger::Submit)[0].is_expired);
+        assert_eq!(
+            pre_epoch.get_all_expired_term_slot_indexes(
+                DataLedger::Submit,
+                expiry_h + 1,
+                ForBlock::inactive(),
+                0
+            ),
+            vec![0]
+        );
+        let mut parent0 = IrysBlockHeader::new_mock_header();
+        parent0.data_ledgers[DataLedger::Submit].total_chunks = 0;
+        assert!(
+            expired_submit_range(expiry_h + 1, &pre_epoch, &parent0, ForBlock::inactive())?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// An expired Submit slot with empty `partitions` (all replicas unpledged) must still settle
+    /// perm-fee refunds for unpromoted txs while distributing no term-fee rewards.
+    #[test_log::test(tokio::test)]
+    async fn empty_partition_expired_slot_still_refunds_unpromoted_txs() -> eyre::Result<()> {
+        let config = config_with_cascade();
+        let n = config.consensus.epoch.num_blocks_in_epoch;
+        let cycle = config.consensus.epoch.submit_ledger_epoch_length * n;
+        let expiry_h = n + cycle;
+        let submit_total = config.consensus.num_chunks_in_partition;
+
+        let mut epoch = empty_epoch_snapshot(&config);
+        let mut steps = vec![(0, 0)];
+        for h in (n..expiry_h).step_by(n as usize) {
+            steps.push((h, submit_total));
+        }
+        run_epochs(&mut epoch, &steps)?;
+        {
+            let slots = epoch.ledgers.get_slots(DataLedger::Submit);
+            assert!(slots.len() >= 2 && slots[0].has_been_written && !slots[0].is_expired);
+            assert!(slots[0].partitions.is_empty());
+        }
+        assert_eq!(
+            epoch.get_all_expired_term_slot_indexes(
+                DataLedger::Submit,
+                expiry_h,
                 ForBlock::active(),
                 submit_total
             ),
-            vec![0],
-            "the minerless slot must be in the blocked set at its expiry epoch"
+            vec![0]
         );
-        // ... while the partition-keyed view is blind to it, so settlement must
-        // not be derived from partition infos.
         assert!(
             epoch
                 .get_expiring_partition_info(
-                    expiry_height,
+                    expiry_h,
                     DataLedger::Submit,
                     submit_total,
                     ForBlock::active()
                 )
-                .is_empty(),
-            "partition-keyed expiring set has no entry for a partition-less slot"
+                .is_empty()
         );
 
-        // --- Two unpromoted Submit txs exactly fill slot 0 (chunk_size = 1). ---
-        let mk_tx = |data_size: u64, perm_fee: u64| {
-            DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-                tx: DataTransactionHeaderV1 {
-                    id: H256::random(),
-                    signer: IrysAddress::random(),
-                    data_size,
-                    term_fee: U256::from(1000).into(),
-                    perm_fee: Some(U256::from(perm_fee).into()),
-                    ..Default::default()
-                },
-                metadata: DataTransactionMetadata::new(),
-            })
-        };
-        let tx_a = mk_tx(6, 7001); // chunks [0,6)
-        let tx_b = mk_tx(4, 7002); // chunks [6,10)
-
-        let mut inclusion_genesis = submit_chain_header(0, 0, vec![]);
-        inclusion_genesis.cumulative_diff = 0.into();
-        inclusion_genesis.test_sign();
-        let mut inclusion_block = submit_chain_header(1, submit_total, vec![tx_a.id, tx_b.id]);
-        inclusion_block.previous_block_hash = inclusion_genesis.block_hash;
-        inclusion_block.cumulative_diff = 1.into();
-        inclusion_block.test_sign();
-
-        let temp_dir = TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
+        let tx_a = mk_tx(
+            H256::random(),
+            6,
+            U256::from(1000),
+            Some(U256::from(7001)),
+            IrysAddress::random(),
+        );
+        let tx_b = mk_tx(
+            H256::random(),
+            4,
+            U256::from(1000),
+            Some(U256::from(7002)),
+            IrysAddress::random(),
+        );
+        let mut inc_genesis = mock_ledger_header(0, vec![], 0, vec![]);
+        inc_genesis.cumulative_diff = 0.into();
+        inc_genesis.test_sign();
+        let mut inc_block = mock_ledger_header(1, vec![], submit_total, vec![tx_a.id, tx_b.id]);
+        inc_block.previous_block_hash = inc_genesis.block_hash;
+        inc_block.cumulative_diff = 1.into();
+        inc_block.test_sign();
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &inc_genesis,
+            ConsensusConfig::testing(),
+        ))));
+        let (db, _dir) = test_db()?;
         db.update_eyre(|wtx| {
             insert_tx_header(wtx, &tx_a)?;
             insert_tx_header(wtx, &tx_b)?;
-            insert_block_header(wtx, &inclusion_genesis)?;
-            insert_block_header(wtx, &inclusion_block)?;
-            wtx.put::<irys_database::tables::MigratedBlockHashes>(0, inclusion_genesis.block_hash)?;
-            wtx.put::<irys_database::tables::MigratedBlockHashes>(1, inclusion_block.block_hash)?;
+            for (h, hdr) in [&inc_genesis, &inc_block].into_iter().enumerate() {
+                insert_block_header(wtx, hdr)?;
+                wtx.put::<MigratedBlockHashes>(h as u64, hdr.block_hash)?;
+            }
             Ok(())
         })?;
+        let idx = BlockIndex::new_for_testing(db.clone());
+        push_submit_index(
+            &idx,
+            &[
+                (inc_genesis.block_hash, 0),
+                (inc_block.block_hash, submit_total),
+            ],
+        )?;
 
-        let block_index = BlockIndex::new_for_testing(db.clone());
-        for (height, (hash, total)) in [
-            (inclusion_genesis.block_hash, 0_u64),
-            (inclusion_block.block_hash, submit_total),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            block_index.push_item(
-                &BlockIndexItem {
-                    block_hash: hash,
-                    num_ledgers: 2,
-                    ledgers: vec![
-                        LedgerIndexItem {
-                            total_chunks: 0,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Publish,
-                        },
-                        LedgerIndexItem {
-                            total_chunks: total,
-                            tx_root: H256::random(),
-                            ledger: DataLedger::Submit,
-                        },
-                    ],
-                },
-                height as u64,
-            )?;
-        }
-
-        // Parent-ancestry chain for the promotion-suppression walk
-        // (`resolve_promoted_on_branch` descends by hash from the parent to the
-        // walk floor; none of these blocks promotes anything).
-        let walk_floor = expiry_height
+        let walk_floor = expiry_h
             .saturating_sub(crate::block_validation::prior_inclusion_walk_depth(&config))
             .saturating_sub(2);
-        let mut walk_prev: Option<H256> = None;
-        let mut parent_header: Option<IrysBlockHeader> = None;
-        for height in walk_floor..expiry_height {
-            let mut hdr = submit_chain_header(height, submit_total, vec![]);
-            if let Some(prev_hash) = walk_prev {
-                hdr.previous_block_hash = prev_hash;
+        let mut walk_prev = None;
+        let mut parent_header = None;
+        for h in walk_floor..expiry_h {
+            let mut hdr = mock_ledger_header(h, vec![], submit_total, vec![]);
+            if let Some(prev) = walk_prev {
+                hdr.previous_block_hash = prev;
             }
-            hdr.cumulative_diff = height.into();
+            hdr.cumulative_diff = h.into();
             hdr.test_sign();
             db.update_eyre(|wtx| {
                 insert_block_header(wtx, &hdr)?;
@@ -4785,255 +3582,34 @@ mod tests {
         }
         let parent_header = parent_header.expect("walk chain is non-empty");
 
-        let tree = BlockTree::new(&inclusion_genesis, ConsensusConfig::testing());
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
-
         let delta = calculate_expired_ledger_fees(
             &epoch,
             &parent_header,
-            expiry_height,
+            expiry_h,
             DataLedger::Submit,
             &config,
-            block_index,
+            idx,
             &guard,
             &MempoolReadGuard::stub(),
             &db,
-            true, // Submit: refund the perm fee for unpromoted txs
+            true,
             submit_total,
             ForBlock::active(),
         )
         .await?;
-
-        let refunds: std::collections::BTreeMap<_, _> = delta
+        let refunds: BTreeMap<_, _> = delta
             .user_perm_fee_refunds
             .iter()
-            .map(|(id, amount, addr)| (*id, (*amount, *addr)))
+            .map(|(id, amt, addr)| (*id, (*amt, *addr)))
             .collect();
-        assert_eq!(
-            refunds.len(),
-            2,
-            "both unpromoted txs in the minerless expired slot must be refunded, got {:?}",
-            delta.user_perm_fee_refunds
-        );
+        assert_eq!(refunds.len(), 2);
         for tx in [&tx_a, &tx_b] {
             assert_eq!(
                 refunds.get(&tx.id).copied(),
-                Some((tx.perm_fee.expect("fixture sets perm_fee").get(), tx.signer)),
-                "tx {} must be refunded exactly its perm_fee to its signer",
-                tx.id
+                Some((tx.perm_fee.unwrap().get(), tx.signer))
             );
         }
-        assert!(
-            delta.reward_balance_increment.is_empty(),
-            "no miners stored the slot, so no term-fee rewards may be distributed"
-        );
-
-        Ok(())
-    }
-
-    /// An expired Submit slot with ZERO written chunks (pre-Cascade
-    /// allocation-anchored recycle of an unwritten slot) yields `range_end == 0`:
-    /// `expired_submit_range` must return `None` — nothing was ever written into
-    /// the expired range, so there is nothing to block or walk — rather than
-    /// erroring or fabricating a range.
-    #[test]
-    fn expired_submit_range_none_when_expired_slots_hold_no_chunks() -> eyre::Result<()> {
-        // No Cascade config: the pre-Cascade gate is transparent, so an
-        // unwritten, aged, non-last slot recycles by allocation age alone.
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().hardforks.cascade = None;
-        let config = Config::new_with_random_peer_id(node_config);
-        let mut epoch = empty_epoch_snapshot(&config);
-        epoch.ledgers[DataLedger::Submit].allocate_slots(2, 1);
-
-        let ep = &config.consensus.epoch;
-        let min_blocks = ep.submit_ledger_epoch_length * ep.num_blocks_in_epoch;
-        let expiry_epoch = min_blocks + 50;
-
-        // Recycle slot 0 (unwritten, partition-less): marks `is_expired`; with
-        // no partitions there are no expiring-partition infos to report.
-        let infos = epoch.ledgers.expire_partitions(
-            expiry_epoch,
-            ForBlock::inactive(),
-            |_| 0,
-            config.consensus.num_chunks_in_partition,
-        );
-        assert!(
-            infos.is_empty(),
-            "a partition-less slot recycles without partition infos"
-        );
-        assert!(
-            epoch.ledgers.get_slots(DataLedger::Submit)[0].is_expired,
-            "slot 0 must have recycled"
-        );
-        // The inclusive (non-promotability) set still contains the slot...
-        assert_eq!(
-            epoch.get_all_expired_term_slot_indexes(
-                DataLedger::Submit,
-                expiry_epoch + 1,
-                ForBlock::inactive(),
-                0
-            ),
-            vec![0],
-            "the recycled slot stays in the inclusive set"
-        );
-
-        // ...but with zero chunks written as of the parent, there is no expired
-        // chunk range at all.
-        let mut parent = IrysBlockHeader::new_mock_header();
-        parent.data_ledgers[DataLedger::Submit].total_chunks = 0;
-        let range = expired_submit_range(expiry_epoch + 1, &epoch, &parent, ForBlock::inactive())?;
-        assert!(
-            range.is_none(),
-            "an expired-but-never-written slot yields no expired chunk range"
-        );
-        Ok(())
-    }
-
-    /// A candidate promoted BELOW the by-hash walk window must be resolved as
-    /// promoted through the finalized `canonical_promoted_height` fallback —
-    /// refund suppressed — not silently missed. The by-hash walk covers only
-    /// the reorg window, and a Submit slot can expire long after its txs were
-    /// promoted (the promotion then sits below the walk floor, where MBH is
-    /// branch-invariant).
-    #[test]
-    fn resolve_promoted_below_walk_window_uses_finalized_fallback() -> eyre::Result<()> {
-        use irys_database::{insert_block_header, insert_tx_header};
-        use irys_domain::{
-            BlockTree, BlockTreeReadGuard, CommitmentSnapshot, EpochSnapshot, dummy_ema_snapshot,
-        };
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{
-            BlockTransactions, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
-            DataTransactionMetadata, SealedBlock,
-        };
-        use reth_db::transaction::DbTxMut as _;
-        use std::sync::RwLock;
-
-        fn with_publish(height: u64, publish_tx_ids: Vec<H256>) -> IrysBlockHeader {
-            let ledger = |id: DataLedger, tx_ids: Vec<H256>| irys_types::DataTransactionLedger {
-                ledger_id: id as u32,
-                tx_root: H256::zero(),
-                tx_ids: irys_types::H256List(tx_ids),
-                total_chunks: 0,
-                expires: None,
-                proofs: None,
-                required_proof_count: None,
-            };
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.height = height;
-            h.data_ledgers = vec![
-                ledger(DataLedger::Publish, publish_tx_ids),
-                ledger(DataLedger::Submit, vec![]),
-            ];
-            h
-        }
-
-        // Small walk window so the promotion height sits strictly below it:
-        // walk_depth = max(tx_anchor_expiry_depth, block_tree_depth) = 5, and
-        // the settlement block at height 20 walks only [15, 19].
-        let mut node_config = NodeConfig::testing();
-        {
-            let c = node_config.consensus.get_mut();
-            c.block_tree_depth = 5;
-            c.mempool.tx_anchor_expiry_depth = 5;
-        }
-        let config = Config::new_with_random_peer_id(node_config);
-        let block_height = 20_u64;
-        let promote_height = 2_u64;
-
-        let target = H256::random();
-
-        // Chain 0..=19: the block at height 2 promotes `target`; every block
-        // inside the walk window [15, 19] does not.
-        let mut headers: Vec<IrysBlockHeader> = (0..block_height)
-            .map(|h| {
-                with_publish(
-                    h,
-                    if h == promote_height {
-                        vec![target]
-                    } else {
-                        vec![]
-                    },
-                )
-            })
-            .collect();
-        let guard = {
-            let mut iter = headers.iter_mut();
-            let genesis = iter.next().expect("chain has a genesis");
-            genesis.cumulative_diff = 0.into();
-            genesis.test_sign();
-            let mut prev = genesis.block_hash;
-            let mut tree = BlockTree::new(genesis, irys_types::ConsensusConfig::testing());
-            tree.mark_tip(&prev).unwrap();
-            for h in iter {
-                h.previous_block_hash = prev;
-                h.cumulative_diff = h.height.into();
-                h.test_sign();
-                prev = h.block_hash;
-                let sealed = Arc::new(SealedBlock::new_unchecked(
-                    Arc::new(h.clone()),
-                    BlockTransactions::default(),
-                ));
-                tree.add_block(
-                    &sealed,
-                    Arc::new(CommitmentSnapshot::default()),
-                    Arc::new(EpochSnapshot::default()),
-                    dummy_ema_snapshot(),
-                )?;
-            }
-            BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
-        };
-
-        // Finalized promotion record: tx metadata + the canonical (MBH-agreed)
-        // promoting block whose Publish ledger carries the tx — everything
-        // `canonical_promoted_height`'s content check requires.
-        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: target,
-                ..Default::default()
-            },
-            metadata: DataTransactionMetadata::new(),
-        });
-        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
-        db.update_eyre(|wtx| {
-            insert_tx_header(wtx, &tx_header)?;
-            // promoted_height requires the Submit inclusion height to exist first.
-            irys_database::db_index::set_data_tx_included_height(wtx, &target, 1)?;
-            irys_database::db_index::set_data_tx_promoted_height(wtx, &target, promote_height)?;
-            insert_block_header(wtx, &headers[promote_height as usize])?;
-            wtx.put::<irys_database::tables::MigratedBlockHashes>(
-                promote_height,
-                headers[promote_height as usize].block_hash,
-            )?;
-            Ok(())
-        })?;
-
-        let parent_hash = headers[(block_height - 1) as usize].block_hash;
-        let promoted =
-            resolve_promoted_on_branch(&[target], parent_hash, block_height, &config, &guard, &db)?;
-        assert!(
-            promoted.contains(&target),
-            "a promotion below the walk floor must be found via the finalized fallback \
-             (refund suppressed)"
-        );
-
-        // Control: a tx with no promotion record anywhere stays unpromoted.
-        let unknown = H256::random();
-        let not_promoted = resolve_promoted_on_branch(
-            &[unknown],
-            parent_hash,
-            block_height,
-            &config,
-            &guard,
-            &db,
-        )?;
-        assert!(
-            not_promoted.is_empty(),
-            "a tx never promoted on the branch or below it must not be suppressed"
-        );
-
+        assert!(delta.reward_balance_increment.is_empty());
         Ok(())
     }
 }

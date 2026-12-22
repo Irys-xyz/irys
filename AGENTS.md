@@ -127,11 +127,11 @@ Irys is a **decentralized data storage blockchain** combining VDF-paced Proof-of
 ### Crate Dependency Layers
 
 ```
-Foundation:  irys-types, irys-config, irys-database
+Foundation:  irys-types, irys-database
 Domain:      irys-domain (BlockTree, BlockIndex, StorageModule, SupplyState)
 Services:    irys-actors (all services), irys-p2p, irys-api-server (actix-web)
 Integration: irys-reth + irys-reth-node-bridge (EVM via Reth fork)
-Subsystems:  irys-packing, irys-packing-worker, irys-storage, irys-vdf
+Subsystems:  irys-packing, irys-packing-worker, irys-vdf
 Utilities:   irys-utils, irys-testing-utils, irys-cli, xtask
 ```
 
@@ -173,7 +173,7 @@ Storage modules (`crates/domain`) manage partition assignments. Lifecycle: Activ
 
 ### P2P (`crates/p2p`)
 
-HTTP-based gossip protocol. Routes: `/gossip/block`, `/gossip/tx`, `/gossip/chunk`. Includes circuit breaker pattern and per-peer rate limiting.
+HTTP-based gossip protocol. V2 POST routes live under `/gossip/v2/` (with read-only V1 GET compatibility shims for `/gossip/info`, `/gossip/block-index`, and `/gossip/health`). Includes circuit breaker pattern and per-peer rate limiting.
 
 ## Code Style
 
@@ -191,6 +191,7 @@ Never add "Co-Authored-By" lines to commit messages.
 - `NodeConfig::testing()` / `ConsensusConfig::testing()` for test configurations
 - `rstest` for parameterized tests, `proptest` for property-based tests
 - Failure tracking: `cargo xtask test` records failures to `target/nextest-failure-tracking/failures.json`
+- Coverage regression diffing: `scripts/util/llvm-cov-diff.py capture <pkg> <out.json>` / `diff <base.json> <after.json> [--show-lines]` / `summary <report.json>` checks production lines, regions, and derive/macro function regions while ignoring `#[cfg(test)]` blocks
 - Crypto crates (`irys-vdf`, `irys-packing`, `irys-c`, `sha2`) are always compiled with `opt-level = 3`, even in dev builds
 - Use `irys_testing_utils::TempDirBuilder` for temp dirs in tests — never use `tempfile::tempdir()` or `std::env::temp_dir()` directly, so all test dirs go through `.tmp/`
 

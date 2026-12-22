@@ -242,6 +242,7 @@ impl BlockEvent {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl StreamFrame {
     /// The lowercase frame kind, for routing on the consumer side and in tests.
     pub fn kind(&self) -> &'static str {

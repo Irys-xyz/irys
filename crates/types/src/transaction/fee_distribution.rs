@@ -39,10 +39,6 @@ pub use crate::{
 use eyre::{OptionExt as _, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
-pub enum FeeDistribution {
-    PublishTransactions(PublishFeeCharges, TermFeeCharges),
-}
-
 /// Represents a single fee charge to or from an address
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeCharge {

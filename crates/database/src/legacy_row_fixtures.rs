@@ -56,10 +56,7 @@ pub(crate) fn ordinary_body() -> IrysBlockHeaderV1 {
         poa: PoaData {
             partition_chunk_offset: 7,
             partition_hash: hash32(0x16),
-            chunk: None,
-            ledger_id: None,
-            tx_path: None,
-            data_path: None,
+            ..Default::default()
         },
         reward_address: IrysAddress::repeat_byte(0x21),
         reward_amount: U256::from(9_u64),
@@ -76,8 +73,7 @@ pub(crate) fn ordinary_body() -> IrysBlockHeaderV1 {
                 tx_ids: H256List(vec![hash32(0x42)]),
                 total_chunks: 3,
                 expires: Some(10),
-                proofs: None,
-                required_proof_count: None,
+                ..Default::default()
             },
             DataTransactionLedger {
                 ledger_id: 1,
@@ -117,31 +113,14 @@ pub(crate) fn one_block_proof() -> BlockIngressProof {
     })
 }
 
-fn one_flat_proof() -> IngressProof {
-    IngressProof::V2(IngressProofV2 {
-        signature: fixed_signature(),
-        tx_id: hash32(0x81),
-        data_root: DataRoot(hash32(0x82)),
-        data_size: 256,
-        chunk_start: 1,
-        chunk_end: 4,
-        ingress_root: IngressRoot(hash32(0x71)),
-        chain_id: 1,
-        anchor: hash32(0x72),
-    })
-}
-
 pub(crate) fn header_with_proofs(proofs: Option<IngressProofsList>) -> IrysBlockHeader {
     IrysBlockHeader::V1(IrysBlockHeaderV1 {
         block_hash: hash32(0xA0),
         data_ledgers: vec![DataTransactionLedger {
             ledger_id: 2,
             tx_root: hash32(0xA1),
-            tx_ids: H256List::new(),
-            total_chunks: 0,
-            expires: None,
             proofs,
-            required_proof_count: None,
+            ..Default::default()
         }],
         ..Default::default()
     })
@@ -167,37 +146,39 @@ pub(crate) fn data_tx(perm_fee: Option<BoundedFee>, term_fee: BoundedFee) -> Dat
     })
 }
 
-pub(crate) fn commitment_v1(kind: CommitmentTypeV1, value: U256) -> CommitmentTransaction {
-    CommitmentTransaction::V1(CommitmentV1WithMetadata {
-        tx: CommitmentTransactionV1 {
-            id: hash32(0xC0),
-            anchor: hash32(0xC1),
-            signer: IrysAddress::repeat_byte(0xC2),
-            commitment_type: kind,
-            chain_id: 1,
-            fee: 7,
-            value,
-            signature: fixed_signature(),
-        },
-        metadata: CommitmentTransactionMetadata::new(),
-    })
+macro_rules! mk_commitment {
+    ($fn_name:ident, $variant:ident, $wrap:ident, $tx:ident, $kind:ty) => {
+        pub(crate) fn $fn_name(commitment_type: $kind, value: U256) -> CommitmentTransaction {
+            CommitmentTransaction::$variant($wrap {
+                tx: $tx {
+                    id: hash32(0xC0),
+                    anchor: hash32(0xC1),
+                    signer: IrysAddress::repeat_byte(0xC2),
+                    commitment_type,
+                    chain_id: 1,
+                    fee: 7,
+                    value,
+                    signature: fixed_signature(),
+                },
+                metadata: CommitmentTransactionMetadata::new(),
+            })
+        }
+    };
 }
-
-pub(crate) fn commitment_v2(kind: CommitmentTypeV2, value: U256) -> CommitmentTransaction {
-    CommitmentTransaction::V2(CommitmentV2WithMetadata {
-        tx: CommitmentTransactionV2 {
-            id: hash32(0xC0),
-            anchor: hash32(0xC1),
-            signer: IrysAddress::repeat_byte(0xC2),
-            commitment_type: kind,
-            chain_id: 1,
-            fee: 7,
-            value,
-            signature: fixed_signature(),
-        },
-        metadata: CommitmentTransactionMetadata::new(),
-    })
-}
+mk_commitment!(
+    commitment_v1,
+    V1,
+    CommitmentV1WithMetadata,
+    CommitmentTransactionV1,
+    CommitmentTypeV1
+);
+mk_commitment!(
+    commitment_v2,
+    V2,
+    CommitmentV2WithMetadata,
+    CommitmentTransactionV2,
+    CommitmentTypeV2
+);
 
 pub(crate) fn cache_row(expiry: Option<u64>) -> CachedDataRoot {
     CachedDataRoot {
@@ -231,28 +212,6 @@ struct MainnetDataTxBody {
     perm_fee: Option<BoundedFee>,
 }
 
-fn mainnet_data_tx_bytes() -> Vec<u8> {
-    let body = MainnetDataTxBody {
-        id: hash32(0xB0),
-        anchor: hash32(0xB1),
-        signer: IrysAddress::repeat_byte(0xB2),
-        data_root: hash32(0xB3),
-        data_size: 1024,
-        prefix_size: 16,
-        prefix_hash: hash32(0xB4),
-        term_fee: BoundedFee::from_u64(8),
-        ledger_id: 0,
-        chain_id: 1,
-        signature: fixed_signature(),
-        metadata_format: 0,
-        perm_fee: None,
-    };
-    let mut buf = Vec::new();
-    buf.push(1);
-    let _ = Compact::to_compact(&body, &mut buf);
-    buf
-}
-
 pub(crate) fn legacy_block_cases() -> Vec<(&'static str, IrysBlockHeader)> {
     let ordinary = ordinary_body();
     let with_chunk = IrysBlockHeaderV1 {
@@ -261,10 +220,6 @@ pub(crate) fn legacy_block_cases() -> Vec<(&'static str, IrysBlockHeader)> {
             chunk: Some(Base64(vec![0xAB, 0xCD, 0xEF, 0x01])),
             ..Default::default()
         },
-        ..Default::default()
-    };
-    let capacity = IrysBlockHeaderV1 {
-        block_hash: hash32(0xE1),
         ..Default::default()
     };
     vec![
@@ -288,7 +243,13 @@ pub(crate) fn legacy_block_cases() -> Vec<(&'static str, IrysBlockHeader)> {
             header_with_proofs(Some(IngressProofsList(vec![vec![one_block_proof()]]))),
         ),
         ("header_v1_poa_chunk", IrysBlockHeader::V1(with_chunk)),
-        ("header_v2_capacity", IrysBlockHeader::V2(capacity)),
+        (
+            "header_v2_capacity",
+            IrysBlockHeader::V2(IrysBlockHeaderV1 {
+                block_hash: hash32(0xE1),
+                ..Default::default()
+            }),
+        ),
     ]
 }
 
@@ -310,6 +271,7 @@ pub(crate) fn legacy_data_tx_cases() -> Vec<(&'static str, DataTransactionHeader
 }
 
 pub(crate) fn legacy_commitment_cases() -> Vec<(&'static str, CommitmentTransaction)> {
+    let p = hash32(0xC3);
     vec![
         (
             "commitment_v1_stake",
@@ -329,7 +291,7 @@ pub(crate) fn legacy_commitment_cases() -> Vec<(&'static str, CommitmentTransact
             commitment_v1(
                 CommitmentTypeV1::Unpledge {
                     pledge_count_before_executing: 3,
-                    partition_hash: hash32(0xC3),
+                    partition_hash: p,
                 },
                 U256::from(12_u64),
             ),
@@ -356,7 +318,7 @@ pub(crate) fn legacy_commitment_cases() -> Vec<(&'static str, CommitmentTransact
             commitment_v2(
                 CommitmentTypeV2::Unpledge {
                     pledge_count_before_executing: 3,
-                    partition_hash: hash32(0xC3),
+                    partition_hash: p,
                 },
                 U256::from(12_u64),
             ),
@@ -391,50 +353,90 @@ pub(crate) fn frozen_rows() -> HashMap<&'static str, Vec<u8>> {
     for line in include_str!("testdata/legacy_rows.txt").lines() {
         if let Some(rest) = line.strip_prefix("## ") {
             name = Some(rest.split_whitespace().next().expect("row name"));
-            continue;
+        } else if let Some(row_name) = name.take()
+            && !line.is_empty()
+        {
+            rows.insert(row_name, alloy_primitives::hex::decode(line).expect("hex"));
         }
-        let Some(row_name) = name.take() else {
-            continue;
-        };
-        if line.is_empty() {
-            continue;
-        }
-        rows.insert(row_name, alloy_primitives::hex::decode(line).expect("hex"));
     }
     rows
 }
 
 #[test]
 fn compact_db_legacy_writer_bytes_match_predicted_flags() {
-    assert_eq!(IrysBlockHeaderV1::bitflag_encoded_bytes(), 6);
-    assert_eq!(PoaData::bitflag_encoded_bytes(), 1);
-    assert_eq!(VDFLimiterInfo::bitflag_encoded_bytes(), 1);
-    assert_eq!(DataTransactionLedger::bitflag_encoded_bytes(), 2);
-    assert_eq!(DataTransactionHeaderV1::bitflag_encoded_bytes(), 3);
-    assert_eq!(CommitmentTransactionV1::bitflag_encoded_bytes(), 2);
-    assert_eq!(CommitmentTransactionV2::bitflag_encoded_bytes(), 2);
-    assert_eq!(CachedDataRoot::bitflag_encoded_bytes(), 2);
-    assert_eq!(MainnetDataTxBody::bitflag_encoded_bytes(), 3);
+    assert_eq!(
+        [
+            IrysBlockHeaderV1::bitflag_encoded_bytes(),
+            PoaData::bitflag_encoded_bytes(),
+            VDFLimiterInfo::bitflag_encoded_bytes(),
+            DataTransactionLedger::bitflag_encoded_bytes(),
+            DataTransactionHeaderV1::bitflag_encoded_bytes(),
+            CommitmentTransactionV1::bitflag_encoded_bytes(),
+            CommitmentTransactionV2::bitflag_encoded_bytes(),
+            CachedDataRoot::bitflag_encoded_bytes(),
+            MainnetDataTxBody::bitflag_encoded_bytes(),
+        ],
+        [6, 1, 1, 2, 3, 2, 2, 2, 3]
+    );
+
+    let mut mainnet_buf = vec![1];
+    let _ = Compact::to_compact(
+        &MainnetDataTxBody {
+            id: hash32(0xB0),
+            anchor: hash32(0xB1),
+            signer: IrysAddress::repeat_byte(0xB2),
+            data_root: hash32(0xB3),
+            data_size: 1024,
+            prefix_size: 16,
+            prefix_hash: hash32(0xB4),
+            term_fee: BoundedFee::from_u64(8),
+            ledger_id: 0,
+            chain_id: 1,
+            signature: fixed_signature(),
+            metadata_format: 0,
+            perm_fee: None,
+        },
+        &mut mainnet_buf,
+    );
+    let flat_proof = IngressProof::V2(IngressProofV2 {
+        signature: fixed_signature(),
+        tx_id: hash32(0x81),
+        data_root: DataRoot(hash32(0x82)),
+        data_size: 256,
+        chunk_start: 1,
+        chunk_end: 4,
+        ingress_root: IngressRoot(hash32(0x71)),
+        chain_id: 1,
+        anchor: hash32(0x72),
+    });
 
     let mut rows: HashMap<&'static str, Vec<u8>> = HashMap::new();
-    for (name, header) in legacy_block_cases() {
-        rows.insert(name, compact_bytes(&header));
-    }
+    rows.extend(
+        legacy_block_cases()
+            .into_iter()
+            .map(|(n, h)| (n, compact_bytes(&h))),
+    );
     rows.insert(
         "poa_chunk_value",
         CompactBase64(Base64(vec![0xAB, 0xCD, 0xEF, 0x01])).compress(),
     );
-    for (name, tx) in legacy_data_tx_cases() {
-        rows.insert(name, compact_bytes(&tx));
-    }
-    rows.insert("data_tx_mainnet_prefix_hash", mainnet_data_tx_bytes());
-    for (name, tx) in legacy_commitment_cases() {
-        rows.insert(name, compact_bytes(&tx));
-    }
-    for (name, row) in legacy_cache_cases() {
-        rows.insert(name, compact_bytes(&row));
-    }
-    rows.insert("flat_ingress_list", compact_bytes(&vec![one_flat_proof()]));
+    rows.extend(
+        legacy_data_tx_cases()
+            .into_iter()
+            .map(|(n, tx)| (n, compact_bytes(&tx))),
+    );
+    rows.insert("data_tx_mainnet_prefix_hash", mainnet_buf);
+    rows.extend(
+        legacy_commitment_cases()
+            .into_iter()
+            .map(|(n, tx)| (n, compact_bytes(&tx))),
+    );
+    rows.extend(
+        legacy_cache_cases()
+            .into_iter()
+            .map(|(n, r)| (n, compact_bytes(&r))),
+    );
+    rows.insert("flat_ingress_list", compact_bytes(&vec![flat_proof]));
     rows.insert(
         "flat_ingress_empty",
         compact_bytes(&Vec::<IngressProof>::new()),
@@ -443,39 +445,25 @@ fn compact_db_legacy_writer_bytes_match_predicted_flags() {
     let frozen = frozen_rows();
     assert_eq!(rows.len(), frozen.len());
     for (name, bytes) in &rows {
-        let expected = frozen
-            .get(name)
-            .unwrap_or_else(|| panic!("missing frozen row {name}"));
-        assert_eq!(bytes, expected, "{name}");
+        assert_eq!(
+            bytes,
+            frozen.get(name).unwrap_or_else(|| panic!("missing {name}")),
+            "{name}"
+        );
     }
 
-    assert_eq!(
-        rows["header_v1_ordinary"][0], 0x01,
-        "legacy header selector"
-    );
-    assert_eq!(
-        rows["header_v2_ordinary"][0], 0x02,
-        "legacy v2 header selector"
-    );
-    assert_eq!(
-        rows["data_tx_perm_absent"][0], 0x01,
-        "legacy data tx selector"
-    );
+    assert_eq!(rows["header_v1_ordinary"][0], 0x01);
+    assert_eq!(rows["header_v2_ordinary"][0], 0x02);
+    assert_eq!(rows["data_tx_perm_absent"][0], 0x01);
     assert_eq!(
         rows["commitment_v1_stake"][0],
         CommitmentTransactionV1::VERSION
     );
-
     for name in ["cache_default", "cache_with_expiry", "cache_no_expiry"] {
-        let bytes = &rows[name];
+        let b = &rows[name];
         assert!(
-            bytes.len() >= 2,
-            "{name} cache row is shorter than two flag bytes"
+            b.len() >= 2 && b[1] == 0x01 && b[1] & 0x80 == 0,
+            "{name}: {b:02x?}"
         );
-        assert_eq!(
-            bytes[1], 0x01,
-            "{name} cache second flag byte is {bytes:02x?}"
-        );
-        assert_eq!(bytes[1] & 0x80, 0, "{name} cache bit 15 is set");
     }
 }

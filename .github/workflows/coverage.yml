@@ -45,63 +45,32 @@ jobs:
           IRYS_CUSTOM_TMP_DIR: ${{ runner.temp }}
         run: cargo xtask test --coverage
 
-      - name: Ensure lcov artifact exists
+      - name: Ensure coverage artifacts exist
         if: ${{ always() && steps.coverage_tests.outcome != 'failure' }}
         run: |
           if [ ! -f target/llvm-cov/lcov.info ]; then
             echo "Missing target/llvm-cov/lcov.info after coverage run" >&2
             exit 1
           fi
+          if [ ! -f target/llvm-cov/coverage.json ]; then
+            echo "Missing target/llvm-cov/coverage.json after coverage run" >&2
+            exit 1
+          fi
 
       - name: Build coverage summary
-        if: ${{ always() && hashFiles('target/llvm-cov/lcov.info') != '' }}
+        id: coverage_summary
+        if: ${{ always() && hashFiles('target/llvm-cov/coverage.json') != '' }}
         env:
           COMMIT_SHA: ${{ github.sha }}
         run: |
-          python3 << 'PYEOF'
-          import json, datetime, os
-
-          total_lines = 0
-          hit_lines = 0
-          with open("target/llvm-cov/lcov.info") as f:
-              for line in f:
-                  line = line.strip()
-                  if line.startswith("LF:"):
-                      total_lines += int(line.split(":")[1])
-                  elif line.startswith("LH:"):
-                      hit_lines += int(line.split(":")[1])
-
-          percentage = (hit_lines / total_lines * 100) if total_lines > 0 else 0
-
-          try:
-              with open("previous-coverage/history.json") as f:
-                  history = json.load(f)
-          except (json.JSONDecodeError, ValueError):
-              history = []
-
-          history.append({
-              "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "commit": os.environ["COMMIT_SHA"][:12],
-              "total_lines": total_lines,
-              "covered_lines": hit_lines,
-              "percentage": round(percentage, 2),
-          })
-
-          history = history[-100:]
-
-          with open("target/llvm-cov/history.json", "w") as f:
-              json.dump(history, f, indent=2)
-
-          print(f"Coverage: {hit_lines}/{total_lines} lines ({percentage:.2f}%)")
-          if len(history) > 1:
-              prev = history[-2]["percentage"]
-              delta = percentage - prev
-              sign = "+" if delta >= 0 else ""
-              print(f"Delta:    {sign}{delta:.2f}% (previous: {prev:.2f}%)")
-          PYEOF
+          scripts/util/llvm-cov-diff.py summary target/llvm-cov/coverage.json \
+            --commit "$COMMIT_SHA" \
+            --history previous-coverage/history.json \
+            --output target/llvm-cov/history.json
 
       - name: Checkout gh-pages
-        if: ${{ always() && hashFiles('target/llvm-cov/lcov.info') != '' }}
+        id: checkout_gh_pages
+        if: ${{ always() && steps.coverage_summary.outcome == 'success' && hashFiles('target/llvm-cov/lcov.info') != '' }}
         uses: actions/checkout@v4
         with:
           ref: gh-pages
@@ -109,7 +78,8 @@ jobs:
           fetch-depth: 1
 
       - name: Update coverage data
-        if: ${{ always() && hashFiles('target/llvm-cov/lcov.info') != '' }}
+        id: update_coverage_pages
+        if: ${{ always() && steps.checkout_gh_pages.outcome == 'success' }}
         run: |
           mkdir -p gh-pages-deploy/coverage
           rm -rf gh-pages-deploy/coverage/html
@@ -159,7 +129,7 @@ jobs:
           PYEOF
 
       - name: Push to gh-pages
-        if: ${{ always() && hashFiles('target/llvm-cov/lcov.info') != '' }}
+        if: ${{ always() && steps.update_coverage_pages.outcome == 'success' }}
         run: |
           cd gh-pages-deploy
           git config user.name "github-actions[bot]"

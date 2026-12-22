@@ -13,7 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
-use std::sync::Once;
+use std::sync::{Arc, Mutex, Once};
 
 use eyre::Context as _;
 
@@ -119,26 +119,97 @@ fn open_direct_file(path: &Path) -> io::Result<File> {
     Err(io::Error::from_raw_os_error(libc::EINVAL))
 }
 
+/// Safe reusable buffer pool for mining-recall `pread`s.
+///
+/// Each recall reads up to ~100 MiB across `RECALL_INFLIGHT` pieces. Reusing
+/// already-faulted buffers eliminates per-recall `mmap`, page-faulting,
+/// zero-filling, and `munmap` TLB shootdowns while staying 100% safe Rust
+/// (every buffer is zero-initialized once on initial allocation and fully
+/// overwritten by `read_exact_aligned` / `read_exact_at` before exposure).
+#[derive(Debug)]
+pub(super) struct RecallBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+    max_pooled: usize,
+}
+
+impl RecallBufferPool {
+    pub(super) fn new(max_pooled: usize) -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(max_pooled)),
+            max_pooled,
+        }
+    }
+
+    fn checkout(self: &Arc<Self>, min_len: usize) -> PooledVec {
+        let mut buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default();
+        if buf.len() < min_len {
+            buf.resize(min_len, 0);
+        }
+        PooledVec {
+            pool: Arc::clone(self),
+            buf,
+        }
+    }
+
+    fn checkin(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 || self.max_pooled == 0 {
+            return;
+        }
+        let mut guard = self
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < self.max_pooled {
+            guard.push(buf);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pooled_count(&self) -> usize {
+        self.buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// RAII handle that returns a recall scratch buffer to [`RecallBufferPool`] on
+/// drop, including error and `O_DIRECT`-fallback paths.
+pub(super) struct PooledVec {
+    pool: Arc<RecallBufferPool>,
+    buf: Vec<u8>,
+}
+
+impl Drop for PooledVec {
+    fn drop(&mut self) {
+        self.pool.checkin(std::mem::take(&mut self.buf));
+    }
+}
+
 /// Bytes from one recall `pread`, and the mode that produced them.
 pub(super) struct RecallBytes {
-    storage: Vec<u8>,
+    storage: PooledVec,
     start: usize,
     end: usize,
     pub mode: &'static str,
 }
 
 impl RecallBytes {
-    fn exact(bytes: Vec<u8>, mode: &'static str) -> Self {
-        let end = bytes.len();
+    fn exact(storage: PooledVec, nbytes: usize, mode: &'static str) -> Self {
         Self {
-            storage: bytes,
+            storage,
             start: 0,
-            end,
+            end: nbytes,
             mode,
         }
     }
 
-    fn aligned(storage: Vec<u8>, start: usize, end: usize) -> Self {
+    fn aligned(storage: PooledVec, start: usize, end: usize) -> Self {
         Self {
             storage,
             start,
@@ -148,7 +219,7 @@ impl RecallBytes {
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
-        &self.storage[self.start..self.end]
+        &self.storage.buf[self.start..self.end]
     }
 }
 
@@ -163,21 +234,22 @@ pub(super) fn read_recall_piece(
     direct_requested: bool,
     offset: u64,
     nbytes: usize,
+    pool: &Arc<RecallBufferPool>,
 ) -> io::Result<RecallBytes> {
     if !direct_requested {
-        return recall_from_buffered(buffered, offset, nbytes, MODE_BUFFERED);
+        return recall_from_buffered(buffered, offset, nbytes, MODE_BUFFERED, pool);
     }
     let Some(direct) = direct else {
-        return recall_from_buffered(buffered, offset, nbytes, MODE_FALLBACK);
+        return recall_from_buffered(buffered, offset, nbytes, MODE_FALLBACK, pool);
     };
     if !range_is_direct_aligned(offset, nbytes) {
-        return recall_from_buffered(buffered, offset, nbytes, MODE_FALLBACK);
+        return recall_from_buffered(buffered, offset, nbytes, MODE_FALLBACK, pool);
     }
-    match read_direct(direct, offset, nbytes) {
+    match read_direct(direct, offset, nbytes, pool) {
         Ok(bytes) => Ok(bytes),
         Err(DirectReadError::Rejected(error)) => {
             warn_direct_read_rejected(offset, &error);
-            recall_from_buffered(buffered, offset, nbytes, MODE_FALLBACK)
+            recall_from_buffered(buffered, offset, nbytes, MODE_FALLBACK, pool)
         }
         Err(DirectReadError::Io(error)) => Err(error),
     }
@@ -196,14 +268,11 @@ fn recall_from_buffered(
     offset: u64,
     nbytes: usize,
     mode: &'static str,
+    pool: &Arc<RecallBufferPool>,
 ) -> io::Result<RecallBytes> {
-    read_buffered(file, offset, nbytes).map(|bytes| RecallBytes::exact(bytes, mode))
-}
-
-fn read_buffered(file: &File, offset: u64, nbytes: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0_u8; nbytes];
-    file.read_exact_at(&mut buf, offset)?;
-    Ok(buf)
+    let mut storage = pool.checkout(nbytes);
+    file.read_exact_at(&mut storage.buf[..nbytes], offset)?;
+    Ok(RecallBytes::exact(storage, nbytes, mode))
 }
 
 enum DirectReadError {
@@ -211,17 +280,23 @@ enum DirectReadError {
     Io(io::Error),
 }
 
-fn read_direct(file: &File, offset: u64, nbytes: usize) -> Result<RecallBytes, DirectReadError> {
-    let mut storage = vec![0_u8; nbytes.saturating_add(RECALL_DIRECT_ALIGN)];
-    let align = storage.as_mut_ptr().align_offset(RECALL_DIRECT_ALIGN);
-    if align == usize::MAX || align.saturating_add(nbytes) > storage.len() {
+fn read_direct(
+    file: &File,
+    offset: u64,
+    nbytes: usize,
+    pool: &Arc<RecallBufferPool>,
+) -> Result<RecallBytes, DirectReadError> {
+    let needed = nbytes.saturating_add(RECALL_DIRECT_ALIGN);
+    let mut storage = pool.checkout(needed);
+    let align = storage.buf.as_mut_ptr().align_offset(RECALL_DIRECT_ALIGN);
+    if align == usize::MAX || align.saturating_add(nbytes) > storage.buf.len() {
         return Err(DirectReadError::Rejected(io::Error::new(
             ErrorKind::InvalidInput,
             "could not align the O_DIRECT recall buffer to 4096 bytes",
         )));
     }
     let end = align + nbytes;
-    read_exact_aligned(file, &mut storage[align..end], offset)?;
+    read_exact_aligned(file, &mut storage.buf[align..end], offset)?;
     Ok(RecallBytes::aligned(storage, align, end))
 }
 

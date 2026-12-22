@@ -7,10 +7,7 @@ use eyre::{Context as _, OptionExt as _};
 use futures::FutureExt as _;
 use irys_actors::{
     BlockValidationTracker, DataSyncService, StorageModuleService, StorageModuleServiceMessage,
-    block_discovery::{
-        BlockDiscoveryFacadeImpl, BlockDiscoveryMessage, BlockDiscoveryService,
-        BlockDiscoveryServiceInner,
-    },
+    block_discovery::{BlockDiscoveryFacadeImpl, BlockDiscoveryServiceInner},
     block_migration_service::BlockMigrationService,
     block_producer::BlockProducerCommand,
     block_tree_service::{BlockTreeLifecycleTimestamps, BlockTreeService, BlockTreeServiceMessage},
@@ -21,7 +18,6 @@ use irys_actors::{
         },
     },
     chunk_fetcher::{ChunkFetcherFactory, HttpChunkFetcher},
-    chunk_migration_service::ChunkMigrationService,
     mempool_guard::MempoolReadGuard,
     mempool_service::{MempoolService, MempoolServiceFacadeImpl},
     mining_bus::{MiningBus, MiningBusBroadcaster},
@@ -34,7 +30,6 @@ use irys_actors::{
     validation_service::ValidationService,
 };
 use irys_api_server::{API_VERSION, ApiState, create_listener, run_server};
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_database::DatabaseProvider;
 use irys_database::database;
 use irys_database::db::{IrysDatabaseExt as _, RethDbWrapper};
@@ -62,6 +57,7 @@ use irys_reward_curve::HalvingCurve;
 use irys_types::BlockHash;
 use irys_types::ToBase58 as _;
 use irys_types::chainspec::irys_chain_spec;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     BlockBody, CommitmentTransaction, CommitmentTypeV2, Config, ConsensusOptions, CorePinning,
     H256, IrysBlockHeader, IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender,
@@ -299,10 +295,6 @@ impl IrysNodeCtx {
         drop(self);
     }
 
-    pub fn get_http_port(&self) -> u16 {
-        self.config.node_config.http.bind_port
-    }
-
     /// Stop the VDF thread and send a message to all known partition actors to ignore any received VDF steps
     pub fn stop_mining(&self) -> eyre::Result<()> {
         // stop the VDF thread
@@ -463,12 +455,14 @@ const API_SERVER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const FORCED_API_SERVER_STOP_TIMEOUT: Duration = Duration::from_millis(250);
 /// Timeout for waiting on the actix server task to exit after stop is requested.
 const ACTIX_TASK_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout for draining in-flight block discovery tasks during graceful shutdown.
+const BLOCK_DISCOVERY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for stopping the gossip service during graceful shutdown.
 const GOSSIP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for the VDF thread to finish during graceful shutdown.
 const VDF_THREAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for the lifecycle task to complete its full shutdown sequence.
-/// Budget: API(5s) + gossip(5s) + VDF(10s) + service_set(~10 services × 10s) + reth tasks(10s).
+/// Budget: API(5s) + block_discovery(5s) + gossip(5s) + VDF(10s) + service_set(~10 services × 10s) + reth tasks(10s).
 /// Using 60s to cover typical case with margin; worst-case depends on service count.
 const RETH_THREAD_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1527,6 +1521,8 @@ impl IrysNode {
         let api_server_handle = actix_server.handle();
         let mut actix_task = runtime_handle.spawn(actix_server);
 
+        let block_discovery = irys_node_ctx.service_senders.block_discovery.clone();
+
         // Send IrysNodeCtx back to start()
         let early_shutdown = match irys_node_ctx_tx.send(Ok(irys_node_ctx)) {
             Ok(()) => None,
@@ -1642,6 +1638,23 @@ impl IrysNode {
                     Err(e) => error!("API server task failed after abort: {:?}", e),
                 }
             }
+        }
+
+        // Drain any in-flight block discovery task and reject new discoveries
+        // BEFORE stopping gossip or downstream actor services so an accepted
+        // block finishes `BlockPreValidated` and broadcasts while gossip is
+        // still alive.
+        info!(
+            shutdown.phase = "block_discovery_drain",
+            "Lifecycle shutdown phase"
+        );
+        match tokio::time::timeout(BLOCK_DISCOVERY_SHUTDOWN_TIMEOUT, block_discovery.shutdown())
+            .await
+        {
+            Ok(()) => debug!("Block discovery shutdown completed"),
+            Err(_) => warn!(
+                "Block discovery shutdown timed out after {BLOCK_DISCOVERY_SHUTDOWN_TIMEOUT:?}; proceeding with shutdown"
+            ),
         }
 
         // Stop gossip
@@ -1890,7 +1903,6 @@ impl IrysNode {
             config.consensus.block_tree_depth,
             u64::from(config.consensus.block_migration_depth),
             Arc::clone(&block_tree_cache),
-            service_senders.chunk_migration.clone(),
             service_senders.packing_sender(),
             service_senders.storage_modules.clone(),
             // Same gate as `/internal/*` and the durable producer: skip the
@@ -2004,14 +2016,8 @@ impl IrysNode {
             epoch_snapshot.finalized_partition_resize(block_index_guard.read())?;
         let logical_chunks = epoch_snapshot.partition_chunks();
 
-        let storage_modules = Self::init_storage_modules(
-            &config,
-            storage_module_infos,
-            Arc::clone(irys_db.consensus()),
-            logical_chunks,
-            finalized_resize,
-        )
-        .await?;
+        let storage_modules =
+            Self::init_storage_modules(&config, storage_module_infos, finalized_resize).await?;
         for module in storage_modules.read().unwrap().iter() {
             module.set_chain_identity(chain_identity.genesis_hash);
             module.set_partition_chunks(logical_chunks)?;
@@ -2141,17 +2147,6 @@ impl IrysNode {
             block_tree_guard.clone(),
         ));
 
-        // spawn the chunk migration service
-        let chunk_migration_handle = ChunkMigrationService::spawn_service(
-            receivers.chunk_migration,
-            block_index.clone(),
-            &storage_modules_guard,
-            irys_db.clone(),
-            service_senders.clone(),
-            &config,
-            runtime_handle.clone(),
-        );
-
         // Spawn the validation service (the VDF state it reads was created
         // above, before the block tree service)
         let (validation_handle, validation_enabled) = ValidationService::spawn_service(
@@ -2171,8 +2166,8 @@ impl IrysNode {
             Arc::clone(&reward_curve),
         );
 
-        // spawn block discovery
-        let block_discovery_handle = Self::init_block_discovery_service(
+        // Initialize the direct block discovery handle (no background actor task).
+        Self::init_block_discovery(
             &config,
             &irys_db,
             &service_senders,
@@ -2181,8 +2176,6 @@ impl IrysNode {
             &mempool_guard,
             &vdf_state_readonly,
             Arc::clone(&reward_curve),
-            receivers.block_discovery,
-            runtime_handle.clone(),
         );
 
         let block_discovery_facade =
@@ -2207,6 +2200,7 @@ impl IrysNode {
             storage_modules.clone(),
             block_index_guard.clone(),
             block_tree_guard.clone(),
+            irys_db.clone(),
             service_senders.clone(),
             &config,
             chain_identity,
@@ -2474,17 +2468,18 @@ impl IrysNode {
 
             // 2. Block production flow
             services.push(block_producer_handle);
-            services.push(block_discovery_handle);
 
             // 3. Validation
             services.push(validation_handle);
 
             // 4. Storage operations
+            // StorageModuleService runs block migration and delivers
+            // `OnBlockMigrated` to CacheService and `IndexesMigrated` to
+            // DataSyncService, so shut it down before both consumers.
             services.push(ingress_proof_sweep_handle);
-            services.push(chunk_cache_handle);
             services.push(storage_module_handle);
+            services.push(chunk_cache_handle);
             services.push(data_sync_handle);
-            services.push(chunk_migration_handle);
 
             // 5. Sync operations
             services.push(sync_service_handle);
@@ -2621,38 +2616,7 @@ impl IrysNode {
 
                 let _span = span.enter();
 
-                match core_pinning {
-                    CorePinning::Disabled => {
-                        info!("VDF core pinning disabled");
-                    }
-                    CorePinning::Auto => {
-                        if let Some(core_ids) = core_affinity::get_core_ids() {
-                            let pinned = core_ids.into_iter().any(|core| {
-                                if core_affinity::set_for_current(core) {
-                                    info!("VDF thread pinned to core {:?}", core);
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                            if !pinned {
-                                warn!(
-                                    "VDF core pinning failed: no core could be set, running unpinned"
-                                );
-                            }
-                        } else {
-                            warn!("VDF core pinning skipped: could not enumerate core IDs");
-                        }
-                    }
-                    CorePinning::Core(id) => {
-                        let core = core_affinity::CoreId { id };
-                        if core_affinity::set_for_current(core) {
-                            info!("VDF thread pinned to core {:?}", core);
-                        } else {
-                            warn!("Failed to pin VDF thread to core {}", id);
-                        }
-                    }
-                }
+                apply_vdf_core_pinning(core_pinning);
 
                 run_vdf(
                     &vdf_config,
@@ -2843,7 +2807,7 @@ impl IrysNode {
         (IrysPriceOracle::new(instances), handles)
     }
 
-    fn init_block_discovery_service(
+    fn init_block_discovery(
         config: &Config,
         irys_db: &DatabaseProvider,
         service_senders: &ServiceSenders,
@@ -2852,9 +2816,7 @@ impl IrysNode {
         mempool_guard: &MempoolReadGuard,
         vdf_steps_guard: &VdfStateReadonly,
         reward_curve: Arc<HalvingCurve>,
-        block_discovery_rx: UnboundedReceiver<Traced<BlockDiscoveryMessage>>,
-        runtime_handle: Handle,
-    ) -> TokioServiceHandle {
+    ) {
         let block_discovery_inner = BlockDiscoveryServiceInner {
             block_index_guard: block_index_guard.clone(),
             block_tree_guard: block_tree_guard.clone(),
@@ -2870,14 +2832,14 @@ impl IrysNode {
             // `vdf.parallel_verification_thread_limit` threads.
             pool: Arc::new(irys_vdf::build_verification_pool(&config.vdf)),
             vdf_steps_guard: vdf_steps_guard.clone(),
-            service_senders: service_senders.clone(),
+            block_tree_sender: service_senders.block_tree.clone(),
+            gossip_broadcast_sender: service_senders.gossip_broadcast.clone(),
+            validation_service_sender: service_senders.validation_service.clone(),
             reward_curve,
         };
-        BlockDiscoveryService::spawn_service(
-            Arc::new(block_discovery_inner),
-            block_discovery_rx,
-            runtime_handle,
-        )
+        service_senders
+            .block_discovery
+            .init(Arc::new(block_discovery_inner));
     }
 
     /// [`drive_verdict::read_startup_drives`] with the genesis hash from the
@@ -2900,15 +2862,11 @@ impl IrysNode {
     async fn init_storage_modules(
         config: &Config,
         storage_module_infos: Vec<StorageModuleInfo>,
-        consensus: Arc<irys_database::reth_db::DatabaseEnv>,
-        partition_chunks: u64,
         finalized_resize: Option<irys_types::partition_resize::PartitionResizeState>,
     ) -> eyre::Result<Arc<RwLock<Vec<Arc<StorageModule>>>>> {
         let storage_modules = crate::storage_module_init::open_storage_modules(
             config,
             storage_module_infos,
-            consensus,
-            partition_chunks,
             finalized_resize,
             #[cfg(test)]
             Duration::ZERO,
@@ -3051,6 +3009,51 @@ fn init_reth_db(
     let reth_node = RethNodeProvider(Arc::new(reth_node));
     let reth_db = reth_node.provider.database.db.clone();
     Ok((reth_node, reth_db))
+}
+
+fn apply_vdf_core_pinning(core_pinning: CorePinning) {
+    apply_vdf_core_pinning_with(
+        core_pinning,
+        core_affinity::get_core_ids,
+        core_affinity::set_for_current,
+    );
+}
+
+fn apply_vdf_core_pinning_with(
+    core_pinning: CorePinning,
+    get_core_ids: impl FnOnce() -> Option<Vec<core_affinity::CoreId>>,
+    mut set_for_current: impl FnMut(core_affinity::CoreId) -> bool,
+) {
+    match core_pinning {
+        CorePinning::Disabled => {
+            info!("VDF core pinning disabled");
+        }
+        CorePinning::Auto => {
+            if let Some(core_ids) = get_core_ids() {
+                let pinned = core_ids.into_iter().any(|core| {
+                    if set_for_current(core) {
+                        info!("VDF thread pinned to core {:?}", core);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !pinned {
+                    warn!("VDF core pinning failed: no core could be set, running unpinned");
+                }
+            } else {
+                warn!("VDF core pinning skipped: could not enumerate core IDs");
+            }
+        }
+        CorePinning::Core(id) => {
+            let core = core_affinity::CoreId { id };
+            if set_for_current(core) {
+                info!("VDF thread pinned to core {:?}", core);
+            } else {
+                warn!("Failed to pin VDF thread to core {}", id);
+            }
+        }
+    }
 }
 
 #[tracing::instrument(level = "trace", skip_all)]
@@ -3306,800 +3309,454 @@ mod tests {
     use super::*;
     use tokio::runtime::Handle;
 
-    fn v6_config_with_a_data_transaction()
-    -> (NodeConfig, irys_testing_utils::utils::tempfile::TempDir) {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::tables::ConsensusTables;
+    mod db_preflight {
+        use super::*;
+        use irys_database::metadata::MetadataKey;
+        use irys_database::migration::DatabaseMigrationError;
+        use irys_database::reth_db::mdbx::{DatabaseArguments, DatabaseFlags, WriteFlags};
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::reth_db::{DatabaseEnv, DatabaseEnvKind, DatabaseError};
+        use irys_database::tables::{
+            CacheMetadata, CacheTables, CachedDataRoots, ConsensusTables, IrysBlockHeaders,
+        };
         use irys_database::{
             IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
-
-        let dir = TempDirBuilder::new().build();
-        let mut config = NodeConfig::testing();
-        config.base_directory = dir.path().to_path_buf();
-        let db = open_or_create_db(
-            config.irys_consensus_data_dir(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open consensus");
-        db.update_eyre(|tx| {
-            set_database_schema_version(tx, DatabaseVersion::V6)?;
-            insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
-            Ok(())
-        })
-        .expect("seed V6 data transaction");
-        drop(db);
-        (config, dir)
-    }
-
-    #[test]
-    fn refusing_a_populated_v6_store_does_not_write_a_peer_key() {
-        let (config, _dir) = v6_config_with_a_data_transaction();
-        let key_path = config.peer_info_dir().join("peer_key.bin");
-        assert!(!key_path.exists());
-        let http = std::net::TcpListener::bind("127.0.0.1:0").expect("http listener");
-        let gossip = std::net::TcpListener::bind("127.0.0.1:0").expect("gossip listener");
-        let err = match IrysNode::new_with_listeners(config, http, gossip) {
-            Ok(_) => panic!("populated V6 must be refused"),
-            Err(err) => err,
+        use irys_types::{
+            Compact, ConsensusConfig, DataCommitment, DataTransactionHeader, DatabaseVersion, H256,
+            IrysBlockHeader,
         };
-        assert_eq!(
-            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
-            Some(
-                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-            )
-        );
-        assert!(
-            !key_path.exists(),
-            "a refused startup must not write peer_key.bin"
-        );
-    }
+        use std::path::Path;
 
-    #[test]
-    fn populated_v6_without_a_cache_dir_is_refused_before_the_cache_is_created() {
-        let (config, _dir) = v6_config_with_a_data_transaction();
-        let cache_dir = config.irys_cache_data_dir();
-        assert!(!cache_dir.exists());
-        let err = super::init_irys_db(&config).expect_err("populated V6 must be refused");
-        assert_eq!(
-            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
-            Some(
-                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-            )
-        );
-        assert!(
-            !cache_dir.exists(),
-            "refusing a populated V6 store must not create the cache dir"
-        );
-    }
+        fn temp_config() -> (irys_testing_utils::utils::tempfile::TempDir, NodeConfig) {
+            let dir = TempDirBuilder::new().build();
+            let mut config = NodeConfig::testing();
+            config.base_directory = dir.path().to_path_buf();
+            (dir, config)
+        }
 
-    #[test]
-    fn newer_cache_stamp_still_reports_populated_v6_data_transactions() {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::metadata::MetadataKey;
-        use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::reth_db::transaction::DbTxMut as _;
-        use irys_database::tables::{CacheMetadata, CacheTables};
-        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
-        use irys_types::DatabaseVersion;
+        fn open_args(cache: bool) -> DatabaseArguments {
+            let db_cfg = &NodeConfig::testing().database;
+            let args = if cache {
+                irys_database::cache_db_args(db_cfg).unwrap()
+            } else {
+                irys_database::consensus_db_args(db_cfg).unwrap()
+            };
+            args.with_log_level(None).with_exclusive(Some(false))
+        }
 
-        let (config, _dir) = v6_config_with_a_data_transaction();
-        let cache = open_or_create_db(
-            config.irys_cache_data_dir(),
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open cache");
-        cache
-            .update_eyre(|tx| {
-                tx.put::<CacheMetadata>(
-                    MetadataKey::DBSchemaVersion,
-                    (u32::from(DatabaseVersion::CURRENT) + 1)
-                        .to_le_bytes()
-                        .to_vec(),
-                )?;
-                Ok(())
-            })
-            .expect("stamp a newer cache");
-        drop(cache);
-
-        let err = super::init_irys_db(&config).expect_err("populated V6 must be refused");
-        assert_eq!(
-            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
-            Some(
-                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-            )
-        );
-    }
-
-    #[test]
-    fn v5_with_a_legacy_proof_after_a_clean_block_does_not_create_the_cache_dir() {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
-        use irys_database::reth_db::transaction::DbTxMut as _;
-        use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
-        use irys_database::{
-            IrysDatabaseArgs as _, open_or_create_db, set_database_schema_version,
-        };
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::Compact;
-        use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
-
-        let dir = TempDirBuilder::new().build();
-        let mut config = NodeConfig::testing();
-        config.base_directory = dir.path().to_path_buf();
-        let db = open_or_create_db(
-            config.irys_consensus_data_dir(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open consensus");
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.block_hash = H256::zero();
-        db.update_eyre(|tx| {
-            // The proof scan accepts only a version byte of 1. A new tag stops the scan.
-            let mut bytes = Vec::new();
-            Compact::to_compact(&block, &mut bytes);
-            tx.put::<RawTable<IrysBlockHeaders>>(
-                RawKey::new(block.block_hash),
-                RawValue::from_vec(bytes),
-            )?;
-            tx.put::<RawTable<IrysBlockHeaders>>(
-                RawKey::new(H256::repeat_byte(0x22)),
-                RawValue::from_vec(
-                    include_bytes!("../../database/fixtures/v5_publish_v1_proof_header.bin")
-                        .to_vec(),
-                ),
-            )?;
-            set_database_schema_version(tx, DatabaseVersion::V5)?;
-            Ok(())
-        })
-        .expect("seed V5 header with a later legacy proof");
-        drop(db);
-
-        let cache_dir = config.irys_cache_data_dir();
-        assert!(!cache_dir.exists());
-        let err = super::init_irys_db(&config)
-            .expect_err("a V5 store with a legacy proof must be refused");
-        assert_eq!(
-            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
-            Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
-        );
-        assert!(
-            !cache_dir.exists(),
-            "refusing a V5 store with a legacy proof must not create the cache dir"
-        );
-    }
-
-    #[test]
-    fn bad_v7_cache_without_consensus_does_not_create_the_consensus_dir() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        assert!(!consensus_dir.exists());
-        seed_bad_v7_cache(&config.irys_cache_data_dir());
-
-        let err = super::init_irys_db(&config).expect_err("a bad V7 cache must be refused");
-        assert!(err.to_string().contains("CachedDataRoots"), "{err}");
-        assert!(
-            !consensus_dir.exists(),
-            "refusing the cache must not create the consensus directory"
-        );
-    }
-
-    fn testing_config(dir: &std::path::Path) -> NodeConfig {
-        let mut config = NodeConfig::testing();
-        config.base_directory = dir.to_path_buf();
-        config
-    }
-
-    fn consensus_open_args() -> irys_database::reth_db::mdbx::DatabaseArguments {
-        irys_database::consensus_db_args(&NodeConfig::testing().database)
-            .expect("testing consensus args")
-            .with_log_level(None)
-            .with_exclusive(Some(false))
-    }
-
-    /// The child commits with `UtterlyNoSync` and exits without closing the
-    /// environment, so the next read-only open needs recovery.
-    fn leave_unsynced_consensus(path: &std::ffi::OsStr) -> ! {
-        use irys_database::reth_db::Database as _;
-
-        let path = std::path::Path::new(path);
-        let with_row = std::env::var_os("IRYS_UNSYNCED_MDBX_ROW").is_some();
-        let env = irys_database::reth_db::DatabaseEnv::open(
-            path,
-            irys_database::reth_db::DatabaseEnvKind::RW,
-            consensus_open_args(),
-        )
-        .expect("open env to leave unsynced");
-        // A commit with no page change does not leave an unsteady meta. A
-        // deleted row still commits, and the named table stays empty.
-        env.update(|tx| {
-            let db = tx
-                .inner()
-                .create_db(
-                    Some("IrysBlockHeaders"),
-                    irys_database::reth_db::mdbx::DatabaseFlags::empty(),
-                )
-                .map_err(|err| eyre::eyre!("create table: {err}"))?;
-            tx.inner()
-                .put(
-                    db.dbi(),
-                    b"k",
-                    b"v",
-                    irys_database::reth_db::mdbx::WriteFlags::empty(),
-                )
-                .map_err(|err| eyre::eyre!("put row: {err}"))?;
-            if !with_row {
-                tx.inner()
-                    .del(db.dbi(), b"k", None)
-                    .map_err(|err| eyre::eyre!("delete row: {err}"))?;
+        fn open_db(path: &Path, cache: bool) -> DatabaseEnv {
+            let args = DatabaseArguments::irys_testing().unwrap();
+            if cache {
+                open_or_create_db(path, CacheTables::ALL, args).unwrap()
+            } else {
+                open_or_create_db(path, ConsensusTables::ALL, args).unwrap()
             }
-            Ok::<(), eyre::Report>(())
-        })
-        .expect("commit")
-        .expect("seed");
-        std::fs::write(path.join("left-unsynced"), b"1").expect("marker");
-        std::mem::forget(env);
-        unsafe extern "C" {
-            fn _exit(status: i32) -> !;
         }
-        unsafe { _exit(0) }
-    }
 
-    fn spawn_unsynced_consensus(path: &std::path::Path, with_row: bool, test_name: &str) {
-        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
-        cmd.env("IRYS_UNSYNCED_MDBX_PATH", path);
-        if with_row {
-            cmd.env("IRYS_UNSYNCED_MDBX_ROW", "1");
-        } else {
-            cmd.env_remove("IRYS_UNSYNCED_MDBX_ROW");
+        fn open_raw_env(path: &Path, rw: bool, cache: bool) -> DatabaseEnv {
+            if rw {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            let kind = if rw {
+                DatabaseEnvKind::RW
+            } else {
+                DatabaseEnvKind::RO
+            };
+            DatabaseEnv::open(path, kind, open_args(cache)).unwrap()
         }
-        cmd.args(["--exact", test_name, "--test-threads", "1"]);
-        let output = cmd.output().expect("spawn unsynced child");
-        assert!(
-            output.status.success(),
-            "unsynced child failed: status {} stderr {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            path.join("left-unsynced").is_file(),
-            "child exited before the unsynced commit"
-        );
-    }
 
-    fn assert_consensus_wants_recovery(path: &std::path::Path) {
-        let err = irys_database::reth_db::DatabaseEnv::open(
-            path,
-            irys_database::reth_db::DatabaseEnvKind::RO,
-            consensus_open_args(),
-        )
-        .expect_err("read-only open of an unsynced env");
-        assert!(
-            irys_database::migration::is_wanna_recovery(&err),
-            "expected MDBX recovery, got {err:?}"
-        );
-    }
-
-    fn seed_bad_v7_cache(path: &std::path::Path) {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
-        use irys_database::reth_db::transaction::DbTxMut as _;
-        use irys_database::tables::{CacheTables, CachedDataRoots};
-        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
-        use irys_types::{DataCommitment, DatabaseVersion, H256};
-
-        let cache = open_or_create_db(
-            path,
-            CacheTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open cache");
-        cache
-            .update_eyre(|tx| {
-                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
-                tx.put::<RawTable<CachedDataRoots>>(
-                    RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
-                    RawValue::from_vec(vec![0, 0x80]),
-                )?;
-                Ok(())
-            })
-            .expect("seed a tagged V7 cache row");
-    }
-
-    #[test]
-    fn existing_v8_pair_opens_without_scanning_consensus() {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::open_or_create_db;
-        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
-        use irys_database::reth_db::transaction::DbTxMut as _;
-        use irys_database::tables::{CacheTables, ConsensusTables, IrysBlockHeaders};
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{DatabaseVersion, H256};
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus = open_or_create_db(
-            config.irys_consensus_data_dir(),
-            ConsensusTables::ALL,
-            irys_database::consensus_db_args(&config.database).expect("consensus args"),
-        )
-        .expect("open consensus");
-        let cache = open_or_create_db(
-            config.irys_cache_data_dir(),
-            CacheTables::ALL,
-            irys_database::cache_db_args(&config.database).expect("cache args"),
-        )
-        .expect("open cache");
-        consensus
-            .update_eyre(|tx| {
-                irys_database::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                // A corrupt row would fail a full-table scan; an already-V8 DB
-                // opens in O(1) without scanning tables.
-                tx.put::<RawTable<IrysBlockHeaders>>(
-                    RawKey::new(H256::repeat_byte(0xAA)),
-                    RawValue::from_vec(vec![0xFF, 0x00]),
-                )?;
-                Ok(())
-            })
-            .expect("stamp consensus V8");
-        cache
-            .update_eyre(|tx| {
-                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                Ok(())
-            })
-            .expect("stamp cache V8");
-        drop(cache);
-        drop(consensus);
-
-        let db = super::init_irys_db(&config).expect("open an existing V8 pair in O(1)");
-        assert_current_pair(&db);
-    }
-
-    #[test]
-    fn empty_env_without_named_tables_opens_through_init() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
-
-        super::init_irys_db(&config).expect("an empty store with no named tables must open");
-    }
-
-    #[test]
-    fn rows_without_a_metadata_table_are_refused_through_init() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        let cache_dir = config.irys_cache_data_dir();
-        write_raw_row(&consensus_dir, "IrysBlockHeaders", consensus_open_args());
-
-        let err = super::init_irys_db(&config)
-            .expect_err("a named table with a row and no metadata table must be refused");
-        assert!(
-            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
-                .is_some(),
-            "got: {err}"
-        );
-        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
-    }
-
-    fn cache_open_args() -> irys_database::reth_db::mdbx::DatabaseArguments {
-        irys_database::cache_db_args(&NodeConfig::testing().database)
-            .expect("testing cache args")
-            .with_log_level(None)
-            .with_exclusive(Some(false))
-    }
-
-    fn create_bare_env(
-        path: &std::path::Path,
-        args: irys_database::reth_db::mdbx::DatabaseArguments,
-    ) {
-        std::fs::create_dir_all(path).expect("database directory");
-        let env = irys_database::reth_db::DatabaseEnv::open(
-            path,
-            irys_database::reth_db::DatabaseEnvKind::RW,
-            args,
-        )
-        .expect("create an env with no named tables");
-        drop(env);
-    }
-
-    fn write_raw_row(
-        path: &std::path::Path,
-        table: &str,
-        args: irys_database::reth_db::mdbx::DatabaseArguments,
-    ) {
-        use irys_database::reth_db::Database as _;
-
-        std::fs::create_dir_all(path).expect("database directory");
-        let env = irys_database::reth_db::DatabaseEnv::open(
-            path,
-            irys_database::reth_db::DatabaseEnvKind::RW,
-            args,
-        )
-        .expect("create env");
-        env.update(|tx| {
-            let db = tx
-                .inner()
-                .create_db(
-                    Some(table),
-                    irys_database::reth_db::mdbx::DatabaseFlags::empty(),
-                )
-                .map_err(|err| eyre::eyre!("create table: {err}"))?;
-            tx.inner()
-                .put(
-                    db.dbi(),
-                    b"k",
-                    b"v",
-                    irys_database::reth_db::mdbx::WriteFlags::empty(),
-                )
-                .map_err(|err| eyre::eyre!("put row: {err}"))?;
-            Ok::<(), eyre::Report>(())
-        })
-        .expect("write txn")
-        .expect("seed one row");
-        drop(env);
-    }
-
-    fn schema_table_is_missing(path: &std::path::Path, cache: bool) -> bool {
-        use irys_database::reth_db::Database as _;
-
-        let args = if cache {
-            cache_open_args()
-        } else {
-            consensus_open_args()
-        };
-        let env = irys_database::reth_db::DatabaseEnv::open(
-            path,
-            irys_database::reth_db::DatabaseEnvKind::RO,
-            args,
-        )
-        .expect("reopen the store");
-        let read = if cache {
-            env.view(irys_database::cache_database_schema_version)
-        } else {
-            env.view(irys_database::database_schema_version)
-        };
-        match read {
-            Ok(Ok(_)) => false,
-            Ok(Err(err)) | Err(err) => irys_database::migration::is_missing_named_table(&err),
+        fn v6_config_with_a_data_transaction()
+        -> (irys_testing_utils::utils::tempfile::TempDir, NodeConfig) {
+            let (dir, config) = temp_config();
+            open_db(&config.irys_consensus_data_dir(), false)
+                .update_eyre(|tx| {
+                    set_database_schema_version(tx, DatabaseVersion::V6)?;
+                    insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+                    Ok(())
+                })
+                .unwrap();
+            (dir, config)
         }
-    }
 
-    fn stamp_opened_cache(path: &std::path::Path, version: irys_types::DatabaseVersion) {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::open_or_create_db;
-        use irys_database::tables::CacheTables;
-
-        let cache = open_or_create_db(
-            path,
-            CacheTables::ALL,
-            irys_database::cache_db_args(&NodeConfig::testing().database).expect("cache args"),
-        )
-        .expect("open cache");
-        cache
-            .update_eyre(|tx| {
-                irys_database::set_cache_database_schema_version(tx, version)?;
-                Ok(())
-            })
-            .expect("stamp cache");
-    }
-
-    fn assert_current_pair(db: &irys_database::DatabaseProvider) {
-        use irys_database::reth_db::Database as _;
-        use irys_types::DatabaseVersion;
-
-        let consensus = db
-            .view(irys_database::database_schema_version)
-            .expect("consensus tx")
-            .expect("consensus stamp");
-        let cache = db
-            .cache()
-            .view(irys_database::cache_database_schema_version)
-            .expect("cache tx")
-            .expect("cache stamp");
-        assert_eq!(consensus, Some(u32::from(DatabaseVersion::CURRENT)));
-        assert_eq!(cache, Some(u32::from(DatabaseVersion::CURRENT)));
-    }
-
-    /// An empty consensus file has no `Metadata` table. A V7 or V8 cache must not
-    /// make that missing table a hard error.
-    #[rstest::rstest]
-    #[case::v7(irys_types::DatabaseVersion::V7)]
-    #[case::v8(irys_types::DatabaseVersion::CURRENT)]
-    fn empty_consensus_with_stamped_cache_opens_through_init(
-        #[case] cache_version: irys_types::DatabaseVersion,
-    ) {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
-        stamp_opened_cache(&config.irys_cache_data_dir(), cache_version);
-
-        let db = super::init_irys_db(&config)
-            .expect("an empty consensus store paired with a stamped cache must open");
-        assert_current_pair(&db);
-    }
-
-    /// A crash can leave the cache file before `CacheMetadata` exists.
-    /// A current consensus store must still open that empty cache.
-    #[test]
-    fn current_consensus_with_empty_cache_opens_through_init() {
-        use irys_database::db::IrysDatabaseExt as _;
-        use irys_database::open_or_create_db;
-        use irys_database::tables::ConsensusTables;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::DatabaseVersion;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus = open_or_create_db(
-            config.irys_consensus_data_dir(),
-            ConsensusTables::ALL,
-            irys_database::consensus_db_args(&config.database).expect("consensus args"),
-        )
-        .expect("open consensus");
-        consensus
-            .update_eyre(|tx| {
-                irys_database::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                Ok(())
-            })
-            .expect("stamp consensus");
-        drop(consensus);
-        create_bare_env(&config.irys_cache_data_dir(), cache_open_args());
-        assert!(
-            schema_table_is_missing(&config.irys_cache_data_dir(), true),
-            "the cache fixture must have no CacheMetadata table"
-        );
-
-        let db = super::init_irys_db(&config)
-            .expect("a current consensus store with an empty unstamped cache must open");
-        assert_current_pair(&db);
-    }
-
-    /// A cache row with no `CacheMetadata` table is refused before the
-    /// consensus directory is created.
-    #[test]
-    fn populated_cache_without_metadata_does_not_create_consensus() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        let cache_dir = config.irys_cache_data_dir();
-        assert!(!consensus_dir.exists());
-        write_raw_row(&cache_dir, "CachedDataRoots", cache_open_args());
-        assert!(schema_table_is_missing(&cache_dir, true));
-
-        let err = super::init_irys_db(&config)
-            .expect_err("a populated cache with no metadata table must be refused");
-        assert!(
-            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
-                .is_some(),
-            "got: {err}"
-        );
-        assert!(
-            !consensus_dir.exists(),
-            "refusal must not create the consensus directory"
-        );
-        assert!(
-            schema_table_is_missing(&cache_dir, true),
-            "refusal must not create CacheMetadata"
-        );
-    }
-
-    /// One row in a table outside the fixed name list, and no `Metadata` table.
-    /// Startup must refuse before it creates `Metadata` or the cache store.
-    #[test]
-    fn unknown_table_without_metadata_is_refused_before_init_writes() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        let cache_dir = config.irys_cache_data_dir();
-        write_raw_row(&consensus_dir, "OutsideIrysTables", consensus_open_args());
-        assert!(schema_table_is_missing(&consensus_dir, false));
-
-        let err = super::init_irys_db(&config)
-            .expect_err("a row in an unknown table with no metadata table must be refused");
-        assert!(
-            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
-                .is_some(),
-            "got: {err}"
-        );
-        assert!(
-            schema_table_is_missing(&consensus_dir, false),
-            "refusal must not create Metadata"
-        );
-        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
-    }
-
-    #[test]
-    fn directory_at_the_cache_file_does_not_create_consensus() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        let cache_file = config.irys_cache_data_dir().join("mdbx.dat");
-        std::fs::create_dir_all(&cache_file).expect("directory where mdbx.dat would be");
-        assert!(!consensus_dir.exists());
-
-        let err = super::init_irys_db(&config).expect_err("a directory is not a database file");
-        assert!(
-            !consensus_dir.exists(),
-            "a directory at the cache file must not create the consensus dir, got: {err}"
-        );
-        assert!(
-            err.to_string().contains("not a database file"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn corrupt_consensus_file_keeps_the_database_error() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        let cache_dir = config.irys_cache_data_dir();
-        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
-        std::fs::write(consensus_dir.join("mdbx.dat"), b"not a database").expect("bad file");
-
-        let err = super::init_irys_db(&config).expect_err("a corrupt file must not open");
-        assert!(
-            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
-                .is_some(),
-            "the MDBX error code must survive preflight, got: {err}"
-        );
-        assert!(
-            !cache_dir.exists(),
-            "the failed open must not create the cache"
-        );
-    }
-
-    #[test]
-    fn unsynced_empty_consensus_opens_through_init() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
-            leave_unsynced_consensus(&path);
+        fn seed_bad_v7_cache(path: &Path) {
+            open_db(path, true)
+                .update_eyre(|tx| {
+                    irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                    tx.put::<RawTable<CachedDataRoots>>(
+                        RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
+                        RawValue::from_vec(vec![0, 0x80]),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
         }
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
-        spawn_unsynced_consensus(
-            &consensus_dir,
-            false,
-            "chain::tests::unsynced_empty_consensus_opens_through_init",
-        );
-        assert_consensus_wants_recovery(&consensus_dir);
 
-        super::init_irys_db(&config).expect("recovery of an empty unsynced env must open");
-    }
-
-    /// The second open does not repair the file. The caller still receives the
-    /// MDBX recovery code and the store path.
-    #[test]
-    fn unsynced_consensus_without_retry_returns_the_recovery_code() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
-            leave_unsynced_consensus(&path);
+        fn write_raw_row(path: &Path, table: &str, cache: bool) {
+            open_raw_env(path, true, cache)
+                .update(|tx| {
+                    let db = tx
+                        .inner()
+                        .create_db(Some(table), DatabaseFlags::empty())
+                        .map_err(|e| eyre::eyre!("{e}"))?;
+                    tx.inner()
+                        .put(db.dbi(), b"k", b"v", WriteFlags::empty())
+                        .map_err(|e| eyre::eyre!("{e}"))?;
+                    Ok::<(), eyre::Report>(())
+                })
+                .unwrap()
+                .unwrap();
         }
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        let cache_dir = config.irys_cache_data_dir();
-        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
-        spawn_unsynced_consensus(
-            &consensus_dir,
-            false,
-            "chain::tests::unsynced_consensus_without_retry_returns_the_recovery_code",
-        );
-        assert_consensus_wants_recovery(&consensus_dir);
 
-        let err = irys_database::migration::check_existing_store_pair_without_recovery(
-            &consensus_dir,
-            &cache_dir,
-            irys_database::consensus_db_args(&config.database).expect("consensus args"),
-            irys_database::cache_db_args(&config.database).expect("cache args"),
-        )
-        .expect_err("a no-retry open of an unsynced store must fail");
-        assert!(
-            err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<irys_database::reth_db::DatabaseError>()
+        fn schema_table_is_missing(path: &Path, cache: bool) -> bool {
+            let env = open_raw_env(path, false, cache);
+            let read = if cache {
+                env.view(irys_database::cache_database_schema_version)
+            } else {
+                env.view(irys_database::database_schema_version)
+            };
+            match read {
+                Ok(Ok(_)) => false,
+                Ok(Err(err)) | Err(err) => irys_database::migration::is_missing_named_table(&err),
+            }
+        }
+
+        fn assert_current_pair(db: &irys_database::DatabaseProvider) {
+            let cur = Some(u32::from(DatabaseVersion::CURRENT));
+            assert_eq!(
+                db.view(irys_database::database_schema_version)
+                    .unwrap()
+                    .unwrap(),
+                cur
+            );
+            assert_eq!(
+                db.cache()
+                    .view(irys_database::cache_database_schema_version)
+                    .unwrap()
+                    .unwrap(),
+                cur
+            );
+        }
+
+        /// The child commits with `UtterlyNoSync` and exits without closing the
+        /// environment, so the next read-only open needs recovery.
+        fn leave_unsynced_consensus(path: &std::ffi::OsStr) -> ! {
+            let path = Path::new(path);
+            let with_row = std::env::var_os("IRYS_UNSYNCED_MDBX_ROW").is_some();
+            let env = open_raw_env(path, true, false);
+            // A commit with no page change does not leave an unsteady meta. A
+            // deleted row still commits, and the named table stays empty.
+            env.update(|tx| {
+                let db = tx
+                    .inner()
+                    .create_db(Some("IrysBlockHeaders"), DatabaseFlags::empty())
+                    .map_err(|e| eyre::eyre!("{e}"))?;
+                tx.inner()
+                    .put(db.dbi(), b"k", b"v", WriteFlags::empty())
+                    .map_err(|e| eyre::eyre!("{e}"))?;
+                if !with_row {
+                    tx.inner()
+                        .del(db.dbi(), b"k", None)
+                        .map_err(|e| eyre::eyre!("{e}"))?;
+                }
+                Ok::<(), eyre::Report>(())
+            })
+            .unwrap()
+            .unwrap();
+            std::fs::write(path.join("left-unsynced"), b"1").unwrap();
+            std::mem::forget(env);
+            unsafe extern "C" {
+                fn _exit(status: i32) -> !;
+            }
+            unsafe { _exit(0) }
+        }
+
+        fn spawn_unsynced_consensus(path: &Path, with_row: bool, test_name: &str) {
+            std::fs::create_dir_all(path).unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.env("IRYS_UNSYNCED_MDBX_PATH", path);
+            if with_row {
+                cmd.env("IRYS_UNSYNCED_MDBX_ROW", "1");
+            } else {
+                cmd.env_remove("IRYS_UNSYNCED_MDBX_ROW");
+            }
+            let output = cmd
+                .args(["--exact", test_name, "--test-threads", "1"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "unsynced child failed: {} {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(path.join("left-unsynced").is_file());
+        }
+
+        fn assert_consensus_wants_recovery(path: &Path) {
+            let err = DatabaseEnv::open(path, DatabaseEnvKind::RO, open_args(false)).unwrap_err();
+            assert!(irys_database::migration::is_wanna_recovery(&err), "{err:?}");
+        }
+
+        #[test]
+        fn populated_v6_store_refusals() {
+            // 1. Refused startup via IrysNode::new_with_listeners must not write peer_key.bin.
+            let (_d1, cfg) = v6_config_with_a_data_transaction();
+            let key_path = cfg.peer_info_dir().join("peer_key.bin");
+            assert!(!key_path.exists());
+            let (http, gossip) = (
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            );
+            let err = IrysNode::new_with_listeners(cfg, http, gossip)
+                .err()
+                .unwrap();
+            assert_eq!(
+                err.downcast_ref::<DatabaseMigrationError>(),
+                Some(&DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+            );
+            assert!(!key_path.exists());
+
+            // 2. Refusal without a cache dir must not create the cache dir.
+            let (_d2, cfg) = v6_config_with_a_data_transaction();
+            assert!(!cfg.irys_cache_data_dir().exists());
+            let err = init_irys_db(&cfg).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<DatabaseMigrationError>(),
+                Some(&DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+            );
+            assert!(!cfg.irys_cache_data_dir().exists());
+
+            // 3. A newer cache stamp still reports populated V6 data transactions.
+            let (_d3, cfg) = v6_config_with_a_data_transaction();
+            open_db(&cfg.irys_cache_data_dir(), true)
+                .update_eyre(|tx| {
+                    tx.put::<CacheMetadata>(
+                        MetadataKey::DBSchemaVersion,
+                        (u32::from(DatabaseVersion::CURRENT) + 1)
+                            .to_le_bytes()
+                            .to_vec(),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                init_irys_db(&cfg)
+                    .unwrap_err()
+                    .downcast_ref::<DatabaseMigrationError>(),
+                Some(&DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+            );
+        }
+
+        #[test]
+        fn v5_legacy_proof_and_bad_v7_cache_refusals() {
+            // 1. V5 with clean H256::zero block + later legacy proof refuses without creating cache dir.
+            let (_d1, cfg) = temp_config();
+            let mut block = IrysBlockHeader::new_mock_header();
+            block.block_hash = H256::zero();
+            open_db(&cfg.irys_consensus_data_dir(), false)
+                .update_eyre(|tx| {
+                    // The proof scan accepts only a version byte of 1. A new tag stops the scan.
+                    let mut bytes = Vec::new();
+                    Compact::to_compact(&block, &mut bytes);
+                    tx.put::<RawTable<IrysBlockHeaders>>(
+                        RawKey::new(block.block_hash),
+                        RawValue::from_vec(bytes),
+                    )?;
+                    tx.put::<RawTable<IrysBlockHeaders>>(
+                        RawKey::new(H256::repeat_byte(0x22)),
+                        RawValue::from_vec(
+                            include_bytes!(
+                                "../../database/fixtures/v5_publish_v1_proof_header.bin"
+                            )
+                            .to_vec(),
+                        ),
+                    )?;
+                    set_database_schema_version(tx, DatabaseVersion::V5)?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!cfg.irys_cache_data_dir().exists());
+            assert_eq!(
+                init_irys_db(&cfg)
+                    .unwrap_err()
+                    .downcast_ref::<DatabaseMigrationError>(),
+                Some(&DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+            );
+            assert!(!cfg.irys_cache_data_dir().exists());
+
+            // 2. Bad V7 cache without consensus refuses before consensus dir is created.
+            let (_d2, cfg) = temp_config();
+            assert!(!cfg.irys_consensus_data_dir().exists());
+            seed_bad_v7_cache(&cfg.irys_cache_data_dir());
+            assert!(
+                init_irys_db(&cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("CachedDataRoots")
+            );
+            assert!(!cfg.irys_consensus_data_dir().exists());
+        }
+
+        #[test]
+        fn existing_v8_and_bare_store_pairs_open_through_init() {
+            // 1. Existing V8 pair opens in O(1) without scanning tables (corrupt row ignored).
+            let (_d1, cfg) = temp_config();
+            open_db(&cfg.irys_consensus_data_dir(), false)
+                .update_eyre(|tx| {
+                    set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                    tx.put::<RawTable<IrysBlockHeaders>>(
+                        RawKey::new(H256::repeat_byte(0xAA)),
+                        RawValue::from_vec(vec![0xFF, 0x00]),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            open_db(&cfg.irys_cache_data_dir(), true)
+                .update(|tx| {
+                    irys_database::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)
+                })
+                .unwrap()
+                .unwrap();
+            assert_current_pair(&init_irys_db(&cfg).unwrap());
+
+            // 2. Bare consensus env without named tables opens.
+            let (_d2, cfg) = temp_config();
+            drop(open_raw_env(&cfg.irys_consensus_data_dir(), true, false));
+            init_irys_db(&cfg).unwrap();
+
+            // 3. Bare consensus env paired with a V7 or V8 stamped cache opens.
+            for cache_version in [DatabaseVersion::V7, DatabaseVersion::CURRENT] {
+                let (_d, cfg) = temp_config();
+                drop(open_raw_env(&cfg.irys_consensus_data_dir(), true, false));
+                open_db(&cfg.irys_cache_data_dir(), true)
+                    .update(|tx| {
+                        irys_database::set_cache_database_schema_version(tx, cache_version)
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_current_pair(&init_irys_db(&cfg).unwrap());
+            }
+
+            // 4. Current consensus paired with a bare unstamped cache (crash before CacheMetadata) opens.
+            let (_d4, cfg) = temp_config();
+            open_db(&cfg.irys_consensus_data_dir(), false)
+                .update(|tx| set_database_schema_version(tx, DatabaseVersion::CURRENT))
+                .unwrap()
+                .unwrap();
+            drop(open_raw_env(&cfg.irys_cache_data_dir(), true, true));
+            assert!(schema_table_is_missing(&cfg.irys_cache_data_dir(), true));
+            assert_current_pair(&init_irys_db(&cfg).unwrap());
+        }
+
+        #[test]
+        fn missing_metadata_and_corrupt_store_refusals() {
+            // 1. Named/unknown tables with rows and no Metadata/CacheMetadata are refused before writes.
+            for (table, is_cache) in [
+                ("IrysBlockHeaders", false),
+                ("OutsideIrysTables", false),
+                ("CachedDataRoots", true),
+            ] {
+                let (_d, cfg) = temp_config();
+                let (target, other) = if is_cache {
+                    (cfg.irys_cache_data_dir(), cfg.irys_consensus_data_dir())
+                } else {
+                    (cfg.irys_consensus_data_dir(), cfg.irys_cache_data_dir())
+                };
+                write_raw_row(&target, table, is_cache);
+                assert!(schema_table_is_missing(&target, is_cache) && !other.exists());
+                assert!(
+                    init_irys_db(&cfg)
+                        .unwrap_err()
+                        .downcast_ref::<DatabaseError>()
+                        .is_some()
+                );
+                assert!(!other.exists() && schema_table_is_missing(&target, is_cache));
+            }
+
+            // 2. Directory at cache mdbx.dat refuses without creating consensus dir.
+            let (_d2, cfg) = temp_config();
+            std::fs::create_dir_all(cfg.irys_cache_data_dir().join("mdbx.dat")).unwrap();
+            let err = init_irys_db(&cfg).unwrap_err();
+            assert!(!cfg.irys_consensus_data_dir().exists());
+            assert!(err.to_string().contains("not a database file"), "{err}");
+
+            // 3. Corrupt consensus file preserves DatabaseError without creating cache dir.
+            let (_d3, cfg) = temp_config();
+            let consensus_dir = cfg.irys_consensus_data_dir();
+            std::fs::create_dir_all(&consensus_dir).unwrap();
+            std::fs::write(consensus_dir.join("mdbx.dat"), b"not a database").unwrap();
+            assert!(
+                init_irys_db(&cfg)
+                    .unwrap_err()
+                    .downcast_ref::<DatabaseError>()
+                    .is_some()
+            );
+            assert!(!cfg.irys_cache_data_dir().exists());
+        }
+
+        #[test]
+        fn unsynced_consensus_recovery_scenarios() {
+            const SELF_TEST: &str =
+                "chain::tests::db_preflight::unsynced_consensus_recovery_scenarios";
+            if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+                leave_unsynced_consensus(&path);
+            }
+
+            // 1. Unsynced empty consensus recovers and opens through init_irys_db.
+            let (_d1, cfg) = temp_config();
+            spawn_unsynced_consensus(&cfg.irys_consensus_data_dir(), false, SELF_TEST);
+            assert_consensus_wants_recovery(&cfg.irys_consensus_data_dir());
+            init_irys_db(&cfg).unwrap();
+
+            // 2. No-retry check returns MDBX recovery code + store path without creating cache.
+            let (_d2, cfg) = temp_config();
+            let (c_dir, cache_dir) = (cfg.irys_consensus_data_dir(), cfg.irys_cache_data_dir());
+            spawn_unsynced_consensus(&c_dir, false, SELF_TEST);
+            assert_consensus_wants_recovery(&c_dir);
+            let err = irys_database::migration::check_existing_store_pair_without_recovery(
+                &c_dir,
+                &cache_dir,
+                irys_database::consensus_db_args(&cfg.database).unwrap(),
+                irys_database::cache_db_args(&cfg.database).unwrap(),
+            )
+            .unwrap_err();
+            assert!(err.chain().any(|c| {
+                c.downcast_ref::<DatabaseError>()
                     .is_some_and(irys_database::migration::is_wanna_recovery)
-            }),
-            "{err:?}"
-        );
-        assert!(
-            err.to_string()
-                .contains(&consensus_dir.display().to_string()),
-            "{err}"
-        );
-        assert!(
-            !cache_dir.exists(),
-            "the no-retry refusal must not create the cache"
-        );
-    }
+            }));
+            assert!(err.to_string().contains(&c_dir.display().to_string()) && !cache_dir.exists());
 
-    #[test]
-    fn unsynced_rows_without_metadata_are_refused_after_recovery() {
-        use irys_testing_utils::utils::TempDirBuilder;
+            // 3. Unsynced rows without metadata are refused after recovery; later RO open succeeds.
+            let (_d3, cfg) = temp_config();
+            let c_dir = cfg.irys_consensus_data_dir();
+            spawn_unsynced_consensus(&c_dir, true, SELF_TEST);
+            assert_consensus_wants_recovery(&c_dir);
+            assert!(
+                init_irys_db(&cfg)
+                    .unwrap_err()
+                    .downcast_ref::<DatabaseError>()
+                    .is_some()
+            );
+            assert!(!cfg.irys_cache_data_dir().exists());
+            open_raw_env(&c_dir, false, false);
 
-        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
-            leave_unsynced_consensus(&path);
+            // 4. Readable bad V7 cache is refused before consensus recovery runs.
+            let (_d4, cfg) = temp_config();
+            let c_dir = cfg.irys_consensus_data_dir();
+            spawn_unsynced_consensus(&c_dir, false, SELF_TEST);
+            assert_consensus_wants_recovery(&c_dir);
+            seed_bad_v7_cache(&cfg.irys_cache_data_dir());
+            assert!(
+                init_irys_db(&cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("CachedDataRoots")
+            );
+            assert_consensus_wants_recovery(&c_dir);
         }
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        let cache_dir = config.irys_cache_data_dir();
-        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
-        spawn_unsynced_consensus(
-            &consensus_dir,
-            true,
-            "chain::tests::unsynced_rows_without_metadata_are_refused_after_recovery",
-        );
-        assert_consensus_wants_recovery(&consensus_dir);
-
-        let err = super::init_irys_db(&config)
-            .expect_err("rows without metadata must still be refused after recovery");
-        assert!(
-            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
-                .is_some(),
-            "got: {err}"
-        );
-        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
-        irys_database::reth_db::DatabaseEnv::open(
-            &consensus_dir,
-            irys_database::reth_db::DatabaseEnvKind::RO,
-            consensus_open_args(),
-        )
-        .expect("recovery runs before the row refusal, so a later read-only open works");
-    }
-
-    #[test]
-    fn readable_bad_cache_is_refused_before_consensus_recovery() {
-        use irys_testing_utils::utils::TempDirBuilder;
-
-        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
-            leave_unsynced_consensus(&path);
-        }
-        let dir = TempDirBuilder::new().build();
-        let config = testing_config(dir.path());
-        let consensus_dir = config.irys_consensus_data_dir();
-        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
-        spawn_unsynced_consensus(
-            &consensus_dir,
-            false,
-            "chain::tests::readable_bad_cache_is_refused_before_consensus_recovery",
-        );
-        assert_consensus_wants_recovery(&consensus_dir);
-        seed_bad_v7_cache(&config.irys_cache_data_dir());
-
-        let err = super::init_irys_db(&config).expect_err("a bad V7 cache must be refused");
-        assert!(err.to_string().contains("CachedDataRoots"), "{err}");
-        assert_consensus_wants_recovery(&consensus_dir);
     }
 
     mod vdf_free_run {
@@ -4109,22 +3766,17 @@ mod tests {
         /// The shipped default, under which the multiple is the binding bound.
         const BUDGET: Duration = Duration::from_secs(15);
 
-        /// At or under the target the free-run is unambiguously worth keeping —
-        /// this is the mining node's own operating point.
         #[test]
-        fn allowed_at_and_under_chain_rate() {
+        fn free_run_bounds_headroom_and_scaling() {
+            // At and under chain rate (mining node operating point).
             assert!(vdf_free_run_allowed(
                 Duration::from_millis(200),
                 TARGET,
                 BUDGET
             ));
             assert!(vdf_free_run_allowed(TARGET, TARGET, BUDGET));
-        }
 
-        /// The boundary is inclusive, so a machine measured exactly at the
-        /// multiple keeps free-running rather than flapping on rounding.
-        #[test]
-        fn boundary_is_inclusive() {
+            // Boundary is inclusive so a machine measured at the multiple does not flap.
             let boundary = TARGET * MAX_FREE_RUN_STEP_MULTIPLE;
             assert!(vdf_free_run_allowed(boundary, TARGET, BUDGET));
             assert!(!vdf_free_run_allowed(
@@ -4132,147 +3784,139 @@ mod tests {
                 TARGET,
                 BUDGET
             ));
-        }
 
-        /// An operator who lowers `vdf.progress_timeout_secs` below the fixed
-        /// multiple gets the tighter bound. Without this the cutoff would permit
-        /// a free-run whose every step outlasts the budget, freezing the step
-        /// counter and tripping the never-mislabel panic at the tip.
-        #[test]
-        fn a_lowered_stall_budget_binds_before_the_multiple() {
-            let budget = Duration::from_secs(6);
-            // 2/3 of a 6s budget, so the boundary sits at 4s.
-            assert!(vdf_free_run_allowed(Duration::from_secs(4), TARGET, budget));
+            // A lowered stall budget binds before the multiple (2/3 of 6s = 4s).
+            let short_budget = Duration::from_secs(6);
+            assert!(vdf_free_run_allowed(
+                Duration::from_secs(4),
+                TARGET,
+                short_budget
+            ));
             assert!(!vdf_free_run_allowed(
                 Duration::from_millis(4001),
                 TARGET,
-                budget
+                short_budget
             ));
-            // Well inside the 10x multiple, but past the budget fraction.
             assert!(!vdf_free_run_allowed(
                 Duration::from_secs(5),
                 TARGET,
-                budget
+                short_budget
             ));
-        }
 
-        /// The budget bound must leave real headroom, not merely land under the
-        /// budget: the benchmark is a single idle-machine sample, and the waiter
-        /// trips the moment a step reaches the budget.
-        #[rstest::rstest]
-        #[case(3)]
-        #[case(6)]
-        #[case(15)]
-        #[case(60)]
-        fn the_budget_bound_leaves_headroom(#[case] budget_secs: u64) {
-            let budget = Duration::from_secs(budget_secs);
-            // A step lasting the whole budget is always refused...
-            assert!(!vdf_free_run_allowed(budget, TARGET, budget));
-            // ...and so is anything in the top third of it.
-            let (num, den) = MAX_FREE_RUN_STALL_BUDGET_FRACTION;
-            let boundary_ms = budget.as_millis() * num / den;
-            assert!(!vdf_free_run_allowed(
-                Duration::from_millis(boundary_ms as u64 + 1),
-                Duration::from_secs(budget_secs),
-                budget
-            ));
-        }
-
-        /// The budget only ever tightens. A generous timeout must not license a
-        /// free-run past the multiple, which bounds usefulness rather than safety.
-        #[test]
-        fn a_generous_budget_does_not_relax_the_multiple() {
-            let budget = Duration::from_secs(600);
-            let boundary = TARGET * MAX_FREE_RUN_STEP_MULTIPLE;
-            assert!(vdf_free_run_allowed(boundary, TARGET, budget));
+            // A generous budget never relaxes the fixed multiple.
+            let generous = Duration::from_secs(600);
+            assert!(vdf_free_run_allowed(boundary, TARGET, generous));
             assert!(!vdf_free_run_allowed(
                 boundary + Duration::from_millis(1),
                 TARGET,
-                budget
+                generous
             ));
-        }
 
-        /// At the shipped default the two bounds coincide exactly, so adding the
-        /// budget bound changed no default behaviour and the fraction is the
-        /// headroom the default already shipped. If either constant moves, this
-        /// is the test that says so.
-        #[test]
-        fn the_two_bounds_coincide_at_the_default_stall_budget() {
-            let budget = Duration::from_secs(NodeConfig::testing().vdf.progress_timeout_secs);
-            assert_eq!(budget, BUDGET, "BUDGET must track the shipped default");
+            // Budget bound always leaves real headroom across timeouts.
             let (num, den) = MAX_FREE_RUN_STALL_BUDGET_FRACTION;
-            assert_eq!(
-                budget.as_millis() * num / den,
-                (TARGET * MAX_FREE_RUN_STEP_MULTIPLE).as_millis(),
-                "the budget fraction must equal the fixed multiple at the default budget, \
-                 or the default's free-run behaviour has changed"
-            );
-        }
+            for budget_secs in [3_u64, 6, 15, 60] {
+                let budget = Duration::from_secs(budget_secs);
+                assert!(!vdf_free_run_allowed(budget, TARGET, budget));
+                let boundary_ms = budget.as_millis() * num / den;
+                assert!(!vdf_free_run_allowed(
+                    Duration::from_millis(boundary_ms as u64 + 1),
+                    Duration::from_secs(budget_secs),
+                    budget
+                ));
+            }
 
-        /// Scales with the target rather than assuming one second.
-        #[test]
-        fn scales_with_the_target_step() {
-            let target = Duration::from_millis(500);
-            assert!(vdf_free_run_allowed(Duration::from_secs(5), target, BUDGET));
+            // At the shipped default the two bounds coincide exactly.
+            let default_budget =
+                Duration::from_secs(NodeConfig::testing().vdf.progress_timeout_secs);
+            assert_eq!(default_budget, BUDGET, "BUDGET must track shipped default");
+            assert_eq!(
+                default_budget.as_millis() * num / den,
+                boundary.as_millis(),
+                "budget fraction must equal fixed multiple at the default budget"
+            );
+
+            // Scales with the target step rather than assuming 1s.
+            let half = Duration::from_millis(500);
+            assert!(vdf_free_run_allowed(Duration::from_secs(5), half, BUDGET));
             assert!(!vdf_free_run_allowed(
                 Duration::from_millis(5001),
-                target,
+                half,
                 BUDGET
             ));
         }
     }
 
-    /// Drives `await_lifecycle_init` against a synthetic lifecycle that mirrors how
-    /// `node_lifecycle`'s early-return paths behave: send `Err` on the oneshot, then
-    /// park forever so the recv arm reliably wins the select (without the park, the
-    /// JoinHandle arm could race the recv and surface a different — still
-    /// informative — error). Verifies the recv-arm error carries the real cause
-    /// instead of the previous opaque `"channel closed"`.
+    /// Drives `await_lifecycle_init` across error, dropped-sender, early-exit,
+    /// and aborted-lifecycle paths to ensure real causes survive instead of
+    /// opaque `"channel closed"` errors.
     #[tokio::test]
-    async fn await_lifecycle_init_surfaces_real_init_error() {
+    async fn await_lifecycle_init_error_paths() {
+        // Real init error sent on oneshot (lifecycle parked so recv arm wins).
         let (tx, mut rx) = oneshot::channel::<eyre::Result<u32>>();
         let mut handle: tokio::task::JoinHandle<ShutdownReason> =
             Handle::current().spawn(async move {
-                let err = eyre::eyre!("init_services failed: simulated db open error");
-                let _ = tx.send(Err(err));
+                let _ = tx.send(Err(eyre::eyre!(
+                    "init_services failed: simulated db open error"
+                )));
                 std::future::pending::<ShutdownReason>().await
             });
-
-        let result = await_lifecycle_init(&mut rx, &mut handle).await;
+        let err = await_lifecycle_init(&mut rx, &mut handle)
+            .await
+            .expect_err("expected error from synthetic lifecycle");
         handle.abort();
-        let err = result.expect_err("expected error from synthetic lifecycle");
         let chain = format!("{err:?}");
         assert!(
-            chain.contains("init_services failed") && chain.contains("simulated db open error"),
-            "expected real cause in error chain, got: {chain}"
+            chain.contains("init_services failed")
+                && chain.contains("simulated db open error")
+                && !chain.contains("channel closed"),
+            "unexpected error chain: {chain}"
         );
-        assert!(
-            !chain.contains("channel closed"),
-            "should not contain 'channel closed' opacity, got: {chain}"
-        );
-    }
 
-    /// If the lifecycle drops the sender without producing a result (sender goes out
-    /// of scope), the recv arm sees `RecvError`; we surface a self-describing eyre
-    /// error instead of leaking the raw recv error text.
-    #[tokio::test]
-    async fn await_lifecycle_init_reports_dropped_sender() {
+        // Sender dropped without producing a result (either recv or JoinHandle arm may win).
         let (tx, mut rx) = oneshot::channel::<eyre::Result<u32>>();
         let mut handle = Handle::current().spawn(async move {
             drop(tx);
             ShutdownReason::FatalError("sender dropped before send".into())
         });
+        let chain = format!(
+            "{:?}",
+            await_lifecycle_init(&mut rx, &mut handle)
+                .await
+                .expect_err("expected error when sender is dropped")
+        );
+        assert!(
+            chain.contains("lifecycle dropped IrysNodeCtx sender")
+                || chain.contains("lifecycle exited during init")
+                || chain.contains("sender dropped before send"),
+            "expected informative error, got: {chain}"
+        );
 
-        let result = await_lifecycle_init(&mut rx, &mut handle).await;
-        let err = result.expect_err("expected error when sender is dropped");
-        let chain = format!("{err:?}");
-        // The lifecycle JoinHandle arm may resolve first (returning the FatalError reason)
-        // or the recv arm may win the race — both are valid surfaces, both must be informative
-        // and neither must be the previous opaque `"channel closed"`.
-        let acceptable = chain.contains("lifecycle dropped IrysNodeCtx sender")
-            || chain.contains("lifecycle exited during init")
-            || chain.contains("sender dropped before send");
-        assert!(acceptable, "expected informative error, got: {chain}");
+        // Lifecycle exits cleanly with a ShutdownReason while sender is still alive.
+        let (_tx_alive, mut rx_alive) = oneshot::channel::<eyre::Result<u32>>();
+        let mut handle_exit = Handle::current()
+            .spawn(async move { ShutdownReason::FatalError("early shutdown".into()) });
+        let exit_err = await_lifecycle_init(&mut rx_alive, &mut handle_exit)
+            .await
+            .expect_err("expected error when lifecycle exits during init");
+        assert!(
+            exit_err
+                .to_string()
+                .contains("lifecycle exited during init with reason"),
+            "{exit_err}"
+        );
+
+        // Lifecycle task is aborted while sender is still alive.
+        let (_tx_abort, mut rx_abort) = oneshot::channel::<eyre::Result<u32>>();
+        let mut handle_abort: tokio::task::JoinHandle<ShutdownReason> =
+            Handle::current().spawn(std::future::pending());
+        handle_abort.abort();
+        let abort_err = await_lifecycle_init(&mut rx_abort, &mut handle_abort)
+            .await
+            .expect_err("expected error when lifecycle is aborted");
+        assert!(
+            abort_err.to_string().contains("lifecycle task aborted"),
+            "{abort_err}"
+        );
     }
 
     /// A panic inside the lifecycle task is rethrown with its original payload so the
@@ -4289,59 +3933,183 @@ mod tests {
         let _ = await_lifecycle_init(&mut rx, &mut handle).await;
     }
 
-    /// On the success path the helper returns the produced value cleanly.
+    /// On the success path the helper returns the produced value cleanly; also exercises
+    /// StopGuard, VDF core pinning, API probe/readiness helpers, and peer_id persistence.
     #[tokio::test]
     async fn await_lifecycle_init_returns_value_on_success() {
         let (tx, mut rx) = oneshot::channel::<eyre::Result<u32>>();
         let mut handle = Handle::current().spawn(async move {
             let _ = tx.send(Ok(42));
-            // Hold the lifecycle alive past the recv so the recv arm wins the select.
             std::future::pending::<ShutdownReason>().await
         });
-
-        let value = await_lifecycle_init(&mut rx, &mut handle)
-            .await
-            .expect("expected success");
-        assert_eq!(value, 42);
+        assert_eq!(
+            await_lifecycle_init(&mut rx, &mut handle).await.unwrap(),
+            42
+        );
         handle.abort();
+
+        // StopGuard clone and both stopped/unstopped drop paths.
+        {
+            let guard = StopGuard::new();
+            drop(guard.clone());
+            assert!(!guard.is_stopped());
+        }
+        {
+            let guard = StopGuard::new();
+            guard.mark_stopped();
+            assert!(guard.is_stopped());
+        }
+
+        // apply_vdf_core_pinning and every branch of apply_vdf_core_pinning_with.
+        apply_vdf_core_pinning(CorePinning::Disabled);
+        apply_vdf_core_pinning_with(CorePinning::Disabled, || None, |_| true);
+        apply_vdf_core_pinning_with(CorePinning::Auto, || None, |_| true);
+        apply_vdf_core_pinning_with(
+            CorePinning::Auto,
+            || {
+                Some(vec![
+                    core_affinity::CoreId { id: 0 },
+                    core_affinity::CoreId { id: 1 },
+                ])
+            },
+            |core| core.id == 1,
+        );
+        apply_vdf_core_pinning_with(
+            CorePinning::Auto,
+            || Some(vec![core_affinity::CoreId { id: 0 }]),
+            |_| false,
+        );
+        apply_vdf_core_pinning_with(CorePinning::Core(0), || None, |_| true);
+        apply_vdf_core_pinning_with(CorePinning::Core(0), || None, |_| false);
+
+        // IrysNode::api_probe_addr across IPv4/IPv6 unspecified, explicit, and invalid IPs.
+        let mut probe_cfg = NodeConfig::testing();
+        probe_cfg.http.bind_port = 18080;
+        for (ip, expected) in [
+            ("0.0.0.0", Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            ("::", Some(IpAddr::V6(Ipv6Addr::LOCALHOST))),
+            ("127.0.0.2", Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)))),
+            ("not-an-ip", None),
+        ] {
+            probe_cfg.http.bind_ip = Some(ip.to_owned());
+            match expected {
+                Some(exp) => assert_eq!(
+                    IrysNode::api_probe_addr(&probe_cfg).unwrap(),
+                    SocketAddr::new(exp, 18080)
+                ),
+                None => assert!(IrysNode::api_probe_addr(&probe_cfg).is_err()),
+            }
+        }
+
+        // IrysNode::wait_for_api_ready across 200 OK, 503 timeout, and closed port timeout.
+        fn spawn_canned_http(response: &'static [u8], max_accepts: usize) -> SocketAddr {
+            use std::io::{Read as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            std::thread::spawn(move || {
+                for _ in 0..max_accepts {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let mut req = [0_u8; 512];
+                        let _ = stream.read(&mut req);
+                        let _ = stream.write_all(response);
+                    }
+                }
+            });
+            addr
+        }
+
+        let ok_addr = spawn_canned_http(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 1);
+        IrysNode::wait_for_api_ready(ok_addr, Duration::from_secs(2))
+            .await
+            .expect("200 OK should pass readiness check");
+
+        let unready_addr = spawn_canned_http(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+            4,
+        );
+        let status_err = IrysNode::wait_for_api_ready(unready_addr, Duration::from_millis(60))
+            .await
+            .expect_err("503 must time out");
+        assert!(status_err.to_string().contains("unexpected status 503"));
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+        let conn_err = IrysNode::wait_for_api_ready(closed_addr, Duration::from_millis(60))
+            .await
+            .expect_err("closed port must time out");
+        assert!(conn_err.to_string().contains("did not become ready"));
+
+        // get_or_create_peer_id: create, reload, invalid key, dir-at-key, unwritable parent.
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("peer-id-unit")
+            .build();
+        let mut peer_cfg = NodeConfig::testing();
+        peer_cfg.base_directory = tmp.path().join("node1");
+        assert_eq!(
+            get_or_create_peer_id(&peer_cfg).expect("create"),
+            get_or_create_peer_id(&peer_cfg).expect("reload")
+        );
+
+        let key_path = peer_cfg.peer_info_dir().join("peer_key.bin");
+        std::fs::write(&key_path, b"bad").unwrap();
+        assert!(get_or_create_peer_id(&peer_cfg).is_err());
+
+        std::fs::remove_file(&key_path).unwrap();
+        std::fs::create_dir_all(&key_path).unwrap();
+        assert!(
+            get_or_create_peer_id(&peer_cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to read peer key")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let readonly_base = tmp.path().join("readonly_base");
+            std::fs::create_dir_all(&readonly_base).unwrap();
+            std::fs::set_permissions(&readonly_base, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            peer_cfg.base_directory = readonly_base.clone();
+            let dir_err = get_or_create_peer_id(&peer_cfg).unwrap_err();
+            std::fs::set_permissions(&readonly_base, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert!(
+                dir_err
+                    .to_string()
+                    .contains("Failed to create peer info directory"),
+                "{dir_err}"
+            );
+        }
     }
 
     /// Regression: when the lifecycle's early-return path fires both
     /// `tx.send(Err(err))` AND the JoinHandle return in the same scheduler
-    /// tick, the recv arm must win — otherwise the cause-bearing oneshot
-    /// loses to the JoinHandle arm and the caller sees a generic
-    /// "lifecycle exited during init with reason: ...". `biased;` enforces
-    /// the recv-first ordering.
-    ///
-    /// Run 50 iterations: without `biased;`, tokio's select! picks a random
-    /// ready branch each call, so ~half would surface the wrong arm. 50
-    /// iterations make the regression effectively impossible to miss
-    /// (probability of all 50 hitting recv by chance is ~(0.5)^50 ≈ 10^-15).
+    /// tick, `biased;` ensures the cause-bearing recv arm wins over the
+    /// JoinHandle arm. 50 iterations make accidental passes (~2^-50) impossible.
     #[tokio::test]
     async fn await_lifecycle_init_recv_arm_wins_race_with_joinhandle() {
         for iteration in 0..50 {
             let (tx, mut rx) = oneshot::channel::<eyre::Result<u32>>();
             let mut handle: tokio::task::JoinHandle<ShutdownReason> =
                 Handle::current().spawn(async move {
-                    let err = eyre::eyre!("init_services failed: real cause");
-                    let _ = tx.send(Err(err));
+                    let _ = tx.send(Err(eyre::eyre!("init_services failed: real cause")));
                     ShutdownReason::FatalError("init_services failed: real cause".into())
                 });
-            // Wait until the spawned task has both sent on the oneshot and
-            // returned — so both branches become Ready in the next select! poll.
             while !handle.is_finished() {
                 tokio::task::yield_now().await;
             }
-            let result = await_lifecycle_init(&mut rx, &mut handle).await;
-            let err = result.expect_err("expected error");
-            let chain = format!("{err:?}");
-            assert!(
-                chain.contains("real cause"),
-                "iteration {iteration}: recv arm must win the race so the cause survives; got: {chain}"
+            let chain = format!(
+                "{:?}",
+                await_lifecycle_init(&mut rx, &mut handle)
+                    .await
+                    .unwrap_err()
             );
             assert!(
-                !chain.contains("lifecycle exited during init with reason"),
-                "iteration {iteration}: JoinHandle arm must not win when oneshot is also ready; got: {chain}"
+                chain.contains("real cause")
+                    && !chain.contains("lifecycle exited during init with reason"),
+                "iteration {iteration}: wrong arm won race: {chain}"
             );
         }
     }
@@ -4354,8 +4122,8 @@ mod tests {
         use irys_testing_utils::IrysBlockHeaderTestExt as _;
         use irys_testing_utils::{TempDirBuilder, mock_header_with_commitments};
         use irys_types::{
-            BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader, NodeMode,
-            PeerAddress, RethPeerInfo,
+            BlockIndexItem, CombinedBlockHeader, ConsensusConfig, ExecutionHeader, H256,
+            IrysBlockHeader, NodeMode, PeerAddress, RethPeerInfo,
         };
         use std::panic::AssertUnwindSafe;
         use std::sync::Arc;
@@ -4368,28 +4136,15 @@ mod tests {
             WrongPin,
         }
 
-        fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
-            if let Some(message) = payload.downcast_ref::<String>() {
-                return message.clone();
-            }
-            if let Some(message) = payload.downcast_ref::<&str>() {
-                return (*message).to_string();
-            }
-            "panic payload was not text".to_string()
-        }
-
-        fn system_tx_id() -> H256 {
-            H256::repeat_byte(0x11)
-        }
-
-        /// A signed header with one commitment id, and the pin the node expects.
-        fn header_and_pin(fault: HeaderFault) -> (IrysBlockHeader, H256) {
-            let mut header = mock_header_with_commitments(0, vec![system_tx_id()]);
+        fn header_and_pin(fault: HeaderFault) -> (IrysBlockHeader, H256, &'static str) {
+            let consensus = ConsensusConfig::testing();
+            let mut header = mock_header_with_commitments(0, vec![H256::repeat_byte(0x11)]);
             match fault {
                 HeaderFault::Version2 => {
                     header = match header {
-                        IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
-                        IrysBlockHeader::V2(inner) => IrysBlockHeader::V2(inner),
+                        IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => {
+                            IrysBlockHeader::V2(inner)
+                        }
                     };
                     header.vdf_limiter_info.global_step_number = 1;
                     header.vdf_limiter_info.steps = irys_types::H256List(vec![H256::zero()]);
@@ -4400,101 +4155,60 @@ mod tests {
                     header.poa.chunk = None;
                     header.test_sign();
                     let pin = H256::repeat_byte(0xAB);
-                    assert_ne!(pin, header.block_hash, "the pin must miss this header");
-                    assert!(
-                        header.is_signature_and_poa_chunk_valid(
-                            &irys_types::ConsensusConfig::testing()
-                        ),
-                        "a later version check would still pass the signature"
-                    );
-                    (header, pin)
+                    assert_ne!(pin, header.block_hash);
+                    assert!(header.is_signature_and_poa_chunk_valid(&consensus));
+                    (header, pin, "genesis header must be version 1")
                 }
                 HeaderFault::BadV1Signature => {
                     header.test_sign();
                     let pin = header.block_hash;
-                    // `reward_address` is in the version 1 signing preimage.
-                    // The stored id is the hash of the signature, so it stays.
+                    // `reward_address` is in the V1 signing preimage; stored id stays.
                     header.reward_address = irys_types::IrysAddress::repeat_byte(0x42);
-                    let chain_id = irys_types::ConsensusConfig::testing().chain_id;
-                    assert_eq!(header.block_hash, pin, "the stored id is unchanged");
-                    assert_eq!(
-                        header.compute_block_hash(chain_id),
-                        pin,
-                        "a version 1 id is the hash of the signature"
-                    );
-                    assert!(
-                        !header.is_signature_and_poa_chunk_valid(
-                            &irys_types::ConsensusConfig::testing()
-                        ),
-                        "a signed field no longer matches the signature"
-                    );
-                    (header, pin)
+                    assert_eq!(header.compute_block_hash(consensus.chain_id), pin);
+                    assert!(!header.is_signature_and_poa_chunk_valid(&consensus));
+                    (header, pin, "Invalid genesis block signature")
                 }
                 HeaderFault::WrongPin => {
                     header.test_sign();
                     let pin = H256::repeat_byte(0xAB);
                     assert_ne!(pin, header.block_hash);
-                    assert!(
-                        header.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id),
-                        "the signature is valid, so only the pin rejects this header"
-                    );
-                    (header, pin)
+                    assert!(header.is_signature_valid(consensus.chain_id));
+                    (header, pin, "Genesis block hash mismatch")
                 }
             }
         }
 
-        fn expected_panic(fault: HeaderFault) -> &'static str {
-            match fault {
-                HeaderFault::Version2 => "genesis header must be version 1",
-                HeaderFault::BadV1Signature => "Invalid genesis block signature",
-                HeaderFault::WrongPin => "Genesis block hash mismatch",
-            }
-        }
-
-        /// Serves the block index and the header. A transaction route returns
-        /// 404 and counts the request.
         fn serve(
             index_json: String,
             block_json: String,
             tx_requests: Arc<AtomicUsize>,
         ) -> (std::net::SocketAddr, actix_web::dev::ServerHandle) {
             use actix_web::{App, HttpResponse, HttpServer, web};
-
+            let json_ok = |body: String| async move {
+                HttpResponse::Ok()
+                    .content_type("application/json")
+                    .body(body)
+            };
             let server = HttpServer::new(move || {
-                let index_json = index_json.clone();
-                let block_json = block_json.clone();
-                let tx_requests = Arc::clone(&tx_requests);
+                let (idx, blk, reqs) = (
+                    index_json.clone(),
+                    block_json.clone(),
+                    Arc::clone(&tx_requests),
+                );
                 App::new()
                     .route(
                         "/v1/block-index",
-                        web::get().to(move || {
-                            let body = index_json.clone();
-                            async move {
-                                HttpResponse::Ok()
-                                    .content_type("application/json")
-                                    .body(body)
-                            }
-                        }),
+                        web::get().to(move || json_ok(idx.clone())),
                     )
                     .route(
                         "/v1/block/{tail:.*}",
-                        web::get().to(move || {
-                            let body = block_json.clone();
-                            async move {
-                                HttpResponse::Ok()
-                                    .content_type("application/json")
-                                    .body(body)
-                            }
-                        }),
+                        web::get().to(move || json_ok(blk.clone())),
                     )
                     .route(
                         "/v1/tx/{tail:.*}",
                         web::get().to(move || {
-                            let tx_requests = Arc::clone(&tx_requests);
-                            async move {
-                                tx_requests.fetch_add(1, Ordering::SeqCst);
-                                HttpResponse::NotFound().finish()
-                            }
+                            reqs.fetch_add(1, Ordering::SeqCst);
+                            async { HttpResponse::NotFound().finish() }
                         }),
                     )
                     .default_service(web::to(|| async { HttpResponse::NotFound().finish() }))
@@ -4502,8 +4216,7 @@ mod tests {
             .workers(1)
             .disable_signals()
             .bind(("127.0.0.1", 0))
-            .expect("bind the mock peer");
-
+            .expect("bind mock peer");
             let addr = server.addrs()[0];
             let server = server.run();
             let handle = server.handle();
@@ -4517,17 +4230,17 @@ mod tests {
         #[case::wrong_pin(HeaderFault::WrongPin)]
         #[tokio::test]
         async fn genesis_header_is_rejected_before_commitment_requests(#[case] fault: HeaderFault) {
-            let (header, pin) = header_and_pin(fault);
+            let (header, pin, expected) = header_and_pin(fault);
             let index_json = serde_json::to_string(&vec![BlockIndexItem {
                 block_hash: header.block_hash,
                 ..BlockIndexItem::default()
             }])
-            .expect("index json");
+            .unwrap();
             let block_json = serde_json::to_string(&CombinedBlockHeader {
                 irys: header,
                 execution: ExecutionHeader::default(),
             })
-            .expect("block json");
+            .unwrap();
             let tx_requests = Arc::new(AtomicUsize::new(0));
             let (peer, server_handle) = serve(index_json, block_json, Arc::clone(&tx_requests));
 
@@ -4544,19 +4257,21 @@ mod tests {
             let (node_config, http_listener, gossip_listener) =
                 IrysNode::bind_listeners(node_config).expect("bind node listeners");
             let node = IrysNode::new_with_listeners(node_config, http_listener, gossip_listener)
-                .expect("open the joining node");
+                .expect("open joining node");
 
-            let result = futures::FutureExt::catch_unwind(AssertUnwindSafe(
+            let payload = futures::FutureExt::catch_unwind(AssertUnwindSafe(
                 node.fetch_genesis_from_trusted_peer(pin),
             ))
-            .await;
+            .await
+            .expect_err("a bad genesis header panics");
             server_handle.stop(false).await;
-            let text = panic_text(result.expect_err("a bad genesis header panics"));
-            assert!(
-                text.contains(expected_panic(fault)),
-                "expected {}, got {text}",
-                expected_panic(fault)
-            );
+
+            let text = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("panic payload was not text");
+            assert!(text.contains(expected), "expected {expected}, got {text}");
             assert_eq!(
                 tx_requests.load(Ordering::SeqCst),
                 0,

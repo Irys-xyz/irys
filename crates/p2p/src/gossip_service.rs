@@ -30,9 +30,7 @@ use irys_types::Traced;
 use irys_types::v2::{
     ChunkBroadcastMode, GossipBroadcastDataV2, GossipBroadcastMessageV2, GossipDataV2,
 };
-use irys_types::{
-    Config, ConsensusConfig, IrysAddress, IrysPeerId, P2PGossipConfig, ProtocolVersion,
-};
+use irys_types::{Config, ConsensusConfig, IrysAddress, IrysPeerId, P2PGossipConfig};
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use reth_tasks::TaskExecutor;
 use std::net::TcpListener;
@@ -361,10 +359,7 @@ impl P2PService {
 
         let (broadcast_data, effective_mode, announcement) = match data {
             GossipBroadcastDataV2::ChunkAnnouncement(ann) => {
-                let announcement = self
-                    .gossip_cfg
-                    .chunk_announce
-                    .then(|| crate::wire_types::ChunkAnnouncement::from(ann));
+                let announcement = self.gossip_cfg.chunk_announce.then_some(ann);
                 (None, ChunkBroadcastMode::AnnounceOnly, announcement)
             }
             GossipBroadcastDataV2::Data(data) => {
@@ -451,12 +446,8 @@ impl P2PService {
             for (peer_miner_address, peer_entry) in selected_peers {
                 let lacks_announce =
                     announcement.is_some() && self.client.peer_lacks_announce(&peer_miner_address);
-                let delivery = chunk_delivery(
-                    effective_mode,
-                    announcement.is_some(),
-                    peer_entry.protocol_version,
-                    lacks_announce,
-                );
+                let delivery =
+                    chunk_delivery(effective_mode, announcement.is_some(), lacks_announce);
                 if delivery == ChunkDelivery::Skip {
                     continue;
                 }
@@ -478,25 +469,23 @@ impl P2PService {
                     );
                     continue;
                 }
-                if peer_entry.protocol_version == ProtocolVersion::V2 {
-                    let preserialized = eager_preserialized.clone().or_else(|| {
-                        let lazy = lazy_preserialized.as_ref()?;
-                        lazy.get_or_serialize(&self.client)
-                    });
-                    if let Some((route, body)) = preserialized {
-                        self.client.send_preserialized_detached(
-                            (&peer_miner_address, &peer_entry),
-                            route,
-                            body,
-                            peer_list,
-                            Arc::clone(&self.cache),
-                            key,
-                        );
-                        continue;
-                    }
+                let preserialized = eager_preserialized.clone().or_else(|| {
+                    let lazy = lazy_preserialized.as_ref()?;
+                    lazy.get_or_serialize(&self.client)
+                });
+                if let Some((route, body)) = preserialized {
+                    self.client.send_preserialized_detached(
+                        (&peer_miner_address, &peer_entry),
+                        route,
+                        body,
+                        peer_list,
+                        Arc::clone(&self.cache),
+                        key,
+                    );
+                    continue;
                 }
                 if let Some(ref broadcast_data) = broadcast_data {
-                    // V1 peers or preserialization failure: fall back to existing path
+                    // Preserialization failure: fall back to direct send path
                     self.client.send_data_and_update_the_score_detached(
                         (&peer_miner_address, &peer_entry),
                         Arc::clone(broadcast_data),
@@ -526,7 +515,7 @@ enum ChunkDelivery {
     /// Send a `ChunkAnnouncement`. On a missing route, push the body only
     /// when `fallback` is set.
     Announce { fallback: bool },
-    /// Push the full body: pre-serialised for V2, else the V1 path.
+    /// Push the full body.
     Push,
     /// Send nothing.
     Skip,
@@ -538,10 +527,9 @@ enum ChunkDelivery {
 fn chunk_delivery(
     mode: ChunkBroadcastMode,
     announces: bool,
-    version: ProtocolVersion,
     lacks_announce: bool,
 ) -> ChunkDelivery {
-    let can_announce = announces && version == ProtocolVersion::V2 && !lacks_announce;
+    let can_announce = announces && !lacks_announce;
     match mode {
         ChunkBroadcastMode::AnnounceOnly if can_announce => {
             ChunkDelivery::Announce { fallback: false }
@@ -696,67 +684,29 @@ mod chunk_delivery_tests {
     use rstest::rstest;
 
     #[rstest]
-    #[case::push_mode(
-        ChunkBroadcastMode::Push,
-        false,
-        ProtocolVersion::V2,
-        false,
-        ChunkDelivery::Push
-    )]
-    #[case::announce_new_peer(ChunkBroadcastMode::Announce, true, ProtocolVersion::V2, false, ChunkDelivery::Announce { fallback: true })]
-    #[case::announce_remembered_404(
-        ChunkBroadcastMode::Announce,
-        true,
-        ProtocolVersion::V2,
-        true,
-        ChunkDelivery::Push
-    )]
-    #[case::announce_v1_peer(
-        ChunkBroadcastMode::Announce,
-        true,
-        ProtocolVersion::V1,
-        false,
-        ChunkDelivery::Push
-    )]
-    #[case::announce_disabled(
-        ChunkBroadcastMode::Announce,
-        false,
-        ProtocolVersion::V2,
-        false,
-        ChunkDelivery::Push
-    )]
-    #[case::announce_only_new_peer(ChunkBroadcastMode::AnnounceOnly, true, ProtocolVersion::V2, false, ChunkDelivery::Announce { fallback: false })]
+    #[case::push_mode(ChunkBroadcastMode::Push, false, false, ChunkDelivery::Push)]
+    #[case::announce_new_peer(ChunkBroadcastMode::Announce, true, false, ChunkDelivery::Announce { fallback: true })]
+    #[case::announce_remembered_404(ChunkBroadcastMode::Announce, true, true, ChunkDelivery::Push)]
+    #[case::announce_disabled(ChunkBroadcastMode::Announce, false, false, ChunkDelivery::Push)]
+    #[case::announce_only_new_peer(ChunkBroadcastMode::AnnounceOnly, true, false, ChunkDelivery::Announce { fallback: false })]
     #[case::announce_only_remembered_404(
         ChunkBroadcastMode::AnnounceOnly,
         true,
-        ProtocolVersion::V2,
         true,
-        ChunkDelivery::Skip
-    )]
-    #[case::announce_only_v1_peer(
-        ChunkBroadcastMode::AnnounceOnly,
-        true,
-        ProtocolVersion::V1,
-        false,
         ChunkDelivery::Skip
     )]
     #[case::announce_only_disabled(
         ChunkBroadcastMode::AnnounceOnly,
         false,
-        ProtocolVersion::V2,
         false,
         ChunkDelivery::Skip
     )]
     fn chunk_delivery_picks_one_route_per_peer(
         #[case] mode: ChunkBroadcastMode,
         #[case] announces: bool,
-        #[case] version: ProtocolVersion,
         #[case] lacks_announce: bool,
         #[case] expected: ChunkDelivery,
     ) {
-        assert_eq!(
-            chunk_delivery(mode, announces, version, lacks_announce),
-            expected
-        );
+        assert_eq!(chunk_delivery(mode, announces, lacks_announce), expected);
     }
 }

@@ -13,7 +13,6 @@ use eyre::WrapErr as _;
 use crate::utils::{self, IrysNodeTest, TimeMode};
 use irys_actors::block_producer::BlockProducerCommand;
 use irys_chain::IrysNodeCtx;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_database::submodule::tables::SUBMODULE_SCHEMA_ROCKS_V1;
 use irys_database::tx_path_derive::derive_tx_path_at_offset;
 use irys_domain::ChunkType;
@@ -21,6 +20,7 @@ use irys_testing_utils::initialize_tracing;
 use irys_types::block_production::{TxPathJob, TxPathSource};
 use irys_types::hardfork_config::Cascade;
 use irys_types::irys::IrysSigner;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     BoundedFee, DataLedger, DataTransaction, H256, IrysBlockHeader, NodeConfig, PoaData,
     SendTraced as _, UnixTimestamp,

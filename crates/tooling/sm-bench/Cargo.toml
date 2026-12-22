@@ -12,7 +12,8 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 eyre = { workspace = true }
-irys-database.workspace = true
+# `bench` exposes the RocksDB presets and ingest counters this binary reports.
+irys-database = { workspace = true, features = ["bench"] }
 irys-domain = { workspace = true, features = ["bench"] }
 irys-types = { workspace = true, features = ["test-utils"] }
 libc = "0.2"
@@ -27,9 +28,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 workspace-hack.workspace = true
-irys-storage = { workspace = true, features = ["test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }
-irys-config = { workspace = true, features = ["test-utils"] }
 irys-testing-utils.workspace = true
 # Test builds can call domain test hooks. The bench binary does not enable this.
 irys-domain = { workspace = true, features = ["bench", "test-utils"] }

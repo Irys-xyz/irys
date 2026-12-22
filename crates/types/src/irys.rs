@@ -3,12 +3,11 @@ use crate::data_tree::Geometry;
 use crate::header_commitment::{HeaderCommitment, block_signature_digest};
 use crate::{
     Base64, BoundedFee, CommitmentTransaction, DataLedger, DataTransaction, DataTransactionHeader,
-    H256, HandshakeRequest, HandshakeRequestV2, IngressProof, IrysAddress, IrysBlockHeader,
-    IrysSignature, Signature, versioning::Signable as _,
+    H256, HandshakeRequestV2, IngressProof, IrysAddress, IrysBlockHeader, IrysSignature, Signature,
+    versioning::Signable as _,
 };
 use alloy_core::primitives::keccak256;
 
-use alloy_primitives::Address;
 use alloy_signer::utils::secret_key_to_address;
 use alloy_signer_local::LocalSigner;
 use eyre::Result;
@@ -44,7 +43,8 @@ impl IrysSigner {
         secret_key_to_address(&self.signer).into()
     }
 
-    pub fn alloy_address(&self) -> Address {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn alloy_address(&self) -> alloy_primitives::Address {
         secret_key_to_address(&self.signer)
     }
 
@@ -74,15 +74,6 @@ impl IrysSigner {
         self.create_transaction_from_iter(vec_to_chunk_iter(data), anchor, true)
     }
 
-    /// Creates a transaction from a data buffer - which it DOES NOT store in .data - with an optional anchor.
-    /// The txid will not be set until the transaction is signed with [`IrysSigner::sign_transaction`]
-    pub fn create_transaction_discard_data(
-        &self,
-        data: Vec<u8>,
-        anchor: H256,
-    ) -> Result<DataTransaction> {
-        self.create_transaction_from_iter(vec_to_chunk_iter(data), anchor, false)
-    }
     /// Creates a transaction with explicit fee and ledger parameters
     pub fn create_transaction_with_fees(
         &self,
@@ -103,6 +94,7 @@ impl IrysSigner {
     }
 
     /// Creates a publish transaction with the provided perm and term fees
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn create_publish_transaction(
         &self,
         data: Vec<u8>,
@@ -188,18 +180,6 @@ impl IrysSigner {
         let signature: Signature = self.signer.sign_prehash_recoverable(&digest)?.into();
         block_header.signature = IrysSignature::new(signature);
         block_header.block_hash = block_header.compute_block_hash(self.chain_id);
-        Ok(())
-    }
-
-    pub fn sign_p2p_handshake_v1(&self, handshake_message: &mut HandshakeRequest) -> Result<()> {
-        // Store the signer address
-        handshake_message.mining_address = self.address();
-
-        // Create the signature hash and sign it
-        let prehash = handshake_message.signature_hash();
-        let signature: Signature = self.signer.sign_prehash_recoverable(&prehash)?.into();
-        handshake_message.signature = IrysSignature::new(signature);
-
         Ok(())
     }
 

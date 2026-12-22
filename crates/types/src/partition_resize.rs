@@ -78,6 +78,7 @@ impl Fission {
     /// The proposed mainnet parameters, activating at `activation_timestamp`.
     /// There is deliberately no `Default`: an implicit activation time would be
     /// a consensus footgun.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn proposed(activation_timestamp: UnixTimestamp) -> Self {
         Self {
             activation_timestamp,

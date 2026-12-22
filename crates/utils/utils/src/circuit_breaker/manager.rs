@@ -1,8 +1,7 @@
-use dashmap::DashMap;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::breaker::CircuitBreaker;
 use super::config::CircuitBreakerConfig;
@@ -14,8 +13,7 @@ pub struct CircuitBreakerManager<K>
 where
     K: Eq + Hash + Clone + Debug,
 {
-    breakers: Arc<DashMap<K, CircuitBreaker>>,
-    active_count: Arc<AtomicUsize>,
+    breakers: Arc<Mutex<HashMap<K, CircuitBreaker>>>,
     capacity: usize,
     config: CircuitBreakerConfig,
 }
@@ -26,22 +24,66 @@ where
 {
     pub fn new(config: CircuitBreakerConfig) -> Self {
         Self {
-            breakers: Arc::new(DashMap::new()),
-            active_count: Arc::new(AtomicUsize::new(0)),
+            breakers: Arc::new(Mutex::new(HashMap::new())),
             capacity: config.capacity.get(),
             config,
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, HashMap<K, CircuitBreaker>> {
+        self.breakers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn retain_fresh(breakers: &mut HashMap<K, CircuitBreaker>) {
+        let before = breakers.len();
+        breakers.retain(|_, breaker| !breaker.is_stale());
+        let removed = before - breakers.len();
+        if removed > 0 {
+            tracing::debug!(removed, "cleaned up stale circuit breakers");
+        }
+    }
+
+    fn get_or_create<'a>(
+        breakers: &'a mut HashMap<K, CircuitBreaker>,
+        key: &K,
+        capacity: usize,
+        config: &CircuitBreakerConfig,
+    ) -> Option<&'a mut CircuitBreaker> {
+        if breakers.contains_key(key) {
+            return breakers.get_mut(key);
+        }
+
+        if breakers.len() >= capacity {
+            Self::retain_fresh(breakers);
+            if breakers.len() >= capacity {
+                tracing::warn!(
+                    ?key,
+                    capacity,
+                    current = breakers.len(),
+                    "circuit breaker capacity reached, cannot create new breaker"
+                );
+                return None;
+            }
+        }
+
+        tracing::trace!(?key, "created new circuit breaker");
+        Some(
+            breakers
+                .entry(key.clone())
+                .or_insert_with(|| CircuitBreaker::new(config)),
+        )
+    }
+
     #[must_use = "ignoring availability check defeats the purpose of circuit breaker"]
     pub fn is_available(&self, key: &K) -> bool {
-        if let Some(breaker) = self.breakers.get(key) {
+        let mut breakers = self.lock();
+        if let Some(breaker) = breakers.get_mut(key) {
             let available = breaker.is_available();
             tracing::trace!(?key, available, "circuit breaker availability check");
             return available;
         }
 
-        match self.get_or_create_breaker(key) {
+        match Self::get_or_create(&mut breakers, key, self.capacity, &self.config) {
             Some(breaker) => breaker.is_available(),
             None => false, // Capacity reached, fail-closed
         }
@@ -54,11 +96,12 @@ where
     /// [`Self::is_available`], which grants the trial.
     #[must_use]
     pub fn would_allow(&self, key: &K) -> bool {
-        match self.breakers.get(key) {
+        let breakers = self.lock();
+        match breakers.get(key) {
             Some(breaker) => breaker.would_allow(),
             // No insert. A missing key is selectable only when admission
             // could create a breaker. At capacity it fail-closes.
-            None => self.active_count.load(Ordering::Relaxed) < self.capacity,
+            None => breakers.len() < self.capacity,
         }
     }
 
@@ -71,7 +114,7 @@ where
     /// Every other send uses [`Self::is_available`].
     #[must_use]
     pub fn begin_probe(&self, key: &K) -> bool {
-        match self.breakers.get(key) {
+        match self.lock().get_mut(key) {
             Some(breaker) => breaker.begin_probe(),
             // Closed, and not yet tracked. Do not consume a trial or create one.
             None => true,
@@ -79,124 +122,47 @@ where
     }
 
     pub fn record_success(&self, key: &K) {
-        if let Some(breaker) = self.breakers.get(key) {
+        if let Some(breaker) = self.lock().get_mut(key) {
             breaker.record_success();
             tracing::trace!(?key, "recorded success");
         }
     }
 
     pub fn record_failure(&self, key: &K) {
-        if let Some(breaker) = self.breakers.get(key) {
+        let mut breakers = self.lock();
+        if let Some(breaker) = Self::get_or_create(&mut breakers, key, self.capacity, &self.config)
+        {
             breaker.record_failure();
             let state = breaker.state();
             tracing::debug!(?key, ?state, "recorded failure");
-            return;
-        }
-
-        if let Some(breaker) = self.get_or_create_breaker(key) {
-            breaker.record_failure();
-            let state = breaker.state();
-            tracing::debug!(?key, ?state, "recorded failure");
-        }
-    }
-
-    /// Atomically reserve a slot using CAS.
-    fn try_reserve_slot(&self, key: &K) -> bool {
-        let result =
-            self.active_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < self.capacity).then_some(count + 1)
-                });
-
-        if result.is_ok() {
-            return true;
-        }
-
-        self.cleanup_stale();
-
-        let result =
-            self.active_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < self.capacity).then_some(count + 1)
-                });
-
-        if result.is_err() {
-            tracing::warn!(
-                ?key,
-                capacity = self.capacity,
-                current = self.active_count.load(Ordering::Relaxed),
-                "circuit breaker capacity reached, cannot create new breaker"
-            );
-        }
-
-        result.is_ok()
-    }
-
-    fn get_or_create_breaker(
-        &self,
-        key: &K,
-    ) -> Option<dashmap::mapref::one::Ref<'_, K, CircuitBreaker>> {
-        if let Some(breaker) = self.breakers.get(key) {
-            return Some(breaker);
-        }
-
-        if !self.try_reserve_slot(key) {
-            return None;
-        }
-
-        use dashmap::mapref::entry::Entry;
-        match self.breakers.entry(key.clone()) {
-            Entry::Occupied(entry) => {
-                self.active_count.fetch_sub(1, Ordering::Relaxed);
-                Some(entry.into_ref().downgrade())
-            }
-            Entry::Vacant(entry) => {
-                tracing::trace!(?key, "created new circuit breaker");
-                Some(entry.insert(CircuitBreaker::new(&self.config)).downgrade())
-            }
         }
     }
 
     pub fn cleanup_stale(&self) {
-        let mut removed = 0;
-        self.breakers.retain(|_key, breaker| {
-            if breaker.is_stale() {
-                self.active_count.fetch_sub(1, Ordering::Relaxed);
-                removed += 1;
-                false
-            } else {
-                true
-            }
-        });
-
-        if removed > 0 {
-            tracing::debug!(removed, "cleaned up stale circuit breakers");
-        }
+        Self::retain_fresh(&mut self.lock());
     }
 
-    /// Returns the approximate number of active circuit breakers.
-    ///
-    /// Due to concurrent operations, this may temporarily differ from the actual map size.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.active_count.load(Ordering::Relaxed)
+        self.lock().len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.active_count.load(Ordering::Relaxed) == 0
+        self.lock().is_empty()
     }
 
     pub fn metrics(&self) -> CircuitBreakerMetrics<K> {
+        let breakers = self.lock();
         let mut metrics = CircuitBreakerMetrics::default();
 
-        for entry in self.breakers.iter() {
+        for (key, breaker) in breakers.iter() {
             metrics.total_count += 1;
-            match entry.value().state() {
+            match breaker.state() {
                 CircuitState::Closed => metrics.closed_count += 1,
                 CircuitState::Open => {
                     metrics.open_count += 1;
-                    metrics.open_keys.push(entry.key().clone());
+                    metrics.open_keys.push(key.clone());
                 }
                 CircuitState::HalfOpen => metrics.half_open_count += 1,
             }
@@ -213,7 +179,6 @@ where
     fn clone(&self) -> Self {
         Self {
             breakers: Arc::clone(&self.breakers),
-            active_count: Arc::clone(&self.active_count),
             capacity: self.capacity,
             config: self.config,
         }
@@ -222,7 +187,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::TestConfigBuilder;
+    use super::super::test_utils::{TestConfigBuilder, TestTimeGuard, advance_test_time};
     use super::*;
     use serial_test::serial;
     use std::time::Duration;
@@ -242,11 +207,27 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_available_creates_breaker() {
-        let config = CircuitBreakerConfig::p2p_defaults();
+        let config = CircuitBreakerConfig::default();
+        let p2p = CircuitBreakerConfig::p2p_defaults();
+        assert_eq!(config.capacity, p2p.capacity);
+        assert_eq!(config.failure_threshold, p2p.failure_threshold);
+        assert_eq!(config.cooldown_duration, p2p.cooldown_duration);
+        assert_eq!(config.stale_timeout, p2p.stale_timeout);
+        assert_eq!(config.recovery_attempts, p2p.recovery_attempts);
+
+        let testing = CircuitBreakerConfig::testing();
+        assert_eq!(testing.capacity.get(), 100);
+        assert_eq!(testing.failure_threshold.get(), 100);
+        assert_eq!(testing.cooldown_duration, Duration::from_millis(100));
+        assert_eq!(testing.stale_timeout, Duration::from_secs(60));
+        assert_eq!(testing.recovery_attempts.get(), 50);
+
         let manager = CircuitBreakerManager::<TestKey>::new(config);
+        assert!(manager.is_empty());
 
         let key = TestKey("test1".to_string());
         assert!(manager.is_available(&key));
+        assert!(!manager.is_empty());
         assert_eq!(manager.len(), 1);
     }
 
@@ -283,7 +264,6 @@ mod tests {
     #[test]
     #[serial]
     fn test_cleanup_removes_stale_breakers() {
-        use super::super::test_utils::{TestTimeGuard, advance_test_time};
         let _guard = TestTimeGuard::new(1_000_000_000);
 
         let config = test_config_with_stale_timeout(Duration::from_millis(100));
@@ -299,13 +279,13 @@ mod tests {
         advance_test_time(Duration::from_millis(150));
 
         manager.cleanup_stale();
+        assert!(manager.is_empty());
         assert_eq!(manager.len(), 0);
     }
 
     #[test]
     #[serial]
     fn test_cleanup_keeps_active_breakers() {
-        use super::super::test_utils::{TestTimeGuard, advance_test_time};
         let _guard = TestTimeGuard::new(1_000_000_000);
 
         let config = test_config_with_stale_timeout(Duration::from_millis(200));
@@ -350,18 +330,22 @@ mod tests {
 
         // Attempt to create 4th breaker should fail-closed
         let key4 = TestKey("test4".to_string());
-        assert!(!manager.is_available(&key4));
-        assert_eq!(manager.len(), 3);
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let sink_subscriber = tracing_subscriber::Registry::default()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+        tracing::subscriber::with_default(sink_subscriber, || {
+            assert!(!manager.is_available(&key4));
+            assert_eq!(manager.len(), 3);
 
-        // Record failure on new key should be ignored
-        manager.record_failure(&key4);
-        assert_eq!(manager.len(), 3);
+            // Record failure on new key should be ignored
+            manager.record_failure(&key4);
+            assert_eq!(manager.len(), 3);
+        });
     }
 
     #[test]
     #[serial]
     fn test_capacity_enforcement_allows_after_cleanup() {
-        use super::super::test_utils::{TestTimeGuard, advance_test_time};
         let _guard = TestTimeGuard::new(1_000_000_000);
 
         let config = TestConfigBuilder::default()
@@ -404,7 +388,7 @@ mod tests {
             "a full map must not select a key that admission cannot track"
         );
         assert_eq!(manager.len(), 2);
-        assert!(!manager.breakers.contains_key(&missing));
+        assert!(!manager.lock().contains_key(&missing));
 
         let room =
             CircuitBreakerManager::<TestKey>::new(TestConfigBuilder::default().capacity(2).build());
@@ -415,14 +399,12 @@ mod tests {
             "a free slot must still let a filter select an untracked key"
         );
         assert_eq!(room.len(), 1);
-        assert!(!room.breakers.contains_key(&open_slot));
+        assert!(!room.lock().contains_key(&open_slot));
     }
 
     #[test]
     #[serial]
     fn would_allow_does_not_create_a_breaker_or_consume_trials() {
-        use super::super::test_utils::{TestTimeGuard, advance_test_time};
-
         let _guard = TestTimeGuard::new(1_000_000_000);
         let config = TestConfigBuilder::default()
             .cooldown_duration(Duration::from_millis(100))
@@ -447,6 +429,7 @@ mod tests {
         assert_eq!(manager.metrics().open_count, 1);
 
         assert!(manager.is_available(&key));
+        assert_eq!(manager.metrics().half_open_count, 1);
         assert!(manager.is_available(&key));
         assert!(!manager.is_available(&key));
     }
@@ -454,8 +437,6 @@ mod tests {
     #[test]
     #[serial]
     fn begin_probe_before_cooldown_grants_at_most_recovery_attempts() {
-        use super::super::test_utils::TestTimeGuard;
-
         let _guard = TestTimeGuard::new(1_000_000_000);
         let config = TestConfigBuilder::default()
             .cooldown_duration(Duration::from_secs(10))
@@ -479,6 +460,64 @@ mod tests {
         assert_eq!(manager.len(), 1);
     }
 
+    /// One expired window, many threads. At most `recovery_attempts` grants.
+    #[test]
+    #[serial]
+    fn half_open_window_reset_grants_at_most_recovery_attempts() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::thread;
+
+        let _guard = TestTimeGuard::new(1_000_000_000);
+        let recovery_attempts = 3_u32;
+        let config = TestConfigBuilder::default()
+            .recovery_attempts(recovery_attempts)
+            .build();
+        let manager = CircuitBreakerManager::<TestKey>::new(config);
+        let key = TestKey("peer".to_string());
+
+        for _ in 0..3 {
+            manager.record_failure(&key);
+        }
+        advance_test_time(Duration::from_millis(150));
+        assert!(manager.begin_probe(&key));
+        assert!(manager.begin_probe(&key));
+        assert!(manager.begin_probe(&key));
+        assert!(
+            !manager.begin_probe(&key),
+            "the first window is full and the cooldown has not elapsed"
+        );
+
+        advance_test_time(Duration::from_millis(150));
+
+        let grants = Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let manager = manager.clone();
+            let key = key.clone();
+            let grants = Arc::clone(&grants);
+            handles.push(thread::spawn(move || {
+                for _ in 0..8 {
+                    if manager.begin_probe(&key) {
+                        grants.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("grant thread");
+        }
+
+        let total = grants.load(Ordering::SeqCst);
+        assert!(
+            total >= 1,
+            "an expired window must grant at least one trial"
+        );
+        assert!(
+            total <= recovery_attempts,
+            "one window grants at most recovery_attempts, got {total}"
+        );
+    }
+
     #[tokio::test]
     async fn test_manager_clone_shares_state() {
         let config = CircuitBreakerConfig::p2p_defaults();
@@ -498,6 +537,92 @@ mod tests {
         handle.await.unwrap();
         // Both should see the updated state
         assert_eq!(manager1.len(), 1);
+
+        // Exercise signal shutdown helpers across every select branch.
+        use irys_types::ShutdownReason;
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let subscriber = || {
+            tracing_subscriber::Registry::default()
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink))
+        };
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let completed = crate::signal::run_until_ctrl_c_or_channel_message(
+            async { Ok(()) },
+            rx,
+            "test-service",
+        )
+        .with_subscriber(subscriber())
+        .await
+        .unwrap();
+        assert!(matches!(
+            completed,
+            ShutdownReason::ServiceCompleted(ref name) if name == "test-service"
+        ));
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let failed = crate::signal::run_until_ctrl_c_or_channel_message(
+            async { Err(eyre::eyre!("worker failed")) },
+            rx,
+            "test-service",
+        )
+        .with_subscriber(subscriber())
+        .await
+        .unwrap();
+        assert!(matches!(
+            failed,
+            ShutdownReason::FatalError(ref msg) if msg == "worker failed"
+        ));
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(ShutdownReason::ServiceExited).await.unwrap();
+        let from_channel = crate::signal::run_until_ctrl_c_or_channel_message(
+            std::future::pending(),
+            rx,
+            "test-service",
+        )
+        .with_subscriber(subscriber())
+        .await
+        .unwrap();
+        assert!(matches!(from_channel, ShutdownReason::ServiceExited));
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(tx);
+        let closed = crate::signal::run_until_ctrl_c_or_channel_message(
+            std::future::pending(),
+            rx,
+            "test-service",
+        )
+        .with_subscriber(subscriber())
+        .await
+        .unwrap();
+        assert!(matches!(closed, ShutdownReason::ShutdownChannelClosed));
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let ctrl_c = crate::signal::run_until_shutdown(
+            std::future::pending(),
+            std::future::ready(()),
+            std::future::pending::<()>(),
+            rx,
+            "test-service",
+        )
+        .with_subscriber(subscriber())
+        .await;
+        assert!(matches!(ctrl_c, ShutdownReason::CtrlC));
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let sigterm = crate::signal::run_until_shutdown(
+            std::future::pending(),
+            std::future::pending::<()>(),
+            std::future::ready(()),
+            rx,
+            "test-service",
+        )
+        .with_subscriber(subscriber())
+        .await;
+        assert!(matches!(sigterm, ShutdownReason::SigTerm));
     }
 
     mod proptests {
