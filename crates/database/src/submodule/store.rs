@@ -1409,20 +1409,17 @@ macro_rules! dispatch_index {
 
 /// One page of data-commitment rows.
 ///
-/// `more` is true when another row remains after `rows`. `error` is set when
-/// the iterator failed after those rows were decoded. The rows stay usable.
-/// `data_root_rows_read` counts every data-root index row read for this page,
-/// decodable or not. The look-ahead key is not included.
-///
-/// `resume_key`, when `more` is set, is the cursor for the next page. Pass it
-/// back as `after` with nothing added. RocksDB stores the first unread key,
+/// `resume_key` is `Some` when another row remains after `rows`: pass it back
+/// as `after` with nothing added. RocksDB stores the first unread key,
 /// including when no row on the page decoded. MDBX stores the last returned
-/// start, big-endian.
+/// start, big-endian. `error` is set when the iterator failed after those rows
+/// were decoded. The rows stay usable. `data_root_rows_read` counts every
+/// data-root index row read for this page, decodable or not. The look-ahead key
+/// is not included.
 #[derive(Debug)]
 pub struct DataRootInfoPage {
     pub rows: Vec<DataRootInfo>,
     pub resume_key: Option<Vec<u8>>,
-    pub more: bool,
     pub error: Option<eyre::Report>,
     pub data_root_rows_read: u32,
 }
@@ -1456,22 +1453,15 @@ fn mdbx_data_root_info_page(
     if let Some(start) = after {
         rows.retain(|info| info.start_offset.0 > start);
     }
-    if rows.len() <= limit {
-        return Ok(DataRootInfoPage {
-            data_root_rows_read: data_root_rows_read_count(rows.len()),
-            rows,
-            resume_key: None,
-            more: false,
-            error: None,
-        });
-    }
-    let cursor = rows[limit - 1].start_offset.0;
-    rows.truncate(limit);
+    let resume_key = (rows.len() > limit).then(|| {
+        let cursor = rows[limit - 1].start_offset.0;
+        rows.truncate(limit);
+        cursor.to_be_bytes().to_vec()
+    });
     Ok(DataRootInfoPage {
         data_root_rows_read: data_root_rows_read_count(rows.len()),
         rows,
-        resume_key: Some(cursor.to_be_bytes().to_vec()),
-        more: true,
+        resume_key,
         error: None,
     })
 }
@@ -1588,8 +1578,8 @@ impl SubmoduleIndex {
     /// RocksDB v1 reads the prefix in key order and stops after `limit`
     /// rows. A key that does not decode still counts, and its value is not
     /// read. A value that does not decode still counts. `after` is the
-    /// previous page's resume key: the first unread key. `more` is true when
-    /// another row remains, and that look-ahead key is not included in
+    /// previous page's resume key: the first unread key. `resume_key` is `Some`
+    /// when another row remains, and that look-ahead key is not included in
     /// `data_root_rows_read`. MDBX stores one blob: this slices that list.
     /// Its resume key is the last returned start, big-endian `i32`.
     pub fn data_root_info_page(
@@ -1621,26 +1611,12 @@ impl SubmoduleIndex {
         }
     }
 
-    /// One data-commitment value, including a value the decoder rejects.
+    /// One raw data-commitment row, including a key or value the decoder rejects.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn insert_raw_data_root_value(
-        &self,
-        commitment: &irys_types::DataCommitment,
-        start: u32,
-        value: &[u8],
-    ) -> eyre::Result<()> {
+    pub fn insert_raw_data_root(&self, key: &[u8], value: &[u8]) -> eyre::Result<()> {
         match self {
-            Self::Mdbx(_) => eyre::bail!("raw data-root values are a rocks prefix"),
-            Self::Rocks(store) => store.insert_raw_data_root_value(commitment, start, value),
-        }
-    }
-
-    /// One data-commitment key, including a key the decoder rejects.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn insert_raw_data_root_key(&self, key: &[u8], value: &[u8]) -> eyre::Result<()> {
-        match self {
-            Self::Mdbx(_) => eyre::bail!("raw data-root keys are a rocks prefix"),
-            Self::Rocks(store) => store.insert_raw_data_root_key(key, value),
+            Self::Mdbx(_) => eyre::bail!("raw data-root rows are a rocks prefix"),
+            Self::Rocks(store) => store.insert_raw_data_root(key, value),
         }
     }
 
@@ -2096,13 +2072,12 @@ mod tests {
         let first = store.data_root_info_page(commitment, None, 1)?;
         assert_eq!(first.rows.len(), 1, "{first:?}");
         assert_eq!(first.rows[0].start_offset.0, 2);
-        assert!(first.more);
         assert!(first.error.is_none());
         let cursor = first.resume_key.expect("first page has a cursor");
         let second = store.data_root_info_page(commitment, Some(&cursor), 1)?;
         assert_eq!(second.rows.len(), 1, "{second:?}");
         assert_eq!(second.rows[0].start_offset.0, 7);
-        assert!(!second.more);
+        assert!(second.resume_key.is_none());
         Ok(())
     }
 

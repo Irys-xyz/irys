@@ -26,8 +26,6 @@ use irys_types::{
     u64_stringify,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::cell::RefCell;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::{
@@ -119,25 +117,16 @@ fn reject_chunk_range_past_end(
     geometry: &irys_types::data_tree::Geometry,
     range: ChunkReceiptRange,
 ) -> Result<(), ApiError> {
-    let past_end = match geometry.chunk_count(data_size) {
-        Ok(chunk_count) => range.end > chunk_count,
-        Err(_) => true,
-    };
-    if past_end {
-        return Err(ApiError::CustomWithStatus(
-            "chunk range is past the end of the transaction".to_owned(),
-            StatusCode::NOT_FOUND,
-        ));
+    if geometry
+        .chunk_count(data_size)
+        .is_ok_and(|chunk_count| range.end <= chunk_count)
+    {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// 404 when the node has no valid stored path for every chunk in the range.
-fn missing_chunk_paths_error() -> ApiError {
-    ApiError::CustomWithStatus(
-        "this node does not store a chunk path for every chunk in the range".to_owned(),
+    Err(ApiError::CustomWithStatus(
+        "chunk range is past the end of the transaction".to_owned(),
         StatusCode::NOT_FOUND,
-    )
+    ))
 }
 
 /// Pieces of [`ApiState`] the receipt route reads. Tests mount this directly.
@@ -268,10 +257,6 @@ impl PathReadBarrier {
         *released = true;
         self.wake.notify_all();
     }
-
-    fn entered(&self) -> usize {
-        self.entered.load(Ordering::Acquire)
-    }
 }
 
 /// Releases every waiter when dropped, including when a test unwinds.
@@ -283,48 +268,6 @@ impl Drop for ReleasePathReads {
     fn drop(&mut self) {
         self.0.release_all();
     }
-}
-
-#[cfg(test)]
-fn release_path_reads_on_drop(barrier: &Arc<PathReadBarrier>) -> ReleasePathReads {
-    ReleasePathReads(Arc::clone(barrier))
-}
-
-#[cfg(test)]
-thread_local! {
-    static RECEIPT_SOURCE_LOADS: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
-}
-
-/// Installs the load counter for this blocking thread and clears it on drop.
-#[cfg(test)]
-struct SourceLoadGuard;
-
-#[cfg(test)]
-impl SourceLoadGuard {
-    fn arm(counter: &Option<Arc<AtomicU64>>) -> Self {
-        RECEIPT_SOURCE_LOADS.with(|slot| {
-            *slot.borrow_mut() = counter.clone();
-        });
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for SourceLoadGuard {
-    fn drop(&mut self) {
-        RECEIPT_SOURCE_LOADS.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
-    }
-}
-
-#[cfg(test)]
-fn note_receipt_source_load() {
-    RECEIPT_SOURCE_LOADS.with(|slot| {
-        if let Some(counter) = slot.borrow().as_ref() {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    });
 }
 
 /// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}
@@ -359,18 +302,6 @@ pub async fn get_tx_receipt(
         &route.admission,
         "Too many receipt lookups in flight. Please try again later.",
     )?;
-    let block_tree = route.block_tree.clone();
-    let db = route.db.clone();
-    let geometry = route.geometry;
-    let chunk_provider = route.chunk_provider.clone();
-    #[cfg(test)]
-    let hold = route.hold.clone();
-    #[cfg(test)]
-    let path_hold = route.path_hold.clone();
-    #[cfg(test)]
-    let finished = route.finished.clone();
-    #[cfg(test)]
-    let source_loads = route.source_loads.clone();
     // MDBX reads, the path read, and the tx-root rebuild block this thread.
     // The Actix worker stays free. The tree guard and the database view end
     // before the path read. Finalized height is captured before that read, so
@@ -378,43 +309,18 @@ pub async fn get_tx_receipt(
     let receipt = tokio::task::spawn_blocking(move || {
         // The flag is declared first, so the permit drops before the flag.
         #[cfg(test)]
-        let _finished = ReceiptFinished(finished);
+        let _finished = ReceiptFinished(route.finished.clone());
         let _permit = permit;
         // Plain builds wait here, before a 404, while they own the receipt
         // permit. A range read already owns the path permit. It waits later,
         // after the height capture and before the path read.
         #[cfg(test)]
         if chunk_range.is_none()
-            && let Some(hold) = hold
+            && let Some(hold) = route.hold.as_ref()
         {
             hold.wait();
         }
-        #[cfg(test)]
-        let _loads = SourceLoadGuard::arm(&source_loads);
-        let mut before_path_read = {
-            #[cfg(test)]
-            {
-                move || {
-                    if let Some(hold) = path_hold.as_ref() {
-                        hold.wait();
-                    }
-                }
-            }
-            #[cfg(not(test))]
-            {
-                || {}
-            }
-        };
-        build_admitted_receipt(
-            &block_tree,
-            &db,
-            geometry,
-            ledger,
-            tx_id,
-            chunk_range,
-            chunk_provider.as_deref(),
-            &mut before_path_read,
-        )
+        build_admitted_receipt(&route, ledger, tx_id, chunk_range)
     })
     .await
     .map_err(|error| ApiError::Internal {
@@ -427,24 +333,23 @@ pub async fn get_tx_receipt(
 /// The handler already holds the path permit for a range request. This
 /// function keeps that permit through the proof build.
 fn build_admitted_receipt(
-    block_tree: &BlockTreeReadGuard,
-    db: &DatabaseProvider,
-    geometry: Geometry,
+    route: &ReceiptRouteState,
     ledger: DataLedger,
     tx_id: H256,
     chunk_range: Option<(ChunkReceiptRange, OwnedSemaphorePermit)>,
-    chunk_provider: Option<&irys_domain::ChunkProvider>,
-    before_path_read: &mut dyn FnMut(),
 ) -> Result<TxReceipt, ApiError> {
-    let finalized_height = stored_finalized_height(db).map_err(|error| ApiError::Internal {
-        err: format!("cannot read finalized height: {error:#}"),
-    })?;
-    let source =
-        load_canonical_receipt_source(block_tree, db, ledger, tx_id)?.ok_or_else(|| {
-            ApiError::ErrNoId {
-                id: tx_id.to_string(),
-                err: format!("transaction is not included in the {ledger:?} ledger"),
-            }
+    let finalized_height =
+        stored_finalized_height(&route.db).map_err(|error| ApiError::Internal {
+            err: format!("cannot read finalized height: {error:#}"),
+        })?;
+    #[cfg(test)]
+    if let Some(counter) = route.source_loads.as_ref() {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    let source = load_canonical_receipt_source(&route.block_tree, &route.db, ledger, tx_id)?
+        .ok_or_else(|| ApiError::ErrNoId {
+            id: tx_id.to_string(),
+            err: format!("transaction is not included in the {ledger:?} ledger"),
         })?;
     let status = if source.header.height <= finalized_height {
         TxReceiptStatus::Final
@@ -463,22 +368,34 @@ fn build_admitted_receipt(
     let range_paths = match chunk_range {
         Some((range, path_permit)) => {
             let tx = &source.ledger_txs[leaf_index];
-            reject_chunk_range_past_end(tx.data_size, &geometry, range)?;
-            before_path_read();
-            let provider = chunk_provider.ok_or_else(|| ApiError::Internal {
-                err: "receipt route has no chunk provider".to_owned(),
-            })?;
+            reject_chunk_range_past_end(tx.data_size, &route.geometry, range)?;
+            #[cfg(test)]
+            if let Some(hold) = route.path_hold.as_ref() {
+                hold.wait();
+            }
+            let provider = route
+                .chunk_provider
+                .as_deref()
+                .ok_or_else(|| ApiError::Internal {
+                    err: "receipt route has no chunk provider".to_owned(),
+                })?;
             let commitment =
-                irys_types::data_tree::data_commitment(&geometry, tx.data_root, tx.data_size);
+                irys_types::data_tree::data_commitment(&route.geometry, tx.data_root, tx.data_size);
             let paths = provider
                 .get_stored_chunk_paths(commitment, tx.data_size, range.start, range.end)
                 .map_err(map_chunk_path_lookup_error)?
-                .ok_or_else(missing_chunk_paths_error)?;
+                .ok_or_else(|| {
+                    ApiError::CustomWithStatus(
+                        "this node does not store a chunk path for every chunk in the range"
+                            .to_owned(),
+                        StatusCode::NOT_FOUND,
+                    )
+                })?;
             Some((range, paths, path_permit))
         }
         None => None,
     };
-    let mut receipt = build_tx_receipt(geometry, ledger, tx_id, leaf_index, &source, status)?;
+    let mut receipt = build_tx_receipt(route.geometry, ledger, tx_id, leaf_index, &source, status)?;
     if let Some((range, paths, _path_permit)) = range_paths {
         receipt.chunk_range = Some(
             build_chunk_range_proof(
@@ -487,7 +404,7 @@ fn build_admitted_receipt(
                 range.start,
                 range.end,
                 &paths,
-                &geometry,
+                &route.geometry,
             )
             .map_err(|error| ApiError::Internal {
                 err: format!("chunk range proof failed: {error}"),
@@ -639,8 +556,6 @@ fn load_canonical_receipt_source(
     ledger: DataLedger,
     tx_id: H256,
 ) -> Result<Option<CanonicalReceiptSource>, ApiError> {
-    #[cfg(test)]
-    note_receipt_source_load();
     let (oldest_height, live) = {
         let tree = block_tree.read();
         let mut cursor = tree.tip;
@@ -1652,16 +1567,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let past_end = reject_chunk_range_past_end(chunk * 2, &geometry, past).unwrap_err();
-        let missing = missing_chunk_paths_error();
         assert_api_error(
             &past_end,
             StatusCode::NOT_FOUND,
             "chunk range is past the end of the transaction",
-        );
-        assert_api_error(
-            &missing,
-            StatusCode::NOT_FOUND,
-            "this node does not store a chunk path for every chunk in the range",
         );
         let no_chunks = reject_chunk_range_past_end(0, &geometry, inside).unwrap_err();
         assert_api_error(
@@ -1925,18 +1834,9 @@ mod tests {
         })
         .expect("submit tx write");
 
-        let tree = tree_at_height(2);
-        let receipt = super::build_admitted_receipt(
-            &tree,
-            &db,
-            Geometry::TESTING,
-            DataLedger::Submit,
-            tx_id,
-            None,
-            None,
-            &mut || {},
-        )
-        .expect("receipt");
+        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
+        let receipt = super::build_admitted_receipt(&route, DataLedger::Submit, tx_id, None)
+            .expect("receipt");
         assert_eq!(receipt.status, TxReceiptStatus::Pending);
         assert_eq!(receipt.data_size, 32);
         assert_eq!(receipt.tx_id, tx_id);
@@ -1993,18 +1893,9 @@ mod tests {
         })
         .expect("submit tx write");
 
-        let tree = tree_at_height(2);
-        let error = super::build_admitted_receipt(
-            &tree,
-            &db,
-            Geometry::TESTING,
-            DataLedger::Submit,
-            tx_id,
-            None,
-            None,
-            &mut || {},
-        )
-        .expect_err("a header total of 4 is not the one-chunk path");
+        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
+        let error = super::build_admitted_receipt(&route, DataLedger::Submit, tx_id, None)
+            .expect_err("a header total of 4 is not the one-chunk path");
         assert!(error.to_string().contains("chunk growth"), "got: {error}");
     }
 
@@ -2209,6 +2100,19 @@ mod tests {
         };
     }
 
+    macro_rules! get_receipt_text {
+        ($app:expr, $uri:expr) => {
+            async {
+                let response = actix_web::test::call_service(
+                    $app,
+                    actix_web::test::TestRequest::get().uri($uri).to_request(),
+                )
+                .await;
+                response_text(response).await
+            }
+        };
+    }
+
     fn one_receipt_permit() -> Arc<Semaphore> {
         Arc::new(Semaphore::new(1))
     }
@@ -2223,31 +2127,34 @@ mod tests {
         (hold, release_tx)
     }
 
-    async fn poll_until_build_holds<F>(
-        call: &mut std::pin::Pin<Box<F>>,
-        hold: &super::ReceiptBuildHold,
+    async fn poll_calls_until<F>(
+        calls: &mut [std::pin::Pin<Box<F>>],
+        ready: impl Fn() -> bool,
+        timeout_msg: &str,
     ) where
         F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
     {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if hold.entered.load(std::sync::atomic::Ordering::Acquire) {
+            if ready() {
                 return;
             }
             if std::time::Instant::now() >= deadline {
-                panic!("receipt build did not take the permit");
+                panic!("{timeout_msg}");
             }
             // The runtime waker has to drive the route. A noop waker leaves the
             // request pending, so the build never starts.
-            tokio::select! {
-                result = call.as_mut() => {
-                    let response = result.expect("held receipt request");
-                    panic!(
-                        "receipt request finished before the build held the permit: {}",
-                        response.status()
-                    );
+            for call in calls.iter_mut() {
+                tokio::select! {
+                    result = call.as_mut() => {
+                        let response = result.expect("held receipt request");
+                        panic!(
+                            "receipt request finished before holding: {}",
+                            response.status()
+                        );
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
             }
         }
     }
@@ -2276,6 +2183,39 @@ mod tests {
         }
     }
 
+    fn store_included_submit_block(
+        db: &irys_database::DatabaseProvider,
+        tx_header: &DataTransactionHeader,
+    ) -> H256 {
+        let tx_id = tx_header.id;
+        let (tx_root, _, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion =
+            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        inclusion.test_sign();
+        store_canonical(db, &parent);
+        store_canonical(db, &inclusion);
+        db.update_eyre(|write| {
+            insert_tx_header(write, tx_header)?;
+            set_data_tx_included_height(write, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+        inclusion.block_hash()
+    }
+
     fn included_submit_route(
         tx_id: H256,
     ) -> (
@@ -2293,31 +2233,7 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
-        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let mut inclusion =
-            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
-        inclusion
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("submit ledger")
-            .tx_root = tx_root;
-        inclusion.test_sign();
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        db.update_eyre(|tx| {
-            insert_tx_header(tx, &tx_header)?;
-            set_data_tx_included_height(tx, &tx_id, 1)?;
-            Ok(())
-        })
-        .expect("submit tx write");
+        store_included_submit_block(&db, &tx_header);
         let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
         (route, tmp)
     }
@@ -2411,7 +2327,12 @@ mod tests {
         let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
         let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
         let mut call = Box::pin(app.call(request));
-        poll_until_build_holds(&mut call, &hold).await;
+        poll_calls_until(
+            std::slice::from_mut(&mut call),
+            || hold.entered.load(Ordering::Acquire),
+            "receipt build did not take the permit",
+        )
+        .await;
         drop(call);
 
         // A request that enters the build blocks on the barrier. The gate must
@@ -2486,14 +2407,8 @@ mod tests {
             "{}&chunk_start=1&chunk_end=2",
             receipt_uri(H256::repeat_byte(0x99), "submit")
         );
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get().uri(&uri).to_request(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let body = actix_web::test::read_body(response).await;
-        let body = String::from_utf8(body.to_vec()).expect("utf8");
+        let (status, body) = get_receipt_text!(&app, &uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.contains("not included in the Submit ledger"), "{body}");
     }
 
@@ -2529,7 +2444,12 @@ mod tests {
         let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
         let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
         let mut call = Box::pin(app.call(request));
-        poll_until_build_holds(&mut call, &hold).await;
+        poll_calls_until(
+            std::slice::from_mut(&mut call),
+            || hold.entered.load(Ordering::Acquire),
+            "receipt build did not take the permit",
+        )
+        .await;
         release_tx.send(()).expect("release the build");
         let response = poll_until_ready(&mut call).await.expect("unwind response");
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -2571,32 +2491,7 @@ mod tests {
         let tx_id = tx.header.id;
         let chunks = tx.data_chunks().expect("one chunk");
         assert_eq!(chunks.len(), 1);
-
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx.header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
-        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
-        let mut inclusion =
-            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
-        inclusion
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
-            .expect("submit ledger")
-            .tx_root = tx_root;
-        inclusion.test_sign();
-        store_canonical(&db, &parent);
-        store_canonical(&db, &inclusion);
-        db.update_eyre(|write| {
-            insert_tx_header(write, &tx.header)?;
-            set_data_tx_included_height(write, &tx_id, 1)?;
-            Ok(())
-        })
-        .expect("submit tx write");
+        let inclusion_hash = store_included_submit_block(&db, &tx.header);
         if cache_path {
             use irys_database::DatabaseProviderCacheExt as _;
             db.update_cache_eyre(|write| {
@@ -2619,7 +2514,7 @@ mod tests {
             route,
             _tmp: tmp,
             tx_id,
-            inclusion_hash: inclusion.block_hash(),
+            inclusion_hash,
         }
     }
 
@@ -2637,48 +2532,11 @@ mod tests {
         (status, body)
     }
 
-    async fn drive_until_path_reads_hold<F>(
-        calls: &mut [std::pin::Pin<Box<F>>],
-        barrier: &super::PathReadBarrier,
-        need: usize,
-    ) where
-        F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
-    {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if barrier.entered() >= need {
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                panic!("path reads held {} of {need}", barrier.entered());
-            }
-            for call in calls.iter_mut() {
-                tokio::select! {
-                    result = call.as_mut() => {
-                        let response = result.expect("held path request");
-                        panic!(
-                            "path request finished before the read held: {}",
-                            response.status()
-                        );
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-                }
-            }
-        }
-    }
-
     #[actix_web::test]
     async fn included_past_end_range_is_past_the_end() {
         let stored = stored_range_tx(false);
         let app = mount_receipt!(stored.route);
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&range_uri(stored.tx_id, 1, 2))
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(response).await;
+        let (status, body) = get_receipt_text!(&app, &range_uri(stored.tx_id, 1, 2)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(body.contains("past the end"), "{body}");
         assert!(
@@ -2700,7 +2558,7 @@ mod tests {
         let admission = Arc::clone(&stored.route.admission);
         let path_admission = Arc::clone(&stored.route.path_admission);
         let barrier = Arc::new(super::PathReadBarrier::new());
-        let _release = super::release_path_reads_on_drop(&barrier);
+        let _release = super::ReleasePathReads(Arc::clone(&barrier));
         let mut route = stored.route;
         route.path_hold = Some(Arc::clone(&barrier));
         route.source_loads = Some(Arc::clone(&loads));
@@ -2711,8 +2569,12 @@ mod tests {
             let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
             calls.push(Box::pin(app.call(request)));
         }
-        drive_until_path_reads_hold(&mut calls, &barrier, super::MAX_IN_FLIGHT_CHUNK_PATH_READS)
-            .await;
+        poll_calls_until(
+            &mut calls,
+            || barrier.entered.load(Ordering::Acquire) >= super::MAX_IN_FLIGHT_CHUNK_PATH_READS,
+            "path reads did not all hold",
+        )
+        .await;
         let held_loads = loads.load(std::sync::atomic::Ordering::Acquire);
         assert_eq!(
             held_loads,
@@ -2734,33 +2596,21 @@ mod tests {
         }
         assert_eq!(admission.available_permits(), 0);
 
-        let mut extras = Vec::new();
-        for _ in 0..5 {
-            let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
-            extras.push(Box::pin(app.call(request)));
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut done = Vec::new();
-        while done.len() < 5 {
-            if std::time::Instant::now() >= deadline {
-                panic!(
-                    "a full path gate blocked {} of 5 range requests",
-                    5 - done.len()
-                );
+        let extras: Vec<_> = (0..5)
+            .map(|_| {
+                let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
+                app.call(request)
+            })
+            .collect();
+        let done = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut responses = Vec::with_capacity(extras.len());
+            for call in extras {
+                responses.push(call.await);
             }
-            let mut waiting = Vec::new();
-            for mut call in extras {
-                tokio::select! {
-                    result = call.as_mut() => {
-                        done.push(result.expect("range request"));
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
-                        waiting.push(call);
-                    }
-                }
-            }
-            extras = waiting;
-        }
+            responses
+        })
+        .await
+        .expect("a full path gate blocked a range request");
         assert_eq!(
             loads.load(std::sync::atomic::Ordering::Acquire),
             held_loads,
@@ -2772,7 +2622,7 @@ mod tests {
             "a shed range request must not take a receipt permit"
         );
         for response in done {
-            let (status, body) = response_text(response).await;
+            let (status, body) = response_text(response.expect("range request")).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
             assert!(body.contains("chunk path reads"), "{body}");
             assert!(!body.contains("receipt lookups"), "{body}");
@@ -2781,14 +2631,7 @@ mod tests {
         drop(held_receipts);
         assert_eq!(admission.available_permits(), receipt_permits_while_held);
 
-        let plain = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&receipt_uri(stored.tx_id, "submit"))
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(plain).await;
+        let (status, body) = get_receipt_text!(&app, &receipt_uri(stored.tx_id, "submit")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
             !body.contains("chunkRange"),
@@ -2822,7 +2665,7 @@ mod tests {
 
         let stored = stored_range_tx(false);
         let barrier = Arc::new(super::PathReadBarrier::new());
-        let _release = super::release_path_reads_on_drop(&barrier);
+        let _release = super::ReleasePathReads(Arc::clone(&barrier));
         let finished = finished_flag();
         let mut route = stored.route;
         route.admission = one_receipt_permit();
@@ -2834,7 +2677,12 @@ mod tests {
         let uri = range_uri(stored.tx_id, 0, 1);
         let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
         let mut call = Box::pin(app.call(request));
-        drive_until_path_reads_hold(std::slice::from_mut(&mut call), &barrier, 1).await;
+        poll_calls_until(
+            std::slice::from_mut(&mut call),
+            || barrier.entered.load(Ordering::Acquire) >= 1,
+            "path read did not hold",
+        )
+        .await;
         assert_eq!(admission.available_permits(), 0);
         assert_eq!(
             path_admission.available_permits(),
@@ -2882,14 +2730,7 @@ mod tests {
             let mut route = stored.route;
             route.source_loads = Some(Arc::clone(&loads));
             let app = mount_receipt!(route);
-            let response = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::get()
-                    .uri(&range_uri(stored.tx_id, 0, 1))
-                    .to_request(),
-            )
-            .await;
-            let (status, body) = response_text(response).await;
+            let (status, body) = get_receipt_text!(&app, &range_uri(stored.tx_id, 0, 1)).await;
             if cache_path {
                 assert_eq!(status, StatusCode::OK, "{body}");
                 let receipt: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
@@ -2914,7 +2755,7 @@ mod tests {
         let stored = stored_range_tx(true);
         let db = stored.route.db.clone();
         let barrier = Arc::new(super::PathReadBarrier::new());
-        let _release = super::release_path_reads_on_drop(&barrier);
+        let _release = super::ReleasePathReads(Arc::clone(&barrier));
         let mut route = stored.route;
         route.path_hold = Some(Arc::clone(&barrier));
         let app = mount_receipt!(route);
@@ -2922,7 +2763,12 @@ mod tests {
             .uri(&range_uri(stored.tx_id, 0, 1))
             .to_request();
         let mut call = Box::pin(app.call(request));
-        drive_until_path_reads_hold(std::slice::from_mut(&mut call), &barrier, 1).await;
+        poll_calls_until(
+            std::slice::from_mut(&mut call),
+            || barrier.entered.load(Ordering::Acquire) >= 1,
+            "path read did not hold",
+        )
+        .await;
 
         db.update_eyre(|write| {
             irys_database::advance_finalized_block(

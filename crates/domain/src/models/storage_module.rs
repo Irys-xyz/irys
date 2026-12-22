@@ -10795,46 +10795,38 @@ impl StorageModule {
                 index_read_metrics::note_view(group.len() as u64);
                 Ok::<_, eyre::Report>(paths)
             });
+            // One bad row fails the whole range. Read each offset alone inside
+            // a single view so the failure stays on that offset without opening
+            // a snapshot per offset.
+            let read = read.map(|paths| (paths, Vec::new())).or_else(|_| {
+                submodule.db.view(|tx| {
+                    let mut paths = BTreeMap::new();
+                    let mut errors = Vec::new();
+                    for offset in group {
+                        match tx.get_offset_meta(*offset) {
+                            Ok(Some(meta)) => {
+                                if let Some(proof) = meta.proof {
+                                    paths.insert(*offset, proof);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => errors.push((*offset, error.to_string())),
+                        }
+                    }
+                    Ok((paths, errors))
+                })
+            });
             match read {
-                Ok(paths) => {
+                Ok((paths, errors)) => {
                     #[cfg(any(test, feature = "test-utils"))]
                     self.index_views.fetch_add(1, Ordering::SeqCst);
                     out.paths.extend(paths);
+                    out.errors.extend(errors);
                 }
-                // One bad row fails the whole range. Read each offset alone inside
-                // a single view so the failure stays on that offset without opening
-                // a snapshot per offset.
-                Err(_) => {
-                    let fallback = submodule.db.view(|tx| {
-                        let mut paths = BTreeMap::new();
-                        let mut errors = Vec::new();
-                        for offset in group {
-                            match tx.get_offset_meta(*offset) {
-                                Ok(Some(meta)) => {
-                                    if let Some(proof) = meta.proof {
-                                        paths.insert(*offset, proof);
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(error) => errors.push((*offset, error.to_string())),
-                            }
-                        }
-                        Ok((paths, errors))
-                    });
-                    match fallback {
-                        Ok((paths, errors)) => {
-                            #[cfg(any(test, feature = "test-utils"))]
-                            self.index_views.fetch_add(1, Ordering::SeqCst);
-                            out.paths.extend(paths);
-                            out.errors.extend(errors);
-                        }
-                        Err(error) => {
-                            let message = error.to_string();
-                            for offset in group {
-                                out.errors.push((*offset, message.clone()));
-                            }
-                        }
-                    }
+                Err(error) => {
+                    let message = error.to_string();
+                    out.errors
+                        .extend(group.iter().map(|offset| (*offset, message.clone())));
                 }
             }
         }

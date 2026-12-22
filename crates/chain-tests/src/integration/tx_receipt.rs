@@ -117,6 +117,9 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .await?;
 
     let client = IrysApiClient::default();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
     // No chunk is uploaded yet: the two 404 answers must not be mixed up.
     for (ledger, message) in [
         ("submit", "this node does not store a chunk path"),
@@ -124,7 +127,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     ] {
         let range = [("chunk_start", "0"), ("chunk_end", "3")];
         let (status, body) =
-            receipt_http(genesis.get_peer_addr(), tx.header.id, ledger, &range).await?;
+            receipt_http(&http, genesis.get_peer_addr(), tx.header.id, ledger, &range).await?;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
         assert!(body.contains(message), "{ledger}: {body}");
     }
@@ -295,80 +298,75 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     );
 
     let tree = irys_data_tree::DataTree::from_bytes(geometry, &data)?;
-    let plain = receipt_http_body(genesis.get_peer_addr(), tx.header.id, "publish", None).await?;
+    let addr = genesis.get_peer_addr();
+    let tx_id = tx.header.id;
+    let (status, plain) = receipt_http(&http, addr, tx_id, "publish", &[]).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{plain}");
     assert!(
         !plain.contains("chunkRange"),
         "a receipt with no chunk query must omit chunkRange: {plain}"
     );
-    let mut opened = [None, None, None];
     for (start, end) in [(0_u32, 1_u32), (1, 2), (2, 3), (0, 3)] {
-        let body = receipt_http_body(
-            genesis.get_peer_addr(),
-            tx.header.id,
+        let (s, e) = (start.to_string(), end.to_string());
+        let (status, body) = receipt_http(
+            &http,
+            addr,
+            tx_id,
             "publish",
-            Some((start, end)),
+            &[("chunk_start", &s), ("chunk_end", &e)],
         )
         .await?;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
         let with_chunks: irys_types::TxReceipt = serde_json::from_str(&body)?;
         let part = with_chunks.chunk_range.as_ref().ok_or_else(|| {
             eyre::eyre!("publish receipt has no chunk range for {start}..{end}: {body}")
         })?;
-        let with_verified = verify_tx_receipt_against_anchor(
-            tx.header.id,
-            &with_chunks,
-            &publish_anchor,
-            &geometry,
-        )?;
+        let with_verified =
+            verify_tx_receipt_against_anchor(tx_id, &with_chunks, &publish_anchor, &geometry)?;
         assert_eq!(with_verified, publish_verified);
         let roots =
             irys_types::verify_chunk_range_proof(&with_verified, part, start, end, &geometry)?;
-        assert_eq!(roots.roots().len(), usize::try_from(end - start)?);
-        for (offset, root) in roots.roots().iter().copied().enumerate() {
-            let index = usize::try_from(start)? + offset;
-            let expected = tree.chunk_root(u32::try_from(index)?)?;
-            assert_eq!(
-                root.0,
-                *expected.as_bytes(),
-                "chunk {index} root does not match the data tree"
-            );
-            match opened[index] {
-                None => opened[index] = Some(root),
-                Some(previous) => assert_eq!(previous, root, "chunk {index} root changed"),
-            }
-        }
+        let expected: Vec<_> = (start..end)
+            .map(|i| irys_types::H256(*tree.chunk_root(i).unwrap().as_bytes()))
+            .collect();
+        assert_eq!(roots.roots(), expected.as_slice(), "range {start}..{end}");
     }
-    assert!(opened.iter().all(Option::is_some));
 
-    let addr = genesis.get_peer_addr();
-    let tx_id = tx.header.id;
+    let bad = reqwest::StatusCode::BAD_REQUEST;
+    let not_found = reqwest::StatusCode::NOT_FOUND;
     for (query, status, message) in [
         (
             &[("chunk_start", "0")][..],
-            reqwest::StatusCode::BAD_REQUEST,
+            bad,
             "chunk_start and chunk_end must both be set",
         ),
         (
             &[("chunk_end", "1")],
-            reqwest::StatusCode::BAD_REQUEST,
+            bad,
             "chunk_start and chunk_end must both be set",
         ),
         (
             &[("chunk_start", "1"), ("chunk_end", "1")],
-            reqwest::StatusCode::BAD_REQUEST,
+            bad,
             "chunk range is empty",
         ),
         (
             &[("chunk_start", "0"), ("chunk_end", "257")],
-            reqwest::StatusCode::BAD_REQUEST,
+            bad,
             "chunk range is longer than 256 chunks",
         ),
         (
             &[("chunk_start", "3"), ("chunk_end", "4")],
-            reqwest::StatusCode::NOT_FOUND,
+            not_found,
             "chunk range is past the end of the transaction",
         ),
     ] {
-        assert_receipt_status(addr, tx_id, query, status, message).await?;
+        let (got, body) = receipt_http(&http, addr, tx_id, "publish", query).await?;
+        assert_eq!(got, status, "{body}");
+        assert!(
+            body.contains(message),
+            "status {got} body {body} missing {message}"
+        );
     }
 
     peer.stop().await;
@@ -376,45 +374,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     Ok(())
 }
 
-async fn assert_receipt_status(
-    peer: std::net::SocketAddr,
-    tx_id: irys_types::H256,
-    query: &[(&str, &str)],
-    status: reqwest::StatusCode,
-    message: &str,
-) -> eyre::Result<()> {
-    let (got, body) = receipt_http(peer, tx_id, "publish", query).await?;
-    assert_eq!(got, status, "{body}");
-    assert!(
-        body.contains(message),
-        "receipt status {got} body {body} does not contain {message}"
-    );
-    Ok(())
-}
-
-async fn receipt_http_body(
-    peer: std::net::SocketAddr,
-    tx_id: irys_types::H256,
-    ledger: &str,
-    chunks: Option<(u32, u32)>,
-) -> eyre::Result<String> {
-    let mut query = Vec::new();
-    let start;
-    let end;
-    if let Some((chunk_start, chunk_end)) = chunks {
-        start = chunk_start.to_string();
-        end = chunk_end.to_string();
-        query.push(("chunk_start", start.as_str()));
-        query.push(("chunk_end", end.as_str()));
-    }
-    let (status, body) = receipt_http(peer, tx_id, ledger, &query).await?;
-    if status != reqwest::StatusCode::OK {
-        eyre::bail!("receipt returned {status}: {body}");
-    }
-    Ok(body)
-}
-
 async fn receipt_http(
+    client: &reqwest::Client,
     peer: std::net::SocketAddr,
     tx_id: irys_types::H256,
     ledger: &str,
@@ -432,12 +393,7 @@ async fn receipt_http(
             pairs.append_pair(key, value);
         }
     }
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()?
-        .get(url)
-        .send()
-        .await?;
+    let response = client.get(url).send().await?;
     let status = response.status();
     let body = response.text().await?;
     Ok((status, body))
@@ -568,7 +524,11 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
     );
     assert_eq!(verified.data_root(), tx.header.data_root);
 
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
     let (status, body) = receipt_http(
+        &http,
         node.get_peer_addr(),
         tx.header.id,
         "submit",

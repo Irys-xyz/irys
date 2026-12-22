@@ -2010,76 +2010,22 @@ mod tests {
         let tree = testing_tree(&tree_bytes(3, true));
         let verified = verified_for(&tree);
         let sample = chunk_proof(&tree, 0, 2);
-        let cases: [(u32, u32, u32, u32, ChunkRangeProofError); 7] = [
-            (
-                0,
-                1,
-                1,
-                2,
-                ChunkRangeProofError::RangeMismatch {
-                    start: 0,
-                    end: 1,
-                    requested_start: 1,
-                    requested_end: 2,
-                },
-            ),
-            (
-                1,
-                2,
-                0,
-                2,
-                ChunkRangeProofError::RangeMismatch {
-                    start: 1,
-                    end: 2,
-                    requested_start: 0,
-                    requested_end: 2,
-                },
-            ),
-            (
-                0,
-                1,
-                0,
-                2,
-                ChunkRangeProofError::RangeMismatch {
-                    start: 0,
-                    end: 1,
-                    requested_start: 0,
-                    requested_end: 2,
-                },
-            ),
-            (
-                u32::MAX,
-                0,
-                0,
-                1,
-                ChunkRangeProofError::RangeMismatch {
-                    start: u32::MAX,
-                    end: 0,
-                    requested_start: 0,
-                    requested_end: 1,
-                },
-            ),
-            (
-                0,
-                1,
-                2,
-                1,
-                ChunkRangeProofError::EmptyRange { start: 2, end: 1 },
-            ),
-            (
-                5,
-                5,
-                5,
-                5,
-                ChunkRangeProofError::EmptyRange { start: 5, end: 5 },
-            ),
-            (
-                2,
-                1,
-                2,
-                1,
-                ChunkRangeProofError::EmptyRange { start: 2, end: 1 },
-            ),
+        let mismatch =
+            |start, end, requested_start, requested_end| ChunkRangeProofError::RangeMismatch {
+                start,
+                end,
+                requested_start,
+                requested_end,
+            };
+        let empty = |start, end| ChunkRangeProofError::EmptyRange { start, end };
+        let cases = [
+            (0, 1, 1, 2, mismatch(0, 1, 1, 2)),
+            (1, 2, 0, 2, mismatch(1, 2, 0, 2)),
+            (0, 1, 0, 2, mismatch(0, 1, 0, 2)),
+            (u32::MAX, 0, 0, 1, mismatch(u32::MAX, 0, 0, 1)),
+            (0, 1, 2, 1, empty(2, 1)),
+            (5, 5, 5, 5, empty(5, 5)),
+            (2, 1, 2, 1, empty(2, 1)),
         ];
         for (p_start, p_end, req_start, req_end, expected) in cases {
             let proof = ChunkRangeProof {
@@ -2114,7 +2060,8 @@ mod tests {
         wrong_data_root.data_root = DataRoot(H256::repeat_byte(9));
 
         let one_proof = chunk_proof(&tree, 0, 1);
-        for (label, verified, proof, start, end, geometry) in [
+        let other_proof = chunk_proof(&other, 0, 2);
+        let cases = [
             (
                 "changed root",
                 &base_verified,
@@ -2158,12 +2105,13 @@ mod tests {
             (
                 "other tx proof",
                 &base_verified,
-                &chunk_proof(&other, 0, 2),
+                &other_proof,
                 0,
                 2,
                 Geometry::TESTING,
             ),
-        ] {
+        ];
+        for (label, verified, proof, start, end, geometry) in cases {
             assert!(
                 matches!(
                     verify_chunk_range_proof(verified, proof, start, end, &geometry),

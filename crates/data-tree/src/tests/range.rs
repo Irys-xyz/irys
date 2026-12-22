@@ -750,19 +750,22 @@ fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part()
     let (first, count) = (3_u64, 3_u64);
     let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
     let part = tree.chunk_root_range_proof(0, 2).unwrap();
-    let mut wrong_last = last_bytes.to_vec();
-    wrong_last[0] ^= 1;
-    assert_eq!(
+    let build = |part: &[u8], last: &[u8]| {
         segment_range_proof_from_chunk_range_part(
             &geometry,
             &tree.data_commitment(),
             tree.data_size(),
             first,
             count,
-            &part,
+            part,
             first_bytes,
-            &wrong_last,
-        ),
+            last,
+        )
+    };
+    let mut wrong_last = last_bytes.to_vec();
+    wrong_last[0] ^= 1;
+    assert_eq!(
+        build(&part, &wrong_last),
         Err(VerifyError::ChunkRootMismatch)
     );
     let part = part.into_bytes();
@@ -772,31 +775,13 @@ fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part()
     let mut changed = part.clone();
     changed[part.len() - HASH_SIZE] ^= 1;
     assert_eq!(
-        segment_range_proof_from_chunk_range_part(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            first,
-            count,
-            &changed,
-            first_bytes,
-            last_bytes,
-        ),
+        build(&changed, last_bytes),
         Err(VerifyError::CommitmentMismatch)
     );
     let mut wider = part.clone();
     wider.push(0);
     assert_eq!(
-        segment_range_proof_from_chunk_range_part(
-            &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            first,
-            count,
-            &wider,
-            first_bytes,
-            last_bytes,
-        ),
+        build(&wider, last_bytes),
         Err(VerifyError::InvalidProofLength {
             expected: part.len(),
             actual: wider.len(),
@@ -822,6 +807,30 @@ fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
     let (two_first, two_last) = range_chunk_bytes(&geometry, &data, 0, 8);
     assert_ne!(two_first, two_last);
 
+    let from_paths = |count, paths: &[DataPath], first, last| {
+        segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &commitment,
+            data_size,
+            0,
+            count,
+            paths,
+            first,
+            last,
+        )
+    };
+    let from_part = |count, part: &[u8], first, last| {
+        segment_range_proof_from_chunk_range_part(
+            &geometry,
+            &commitment,
+            data_size,
+            0,
+            count,
+            part,
+            first,
+            last,
+        )
+    };
     let hashes = |build: &dyn Fn()| {
         let _ = crate::chunk::take_chunk_root_calls();
         build();
@@ -829,68 +838,28 @@ fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
     };
     assert_eq!(
         hashes(&|| {
-            segment_range_proof_from_chunk_proofs(
-                &geometry,
-                &commitment,
-                data_size,
-                0,
-                4,
-                &one_paths,
-                one_first,
-                one_last,
-            )
-            .expect("one chunk from paths");
+            from_paths(4, &one_paths, one_first, one_last).expect("one chunk from paths");
         }),
         1,
         "one chunk from paths is hashed once"
     );
     assert_eq!(
         hashes(&|| {
-            segment_range_proof_from_chunk_range_part(
-                &geometry,
-                &commitment,
-                data_size,
-                0,
-                4,
-                &one_part,
-                one_first,
-                one_last,
-            )
-            .expect("one chunk from a part");
+            from_part(4, &one_part, one_first, one_last).expect("one chunk from a part");
         }),
         1,
         "one chunk from a part is hashed once"
     );
     assert_eq!(
         hashes(&|| {
-            segment_range_proof_from_chunk_proofs(
-                &geometry,
-                &commitment,
-                data_size,
-                0,
-                8,
-                &two_paths,
-                two_first,
-                two_last,
-            )
-            .expect("two chunks from paths");
+            from_paths(8, &two_paths, two_first, two_last).expect("two chunks from paths");
         }),
         2,
         "distinct endpoints from paths are hashed twice"
     );
     assert_eq!(
         hashes(&|| {
-            segment_range_proof_from_chunk_range_part(
-                &geometry,
-                &commitment,
-                data_size,
-                0,
-                8,
-                &two_part,
-                two_first,
-                two_last,
-            )
-            .expect("two chunks from a part");
+            from_part(8, &two_part, two_first, two_last).expect("two chunks from a part");
         }),
         2,
         "distinct endpoints from a part are hashed twice"
@@ -899,31 +868,13 @@ fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
     let mut wrong = one_first.to_vec();
     wrong[0] ^= 1;
     assert_eq!(
-        segment_range_proof_from_chunk_range_part(
-            &geometry,
-            &commitment,
-            data_size,
-            0,
-            4,
-            &one_part,
-            &wrong,
-            &wrong,
-        ),
+        from_part(4, &one_part, &wrong, &wrong),
         Err(VerifyError::ChunkRootMismatch)
     );
 
     let short = &one_first[..one_first.len() - 1];
     assert_eq!(
-        segment_range_proof_from_chunk_range_part(
-            &geometry,
-            &commitment,
-            data_size,
-            0,
-            4,
-            &one_part,
-            short,
-            short,
-        ),
+        from_part(4, &one_part, short, short),
         Err(VerifyError::InvalidChunkLength {
             expected: u64::try_from(one_first.len()).unwrap(),
             actual: u64::try_from(short.len()).unwrap(),

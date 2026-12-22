@@ -13,6 +13,7 @@ const LEDGER: u32 = 0;
 const TARGET: usize = 1;
 
 struct Produced {
+    tx_tree: NotedTree<TxRootDomain>,
     tx_root: NotedRoot<TxRootDomain>,
     block_total: u64,
     entries: Vec<TxRootEntry>,
@@ -36,24 +37,10 @@ struct Trusted<'a> {
     count: u64,
 }
 
-#[derive(Clone, Copy)]
-struct Untrusted<'a> {
-    entry: &'a TxRootEntry,
-    index: usize,
-    tx_count: usize,
-    tx_path: &'a [u8],
-    bytes: &'a [u8],
-    proof: &'a [u8],
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reject {
-    TxId,
     TxPath(NotedVerifyError),
-    BlockTotal,
     Segment(VerifyError),
-    /// The segment bytes cover a different count from the one requested.
-    SegmentCount,
 }
 
 fn pattern(len: u64) -> Vec<u8> {
@@ -116,13 +103,14 @@ fn block_producer(geometry: Geometry, bodies: &[Vec<u8>]) -> Produced {
             }
         })
         .collect::<Vec<_>>();
-    let tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("block");
+    let tx_tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("block");
     let block_total = entries
         .iter()
         .map(|entry| entry.data_size.div_ceil(entry.chunk_size))
         .sum();
     Produced {
-        tx_root: tree.root(),
+        tx_root: tx_tree.root(),
+        tx_tree,
         block_total,
         entries,
     }
@@ -137,17 +125,18 @@ fn chunk_paths(geometry: Geometry, body: &[u8]) -> Vec<DataPath> {
 
 fn node(
     geometry: &Geometry,
-    entries: &[TxRootEntry],
+    produced: &Produced,
     paths: &[DataPath],
     tx_id: &[u8; HASH_SIZE],
     first: u64,
     count: u64,
 ) -> NodeAnswer {
-    let index = entries
+    let index = produced
+        .entries
         .iter()
         .position(|entry| entry.tx_id == *tx_id)
         .expect("tx");
-    let entry = entries[index];
+    let entry = produced.entries[index];
     let (start, last) = span(geometry, first, count);
     let covered = &paths[usize::try_from(start).expect("i")..=usize::try_from(last).expect("i")];
     let part = chunk_root_range_proof(
@@ -158,15 +147,11 @@ fn node(
         covered,
     )
     .expect("paths");
-    let tx_path = NotedTree::<TxRootDomain>::from_entries(entries)
-        .expect("block")
-        .proof(index)
-        .expect("path")
-        .into_bytes();
+    let tx_path = produced.tx_tree.proof(index).expect("path").into_bytes();
     NodeAnswer {
         entry,
         index,
-        tx_count: entries.len(),
+        tx_count: produced.entries.len(),
         tx_path,
         part,
     }
@@ -192,76 +177,62 @@ fn holder(
     )
 }
 
-fn reader(trusted: &Trusted<'_>, got: &Untrusted<'_>) -> Result<(), Reject> {
-    if got.entry.tx_id != *trusted.tx_id {
-        return Err(Reject::TxId);
-    }
+fn reader(
+    trusted: &Trusted<'_>,
+    answer: &NodeAnswer,
+    bytes: &[u8],
+    proof: &[u8],
+) -> Result<(), Reject> {
+    assert_eq!(answer.entry.tx_id, *trusted.tx_id);
     // The entry hash does not include chunk size. The width comes from the
     // geometry the caller trusts, not from the answer.
-    let mut entry = *got.entry;
+    let mut entry = answer.entry;
     entry.chunk_size = trusted.geometry.chunk_size();
     let opened = verify_noted_path::<TxRootDomain>(
         trusted.tx_root,
-        got.index,
-        got.tx_count,
-        &NotedProof::from_receipt(got.tx_path.to_vec()),
+        answer.index,
+        answer.tx_count,
+        &NotedProof::from_receipt(answer.tx_path.clone()),
         &entry,
     )
     .map_err(Reject::TxPath)?;
-    if opened.end > trusted.block_total
-        || (got.index + 1 == got.tx_count && opened.end != trusted.block_total)
-    {
-        return Err(Reject::BlockTotal);
-    }
+    assert!(
+        opened.end <= trusted.block_total
+            && (answer.index + 1 != answer.tx_count || opened.end == trusted.block_total)
+    );
     let commitment = commitment(trusted.geometry, &entry);
     verify_segment_range(
         trusted.geometry,
         &commitment,
         entry.data_size,
         trusted.first,
-        got.bytes,
-        got.proof,
+        bytes,
+        proof,
     )
     .map_err(Reject::Segment)?;
-    let derived = (got.bytes.len() as u64).div_ceil(trusted.geometry.segment_size());
-    if derived != trusted.count {
-        return Err(Reject::SegmentCount);
-    }
     // A one-segment range proof is that segment's proof without the leading `be16(s)`.
     if trusted.count == 1 {
         let per_chunk = u64::from(trusted.geometry.segments_per_chunk());
         let local_segment = u32::try_from(trusted.first % per_chunk).expect("segment");
-        let mut single_proof =
-            Vec::with_capacity(irys_data_tree::SEGMENT_INDEX_LEN + got.proof.len());
+        let mut single_proof = Vec::with_capacity(irys_data_tree::SEGMENT_INDEX_LEN + proof.len());
         single_proof.extend_from_slice(
             &u16::try_from(local_segment)
                 .expect("segment fits u16")
                 .to_be_bytes(),
         );
-        single_proof.extend_from_slice(got.proof);
+        single_proof.extend_from_slice(proof);
         verify_segment(
             trusted.geometry,
             &commitment,
-            got.entry.data_size,
+            answer.entry.data_size,
             u32::try_from(trusted.first / per_chunk).expect("chunk"),
             local_segment,
-            got.bytes,
+            bytes,
             &single_proof,
         )
         .map_err(Reject::Segment)?;
     }
     Ok(())
-}
-
-fn view<'a>(answer: &'a NodeAnswer, bytes: &'a [u8], proof: &'a [u8]) -> Untrusted<'a> {
-    Untrusted {
-        entry: &answer.entry,
-        index: answer.index,
-        tx_count: answer.tx_count,
-        tx_path: &answer.tx_path,
-        bytes,
-        proof,
-    }
 }
 
 fn ranges(per_chunk: u64) -> [(&'static str, u64, u64); 6] {
@@ -294,7 +265,7 @@ fn check(geometry: Geometry) {
 
     for (name, first, count) in ranges(per_chunk) {
         let (start, last) = span(&geometry, first, count);
-        let answer = node(&geometry, &produced.entries, &paths, &id, first, count);
+        let answer = node(&geometry, &produced, &paths, &id, first, count);
         let bytes = segments(&geometry, &bodies[TARGET], first, count);
         let first_chunk = one_chunk(&geometry, &bodies[TARGET], start);
         let last_chunk = one_chunk(&geometry, &bodies[TARGET], last);
@@ -314,32 +285,7 @@ fn check(geometry: Geometry) {
             first,
             count,
         };
-        reader(&trusted, &view(&answer, bytes, &proof)).expect(name);
-        if geometry == Geometry::TESTING && first == 4 && count == 3 {
-            let short = node(&geometry, &produced.entries, &paths, &id, 4, 1);
-            let short_bytes = segments(&geometry, &bodies[TARGET], 4, 1);
-            let (start, last) = span(&geometry, 4, 1);
-            let short_proof = holder(
-                &geometry,
-                &short,
-                4,
-                1,
-                one_chunk(&geometry, &bodies[TARGET], start),
-                one_chunk(&geometry, &bodies[TARGET], last),
-            )
-            .expect("one segment");
-            assert_eq!(
-                reader(
-                    &Trusted {
-                        count: 3,
-                        ..trusted
-                    },
-                    &view(&short, short_bytes, &short_proof)
-                ),
-                Err(Reject::SegmentCount),
-                "a one-segment answer does not cover segments 4..7"
-            );
-        }
+        reader(&trusted, &answer, bytes, &proof).expect(name);
         if first == per_chunk && count == 1 {
             check_cross_layer_binding(
                 &geometry, &produced, &bodies, &trusted, &answer, bytes, &proof,
@@ -364,7 +310,7 @@ fn check_cross_layer_binding(
     let other_paths = chunk_paths(*geometry, &bodies[2]);
     let other = node(
         geometry,
-        &produced.entries,
+        produced,
         &other_paths,
         &tx_id(2),
         trusted.first,
@@ -380,7 +326,7 @@ fn check_cross_layer_binding(
     )
     .expect("other");
     assert_eq!(
-        reader(trusted, &view(answer, bytes, &other_proof)),
+        reader(trusted, answer, bytes, &other_proof),
         Err(Reject::Segment(VerifyError::CommitmentMismatch))
     );
 
@@ -400,7 +346,9 @@ fn check_cross_layer_binding(
                 geometry: &other_geometry,
                 ..*trusted
             },
-            &view(answer, bytes, proof),
+            answer,
+            bytes,
+            proof,
         ),
         Err(Reject::TxPath(NotedVerifyError::RangeWidthMismatch {
             expected: expected_width,

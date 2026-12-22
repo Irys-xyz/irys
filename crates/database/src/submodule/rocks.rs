@@ -1297,12 +1297,12 @@ impl RocksSubmoduleStore {
     ///
     /// `after` is the first key this page reads. `None` starts at the first
     /// row for `commitment`. At most `limit` rows are charged. The key is
-    /// checked before the value is read. A further key sets `more` and its
-    /// value is left for the next page. `resume_key` is that first unread
-    /// key whenever more rows exist, including a page of only undecodable
-    /// keys. A key or a value that does not decode still counts toward
-    /// `limit` and `data_root_rows_read`. A value is decoded from the
-    /// borrowed slice. An iterator error returns the rows already decoded.
+    /// checked before the value is read. When another row remains, `resume_key`
+    /// is that first unread key (including a page of only undecodable keys) and
+    /// its value is left for the next page. A key or a value that does not
+    /// decode still counts toward `limit` and `data_root_rows_read`. A value is
+    /// decoded from the borrowed slice. An iterator error returns the rows
+    /// already decoded.
     pub(crate) fn data_root_info_page(
         &self,
         commitment: &DataCommitment,
@@ -1325,67 +1325,36 @@ impl RocksSubmoduleStore {
         let mut iter = snap.raw_iterator_cf_opt(&handle, opts);
         iter.seek(start);
         let mut rows = Vec::new();
+        let mut resume_key = None;
+        let mut error = None;
         let mut data_root_rows_read = 0_usize;
-        let finish = |rows: Vec<DataRootInfo>,
-                      resume_key: Option<Vec<u8>>,
-                      more: bool,
-                      error: Option<eyre::Report>,
-                      data_root_rows_read: usize| {
-            super::store::DataRootInfoPage {
-                rows,
-                resume_key,
-                more,
-                error,
-                data_root_rows_read: super::store::data_root_rows_read_count(data_root_rows_read),
-            }
-        };
-        loop {
-            if let Err(error) = iter.status() {
-                return Ok(finish(
-                    rows,
-                    None,
-                    false,
-                    Some(eyre::eyre!("scan data-root placements: {error}")),
-                    data_root_rows_read,
-                ));
-            }
-            // Key shape and the budget are decided before `value()`, so a
-            // look-ahead key and a malformed key do not read a value.
-            let Some(key) = iter.key() else {
-                break;
-            };
+        // Key shape and the budget are decided before `value()`, so a
+        // look-ahead key and a malformed key do not read a value.
+        while let Some(key) = iter.key() {
             if key.len() < 32 || key[..32] != prefix {
                 break;
             }
             if data_root_rows_read == limit {
-                return Ok(finish(
-                    rows,
-                    Some(key.to_vec()),
-                    true,
-                    None,
-                    data_root_rows_read,
-                ));
+                resume_key = Some(key.to_vec());
+                break;
             }
             if records::decode_data_root_key(key).is_err() {
                 data_root_rows_read += 1;
                 iter.next();
                 continue;
             }
-            let decoded = {
-                let Some(value) = iter.value() else {
-                    let error = match iter.status() {
-                        Err(error) => eyre::eyre!("scan data-root placements: {error}"),
-                        Ok(()) => eyre::eyre!("scan data-root placements: missing value"),
-                    };
-                    return Ok(finish(rows, None, false, Some(error), data_root_rows_read));
-                };
-                // Count the read, not the decode. A bad value still costs a read.
-                #[cfg(any(test, feature = "test-utils"))]
-                note_data_root_row_read();
-                records::decode_data_root(value).ok()
+            let Some(value) = iter.value() else {
+                error = Some(match iter.status() {
+                    Err(err) => eyre::eyre!("scan data-root placements: {err}"),
+                    Ok(()) => eyre::eyre!("scan data-root placements: missing value"),
+                });
+                break;
             };
+            // Count the read, not the decode. A bad value still costs a read.
+            #[cfg(any(test, feature = "test-utils"))]
+            note_data_root_row_read();
             data_root_rows_read += 1;
-            if let Some(point) = decoded {
+            if let Ok(point) = records::decode_data_root(value) {
                 rows.push(DataRootInfo {
                     start_offset: irys_types::RelativeChunkOffset(point.tx_start),
                     data_size: point.data_size,
@@ -1394,16 +1363,18 @@ impl RocksSubmoduleStore {
             }
             iter.next();
         }
-        if let Err(error) = iter.status() {
-            return Ok(finish(
-                rows,
-                None,
-                false,
-                Some(eyre::eyre!("scan data-root placements: {error}")),
-                data_root_rows_read,
-            ));
+        if error.is_none()
+            && let Err(err) = iter.status()
+        {
+            resume_key = None;
+            error = Some(eyre::eyre!("scan data-root placements: {err}"));
         }
-        Ok(finish(rows, None, false, None, data_root_rows_read))
+        Ok(super::store::DataRootInfoPage {
+            rows,
+            resume_key,
+            error,
+            data_root_rows_read: super::store::data_root_rows_read_count(data_root_rows_read),
+        })
     }
 
     /// Extra data-commitment rows for one upload. The interval and the path are not written.
@@ -1420,7 +1391,6 @@ impl RocksSubmoduleStore {
         let _guard = self.lock_write();
         let handle = cf_handle(&self.db, Cf::DataRoots)?;
         let mut batch = WriteBatch::default();
-        let mut pending = 0_u32;
         for start in starts {
             let value = records::DataRootPlacement {
                 end: start,
@@ -1433,50 +1403,23 @@ impl RocksSubmoduleStore {
                 records::data_root_key(commitment, start),
                 records::encode_data_root(&value),
             );
-            pending += 1;
-            if pending == 4_096 {
-                self.db
-                    .write_opt(std::mem::take(&mut batch), &write_opts(false, false))
-                    .wrap_err("write data-root copies")?;
-                pending = 0;
-            }
         }
-        if pending > 0 {
-            self.db
-                .write_opt(batch, &write_opts(false, false))
-                .wrap_err("write data-root copies")?;
-        }
-        Ok(())
-    }
-
-    /// One data-commitment value, including a value the decoder rejects.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn insert_raw_data_root_value(
-        &self,
-        commitment: &DataCommitment,
-        start: u32,
-        value: &[u8],
-    ) -> eyre::Result<()> {
-        let _guard = self.lock_write();
-        let handle = cf_handle(&self.db, Cf::DataRoots)?;
-        let mut batch = WriteBatch::default();
-        batch.put_cf(&handle, records::data_root_key(commitment, start), value);
         self.db
             .write_opt(batch, &write_opts(false, false))
-            .wrap_err("write raw data-root value")?;
+            .wrap_err("write data-root copies")?;
         Ok(())
     }
 
-    /// One data-commitment key, including a key the decoder rejects.
+    /// One raw data-commitment row, including a key or value the decoder rejects.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn insert_raw_data_root_key(&self, key: &[u8], value: &[u8]) -> eyre::Result<()> {
+    pub fn insert_raw_data_root(&self, key: &[u8], value: &[u8]) -> eyre::Result<()> {
         let _guard = self.lock_write();
         let handle = cf_handle(&self.db, Cf::DataRoots)?;
         let mut batch = WriteBatch::default();
         batch.put_cf(&handle, key, value);
         self.db
             .write_opt(batch, &write_opts(false, false))
-            .wrap_err("write raw data-root key")?;
+            .wrap_err("write raw data-root row")?;
         Ok(())
     }
 
