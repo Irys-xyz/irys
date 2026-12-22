@@ -453,19 +453,23 @@ impl IrysBlockHeader {
         if self.system_ledgers.len() > SystemLedger::ALL.len() {
             return Err(V2AdmissionError::Bound("system ledgers"));
         }
-        for (index, ledger) in self.system_ledgers.iter().enumerate() {
+        let mut prev_ledger_id: Option<u32> = None;
+        for ledger in &self.system_ledgers {
             if SystemLedger::try_from(ledger.ledger_id).is_err() {
                 return Err(V2AdmissionError::Bound("system ledger id"));
             }
             if ledger.tx_ids.is_empty() {
                 return Err(V2AdmissionError::Bound("system ledger transactions"));
             }
-            if self.system_ledgers[..index]
-                .iter()
-                .any(|earlier| earlier.ledger_id == ledger.ledger_id)
-            {
-                return Err(V2AdmissionError::Bound("duplicate system ledger"));
+            if let Some(prev) = prev_ledger_id {
+                if ledger.ledger_id == prev {
+                    return Err(V2AdmissionError::Bound("duplicate system ledger"));
+                }
+                if ledger.ledger_id < prev {
+                    return Err(V2AdmissionError::Bound("system ledger order"));
+                }
             }
+            prev_ledger_id = Some(ledger.ledger_id);
         }
         // An epoch block can hold one capped list from each ordinary block
         // since the previous epoch, and no more. Validation requires that
@@ -655,19 +659,22 @@ impl IrysBlockHeader {
             }
         }
 
-        // Find or create the Commitment system ledger.
-        let ledger_idx = self
-            .system_ledgers
-            .iter()
-            .position(|e| e.ledger_id == SystemLedger::Commitment);
+        // Find or create the Commitment system ledger, preserving strictly
+        // ascending `ledger_id` order.
+        let id: u32 = SystemLedger::Commitment.into();
+        let ledger_idx = self.system_ledgers.iter().position(|e| e.ledger_id == id);
         let ledger = match ledger_idx {
             Some(i) => &mut self.system_ledgers[i],
             None => {
-                self.system_ledgers.push(SystemTransactionLedger {
-                    ledger_id: SystemLedger::Commitment.into(),
-                    tx_ids: H256List::new(),
-                });
-                self.system_ledgers.last_mut().unwrap()
+                let pos = self.system_ledgers.partition_point(|e| e.ledger_id < id);
+                self.system_ledgers.insert(
+                    pos,
+                    SystemTransactionLedger {
+                        ledger_id: id,
+                        tx_ids: H256List::new(),
+                    },
+                );
+                &mut self.system_ledgers[pos]
             }
         };
 
@@ -3090,5 +3097,24 @@ mod tests {
             tx_root: H256::zero(),
         }];
         let _ = &items[DL::OneYear];
+    }
+
+    #[test]
+    fn append_commitments_preserves_ascending_system_ledger_order() {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.system_ledgers = vec![SystemTransactionLedger {
+            ledger_id: 5,
+            tx_ids: H256List(vec![H256::repeat_byte(0xAA)]),
+        }];
+
+        let mut commitment = CommitmentTransaction::default();
+        let tx_id = H256::repeat_byte(0x11);
+        commitment.set_id(tx_id);
+
+        header.append_commitments(&[commitment]).unwrap();
+
+        let ids: Vec<u32> = header.system_ledgers.iter().map(|l| l.ledger_id).collect();
+        assert_eq!(ids, vec![SystemLedger::Commitment.into(), 5]);
+        assert_eq!(header.system_ledgers[0].tx_ids, H256List(vec![tx_id]));
     }
 }

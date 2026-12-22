@@ -83,9 +83,9 @@ system_ledgers = tagged("irys/l1/header/v2/system-ledgers",
   system_ledger_0 || system_ledger_1 || ...)
 ```
 
-The hash reads the system ledgers in header order. This document reserves
-ascending `ledger_id` order for a later rule. Validation does not require
-that order.
+The hash reads the system ledgers in header order. Version 2 validation
+requires `system_ledgers` in strictly ascending `ledger_id` order (no
+duplicates).
 
 ### Data ledgers
 
@@ -185,6 +185,8 @@ Validation rejects a version 2 header that has one of these values:
   A data PoA carries both paths, the ledger id, and the packed chunk.
 - PoA paths without `poa.ledger_id`.
 - A system ledger entry with no transaction IDs. The header omits the entry.
+- System ledgers that are not in strictly ascending `ledger_id` order (including
+  duplicate ledger IDs).
 - A value in `vdf_difficulty` or `next_vdf_difficulty`. No rule reads these
   fields. They keep their place in the hash, so a later fork can permit values
   with no format change.
@@ -212,7 +214,8 @@ A valid block uses one data-ledger list, in this order:
   ThirtyDay (20).
 
 The parent epoch selects the list. The Publish ledger has `expires` unset.
-Each system ledger id appears at most once.
+System ledgers appear in strictly ascending `ledger_id` order, so each system
+ledger id appears at most once.
 
 Two version 2 headers with the same `block_hash` are the same block. A reader
 uses the signature only to check the signer.

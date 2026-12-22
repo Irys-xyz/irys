@@ -1639,6 +1639,8 @@ pub trait BlockProdStrategy {
             .then(|| self.inner().config.consensus.hardforks.cascade.as_ref())
             .flatten();
 
+        // Emit `system_ledgers` in strictly ascending `ledger_id` order
+        // (enforced by `block_header_fields_are_canonical` for V2 headers).
         let system_ledgers = if !mempool_bundle.commitment_txs.is_empty() {
             vec![SystemTransactionLedger {
                 ledger_id: SystemLedger::Commitment.into(),

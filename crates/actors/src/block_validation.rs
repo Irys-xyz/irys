@@ -416,6 +416,11 @@ pub enum PreValidationError {
     /// input that validation does not read.
     #[error("system ledger {ledger_id} has no transaction ids")]
     SystemLedgerEmpty { ledger_id: u32 } => (Consensus, LocalFault, "system_ledger_empty"),
+    /// Version 2 system ledgers must appear in strictly ascending `ledger_id`
+    /// order (no duplicates or inversions) so the block hash has a single
+    /// canonical form.
+    #[error("system ledgers not in strictly ascending ledger_id order: {prev} followed by {next}")]
+    SystemLedgersNotOrdered { prev: u32, next: u32 } => (Consensus, LocalFault, "system_ledgers_not_ordered"),
     #[error(
         "PoA chunk length {got} exceeds packing limit {limit} (configured chunk size {chunk_size})"
     )]
@@ -1258,12 +1263,22 @@ pub fn block_header_fields_are_canonical(
                     "v2 header must leave vdf_difficulty and next_vdf_difficulty unset".to_owned(),
                 ));
             }
+            let mut prev_ledger_id: Option<u32> = None;
             for ledger in &block.system_ledgers {
                 if ledger.tx_ids.is_empty() {
                     return Err(PreValidationError::SystemLedgerEmpty {
                         ledger_id: ledger.ledger_id,
                     });
                 }
+                if let Some(prev) = prev_ledger_id
+                    && prev >= ledger.ledger_id
+                {
+                    return Err(PreValidationError::SystemLedgersNotOrdered {
+                        prev,
+                        next: ledger.ledger_id,
+                    });
+                }
+                prev_ledger_id = Some(ledger.ledger_id);
             }
         }
     }
@@ -12613,6 +12628,37 @@ mod tests {
             ledger_id: SystemLedger::Commitment.into(),
             tx_ids: H256List::new(),
         });
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[test]
+    fn v2_rejects_unsorted_or_duplicate_system_ledgers() {
+        let entry = |ledger_id: u32| irys_types::SystemTransactionLedger {
+            ledger_id,
+            tx_ids: H256List(vec![H256::repeat_byte(1)]),
+        };
+
+        let mut v2 = v2_header();
+        v2.system_ledgers = vec![entry(1), entry(0)];
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::SystemLedgersNotOrdered { prev: 1, next: 0 })
+        );
+
+        v2.system_ledgers = vec![entry(0), entry(0)];
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::SystemLedgersNotOrdered { prev: 0, next: 0 })
+        );
+
+        v2.system_ledgers = vec![entry(0), entry(1)];
+        assert!(block_header_fields_are_canonical(&v2).is_ok());
+
+        let mut v1 = IrysBlockHeader::new_mock_header();
+        v1.system_ledgers = vec![entry(1), entry(0)];
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
+
+        v1.system_ledgers = vec![entry(0), entry(0)];
         assert!(block_header_fields_are_canonical(&v1).is_ok());
     }
 }
