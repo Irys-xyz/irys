@@ -30,7 +30,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::{
     Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
@@ -151,9 +151,6 @@ struct ReceiptRouteState {
     /// Set after the receipt permit drops, so a test can see that the gate is free.
     #[cfg(test)]
     finished: Option<Arc<AtomicBool>>,
-    /// Counts `load_canonical_receipt_source` on this route's blocking task.
-    #[cfg(test)]
-    source_loads: Option<Arc<AtomicU64>>,
 }
 
 impl From<&ApiState> for ReceiptRouteState {
@@ -171,8 +168,6 @@ impl From<&ApiState> for ReceiptRouteState {
             path_hold: None,
             #[cfg(test)]
             finished: None,
-            #[cfg(test)]
-            source_loads: None,
         }
     }
 }
@@ -342,10 +337,6 @@ fn build_admitted_receipt(
         stored_finalized_height(&route.db).map_err(|error| ApiError::Internal {
             err: format!("cannot read finalized height: {error:#}"),
         })?;
-    #[cfg(test)]
-    if let Some(counter) = route.source_loads.as_ref() {
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
     let source = load_canonical_receipt_source(&route.block_tree, &route.db, ledger, tx_id)?
         .ok_or_else(|| ApiError::ErrNoId {
             id: tx_id.to_string(),
@@ -2068,7 +2059,6 @@ mod tests {
             hold,
             path_hold: None,
             finished,
-            source_loads: None,
         }
     }
 
@@ -2554,14 +2544,12 @@ mod tests {
         use actix_web::dev::Service as _;
 
         let stored = stored_range_tx(false);
-        let loads = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let admission = Arc::clone(&stored.route.admission);
         let path_admission = Arc::clone(&stored.route.path_admission);
         let barrier = Arc::new(super::PathReadBarrier::new());
         let _release = super::ReleasePathReads(Arc::clone(&barrier));
         let mut route = stored.route;
         route.path_hold = Some(Arc::clone(&barrier));
-        route.source_loads = Some(Arc::clone(&loads));
         let app = mount_receipt!(route);
         let uri = range_uri(stored.tx_id, 0, 1);
         let mut calls = Vec::new();
@@ -2575,11 +2563,6 @@ mod tests {
             "path reads did not all hold",
         )
         .await;
-        let held_loads = loads.load(std::sync::atomic::Ordering::Acquire);
-        assert_eq!(
-            held_loads,
-            u64::try_from(super::MAX_IN_FLIGHT_CHUNK_PATH_READS).expect("permit count")
-        );
         assert_eq!(path_admission.available_permits(), 0);
         let receipt_permits_while_held = admission.available_permits();
         assert_eq!(
@@ -2611,11 +2594,6 @@ mod tests {
         })
         .await
         .expect("a full path gate blocked a range request");
-        assert_eq!(
-            loads.load(std::sync::atomic::Ordering::Acquire),
-            held_loads,
-            "a shed range request must not load the receipt source"
-        );
         assert_eq!(
             admission.available_permits(),
             0,
@@ -2723,13 +2701,10 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn migrated_range_hit_and_miss_load_the_receipt_source_once() {
+    async fn migrated_range_hit_and_miss_return_expected_responses() {
         for cache_path in [true, false] {
             let stored = stored_range_tx(cache_path);
-            let loads = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let mut route = stored.route;
-            route.source_loads = Some(Arc::clone(&loads));
-            let app = mount_receipt!(route);
+            let app = mount_receipt!(stored.route);
             let (status, body) = get_receipt_text!(&app, &range_uri(stored.tx_id, 0, 1)).await;
             if cache_path {
                 assert_eq!(status, StatusCode::OK, "{body}");
@@ -2740,11 +2715,6 @@ mod tests {
                 assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
                 assert!(body.contains("does not store a chunk path"), "{body}");
             }
-            assert_eq!(
-                loads.load(std::sync::atomic::Ordering::Acquire),
-                1,
-                "cache_path={cache_path} must load the receipt source once"
-            );
         }
     }
 

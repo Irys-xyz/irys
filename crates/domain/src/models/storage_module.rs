@@ -10505,17 +10505,15 @@ impl StorageModule {
         None
     }
 
-    /// One page of data-commitment rows from submodule `index`.
+    /// Bounded scan of data-commitment rows from submodule `index`.
     ///
-    /// `None` when `index` is past the last submodule. `after` is the previous
-    /// page's cursor.
-    pub(crate) fn data_root_info_page_at(
+    /// `None` when `index` is past the last submodule.
+    pub(crate) fn data_root_infos_bounded_at(
         &self,
         index: usize,
         data_commitment: DataCommitment,
-        after: Option<&[u8]>,
         limit: usize,
-    ) -> eyre::Result<Option<irys_database::submodule::store::DataRootInfoPage>> {
+    ) -> eyre::Result<Option<irys_database::submodule::store::BoundedDataRootInfos>> {
         let Some((_, submodule)) = self.submodules.iter().nth(index) else {
             return Ok(None);
         };
@@ -10527,18 +10525,17 @@ impl StorageModule {
                     return Err(eyre::eyre!("injected data root index error"));
                 }
                 DataRootPageFault::ErrorAfterRows => {
-                    let mut page =
-                        submodule
-                            .db
-                            .data_root_info_page(data_commitment, after, limit)?;
-                    page.error = Some(eyre::eyre!("injected data root index error"));
-                    return Ok(Some(page));
+                    let mut result = submodule
+                        .db
+                        .data_root_infos_bounded(data_commitment, limit)?;
+                    result.error = Some(eyre::eyre!("injected data root index error"));
+                    return Ok(Some(result));
                 }
             }
         }
         submodule
             .db
-            .data_root_info_page(data_commitment, after, limit)
+            .data_root_infos_bounded(data_commitment, limit)
             .map(Some)
     }
 

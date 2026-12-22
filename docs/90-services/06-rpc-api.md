@@ -241,11 +241,11 @@ stored chunk paths. It does not read `chunks.dat` and it does not unpack. A
 cache row may include a chunk body. That body is decoded with the row and is
 not used.
 
-The placement scan reads at most 64 rows (malformed rows count; the deferred
-look-ahead key does not). After scanning storage modules, the node falls back
-to the chunk cache only when 1 to 16 paths remain missing (a range served from
-storage modules can still be 256 chunks); see the status codes below for early
-stops, cache-cap rejections, clean misses, and read errors.
+The placement scan reads at most 64 rows (malformed rows count). After scanning
+storage modules, the node falls back to the chunk cache only when 1 to 16 paths
+remain missing (a range served from storage modules can still be 256 chunks);
+see the status codes below for early stops, cache-cap rejections, clean misses,
+and read errors.
 
 When both bounds are set, the response adds `chunkRange`:
 

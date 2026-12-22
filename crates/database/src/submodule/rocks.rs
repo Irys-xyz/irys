@@ -1293,49 +1293,38 @@ impl RocksSubmoduleStore {
         Ok(())
     }
 
-    /// One page of data-commitment rows, in key order.
+    /// Bounded prefix scan of data-commitment rows, in key order.
     ///
-    /// `after` is the first key this page reads. `None` starts at the first
-    /// row for `commitment`. At most `limit` rows are charged. The key is
-    /// checked before the value is read. When another row remains, `resume_key`
-    /// is that first unread key (including a page of only undecodable keys) and
-    /// its value is left for the next page. A key or a value that does not
-    /// decode still counts toward `limit` and `data_root_rows_read`. A value is
-    /// decoded from the borrowed slice. An iterator error returns the rows
-    /// already decoded.
-    pub(crate) fn data_root_info_page(
+    /// At most `limit` rows are charged. The key is checked before the value is
+    /// read. When another row remains after `limit`, `truncated` is set without
+    /// reading its value. A key or a value that does not decode still counts
+    /// toward `limit` and `data_root_rows_read`. A value is decoded from the
+    /// borrowed slice. An iterator error returns the rows already decoded.
+    pub(crate) fn data_root_infos_bounded(
         &self,
         commitment: &DataCommitment,
-        after: Option<&[u8]>,
         limit: usize,
-    ) -> eyre::Result<super::store::DataRootInfoPage> {
+    ) -> eyre::Result<super::store::BoundedDataRootInfos> {
         let limit = limit.max(1);
         let handle = cf_handle(&self.db, Cf::DataRoots)?;
         let mut opts = ReadOptions::default();
         opts.set_prefix_same_as_start(true);
         let prefix = commitment.0.0;
-        let start: &[u8] = after.unwrap_or(&prefix);
-        // A cursor from another commitment, or one shorter than the prefix,
-        // would seek outside this commitment's rows and end the scan early.
-        eyre::ensure!(
-            start.starts_with(&prefix),
-            "data root page cursor is not a key of this data commitment"
-        );
         let snap = self.db.snapshot();
         let mut iter = snap.raw_iterator_cf_opt(&handle, opts);
-        iter.seek(start);
+        iter.seek(prefix);
         let mut rows = Vec::new();
-        let mut resume_key = None;
+        let mut truncated = false;
         let mut error = None;
         let mut data_root_rows_read = 0_usize;
-        // Key shape and the budget are decided before `value()`, so a
-        // look-ahead key and a malformed key do not read a value.
+        // Key shape and the budget are decided before `value()`, so a key past
+        // the limit and a malformed key do not read a value.
         while let Some(key) = iter.key() {
             if key.len() < 32 || key[..32] != prefix {
                 break;
             }
             if data_root_rows_read == limit {
-                resume_key = Some(key.to_vec());
+                truncated = true;
                 break;
             }
             if records::decode_data_root_key(key).is_err() {
@@ -1366,12 +1355,12 @@ impl RocksSubmoduleStore {
         if error.is_none()
             && let Err(err) = iter.status()
         {
-            resume_key = None;
+            truncated = false;
             error = Some(eyre::eyre!("scan data-root placements: {err}"));
         }
-        Ok(super::store::DataRootInfoPage {
+        Ok(super::store::BoundedDataRootInfos {
             rows,
-            resume_key,
+            truncated,
             error,
             data_root_rows_read: super::store::data_root_rows_read_count(data_root_rows_read),
         })

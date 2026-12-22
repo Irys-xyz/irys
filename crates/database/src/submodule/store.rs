@@ -1407,19 +1407,16 @@ macro_rules! dispatch_index {
     }};
 }
 
-/// One page of data-commitment rows.
+/// Bounded prefix scan of data-commitment rows.
 ///
-/// `resume_key` is `Some` when another row remains after `rows`: pass it back
-/// as `after` with nothing added. RocksDB stores the first unread key,
-/// including when no row on the page decoded. MDBX stores the last returned
-/// start, big-endian. `error` is set when the iterator failed after those rows
-/// were decoded. The rows stay usable. `data_root_rows_read` counts every
-/// data-root index row read for this page, decodable or not. The look-ahead key
-/// is not included.
+/// `truncated` is true when another row remained after `limit` rows were read.
+/// `error` is set when the iterator failed after those rows were decoded. The
+/// rows stay usable. `data_root_rows_read` counts every data-root index row
+/// charged against `limit`, decodable or not.
 #[derive(Debug)]
-pub struct DataRootInfoPage {
+pub struct BoundedDataRootInfos {
     pub rows: Vec<DataRootInfo>,
-    pub resume_key: Option<Vec<u8>>,
+    pub truncated: bool,
     pub error: Option<eyre::Report>,
     pub data_root_rows_read: u32,
 }
@@ -1428,40 +1425,22 @@ pub(super) fn data_root_rows_read_count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-fn mdbx_page_cursor(after: Option<&[u8]>) -> eyre::Result<Option<i32>> {
-    let Some(bytes) = after else {
-        return Ok(None);
-    };
-    let bytes: [u8; 4] = bytes
-        .try_into()
-        .map_err(|_| eyre::eyre!("data-root page cursor is {} bytes, expected 4", bytes.len()))?;
-    Ok(Some(i32::from_be_bytes(bytes)))
-}
-
-fn mdbx_data_root_info_page(
+fn mdbx_data_root_infos_bounded(
     store: &MdbxSubmoduleStore,
     commitment: irys_types::DataCommitment,
-    after: Option<&[u8]>,
     limit: usize,
-) -> eyre::Result<DataRootInfoPage> {
+) -> eyre::Result<BoundedDataRootInfos> {
     let limit = limit.max(1);
-    let after = mdbx_page_cursor(after)?;
     let infos = store.view(|tx| tx.get_data_root_infos_for_commitment(commitment))?;
     let mut rows = infos.unwrap_or_default().0;
-    // The blob is insert order. The page cursor assumes start order.
-    rows.sort_by_key(|info| info.start_offset.0);
-    if let Some(start) = after {
-        rows.retain(|info| info.start_offset.0 > start);
-    }
-    let resume_key = (rows.len() > limit).then(|| {
-        let cursor = rows[limit - 1].start_offset.0;
+    let truncated = rows.len() > limit;
+    if truncated {
         rows.truncate(limit);
-        cursor.to_be_bytes().to_vec()
-    });
-    Ok(DataRootInfoPage {
+    }
+    Ok(BoundedDataRootInfos {
         data_root_rows_read: data_root_rows_read_count(rows.len()),
         rows,
-        resume_key,
+        truncated,
         error: None,
     })
 }
@@ -1573,24 +1552,19 @@ impl SubmoduleIndex {
         }
     }
 
-    /// One page of data-commitment rows for `commitment`.
+    /// Bounded scan of data-commitment rows for `commitment`.
     ///
-    /// RocksDB v1 reads the prefix in key order and stops after `limit`
-    /// rows. A key that does not decode still counts, and its value is not
-    /// read. A value that does not decode still counts. `after` is the
-    /// previous page's resume key: the first unread key. `resume_key` is `Some`
-    /// when another row remains, and that look-ahead key is not included in
-    /// `data_root_rows_read`. MDBX stores one blob: this slices that list.
-    /// Its resume key is the last returned start, big-endian `i32`.
-    pub fn data_root_info_page(
+    /// RocksDB v1 reads the prefix in key order and stops after `limit` rows
+    /// (decodable or not), setting `truncated` when another row remains. MDBX
+    /// stores one blob and truncates it to `limit`.
+    pub fn data_root_infos_bounded(
         &self,
         commitment: irys_types::DataCommitment,
-        after: Option<&[u8]>,
         limit: usize,
-    ) -> eyre::Result<DataRootInfoPage> {
+    ) -> eyre::Result<BoundedDataRootInfos> {
         match self {
-            Self::Rocks(store) => store.data_root_info_page(&commitment, after, limit),
-            Self::Mdbx(store) => mdbx_data_root_info_page(store, commitment, after, limit),
+            Self::Rocks(store) => store.data_root_infos_bounded(&commitment, limit),
+            Self::Mdbx(store) => mdbx_data_root_infos_bounded(store, commitment, limit),
         }
     }
 
@@ -2053,10 +2027,7 @@ mod tests {
 
     /// MDBX keeps the blob in insert order. A page still walks start order.
     #[test]
-    fn mdbx_data_root_page_returns_the_smaller_start_first() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new().prefix("data_root_page_order").build();
-        let store =
-            SubmoduleIndex::open_mdbx(dir.path().join("db"), DatabaseArguments::irys_testing()?)?;
+    fn data_root_infos_bounded_truncates_at_limit() -> eyre::Result<()> {
         let root = H256::repeat_byte(3);
         let size = 32_u64;
         let commitment = test_commitment(root, size);
@@ -2065,54 +2036,32 @@ mod tests {
             data_size: size,
             data_root: DataRoot(root),
         };
-        store.update(|tx| {
-            tx.set_data_root_infos_for_commitment(commitment, DataRootInfos(vec![info(7), info(2)]))
-        })?;
+        each_engine("data_root_bounded", |store| {
+            match store {
+                SubmoduleIndex::Mdbx(_) => store.update(|tx| {
+                    tx.set_data_root_infos_for_commitment(
+                        commitment,
+                        DataRootInfos(vec![info(7), info(2)]),
+                    )
+                })?,
+                SubmoduleIndex::Rocks(_) => {
+                    store.insert_data_root_copies(&commitment, &DataRoot(root), size, 2..4)?;
+                }
+            }
 
-        let first = store.data_root_info_page(commitment, None, 1)?;
-        assert_eq!(first.rows.len(), 1, "{first:?}");
-        assert_eq!(first.rows[0].start_offset.0, 2);
-        assert!(first.error.is_none());
-        let cursor = first.resume_key.expect("first page has a cursor");
-        let second = store.data_root_info_page(commitment, Some(&cursor), 1)?;
-        assert_eq!(second.rows.len(), 1, "{second:?}");
-        assert_eq!(second.rows[0].start_offset.0, 7);
-        assert!(second.resume_key.is_none());
-        Ok(())
-    }
+            let one = store.data_root_infos_bounded(commitment, 1)?;
+            assert_eq!(one.rows.len(), 1, "{one:?}");
+            assert!(one.truncated);
+            assert!(one.error.is_none());
+            assert_eq!(one.data_root_rows_read, 1);
 
-    /// A RocksDB page cursor must start with the key prefix of the same data
-    /// commitment. A foreign or short cursor fails before the seek.
-    #[test]
-    fn rocks_data_root_page_rejects_a_foreign_or_short_cursor() -> eyre::Result<()> {
-        let dir = TempDirBuilder::new()
-            .prefix("data_root_page_cursor")
-            .build();
-        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
-        let commitment_a = test_commitment(H256::repeat_byte(3), 32);
-        let commitment_b = test_commitment(H256::repeat_byte(9), 32);
-        let cursor_in = |commitment: DataCommitment| {
-            let mut key = commitment.0.0.to_vec();
-            key.extend_from_slice(&7_u32.to_be_bytes());
-            key
-        };
-        let cursor_a = cursor_in(commitment_a);
-        assert!(
-            store
-                .data_root_info_page(commitment_a, Some(&cursor_a), 1)
-                .is_ok()
-        );
-        assert!(
-            store
-                .data_root_info_page(commitment_b, Some(&cursor_a), 1)
-                .is_err()
-        );
-        assert!(
-            store
-                .data_root_info_page(commitment_a, Some(&cursor_a[..4]), 1)
-                .is_err()
-        );
-        Ok(())
+            let two = store.data_root_infos_bounded(commitment, 2)?;
+            assert_eq!(two.rows.len(), 2, "{two:?}");
+            assert!(!two.truncated);
+            assert!(two.error.is_none());
+            assert_eq!(two.data_root_rows_read, 2);
+            Ok(())
+        })
     }
 
     // MDBX-SUBMODULE-INDEX: delete the MDBX open in this helper. Keep the RocksDB call.
