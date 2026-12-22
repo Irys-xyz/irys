@@ -61,7 +61,7 @@ fn verify_chunk_root_range(
         data_size,
         first_chunk,
         chunk_count,
-        &DataPath::from_untrusted_bytes(part.to_vec()),
+        part,
     )
 }
 

@@ -14,6 +14,8 @@ use opentelemetry::{KeyValue, global, metrics::Counter};
 pub(crate) const SERVE_LEDGER: &str = "serve_ledger";
 pub(crate) const SERVE_DATA_ROOT: &str = "serve_data_root";
 pub(crate) const SERVE_SPAN: &str = "serve_span";
+/// Chunk-range path lookup. One view per submodule, data paths only.
+pub(crate) const SERVE_CHUNK_PATH: &str = "serve_chunk_path";
 pub(crate) const RECALL: &str = "recall";
 pub const MIGRATION: &str = "migration";
 /// Placement of a chunk body onto entropy offsets.

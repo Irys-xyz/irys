@@ -1407,6 +1407,44 @@ macro_rules! dispatch_index {
     }};
 }
 
+/// Bounded prefix scan of data-commitment rows.
+///
+/// `truncated` is true when another row remained after `limit` rows were read.
+/// `error` is set when the iterator failed after those rows were decoded. The
+/// rows stay usable. `data_root_rows_read` counts every data-root index row
+/// charged against `limit`, decodable or not.
+#[derive(Debug)]
+pub struct BoundedDataRootInfos {
+    pub rows: Vec<DataRootInfo>,
+    pub truncated: bool,
+    pub error: Option<eyre::Report>,
+    pub data_root_rows_read: u32,
+}
+
+pub(super) fn data_root_rows_read_count(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+fn mdbx_data_root_infos_bounded(
+    store: &MdbxSubmoduleStore,
+    commitment: irys_types::DataCommitment,
+    limit: usize,
+) -> eyre::Result<BoundedDataRootInfos> {
+    let limit = limit.max(1);
+    let infos = store.view(|tx| tx.get_data_root_infos_for_commitment(commitment))?;
+    let mut rows = infos.unwrap_or_default().0;
+    let truncated = rows.len() > limit;
+    if truncated {
+        rows.truncate(limit);
+    }
+    Ok(BoundedDataRootInfos {
+        data_root_rows_read: data_root_rows_read_count(rows.len()),
+        rows,
+        truncated,
+        error: None,
+    })
+}
+
 impl SubmoduleIndex {
     // MDBX-SUBMODULE-INDEX: delete this constructor with the MDBX engine.
     pub fn open_mdbx(path: impl AsRef<Path>, args: DatabaseArguments) -> eyre::Result<Self> {
@@ -1511,6 +1549,48 @@ impl SubmoduleIndex {
         match self {
             Self::Mdbx(_) => eyre::bail!("raw offset rows are rocks only"),
             Self::Rocks(store) => store.write_raw_data_paths(rows),
+        }
+    }
+
+    /// Bounded scan of data-commitment rows for `commitment`.
+    ///
+    /// RocksDB v1 reads the prefix in key order and stops after `limit` rows
+    /// (decodable or not), setting `truncated` when another row remains. MDBX
+    /// stores one blob and truncates it to `limit`.
+    pub fn data_root_infos_bounded(
+        &self,
+        commitment: irys_types::DataCommitment,
+        limit: usize,
+    ) -> eyre::Result<BoundedDataRootInfos> {
+        match self {
+            Self::Rocks(store) => store.data_root_infos_bounded(&commitment, limit),
+            Self::Mdbx(store) => mdbx_data_root_infos_bounded(store, commitment, limit),
+        }
+    }
+
+    /// Extra data-commitment rows. See [`RocksSubmoduleStore::insert_data_root_copies`].
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_data_root_copies(
+        &self,
+        commitment: &irys_types::DataCommitment,
+        data_root: &irys_types::DataRoot,
+        data_size: u64,
+        starts: std::ops::Range<u32>,
+    ) -> eyre::Result<()> {
+        match self {
+            Self::Mdbx(_) => eyre::bail!("data-root copies are a rocks prefix"),
+            Self::Rocks(store) => {
+                store.insert_data_root_copies(commitment, data_root, data_size, starts)
+            }
+        }
+    }
+
+    /// One raw data-commitment row, including a key or value the decoder rejects.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_raw_data_root(&self, key: &[u8], value: &[u8]) -> eyre::Result<()> {
+        match self {
+            Self::Mdbx(_) => eyre::bail!("raw data-root rows are a rocks prefix"),
+            Self::Rocks(store) => store.insert_raw_data_root(key, value),
         }
     }
 
@@ -1941,6 +2021,45 @@ mod tests {
                 store.view(|tx| tx.first_placement_identity())?,
                 Some((DataRoot(root), data_size, test_commitment(root, data_size))),
             );
+            Ok(())
+        })
+    }
+
+    /// MDBX keeps the blob in insert order. A page still walks start order.
+    #[test]
+    fn data_root_infos_bounded_truncates_at_limit() -> eyre::Result<()> {
+        let root = H256::repeat_byte(3);
+        let size = 32_u64;
+        let commitment = test_commitment(root, size);
+        let info = |start: i32| DataRootInfo {
+            start_offset: RelativeChunkOffset(start),
+            data_size: size,
+            data_root: DataRoot(root),
+        };
+        each_engine("data_root_bounded", |store| {
+            match store {
+                SubmoduleIndex::Mdbx(_) => store.update(|tx| {
+                    tx.set_data_root_infos_for_commitment(
+                        commitment,
+                        DataRootInfos(vec![info(7), info(2)]),
+                    )
+                })?,
+                SubmoduleIndex::Rocks(_) => {
+                    store.insert_data_root_copies(&commitment, &DataRoot(root), size, 2..4)?;
+                }
+            }
+
+            let one = store.data_root_infos_bounded(commitment, 1)?;
+            assert_eq!(one.rows.len(), 1, "{one:?}");
+            assert!(one.truncated);
+            assert!(one.error.is_none());
+            assert_eq!(one.data_root_rows_read, 1);
+
+            let two = store.data_root_infos_bounded(commitment, 2)?;
+            assert_eq!(two.rows.len(), 2, "{two:?}");
+            assert!(!two.truncated);
+            assert!(two.error.is_none());
+            assert_eq!(two.data_root_rows_read, 2);
             Ok(())
         })
     }

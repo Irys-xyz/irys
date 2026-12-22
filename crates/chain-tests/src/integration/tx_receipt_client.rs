@@ -941,6 +941,7 @@ fn pending_receipt() -> TxReceipt {
         metadata_format: 0,
         tx_path: irys_types::Base64(Vec::new()),
         status: TxReceiptStatus::Pending,
+        chunk_range: None,
     }
 }
 

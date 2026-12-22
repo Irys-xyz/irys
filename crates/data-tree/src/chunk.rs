@@ -14,12 +14,11 @@ thread_local! {
     static CHUNK_ROOT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Calls since the last take. Each test thread has its own count.
+/// Calls since the last take. A parallel test does not add to this count.
 #[cfg(test)]
 pub(crate) fn take_chunk_root_calls() -> u64 {
     CHUNK_ROOT_CALLS.with(|cell| cell.replace(0))
 }
-
 /// Chunk root of `bytes`. The length must be in `1..=chunk_size` (spec §4).
 pub fn chunk_root(geometry: &Geometry, bytes: &[u8]) -> Result<NodeHash, ChunkLengthError> {
     #[cfg(test)]

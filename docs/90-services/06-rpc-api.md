@@ -234,22 +234,74 @@ Example:
 }
 ```
 
+Add `chunk_start` and `chunk_end` to prove that a half-open chunk range belongs
+to the transaction. Set both, or set neither. `chunk_end` is exclusive. One
+chunk is a range of length 1. The maximum range is 256 chunks. The node reads
+stored chunk paths. It does not read `chunks.dat` and it does not unpack. A
+cache row may include a chunk body. That body is decoded with the row and is
+not used.
+
+The placement scan reads at most 64 rows (malformed rows count). After scanning
+storage modules, the node falls back to the chunk cache only when 1 to 16 paths
+remain missing (a range served from storage modules can still be 256 chunks);
+see the status codes below for early stops, cache-cap rejections, clean misses,
+and read errors.
+
+When both bounds are set, the response adds `chunkRange`:
+
+- `chunkStart`: the first chunk index.
+- `chunkEnd`: the exclusive end chunk index.
+- `proof`: a Base64url, unpadded (no `=`), chunk-range proof.
+
+`proof` does not repeat `dataRoot`, `dataSize`, or the geometry. When the query
+has no chunk bounds, `chunkRange` is absent. It is not `null`.
+
+Verify the transaction receipt first, against a signed header, a trusted
+block-index anchor, or a version 2 header opening. `verify_tx_receipt`,
+`verify_tx_receipt_against_anchor`, and `verify_tx_receipt_with_header_opening`
+do not check `chunkRange`. After that check, open `proof` for the same
+`[chunk_start, chunk_end)` with `verify_chunk_range_proof`, under the verified
+data root, data size, and the caller's geometry. It returns the chunk roots in
+order. A proof for another range is rejected before the bytes are opened.
+
+This proves that those chunk roots belong to the transaction. It does not prove
+that the node stores those chunks now. A later read can miss.
+
 Verification requires the requested `tx_id`, `ledger`, trusted previous ledger
 total, and trusted chain geometry (never taken from the receipt or serving
 node). For the full verification steps, `txPath` layout, and trust rules, see
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt)
 and [Receipt header opening](../20-datachain/05-header-commitment.md#receipt-header-opening).
 
-A receipt proves inclusion only. To prove data content, fetch the chunks in a
+A transaction receipt proves inclusion only. The chunk-range proof is a
+separate check, described above. To prove data content, fetch the chunks in a
 separate read and check them against `dataRoot` with their data paths.
 
 - `200`: The receipt was built and verified.
-- `400`: The ledger is invalid.
+- `400`: The ledger is invalid. Only one of `chunk_start` and `chunk_end` is
+  set (`chunk_start and chunk_end must both be set`). The range is empty or
+  inverted (`chunk range is empty`). The range is longer than 256 chunks
+  (`chunk range is longer than 256 chunks`). More than 16 chunks would be read
+  from the chunk cache after a finished storage-module search
+  (`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`).
+  Range length is checked before building the transaction part.
 - `404`: The transaction is unknown, is not in the requested ledger, or its
-  canonical inclusion block is unavailable.
-- `500`: Receipt construction or self-verification fails, a required
-  transaction header is unavailable, or another internal error occurs.
-- `503`: The canonical chain is empty, or eight receipt queries are already in flight. The second case also occurs on a healthy chain. Retry later.
+  canonical inclusion block is unavailable. A chunk range past the end of the
+  transaction returns `chunk range is past the end of the transaction`. A range
+  whose stored paths are not all on this node returns
+  `this node does not store a chunk path for every chunk in the range`.
+- `500`: Receipt construction fails, a required
+  transaction header is unavailable, a chunk-path read fails, or another
+  internal error occurs. A missing path is not a 500.
+- `503`: The canonical chain is empty
+  (`Canonical chain is empty - no blocks found`). Too many receipt lookups are
+  in flight (eight receipt queries are already in flight; this also occurs on a
+  healthy chain, so retry later;
+  `Too many receipt lookups in flight. Please try again later.`). On a
+  chunk-range request, the placement search stopped before it finished
+  (`the placement search stopped before it finished; this node cannot serve this range now, try another node`), or
+  too many chunk-path reads are in flight
+  (`Too many chunk path reads in flight. Please try again later.`).
 
 ## Error and probe conventions
 
