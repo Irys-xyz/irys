@@ -328,6 +328,28 @@ fn compact_db_edge_cases_selectors_proofs_and_hash_lists() {
     let empty = encode_block(&header_with_proofs(Some(IngressProofsList(vec![]))));
     let group = encode_block(&header_with_proofs(Some(IngressProofsList(vec![vec![]]))));
     assert!(none != empty && empty != group && none != group);
+
+    // V8 data ledger `block_chunks` round-trips for None, Some(0), small, and u64::MAX,
+    // and None vs Some(0) produce distinct encoded rows.
+    let make_with_block_chunks = |block_chunks: Option<u64>| {
+        let mut h = header_with_proofs(None);
+        h.data_ledgers[0].block_chunks = block_chunks;
+        IrysBlockHeader::V2(match h {
+            IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
+        })
+    };
+    let mut encoded_rows = Vec::new();
+    for bc in [None, Some(0), Some(42), Some(u64::MAX)] {
+        let header = make_with_block_chunks(bc);
+        let bytes = encode_block(&header);
+        let bound =
+            bind_block(decode_block(&bytes).expect("decode"), header.block_hash).expect("bind");
+        assert_eq!(bound, header, "block_chunks={bc:?}");
+        assert_eq!(bound.data_ledgers[0].block_chunks, bc);
+        assert_eq!(encode_block(&bound), bytes);
+        encoded_rows.push(bytes);
+    }
+    assert_ne!(encoded_rows[0], encoded_rows[1], "None != Some(0)");
 }
 
 #[test]
@@ -737,8 +759,9 @@ mod prop_tests {
         fn arb_data_ledger()(
             ledger_id in arb_u32_varied(), tx_root in arb_h256(), tx_ids in arb_h256_list(), total_chunks in arb_u64_varied(),
             expires in prop::option::of(arb_u64_varied()), proofs in prop::option::of(arb_proof_list()), required_proof_count in any::<Option<u8>>(),
+            block_chunks in prop::option::of(arb_u64_varied()),
         ) -> DataTransactionLedger {
-            DataTransactionLedger { ledger_id, tx_root, tx_ids, total_chunks, expires, proofs, required_proof_count }
+            DataTransactionLedger { ledger_id, tx_root, tx_ids, total_chunks, expires, proofs, required_proof_count, block_chunks }
         }
     }
     prop_compose! {

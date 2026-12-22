@@ -1046,6 +1046,7 @@ mod compact_golden_vectors {
                 expires: None,
                 proofs: None,
                 required_proof_count: None,
+                block_chunks: None,
             }],
             system_ledgers: vec![SystemTransactionLedger {
                 ledger_id: 0,

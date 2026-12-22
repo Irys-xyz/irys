@@ -83,6 +83,7 @@ pub(crate) fn ordinary_body() -> IrysBlockHeaderV1 {
                 expires: None,
                 proofs: Some(IngressProofsList(vec![vec![one_block_proof()], vec![]])),
                 required_proof_count: Some(1),
+                block_chunks: None,
             },
         ],
         evm_block_hash: alloy_primitives::B256::repeat_byte(0x51),

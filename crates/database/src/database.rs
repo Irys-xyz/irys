@@ -3592,6 +3592,7 @@ mod tests {
                 expires: None,
                 proofs: None,
                 required_proof_count: None,
+                block_chunks: None,
             }];
             insert_block_header(tx, &header).map_err(|e| DatabaseError::Other(e.to_string()))?;
             tx.put::<MigratedBlockHashes>(height, block_hash)?;

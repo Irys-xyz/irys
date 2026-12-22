@@ -672,6 +672,29 @@ pub enum PreValidationError {
         recomputed: u64,
     } => (Consensus, LocalFault, "total_chunks_mismatch"),
 
+    /// A version 1 header set `block_chunks` on a data ledger. Version 1 headers
+    /// must omit `block_chunks` to preserve canonical RLP signing bytes.
+    #[error("version 1 header data ledger {ledger_id} must omit block_chunks")]
+    V1LedgerHasBlockChunks { ledger_id: u32 } => (Consensus, LocalFault, "v1_ledger_has_block_chunks"),
+
+    /// A version 2 header omitted `block_chunks` on a data ledger. Every version 2
+    /// data ledger must commit `block_chunks` (including `Some(0)` when empty).
+    #[error("version 2 header data ledger {ledger_id} is missing block_chunks")]
+    V2LedgerMissingBlockChunks { ledger_id: u32 } => (Consensus, LocalFault, "v2_ledger_missing_block_chunks"),
+
+    /// A version 2 ledger's `block_chunks` does not equal `chunks_added(included txs)`.
+    /// Light clients rely on `block_chunks` committed in the block hash to derive
+    /// `previous_total_chunks = total_chunks - block_chunks`, so consensus must enforce
+    /// this equality independently of `tx_root` and `total_chunks`.
+    #[error(
+        "block_chunks mismatch for ledger {ledger_id}: header {expected}, recomputed {recomputed}"
+    )]
+    BlockChunksMismatch {
+        ledger_id: u32,
+        expected: u64,
+        recomputed: u64,
+    } => (Consensus, LocalFault, "block_chunks_mismatch"),
+
     /// Parent `total_chunks` plus this block's chunk counts does not fit in `u64`.
     /// A saturated header would disagree with the transaction root and with the
     /// block index, so the block is invalid. An exact fit at `u64::MAX` is not
@@ -1233,6 +1256,13 @@ pub fn block_header_fields_are_canonical(
                     "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
                 ));
             }
+            for dl in &block.data_ledgers {
+                if dl.block_chunks.is_some() {
+                    return Err(PreValidationError::V1LedgerHasBlockChunks {
+                        ledger_id: dl.ledger_id,
+                    });
+                }
+            }
         }
         IrysBlockHeader::V2(block) => {
             // Paths are both absent or both non-empty here. A data PoA reads its
@@ -1259,6 +1289,13 @@ pub fn block_header_fields_are_canonical(
                 if ledger.tx_ids.is_empty() {
                     return Err(PreValidationError::SystemLedgerEmpty {
                         ledger_id: ledger.ledger_id,
+                    });
+                }
+            }
+            for dl in &block.data_ledgers {
+                if dl.block_chunks.is_none() {
+                    return Err(PreValidationError::V2LedgerMissingBlockChunks {
+                        ledger_id: dl.ledger_id,
                     });
                 }
             }
@@ -2117,6 +2154,41 @@ pub async fn prevalidate_block(
                 expected: dl.tx_root,
                 recomputed: recomputed_tx_root,
             });
+        }
+        let recomputed_block_chunks = irys_types::calculate_chunks_added(ledger_txs, chunk_size)
+            .map_err(|error| match error {
+                irys_types::data_tree::NotedError::ChunkRangeOverflow { start, width } => {
+                    PreValidationError::LedgerChunkTotalOverflow {
+                        ledger_id: dl.ledger_id,
+                        start,
+                        added: width,
+                    }
+                }
+                other => PreValidationError::MerkleProofInvalid(other.to_string()),
+            })?;
+        match block.as_ref() {
+            IrysBlockHeader::V1(_) => {
+                if dl.block_chunks.is_some() {
+                    return Err(PreValidationError::V1LedgerHasBlockChunks {
+                        ledger_id: dl.ledger_id,
+                    });
+                }
+            }
+            IrysBlockHeader::V2(_) => match dl.block_chunks {
+                None => {
+                    return Err(PreValidationError::V2LedgerMissingBlockChunks {
+                        ledger_id: dl.ledger_id,
+                    });
+                }
+                Some(header_block_chunks) if header_block_chunks != recomputed_block_chunks => {
+                    return Err(PreValidationError::BlockChunksMismatch {
+                        ledger_id: dl.ledger_id,
+                        expected: header_block_chunks,
+                        recomputed: recomputed_block_chunks,
+                    });
+                }
+                Some(_) => {}
+            },
         }
         let recomputed_total_chunks =
             expected_ledger_total_chunks(previous_block, ledger, ledger_txs, chunk_size)?;
@@ -6603,6 +6675,7 @@ mod tests {
             expires: None,
             proofs: None,
             required_proof_count: None,
+            block_chunks: None,
         }
     }
 
@@ -12284,6 +12357,9 @@ mod tests {
         block.poa.data_path = None;
         block.poa.ledger_id = None;
         block.poa.chunk = None;
+        for dl in &mut block.data_ledgers {
+            dl.block_chunks = Some(0);
+        }
         let transactions = BlockTransactions {
             data_txs: std::collections::HashMap::from([(DataLedger::Publish, vec![tx])]),
             ..Default::default()
@@ -12423,6 +12499,9 @@ mod tests {
         let mut header = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
         // The mock body is a capacity PoA that still carries the version 1 chunk.
         header.poa.chunk = None;
+        for dl in &mut header.data_ledgers {
+            dl.block_chunks = Some(0);
+        }
         header
     }
 
@@ -12604,5 +12683,211 @@ mod tests {
             tx_ids: H256List::new(),
         });
         assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[test]
+    fn v2_requires_block_chunks_and_v1_rejects_it() {
+        let mut v2 = v2_header();
+        assert!(block_header_fields_are_canonical(&v2).is_ok());
+        v2.data_ledgers[DataLedger::Submit].block_chunks = None;
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::V2LedgerMissingBlockChunks {
+                ledger_id: DataLedger::Submit.into(),
+            })
+        );
+        assert_eq!(
+            PreValidationError::V2LedgerMissingBlockChunks { ledger_id: 1 }.metric_reason(),
+            "v2_ledger_missing_block_chunks"
+        );
+
+        let mut v1 = IrysBlockHeader::new_mock_header();
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
+        v1.data_ledgers[DataLedger::Submit].block_chunks = Some(0);
+        assert_eq!(
+            block_header_fields_are_canonical(&v1),
+            Err(PreValidationError::V1LedgerHasBlockChunks {
+                ledger_id: DataLedger::Submit.into(),
+            })
+        );
+        assert_eq!(
+            PreValidationError::V1LedgerHasBlockChunks { ledger_id: 1 }.metric_reason(),
+            "v1_ledger_has_block_chunks"
+        );
+        assert_eq!(
+            PreValidationError::BlockChunksMismatch {
+                ledger_id: 1,
+                expected: 2,
+                recomputed: 1,
+            }
+            .metric_reason(),
+            "block_chunks_mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn prevalidation_rejects_inflated_v2_block_chunks() {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.hardforks.aurora = None;
+        consensus.hardforks.borealis = None;
+        consensus.hardforks.cascade = None;
+        consensus.hardforks.delta = None;
+        consensus.hardforks.echo = None;
+        let fission = consensus
+            .hardforks
+            .fission
+            .expect("testing config enables fission");
+        let config = Config::new_with_random_peer_id(node_config);
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        let resize_state = irys_types::partition_resize::PartitionResizeState::activate(
+            fission,
+            &config.consensus,
+            &genesis,
+            0,
+        )
+        .unwrap();
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            partition_resize: Some(resize_state),
+            ..Default::default()
+        };
+        let chunk_size = config.consensus.chunk_size;
+        let signer = IrysSigner::random_signer(&config.consensus);
+
+        let mut previous_block = IrysBlockHeader::new_mock_header();
+        previous_block.height = 1;
+        previous_block.data_ledgers[DataLedger::Submit].total_chunks = 10;
+        signer.sign_block_header(&mut previous_block).unwrap();
+
+        let mut submit_tx = DataTransactionHeader::new(&config.consensus);
+        submit_tx.data_root = DataRoot(H256::repeat_byte(0x44));
+        submit_tx.data_size = chunk_size; // 1 chunk
+        submit_tx.ledger_id = DataLedger::Submit.into();
+        let submit_tx = submit_tx.sign(&signer).unwrap();
+
+        let tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&submit_tx),
+            chunk_size,
+        )
+        .unwrap();
+
+        let mut inner = IrysBlockHeaderV1::new_mock_header();
+        inner.height = previous_block.height + 1;
+        inner.previous_block_hash = previous_block.block_hash();
+        inner.timestamp = UnixTimestampMs::from_millis(previous_block.timestamp.as_millis() + 1);
+        inner.previous_cumulative_diff = previous_block.cumulative_diff;
+        let consensus_context = snapshot.consensus_context();
+        inner.diff = consensus_context
+            .child_difficulty(inner.height, inner.timestamp, &previous_block)
+            .0;
+        inner.last_diff_timestamp = consensus_context.child_last_diff_timestamp(
+            inner.height,
+            inner.timestamp,
+            &previous_block,
+        );
+        inner.cumulative_diff = consensus_context.child_cumulative_diff(
+            inner.height,
+            inner.timestamp,
+            &previous_block,
+            inner.diff,
+        );
+        inner.previous_solution_hash = previous_block.solution_hash;
+        inner.last_epoch_hash = previous_block.last_epoch_hash;
+        inner.poa.chunk = None;
+        let num_checkpoints = config.vdf.num_checkpoints_in_vdf_step;
+        let mut checkpoints = vec![H256::zero(); num_checkpoints];
+        let mut vdf_seed = previous_block.vdf_limiter_info.output;
+        irys_vdf::vdf_sha(
+            irys_vdf::step_number_to_salt_number(&config.vdf, 0).into(),
+            &mut vdf_seed,
+            num_checkpoints,
+            config.vdf.num_iterations_per_checkpoint(),
+            &mut checkpoints,
+        );
+        inner.vdf_limiter_info.global_step_number = 1;
+        inner.vdf_limiter_info.prev_output = previous_block.vdf_limiter_info.output;
+        inner.vdf_limiter_info.output = *checkpoints.last().unwrap();
+        inner.vdf_limiter_info.steps = H256List(vec![inner.vdf_limiter_info.output]);
+        inner.vdf_limiter_info.last_step_checkpoints = H256List(checkpoints);
+        inner.vdf_limiter_info.vdf_difficulty = None;
+        inner.vdf_limiter_info.next_vdf_difficulty = None;
+
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let ema_rules = config.consensus.ema_rules_at(inner.timestamp.to_secs());
+        inner.oracle_irys_price = previous_block.oracle_irys_price;
+        inner.ema_irys_price = parent_ema_snapshot
+            .calculate_ema_for_new_block(&previous_block, inner.oracle_irys_price, &ema_rules)
+            .ema;
+
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+        let full_reward = full_block_reward(
+            &reward_curve,
+            config.consensus.difficulty_adjustment.block_time,
+            previous_block.height(),
+        )
+        .unwrap();
+        inner.reward_amount = split_block_reward(
+            full_reward,
+            &config.consensus,
+            inner.timestamp.to_secs(),
+            true,
+        )
+        .unwrap()
+        .miner
+        .amount;
+        inner.miner_address = signer.address();
+        inner.reward_address = signer.address();
+
+        inner.data_ledgers[DataLedger::Publish].block_chunks = Some(0);
+        inner.data_ledgers[DataLedger::Publish].required_proof_count =
+            Some(required_ingress_proofs_total(
+                &config.consensus.hardforks,
+                inner.timestamp.to_secs(),
+                &snapshot,
+            ));
+        let submit = &mut inner.data_ledgers[DataLedger::Submit];
+        submit.tx_root = tx_root;
+        submit.tx_ids = H256List(vec![submit_tx.id]);
+        submit.total_chunks = 11; // honest: 10 + 1
+        submit.block_chunks = Some(2); // inflated: actual tx width is 1
+        submit.expires = Some(config.consensus.epoch.submit_ledger_epoch_length);
+
+        let mut block = IrysBlockHeader::V2(inner);
+        signer.sign_block_header(&mut block).unwrap();
+
+        let sealed_block = SealedBlock::new_unchecked(
+            Arc::new(block),
+            BlockTransactions {
+                data_txs: HashMap::from([(DataLedger::Submit, vec![submit_tx])]),
+                ..Default::default()
+            },
+        );
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+
+        let error = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .expect_err("inflated block_chunks must be rejected");
+
+        assert_eq!(
+            error,
+            PreValidationError::BlockChunksMismatch {
+                ledger_id: DataLedger::Submit.into(),
+                expected: 2,
+                recomputed: 1,
+            }
+        );
     }
 }

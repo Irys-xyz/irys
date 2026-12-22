@@ -45,6 +45,7 @@ fn index_and_prune_block_index() -> eyre::Result<()> {
                 expires: Some(365),
                 proofs: None,
                 required_proof_count: None,
+                block_chunks: None,
             });
 
             let total_chunks = (i * 11) as u64;
@@ -56,6 +57,7 @@ fn index_and_prune_block_index() -> eyre::Result<()> {
                 expires: Some(30),
                 proofs: None,
                 required_proof_count: None,
+                block_chunks: None,
             });
 
             header

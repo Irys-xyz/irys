@@ -708,6 +708,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         assert_eq!(block.header().data_ledgers.len(), 2);
 
         let mut header = (**block.header()).clone();
+        let block_chunks = matches!(header, IrysBlockHeader::V2(_)).then_some(0);
         header.data_ledgers.push(DataTransactionLedger {
             ledger_id: DataLedger::OneYear as u32,
             tx_root: H256::zero(),
@@ -716,6 +717,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
             expires: Some(365),
             proofs: None,
             required_proof_count: None,
+            block_chunks,
         });
         header.data_ledgers.push(DataTransactionLedger {
             ledger_id: DataLedger::ThirtyDay as u32,
@@ -725,6 +727,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
             expires: Some(30),
             proofs: None,
             required_proof_count: None,
+            block_chunks,
         });
         genesis_signer.sign_block_header(&mut header)?;
         let mut tampered_body = block.to_block_body();

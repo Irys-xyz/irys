@@ -204,7 +204,6 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
                 &receipt,
                 &header_proof,
                 anchor.block_hash,
-                prev,
                 &g,
             )?,
             v
@@ -291,7 +290,6 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
                 &with_chunks,
                 header_proof,
                 publish_anchor.block_hash,
-                publish_anchor.previous_total_chunks,
                 &g,
             )?,
             publish_verified

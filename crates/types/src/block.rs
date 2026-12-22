@@ -496,6 +496,15 @@ impl IrysBlockHeader {
         {
             return Err(V2AdmissionError::Bound("data ledgers"));
         }
+        // Version 2 headers must commit `block_chunks` on every data ledger
+        // (including `Some(0)` when empty) so `None` cannot be admitted.
+        if self
+            .data_ledgers
+            .iter()
+            .any(|ledger| ledger.block_chunks.is_none())
+        {
+            return Err(V2AdmissionError::Bound("block chunks"));
+        }
 
         let publish = &self.data_ledgers[0];
         if count_exceeds(
@@ -1070,6 +1079,14 @@ pub struct DataTransactionLedger {
     /// different replication levels per ledger and simplify validation / config mappings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_proof_count: Option<u8>,
+    /// Number of chunks contributed by this block's transactions in this ledger.
+    /// Present on version 2 headers (`Some(0)` when empty); absent on version 1 headers.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_string_u64"
+    )]
+    pub block_chunks: Option<u64>,
 }
 
 impl DataTransactionLedger {
@@ -1361,6 +1378,7 @@ impl IrysBlockHeaderV1 {
                     expires: None,
                     proofs: None,
                     required_proof_count: Some(1),
+                    block_chunks: None,
                 },
                 // Term Submit Ledger
                 DataTransactionLedger {
@@ -1371,6 +1389,7 @@ impl IrysBlockHeaderV1 {
                     expires: Some(5),
                     proofs: None,
                     required_proof_count: None,
+                    block_chunks: None,
                 },
             ],
             evm_block_hash: B256::ZERO,
@@ -2122,6 +2141,9 @@ mod tests {
         // set `global_step_number` to at least that length.
         h.vdf_limiter_info.global_step_number = 1;
         h.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        for dl in &mut h.data_ledgers {
+            dl.block_chunks = Some(0);
+        }
         edit(&mut h);
         IrysBlockHeader::V2(h)
     }
@@ -2306,9 +2328,11 @@ mod tests {
             expires: Some(u64::MAX),
             proofs: Some(IngressProofsList(vec![vec![p.to_block_proof()]])),
             required_proof_count: None,
+            block_chunks: Some(u64::MAX),
         };
         rlp_rt(&dtl);
         assert_u64_max_json(&dtl, "expires", |l| l.expires.unwrap());
+        assert_u64_max_json(&dtl, "blockChunks", |l| l.block_chunks.unwrap());
 
         // SystemTransactionLedger RLP and LedgerIndexItem u64::MAX JSON.
         let sys = SystemTransactionLedger {
@@ -2686,6 +2710,21 @@ mod tests {
             assert_eq!(bad.check_v2_admission_bounds(c), Err(Bound("data ledgers")));
             assert_eq!(groups_hashed(&bad, c), (false, 0));
         }
+        assert_bound(
+            c,
+            "block chunks",
+            |h| h.data_ledgers[1].block_chunks = Some(0),
+            |h| h.data_ledgers[1].block_chunks = None,
+        );
+        let missing_block_chunks = signed_v2(&cfg, |h| {
+            set_pub(h, 1, &[1]);
+            h.data_ledgers[0].block_chunks = None;
+        });
+        assert_eq!(
+            missing_block_chunks.check_v2_admission_bounds(c),
+            Err(Bound("block chunks"))
+        );
+        assert_eq!(groups_hashed(&missing_block_chunks, c), (false, 0));
         assert_bound(
             c,
             "publish transactions",

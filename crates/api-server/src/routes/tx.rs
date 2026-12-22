@@ -492,13 +492,23 @@ fn build_tx_receipt(
 
     let header_proof = match source.header.as_ref() {
         IrysBlockHeader::V1(_) => None,
-        IrysBlockHeader::V2(_) => Some(
-            BlockHeaderProof::from_header(&source.header, ledger, chain_id).map_err(|error| {
-                ApiError::Internal {
-                    err: format!("cannot build block header proof: {error}"),
-                }
-            })?,
-        ),
+        IrysBlockHeader::V2(_) => {
+            if ledger_entry.block_chunks != Some(chunk_total) {
+                return Err(ApiError::Internal {
+                    err: format!(
+                        "rebuilt chunk total {chunk_total} does not match header block_chunks {:?}",
+                        ledger_entry.block_chunks
+                    ),
+                });
+            }
+            Some(
+                BlockHeaderProof::from_header(&source.header, ledger, chain_id).map_err(
+                    |error| ApiError::Internal {
+                        err: format!("cannot build block header proof: {error}"),
+                    },
+                )?,
+            )
+        }
     };
 
     let receipt = TxReceipt {
@@ -2358,11 +2368,16 @@ mod tests {
         chain_id: u64,
     ) -> IrysBlockHeader {
         let mut base = signed_block(height, previous_block_hash, ledger, total_chunks, tx_ids);
-        base.data_ledgers
+        for entry in &mut base.data_ledgers {
+            entry.block_chunks = Some(0);
+        }
+        let target = base
+            .data_ledgers
             .iter_mut()
             .find(|entry| entry.ledger_id == u32::from(ledger))
-            .expect("target ledger")
-            .tx_root = tx_root;
+            .expect("target ledger");
+        target.tx_root = tx_root;
+        target.block_chunks = Some(total_chunks);
         let mut inner = match base {
             IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
         };
@@ -2475,7 +2490,6 @@ mod tests {
             &receipt,
             header_proof,
             inclusion.block_hash(),
-            0,
             &Geometry::TESTING,
         )
         .expect("v2 migrated receipt verifies via header proof");
@@ -2585,7 +2599,6 @@ mod tests {
             &receipt,
             header_proof,
             inclusion.block_hash(),
-            0,
             &Geometry::TESTING,
         )
         .expect("v2 live receipt verifies via header proof");

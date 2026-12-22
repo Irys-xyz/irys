@@ -45,9 +45,9 @@ pub trait TrustedChain: Send + Sync {
     /// Light canonical view of `block_hash` for `ledger` when the receipt
     /// carries a version 2 [`irys_types::BlockHeaderProof`].
     ///
-    /// Implementations that track trusted canonical block hashes and previous
-    /// ledger chunk totals without fetching full headers can override this to
-    /// return `Ok(Some(TrustedCanonicalBlock::HeaderProof { .. }))`.
+    /// Implementations that track trusted canonical block hashes without
+    /// fetching full headers can override this to return
+    /// `Ok(Some(TrustedCanonicalBlock::HeaderProof { block_hash }))`.
     /// The default delegates to [`Self::canonical_block`].
     async fn canonical_block_for_header_proof(
         &self,
@@ -90,16 +90,13 @@ pub enum TrustedCanonicalBlock {
         header: Box<IrysBlockHeader>,
         previous_total_chunks: u64,
     },
-    /// The block hash and previous ledger chunk total are trusted, without
-    /// fetching the full block header.
+    /// Only the canonical block hash is trusted, without fetching the full
+    /// block header or parent ledger total.
     ///
     /// The caller's trusted `block_hash` must already be canonical for this
-    /// `chain_id`, and `previous_total_chunks` is trusted from the caller.
-    /// Requires a version 2 receipt with `header_proof` present.
-    HeaderProof {
-        block_hash: H256,
-        previous_total_chunks: u64,
-    },
+    /// `chain_id`. Requires a version 2 receipt with `header_proof` present;
+    /// `previous_total_chunks` is derived from `total_chunks - block_chunks`.
+    HeaderProof { block_hash: H256 },
 }
 
 /// Receipt values that passed the trusted check, plus finality from that chain.
@@ -286,10 +283,7 @@ impl IrysApiClient {
                     &geometry,
                 )?
             }
-            TrustedCanonicalBlock::HeaderProof {
-                block_hash,
-                previous_total_chunks,
-            } => {
+            TrustedCanonicalBlock::HeaderProof { block_hash } => {
                 let header_proof = receipt
                     .header_proof
                     .as_ref()
@@ -300,7 +294,6 @@ impl IrysApiClient {
                     &receipt,
                     header_proof,
                     block_hash,
-                    previous_total_chunks,
                     &geometry,
                 )?
             }
@@ -315,8 +308,8 @@ impl IrysApiClient {
     }
 
     /// Fetch a receipt from `server` and verify it against a trusted version 2
-    /// block hash, previous ledger chunk total, and geometry using the
-    /// receipt's `header_proof` (without fetching a full block header).
+    /// block hash and static `geometry` using the receipt's `header_proof`
+    /// (without fetching a full block header or parent ledger total).
     ///
     /// Returns a [`VerifiedTxReceipt`] on success, or an error. Does not query
     /// a trusted node for finality; callers that also need trusted finality
@@ -327,7 +320,6 @@ impl IrysApiClient {
         tx_id: H256,
         ledger: DataLedger,
         trusted_block_hash: H256,
-        trusted_previous_total_chunks: u64,
         geometry: &Geometry,
     ) -> Result<VerifiedTxReceipt, ReceiptClientError> {
         if !matches!(ledger, DataLedger::Submit | DataLedger::Publish) {
@@ -353,7 +345,6 @@ impl IrysApiClient {
             &receipt,
             header_proof,
             trusted_block_hash,
-            trusted_previous_total_chunks,
             geometry,
         )
         .map_err(ReceiptClientError::Verify)
@@ -1673,6 +1664,7 @@ mod tests {
             tx_root,
             tx_ids: irys_types::H256List(vec![tx.id]),
             total_chunks: previous_total_chunks + 1,
+            block_chunks: v2.then_some(1),
             ..Default::default()
         }];
         if v2 {
@@ -1760,10 +1752,7 @@ mod tests {
         ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError> {
             self.header_proof_calls.fetch_add(1, Ordering::SeqCst);
             if block_hash == self.header.block_hash() {
-                Ok(Some(TrustedCanonicalBlock::HeaderProof {
-                    block_hash,
-                    previous_total_chunks: self.previous_total_chunks,
-                }))
+                Ok(Some(TrustedCanonicalBlock::HeaderProof { block_hash }))
             } else {
                 Ok(None)
             }
@@ -1852,12 +1841,11 @@ mod tests {
 
     #[tokio::test]
     async fn v1_receipt_against_header_proof_only_trust_is_rejected() {
-        let (receipt, _, _, previous_total_chunks) = signed_receipt_fixture(false);
+        let (receipt, _, _, _) = signed_receipt_fixture(false);
         let trust = MockTrust::Scripted {
             block_hash: receipt.block_hash,
             canonical: TrustedCanonicalBlock::HeaderProof {
                 block_hash: receipt.block_hash,
-                previous_total_chunks,
             },
             trusted_block_hash: Some(receipt.block_hash),
             trusted_status: TxReceiptStatus::Final,
@@ -1927,7 +1915,6 @@ mod tests {
                 v2_receipt.tx_id,
                 DataLedger::Submit,
                 v2_receipt.block_hash,
-                previous_total_chunks,
                 &geometry,
             )
             .await
@@ -1937,7 +1924,7 @@ mod tests {
         assert_eq!(verified.tx_id(), v2_receipt.tx_id);
         assert_eq!(verified.ledger_chunk_offset(), previous_total_chunks);
 
-        let (v1_receipt, _, geometry, previous_total_chunks) = signed_receipt_fixture(false);
+        let (v1_receipt, _, geometry, _) = signed_receipt_fixture(false);
         let srv = serve_json(&v1_receipt);
         let err = IrysApiClient::default()
             .fetch_verified_tx_receipt_with_header_proof(
@@ -1945,7 +1932,6 @@ mod tests {
                 v1_receipt.tx_id,
                 DataLedger::Submit,
                 v1_receipt.block_hash,
-                previous_total_chunks,
                 &geometry,
             )
             .await

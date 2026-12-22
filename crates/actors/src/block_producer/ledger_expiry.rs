@@ -2090,6 +2090,7 @@ mod tests {
             expires: None,
             proofs: None,
             required_proof_count: None,
+            block_chunks: None,
         }
     }
 
