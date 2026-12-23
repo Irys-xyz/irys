@@ -144,7 +144,7 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
             manifest.irys_schema_version
         );
     }
-    // Data-transaction, proof, and V7 row checks. A blocks-only older stamp
+    // Data-transaction, proof, and legacy row checks. A blocks-only older stamp
     // still imports; startup can migrate it.
     irys_database::migration::refuse_unbootable_consensus(&env)?;
     sanity_check_cache_db(root, manifest)?;
@@ -220,10 +220,6 @@ fn sanity_check_cache_db(root: &Path, manifest: &SnapshotManifest) -> eyre::Resu
         version == Some(manifest.irys_schema_version),
         "snapshot cache schema version disagrees with consensus"
     );
-    // Same read transaction. A V7 root that does not decode must not be placed.
-    if version == Some(u32::from(irys_types::DatabaseVersion::V7)) {
-        irys_database::migration::validate_v7_cache_rows(&tx)?;
-    }
     Ok(())
 }
 

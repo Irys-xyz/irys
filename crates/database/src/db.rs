@@ -550,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn for_testing_does_not_create_a_cache_for_a_populated_v6_store() {
+    fn for_testing_does_not_create_a_cache_for_a_populated_v4_store() {
         use crate::tables::ConsensusTables;
         use crate::{insert_tx_header, set_database_schema_version};
         use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
@@ -566,19 +566,19 @@ mod tests {
         .expect("open consensus");
         consensus
             .update_eyre(|tx| {
-                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                set_database_schema_version(tx, DatabaseVersion::V4)?;
                 insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
                 Ok(())
             })
-            .expect("seed V6 data transaction");
+            .expect("seed V4 data transaction");
         drop(consensus);
         std::fs::remove_file(consensus_path.join("database.version")).expect("remove version file");
 
         let err = crate::DatabaseProvider::for_testing(&consensus_path, &cache_path)
-            .expect_err("populated V6 must be refused");
+            .expect_err("populated V4 must be refused");
         assert_eq!(
             err.downcast_ref::<crate::migration::DatabaseMigrationError>(),
-            Some(&crate::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+            Some(&crate::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2)
         );
         assert!(
             !cache_path.exists(),

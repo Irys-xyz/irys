@@ -1917,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn load_tx_ids_refuses_populated_v6_in_the_read_transaction() {
+    fn load_tx_ids_refuses_populated_v4_in_the_read_transaction() {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::reth_db::mdbx::DatabaseArguments;
         use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
@@ -1941,13 +1941,13 @@ mod tests {
         let header = DataTransactionHeader::new(&ConsensusConfig::testing());
         populated_db
             .update_eyre(|tx| {
-                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                set_database_schema_version(tx, DatabaseVersion::V4)?;
                 insert_tx_header(tx, &header)?;
                 Ok(())
             })
-            .expect("seed populated V6");
+            .expect("seed populated V4");
         let err = super::load_tx_ids(&populated_db)
-            .expect_err("a V6 store with a data transaction must be refused in this read");
+            .expect_err("a V4 store with a data transaction must be refused in this read");
         assert!(err.to_string().contains("data transaction"), "{err}");
 
         let current = TempDirBuilder::new().build();
@@ -1959,8 +1959,8 @@ mod tests {
         .expect("open current");
         current_db
             .update_eyre(|tx| {
-                set_database_schema_version(tx, DatabaseVersion::V7)?;
-                // A V7 row uses the previous layout. `insert_tx_header` writes a new tag.
+                set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                // Legacy Compact row bytes remain readable under CURRENT.
                 let mut bytes = Vec::new();
                 Compact::to_compact(&header, &mut bytes);
                 tx.put::<RawTable<IrysDataTxHeaders>>(
@@ -1969,9 +1969,9 @@ mod tests {
                 )?;
                 Ok(())
             })
-            .expect("seed V7");
+            .expect("seed CURRENT");
         assert_eq!(
-            super::load_tx_ids(&current_db).expect("V7 ids"),
+            super::load_tx_ids(&current_db).expect("CURRENT ids"),
             vec![header.id]
         );
 
@@ -1984,12 +1984,12 @@ mod tests {
         .expect("open empty");
         empty_db
             .update_eyre(|tx| {
-                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                set_database_schema_version(tx, DatabaseVersion::V4)?;
                 Ok(())
             })
-            .expect("stamp empty V6");
+            .expect("stamp empty V4");
         assert_eq!(
-            super::load_tx_ids(&empty_db).expect("empty V6 has no header bytes"),
+            super::load_tx_ids(&empty_db).expect("empty V4 has no header bytes"),
             Vec::<H256>::new()
         );
     }
@@ -2070,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_consensus_refuses_populated_v6_before_opening_the_cache() {
+    fn migrate_consensus_refuses_populated_v4_before_opening_the_cache() {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::reth_db::mdbx::DatabaseArguments;
         use irys_database::tables::ConsensusTables;
@@ -2089,28 +2089,28 @@ mod tests {
         )
         .expect("open consensus");
         db.update_eyre(|tx| {
-            set_database_schema_version(tx, DatabaseVersion::V6)?;
+            set_database_schema_version(tx, DatabaseVersion::V4)?;
             insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
             Ok(())
         })
-        .expect("seed populated V6");
+        .expect("seed populated V4");
         drop(db);
         let cache_file = consensus_dir.join("cache.copy");
         std::fs::write(&cache_file, b"not-a-db").expect("cache sentinel");
 
         let err = super::migrate_consensus(&consensus_dir)
-            .expect_err("populated V6 must be refused before the cache open");
+            .expect_err("populated V4 must be refused before the cache open");
         assert_eq!(
             err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
             Some(
-                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2
             )
         );
         assert_eq!(std::fs::read(&cache_file).expect("sentinel"), b"not-a-db");
     }
 
     #[test]
-    fn migrate_consensus_refuses_v5_legacy_proofs_before_opening_the_cache() {
+    fn migrate_consensus_refuses_v4_legacy_proofs_before_opening_the_cache() {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::reth_db::mdbx::DatabaseArguments;
         use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
@@ -2148,16 +2148,16 @@ mod tests {
                         .to_vec(),
                 ),
             )?;
-            set_database_schema_version(tx, DatabaseVersion::V5)?;
+            set_database_schema_version(tx, DatabaseVersion::V4)?;
             Ok(())
         })
-        .expect("seed V5 header with a later legacy proof");
+        .expect("seed V4 header with a later legacy proof");
         drop(db);
         let cache_file = consensus_dir.join("cache.copy");
         std::fs::write(&cache_file, b"not-a-db").expect("cache sentinel");
 
         let err = super::migrate_consensus(&consensus_dir)
-            .expect_err("a V5 store with a legacy proof must be refused before the cache open");
+            .expect_err("a V4 store with a legacy proof must be refused before the cache open");
         assert_eq!(
             err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
             Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)

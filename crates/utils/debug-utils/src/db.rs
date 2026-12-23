@@ -46,7 +46,7 @@ fn open_ro(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
 fn check_read_only_stamp(label: &str, version: Option<u32>) -> eyre::Result<()> {
     let current = u32::from(irys_types::DatabaseVersion::CURRENT);
     match version {
-        Some(v) if v == current || v == u32::from(irys_types::DatabaseVersion::V7) => Ok(()),
+        Some(v) if v == current => Ok(()),
         Some(v) if v > current => eyre::bail!(
             "{label} database schema version {v} is newer than this binary supports (version {current})."
         ),
@@ -209,35 +209,33 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_v7_and_v8_debug_dbs_open_with_stamp_check_only() {
+    fn corrupt_v5_debug_db_opens_with_stamp_check_only() {
         use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
         use irys_database::tables::IrysBlockHeaders;
         use irys_types::{DatabaseVersion, H256};
 
-        for version in [DatabaseVersion::V7, DatabaseVersion::CURRENT] {
-            let root = TempDirBuilder::new().build();
-            let db_path = root.path().join("consensus");
-            let db = open_or_create_db(
-                &db_path,
-                ConsensusTables::ALL,
-                DatabaseArguments::irys_testing().expect("testing args"),
-            )
-            .expect("create db");
-            db.update(|tx| -> eyre::Result<()> {
-                irys_database::set_database_schema_version(tx, version)?;
-                tx.put::<RawTable<IrysBlockHeaders>>(
-                    RawKey::new(H256::repeat_byte(0xAA)),
-                    RawValue::from_vec(vec![0xFF, 0x00]),
-                )?;
-                Ok(())
-            })
-            .expect("seed outer")
-            .expect("seed inner");
-            drop(db);
+        let root = TempDirBuilder::new().build();
+        let db_path = root.path().join("consensus");
+        let db = open_or_create_db(
+            &db_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("create db");
+        db.update(|tx| -> eyre::Result<()> {
+            irys_database::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(H256::repeat_byte(0xAA)),
+                RawValue::from_vec(vec![0xFF, 0x00]),
+            )?;
+            Ok(())
+        })
+        .expect("seed outer")
+        .expect("seed inner");
+        drop(db);
 
-            let _env = open_debug_consensus(&db_path)
-                .expect("debug open must not refuse a corrupt row on a readable stamp");
-        }
+        let _env = open_debug_consensus(&db_path)
+            .expect("debug open must not refuse a corrupt row on a readable stamp");
     }
 
     #[test]

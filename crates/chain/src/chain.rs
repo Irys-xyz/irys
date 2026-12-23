@@ -3318,15 +3318,14 @@ mod tests {
         use irys_database::reth_db::transaction::DbTxMut as _;
         use irys_database::reth_db::{DatabaseEnv, DatabaseEnvKind, DatabaseError};
         use irys_database::tables::{
-            CacheMetadata, CacheTables, CachedDataRoots, ConsensusTables, IrysBlockHeaders,
+            CacheMetadata, CacheTables, ConsensusTables, IrysBlockHeaders,
         };
         use irys_database::{
             IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
         use irys_types::{
-            Compact, ConsensusConfig, DataCommitment, DataTransactionHeader, DatabaseVersion, H256,
-            IrysBlockHeader,
+            Compact, ConsensusConfig, DataTransactionHeader, DatabaseVersion, H256, IrysBlockHeader,
         };
         use std::path::Path;
 
@@ -3368,30 +3367,17 @@ mod tests {
             DatabaseEnv::open(path, kind, open_args(cache)).unwrap()
         }
 
-        fn v6_config_with_a_data_transaction()
+        fn v4_config_with_a_data_transaction()
         -> (irys_testing_utils::utils::tempfile::TempDir, NodeConfig) {
             let (dir, config) = temp_config();
             open_db(&config.irys_consensus_data_dir(), false)
                 .update_eyre(|tx| {
-                    set_database_schema_version(tx, DatabaseVersion::V6)?;
+                    set_database_schema_version(tx, DatabaseVersion::V4)?;
                     insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
                     Ok(())
                 })
                 .unwrap();
             (dir, config)
-        }
-
-        fn seed_bad_v7_cache(path: &Path) {
-            open_db(path, true)
-                .update_eyre(|tx| {
-                    irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
-                    tx.put::<RawTable<CachedDataRoots>>(
-                        RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
-                        RawValue::from_vec(vec![0, 0x80]),
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
         }
 
         fn write_raw_row(path: &Path, table: &str, cache: bool) {
@@ -3501,9 +3487,9 @@ mod tests {
         }
 
         #[test]
-        fn populated_v6_store_refusals() {
+        fn populated_v4_store_refusals() {
             // 1. Refused startup via IrysNode::new_with_listeners must not write peer_key.bin.
-            let (_d1, cfg) = v6_config_with_a_data_transaction();
+            let (_d1, cfg) = v4_config_with_a_data_transaction();
             let key_path = cfg.peer_info_dir().join("peer_key.bin");
             assert!(!key_path.exists());
             let (http, gossip) = (
@@ -3515,22 +3501,22 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 err.downcast_ref::<DatabaseMigrationError>(),
-                Some(&DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+                Some(&DatabaseMigrationError::DataTransactionsBeforeDataTreeV2)
             );
             assert!(!key_path.exists());
 
             // 2. Refusal without a cache dir must not create the cache dir.
-            let (_d2, cfg) = v6_config_with_a_data_transaction();
+            let (_d2, cfg) = v4_config_with_a_data_transaction();
             assert!(!cfg.irys_cache_data_dir().exists());
             let err = init_irys_db(&cfg).unwrap_err();
             assert_eq!(
                 err.downcast_ref::<DatabaseMigrationError>(),
-                Some(&DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+                Some(&DatabaseMigrationError::DataTransactionsBeforeDataTreeV2)
             );
             assert!(!cfg.irys_cache_data_dir().exists());
 
-            // 3. A newer cache stamp still reports populated V6 data transactions.
-            let (_d3, cfg) = v6_config_with_a_data_transaction();
+            // 3. A newer cache stamp still reports populated V4 data transactions.
+            let (_d3, cfg) = v4_config_with_a_data_transaction();
             open_db(&cfg.irys_cache_data_dir(), true)
                 .update_eyre(|tx| {
                     tx.put::<CacheMetadata>(
@@ -3546,13 +3532,13 @@ mod tests {
                 init_irys_db(&cfg)
                     .unwrap_err()
                     .downcast_ref::<DatabaseMigrationError>(),
-                Some(&DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+                Some(&DatabaseMigrationError::DataTransactionsBeforeDataTreeV2)
             );
         }
 
         #[test]
-        fn v5_legacy_proof_and_bad_v7_cache_refusals() {
-            // 1. V5 with clean H256::zero block + later legacy proof refuses without creating cache dir.
+        fn v4_legacy_proof_refusal() {
+            // V4 with clean H256::zero block + later legacy proof refuses without creating cache dir.
             let (_d1, cfg) = temp_config();
             let mut block = IrysBlockHeader::new_mock_header();
             block.block_hash = H256::zero();
@@ -3574,7 +3560,7 @@ mod tests {
                             .to_vec(),
                         ),
                     )?;
-                    set_database_schema_version(tx, DatabaseVersion::V5)?;
+                    set_database_schema_version(tx, DatabaseVersion::V4)?;
                     Ok(())
                 })
                 .unwrap();
@@ -3586,23 +3572,11 @@ mod tests {
                 Some(&DatabaseMigrationError::BlockHeadersWithIngressProofV1)
             );
             assert!(!cfg.irys_cache_data_dir().exists());
-
-            // 2. Bad V7 cache without consensus refuses before consensus dir is created.
-            let (_d2, cfg) = temp_config();
-            assert!(!cfg.irys_consensus_data_dir().exists());
-            seed_bad_v7_cache(&cfg.irys_cache_data_dir());
-            assert!(
-                init_irys_db(&cfg)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("CachedDataRoots")
-            );
-            assert!(!cfg.irys_consensus_data_dir().exists());
         }
 
         #[test]
-        fn existing_v8_and_bare_store_pairs_open_through_init() {
-            // 1. Existing V8 pair opens in O(1) without scanning tables (corrupt row ignored).
+        fn existing_v5_and_bare_store_pairs_open_through_init() {
+            // 1. Existing V5 pair opens in O(1) without scanning tables (corrupt row ignored).
             let (_d1, cfg) = temp_config();
             open_db(&cfg.irys_consensus_data_dir(), false)
                 .update_eyre(|tx| {
@@ -3627,18 +3601,16 @@ mod tests {
             drop(open_raw_env(&cfg.irys_consensus_data_dir(), true, false));
             init_irys_db(&cfg).unwrap();
 
-            // 3. Bare consensus env paired with a V7 or V8 stamped cache opens.
-            for cache_version in [DatabaseVersion::V7, DatabaseVersion::CURRENT] {
-                let (_d, cfg) = temp_config();
-                drop(open_raw_env(&cfg.irys_consensus_data_dir(), true, false));
-                open_db(&cfg.irys_cache_data_dir(), true)
-                    .update(|tx| {
-                        irys_database::set_cache_database_schema_version(tx, cache_version)
-                    })
-                    .unwrap()
-                    .unwrap();
-                assert_current_pair(&init_irys_db(&cfg).unwrap());
-            }
+            // 3. Bare consensus env paired with a CURRENT stamped cache opens.
+            let (_d3, cfg) = temp_config();
+            drop(open_raw_env(&cfg.irys_consensus_data_dir(), true, false));
+            open_db(&cfg.irys_cache_data_dir(), true)
+                .update(|tx| {
+                    irys_database::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)
+                })
+                .unwrap()
+                .unwrap();
+            assert_current_pair(&init_irys_db(&cfg).unwrap());
 
             // 4. Current consensus paired with a bare unstamped cache (crash before CacheMetadata) opens.
             let (_d4, cfg) = temp_config();
@@ -3743,17 +3715,27 @@ mod tests {
             assert!(!cfg.irys_cache_data_dir().exists());
             open_raw_env(&c_dir, false, false);
 
-            // 4. Readable bad V7 cache is refused before consensus recovery runs.
+            // 4. Readable future-version cache is refused before consensus recovery runs.
             let (_d4, cfg) = temp_config();
             let c_dir = cfg.irys_consensus_data_dir();
             spawn_unsynced_consensus(&c_dir, false, SELF_TEST);
             assert_consensus_wants_recovery(&c_dir);
-            seed_bad_v7_cache(&cfg.irys_cache_data_dir());
+            open_db(&cfg.irys_cache_data_dir(), true)
+                .update_eyre(|tx| {
+                    tx.put::<CacheMetadata>(
+                        MetadataKey::DBSchemaVersion,
+                        (u32::from(DatabaseVersion::CURRENT) + 1)
+                            .to_le_bytes()
+                            .to_vec(),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
             assert!(
                 init_irys_db(&cfg)
                     .unwrap_err()
                     .to_string()
-                    .contains("CachedDataRoots")
+                    .contains("Cache database schema version")
             );
             assert_consensus_wants_recovery(&c_dir);
         }
