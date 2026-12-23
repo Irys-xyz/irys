@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798029753718,
+  "lastUpdate": 1798031285188,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29521,6 +29521,114 @@ window.BENCHMARK_DATA = {
             "name": "parallel_verification/mainnet",
             "value": 177.676037,
             "range": "± 0.688414",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000092,
+            "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0cf214d367c9090d2b5209c7be693c1962bded8f",
+          "message": "docs(adr): add Fission consensus architecture ADR (#2001)\n\n* docs(adr): add Fission consensus architecture ADR\n\n* docs(adr): address PR #2001 review feedback\n\n* docs(adr): clarify chain ID inheritance in light receipt verifier",
+          "timestamp": "2026-12-23T12:52:30Z",
+          "tree_id": "ff9d5a711ba59564325c99868d51eca6d7c4ee81",
+          "url": "https://github.com/Irys-xyz/irys/commit/0cf214d367c9090d2b5209c7be693c1962bded8f"
+        },
+        "date": 1798031281451,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010152,
+            "range": "± 0.000357",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.102895,
+            "range": "± 0.005055",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.99797,
+            "range": "± 0.046311",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.477319,
+            "range": "± 0.193497",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.068732,
+            "range": "± 0.001217",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 689.894722,
+            "range": "± 4.93741",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 866.027526,
+            "range": "± 14.168856",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090363,
+            "range": "± 0.002158",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 914.99613,
+            "range": "± 9.365775",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1211.715313,
+            "range": "± 175.985237",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026784,
+            "range": "± 0.000598",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.990363,
+            "range": "± 0.552419",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 178.615648,
+            "range": "± 0.732763",
             "unit": "ms/iter"
           },
           {
