@@ -216,33 +216,22 @@ impl<'a> Reader<'a> {
         Ok(Some(Base64(self.take(len)?.to_vec())))
     }
 
-    pub(crate) fn fee(&mut self, layout: Layout) -> RowResult<BoundedFee> {
-        let flag = self.u8()?;
-        let amount = if layout.is_new() {
-            if flag > 32 {
-                return err("fee length");
-            }
-            be_u256(self.uint_bytes(usize::from(flag), 32, true)?)
-        } else if flag == 32 {
-            U256::from_be_bytes(self.array()?)
-        } else {
+    pub(crate) fn fee(&mut self) -> RowResult<BoundedFee> {
+        let len = usize::from(self.u8()?);
+        if len > 32 {
             return err("fee length");
-        };
-        Ok(BoundedFee::new(amount))
+        }
+        Ok(BoundedFee::new(be_u256(self.uint_bytes(len, 32, true)?)))
     }
 
-    pub(crate) fn opt_fee(
-        &mut self,
-        present: bool,
-        layout: Layout,
-    ) -> RowResult<Option<BoundedFee>> {
+    pub(crate) fn opt_fee(&mut self, present: bool) -> RowResult<Option<BoundedFee>> {
         if !present {
             return Ok(None);
         }
         let len = self.varint()?;
         let bytes = self.take(len)?;
         let mut inner = Reader::new(bytes);
-        let fee = inner.fee(layout)?;
+        let fee = inner.fee()?;
         inner.finish()?;
         Ok(Some(fee))
     }

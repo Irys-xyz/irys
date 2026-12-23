@@ -86,15 +86,20 @@ fn decode_data_ledger(
             return err("proof list");
         }
         let payload = reader.take(len)?;
-        if opaque_proofs {
-            let saw = match payload {
-                [0] => false,
-                [] => return err("proof list"),
-                _ => true,
-            };
-            (None, saw)
-        } else {
-            (Some(decode_proof_list(payload, layout)?), false)
+        match layout {
+            Layout::Legacy if opaque_proofs => {
+                let saw = match payload {
+                    [0] => false,
+                    [] => return err("proof list"),
+                    _ => true,
+                };
+                (None, saw)
+            }
+            Layout::Legacy => match payload {
+                [0] => (Some(IngressProofsList(Vec::new())), false),
+                _ => return err("proof list"),
+            },
+            Layout::New => (Some(decode_proof_list(payload)?), false),
         }
     } else {
         (None, false)

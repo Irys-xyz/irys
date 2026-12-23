@@ -1112,7 +1112,7 @@ pub fn tx_path_hash(tx_entry_hash: H256, proof: &[u8]) -> H256 {
 mod tests {
     use super::*;
     use crate::metadata::MetadataKey;
-    use crate::tables::{ConsensusTables, IrysBlockHeaders, IrysDataTxHeaders, Metadata};
+    use crate::tables::{ConsensusTables, IrysBlockHeaders, Metadata};
     use crate::{
         IrysDatabaseArgs as _, insert_block_header, insert_block_index_items_for_block,
         insert_tx_header, open_or_create_db,
@@ -1735,7 +1735,7 @@ mod tests {
         block.block_hash = hid(99);
         assert!(derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, CS).is_err());
 
-        // Legacy Compact row bytes under CURRENT stamp derive the same path serially and in parallel.
+        // Legacy V1 block headers with tagged V5 data tx headers under CURRENT stamp derive the same path serially and in parallel.
         let (_legacy_dir, legacy_db) = open_db();
         let txs = [tx_at(1, CS), tx_at(2, CS)];
         let blocks = [
@@ -1745,7 +1745,7 @@ mod tests {
         legacy_db.update_eyre(|tx| {
             crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
             for h in &txs {
-                put_legacy_header::<IrysDataTxHeaders>(tx, h.id, h)?;
+                crate::insert_tx_header(tx, h)?;
             }
             for b in &blocks {
                 put_legacy_header::<IrysBlockHeaders>(tx, b.block_hash, b)?;

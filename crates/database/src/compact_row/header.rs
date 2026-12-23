@@ -57,6 +57,9 @@ pub(crate) fn encode_block(header: &IrysBlockHeader) -> Vec<u8> {
 
 pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<DecodedBlock> {
     let (selector, rest) = read_selector(bytes)?;
+    if !selector.layout.is_new() && selector.version != 1 {
+        return err("bad selector");
+    }
     let (body, stored_hash, _) = decode_body(rest, selector.layout, false)?;
     let header = match selector.version {
         1 => IrysBlockHeader::V1(body),

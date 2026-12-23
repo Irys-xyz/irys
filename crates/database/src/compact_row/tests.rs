@@ -1,16 +1,15 @@
 //! The frozen file is the legacy oracle. These tests do not rebuild it.
 
 use super::error::{RowError, RowResult};
-use super::io::Layout;
 use super::proof::{decode_proof_list, encode_proof_list};
 use super::{
-    DecodedBlock, DecodedCommitment, DecodedDataTx, bind_block, bind_commitment, bind_data_tx,
-    decode_block, decode_cache, decode_commitment, decode_data_tx, encode_block, encode_cache,
-    encode_commitment, encode_data_tx, legacy_header_has_ingress_proofs,
+    DecodedBlock, DecodedCommitment, bind_block, bind_commitment, bind_data_tx, decode_block,
+    decode_cache, decode_commitment, decode_data_tx, encode_block, encode_cache, encode_commitment,
+    encode_data_tx, legacy_header_has_ingress_proofs,
 };
 use crate::legacy_row_fixtures::{
     cache_row, data_tx, frozen_rows, hash32, header_with_proofs, legacy_block_cases,
-    legacy_cache_cases, legacy_commitment_cases, legacy_data_tx_cases, one_block_proof,
+    legacy_block_with_proofs_cases, legacy_commitment_cases, one_block_proof,
 };
 use crate::row_value::{CompactCommitment, CompactIrysBlockHeader, CompactTxHeader};
 use irys_types::{
@@ -61,6 +60,9 @@ trait KeyedRow: Clone + Sized {
     fn wrap_for_key(self, key: H256) -> Result<Self::Wrapper, DatabaseError>;
     fn unwrap_with_key(w: Self::Wrapper, key: H256) -> Result<Self, DatabaseError>;
     fn to_legacy_bytes(&self) -> Vec<u8>;
+    fn supports_legacy(&self) -> bool {
+        true
+    }
     fn assert_default_metadata(&self) {}
     fn check_extra_new(&self, _bytes: &[u8]) {}
     fn check_extra_legacy(&self, _legacy: &[u8]) {}
@@ -107,6 +109,9 @@ impl_keyed_row!(
     encode: encode_block, decode: decode_block, bind: bind_block,
     stored: stored_hash, val: header,
     extra: {
+        fn supports_legacy(&self) -> bool {
+            matches!(self, Self::V1(_)) && !header_has_non_empty_proofs(self)
+        }
         fn check_extra_new(&self, bytes: &[u8]) {
             // New-layout headers are always rejected by the legacy ingress-proof probe.
             assert_eq!(legacy_header_has_ingress_proofs(bytes), Err(RowError { reason: "bad selector" }));
@@ -124,30 +129,62 @@ impl_keyed_row!(
                 assert!(probe.is_err());
             }
             if let Ok(d) = res && d.stored_hash.is_some() {
-                let expected = match d.header {
-                    Self::V1(_) => Ok(header_has_non_empty_proofs(&d.header)),
-                    Self::V2(_) => Err(RowError { reason: "bad selector" }),
-                };
-                assert_eq!(probe, expected);
+                assert!(matches!(d.header, Self::V1(_)));
+                assert!(!header_has_non_empty_proofs(&d.header));
+                assert_eq!(probe, Ok(false));
             }
         }
     }
 );
 
-impl_keyed_row!(
-    DataTransactionHeader, DecodedDataTx, CompactTxHeader,
-    selector: |_s| 0x81,
-    id: |s| s.id,
-    set_id: |s, k| s.id = k,
-    eq: |a, b| a.eq_tx(b),
-    encode: encode_data_tx, decode: decode_data_tx, bind: bind_data_tx,
-    stored: stored_id, val: tx,
-    extra: {
-        fn assert_default_metadata(&self) {
-            assert_eq!(self.metadata(), &DataTransactionMetadata::new());
-        }
+impl KeyedRow for DataTransactionHeader {
+    type Decoded = Self;
+    type Wrapper = CompactTxHeader;
+    fn selector(&self) -> u8 {
+        0x81
     }
-);
+    fn id(&self) -> H256 {
+        self.id
+    }
+    fn with_id(&self, id: H256) -> Self {
+        let mut copy = self.clone();
+        copy.id = id;
+        copy
+    }
+    fn eq_row(&self, other: &Self) -> bool {
+        self.eq_tx(other)
+    }
+    fn encode(&self) -> Vec<u8> {
+        encode_data_tx(self)
+    }
+    fn decode(bytes: &[u8]) -> RowResult<Self::Decoded> {
+        decode_data_tx(bytes)
+    }
+    fn stored_key(_d: &Self::Decoded) -> Option<H256> {
+        None
+    }
+    fn decoded_val(d: &Self::Decoded) -> &Self {
+        d
+    }
+    fn bind(d: Self::Decoded, key: H256) -> RowResult<Self> {
+        Ok(bind_data_tx(d, key))
+    }
+    fn wrap_for_key(self, key: H256) -> Result<Self::Wrapper, DatabaseError> {
+        CompactTxHeader::for_key(self, key)
+    }
+    fn unwrap_with_key(w: Self::Wrapper, key: H256) -> Result<Self, DatabaseError> {
+        w.into_value(key)
+    }
+    fn to_legacy_bytes(&self) -> Vec<u8> {
+        to_compact_bytes(self)
+    }
+    fn supports_legacy(&self) -> bool {
+        false
+    }
+    fn assert_default_metadata(&self) {
+        assert_eq!(self.metadata(), &DataTransactionMetadata::new());
+    }
+}
 
 impl_keyed_row!(
     CommitmentTransaction, DecodedCommitment, CompactCommitment,
@@ -218,34 +255,56 @@ fn compact_db_legacy_rows_decode_to_frozen_objects() {
     let rows = rows();
     for (name, expected) in legacy_block_cases() {
         assert_legacy_keyed_row(&rows, name, expected, true);
+        assert_eq!(
+            legacy_header_has_ingress_proofs(row(&rows, name)),
+            Ok(false)
+        );
     }
-    for (name, expected) in legacy_data_tx_cases() {
-        assert_legacy_keyed_row(&rows, name, expected, false);
+    for (name, _) in legacy_block_with_proofs_cases() {
+        let bytes = row(&rows, name);
+        assert_eq!(
+            decode_block(bytes).expect_err(name).reason,
+            "proof list",
+            "{name}"
+        );
+        assert_eq!(legacy_header_has_ingress_proofs(bytes), Ok(true), "{name}");
     }
-    assert!(decode_data_tx(row(&rows, "data_tx_mainnet_prefix_hash")).is_err());
     for (name, expected) in legacy_commitment_cases() {
         assert_legacy_keyed_row(&rows, name, expected, false);
     }
-    for (name, expected) in legacy_cache_cases() {
-        let bytes = row(&rows, name);
-        assert_eq!(bytes[1], 0x01, "{name}");
-        assert_eq!(decode_cache(bytes).expect(name), expected, "{name}");
-    }
-    assert!(decode_proof_list(row(&rows, "flat_ingress_list"), Layout::Legacy).is_err());
+    // Legacy V2 header, legacy data tx, and legacy cache rows are rejected.
+    let legacy_v2 = to_compact_bytes(&IrysBlockHeader::V2(IrysBlockHeaderV1::default()));
     assert_eq!(
-        decode_proof_list(row(&rows, "flat_ingress_empty"), Layout::Legacy).expect("empty"),
-        IngressProofsList(vec![])
+        decode_block(&legacy_v2).expect_err("v2").reason,
+        "bad selector"
+    );
+    let legacy_tx = to_compact_bytes(&data_tx(None, BoundedFee::from_u64(8)));
+    assert_eq!(
+        decode_data_tx(&legacy_tx).expect_err("data tx").reason,
+        "bad selector"
+    );
+    let legacy_cache = to_compact_bytes(&cache_row(Some(99)));
+    assert_eq!(
+        decode_cache(&legacy_cache).expect_err("cache").reason,
+        "bad selector"
     );
 }
 
 #[test]
 fn compact_db_new_rows_round_trip_and_are_shorter() {
     let rows = rows();
-    for (name, header) in legacy_block_cases() {
+    for (name, header) in legacy_block_cases()
+        .into_iter()
+        .chain(legacy_block_with_proofs_cases())
+    {
         assert_new_keyed_row(&header, Some(row(&rows, name).len()));
     }
-    for (name, tx) in legacy_data_tx_cases() {
-        assert_new_keyed_row(&tx, Some(row(&rows, name).len()));
+    for tx in [
+        data_tx(None, BoundedFee::from_u64(8)),
+        data_tx(Some(BoundedFee::zero()), BoundedFee::zero()),
+        data_tx(Some(BoundedFee::max_value()), BoundedFee::max_value()),
+    ] {
+        assert_new_keyed_row(&tx, Some(to_compact_bytes(&tx).len()));
     }
     for (name, tx) in legacy_commitment_cases() {
         assert_new_keyed_row(&tx, Some(row(&rows, name).len()));
@@ -253,7 +312,7 @@ fn compact_db_new_rows_round_trip_and_are_shorter() {
     let cache = cache_row(Some(99));
     let cache_bytes = encode_cache(&cache);
     assert_eq!(cache_bytes[1] & 0x80, 0x80);
-    assert!(cache_bytes.len() < row(&rows, "cache_with_expiry").len());
+    assert!(cache_bytes.len() < to_compact_bytes(&cache).len());
     let decoded = decode_cache(&cache_bytes).expect("decode");
     assert_eq!(
         (decoded.clone(), encode_cache(&decoded)),
@@ -286,11 +345,11 @@ fn compact_db_edge_cases_selectors_proofs_and_hash_lists() {
     );
 
     let mut tx = encode_data_tx(&data_tx(None, BoundedFee::from_u64(8)));
-    for bad in [0x02_u8, 0x82] {
+    for bad in [0x01_u8, 0x02, 0x82] {
         tx[0] = bad;
         assert!(decode_data_tx(&tx).is_err());
     }
-    assert!(decode_proof_list(&[0x01_u8, 0x00, 0x01], Layout::New).is_err());
+    assert!(decode_proof_list(&[0x01_u8, 0x00, 0x01]).is_err());
 
     // New hash list keeps a length-sized first byte (0x20) intact.
     let hash_header = IrysBlockHeader::V1(IrysBlockHeaderV1 {
@@ -317,7 +376,7 @@ fn compact_db_edge_cases_selectors_proofs_and_hash_lists() {
     (wide.chunk_start, wide.chunk_end) = (300, 4);
     let list = IngressProofsList(vec![vec![one_block_proof(), wide]]);
     let list_bytes = encode_proof_list(&list);
-    let decoded = decode_proof_list(&list_bytes, Layout::New).expect("decode");
+    let decoded = decode_proof_list(&list_bytes).expect("decode");
     assert_eq!(
         (decoded.clone(), encode_proof_list(&decoded)),
         (list, list_bytes)
@@ -331,26 +390,14 @@ fn compact_db_edge_cases_selectors_proofs_and_hash_lists() {
 }
 
 #[test]
-fn impossible_list_counts_and_proof_frame_boundaries_are_rejected() {
-    use super::io::Reader;
+fn impossible_list_counts_are_rejected() {
+    use super::io::{Layout, Reader};
     use super::ledger::{decode_data_ledgers, decode_system_ledgers};
 
-    let mut inner_proofs = vec![1_u8, 11, 2];
-    inner_proofs.extend(std::iter::repeat_n(0, 10));
-    let cases: [(&str, RowResult<()>, &str); 5] = [
-        (
-            "groups",
-            decode_proof_list(&[3, 0, 0, 0], Layout::Legacy).map(|_| ()),
-            "list count",
-        ),
-        (
-            "proofs",
-            decode_proof_list(&inner_proofs, Layout::Legacy).map(|_| ()),
-            "list count",
-        ),
+    let cases: [(&str, RowResult<()>, &str); 3] = [
         (
             "new groups",
-            decode_proof_list(&[2, 0, 0, 0], Layout::New).map(|_| ()),
+            decode_proof_list(&[2, 0, 0, 0]).map(|_| ()),
             "proof count",
         ),
         (
@@ -367,35 +414,6 @@ fn impossible_list_counts_and_proof_frame_boundaries_are_rejected() {
     for (label, res, expected) in cases {
         assert_eq!(res.expect_err(label).reason, expected, "{label}");
     }
-
-    // One declared proof and 132 bytes left cannot hold a proof (count error before proof decode);
-    // a 133-byte frame still decodes.
-    let legacy_group_list = |proof_count: u8, body: &[u8]| {
-        let mut group = vec![proof_count];
-        group.extend_from_slice(body);
-        let mut list = vec![1_u8];
-        super::io::write_varint(&mut list, group.len());
-        list.extend(group);
-        list
-    };
-    assert_eq!(
-        decode_proof_list(&legacy_group_list(1, &[0_u8; 132]), Layout::Legacy)
-            .expect_err("132")
-            .reason,
-        "list count"
-    );
-
-    let mut payload = vec![2_u8, 0];
-    payload.extend(std::iter::repeat_n(0, 65 + 32 + 32));
-    assert_eq!(payload.len(), 131);
-    let mut frame = Vec::new();
-    super::io::write_varint(&mut frame, payload.len());
-    assert_eq!(frame, vec![0x83, 0x01]);
-    frame.extend(payload);
-    assert_eq!(frame.len(), 133);
-    let list =
-        decode_proof_list(&legacy_group_list(1, &frame), Layout::Legacy).expect("133-byte frame");
-    assert_eq!((list.0.len(), list.0[0].len()), (1, 1));
 }
 
 #[test]
@@ -407,22 +425,18 @@ fn legacy_rows_reject_signature_parity_above_one() {
 
     let legacy_err = |name: &str, bytes: &[u8]| -> Option<&'static str> {
         match name {
-            "header_v1_ordinary" | "header_v1_proofs_one" => decode_block(bytes).err(),
-            "data_tx_perm_absent" => decode_data_tx(bytes).err(),
+            "header_v1_ordinary" => legacy_header_has_ingress_proofs(bytes).err(),
             "commitment_v1_stake" | "commitment_v2_stake" => decode_commitment(bytes).err(),
             other => panic!("unknown row {other}"),
         }
         .map(|e| e.reason)
     };
 
-    // Ordinary header: block signature, then one proof signature.
-    // Proof-only header: the block signature is zeros, so the match is the proof.
-    for (name, sigs) in [
-        ("header_v1_ordinary", 2_usize),
-        ("header_v1_proofs_one", 1),
-        ("data_tx_perm_absent", 1),
-        ("commitment_v1_stake", 1),
-        ("commitment_v2_stake", 1),
+    // Ordinary header: check the block signature (first match; proofs stay opaque).
+    for (name, sigs, check_count) in [
+        ("header_v1_ordinary", 2_usize, 1_usize),
+        ("commitment_v1_stake", 1, 1),
+        ("commitment_v2_stake", 1, 1),
     ] {
         let bytes = row(&rows, name);
         let indexes: Vec<_> = bytes
@@ -433,7 +447,7 @@ fn legacy_rows_reject_signature_parity_above_one() {
             .filter(|&i| i < bytes.len())
             .collect();
         assert_eq!(indexes.len(), sigs, "{name}");
-        for (nth, index) in indexes.into_iter().enumerate() {
+        for (nth, index) in indexes.into_iter().take(check_count).enumerate() {
             let mut odd = bytes.to_vec();
             odd[index] = 1;
             assert!(
@@ -455,13 +469,12 @@ fn legacy_rows_reject_signature_parity_above_one() {
 
 mod prop_tests {
     use super::super::error::RowError;
-    use super::super::io::Layout;
     use super::super::proof::{decode_proof_list, encode_proof_list};
     use super::super::{
         decode_block, decode_cache, decode_commitment, decode_data_tx, encode_block, encode_cache,
         encode_commitment, encode_data_tx, legacy_header_has_ingress_proofs,
     };
-    use super::{KeyedRow, to_compact_bytes};
+    use super::{KeyedRow, header_has_non_empty_proofs, to_compact_bytes};
     use crate::db_cache::CachedDataRoot;
     use crate::legacy_row_fixtures::{
         cache_row, commitment_v1, commitment_v2, data_tx, hash32, ordinary_body,
@@ -530,36 +543,41 @@ mod prop_tests {
                 .eq_row(&expected_alt)
         );
 
-        // Legacy Compact format round-trip and key binding check.
+        // Legacy Compact format round-trip (when supported) or rejection.
         let legacy = row.to_legacy_bytes();
         assert_eq!(legacy[0], row.selector() & 0x7F);
-        let legacy_decoded = R::decode(&legacy).expect("decode legacy");
-        assert_eq!(R::stored_key(&legacy_decoded), Some(row.id()));
-        assert!(R::decoded_val(&legacy_decoded).eq_row(row));
-        R::decoded_val(&legacy_decoded).assert_default_metadata();
-        assert!(
-            R::bind(legacy_decoded, row.id())
-                .expect("bind legacy")
-                .eq_row(row)
-        );
-        if alt_key != row.id() {
-            assert_eq!(
-                R::bind(R::decode(&legacy).expect("decode legacy"), alt_key).err(),
-                Some(RowError {
-                    reason: "id mismatch"
-                })
-            );
-        }
         row.check_extra_legacy(&legacy);
+        if row.supports_legacy() {
+            let legacy_decoded = R::decode(&legacy).expect("decode legacy");
+            assert_eq!(R::stored_key(&legacy_decoded), Some(row.id()));
+            assert!(R::decoded_val(&legacy_decoded).eq_row(row));
+            R::decoded_val(&legacy_decoded).assert_default_metadata();
+            assert!(
+                R::bind(legacy_decoded, row.id())
+                    .expect("bind legacy")
+                    .eq_row(row)
+            );
+            if alt_key != row.id() {
+                assert_eq!(
+                    R::bind(R::decode(&legacy).expect("decode legacy"), alt_key).err(),
+                    Some(RowError {
+                        reason: "id mismatch"
+                    })
+                );
+            }
 
-        let legacy_wrapper = R::Wrapper::decompress(&legacy).expect("decompress legacy");
-        assert!(
-            R::unwrap_with_key(legacy_wrapper.clone(), row.id())
-                .expect("bind legacy wrapper")
-                .eq_row(row)
-        );
-        if alt_key != row.id() {
-            assert!(R::unwrap_with_key(legacy_wrapper, alt_key).is_err());
+            let legacy_wrapper = R::Wrapper::decompress(&legacy).expect("decompress legacy");
+            assert!(
+                R::unwrap_with_key(legacy_wrapper.clone(), row.id())
+                    .expect("bind legacy wrapper")
+                    .eq_row(row)
+            );
+            if alt_key != row.id() {
+                assert!(R::unwrap_with_key(legacy_wrapper, alt_key).is_err());
+            }
+        } else {
+            assert!(R::decode(&legacy).is_err());
+            assert!(R::Wrapper::decompress(&legacy).is_err());
         }
     }
 
@@ -578,11 +596,8 @@ mod prop_tests {
 
         let legacy = to_compact_bytes(row);
         assert_eq!(legacy[1] & 0x80, 0);
-        assert_eq!(decode_cache(&legacy).expect("decode legacy cache"), *row);
-        assert_eq!(
-            CachedDataRoot::decompress(&legacy).expect("decompress legacy"),
-            *row
-        );
+        assert!(decode_cache(&legacy).is_err());
+        assert!(CachedDataRoot::decompress(&legacy).is_err());
     }
 
     fn assert_keyed_bytes_consistent<R: KeyedRow>(bytes: &[u8]) {
@@ -612,24 +627,17 @@ mod prop_tests {
         assert_eq!(res.is_ok(), CachedDataRoot::decompress(bytes).is_ok());
         if let Ok(row) = res {
             let re = encode_cache(&row);
-            if bytes.get(1).is_some_and(|&b| b & 0x80 != 0) {
-                assert_eq!(re, bytes);
-            }
+            assert_eq!(re, bytes);
             let re_dec = decode_cache(&re).expect("re-decode");
             assert_eq!((re_dec.clone(), encode_cache(&re_dec)), (row, re));
         }
     }
 
-    fn assert_proof_list_bytes_consistent(bytes: &[u8], layout: Layout) {
-        if let Ok(list) = decode_proof_list(bytes, layout) {
+    fn assert_proof_list_bytes_consistent(bytes: &[u8]) {
+        if let Ok(list) = decode_proof_list(bytes) {
             let re = encode_proof_list(&list);
-            if layout.is_new() {
-                assert_eq!(re, bytes);
-            }
-            assert_eq!(
-                decode_proof_list(&re, Layout::New).expect("re-decode"),
-                list
-            );
+            assert_eq!(re, bytes);
+            assert_eq!(decode_proof_list(&re).expect("re-decode"), list);
         }
     }
 
@@ -1156,39 +1164,26 @@ mod prop_tests {
         );
 
         // 2. Proof list outer group count and inner proof count.
-        for layout in [Layout::Legacy, Layout::New] {
-            let reason = if layout.is_new() {
-                "proof count"
-            } else {
-                "list count"
-            };
-            assert_adversarial_varints(
-                &format!("proof outer {layout:?}"),
-                3,
-                reason,
-                |v| [v, &[0_u8; 2]].concat(),
-                |b| decode_proof_list(b, layout),
-            );
-            assert_adversarial_varints(
-                &format!("proof inner {layout:?}"),
-                2,
-                reason,
-                |v| {
-                    let mut buf = vec![0x01_u8];
-                    if layout.is_new() {
-                        buf.extend_from_slice(v);
-                        buf.push(0x00); // start_width=0, end_width=0 (stride=130)
-                        buf.extend_from_slice(&[0_u8; 130]);
-                    } else {
-                        let frame = [v, &[0_u8; 133]].concat();
-                        buf.extend_from_slice(&encode_varint_u64(frame.len() as u64));
-                        buf.extend_from_slice(&frame);
-                    }
-                    buf
-                },
-                |b| decode_proof_list(b, layout),
-            );
-        }
+        assert_adversarial_varints(
+            "proof outer",
+            3,
+            "proof count",
+            |v| [v, &[0_u8; 2]].concat(),
+            decode_proof_list,
+        );
+        assert_adversarial_varints(
+            "proof inner",
+            2,
+            "proof count",
+            |v| {
+                let mut buf = vec![0x01_u8];
+                buf.extend_from_slice(v);
+                buf.push(0x00); // start_width=0, end_width=0 (stride=130)
+                buf.extend_from_slice(&[0_u8; 130]);
+                buf
+            },
+            decode_proof_list,
+        );
 
         // 3. Block header PoA chunk blob length & system_ledgers count.
         let header_base = [&[0x82_u8][..], &[0_u8; 6 + 65 + 5 * 32]].concat();
@@ -1240,10 +1235,7 @@ mod prop_tests {
                 IngressProofsList(vec![vec![sample_proof.clone(); n]]),
             ] {
                 let encoded = encode_proof_list(&list);
-                assert_eq!(
-                    decode_proof_list(&encoded, Layout::New).expect("decode"),
-                    list
-                );
+                assert_eq!(decode_proof_list(&encoded).expect("decode"), list);
             }
         }
     }
@@ -1283,9 +1275,8 @@ mod prop_tests {
             verify_keyed_roundtrip(&commitment, alt_key);
             verify_cache_roundtrip(&cache);
             let new_bytes = encode_proof_list(&proofs);
-            let decoded = decode_proof_list(&new_bytes, Layout::New).expect("decode new");
-            assert_eq!((decoded.clone(), encode_proof_list(&decoded)), (proofs.clone(), new_bytes));
-            assert_eq!(decode_proof_list(&to_compact_bytes(&proofs), Layout::Legacy).expect("decode legacy"), proofs);
+            let decoded = decode_proof_list(&new_bytes).expect("decode new");
+            assert_eq!((decoded.clone(), encode_proof_list(&decoded)), (proofs, new_bytes));
         }
 
         #[test]
@@ -1325,8 +1316,7 @@ mod prop_tests {
             assert_keyed_bytes_consistent::<DataTransactionHeader>(&bytes);
             assert_keyed_bytes_consistent::<CommitmentTransaction>(&bytes);
             assert_cache_bytes_consistent(&bytes);
-            assert_proof_list_bytes_consistent(&bytes, Layout::Legacy);
-            assert_proof_list_bytes_consistent(&bytes, Layout::New);
+            assert_proof_list_bytes_consistent(&bytes);
 
             let sel_bytes = [&[selector][..], &bytes].concat();
             assert_keyed_bytes_consistent::<IrysBlockHeader>(&sel_bytes);
@@ -1354,8 +1344,7 @@ mod prop_tests {
             assert_keyed_bytes_consistent::<DataTransactionHeader>(&bytes);
             assert_keyed_bytes_consistent::<CommitmentTransaction>(&bytes);
             assert_cache_bytes_consistent(&bytes);
-            assert_proof_list_bytes_consistent(&bytes, Layout::Legacy);
-            assert_proof_list_bytes_consistent(&bytes, Layout::New);
+            assert_proof_list_bytes_consistent(&bytes);
         }
     }
 
@@ -1368,10 +1357,12 @@ mod prop_tests {
             trailing in prop::collection::vec(any::<u8>(), 1..=32),
         ) {
             check_truncation_and_trailing(&encode_block(&header), &trailing, decode_block)?;
-            let legacy = to_compact_bytes(&header);
-            check_truncation_and_trailing(&legacy, &trailing, decode_block)?;
             if matches!(header, IrysBlockHeader::V1(_)) {
+                let legacy = to_compact_bytes(&header);
                 check_truncation_and_trailing(&legacy, &trailing, legacy_header_has_ingress_proofs)?;
+                if !header_has_non_empty_proofs(&header) {
+                    check_truncation_and_trailing(&legacy, &trailing, decode_block)?;
+                }
             }
         }
     }
@@ -1387,17 +1378,12 @@ mod prop_tests {
             proofs in arb_proof_list(),
             trailing in prop::collection::vec(any::<u8>(), 1..=32),
         ) {
-            for b in [encode_data_tx(&data_tx), to_compact_bytes(&data_tx)] {
-                check_truncation_and_trailing(&b, &trailing, decode_data_tx)?;
-            }
+            check_truncation_and_trailing(&encode_data_tx(&data_tx), &trailing, decode_data_tx)?;
             for b in [encode_commitment(&commitment), to_compact_bytes(&commitment)] {
                 check_truncation_and_trailing(&b, &trailing, decode_commitment)?;
             }
-            for b in [encode_cache(&cache), to_compact_bytes(&cache)] {
-                check_truncation_and_trailing(&b, &trailing, decode_cache)?;
-            }
-            check_truncation_and_trailing(&encode_proof_list(&proofs), &trailing, |b| decode_proof_list(b, Layout::New))?;
-            check_truncation_and_trailing(&to_compact_bytes(&proofs), &trailing, |b| decode_proof_list(b, Layout::Legacy))?;
+            check_truncation_and_trailing(&encode_cache(&cache), &trailing, decode_cache)?;
+            check_truncation_and_trailing(&encode_proof_list(&proofs), &trailing, decode_proof_list)?;
         }
     }
 }

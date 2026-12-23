@@ -34,18 +34,15 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> RowResult<CachedDataRoot> {
     if reserved != 0 {
         return err("reserved bits");
     }
-    let layout = if tag == 0 {
-        Layout::Legacy
-    } else {
-        Layout::New
-    };
-    let canonical = layout.is_new();
+    if tag == 0 {
+        return err("bad selector");
+    }
     let row = CachedDataRoot {
-        data_size: reader.u64_len(data_size_len, canonical)?,
+        data_size: reader.u64_len(data_size_len, true)?,
         data_root: DataRoot(reader.hash()?),
-        txid_set: reader.hashes(layout)?,
-        block_set: reader.hashes(layout)?,
-        expiry_height: reader.opt_u64(expiry_present, canonical)?,
+        txid_set: reader.hashes(Layout::New)?,
+        block_set: reader.hashes(Layout::New)?,
+        expiry_height: reader.opt_u64(expiry_present, true)?,
         cached_at: reader.cached_at(cached_at_len)?,
     };
     reader.finish()?;

@@ -2386,13 +2386,14 @@ mod tests {
 
         let tx = pair.consensus.tx()?;
         for (id, expected) in [(tx_none, 0), (tx_zero, 0), (tx_one, 1)] {
-            assert_eq!(
-                tx.get::<IrysDataTxHeaders>(id)?
-                    .unwrap()
-                    .into_value(id)?
-                    .metadata_format,
-                expected
-            );
+            let raw = tx
+                .get::<RawTable<IrysDataTxHeaders>>(RawKey::new(id))?
+                .unwrap()
+                .into_value();
+            let (decoded, rest) = DataTransactionHeader::from_compact(&raw, raw.len());
+            assert!(rest.is_empty());
+            assert_eq!(decoded.id, id);
+            assert_eq!(decoded.metadata_format, expected);
         }
         assert_eq!(
             tx.get::<IrysDataTxMetadata>(tx_none)?.map(|m| m.0),
