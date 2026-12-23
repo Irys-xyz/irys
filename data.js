@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798035115384,
+  "lastUpdate": 1798039181808,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29743,6 +29743,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b8b0321e819359d7fba90b4a8a0de0abcbf9143a",
+          "message": "refactor!: collapse receipt verification to single BlockHeaderProof API (#2002)\n\n* refactor!: collapse receipt verification to single BlockHeaderProof API\n\nRemove the legacy V1 full-header and indexed-anchor receipt verification paths now that all Fission data transactions live in version 2 blocks:\n\n- Make TxInclusionProof.header_proof mandatory (BlockHeaderProof, no Option/skip_serializing_if).\n- Remove TxRootAnchor, legacy full-header verify_tx_receipt, and verify_tx_receipt_against_anchor; rename the single BlockHeaderProof verifier to verify_tx_receipt(tx_id, ledger, &proof, trusted_block_hash, &geometry).\n- Remove unreachable TxReceiptError variants (InvalidBlockSignature, TransactionNotFound, LeafCountTooLarge, LeafHintsMismatch).\n- Require V2 blocks in api-server build_tx_receipt (returning an error for V1 blocks).\n- Collapse TrustedCanonicalBlock to { block_hash } and remove Live/Indexed fallbacks, canonical_block_for_header_proof, block-index/full-header fetches, and redundant fetch_verified_tx_receipt_with_header_proof from api-client.\n- Update integration tests and RPC/datachain docs.\n\n* docs(datachain): remove deleted receipt verifier paths from 04-transaction-root",
+          "timestamp": "2026-12-23T15:04:38Z",
+          "tree_id": "223222202a59425445e62b732c32e72e90359f26",
+          "url": "https://github.com/Irys-xyz/irys/commit/b8b0321e819359d7fba90b4a8a0de0abcbf9143a"
+        },
+        "date": 1798039180133,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010117,
+            "range": "± 0.000046",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.101211,
+            "range": "± 0.004632",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.140751,
+            "range": "± 0.06891",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.814389,
+            "range": "± 0.303036",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.072374,
+            "range": "± 0.000779",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 734.802674,
+            "range": "± 23.933136",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 852.200929,
+            "range": "± 2.179061",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.09051,
+            "range": "± 0.002071",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 903.45733,
+            "range": "± 7.438388",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1330.96156,
+            "range": "± 128.695675",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.028152,
+            "range": "± 0.000944",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.814119,
+            "range": "± 0.724964",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 178.850654,
+            "range": "± 0.471691",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000001",
             "unit": "ms/iter"
           }
         ]
