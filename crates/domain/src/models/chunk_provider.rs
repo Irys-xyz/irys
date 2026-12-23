@@ -256,7 +256,7 @@ struct PlacementScan {
 /// The node does not unpack. A storage module holds packed bytes. The chunk
 /// cache holds unpacked bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChunkStoreOrder {
+pub enum RequestedChunkFormat {
     /// Storage module, then the chunk cache.
     PreferPacked,
     /// Chunk cache, then the storage module.
@@ -697,7 +697,7 @@ impl ChunkProvider {
     /// commitment of its `data_root` and `data_size`, and its `tx_offset`,
     /// are the requested placement.
     /// A storage read error is returned when no source holds the chunk.
-    /// This is [`ChunkStoreOrder::PreferPacked`]. The route does not unpack.
+    /// This is [`RequestedChunkFormat::PreferPacked`]. The route does not unpack.
     pub fn get_chunk_by_commitment(
         &self,
         ledger: DataLedger,
@@ -708,7 +708,7 @@ impl ChunkProvider {
             ledger,
             data_commitment,
             data_tx_offset,
-            ChunkStoreOrder::PreferPacked,
+            RequestedChunkFormat::PreferPacked,
         )
     }
 
@@ -722,7 +722,7 @@ impl ChunkProvider {
         ledger: DataLedger,
         data_commitment: DataCommitment,
         data_tx_offset: TxChunkOffset,
-        order: ChunkStoreOrder,
+        order: RequestedChunkFormat,
     ) -> eyre::Result<Option<ChunkFormat>> {
         index_read_metrics::with_caller(SERVE_DATA_ROOT, || {
             self.commitment_in_caller(ledger, data_commitment, data_tx_offset, order)
@@ -753,7 +753,7 @@ impl ChunkProvider {
         ledger: DataLedger,
         requested_commitment: DataCommitment,
         data_tx_offset: TxChunkOffset,
-        order: ChunkStoreOrder,
+        order: RequestedChunkFormat,
     ) -> eyre::Result<Option<ChunkFormat>> {
         debug!(
             "getting ledger: {:?}, data_commitment: {}, offset: {}, order: {:?}",
@@ -763,12 +763,12 @@ impl ChunkProvider {
             |provider: &Self| provider.get_chunk_from_cache(requested_commitment, data_tx_offset);
         match order {
             // Cache only. A storage-module copy is not read.
-            ChunkStoreOrder::Unpacked => cache(self),
+            RequestedChunkFormat::Unpacked => cache(self),
             // Storage module only. The chunk cache is not read.
-            ChunkStoreOrder::Packed => {
+            RequestedChunkFormat::Packed => {
                 self.packed_from_modules(ledger, requested_commitment, data_tx_offset)
             }
-            ChunkStoreOrder::PreferPacked => {
+            RequestedChunkFormat::PreferPacked => {
                 let packed = self.packed_from_modules(ledger, requested_commitment, data_tx_offset);
                 if let Ok(Some(chunk)) = packed {
                     return Ok(Some(chunk));
@@ -782,7 +782,7 @@ impl ChunkProvider {
                     None => packed,
                 }
             }
-            ChunkStoreOrder::PreferUnpacked => match cache(self) {
+            RequestedChunkFormat::PreferUnpacked => match cache(self) {
                 Ok(Some(chunk)) => Ok(Some(chunk)),
                 Ok(None) => self.packed_from_modules(ledger, requested_commitment, data_tx_offset),
                 // A storage-module hit is returned. With no hit, the cache
@@ -1382,10 +1382,10 @@ mod tests {
             assert_eq!(plain_bytes(&provider, &served)?, packed_bytes);
         }
         let orders = [
-            ChunkStoreOrder::PreferPacked,
-            ChunkStoreOrder::PreferUnpacked,
-            ChunkStoreOrder::Packed,
-            ChunkStoreOrder::Unpacked,
+            RequestedChunkFormat::PreferPacked,
+            RequestedChunkFormat::PreferUnpacked,
+            RequestedChunkFormat::Packed,
+            RequestedChunkFormat::Unpacked,
         ];
         for (order, expect) in orders.into_iter().zip(expected) {
             let want = match expect {
@@ -1401,7 +1401,7 @@ mod tests {
     fn assert_store(
         provider: &ChunkProvider,
         commitment: DataCommitment,
-        order: ChunkStoreOrder,
+        order: RequestedChunkFormat,
         expect: Option<&[u8]>,
     ) -> eyre::Result<()> {
         let served = provider.get_chunk_by_commitment_with_order(

@@ -6,7 +6,7 @@ use actix_web::{
 };
 
 use actix_web::http::StatusCode;
-use irys_domain::{ChunkProvider, ChunkStoreOrder};
+use irys_domain::{ChunkProvider, RequestedChunkFormat};
 use irys_types::{ChunkFormat, DataCommitment, H256};
 use serde::Deserialize;
 use tracing::debug;
@@ -75,12 +75,12 @@ pub struct ChunkFormatQuery {
 }
 
 /// The `format` query selects a store. It does not unpack.
-fn parse_chunk_format(value: Option<&str>) -> Result<ChunkStoreOrder, ApiError> {
+fn parse_chunk_format(value: Option<&str>) -> Result<RequestedChunkFormat, ApiError> {
     match value {
-        None | Some("prefer-packed") => Ok(ChunkStoreOrder::PreferPacked),
-        Some("prefer-unpacked") => Ok(ChunkStoreOrder::PreferUnpacked),
-        Some("unpacked") => Ok(ChunkStoreOrder::Unpacked),
-        Some("packed") => Ok(ChunkStoreOrder::Packed),
+        None | Some("prefer-packed") => Ok(RequestedChunkFormat::PreferPacked),
+        Some("prefer-unpacked") => Ok(RequestedChunkFormat::PreferUnpacked),
+        Some("unpacked") => Ok(RequestedChunkFormat::Unpacked),
+        Some("packed") => Ok(RequestedChunkFormat::Packed),
         Some(other) => Err((
             format!("unknown chunk format \"{other}\""),
             StatusCode::BAD_REQUEST,
