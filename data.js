@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798049174331,
+  "lastUpdate": 1798050249918,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29959,6 +29959,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000101,
             "range": "± 0.000004",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "38f069ac6524ea105ecda70a8a1e1f52a1c0fc07",
+          "message": "refactor(database)!: collapse pre-release V5..V8 database versions into V4->V5 (#2004)\n\n* refactor!(database): collapse pre-release V5..V8 database versions into V4->V5\n\n* fix(db-bench): fix V3-to-V5 acceptance test after DB V5 consolidation",
+          "timestamp": "2026-12-23T18:04:53Z",
+          "tree_id": "257b11a32830b720c2ee1b2f5f0b3672baaca26e",
+          "url": "https://github.com/Irys-xyz/irys/commit/38f069ac6524ea105ecda70a8a1e1f52a1c0fc07"
+        },
+        "date": 1798050245543,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008103,
+            "range": "± 0.000834",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.096799,
+            "range": "± 0.000675",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.937925,
+            "range": "± 0.016871",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.125942,
+            "range": "± 0.333563",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065635,
+            "range": "± 0.000487",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 657.589716,
+            "range": "± 7.17841",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 922.486523,
+            "range": "± 33.580564",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.091791,
+            "range": "± 0.000614",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 981.965699,
+            "range": "± 35.11435",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1522.668155,
+            "range": "± 104.703083",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.09178,
+            "range": "± 0.036456",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 192.757017,
+            "range": "± 11.194328",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 254.700534,
+            "range": "± 28.943097",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000091,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
