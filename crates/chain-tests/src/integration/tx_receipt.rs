@@ -449,3 +449,115 @@ async fn slow_heavy_single_node_receipt_lifecycle() -> eyre::Result<()> {
     node.stop().await;
     Ok(())
 }
+
+/// The saved leaves, the transaction headers, and a damaged row must all give
+/// the same receipt. Only a final block's receipt is cached permanently.
+#[test_log::test(tokio::test)]
+async fn heavy_receipt_is_the_same_from_saved_leaves_and_from_headers() -> eyre::Result<()> {
+    use irys_database::{
+        reth_db::transaction::DbTxMut as _, tables::IrysTxRootLeaves,
+        tx_root_leaves::tx_root_leaves,
+    };
+
+    initialize_tracing();
+    let config = receipt_config(Some(2), Some(5));
+    let g = config.consensus_config().data_tree_geometry()?;
+    let cs = usize::try_from(g.chunk_size())?;
+    let (node, user) = start_genesis_with_user(config).await;
+    let db = &node.node_ctx.db;
+
+    let mut tx_ids = Vec::new();
+    for byte in 1..=3_u8 {
+        let tx = node
+            .create_signed_data_tx(&user, vec![byte; cs * usize::from(byte)])
+            .await?;
+        node.post_data_tx_raw(&tx.header).await;
+        node.wait_for_mempool(tx.header.id, WAIT_SECONDS).await?;
+        tx_ids.push(tx.header.id);
+    }
+    let block = node.mine_block().await?;
+    assert_eq!(
+        block.data_ledgers[DataLedger::Submit].tx_ids.len(),
+        tx_ids.len(),
+        "one block must hold every transaction"
+    );
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let peer = node.get_peer_addr();
+    let fetch = async |tx_id: H256| -> eyre::Result<(String, TxReceipt)> {
+        let mut url = irys_api_client::peer_base_url(peer)?;
+        url.path_segments_mut()
+            .map_err(|()| eyre::eyre!("peer URL cannot be a base"))?
+            .pop_if_empty()
+            .extend(["tx", &tx_id.to_string(), "receipt"]);
+        url.query_pairs_mut().append_pair("ledger", "submit");
+        let response = http.get(url).send().await?.error_for_status()?;
+        let cache = response.headers()["cache-control"].to_str()?.to_owned();
+        Ok((cache, response.json().await?))
+    };
+
+    let mut pending = Vec::new();
+    for tx_id in &tx_ids {
+        let (cache, receipt) = fetch(*tx_id).await?;
+        assert_eq!(cache, "no-cache");
+        assert_eq!(receipt.status, TxReceiptStatus::Pending);
+        verify_tx_receipt(
+            *tx_id,
+            DataLedger::Submit,
+            &receipt.proof,
+            block.block_hash(),
+            &g,
+        )?;
+        pending.push(receipt);
+    }
+
+    node.mine_blocks(8).await?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while irys_domain::forkchoice_markers::stored_finalized_height(db)? < block.height {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eyre::Ok(())
+    })
+    .await??;
+    let submit = DataLedger::Submit.get_id();
+    let saved = db
+        .view_eyre(|tx| tx_root_leaves(tx, &block.block_hash(), submit))?
+        .expect("migration saves the leaves");
+    assert_eq!(saved.len(), tx_ids.len());
+
+    let check_final = async |source: &str| -> eyre::Result<()> {
+        for (tx_id, expected) in tx_ids.iter().zip(&pending) {
+            let (cache, receipt) = fetch(*tx_id).await?;
+            assert_eq!(cache, "public, max-age=31536000, immutable", "{source}");
+            assert_eq!(receipt.status, TxReceiptStatus::Final, "{source}");
+            assert_eq!(receipt.proof, expected.proof, "{source}");
+        }
+        Ok(())
+    };
+    check_final("saved leaves").await?;
+
+    db.update_eyre(|tx| Ok(tx.put::<IrysTxRootLeaves>(block.block_hash(), vec![0xff; 9])?))?;
+    check_final("damaged row").await?;
+
+    let mut wrong = saved;
+    wrong[0].leaf_hash[0] ^= 1;
+    db.update_eyre(|tx| {
+        irys_database::tx_root_leaves::insert_tx_root_leaves(
+            tx,
+            block.block_hash(),
+            &[(submit, wrong)],
+        )
+    })?;
+    check_final("wrong leaf").await?;
+
+    db.update_eyre(|tx| {
+        tx.delete::<IrysTxRootLeaves>(block.block_hash(), None)?;
+        Ok(())
+    })?;
+    check_final("no row").await?;
+
+    node.stop().await;
+    Ok(())
+}

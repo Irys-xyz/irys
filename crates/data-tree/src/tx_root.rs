@@ -20,6 +20,44 @@ use crate::types::{HASH_SIZE, NodeHash};
 /// One proof step: a 32-byte sibling hash and its big-endian `u64` subtree width.
 const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
 
+/// The hashed form of one leaf: what the Merkle sum tree needs, without its entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxRootLeaf {
+    /// Domain-tagged leaf hash (`tx_root_leaf::<D>(&entry_hash, width)`).
+    pub leaf_hash: [u8; HASH_SIZE],
+    /// Positive leaf width in the domain's unit (chunk count for [`TxRootDomain`]).
+    pub width: u64,
+}
+
+impl TxRootLeaf {
+    /// Hash complete domain entries in order.
+    pub fn from_entries<D: TxRootTreeDomain>(
+        entries: &[D::Entry],
+    ) -> Result<Vec<Self>, TxRootError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        checked_tx_root_leaf_count(entries.len())?;
+        let mut total_width = 0_u64;
+        let mut leaves = Vec::with_capacity(entries.len());
+        for (leaf_index, entry) in entries.iter().enumerate() {
+            let value = D::leaf_value(entry);
+            let width = D::leaf_size(entry)?;
+            if width == 0 {
+                return Err(TxRootError::ZeroSizeLeaf { leaf_index });
+            }
+            total_width = total_width
+                .checked_add(width)
+                .ok_or(TxRootError::OffsetOverflow { leaf_index })?;
+            leaves.push(Self {
+                leaf_hash: *tx_root_leaf::<D>(&value, width).as_bytes(),
+                width,
+            });
+        }
+        Ok(leaves)
+    }
+}
+
 /// A built transaction-root tree. Its root binds the inner Merkle sum tree root and leaf count.
 /// An empty tree has no inner node. Its root is 32 zero bytes and its total width is 0.
 #[derive(Debug)]
@@ -208,7 +246,21 @@ impl<D: TxRootTreeDomain> TxRootTree<D> {
     /// above `u32::MAX`, and a total width that does not fit in `u64`
     /// (spec §13).
     pub fn from_entries(entries: &[D::Entry]) -> Result<Self, TxRootError> {
-        if entries.is_empty() {
+        Self::from_leaves(&TxRootLeaf::from_entries::<D>(entries)?)
+    }
+
+    /// Build the same tree from leaves that were hashed earlier.
+    ///
+    /// Compare [`Self::root`] with a trusted root before using a path: the
+    /// leaves carry no proof of their own.
+    ///
+    /// For a 1-leaf singleton tree, no internal node is hashed, so the count
+    /// root consumes only `(leaf_hash, leaf_count)` and not `width`. Callers
+    /// verifying a singleton from saved leaves must still check the target
+    /// leaf's `width` against the trusted entry rather than relying on
+    /// [`Self::root`] alone.
+    pub fn from_leaves(leaves: &[TxRootLeaf]) -> Result<Self, TxRootError> {
+        if leaves.is_empty() {
             return Ok(Self {
                 inner: None,
                 count_root: TxRoot::from_hash(tx_root_count_root::<D>(
@@ -218,12 +270,10 @@ impl<D: TxRootTreeDomain> TxRootTree<D> {
                 domain: PhantomData,
             });
         }
-        checked_tx_root_leaf_count(entries.len())?;
+        checked_tx_root_leaf_count(leaves.len())?;
         let mut total_width = 0_u64;
-        let mut nodes = Vec::with_capacity(entries.len());
-        for (leaf_index, entry) in entries.iter().enumerate() {
-            let value = D::leaf_value(entry);
-            let width = D::leaf_size(entry)?;
+        let mut nodes = Vec::with_capacity(leaves.len());
+        for (leaf_index, &TxRootLeaf { leaf_hash, width }) in leaves.iter().enumerate() {
             if width == 0 {
                 return Err(TxRootError::ZeroSizeLeaf { leaf_index });
             }
@@ -231,7 +281,7 @@ impl<D: TxRootTreeDomain> TxRootTree<D> {
                 .checked_add(width)
                 .ok_or(TxRootError::OffsetOverflow { leaf_index })?;
             nodes.push(TreeNode {
-                hash: tx_root_leaf::<D>(&value, width),
+                hash: NodeHash::from(leaf_hash),
                 width,
                 leaf_count: 1,
                 kind: TreeNodeKind::Leaf,

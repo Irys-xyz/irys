@@ -3,7 +3,7 @@ use crate::error::ApiError;
 use crate::routes::tx_ingress::ingest_transaction;
 use actix_web::{
     HttpResponse, Result,
-    http::StatusCode,
+    http::{StatusCode, header::CACHE_CONTROL},
     web::{self, Json},
 };
 use irys_actors::block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel};
@@ -15,14 +15,15 @@ use irys_database::block_header_by_hash;
 use irys_database::{
     DatabaseProvider, block_ledger_tx_headers, canonical_header_at_height,
     canonical_promoted_height, canonical_submit_height, database, db::IrysDatabaseExt as _,
-    tx_path_derive::build_tx_root_proof,
+    tx_path_derive::build_tx_root_proof, tx_root_leaves::tx_root_leaves,
 };
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
-    Base64, BlockHeaderProof, DataLedger, DataRoot, DataTransactionHeader, H256, IrysBlockHeader,
-    IrysTransactionResponse, SealedBlock, TxInclusionProof, TxReceipt, TxReceiptStatus,
-    UnixTimestamp, build_chunk_range_proof, data_tree::Geometry, option_u64_stringify,
-    u64_stringify,
+    Base64, BlockHeaderProof, DataLedger, DataRoot, DataTransactionHeader, DataTransactionLedger,
+    H256, IrysBlockHeader, IrysTransactionResponse, SealedBlock, TxInclusionProof, TxReceipt,
+    TxReceiptStatus, UnixTimestamp, build_chunk_range_proof,
+    data_tree::{Geometry, TxRootDomain, TxRootLeaf, TxRootTree},
+    option_u64_stringify, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -32,7 +33,12 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
+
+/// A final block cannot be reorganised, so its receipts never change.
+const FINAL_RECEIPT_CACHE: &str = "public, max-age=31536000, immutable";
+/// A reorg can move the transaction to another block.
+const PENDING_RECEIPT_CACHE: &str = "no-cache";
 
 /// Receipt builds running at once. Each one walks the resident canonical
 /// chain and rebuilds a transaction tree on the blocking pool.
@@ -274,7 +280,7 @@ pub async fn get_tx_receipt(
     request: actix_web::HttpRequest,
     path: web::Path<H256>,
     query: web::Query<TxReceiptQuery>,
-) -> Result<Json<TxReceipt>, ApiError> {
+) -> Result<HttpResponse, ApiError> {
     let route = receipt_route_state(&request)?;
     let tx_id = path.into_inner();
     let query = query.into_inner();
@@ -322,7 +328,13 @@ pub async fn get_tx_receipt(
     .map_err(|error| ApiError::Internal {
         err: format!("receipt build task failed: {error}"),
     })??;
-    Ok(Json(receipt))
+    let cache = match receipt.status {
+        TxReceiptStatus::Final => FINAL_RECEIPT_CACHE,
+        TxReceiptStatus::Pending => PENDING_RECEIPT_CACHE,
+    };
+    Ok(HttpResponse::Ok()
+        .insert_header((CACHE_CONTROL, cache))
+        .json(receipt))
 }
 
 /// Inclusion, the past-end check, and the path read share one source load.
@@ -348,18 +360,11 @@ fn build_admitted_receipt(
     } else {
         TxReceiptStatus::Pending
     };
-    let leaf_index = source
-        .ledger_txs
-        .iter()
-        .position(|candidate| candidate.id == tx_id)
-        .ok_or_else(|| ApiError::Internal {
-            err: format!("transaction {tx_id} is not in the {ledger:?} receipt body"),
-        })?;
     // A missing ledger is reported before a missing path. The path read stays
     // before the transaction tree, so a missing path does not rebuild that tree.
     let range_paths = match chunk_range {
         Some((range, path_permit)) => {
-            let tx = &source.ledger_txs[leaf_index];
+            let tx = &source.tx;
             reject_chunk_range_past_end(tx.data_size, &route.geometry, range)?;
             #[cfg(test)]
             if let Some(hold) = route.path_hold.as_ref() {
@@ -392,8 +397,8 @@ fn build_admitted_receipt(
         route.chain_id,
         ledger,
         tx_id,
-        leaf_index,
         &source,
+        Some(&route.db),
         status,
     )?;
     if let Some((range, paths, _path_permit)) = range_paths {
@@ -447,19 +452,19 @@ fn build_tx_receipt(
     chain_id: u64,
     ledger: DataLedger,
     tx_id: H256,
-    leaf_index: usize,
     source: &CanonicalReceiptSource,
+    db: Option<&DatabaseProvider>,
     status: TxReceiptStatus,
 ) -> Result<TxReceipt, ApiError> {
     // The node builds the path with its own consensus geometry.
-    let tx = &source.ledger_txs[leaf_index];
+    let tx = &source.tx;
+    let leaf_index = source.leaf_index;
     let receipt_leaf_index = u32::try_from(leaf_index).map_err(|_| ApiError::Internal {
         err: String::from("transaction position does not fit in a receipt"),
     })?;
-    let receipt_leaf_count =
-        u32::try_from(source.ledger_txs.len()).map_err(|_| ApiError::Internal {
-            err: String::from("transaction count does not fit in a receipt"),
-        })?;
+    let receipt_leaf_count = u32::try_from(source.leaf_count).map_err(|_| ApiError::Internal {
+        err: String::from("transaction count does not fit in a receipt"),
+    })?;
     let ledger_entry = source
         .header
         .data_ledgers
@@ -468,20 +473,37 @@ fn build_tx_receipt(
         .ok_or_else(|| ApiError::Internal {
             err: format!("inclusion block has no {ledger:?} ledger"),
         })?;
-    let (tx_root, tx_proof, chunk_total) = build_tx_root_proof(
-        ledger_entry.ledger_id,
-        &source.ledger_txs,
-        leaf_index,
-        geometry.chunk_size(),
-    )
-    .map_err(|error| ApiError::Internal {
-        err: format!("cannot build transaction path: {error}"),
-    })?;
-    if tx_root != ledger_entry.tx_root {
-        return Err(ApiError::Internal {
-            err: String::from("rebuilt transaction root does not match the block header"),
-        });
-    }
+    let (tx_path_bytes, chunk_total) = match &source.tree_input {
+        ReceiptTreeInput::SavedLeaves(leaves) => match try_saved_tx_root_proof(
+            source.header.block_hash(),
+            ledger_entry,
+            tx,
+            leaf_index,
+            geometry.chunk_size(),
+            leaves,
+        ) {
+            Some(built) => built,
+            None => {
+                let db = db.ok_or_else(|| ApiError::Internal {
+                    err: String::from("rebuilt transaction root does not match the block header"),
+                })?;
+                let headers = db
+                    .view_eyre(|db_tx| block_ledger_tx_headers(db_tx, &source.header, ledger))
+                    .map_err(|error| ApiError::Internal {
+                        err: format!("cannot load inclusion block transaction headers: {error:#}"),
+                    })?;
+                tx_root_proof_from_headers(
+                    ledger_entry,
+                    &headers,
+                    leaf_index,
+                    geometry.chunk_size(),
+                )?
+            }
+        },
+        ReceiptTreeInput::Headers(headers) => {
+            tx_root_proof_from_headers(ledger_entry, headers, leaf_index, geometry.chunk_size())?
+        }
+    };
     if chunk_total > ledger_entry.total_chunks {
         return Err(ApiError::Internal {
             err: format!(
@@ -509,7 +531,7 @@ fn build_tx_receipt(
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
             metadata_format: tx.metadata_format,
-            tx_path: Base64(tx_proof.proof),
+            tx_path: Base64(tx_path_bytes),
             header_proof,
         },
         chunk_range: None,
@@ -518,9 +540,84 @@ fn build_tx_receipt(
     Ok(receipt)
 }
 
+/// Rebuild the `tx_root` proof from saved migration leaves. Returns `None` if
+/// the saved leaves are unusable, sending the caller to the transaction headers.
+fn try_saved_tx_root_proof(
+    block_hash: H256,
+    ledger_entry: &DataTransactionLedger,
+    tx: &DataTransactionHeader,
+    leaf_index: usize,
+    chunk_size: u64,
+    leaves: &[TxRootLeaf],
+) -> Option<(Vec<u8>, u64)> {
+    let result: eyre::Result<(Vec<u8>, u64)> = (|| {
+        eyre::ensure!(
+            leaves.len() == ledger_entry.tx_ids.len(),
+            "saved leaf count {} does not match block ledger tx count {}",
+            leaves.len(),
+            ledger_entry.tx_ids.len()
+        );
+        let expected_leaf = DataTransactionLedger::tx_root_leaves(
+            ledger_entry.ledger_id,
+            std::slice::from_ref(tx),
+            chunk_size,
+        )?;
+        eyre::ensure!(
+            leaves.get(leaf_index) == expected_leaf.first(),
+            "saved leaf at index {leaf_index} does not match the transaction header"
+        );
+        let tree = TxRootTree::<TxRootDomain>::from_leaves(leaves)?;
+        eyre::ensure!(
+            *tree.root().as_bytes() == ledger_entry.tx_root.0,
+            "saved leaves do not match the block tx_root"
+        );
+        let proof = tree.proof(leaf_index)?;
+        Ok((proof.into_bytes(), tree.total_width()))
+    })();
+    match result {
+        Ok(built) => Some(built),
+        Err(error) => {
+            warn!(
+                block.hash = %block_hash,
+                ledger_id = ledger_entry.ledger_id,
+                "saved tx_root leaves are not usable: {error:#}"
+            );
+            None
+        }
+    }
+}
+
+fn tx_root_proof_from_headers(
+    ledger_entry: &DataTransactionLedger,
+    headers: &[DataTransactionHeader],
+    leaf_index: usize,
+    chunk_size: u64,
+) -> Result<(Vec<u8>, u64), ApiError> {
+    let (tx_root, tx_proof, chunk_total) =
+        build_tx_root_proof(ledger_entry.ledger_id, headers, leaf_index, chunk_size).map_err(
+            |error| ApiError::Internal {
+                err: format!("cannot build transaction path: {error}"),
+            },
+        )?;
+    if tx_root != ledger_entry.tx_root {
+        return Err(ApiError::Internal {
+            err: String::from("rebuilt transaction root does not match the block header"),
+        });
+    }
+    Ok((tx_proof.proof, chunk_total))
+}
+
+enum ReceiptTreeInput {
+    Headers(Vec<DataTransactionHeader>),
+    SavedLeaves(Vec<TxRootLeaf>),
+}
+
 struct CanonicalReceiptSource {
     header: Arc<IrysBlockHeader>,
-    ledger_txs: Vec<DataTransactionHeader>,
+    tx: DataTransactionHeader,
+    leaf_index: usize,
+    leaf_count: usize,
+    tree_input: ReceiptTreeInput,
 }
 
 fn admit_semaphore(
@@ -584,17 +681,20 @@ fn live_receipt_source(
     sealed: &Arc<SealedBlock>,
 ) -> Result<Option<CanonicalReceiptSource>, ApiError> {
     let body = sealed.transactions().get_ledger_txs(ledger);
-    if !body.iter().any(|candidate| candidate.id == tx_id) {
+    let Some(leaf_index) = body.iter().position(|candidate| candidate.id == tx_id) else {
         return Err(ApiError::Internal {
             err: format!(
                 "inclusion block {} lists {tx_id} in the {ledger:?} ledger but the block body does not",
                 sealed.header().block_hash()
             ),
         });
-    }
+    };
     Ok(Some(CanonicalReceiptSource {
         header: Arc::clone(sealed.header()),
-        ledger_txs: body.to_vec(),
+        tx: body[leaf_index].clone(),
+        leaf_index,
+        leaf_count: body.len(),
+        tree_input: ReceiptTreeInput::Headers(body.to_vec()),
     }))
 }
 
@@ -616,16 +716,52 @@ fn migrated_receipt_source(
         let header = canonical_header_at_height(tx, height)?.ok_or_else(|| {
             eyre::eyre!("canonical receipt lookup found height {height} without a block")
         })?;
-        let ledger_txs = block_ledger_tx_headers(tx, &header, ledger)?;
-        if !ledger_txs.iter().any(|candidate| candidate.id == tx_id) {
-            eyre::bail!(
-                "canonical {ledger:?} block {} lists {tx_id} but its ordered headers do not",
+        let ledger_id = u32::from(ledger);
+        let ledger_entry = header
+            .data_ledgers
+            .iter()
+            .find(|entry| entry.ledger_id == ledger_id)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "canonical {ledger:?} block {} has no {ledger:?} ledger",
+                    header.block_hash()
+                )
+            })?;
+        let leaf_index = ledger_entry
+            .tx_ids
+            .iter()
+            .position(|candidate| *candidate == tx_id)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "canonical {ledger:?} block {} does not list {tx_id}",
+                    header.block_hash()
+                )
+            })?;
+        let leaf_count = ledger_entry.tx_ids.len();
+        let tx_header = database::tx_header_by_txid(tx, &tx_id)?.ok_or_else(|| {
+            eyre::eyre!(
+                "canonical {ledger:?} block {} lists {tx_id} but its tx header is missing",
                 header.block_hash()
-            );
-        }
+            )
+        })?;
+        let tree_input = match tx_root_leaves(tx, &header.block_hash(), ledger_id) {
+            Ok(Some(leaves)) => ReceiptTreeInput::SavedLeaves(leaves),
+            Ok(None) => ReceiptTreeInput::Headers(block_ledger_tx_headers(tx, &header, ledger)?),
+            Err(error) => {
+                warn!(
+                    block.hash = %header.block_hash(),
+                    ledger_id,
+                    "saved tx_root leaves are not usable: {error:#}"
+                );
+                ReceiptTreeInput::Headers(block_ledger_tx_headers(tx, &header, ledger)?)
+            }
+        };
         Ok(Some(CanonicalReceiptSource {
             header: Arc::new(header),
-            ledger_txs,
+            tx: tx_header,
+            leaf_index,
+            leaf_count,
+            tree_input,
         }))
     })
     .map_err(|error| ApiError::Internal {
@@ -1554,8 +1690,8 @@ mod tests {
                 .expect("receipt source")
                 .expect("inclusion inside cap");
         assert_eq!(found.header.block_hash(), inclusion.block_hash());
-        assert_eq!(found.ledger_txs.len(), 1);
-        assert_eq!(found.ledger_txs[0].id, tx_id);
+        assert_eq!(found.leaf_count, 1);
+        assert_eq!(found.tx.id, tx_id);
 
         // Matching header total builds a Pending receipt (1-tx block has depth 0, empty tx_path).
         let ok_tx = H256::repeat_byte(0x77);
@@ -1573,14 +1709,17 @@ mod tests {
         assert!(receipt.proof.tx_path.0.is_empty());
 
         // Rebuilt tx_root mismatch against the block header is rejected independently of totals.
-        mismatched_source.ledger_txs[0].data_root = irys_types::DataRoot(H256::repeat_byte(0x99));
+        mismatched_source.tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x99));
+        if let super::ReceiptTreeInput::Headers(headers) = &mut mismatched_source.tree_input {
+            headers[0].data_root = irys_types::DataRoot(H256::repeat_byte(0x99));
+        }
         let root_err = super::build_tx_receipt(
             irys_types::data_tree::Geometry::TESTING,
             ConsensusConfig::testing().chain_id,
             DataLedger::Submit,
             ok_tx,
-            0,
             &mismatched_source,
+            None,
             TxReceiptStatus::Pending,
         )
         .expect_err("rebuilt tx_root mismatch must be rejected");
@@ -1694,14 +1833,14 @@ mod tests {
             .expect("receipt source")
             .expect("below cache is canonical");
         assert_eq!(found.header.block_hash(), below.block_hash());
-        assert_eq!(found.ledger_txs[0].id, below_cache);
+        assert_eq!(found.tx.id, below_cache);
 
         // 2. Cache-root block resolves directly from resident tree.
         let found = load_canonical_receipt_source(&guard, &db, DataLedger::Submit, cache_root_tx)
             .expect("parent in tree")
             .expect("cache root is canonical");
         assert_eq!(found.header.block_hash(), at_cache_root.block_hash());
-        assert_eq!(found.ledger_txs[0].id, cache_root_tx);
+        assert_eq!(found.tx.id, cache_root_tx);
 
         // 3. Stale DB row at oldest resident height (2) is rejected as above the DB cap.
         let stale_tx = H256::repeat_byte(0xB4);
@@ -2581,5 +2720,274 @@ mod tests {
         assert_eq!(verified.block_hash(), inclusion.block_hash());
         assert_eq!(verified.tx_id(), tx_id);
         assert_eq!(verified.ledger_chunk_offset(), 0);
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_uses_saved_leaves_falls_back_and_sets_cache_control() {
+        use irys_database::{
+            reth_db::transaction::DbTxMut as _,
+            tables::{IrysDataTxHeaders, IrysTxRootLeaves},
+            tx_root_leaves::insert_tx_root_leaves,
+        };
+
+        let (db, _tmp) = open_db();
+        let geometry = Geometry::TESTING;
+        let cs = geometry.chunk_size();
+        let txs = [
+            make_tx(H256::repeat_byte(0x11), H256::repeat_byte(0xA1), cs),
+            make_tx(H256::repeat_byte(0x22), H256::repeat_byte(0xA2), 2 * cs),
+            make_tx(H256::repeat_byte(0x33), H256::repeat_byte(0xA3), 3 * cs),
+        ];
+        let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
+        let submit = DataLedger::Submit.get_id();
+        let (tx_root, total_width) =
+            DataTransactionLedger::compute_tx_root_and_width(submit, &txs, cs).expect("tx_root");
+        let leaves = DataTransactionLedger::tx_root_leaves(submit, &txs, cs).expect("leaves");
+
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion = signed_block(
+            1,
+            parent.block_hash(),
+            DataLedger::Submit,
+            total_width,
+            tx_ids.clone(),
+        );
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == submit)
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        inclusion.test_sign();
+        let block_hash = inclusion.block_hash();
+
+        store_block(&db, &parent, true);
+        store_block(&db, &inclusion, true);
+        for tx in &txs {
+            store_tx_at(&db, tx, 1, false);
+        }
+        db.update_eyre(|db_tx| {
+            insert_tx_root_leaves(db_tx, block_hash, &[(submit, leaves.clone())])
+        })
+        .expect("insert saved leaves");
+
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(2),
+            db.clone(),
+            None,
+            None,
+        ));
+
+        // Pending receipt gets `no-cache`.
+        let target_tx = txs[1].id;
+        let uri = receipt_uri(target_tx, "submit");
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(super::PENDING_RECEIPT_CACHE)
+        );
+        let (_, body) = response_text(resp).await;
+        let expected: TxReceipt = serde_json::from_str(&body).expect("decode pending receipt");
+        assert_eq!(expected.status, TxReceiptStatus::Pending);
+        irys_types::verify_tx_receipt(
+            target_tx,
+            DataLedger::Submit,
+            &expected.proof,
+            block_hash,
+            &geometry,
+        )
+        .expect("pending receipt verifies");
+
+        // Mark block height 1 finalized -> immutable Cache-Control.
+        db.update_eyre(|db_tx| {
+            irys_database::advance_finalized_block(
+                db_tx,
+                &irys_database::FinalizedBlock {
+                    height: 1,
+                    block_hash,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("set finalized height");
+
+        // Delete sibling tx headers so only the saved leaves can build the proof.
+        db.update_eyre(|db_tx| {
+            db_tx.delete::<IrysDataTxHeaders>(txs[0].id, None)?;
+            db_tx.delete::<IrysDataTxHeaders>(txs[2].id, None)?;
+            Ok(())
+        })
+        .expect("delete sibling headers");
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(super::FINAL_RECEIPT_CACHE)
+        );
+        let (_, body) = response_text(resp).await;
+        let from_leaves: TxReceipt = serde_json::from_str(&body).expect("decode final receipt");
+        assert_eq!(from_leaves.status, TxReceiptStatus::Final);
+        assert_eq!(from_leaves.proof, expected.proof);
+
+        // Restore sibling headers, then corrupt/mismatch/delete saved leaves -> fallback matches.
+        store_tx_at(&db, &txs[0], 1, false);
+        store_tx_at(&db, &txs[2], 1, false);
+
+        // Damaged row.
+        db.update_eyre(|db_tx| Ok(db_tx.put::<IrysTxRootLeaves>(block_hash, vec![0xff; 9])?))
+            .expect("corrupt row");
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (_, body) = response_text(resp).await;
+        let from_damaged: TxReceipt = serde_json::from_str(&body).expect("decode damaged fallback");
+        assert_eq!(from_damaged.proof, expected.proof);
+
+        // Wrong leaf hash.
+        let mut wrong = leaves;
+        wrong[0].leaf_hash[0] ^= 1;
+        db.update_eyre(|db_tx| insert_tx_root_leaves(db_tx, block_hash, &[(submit, wrong)]))
+            .expect("insert wrong leaf");
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (_, body) = response_text(resp).await;
+        let from_wrong: TxReceipt = serde_json::from_str(&body).expect("decode wrong fallback");
+        assert_eq!(from_wrong.proof, expected.proof);
+
+        // Missing row.
+        db.update_eyre(|db_tx| {
+            db_tx.delete::<IrysTxRootLeaves>(block_hash, None)?;
+            Ok(())
+        })
+        .expect("delete row");
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (_, body) = response_text(resp).await;
+        let from_missing: TxReceipt = serde_json::from_str(&body).expect("decode missing fallback");
+        assert_eq!(from_missing.proof, expected.proof);
+
+        // Singleton width mismatch: for a 1-leaf tree, the count root binds
+        // `(leaf_hash, 1)` but not `width`, so a saved row with matching
+        // `leaf_hash` and wrong `width` must still be rejected and fall back
+        // to headers rather than trusting the wrong width.
+        let singleton_tx = make_tx(H256::repeat_byte(0x44), H256::repeat_byte(0xA4), 2 * cs);
+        let (singleton_tx_root, singleton_total_width) =
+            DataTransactionLedger::compute_tx_root_and_width(
+                submit,
+                std::slice::from_ref(&singleton_tx),
+                cs,
+            )
+            .expect("singleton tx_root");
+        let singleton_leaves =
+            DataTransactionLedger::tx_root_leaves(submit, std::slice::from_ref(&singleton_tx), cs)
+                .expect("singleton leaves");
+        let mut singleton_block = signed_block(
+            2,
+            block_hash,
+            DataLedger::Submit,
+            total_width + singleton_total_width,
+            vec![singleton_tx.id],
+        );
+        singleton_block
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == submit)
+            .expect("submit ledger")
+            .tx_root = singleton_tx_root;
+        singleton_block.test_sign();
+        let singleton_hash = singleton_block.block_hash();
+        let singleton_ledger_entry = singleton_block
+            .data_ledgers
+            .iter()
+            .find(|entry| entry.ledger_id == submit)
+            .expect("submit ledger");
+
+        store_block(&db, &singleton_block, true);
+        store_tx_at(&db, &singleton_tx, 2, false);
+
+        // Smaller wrong width: root still matches, but `try_saved_tx_root_proof` rejects it.
+        let mut wrong_smaller = singleton_leaves.clone();
+        wrong_smaller[0].width = 1;
+        let rebuilt_smaller =
+            TxRootTree::<TxRootDomain>::from_leaves(&wrong_smaller).expect("singleton tree");
+        assert_eq!(*rebuilt_smaller.root().as_bytes(), singleton_tx_root.0);
+        assert!(
+            super::try_saved_tx_root_proof(
+                singleton_hash,
+                singleton_ledger_entry,
+                &singleton_tx,
+                0,
+                cs,
+                &wrong_smaller,
+            )
+            .is_none(),
+            "singleton leaf with matching leaf_hash and wrong width must fall back"
+        );
+
+        // Larger wrong width saved in DB: trusting it would exceed `total_chunks`
+        // and fail with 500; falling back to headers returns 200 with a valid receipt.
+        let mut wrong_larger = singleton_leaves;
+        wrong_larger[0].width = singleton_ledger_entry.total_chunks + 1;
+        let rebuilt_larger =
+            TxRootTree::<TxRootDomain>::from_leaves(&wrong_larger).expect("singleton tree");
+        assert_eq!(*rebuilt_larger.root().as_bytes(), singleton_tx_root.0);
+        db.update_eyre(|db_tx| {
+            insert_tx_root_leaves(db_tx, singleton_hash, &[(submit, wrong_larger)])
+        })
+        .expect("insert wrong-width singleton leaf");
+
+        let singleton_app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(3),
+            db.clone(),
+            None,
+            None,
+        ));
+        let singleton_uri = receipt_uri(singleton_tx.id, "submit");
+        let resp = actix_web::test::call_service(
+            &singleton_app,
+            actix_web::test::TestRequest::get()
+                .uri(&singleton_uri)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (_, body) = response_text(resp).await;
+        let singleton_receipt: TxReceipt =
+            serde_json::from_str(&body).expect("decode singleton fallback receipt");
+        irys_types::verify_tx_receipt(
+            singleton_tx.id,
+            DataLedger::Submit,
+            &singleton_receipt.proof,
+            singleton_hash,
+            &geometry,
+        )
+        .expect("singleton fallback receipt verifies");
     }
 }

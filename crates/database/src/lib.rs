@@ -32,6 +32,8 @@ pub mod tables;
 /// Tx-path rebuild from consensus tables. Mining derives a path when the index
 /// does not store one.
 pub mod tx_path_derive;
+/// Saved `tx_root` leaves for transaction receipts.
+pub mod tx_root_leaves;
 
 mod compact_row;
 mod row_value;
