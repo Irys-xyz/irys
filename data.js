@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798031285188,
+  "lastUpdate": 1798035115384,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29635,6 +29635,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000092,
             "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "54aef474b930052f11d7125d15da2230f65d8094",
+          "message": "feat(api-client): verify byte ranges against chunk-range receipts (#1996)\n\n* feat(api-client): verify chunk ranges against receipts and add chunk format query\n\n- Add IrysApiClient::fetch_verified_chunk_range with 64 MiB cap (MAX_VERIFIED_CHUNK_RANGE_BYTES)\n- Add TrustedChain::consensus() with optional TrustedPacking support\n- Add ?format={prefer-packed,prefer-unpacked,unpacked,packed} to chunk GET route\n- Return structured ApiError::Coded codes (cache_chunk_limit, placement_search_stopped)\n- Add unit and consolidated slow_heavy_* E2E tests (including pre-Fission fixtures)\n\n* fix(api-client): enforce chunk range cap before receipt fetch and poll fixture readiness\n\n* refactor(domain,api-server): rename ChunkStoreOrder to RequestedChunkFormat",
+          "timestamp": "2026-12-23T13:55:38Z",
+          "tree_id": "f2b05863bc502cd00f2483b2f009b1d9f3ae9721",
+          "url": "https://github.com/Irys-xyz/irys/commit/54aef474b930052f11d7125d15da2230f65d8094"
+        },
+        "date": 1798035113258,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.011842,
+            "range": "± 0.000519",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.11746,
+            "range": "± 0.013248",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.168136,
+            "range": "± 0.114907",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 8.317367,
+            "range": "± 0.599686",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.074002,
+            "range": "± 0.007057",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 664.467714,
+            "range": "± 41.210897",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 852.886412,
+            "range": "± 4.955823",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.092081,
+            "range": "± 0.00073",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 934.019132,
+            "range": "± 70.508575",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1218.701705,
+            "range": "± 149.63995",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026923,
+            "range": "± 0.001133",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.659058,
+            "range": "± 0.350293",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.331965,
+            "range": "± 0.9883",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
