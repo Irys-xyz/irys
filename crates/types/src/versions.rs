@@ -74,47 +74,27 @@ pub enum DatabaseVersion {
     /// next startup.
     V4 = 4,
 
-    /// Data keyed by `data_commitment` migration.
+    /// Consolidated Fission schema migration.
     ///
-    /// The data cache tables (`CachedDataRoots`, `CachedChunksIndex`,
-    /// `CachedChunks`, `CachedIngressLeaves`, `IngressProofs`) are keyed by
-    /// the `data_commitment` instead of the data root, and `CachedDataRoot`
-    /// stores the `data_root`. Startup rejects a pre-V5 database that has
-    /// confirmed data transactions. The node cannot convert their version 1
-    /// proofs to version 2 commitments. For a compatible database, the
-    /// migration clears the data cache tables because their rows use old keys.
-    /// It touches no other table.
+    /// * Cache tables (`CachedDataRoots`, `CachedChunksIndex`, `CachedChunks`,
+    ///   `CachedIngressChunkRoots`, `IngressProofs`) are keyed by
+    ///   `data_commitment` (with `CachedDataRoot` storing `data_root`),
+    ///   transaction-bound ingress proofs, and signer-bound chunk roots.
+    /// * Data transaction headers no longer store `prefix_hash` before fees.
+    /// * Block headers, data transactions, commitments, and cache roots write
+    ///   storage-tagged compact rows; retained legacy rows remain readable.
+    ///
+    /// Startup rejects a pre-V5 database that contains confirmed data
+    /// transactions (V1 data trees cannot be migrated to V2 commitments) or
+    /// block headers with V1 ingress proofs. For a compatible pre-V5 database,
+    /// `V4 → V5` validates retained legacy consensus rows, clears all cache
+    /// tables and `IngressProofSweepCursor`, and stamps both environments `V5`.
     V5 = 5,
-
-    /// Transaction-bound ingress proofs and signer-bound chunk-root cache.
-    ///
-    /// Clears the incompatible cache-only ingress proof and compact-root rows.
-    /// Data roots and cached chunk bodies remain valid. The data transaction
-    /// header at this version still stores `prefix_hash` before the fees.
-    V6 = 6,
-
-    /// Data transaction header without `prefix_hash`.
-    ///
-    /// The header bytes change in JSON, the signing preimage, and Compact.
-    /// This binary does not rewrite a V6 header. A V6 database with any data
-    /// transaction is rejected. A V6 database with no data transaction is
-    /// stamped V7. V7 rows keep the previous storage layout. A cache below V7
-    /// is cleared, including the ingress tables and the ingress-proof sweep
-    /// cursor, when the cache stamp moves to V8.
-    V7 = 7,
-
-    /// Storage tags for block headers, data transactions, commitments, and
-    /// cache roots.
-    ///
-    /// Old rows stay as they were written. A new row carries a storage tag.
-    /// This binary reads both layouts. The V7 to V8 step changes only the
-    /// schema stamp.
-    V8 = 8,
 }
 
 impl DatabaseVersion {
     /// The current schema version that this binary expects.
-    pub const CURRENT: Self = Self::V8;
+    pub const CURRENT: Self = Self::V5;
 
     /// Returns `Some(version)` if the raw value corresponds to a known variant,
     /// or `None` if the value was written by a newer binary.
@@ -126,9 +106,6 @@ impl DatabaseVersion {
             3 => Some(Self::V3),
             4 => Some(Self::V4),
             5 => Some(Self::V5),
-            6 => Some(Self::V6),
-            7 => Some(Self::V7),
-            8 => Some(Self::V8),
             _ => None,
         }
     }

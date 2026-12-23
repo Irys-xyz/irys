@@ -1,15 +1,13 @@
-//! Acceptance checks for the V8 dual reader.
+//! Acceptance checks for the V5 dual reader.
 
 use crate::compact_row::{
     bind_block, bind_data_tx, decode_block, decode_data_tx, encode_block, encode_data_tx,
 };
 use crate::db::IrysDatabaseExt as _;
 use crate::db_cache::CachedDataRoot;
-use crate::legacy_row_fixtures::{cache_row, data_tx, frozen_rows, hash32};
+use crate::legacy_row_fixtures::{data_tx, frozen_rows, hash32};
 use crate::metadata::MetadataKey;
-use crate::migration::{
-    DatabaseMigrationError, ensure_db_version_compatible, validate_v7_consensus_rows,
-};
+use crate::migration::{DatabaseMigrationError, ensure_db_version_compatible};
 use crate::reth_db::mdbx::DatabaseArguments;
 use crate::reth_db::transaction::{DbTx as _, DbTxMut as _};
 use crate::reth_db::{Database as _, DatabaseEnv};
@@ -85,11 +83,11 @@ fn compact_db_version_constants_key_binding_and_future_stamp() {
             DatabaseVersion::CURRENT,
             u32::from(DatabaseVersion::CURRENT)
         ),
-        (DatabaseVersion::V8, 8)
+        (DatabaseVersion::V5, 5)
     );
     assert_eq!(
-        (DatabaseVersion::from_u32(8), DatabaseVersion::from_u32(9)),
-        (Some(DatabaseVersion::V8), None)
+        (DatabaseVersion::from_u32(5), DatabaseVersion::from_u32(6)),
+        (Some(DatabaseVersion::V5), None)
     );
 
     let header = IrysBlockHeader::default();
@@ -100,16 +98,16 @@ fn compact_db_version_constants_key_binding_and_future_stamp() {
     let pair = DbPair::open();
     pair.consensus
         .update_eyre(|tx| {
-            Ok(tx.put::<Metadata>(MetadataKey::DBSchemaVersion, 9_u32.to_le_bytes().to_vec())?)
+            Ok(tx.put::<Metadata>(MetadataKey::DBSchemaVersion, 6_u32.to_le_bytes().to_vec())?)
         })
         .unwrap();
-    let err = ensure_db_version_compatible(&pair.consensus, &pair.cache).expect_err("stamp 9");
+    let err = ensure_db_version_compatible(&pair.consensus, &pair.cache).expect_err("stamp 6");
     assert!(err.to_string().contains("newer than this binary"), "{err}");
-    assert_eq!(pair.stamps().0, Some(9));
+    assert_eq!(pair.stamps().0, Some(6));
 }
 
 #[test]
-fn compact_db_v7_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<()> {
+fn compact_db_v4_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<()> {
     let pair = DbPair::open();
     let mut legacy = IrysBlockHeader::new_mock_header();
     legacy.block_hash = H256::repeat_byte(0x11);
@@ -117,7 +115,7 @@ fn compact_db_v7_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<
     Compact::to_compact(&legacy, &mut legacy_bytes);
     assert_eq!(legacy_bytes[0] & 0x80, 0);
     put_raw::<IrysBlockHeaders>(&pair.consensus, legacy.block_hash, legacy_bytes.clone());
-    pair.stamp(DatabaseVersion::V7, DatabaseVersion::V7);
+    pair.stamp(DatabaseVersion::V4, DatabaseVersion::V4);
 
     let current = Some(u32::from(DatabaseVersion::CURRENT));
     for _ in 0..2 {
@@ -159,111 +157,80 @@ fn compact_db_v7_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<
 #[case::new_tag(0)]
 #[case::id_mismatch(1)]
 #[case::v1_proof_header(2)]
-fn compact_db_v7_invalid_blocks_keep_stamps_and_bytes(#[case] kind: u8) {
-    let (key, bytes, reason, check_direct) = match kind {
+fn compact_db_v4_invalid_blocks_keep_stamps_and_bytes(#[case] kind: u8) {
+    let (key, bytes, expected) = match kind {
         0 => {
             let mut h = IrysBlockHeader::new_mock_header();
             h.block_hash = H256::repeat_byte(0x31);
             let bytes = encode_block(&h);
             assert_eq!(bytes[0] & 0x80, 0x80);
-            (h.block_hash, bytes, "new storage tag", false)
+            (
+                h.block_hash,
+                bytes,
+                DatabaseMigrationError::StoredRowRejected {
+                    table: "IrysBlockHeaders",
+                    key: h.block_hash,
+                    reason: "bad selector",
+                },
+            )
         }
-        1 => (
-            H256::repeat_byte(0x41),
-            frozen_rows()["header_v1_default"].clone(),
-            "id mismatch",
-            false,
-        ),
+        1 => {
+            let key = H256::repeat_byte(0x41);
+            (
+                key,
+                frozen_rows()["header_v1_default"].clone(),
+                DatabaseMigrationError::StoredRowRejected {
+                    table: "IrysBlockHeaders",
+                    key,
+                    reason: "id mismatch",
+                },
+            )
+        }
         _ => {
             let fixture = include_bytes!("../fixtures/v5_publish_v1_proof_header.bin");
-            let reason = decode_block(fixture)
-                .expect_err("version-1 proof header must not decode")
-                .reason;
-            (H256::repeat_byte(0x51), fixture.to_vec(), reason, true)
+            let key = H256::repeat_byte(0x51);
+            (
+                key,
+                fixture.to_vec(),
+                DatabaseMigrationError::BlockHeadersWithIngressProofV1,
+            )
         }
     };
 
     let pair = DbPair::open();
     put_raw::<IrysBlockHeaders>(&pair.consensus, key, bytes.clone());
-    pair.stamp(DatabaseVersion::V7, DatabaseVersion::V7);
+    pair.stamp(DatabaseVersion::V4, DatabaseVersion::V4);
 
-    let expected = DatabaseMigrationError::StoredRowRejected {
-        table: "IrysBlockHeaders",
-        key,
-        reason,
-    };
-    let err = ensure_db_version_compatible(&pair.consensus, &pair.cache).expect_err(reason);
+    let err = ensure_db_version_compatible(&pair.consensus, &pair.cache)
+        .expect_err("invalid V4 block must be refused");
     assert_eq!(
         err.downcast_ref::<DatabaseMigrationError>(),
         Some(&expected)
     );
     assert_eq!(get_raw::<IrysBlockHeaders>(&pair.consensus, key), bytes);
-    let v7 = Some(u32::from(DatabaseVersion::V7));
-    assert_eq!(pair.stamps(), (v7, v7));
-    if check_direct {
-        assert_eq!(
-            validate_v7_consensus_rows(&pair.consensus)
-                .expect_err("direct")
-                .downcast_ref::<DatabaseMigrationError>(),
-            Some(&expected)
-        );
-    }
+    let v4 = Some(u32::from(DatabaseVersion::V4));
+    assert_eq!(pair.stamps(), (v4, v4));
 }
 
 #[test]
-fn compact_db_consensus_v8_clears_a_pre_v7_cache_and_keeps_a_v7_cache() -> eyre::Result<()> {
+fn compact_db_consensus_v5_clears_a_pre_v5_cache() -> eyre::Result<()> {
     let current = Some(u32::from(DatabaseVersion::CURRENT));
-    for version in [DatabaseVersion::V5, DatabaseVersion::V6] {
-        let pair = DbPair::open();
-        pair.stamp(DatabaseVersion::CURRENT, version);
-        pair.cache.update_eyre(|tx| {
-            tx.put::<CachedDataRoots>(DataCommitment(hash32(0x61)), CachedDataRoot::default())?;
-            tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0xAB_u8; 16])?;
-            Ok(())
-        })?;
-        ensure_db_version_compatible(&pair.consensus, &pair.cache)?;
-        assert_eq!(
-            pair.cache.tx()?.entries::<CachedDataRoots>()?,
-            0,
-            "{version:?}"
-        );
-        assert_eq!(
-            pair.cache
-                .tx()?
-                .get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
-            None,
-            "{version:?}"
-        );
-        assert_eq!(pair.stamps().1, current);
-    }
-
     let pair = DbPair::open();
-    pair.stamp(DatabaseVersion::CURRENT, DatabaseVersion::V7);
-    let root = cache_row(Some(99));
-    let key = DataCommitment(hash32(0x62));
-    let mut bytes = Vec::new();
-    Compact::to_compact(&root, &mut bytes);
-    assert_eq!(bytes[1] & 0x80, 0);
-    put_raw::<CachedDataRoots>(&pair.cache, key, bytes.clone());
+    pair.stamp(DatabaseVersion::CURRENT, DatabaseVersion::V4);
     pair.cache.update_eyre(|tx| {
-        Ok(tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0xCD_u8; 12])?)
+        tx.put::<CachedDataRoots>(DataCommitment(hash32(0x61)), CachedDataRoot::default())?;
+        tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0xAB_u8; 16])?;
+        Ok(())
     })?;
-
-    for _ in 0..2 {
-        ensure_db_version_compatible(&pair.consensus, &pair.cache)?;
-        assert_eq!(get_raw::<CachedDataRoots>(&pair.cache, key), bytes);
-        assert_eq!(
-            pair.cache
-                .tx()?
-                .get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
-            None
-        );
-        assert_eq!(
-            pair.cache.tx()?.get::<CachedDataRoots>(key)?,
-            Some(root.clone())
-        );
-        assert_eq!(pair.stamps().1, current);
-    }
+    ensure_db_version_compatible(&pair.consensus, &pair.cache)?;
+    assert_eq!(pair.cache.tx()?.entries::<CachedDataRoots>()?, 0);
+    assert_eq!(
+        pair.cache
+            .tx()?
+            .get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
+        None
+    );
+    assert_eq!(pair.stamps().1, current);
     Ok(())
 }
 

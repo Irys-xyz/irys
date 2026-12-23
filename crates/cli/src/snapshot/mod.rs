@@ -139,15 +139,15 @@ mod round_trip_tests {
         block.block_hash
     }
 
-    /// A V6 store using legacy Compact header rows. `with_data_tx` inserts one data tx header row.
-    fn build_v6_source(data_dir: &Path, with_data_tx: bool) -> H256 {
+    /// A V4 store using legacy Compact header rows. `with_data_tx` inserts one data tx header row.
+    fn build_v4_source(data_dir: &Path, with_data_tx: bool) -> H256 {
         let mut block = IrysBlockHeader::new_mock_header();
         block.block_hash.0[0] = 0x6E;
-        // A V6 row is the legacy Compact layout; a V6 stamp must not carry the V8 storage tag.
+        // A V4 row is the legacy Compact layout; a V4 stamp must not carry the V5 storage tag.
         open_db(data_dir, false)
             .update_eyre(|tx| {
                 put_legacy_header(tx, &block)?;
-                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                set_database_schema_version(tx, DatabaseVersion::V4)?;
                 if with_data_tx {
                     insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
                 }
@@ -466,23 +466,23 @@ mod round_trip_tests {
     }
 
     #[test]
-    fn forced_import_schema_v6_v7_and_v3_edge_cases() {
-        // 1. V6 with a data transaction is refused without touching the target.
-        let src_v6_tx = TempDirBuilder::new().build();
-        build_v6_source(src_v6_tx.path(), true);
-        let (_k, v6_tx_archive) = build_snapshot(src_v6_tx.path(), 4242, false);
+    fn forced_import_schema_v4_and_v3_edge_cases() {
+        // 1. V4 with a data transaction is refused without touching the target.
+        let src_v4_tx = TempDirBuilder::new().build();
+        build_v4_source(src_v4_tx.path(), true);
+        let (_k, v4_tx_archive) = build_snapshot(src_v4_tx.path(), 4242, false);
         assert_eq!(
-            assert_forced_import_refused(v6_tx_archive, 4242)
+            assert_forced_import_refused(v4_tx_archive, 4242)
                 .downcast_ref::<DatabaseMigrationError>(),
-            Some(&DatabaseMigrationError::DataTransactionsBeforeCurrentHeader),
+            Some(&DatabaseMigrationError::DataTransactionsBeforeDataTreeV2),
         );
 
-        // 2. Blocks-only V6: manifest schema mismatch is refused; valid V6 succeeds.
-        let src_v6 = TempDirBuilder::new().build();
-        let block_hash = build_v6_source(src_v6.path(), false);
-        let (_k, v6_archive) = build_snapshot(src_v6.path(), 4242, false);
+        // 2. Blocks-only V4: manifest schema mismatch is refused; valid V4 succeeds.
+        let src_v4 = TempDirBuilder::new().build();
+        let block_hash = build_v4_source(src_v4.path(), false);
+        let (_k, v4_archive) = build_snapshot(src_v4.path(), 4242, false);
         let (_k2, bad_manifest) = repack_archive(
-            &v6_archive,
+            &v4_archive,
             false,
             |_| {},
             |m| m.irys_schema_version = u32::from(DatabaseVersion::CURRENT),
@@ -494,14 +494,14 @@ mod round_trip_tests {
         );
 
         let (_target_keep, target_dir) = populated_target();
-        run_import(import_opts(v6_archive, target_dir.clone(), true, 4242)).unwrap();
+        run_import(import_opts(v4_archive, target_dir.clone(), true, 4242)).unwrap();
         let imported = open_db(&target_dir, false);
         assert_eq!(count_table::<IrysBlockHeaders>(&imported), 1);
         let mut tx = imported.tx().unwrap();
         assert!(tx.get::<IrysBlockHeaders>(block_hash).unwrap().is_some());
         assert_eq!(
             irys_database::database_schema_version(&mut tx).unwrap(),
-            Some(u32::from(DatabaseVersion::V6))
+            Some(u32::from(DatabaseVersion::V4))
         );
 
         // 3. V3 archive carrying a cache directory is refused by cache validation.
@@ -526,49 +526,6 @@ mod round_trip_tests {
             assert_forced_import_refused(v3_with_cache, 4253)
                 .to_string()
                 .contains("cache directory")
-        );
-
-        // 4. V7 cache with a tagged root must not replace the target or alter source stamps.
-        let src_v7 = TempDirBuilder::new().build();
-        let header = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1::default());
-        open_db(src_v7.path(), false)
-            .update_eyre(|tx| {
-                put_legacy_header(tx, &header)?;
-                set_database_schema_version(tx, DatabaseVersion::V7)?;
-                Ok(())
-            })
-            .unwrap();
-        open_db(src_v7.path(), true)
-            .update_eyre(|tx| {
-                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
-                tx.put::<RawTable<CachedDataRoots>>(
-                    RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
-                    RawValue::from_vec(vec![0x00, 0x80]),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        init_reth_and_genesis(src_v7.path(), false);
-
-        let (_k5, v7_archive) = build_snapshot(src_v7.path(), 4242, true);
-        assert!(
-            assert_forced_import_refused(v7_archive, 4242)
-                .to_string()
-                .contains("CachedDataRoots")
-        );
-        assert_eq!(
-            irys_database::database_schema_version(
-                &mut open_db(src_v7.path(), false).tx().unwrap()
-            )
-            .unwrap(),
-            Some(u32::from(DatabaseVersion::V7)),
-        );
-        assert_eq!(
-            irys_database::cache_database_schema_version(
-                &mut open_db(src_v7.path(), true).tx().unwrap()
-            )
-            .unwrap(),
-            Some(u32::from(DatabaseVersion::V7)),
         );
     }
 }

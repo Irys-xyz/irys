@@ -318,7 +318,7 @@ mod tests {
     use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion, NodeConfig};
 
     #[test]
-    fn read_only_open_of_populated_v6_reports_the_header_refusal() {
+    fn read_only_open_of_populated_v4_reports_the_data_tx_refusal() {
         let root = TempDirBuilder::new().build();
         let mut config = NodeConfig::testing();
         config.base_directory = root.path().to_path_buf();
@@ -330,19 +330,19 @@ mod tests {
         .expect("open consensus");
         consensus
             .update_eyre(|tx| {
-                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                set_database_schema_version(tx, DatabaseVersion::V4)?;
                 insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
                 Ok(())
             })
-            .expect("seed V6 data transaction");
+            .expect("seed V4 data transaction");
         drop(consensus);
 
         let err =
-            open_irys_db(&config, DatabaseEnvKind::RO).expect_err("populated V6 must be refused");
+            open_irys_db(&config, DatabaseEnvKind::RO).expect_err("populated V4 must be refused");
         let text = err.to_string();
         assert!(
-            text.contains("current transaction header"),
-            "expected the header refusal, got: {text}"
+            text.contains("version 1 data trees"),
+            "expected the data-tx refusal, got: {text}"
         );
         assert!(
             !text.contains("Run a read/write command"),
@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_v7_open_keeps_stamps_and_files() {
+    fn read_only_v5_open_keeps_stamps_and_files() {
         use irys_database::reth_db::Database as _;
         use irys_database::tables::CacheTables;
 
@@ -387,10 +387,10 @@ mod tests {
         .expect("open consensus");
         consensus
             .update_eyre(|tx| {
-                set_database_schema_version(tx, DatabaseVersion::V7)?;
+                set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
                 Ok(())
             })
-            .expect("stamp consensus V7");
+            .expect("stamp consensus CURRENT");
         drop(consensus);
         let cache = open_or_create_db(
             config.irys_cache_data_dir(),
@@ -400,14 +400,14 @@ mod tests {
         .expect("open cache");
         cache
             .update_eyre(|tx| {
-                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
                 Ok(())
             })
-            .expect("stamp cache V7");
+            .expect("stamp cache CURRENT");
         drop(cache);
 
         let files_before = file_names(root.path());
-        let opened = open_irys_db(&config, DatabaseEnvKind::RO).expect("V7 dump open");
+        let opened = open_irys_db(&config, DatabaseEnvKind::RO).expect("CURRENT dump open");
         drop(opened);
 
         let consensus = open_or_create_db(
@@ -425,12 +425,12 @@ mod tests {
         assert_eq!(
             irys_database::database_schema_version(&mut consensus.tx().expect("consensus tx"))
                 .expect("consensus stamp"),
-            Some(u32::from(DatabaseVersion::V7))
+            Some(u32::from(DatabaseVersion::CURRENT))
         );
         assert_eq!(
             irys_database::cache_database_schema_version(&mut cache.tx().expect("cache tx"))
                 .expect("cache stamp"),
-            Some(u32::from(DatabaseVersion::V7))
+            Some(u32::from(DatabaseVersion::CURRENT))
         );
         assert_eq!(file_names(root.path()), files_before);
     }
