@@ -148,16 +148,11 @@ impl ApiClientExt for IrysApiClient {
         tx_id: H256,
         ledger: DataLedger,
     ) -> eyre::Result<Option<TxReceipt>> {
-        let ledger = match ledger {
-            DataLedger::Submit => "submit",
-            DataLedger::Publish => "publish",
-            _ => eyre::bail!("transaction receipts support only Submit and Publish"),
-        };
-        let mut url = crate::peer_base_url(peer)?;
-        url.path_segments_mut()
-            .map_err(|()| eyre::eyre!("peer URL cannot be a base"))?
-            .pop_if_empty()
-            .extend(["tx", &tx_id.to_string(), "receipt"]);
+        let ledger = crate::receipt_ledger_name(ledger)?;
+        let mut url = crate::extend_url(
+            &crate::peer_base_url(peer)?,
+            &["tx", &tx_id.to_string(), "receipt"],
+        )?;
         url.query_pairs_mut().append_pair("ledger", ledger);
         // The same cap covers the untrusted server and the trusted node.
         // A configured limit below the receipt cap still applies.

@@ -251,6 +251,22 @@ struct PlacementScan {
     stopped_early: bool,
 }
 
+/// Which stored copy a data-commitment chunk read returns.
+///
+/// The node does not unpack. A storage module holds packed bytes. The chunk
+/// cache holds unpacked bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestedChunkFormat {
+    /// Storage module, then the chunk cache.
+    PreferPacked,
+    /// Chunk cache, then the storage module.
+    PreferUnpacked,
+    /// Chunk cache only.
+    Unpacked,
+    /// Storage module only.
+    Packed,
+}
+
 /// Provides chunks to `actix::web` front end (mostly)
 #[derive(Debug, Clone)]
 pub struct ChunkProvider {
@@ -681,14 +697,35 @@ impl ChunkProvider {
     /// commitment of its `data_root` and `data_size`, and its `tx_offset`,
     /// are the requested placement.
     /// A storage read error is returned when no source holds the chunk.
+    /// This is [`RequestedChunkFormat::PreferPacked`]. The route does not unpack.
     pub fn get_chunk_by_commitment(
         &self,
         ledger: DataLedger,
         data_commitment: DataCommitment,
         data_tx_offset: TxChunkOffset,
     ) -> eyre::Result<Option<ChunkFormat>> {
+        self.get_chunk_by_commitment_with_order(
+            ledger,
+            data_commitment,
+            data_tx_offset,
+            RequestedChunkFormat::PreferPacked,
+        )
+    }
+
+    /// Same lookup as [`Self::get_chunk_by_commitment`], with the store order
+    /// the data-commitment chunk route selected.
+    ///
+    /// The node does not unpack to answer this call. `Packed` is the storage
+    /// module. `Unpacked` is the chunk cache.
+    pub fn get_chunk_by_commitment_with_order(
+        &self,
+        ledger: DataLedger,
+        data_commitment: DataCommitment,
+        data_tx_offset: TxChunkOffset,
+        order: RequestedChunkFormat,
+    ) -> eyre::Result<Option<ChunkFormat>> {
         index_read_metrics::with_caller(SERVE_DATA_ROOT, || {
-            self.commitment_in_caller(ledger, data_commitment, data_tx_offset)
+            self.commitment_in_caller(ledger, data_commitment, data_tx_offset, order)
         })
     }
 
@@ -716,20 +753,65 @@ impl ChunkProvider {
         ledger: DataLedger,
         requested_commitment: DataCommitment,
         data_tx_offset: TxChunkOffset,
+        order: RequestedChunkFormat,
     ) -> eyre::Result<Option<ChunkFormat>> {
         debug!(
-            "getting ledger: {:?}, data_commitment: {}, offset: {}",
-            &ledger, &requested_commitment, &data_tx_offset
+            "getting ledger: {:?}, data_commitment: {}, offset: {}, order: {:?}",
+            &ledger, &requested_commitment, &data_tx_offset, order
         );
+        let cache =
+            |provider: &Self| provider.get_chunk_from_cache(requested_commitment, data_tx_offset);
+        match order {
+            // Cache only. A storage-module copy is not read.
+            RequestedChunkFormat::Unpacked => cache(self),
+            // Storage module only. The chunk cache is not read.
+            RequestedChunkFormat::Packed => {
+                self.packed_from_modules(ledger, requested_commitment, data_tx_offset)
+            }
+            RequestedChunkFormat::PreferPacked => {
+                let packed = self.packed_from_modules(ledger, requested_commitment, data_tx_offset);
+                if let Ok(Some(chunk)) = packed {
+                    return Ok(Some(chunk));
+                }
+                // Fall back to the node chunk cache. Non-assignees often never
+                // have an SM for this ledger/slot, but may still hold the body
+                // after POST /chunk (long enough to generate an ingress proof
+                // and to serve residual holes).
+                match cache(self)? {
+                    Some(chunk) => Ok(Some(chunk)),
+                    None => packed,
+                }
+            }
+            RequestedChunkFormat::PreferUnpacked => match cache(self) {
+                Ok(Some(chunk)) => Ok(Some(chunk)),
+                Ok(None) => self.packed_from_modules(ledger, requested_commitment, data_tx_offset),
+                // A storage-module hit is returned. With no hit, the cache
+                // error is the result.
+                Err(cache_error) => {
+                    match self.packed_from_modules(ledger, requested_commitment, data_tx_offset) {
+                        Ok(Some(chunk)) => Ok(Some(chunk)),
+                        Ok(None) | Err(_) => Err(cache_error),
+                    }
+                }
+            },
+        }
+    }
+
+    /// Packed body from local storage modules, or the last real disk error if none hit.
+    fn packed_from_modules(
+        &self,
+        ledger: DataLedger,
+        requested_commitment: DataCommitment,
+        data_tx_offset: TxChunkOffset,
+    ) -> eyre::Result<Option<ChunkFormat>> {
         let chunk_size = self.config.consensus.chunk_size;
         let geometry = self.config.data_tree_geometry();
-        let mut found: Option<ChunkFormat> = None;
         let sms = self.modules_for_ledger(ledger);
         // A real read error is not a hole. That includes an index read.
         // A hit still wins. With no hit, the last error is returned.
         let mut disk_error: Option<eyre::Report> = None;
 
-        'modules: for sm in &sms {
+        for sm in &sms {
             // One read of this commitment's placements. `generate_full_chunk`
             // stamps `data_root`, `data_size` and `tx_offset` from the interval
             // that holds the partition offset; those values are checked below.
@@ -772,8 +854,7 @@ impl ChunkProvider {
                             );
                             continue;
                         }
-                        found = Some(ChunkFormat::Packed(packed));
-                        break 'modules;
+                        return Ok(Some(ChunkFormat::Packed(packed)));
                     }
                     // No body at this placement. A later placement or the cache
                     // may still hold it.
@@ -790,19 +871,7 @@ impl ChunkProvider {
                 }
             }
         }
-        drop(sms);
-
-        // Fall back to the node chunk cache. Non-assignees often never have an SM
-        // for this ledger/slot, but may still hold the body after POST /chunk
-        // (long enough to generate an ingress proof and to serve residual holes).
-        if found.is_none() {
-            found = self.get_chunk_from_cache(requested_commitment, data_tx_offset)?;
-        }
-        match (found, disk_error) {
-            (Some(chunk), _) => Ok(Some(chunk)),
-            (None, Some(error)) => Err(error),
-            (None, None) => Ok(None),
-        }
+        disk_error.map_or(Ok(None), Err)
     }
 
     /// Unpacked body from `CachedChunks` / `CachedDataRoots`.
@@ -1277,6 +1346,145 @@ mod tests {
         fn drop(&mut self) {
             (self.0)();
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ExpectCopy {
+        Packed,
+        Cache,
+        None,
+    }
+
+    /// The data-commitment read keeps the storage module ahead of the cache
+    /// when the caller does not pass an order, and respects explicit store
+    /// orders across packed-only, cache-only, and both-populated fixtures.
+    #[rstest]
+    #[case::packed_only("order_packed_only", true, false, [ExpectCopy::Packed, ExpectCopy::Packed, ExpectCopy::Packed, ExpectCopy::None])]
+    #[case::cache_only("order_cache_only", false, true, [ExpectCopy::Cache, ExpectCopy::Cache, ExpectCopy::None, ExpectCopy::Cache])]
+    #[case::both("order_both", true, true, [ExpectCopy::Packed, ExpectCopy::Cache, ExpectCopy::Packed, ExpectCopy::Cache])]
+    fn chunk_store_order_matrix(
+        #[case] prefix: &str,
+        #[case] with_packed: bool,
+        #[case] with_cache: bool,
+        #[case] expected: [ExpectCopy; 4],
+    ) -> eyre::Result<()> {
+        let (provider, commitment, packed_bytes, cache_bytes) =
+            store_fixture(prefix, with_packed, with_cache)?;
+        if with_packed && with_cache {
+            assert_ne!(packed_bytes, cache_bytes);
+            let served = provider
+                .get_chunk_by_commitment(
+                    DataLedger::Publish,
+                    commitment,
+                    TxChunkOffset::from(0_u32),
+                )?
+                .expect("both stores hold offset 0");
+            assert_eq!(plain_bytes(&provider, &served)?, packed_bytes);
+        }
+        let orders = [
+            RequestedChunkFormat::PreferPacked,
+            RequestedChunkFormat::PreferUnpacked,
+            RequestedChunkFormat::Packed,
+            RequestedChunkFormat::Unpacked,
+        ];
+        for (order, expect) in orders.into_iter().zip(expected) {
+            let want = match expect {
+                ExpectCopy::Packed => Some(packed_bytes.as_slice()),
+                ExpectCopy::Cache => Some(cache_bytes.as_slice()),
+                ExpectCopy::None => None,
+            };
+            assert_store(&provider, commitment, order, want)?;
+        }
+        Ok(())
+    }
+
+    fn assert_store(
+        provider: &ChunkProvider,
+        commitment: DataCommitment,
+        order: RequestedChunkFormat,
+        expect: Option<&[u8]>,
+    ) -> eyre::Result<()> {
+        let served = provider.get_chunk_by_commitment_with_order(
+            DataLedger::Publish,
+            commitment,
+            TxChunkOffset::from(0_u32),
+            order,
+        )?;
+        match expect {
+            Some(bytes) => {
+                let served =
+                    served.ok_or_else(|| eyre::eyre!("{order:?} missed a stored chunk"))?;
+                assert_eq!(plain_bytes(provider, &served)?, bytes, "{order:?}");
+            }
+            None => {
+                if served.is_some() {
+                    eyre::bail!("{order:?} served a copy this order must skip");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn plain_bytes(provider: &ChunkProvider, chunk: &ChunkFormat) -> eyre::Result<Vec<u8>> {
+        match chunk {
+            ChunkFormat::Unpacked(chunk) => Ok(chunk.bytes.0.clone()),
+            ChunkFormat::Packed(packed) => unpack_with_entropy(
+                packed,
+                vec![0_u8; provider.config.consensus.chunk_size as usize],
+                provider.config.consensus.chunk_size as usize,
+            ),
+        }
+    }
+
+    fn one_chunk_tx(config: &Config, tag: u8) -> (irys_types::DataTransaction, Vec<UnpackedChunk>) {
+        let bytes = patterned_bytes(tag, config.consensus.chunk_size as usize);
+        let tx = signed_tx(config, bytes);
+        let chunks = tx.data_chunks().unwrap();
+        (tx, chunks)
+    }
+
+    fn cache_body(chunk: &UnpackedChunk, tag: u8) -> UnpackedChunk {
+        UnpackedChunk {
+            bytes: Base64(vec![tag; chunk.bytes.0.len()]),
+            ..chunk.clone()
+        }
+    }
+
+    fn store_fixture(
+        prefix: &str,
+        with_packed: bool,
+        with_cache: bool,
+    ) -> eyre::Result<(ChunkProvider, DataCommitment, Vec<u8>, Vec<u8>)> {
+        let (tmp_dir, config, modules) = if with_packed {
+            let (tmp_dir, config, storage_module) = opened_publish(prefix)?;
+            (tmp_dir, config, vec![std::sync::Arc::new(storage_module)])
+        } else {
+            let (tmp_dir, config) = opened_span(prefix, 100);
+            (tmp_dir, config, Vec::new())
+        };
+        let (tx, chunks) = one_chunk_tx(&config, 0x31);
+        if let Some(sm) = modules.first() {
+            index_placement(sm, &tx, 10)?;
+            write_chunks(sm, &chunks)?;
+            sm.sync_pending_chunks()?;
+        }
+        let cached = if with_packed {
+            cache_body(&chunks[0], 0x32)
+        } else {
+            chunks[0].clone()
+        };
+        let db = create_test_db(&tmp_dir.path().join("irys_db"));
+        if with_cache {
+            cache_chunks(&db, &config, &tx, std::slice::from_ref(&cached));
+        }
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, modules, db);
+        Ok((
+            provider,
+            commitment,
+            chunks[0].bytes.0.clone(),
+            cached.bytes.0,
+        ))
     }
 
     fn clear_cache_fault() -> FaultGuard {

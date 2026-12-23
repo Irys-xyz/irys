@@ -10,10 +10,12 @@ use crate::{ApiClient as _, ApiClientExt as _, IrysApiClient, Method};
 use eyre::eyre;
 use irys_types::canonical::Canonical;
 use irys_types::data_tree::Geometry;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
-    BlockIndexItem, BlockIndexQuery, ConsensusConfig, DataLedger, H256, IrysBlockHeader,
-    LedgerIndexItem, TxReceiptError, TxReceiptStatus, TxRootAnchor, VerifiedTxReceipt,
-    verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_proof,
+    BlockIndexItem, BlockIndexQuery, ChunkFormat, ConsensusConfig, DataLedger, H256,
+    IrysBlockHeader, LedgerIndexItem, TxChunkOffset, TxReceipt, TxReceiptError, TxReceiptStatus,
+    TxRootAnchor, VerifiedTxReceipt, verify_chunk_range_proof, verify_tx_receipt,
+    verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_proof,
 };
 use std::fmt;
 use std::net::SocketAddr;
@@ -24,14 +26,19 @@ use std::net::SocketAddr;
 /// same methods.
 #[async_trait::async_trait]
 pub trait TrustedChain: Send + Sync {
+    /// One read of the trusted consensus values (geometry, chain id, and
+    /// optional packed-chunk support).
+    async fn consensus(&self) -> Result<TrustedConsensus, ReceiptClientError>;
+
     /// Data-tree geometry from the trusted consensus config.
-    async fn geometry(&self) -> Result<Geometry, ReceiptClientError>;
+    async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
+        Ok(self.consensus().await?.geometry)
+    }
 
     /// Chain id from the trusted consensus config.
-    ///
-    /// Used when verifying a live version 2 header whose commitment binds the
-    /// chain id.
-    async fn chain_id(&self) -> Result<u64, ReceiptClientError>;
+    async fn chain_id(&self) -> Result<u64, ReceiptClientError> {
+        Ok(self.consensus().await?.chain_id)
+    }
 
     /// Canonical view of `block_hash` for `ledger`.
     ///
@@ -67,6 +74,27 @@ pub trait TrustedChain: Send + Sync {
         tx_id: H256,
         ledger: DataLedger,
     ) -> Result<Option<TrustedReceipt>, ReceiptClientError>;
+}
+
+/// Geometry and chain id from one trusted read, plus packed-chunk support when
+/// the source has it.
+#[derive(Clone, Debug)]
+pub struct TrustedConsensus {
+    pub geometry: Geometry,
+    /// Used when verifying a live version 2 header or unpacking a packed chunk.
+    pub chain_id: u64,
+    /// Set when this source can check a packed body. Absent means a packed
+    /// body is [`ReceiptClientError::MissingTrustedData`].
+    pub packing: Option<TrustedPacking>,
+}
+
+/// Packing counts for one packed body.
+///
+/// The list is the legacy count plus a distinct Fission count from the same
+/// trusted config. The configured maximum iteration count is the bound.
+#[derive(Clone, Debug)]
+pub struct TrustedPacking {
+    pub packings: Vec<PartitionPacking>,
 }
 
 /// Block hash and finality from the trusted node's receipt route.
@@ -165,6 +193,75 @@ impl VerifiedReceipt {
     }
 }
 
+/// Verified bytes for one requested range, plus the receipt they were checked against.
+///
+/// The fields stay private. A caller reads them through the getters and cannot
+/// replace a value the chunk checks bound.
+///
+/// ```compile_fail
+/// use irys_api_client::VerifiedDataRange;
+/// fn peek(range: &VerifiedDataRange) -> u64 {
+///     range.byte_start
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedDataRange {
+    byte_start: u64,
+    bytes: Vec<u8>,
+    receipt: VerifiedReceipt,
+    chunk_range: std::ops::Range<u64>,
+}
+
+impl VerifiedDataRange {
+    /// First byte of the request. The same value the caller passed.
+    pub fn byte_start(&self) -> u64 {
+        self.byte_start
+    }
+
+    /// Verified bytes for `[byte_start, byte_start + len)`.
+    ///
+    /// Bytes outside that range are dropped after the chunk check, not before.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Receipt the chunk roots were opened against.
+    pub fn receipt(&self) -> &VerifiedReceipt {
+        &self.receipt
+    }
+
+    /// Half-open chunk indexes that cover the request.
+    pub fn chunk_range(&self) -> std::ops::Range<u64> {
+        self.chunk_range.clone()
+    }
+}
+
+/// A byte range cannot be mapped onto chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByteRangeError {
+    /// `byte_len` is 0.
+    Empty,
+    /// `byte_start + byte_len` overflows, or a chunk index does not fit `u32`.
+    Overflow,
+    /// The range ends past `data_size`.
+    PastEnd,
+    /// `chunk_size` is 0. Division would panic.
+    ChunkSizeZero,
+}
+
+impl fmt::Display for ByteRangeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(formatter, "byte range is empty"),
+            Self::Overflow => write!(formatter, "byte range overflows"),
+            Self::PastEnd => write!(formatter, "byte range passes the data size"),
+            Self::ChunkSizeZero => write!(formatter, "chunk size is zero"),
+        }
+    }
+}
+
+impl std::error::Error for ByteRangeError {}
+
 /// The receipt could not be fetched or could not be checked.
 #[derive(Debug)]
 pub enum ReceiptClientError {
@@ -178,6 +275,12 @@ pub enum ReceiptClientError {
     BlockNotCanonical { block_hash: H256 },
     /// The trusted node did not return a value the check needs.
     MissingTrustedData(eyre::Report),
+    /// The byte range cannot be mapped onto chunks.
+    InvalidByteRange(ByteRangeError),
+    /// A chunk proof, a chunk root, or a chunk body did not match the verified transaction.
+    ChunkVerify(eyre::Report),
+    /// The node stopped before the range was complete. Try another node or a shorter range.
+    Incomplete(eyre::Report),
 }
 
 impl fmt::Display for ReceiptClientError {
@@ -197,6 +300,14 @@ impl fmt::Display for ReceiptClientError {
             Self::MissingTrustedData(error) => {
                 write!(formatter, "trusted chain data is missing: {error}")
             }
+            Self::InvalidByteRange(error) => write!(formatter, "{error}"),
+            Self::ChunkVerify(error) => {
+                write!(formatter, "chunk range verification failed: {error}")
+            }
+            Self::Incomplete(error) => write!(
+                formatter,
+                "chunk range is incomplete, try another node or a shorter range: {error}"
+            ),
         }
     }
 }
@@ -206,6 +317,8 @@ impl std::error::Error for ReceiptClientError {
         match self {
             Self::Fetch(error) | Self::MissingTrustedData(error) => Some(error.as_ref()),
             Self::Verify(error) => Some(error),
+            Self::InvalidByteRange(error) => Some(error),
+            Self::ChunkVerify(error) | Self::Incomplete(error) => Some(error.as_ref()),
             Self::NotFound | Self::BlockNotCanonical { .. } => None,
         }
     }
@@ -230,11 +343,20 @@ impl IrysApiClient {
         tx_id: H256,
         ledger: DataLedger,
     ) -> Result<VerifiedReceipt, ReceiptClientError> {
-        if !matches!(ledger, DataLedger::Submit | DataLedger::Publish) {
-            return Err(ReceiptClientError::Fetch(eyre!(
-                "transaction receipts support only Submit and Publish"
-            )));
-        }
+        Ok(self
+            .verified_tx_receipt(server, trust, tx_id, ledger)
+            .await?
+            .0)
+    }
+
+    async fn verified_tx_receipt(
+        &self,
+        server: SocketAddr,
+        trust: &impl TrustedChain,
+        tx_id: H256,
+        ledger: DataLedger,
+    ) -> Result<(VerifiedReceipt, TrustedConsensus), ReceiptClientError> {
+        let _ = crate::receipt_ledger_name(ledger).map_err(ReceiptClientError::Fetch)?;
 
         let receipt = self
             .get_tx_receipt(server, tx_id, ledger)
@@ -256,7 +378,10 @@ impl IrysApiClient {
                 block_hash: receipt.proof.block_hash,
             });
         };
-        let geometry = trust.geometry().await?;
+        // After the canonical lookup. A 404, a 500, or a bad receipt body
+        // returns before this read, so a config failure cannot mask them.
+        let consensus = trust.consensus().await?;
+        let geometry = &consensus.geometry;
         let verified = match canonical {
             TrustedCanonicalBlock::Indexed { anchor, .. } => {
                 if anchor.ledger_id != u32::from(ledger) {
@@ -265,12 +390,16 @@ impl IrysApiClient {
                         anchor.ledger_id
                     )));
                 }
-                verify_tx_receipt_against_anchor(tx_id, &receipt.proof, &anchor, &geometry)?
+                verify_tx_receipt_against_anchor(tx_id, &receipt.proof, &anchor, geometry)?
             }
-            TrustedCanonicalBlock::Live { header, .. } => {
-                let chain_id = trust.chain_id().await?;
-                verify_tx_receipt(tx_id, ledger, &receipt.proof, &header, chain_id, &geometry)?
-            }
+            TrustedCanonicalBlock::Live { header, .. } => verify_tx_receipt(
+                tx_id,
+                ledger,
+                &receipt.proof,
+                &header,
+                consensus.chain_id,
+                geometry,
+            )?,
             TrustedCanonicalBlock::HeaderProof { block_hash } => {
                 let header_proof = receipt
                     .proof
@@ -283,7 +412,7 @@ impl IrysApiClient {
                     &receipt.proof,
                     header_proof,
                     block_hash,
-                    &geometry,
+                    geometry,
                 )?
             }
         };
@@ -293,9 +422,8 @@ impl IrysApiClient {
             verified.block_hash(),
             trust.trusted_receipt(tx_id, ledger).await?,
         )?;
-        Ok(VerifiedReceipt { verified, status })
+        Ok((VerifiedReceipt { verified, status }, consensus))
     }
-
     /// Fetch a receipt from `server` and verify it against a trusted version 2
     /// block hash and static `geometry` using the receipt's `header_proof`
     /// (without fetching a full block header or parent ledger total).
@@ -339,6 +467,446 @@ impl IrysApiClient {
         )
         .map_err(ReceiptClientError::Verify)
     }
+
+    /// Fetch `byte_len` bytes at `byte_start` and check them against `trust`.
+    ///
+    /// The receipt check is [`Self::fetch_verified_tx_receipt`]. Chunk roots come
+    /// from that verified data root and data size. Chunk bytes are checked
+    /// after that, including the length of the last chunk when the range
+    /// includes it. Bytes outside the request are dropped after those checks.
+    ///
+    /// This is a bounded-slice API capped at [`MAX_VERIFIED_CHUNK_RANGE_BYTES`]
+    /// (64 MiB) per call so a single request cannot trigger an unbounded memory
+    /// allocation. Callers reading larger ranges should iterate in windows of at
+    /// most [`MAX_VERIFIED_CHUNK_RANGE_BYTES`] bytes.
+    pub async fn fetch_verified_chunk_range(
+        &self,
+        server: SocketAddr,
+        trust: &impl TrustedChain,
+        tx_id: H256,
+        ledger: DataLedger,
+        byte_start: u64,
+        byte_len: u64,
+    ) -> Result<VerifiedDataRange, ReceiptClientError> {
+        if byte_len > MAX_VERIFIED_CHUNK_RANGE_BYTES {
+            return Err(ReceiptClientError::ChunkVerify(eyre!(
+                "requested byte range length {byte_len} exceeds maximum {MAX_VERIFIED_CHUNK_RANGE_BYTES} bytes"
+            )));
+        }
+        let (verified, consensus) = self
+            .verified_tx_receipt(server, trust, tx_id, ledger)
+            .await?;
+        let geometry = &consensus.geometry;
+        let data_size = verified.data_size();
+        let chunk_size = geometry.chunk_size();
+        let range = chunk_range_for_bytes(byte_start, byte_len, chunk_size, data_size)
+            .map_err(ReceiptClientError::InvalidByteRange)?;
+        let start = u32::try_from(range.start)
+            .map_err(|_| ReceiptClientError::InvalidByteRange(ByteRangeError::Overflow))?;
+        let end = u32::try_from(range.end)
+            .map_err(|_| ReceiptClientError::InvalidByteRange(ByteRangeError::Overflow))?;
+        let chunk_count = geometry.chunk_count(data_size).map_err(|error| {
+            ReceiptClientError::ChunkVerify(eyre!("verified data size has no chunk count: {error}"))
+        })?;
+        if end > chunk_count {
+            return Err(ReceiptClientError::ChunkVerify(eyre!(
+                "chunk range {start}..{end} passes the transaction chunk count {chunk_count}"
+            )));
+        }
+        let roots =
+            collect_chunk_roots(self, server, tx_id, ledger, &verified, geometry, start, end)
+                .await?;
+        let bytes = collect_range_bytes(
+            self,
+            server,
+            &consensus,
+            ledger,
+            &verified,
+            chunk_count,
+            start..end,
+            &roots,
+            byte_start,
+            byte_len,
+        )
+        .await?;
+        Ok(VerifiedDataRange {
+            byte_start,
+            bytes,
+            receipt: verified,
+            chunk_range: range,
+        })
+    }
+}
+
+/// The receipt route accepts at most this many chunks in one proof.
+const MAX_RECEIPT_CHUNK_SPAN: u32 = 256;
+
+/// Maximum byte length accepted by [`IrysApiClient::fetch_verified_chunk_range`]
+/// in a single call (64 MiB). Larger reads should chunk or stream in windows of
+/// at most this many bytes.
+pub const MAX_VERIFIED_CHUNK_RANGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Map `[byte_start, byte_start + byte_len)` onto chunk indexes.
+///
+/// The range does not have to start or end on a chunk boundary. The result is
+/// half-open and covers every chunk the bytes touch. An empty length is
+/// rejected before a zero chunk size.
+pub fn chunk_range_for_bytes(
+    byte_start: u64,
+    byte_len: u64,
+    chunk_size: u64,
+    data_size: u64,
+) -> Result<std::ops::Range<u64>, ByteRangeError> {
+    if byte_len == 0 {
+        return Err(ByteRangeError::Empty);
+    }
+    if chunk_size == 0 {
+        return Err(ByteRangeError::ChunkSizeZero);
+    }
+    let end = byte_start
+        .checked_add(byte_len)
+        .ok_or(ByteRangeError::Overflow)?;
+    if end > data_size {
+        return Err(ByteRangeError::PastEnd);
+    }
+    let start_chunk = byte_start / chunk_size;
+    let end_chunk = end.div_ceil(chunk_size);
+    Ok(start_chunk..end_chunk)
+}
+
+#[derive(serde::Deserialize)]
+struct CodedError {
+    code: Option<String>,
+}
+
+/// Incomplete only for the two route error codes under their expected statuses.
+/// The same code under another status, or inside a 200 body, stays a fetch error.
+fn classify_ranged_http(status: crate::StatusCode, body: &[u8]) -> ReceiptClientError {
+    let preview = std::str::from_utf8(body).unwrap_or("peer response is not valid utf-8");
+    let report = eyre!("HTTP {status}: {}", crate::error_body_preview(preview));
+    let expected_code = match status {
+        crate::StatusCode::SERVICE_UNAVAILABLE => {
+            Some(irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE)
+        }
+        crate::StatusCode::BAD_REQUEST => {
+            Some(irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE)
+        }
+        _ => None,
+    };
+    let incomplete = expected_code.is_some_and(|want| {
+        serde_json::from_slice::<CodedError>(body)
+            .ok()
+            .and_then(|err| err.code)
+            .as_deref()
+            == Some(want)
+    });
+    if incomplete {
+        ReceiptClientError::Incomplete(report)
+    } else {
+        ReceiptClientError::Fetch(report)
+    }
+}
+
+async fn get_ranged_json<T: serde::de::DeserializeOwned>(
+    client: &IrysApiClient,
+    url: &crate::Url,
+    cap: u64,
+    on_not_found: impl FnOnce() -> ReceiptClientError,
+) -> Result<T, ReceiptClientError> {
+    let response = client
+        .get_capped(url.as_str(), cap)
+        .await
+        .map_err(ReceiptClientError::Fetch)?;
+    if response.status == crate::StatusCode::NOT_FOUND {
+        return Err(on_not_found());
+    }
+    if response.status != crate::StatusCode::OK {
+        return Err(classify_ranged_http(response.status, &response.body));
+    }
+    let text = std::str::from_utf8(&response.body)
+        .map_err(|_| ReceiptClientError::Fetch(eyre!("peer response is not valid utf-8")))?;
+    if text.trim().is_empty() {
+        return Err(ReceiptClientError::Fetch(eyre!(
+            "HTTP {}: empty body",
+            response.status
+        )));
+    }
+    serde_json::from_str(text).map_err(|_| {
+        ReceiptClientError::Fetch(eyre!(
+            "HTTP {}: {}",
+            response.status,
+            crate::error_body_preview(text)
+        ))
+    })
+}
+
+async fn get_chunk_range_receipt(
+    client: &IrysApiClient,
+    server: SocketAddr,
+    tx_id: H256,
+    ledger: DataLedger,
+    chunk_start: u32,
+    chunk_end: u32,
+) -> Result<TxReceipt, ReceiptClientError> {
+    let ledger_name = crate::receipt_ledger_name(ledger).map_err(ReceiptClientError::Fetch)?;
+    let base = crate::peer_base_url(server).map_err(ReceiptClientError::Fetch)?;
+    let mut url = crate::extend_url(&base, &["tx", &tx_id.to_string(), "receipt"])
+        .map_err(ReceiptClientError::Fetch)?;
+    url.query_pairs_mut()
+        .append_pair("ledger", ledger_name)
+        .append_pair("chunk_start", &chunk_start.to_string())
+        .append_pair("chunk_end", &chunk_end.to_string());
+    let cap = client
+        .max_peer_response_bytes
+        .min(crate::TX_RECEIPT_RESPONSE_CAP);
+    get_ranged_json(client, &url, cap, || {
+        ReceiptClientError::Fetch(eyre!("no chunk-range proof"))
+    })
+    .await
+}
+
+async fn collect_chunk_roots(
+    client: &IrysApiClient,
+    server: SocketAddr,
+    tx_id: H256,
+    ledger: DataLedger,
+    verified: &VerifiedReceipt,
+    geometry: &Geometry,
+    start: u32,
+    end: u32,
+) -> Result<Vec<H256>, ReceiptClientError> {
+    let mut roots = Vec::new();
+    let mut cursor = start;
+    while cursor < end {
+        let window_end = cursor.saturating_add(MAX_RECEIPT_CHUNK_SPAN).min(end);
+        let receipt =
+            get_chunk_range_receipt(client, server, tx_id, ledger, cursor, window_end).await?;
+        let proof = receipt.chunk_range.as_ref().ok_or_else(|| {
+            ReceiptClientError::ChunkVerify(eyre!(
+                "ranged receipt has no chunk range proof for {cursor}..{window_end}"
+            ))
+        })?;
+        // The proof is opened under the verified receipt. Its own data root
+        // and data size are not read.
+        let opened =
+            verify_chunk_range_proof(&verified.verified, proof, cursor, window_end, geometry)
+                .map_err(|error| ReceiptClientError::ChunkVerify(eyre!(error)))?;
+        let expected = usize::try_from(window_end - cursor).unwrap_or(usize::MAX);
+        if opened.roots().len() != expected {
+            return Err(ReceiptClientError::ChunkVerify(eyre!(
+                "opened root count {} does not match {cursor}..{window_end}",
+                opened.roots().len()
+            )));
+        }
+        roots.extend_from_slice(opened.roots());
+        cursor = window_end;
+    }
+    Ok(roots)
+}
+
+fn trusted_packings(config: &ConsensusConfig) -> Vec<PartitionPacking> {
+    let legacy = PartitionPacking::legacy(config);
+    let mut packings = vec![legacy];
+    if let Some(fission) = config.hardforks.fission {
+        let fission_packing = PartitionPacking::Sha256Matrix {
+            iterations: fission.entropy_packing_iterations,
+        };
+        if fission_packing != legacy {
+            packings.push(fission_packing);
+        }
+    }
+    packings
+}
+
+fn check_tx_offset(index: u32, tx_offset: TxChunkOffset) -> Result<(), ReceiptClientError> {
+    if u64::from(tx_offset.0) != u64::from(index) {
+        return Err(ReceiptClientError::ChunkVerify(eyre!(
+            "chunk {index} tx offset {} does not match the requested index",
+            tx_offset.0
+        )));
+    }
+    Ok(())
+}
+
+async fn chunk_body(
+    format: ChunkFormat,
+    index: u32,
+    expected_len: u64,
+    expected_usize: usize,
+    chunk_size: usize,
+    data_size: u64,
+    consensus: &TrustedConsensus,
+) -> Result<Vec<u8>, ReceiptClientError> {
+    match format {
+        ChunkFormat::Unpacked(chunk) => {
+            check_tx_offset(index, chunk.tx_offset)?;
+            Ok(chunk.bytes.0)
+        }
+        ChunkFormat::Packed(mut packed) => {
+            // No packed support is missing trusted data, before the offset,
+            // the length, membership, and unpack.
+            let Some(trusted) = consensus.packing.as_ref() else {
+                return Err(ReceiptClientError::MissingTrustedData(eyre!(
+                    "trusted chain has no packed-chunk support"
+                )));
+            };
+            // Reject a wrong offset before unpack. Unpack trims the last chunk
+            // with `data_size`, so that size has to be the verified one.
+            check_tx_offset(index, packed.tx_offset)?;
+            // `unpack` hashes `packing.iterations` before it looks at the body.
+            // A short body whose missing byte is 0 unpacks to the same plaintext.
+            // The length check and the packing check both run before unpack.
+            let packed_len = packed.bytes.0.len();
+            if packed_len < expected_usize || packed_len > chunk_size {
+                return Err(ReceiptClientError::ChunkVerify(eyre!(
+                    "packed chunk {index} length {packed_len} is outside the verified chunk length {expected_len}..={chunk_size}"
+                )));
+            }
+            // The configured maximum iteration count is the bound. This check
+            // uses that list. It does not read epoch assignments.
+            if !trusted.packings.contains(&packed.packing) {
+                return Err(ReceiptClientError::ChunkVerify(eyre!(
+                    "chunk {index} packing is not a packing from the trusted consensus config"
+                )));
+            }
+            packed.data_size = data_size;
+            let chain_id = consensus.chain_id;
+            // The loop is serial. Unpack still leaves the async worker: the
+            // hash cost belongs on the blocking pool.
+            let unpacked = tokio::task::spawn_blocking(move || {
+                irys_packing::unpack(&packed, chunk_size, chain_id)
+            })
+            .await
+            .map_err(|error| {
+                ReceiptClientError::ChunkVerify(eyre!(
+                    "packed chunk {index} unpack task stopped: {error}"
+                ))
+            })?
+            .map_err(|error| {
+                ReceiptClientError::ChunkVerify(eyre!(
+                    "packed chunk {index} did not unpack: {error}"
+                ))
+            })?;
+            Ok(unpacked.bytes.0)
+        }
+    }
+}
+
+/// Chunk GET for a verified range. Asks for an unpacked copy first and
+/// accepts a packed body. A 404 is incomplete: the range is not all present.
+async fn get_range_chunk(
+    client: &IrysApiClient,
+    server: SocketAddr,
+    ledger: DataLedger,
+    commitment: irys_types::DataCommitment,
+    offset: u32,
+) -> Result<ChunkFormat, ReceiptClientError> {
+    let base = crate::peer_base_url(server).map_err(ReceiptClientError::Fetch)?;
+    let mut url = crate::extend_url(
+        &base,
+        &[
+            "chunk",
+            "data-commitment",
+            &u32::from(ledger).to_string(),
+            &commitment.to_string(),
+            &offset.to_string(),
+        ],
+    )
+    .map_err(ReceiptClientError::Fetch)?;
+    url.query_pairs_mut()
+        .append_pair("format", "prefer-unpacked");
+    get_ranged_json(client, &url, client.max_peer_response_bytes, || {
+        ReceiptClientError::Incomplete(eyre!("chunk {offset} was not found"))
+    })
+    .await
+}
+
+async fn collect_range_bytes(
+    client: &IrysApiClient,
+    server: SocketAddr,
+    consensus: &TrustedConsensus,
+    ledger: DataLedger,
+    verified: &VerifiedReceipt,
+    chunk_count: u32,
+    chunk_range: std::ops::Range<u32>,
+    roots: &[H256],
+    byte_start: u64,
+    byte_len: u64,
+) -> Result<Vec<u8>, ReceiptClientError> {
+    let geometry = &consensus.geometry;
+    let chunk_size = geometry.chunk_size();
+    let chunk_size_usize = usize::try_from(chunk_size)
+        .map_err(|_| missing(eyre!("trusted chunk size does not fit usize")))?;
+    debug_assert!(byte_len <= MAX_VERIFIED_CHUNK_RANGE_BYTES);
+    let byte_len_usize = usize::try_from(byte_len).map_err(|_| {
+        ReceiptClientError::ChunkVerify(eyre!("requested length does not fit in memory"))
+    })?;
+    // The commitment is derived from the verified root and size. The chunk
+    // JSON does not choose it.
+    let commitment = irys_types::data_tree::data_commitment(
+        geometry,
+        verified.data_root(),
+        verified.data_size(),
+    );
+    let mut out = Vec::with_capacity(byte_len_usize);
+    for (index, root) in chunk_range.zip(roots) {
+        let expected_len = geometry
+            .chunk_len(verified.data_size(), index)
+            .map_err(|error| {
+                ReceiptClientError::ChunkVerify(eyre!(
+                    "chunk {index} has no verified length: {error}"
+                ))
+            })?;
+        let expected_usize = usize::try_from(expected_len).map_err(|_| {
+            ReceiptClientError::ChunkVerify(eyre!("chunk {index} length does not fit usize"))
+        })?;
+        let format = get_range_chunk(client, server, ledger, commitment, index).await?;
+        let body = chunk_body(
+            format,
+            index,
+            expected_len,
+            expected_usize,
+            chunk_size_usize,
+            verified.data_size(),
+            consensus,
+        )
+        .await?;
+        // Spec §5 and §9: the last chunk's byte length proves the data size.
+        // Check the length before the root. A body of another length can share
+        // a root that no honest upload of this size has.
+        if body.len() != expected_usize {
+            if index + 1 == chunk_count {
+                return Err(ReceiptClientError::ChunkVerify(eyre!(
+                    "last chunk {index} length {} does not prove data size {}",
+                    body.len(),
+                    verified.data_size()
+                )));
+            }
+            return Err(ReceiptClientError::ChunkVerify(eyre!(
+                "chunk {index} length {} is not the verified chunk length {expected_len}",
+                body.len()
+            )));
+        }
+        let opened = irys_data_tree::chunk_root(geometry, &body).map_err(|error| {
+            ReceiptClientError::ChunkVerify(eyre!("chunk {index} bytes are not a chunk: {error}"))
+        })?;
+        if H256(*opened.as_bytes()) != *root {
+            return Err(ReceiptClientError::ChunkVerify(eyre!(
+                "chunk {index} bytes do not match the verified chunk root"
+            )));
+        }
+        let chunk_start = u64::from(index) * chunk_size;
+        let from = byte_start.saturating_sub(chunk_start) as usize;
+        let to = ((byte_start + byte_len).min(chunk_start + expected_len) - chunk_start) as usize;
+        out.extend_from_slice(&body[from..to]);
+    }
+    if out.len() != byte_len_usize {
+        return Err(ReceiptClientError::ChunkVerify(eyre!(
+            "verified bytes are {} bytes, not the requested {byte_len}",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 /// Final only when the trusted receipt names `block_hash` and says final.
@@ -477,15 +1045,18 @@ enum IndexLookup {
 
 #[async_trait::async_trait]
 impl TrustedChain for HttpTrustedChain {
-    async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
-        self.consensus_config()
-            .await?
+    async fn consensus(&self) -> Result<TrustedConsensus, ReceiptClientError> {
+        let config = self.consensus_config().await?;
+        let geometry = config
             .data_tree_geometry()
-            .map_err(|error| missing(eyre!("trusted consensus geometry is invalid: {error}")))
-    }
-
-    async fn chain_id(&self) -> Result<u64, ReceiptClientError> {
-        Ok(self.consensus_config().await?.chain_id)
+            .map_err(|error| missing(eyre!("trusted consensus geometry is invalid: {error}")))?;
+        Ok(TrustedConsensus {
+            geometry,
+            chain_id: config.chain_id,
+            packing: Some(TrustedPacking {
+                packings: trusted_packings(&config),
+            }),
+        })
     }
 
     async fn canonical_block(
@@ -619,7 +1190,7 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn read_http_target(stream: &mut TcpStream) -> String {
         let _ = stream.set_nonblocking(false);
@@ -704,8 +1275,11 @@ mod tests {
                             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
-                        stream.write_all(hdr.as_bytes()).unwrap();
-                        stream.write_all(&body).unwrap();
+                        // A client that timed out already closed the socket.
+                        if stream.write_all(hdr.as_bytes()).is_err() {
+                            continue;
+                        }
+                        let _ = stream.write_all(&body);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
@@ -859,17 +1433,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl TrustedChain for MockTrust {
-        async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
+        async fn consensus(&self) -> Result<TrustedConsensus, ReceiptClientError> {
             match self {
-                Self::MustNotBeCalled => panic!("transport error must not read trusted geometry"),
-                Self::Scripted { .. } | Self::Failing => Ok(Geometry::MAINNET),
-            }
-        }
-
-        async fn chain_id(&self) -> Result<u64, ReceiptClientError> {
-            match self {
-                Self::MustNotBeCalled => panic!("transport error must not read trusted chain id"),
-                Self::Scripted { .. } | Self::Failing => Ok(ConsensusConfig::testing().chain_id),
+                Self::MustNotBeCalled => panic!("transport error must not read trusted consensus"),
+                Self::Scripted { .. } | Self::Failing => Ok(TrustedConsensus {
+                    geometry: Geometry::MAINNET,
+                    chain_id: ConsensusConfig::testing().chain_id,
+                    packing: None,
+                }),
             }
         }
 
@@ -1582,19 +2153,19 @@ mod tests {
         header: IrysBlockHeader,
         full_header_calls: AtomicUsize,
         header_proof_calls: AtomicUsize,
-        chain_id_calls: AtomicUsize,
+        consensus_calls: AtomicUsize,
         trusted_receipt_calls: AtomicUsize,
     }
 
     #[async_trait::async_trait]
     impl TrustedChain for LightCapableTrust {
-        async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
-            Ok(self.geometry)
-        }
-
-        async fn chain_id(&self) -> Result<u64, ReceiptClientError> {
-            self.chain_id_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(self.chain_id)
+        async fn consensus(&self) -> Result<TrustedConsensus, ReceiptClientError> {
+            self.consensus_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TrustedConsensus {
+                geometry: self.geometry,
+                chain_id: self.chain_id,
+                packing: None,
+            })
         }
 
         async fn canonical_block(
@@ -1647,7 +2218,7 @@ mod tests {
             header,
             full_header_calls: AtomicUsize::new(0),
             header_proof_calls: AtomicUsize::new(0),
-            chain_id_calls: AtomicUsize::new(0),
+            consensus_calls: AtomicUsize::new(0),
             trusted_receipt_calls: AtomicUsize::new(0),
         };
         let srv = serve_json(&receipt);
@@ -1667,11 +2238,7 @@ mod tests {
             0,
             "V2 receipt with headerProof must not fetch full header"
         );
-        assert_eq!(
-            trust.chain_id_calls.load(Ordering::SeqCst),
-            0,
-            "header proof verification does not need chain_id"
-        );
+        assert_eq!(trust.consensus_calls.load(Ordering::SeqCst), 1);
         assert_eq!(trust.trusted_receipt_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1685,7 +2252,7 @@ mod tests {
             header,
             full_header_calls: AtomicUsize::new(0),
             header_proof_calls: AtomicUsize::new(0),
-            chain_id_calls: AtomicUsize::new(0),
+            consensus_calls: AtomicUsize::new(0),
             trusted_receipt_calls: AtomicUsize::new(0),
         };
         let srv = serve_json(&receipt);
@@ -1701,7 +2268,7 @@ mod tests {
         assert_eq!(verified.status(), TxReceiptStatus::Final);
         assert_eq!(trust.header_proof_calls.load(Ordering::SeqCst), 0);
         assert_eq!(trust.full_header_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(trust.chain_id_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(trust.consensus_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1746,7 +2313,7 @@ mod tests {
             header,
             full_header_calls: AtomicUsize::new(0),
             header_proof_calls: AtomicUsize::new(0),
-            chain_id_calls: AtomicUsize::new(0),
+            consensus_calls: AtomicUsize::new(0),
             trusted_receipt_calls: AtomicUsize::new(0),
         };
         let srv = serve_json(&receipt);
@@ -1851,5 +2418,1287 @@ mod tests {
             ),
             "expected Version2HeaderRequired, got: {err:?}"
         );
+    }
+
+    /// Chain id the packed-chunk fixture is built with. Testing consensus uses it.
+    const TEST_CHAIN_ID: u64 = 1270;
+
+    fn independent_chunk_oracle(
+        byte_start: u64,
+        byte_len: u64,
+        chunk_size: u64,
+        data_size: u64,
+    ) -> Option<std::ops::Range<u64>> {
+        if byte_len == 0 || chunk_size == 0 {
+            return None;
+        }
+        let end = byte_start.checked_add(byte_len)?;
+        if end > data_size {
+            return None;
+        }
+        // Derive the exclusive chunk end from the last covered byte rather than `div_ceil`.
+        let start_chunk = byte_start / chunk_size;
+        let end_chunk = ((end - 1) / chunk_size) + 1;
+        Some(start_chunk..end_chunk)
+    }
+
+    #[test]
+    fn chunk_range_for_bytes_covers_alignment_and_rejection() {
+        // Break: treating the byte range as already aligned, or accepting an
+        // empty, overflowing, or past-the-end range. Chunk size 32, data 80:
+        // three chunks, and the last chunk is 16 bytes.
+        const CHUNK: u64 = 32;
+        const SIZE: u64 = 80;
+        for (start, len, want) in [
+            (0, 32, 0..1),
+            (4, 10, 0..1),
+            (20, 20, 0..2),
+            (60, 10, 1..3),
+            (70, 10, 2..3),
+            (0, 80, 0..3),
+        ] {
+            assert_eq!(
+                chunk_range_for_bytes(start, len, CHUNK, SIZE),
+                Ok(want),
+                "bytes {start}..{}",
+                start + len
+            );
+        }
+        for (start, len, chunk, want) in [
+            (0, 0, CHUNK, ByteRangeError::Empty),
+            // Empty wins over a zero chunk size. The range has no bytes to map.
+            (0, 0, 0, ByteRangeError::Empty),
+            (80, 0, CHUNK, ByteRangeError::Empty),
+            (70, 11, CHUNK, ByteRangeError::PastEnd),
+            (70, 20, CHUNK, ByteRangeError::PastEnd),
+            (80, 1, CHUNK, ByteRangeError::PastEnd),
+            (u64::MAX, 1, CHUNK, ByteRangeError::Overflow),
+            (u64::MAX - 5, 10, CHUNK, ByteRangeError::Overflow),
+            (0, 1, 0, ByteRangeError::ChunkSizeZero),
+        ] {
+            assert_eq!(
+                chunk_range_for_bytes(start, len, chunk, SIZE),
+                Err(want),
+                "start={start} len={len} chunk={chunk}"
+            );
+        }
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn chunk_range_for_bytes_matches_an_independent_oracle(
+            byte_start in any::<u64>(),
+            byte_len in any::<u64>(),
+            chunk_size in any::<u64>(),
+            data_size in any::<u64>(),
+        ) {
+            let got = chunk_range_for_bytes(byte_start, byte_len, chunk_size, data_size);
+            let expect = independent_chunk_oracle(byte_start, byte_len, chunk_size, data_size);
+            match expect {
+                Some(want) => prop_assert_eq!(got.unwrap(), want),
+                None => prop_assert!(got.is_err(), "expected an error, got {got:?}"),
+            }
+        }
+    }
+
+    struct Uploaded {
+        bytes: Vec<u8>,
+        receipt: irys_types::TxReceipt,
+        tree: irys_data_tree::DataTree,
+    }
+
+    struct ScriptedTrust {
+        geometry: Geometry,
+        block_hash: H256,
+        canonical: TrustedCanonicalBlock,
+        trusted_block_hash: Option<H256>,
+        trusted_status: TxReceiptStatus,
+        packing: Option<TrustedPacking>,
+    }
+
+    impl ScriptedTrust {
+        fn with_packing(mut self, iterations: &[u32]) -> Self {
+            self.packing = Some(TrustedPacking {
+                packings: iterations
+                    .iter()
+                    .map(|&iterations| PartitionPacking::Sha256Matrix { iterations })
+                    .collect(),
+            });
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TrustedChain for ScriptedTrust {
+        async fn consensus(&self) -> Result<TrustedConsensus, ReceiptClientError> {
+            Ok(TrustedConsensus {
+                geometry: self.geometry,
+                chain_id: TEST_CHAIN_ID,
+                packing: self.packing.clone(),
+            })
+        }
+
+        async fn canonical_block(
+            &self,
+            block_hash: H256,
+            _: DataLedger,
+        ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError> {
+            Ok((block_hash == self.block_hash).then(|| self.canonical.clone()))
+        }
+
+        async fn trusted_receipt(
+            &self,
+            _: H256,
+            _: DataLedger,
+        ) -> Result<Option<TrustedReceipt>, ReceiptClientError> {
+            Ok(self.trusted_block_hash.map(|block_hash| TrustedReceipt {
+                block_hash,
+                status: self.trusted_status,
+            }))
+        }
+    }
+
+    /// One tested upload. The receipt proves this data root and size.
+    fn upload(len: usize) -> (Uploaded, ScriptedTrust) {
+        assert!(len > 0, "an empty upload has no tree");
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| u8::try_from(i % 251).expect("byte"))
+            .collect();
+        upload_bytes(bytes)
+    }
+
+    fn upload_bytes(bytes: Vec<u8>) -> (Uploaded, ScriptedTrust) {
+        assert!(!bytes.is_empty(), "an empty upload has no tree");
+        let geometry = Geometry::TESTING;
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &bytes).expect("tree");
+        let data_root = irys_types::DataRoot(H256(*tree.data_root().as_bytes()));
+        let mut tx = irys_types::DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(0x21);
+        tx.data_root = data_root;
+        tx.data_size = tree.data_size();
+        tx.prefix_size = 0;
+        tx.metadata_format = 0;
+        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx),
+            geometry.chunk_size(),
+        )
+        .expect("tx root");
+        let block_hash = H256::repeat_byte(0x44);
+        let receipt = irys_types::TxReceipt {
+            proof: irys_types::TxInclusionProof {
+                block_hash,
+                ledger_id: u32::from(DataLedger::Submit),
+                tx_id: tx.id,
+                leaf_index: 0,
+                leaf_count: 1,
+                data_root,
+                data_size: tree.data_size(),
+                prefix_size: 0,
+                metadata_format: 0,
+                tx_path: irys_types::Base64(proofs[0].proof.clone()),
+                header_proof: None,
+            },
+            chunk_range: None,
+            status: TxReceiptStatus::Pending,
+        };
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash,
+            canonical: TrustedCanonicalBlock::Indexed {
+                height: 8,
+                anchor: TxRootAnchor {
+                    block_hash,
+                    ledger_id: u32::from(DataLedger::Submit),
+                    tx_root,
+                    total_chunks: u64::from(tree.chunk_count()),
+                },
+            },
+            trusted_block_hash: Some(block_hash),
+            trusted_status: TxReceiptStatus::Final,
+            packing: None,
+        };
+        (
+            Uploaded {
+                bytes,
+                receipt,
+                tree,
+            },
+            trust,
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    enum RangeFault {
+        None,
+        FlipByte {
+            index: u32,
+            at: usize,
+        },
+        Shorten {
+            index: u32,
+        },
+        DamageProof,
+        OtherRange,
+        PlacementStopped,
+        CacheLimit,
+        OtherUnavailable,
+        LieDataSize,
+        Packed,
+        PackedTooLong,
+        PackedLieSize,
+        /// Pack with this count. The count is small enough to build the body.
+        PackedIterations(u32),
+        /// Claim a huge count on an otherwise normal body. Do not hash it here.
+        PackedHugeIterations,
+        /// Drop the last byte of the packed data prefix.
+        PackedOmitFinalPrefixByte,
+        /// Drop the first packed byte. The body stays at least `chunk_len`.
+        PackedDropFirst,
+        WrongOffset,
+        MissingProof,
+        /// Even chunk indexes stay unpacked. Odd indexes are packed.
+        MixedBodies,
+        /// The second 256-chunk window returns the placement stop.
+        StopSecondWindow,
+        /// The second 256-chunk window returns the cache limit.
+        CacheSecondWindow,
+        /// Hold the chunk response longer than the client timeout.
+        DelayChunk,
+        /// Damage the proof of the second window only.
+        DamageSecondWindow,
+        /// Index 0 uses fission iterations. Index 1 uses the legacy count.
+        DistinctPackings,
+        /// One chunk index answers 404. The other chunks stay honest.
+        MissingChunk {
+            index: u32,
+        },
+    }
+
+    fn coded_error_body(message: &str, code: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "error": message, "code": code }))
+            .expect("error json")
+    }
+
+    fn placement_stop_response() -> (u16, Vec<u8>) {
+        (
+            503,
+            coded_error_body(
+                &irys_domain::PlacementSearchIncomplete.to_string(),
+                irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE,
+            ),
+        )
+    }
+
+    fn cache_limit_response() -> (u16, Vec<u8>) {
+        (
+            400,
+            coded_error_body(
+                &irys_domain::CachedChunkReceiptLimit.to_string(),
+                irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE,
+            ),
+        )
+    }
+
+    fn bogus_root() -> irys_types::DataRoot {
+        irys_types::DataRoot(H256::repeat_byte(0x5a))
+    }
+
+    fn query_u32(target: &str, key: &str) -> Option<u32> {
+        let value = query_usize(target, key)?;
+        u32::try_from(value).ok()
+    }
+
+    fn chunk_bytes_at(bytes: &[u8], index: u32) -> Vec<u8> {
+        let chunk = usize::try_from(Geometry::TESTING.chunk_size()).expect("chunk size");
+        let start = usize::try_from(index).expect("index") * chunk;
+        let end = (start + chunk).min(bytes.len());
+        bytes[start..end].to_vec()
+    }
+
+    fn unpacked_body(data_size: u64, bytes: &[u8], offset: u32) -> Vec<u8> {
+        let chunk = irys_types::ChunkFormat::Unpacked(irys_types::UnpackedChunk {
+            data_root: bogus_root(),
+            data_size,
+            data_path: irys_types::Base64(Vec::new()),
+            bytes: irys_types::Base64(bytes.to_vec()),
+            tx_offset: irys_types::TxChunkOffset(offset),
+        });
+        serde_json::to_vec(&chunk).expect("chunk json")
+    }
+
+    fn packed_chunk(
+        index: u32,
+        data_size: u64,
+        bytes: &[u8],
+        too_long: bool,
+        iterations: u32,
+        hash_byte: u8,
+    ) -> irys_types::PackedChunk {
+        let chunk_size = usize::try_from(Geometry::TESTING.chunk_size()).expect("chunk size");
+        let packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations };
+        let address = irys_types::IrysAddress::repeat_byte(0xab);
+        let partition_offset = irys_types::storage::PartitionChunkOffset(3);
+        let partition_hash = H256::repeat_byte(hash_byte);
+        let mut entropy = Vec::with_capacity(chunk_size);
+        irys_packing::compute_entropy(
+            packing,
+            address,
+            u64::from(partition_offset.0),
+            partition_hash,
+            chunk_size,
+            &mut entropy,
+            TEST_CHAIN_ID,
+        );
+        let mut packed = irys_packing::packing_xor_vec_u8(entropy, bytes).expect("pack");
+        if too_long {
+            packed.push(0);
+        }
+        irys_types::PackedChunk {
+            data_root: bogus_root(),
+            data_size,
+            data_path: irys_types::Base64(Vec::new()),
+            bytes: irys_types::Base64(packed),
+            packing_address: address,
+            partition_offset,
+            tx_offset: irys_types::TxChunkOffset(index),
+            partition_hash,
+            packing,
+        }
+    }
+
+    fn ranged_response(upload: &Uploaded, target: &str, fault: RangeFault) -> (u16, Vec<u8>) {
+        match fault {
+            RangeFault::PlacementStopped => return placement_stop_response(),
+            RangeFault::CacheLimit => return cache_limit_response(),
+            RangeFault::OtherUnavailable => return (503, b"Canonical chain is empty".to_vec()),
+            RangeFault::MissingProof => return (404, Vec::new()),
+            RangeFault::StopSecondWindow | RangeFault::CacheSecondWindow
+                if query_u32(target, "chunk_start").unwrap_or(0) >= MAX_RECEIPT_CHUNK_SPAN =>
+            {
+                return if matches!(fault, RangeFault::StopSecondWindow) {
+                    placement_stop_response()
+                } else {
+                    cache_limit_response()
+                };
+            }
+            _ => {}
+        }
+        let asked_start = query_u32(target, "chunk_start").expect("chunk_start");
+        let asked_end = query_u32(target, "chunk_end").expect("chunk_end");
+        let (start, end) = if matches!(fault, RangeFault::OtherRange) {
+            if asked_start == 0 { (1, 2) } else { (0, 1) }
+        } else {
+            (asked_start, asked_end)
+        };
+        let mut proof = upload
+            .tree
+            .chunk_root_range_proof(start, end - start)
+            .expect("range proof")
+            .into_bytes();
+        if matches!(fault, RangeFault::DamageProof)
+            || (matches!(fault, RangeFault::DamageSecondWindow) && start >= MAX_RECEIPT_CHUNK_SPAN)
+        {
+            proof[0] ^= 0xff;
+        }
+        let mut receipt = upload.receipt.clone();
+        receipt.chunk_range = Some(irys_types::ChunkRangeProof {
+            chunk_start: start,
+            chunk_end: end,
+            proof: irys_types::Base64(proof),
+        });
+        (200, serde_json::to_vec(&receipt).expect("ranged receipt"))
+    }
+
+    fn chunk_response(upload: &Uploaded, target: &str, fault: RangeFault) -> (u16, Vec<u8>) {
+        let index: u32 = request_segment(target).parse().expect("chunk offset");
+        if let RangeFault::MissingChunk { index: missing } = fault
+            && missing == index
+        {
+            return (404, Vec::new());
+        }
+        if matches!(fault, RangeFault::DelayChunk) {
+            std::thread::sleep(crate::CLIENT_TIMEOUT + Duration::from_secs(1));
+        }
+        let mut bytes = chunk_bytes_at(&upload.bytes, index);
+        let mut data_size = upload.receipt.proof.data_size;
+        let mut offset = index;
+        match fault {
+            RangeFault::FlipByte { index: flipped, at } if flipped == index => bytes[at] ^= 0xff,
+            RangeFault::Shorten { index: shortened } if shortened == index => {
+                bytes.pop();
+            }
+            RangeFault::LieDataSize => data_size = 1,
+            RangeFault::WrongOffset => offset = index + 1,
+            RangeFault::Packed
+            | RangeFault::PackedTooLong
+            | RangeFault::PackedLieSize
+            | RangeFault::PackedIterations(_)
+            | RangeFault::PackedHugeIterations
+            | RangeFault::PackedOmitFinalPrefixByte
+            | RangeFault::PackedDropFirst
+            | RangeFault::DistinctPackings => {
+                let (iterations, hash_byte) = match fault {
+                    RangeFault::PackedIterations(iterations) => (iterations, 0xcd),
+                    RangeFault::DistinctPackings if index == 0 => (2, 0x11),
+                    RangeFault::DistinctPackings => (1, 0x22),
+                    _ => (1, 0xcd),
+                };
+                let mut packed = packed_chunk(
+                    index,
+                    if matches!(fault, RangeFault::PackedLieSize) {
+                        1
+                    } else {
+                        data_size
+                    },
+                    &bytes,
+                    matches!(fault, RangeFault::PackedTooLong),
+                    iterations,
+                    hash_byte,
+                );
+                if matches!(fault, RangeFault::PackedHugeIterations) {
+                    packed.packing =
+                        irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                            iterations: 200_000_000,
+                        };
+                }
+                if matches!(fault, RangeFault::PackedOmitFinalPrefixByte) {
+                    let slot = usize::try_from(Geometry::TESTING.chunk_size()).expect("slot");
+                    let start = usize::try_from(index).expect("index") * slot;
+                    let prefix = (usize::try_from(data_size).expect("size") - start).min(slot);
+                    packed.bytes.0.truncate(prefix - 1);
+                }
+                if matches!(fault, RangeFault::PackedDropFirst) {
+                    packed.bytes.0.remove(0);
+                }
+                let body =
+                    serde_json::to_vec(&irys_types::ChunkFormat::Packed(packed)).expect("packed");
+                return (200, body);
+            }
+            RangeFault::MixedBodies if index % 2 == 1 => {
+                let packed = packed_chunk(index, data_size, &bytes, false, 1, 0xcd);
+                let body =
+                    serde_json::to_vec(&irys_types::ChunkFormat::Packed(packed)).expect("packed");
+                return (200, body);
+            }
+            _ => {}
+        }
+        (200, unpacked_body(data_size, &bytes, offset))
+    }
+
+    fn serve_chunks(upload: Uploaded, fault: RangeFault) -> RecordedServer {
+        let plain = serde_json::to_vec(&upload.receipt).expect("receipt json");
+        serve_recorded(move |target| {
+            if target.contains("/receipt") {
+                if target.contains("chunk_start=") {
+                    return ranged_response(&upload, target, fault);
+                }
+                return (200, plain.clone());
+            }
+            if target.contains("/chunk/") {
+                return chunk_response(&upload, target, fault);
+            }
+            (404, Vec::new())
+        })
+    }
+
+    async fn fetch_at(
+        server: &RecordedServer,
+        trust: &impl TrustedChain,
+        tx_id: H256,
+        start: u64,
+        len: u64,
+    ) -> Result<VerifiedDataRange, ReceiptClientError> {
+        IrysApiClient::default()
+            .fetch_verified_chunk_range(server.addr(), trust, tx_id, DataLedger::Submit, start, len)
+            .await
+    }
+
+    fn expect_chunk_verify(result: Result<VerifiedDataRange, ReceiptClientError>) -> String {
+        match result {
+            Err(ReceiptClientError::ChunkVerify(error)) => error.to_string(),
+            other => panic!("expected chunk verification to fail, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_range_verifies_via_header_proof() {
+        let (mut upload, scripted) = upload(80);
+        let original = upload.bytes.clone();
+        let geometry = Geometry::TESTING;
+        let ledger = DataLedger::Submit;
+        let tx_id = upload.receipt.proof.tx_id;
+        let TrustedCanonicalBlock::Indexed { anchor, .. } = scripted.canonical else {
+            panic!("upload trust is indexed");
+        };
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.data_ledgers = vec![irys_types::DataTransactionLedger {
+            ledger_id: anchor.ledger_id,
+            tx_root: anchor.tx_root,
+            tx_ids: irys_types::H256List(vec![tx_id]),
+            total_chunks: anchor.total_chunks,
+            ..Default::default()
+        }];
+        let inner = match header {
+            IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
+        };
+        header = IrysBlockHeader::V2(inner);
+        let config = ConsensusConfig::testing();
+        irys_types::irys::IrysSigner::random_signer(&config)
+            .sign_block_header(&mut header)
+            .expect("sign block header");
+        let header_proof =
+            irys_types::BlockHeaderProof::from_header(&header, ledger, config.chain_id)
+                .expect("v2 block header proof");
+        upload.receipt.proof.block_hash = header.block_hash();
+        upload.receipt.proof.header_proof = Some(header_proof);
+
+        let trust = LightCapableTrust {
+            geometry,
+            chain_id: config.chain_id,
+            header,
+            full_header_calls: AtomicUsize::new(0),
+            header_proof_calls: AtomicUsize::new(0),
+            consensus_calls: AtomicUsize::new(0),
+            trusted_receipt_calls: AtomicUsize::new(0),
+        };
+        let srv = serve_chunks(upload, RangeFault::None);
+        let got = fetch_at(&srv, &trust, tx_id, 17, 50)
+            .await
+            .expect("chunk range verifies via header proof");
+        srv.shutdown();
+
+        assert_eq!(got.bytes, &original[17..67]);
+        assert_eq!(got.receipt.status(), TxReceiptStatus::Final);
+        assert_eq!(trust.header_proof_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(trust.full_header_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn chunk_range_bytes_match_the_requested_slice() {
+        // Break: returning bytes from the wrong offset, cutting the chunk
+        // before the root check, or omitting `format=prefer-unpacked`.
+        let (upload, trust) = upload(80);
+        let original = upload.bytes.clone();
+        let tx_id = upload.receipt.proof.tx_id;
+        let data_root = upload.receipt.proof.data_root;
+        let data_size = upload.receipt.proof.data_size;
+        let server = serve_chunks(upload, RangeFault::None);
+        for (start, len, chunks) in [(4, 10, 0..1), (20, 20, 0..2), (70, 10, 2..3), (0, 80, 0..3)] {
+            let got = fetch_at(&server, &trust, tx_id, start, len)
+                .await
+                .expect("range verifies");
+            let from = usize::try_from(start).expect("start");
+            let to = usize::try_from(start + len).expect("end");
+            assert_eq!(got.byte_start(), start);
+            assert_eq!(got.bytes(), &original[from..to]);
+            assert_eq!(got.chunk_range(), chunks);
+            assert_eq!(got.receipt().tx_id(), tx_id);
+            assert_eq!(got.receipt().data_size(), data_size);
+        }
+        let paths = server.shutdown();
+        let commitment =
+            irys_types::data_tree::data_commitment(&Geometry::TESTING, data_root, data_size);
+        let bogus =
+            irys_types::data_tree::data_commitment(&Geometry::TESTING, bogus_root(), data_size);
+        let chunk_paths: Vec<&String> = paths
+            .iter()
+            .filter(|path| path.contains("/chunk/"))
+            .collect();
+        assert!(!chunk_paths.is_empty(), "{paths:?}");
+        for path in chunk_paths {
+            assert!(
+                path.contains(&format!("/chunk/data-commitment/1/{commitment}/")),
+                "{path}"
+            );
+            assert!(!path.contains(&bogus.to_string()), "{path}");
+            assert!(
+                path.contains("format=prefer-unpacked"),
+                "chunk GET must ask for unpacked first: {path}"
+            );
+        }
+    }
+
+    #[rstest]
+    // Byte 0 is outside bytes 4..8; a flip there must still fail the chunk root.
+    #[case::outside_slice(80, RangeFault::FlipByte { index: 0, at: 0 }, 4, 4, false, &["do not match the verified chunk root"], &[])]
+    // Last chunk's length proves data_size; a short last chunk must fail on length.
+    #[case::short_last_chunk(80, RangeFault::Shorten { index: 2 }, 70, 10, false, &["does not prove data size"], &[])]
+    // Short middle chunk must fail on length, not root mismatch.
+    #[case::short_middle_chunk(80, RangeFault::Shorten { index: 0 }, 0, 32, false, &["length"], &["do not match"])]
+    #[case::flipped_chunk_byte(80, RangeFault::FlipByte { index: 1, at: 0 }, 32, 32, false, &["do not match the verified chunk root"], &[])]
+    #[case::damaged_proof(80, RangeFault::DamageProof, 32, 32, false, &[], &[])]
+    #[case::wrong_tx_offset(80, RangeFault::WrongOffset, 0, 32, false, &["tx offset"], &[])]
+    // First-byte drop shifts the packed body while staying inside chunk_len..=chunk_size.
+    #[case::packed_drop_first(80, RangeFault::PackedDropFirst, 70, 10, true, &["do not match"], &["outside"])]
+    #[case::packed_too_long(32, RangeFault::PackedTooLong, 0, 32, true, &["outside the verified chunk length"], &[])]
+    // Untrusted iteration count must be rejected before unpack (not root mismatch).
+    #[case::packed_untrusted_iters(32, RangeFault::PackedIterations(2), 0, 32, true, &["packing"], &["do not match", "did not unpack"])]
+    // Huge iteration count must be rejected before unpack without hashing.
+    #[case::packed_huge_iters(32, RangeFault::PackedHugeIterations, 0, 32, true, &["packing"], &["did not unpack"])]
+    #[tokio::test]
+    async fn chunk_range_rejections(
+        #[case] size: usize,
+        #[case] fault: RangeFault,
+        #[case] start: u64,
+        #[case] len: u64,
+        #[case] with_packing: bool,
+        #[case] must_contain: &[&str],
+        #[case] must_not_contain: &[&str],
+    ) {
+        let (upload, mut trust) = upload(size);
+        if with_packing {
+            trust = trust.with_packing(&[1]);
+        }
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, fault);
+        let started = Instant::now();
+        let got = fetch_at(&server, &trust, tx_id, start, len).await;
+        let elapsed = started.elapsed();
+        server.shutdown();
+        if matches!(fault, RangeFault::PackedHugeIterations) {
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "a huge iteration count was hashed: {elapsed:?}"
+            );
+        }
+        let text = expect_chunk_verify(got);
+        for needle in must_contain {
+            assert!(text.contains(needle), "expected {needle:?} in {text}");
+        }
+        for forbidden in must_not_contain {
+            assert!(
+                !text.contains(forbidden),
+                "unexpected {forbidden:?} in {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_range_other_range_proof_fails() {
+        // The server returns a valid proof for 0..1. The request is chunk 1.
+        // Trusting the proof's own bounds would open that proof and then GET
+        // a chunk. The client must reject the range first.
+        let (upload, trust) = upload(80);
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, RangeFault::OtherRange);
+        let got = fetch_at(&server, &trust, tx_id, 32, 32).await;
+        let paths = server.shutdown();
+        let chunk_gets = paths.iter().filter(|path| path.contains("/chunk/")).count();
+        assert_eq!(chunk_gets, 0, "{paths:?}");
+        let text = expect_chunk_verify(got);
+        assert!(
+            text.contains("chunk range proof covers 0..1, not 1..2"),
+            "{text}"
+        );
+    }
+
+    #[rstest]
+    // Break: mapping a 404 on the ranged receipt to NotFound, or treating every 503 as incomplete.
+    #[case::missing_proof(RangeFault::MissingProof, Some("no chunk-range proof"), None)]
+    #[case::other_503(RangeFault::OtherUnavailable, None, Some("incomplete"))]
+    #[tokio::test]
+    async fn chunk_range_ranged_receipt_fetch_errors(
+        #[case] fault: RangeFault,
+        #[case] must_contain: Option<&str>,
+        #[case] must_not_contain: Option<&str>,
+    ) {
+        let (upload, trust) = upload(80);
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, fault);
+        let got = fetch_at(&server, &trust, tx_id, 0, 32).await;
+        let paths = server.shutdown();
+        // The ranged request has to happen so a stub cannot look like this fetch error.
+        assert!(
+            paths.iter().any(|path| path.contains("chunk_start=")),
+            "{paths:?}"
+        );
+        match got {
+            Err(error @ ReceiptClientError::Fetch(_)) => {
+                let text = error.to_string();
+                if let Some(needle) = must_contain {
+                    assert!(text.contains(needle), "{text}");
+                }
+                if let Some(forbidden) = must_not_contain {
+                    assert!(!text.contains(forbidden), "{text}");
+                }
+            }
+            other => panic!("expected a fetch error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_range_over_256_chunks_is_split() {
+        // A chain test of 257 chunks is too large for one partition here.
+        // The mock still requires two proof windows, and the bytes must match.
+        let chunk = Geometry::TESTING.chunk_size();
+        let len = usize::try_from(chunk * 256 + 1).expect("len");
+        let (upload, trust) = upload(len);
+        let original = upload.bytes.clone();
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, RangeFault::None);
+        let got = fetch_at(&server, &trust, tx_id, 0, original.len() as u64)
+            .await
+            .expect("split range verifies");
+        assert_eq!(got.bytes(), original.as_slice());
+        assert_eq!(got.chunk_range(), 0..257);
+        let paths = server.shutdown();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("chunk_start=0&chunk_end=256")),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("chunk_start=256&chunk_end=257")),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .all(|path| !path.contains("chunk_start=0&chunk_end=257")),
+            "{paths:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::placement_stop(80, RangeFault::PlacementStopped, 32)]
+    #[case::cache_limit(80, RangeFault::CacheLimit, 32)]
+    #[case::missing_chunk(64, RangeFault::MissingChunk { index: 1 }, 64)]
+    #[tokio::test]
+    async fn chunk_range_server_incomplete_routes(
+        #[case] size: usize,
+        #[case] fault: RangeFault,
+        #[case] len: u64,
+    ) {
+        let (upload, trust) = upload(size);
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, fault);
+        let got = fetch_at(&server, &trust, tx_id, 0, len).await;
+        server.shutdown();
+        assert!(
+            matches!(got, Err(ReceiptClientError::Incomplete(_))),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn classify_ranged_http_rejects_mismatched_status_or_field() {
+        // Break: accepting either error code under the wrong status, inside a 200 body, or in another JSON field.
+        use crate::StatusCode;
+        use irys_api_server::error::{
+            CACHE_CHUNK_LIMIT_ERROR_CODE as CACHE_CODE,
+            PLACEMENT_SEARCH_STOPPED_ERROR_CODE as PLACEMENT_CODE,
+        };
+        let cases = [
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                coded_error_body("stopped", PLACEMENT_CODE),
+                "500",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                coded_error_body("limit", CACHE_CODE),
+                "500",
+            ),
+            (
+                StatusCode::OK,
+                coded_error_body("ok", PLACEMENT_CODE),
+                "200",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                coded_error_body("stopped", PLACEMENT_CODE),
+                "400",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                coded_error_body("limit", CACHE_CODE),
+                "503",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::to_vec(&serde_json::json!({
+                    "error": PLACEMENT_CODE,
+                    "detail": PLACEMENT_CODE,
+                }))
+                .expect("error json"),
+                "503",
+            ),
+        ];
+        for (status, body, expected_status) in cases {
+            match classify_ranged_http(status, &body) {
+                ReceiptClientError::Incomplete(error) => {
+                    panic!("status {expected_status} was classified incomplete: {error}")
+                }
+                ReceiptClientError::Fetch(error) => {
+                    let text = error.to_string();
+                    assert!(text.contains(expected_status), "{text}");
+                    assert!(
+                        text.contains(PLACEMENT_CODE) || text.contains(CACHE_CODE),
+                        "{text}"
+                    );
+                }
+                other => panic!("expected a fetch error, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_range_lying_data_size_still_verifies() {
+        // Break: trimming or committing with the chunk JSON data_size. The
+        // body is the real chunk. The JSON says the size is 1.
+        let (upload, trust) = upload(80);
+        let original = upload.bytes.clone();
+        let tx_id = upload.receipt.proof.tx_id;
+        let data_root = upload.receipt.proof.data_root;
+        let data_size = upload.receipt.proof.data_size;
+        let server = serve_chunks(upload, RangeFault::LieDataSize);
+        let got = fetch_at(&server, &trust, tx_id, 0, 32)
+            .await
+            .expect("a lying chunk size is ignored");
+        assert_eq!(got.bytes(), &original[..32]);
+        let paths = server.shutdown();
+        let commitment =
+            irys_types::data_tree::data_commitment(&Geometry::TESTING, data_root, data_size);
+        let lied = irys_types::data_tree::data_commitment(&Geometry::TESTING, data_root, 1);
+        assert_ne!(commitment, lied);
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains(&commitment.to_string())),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains(&lied.to_string())),
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunk_range_packed_missing_final_zero_is_rejected() {
+        // Break: dropping a packed 0 and still returning the same plaintext.
+        // XOR with a missing 0 leaves the entropy byte, which is that plaintext byte.
+        let geometry = Geometry::TESTING;
+        let slot = usize::try_from(geometry.chunk_size()).expect("slot");
+        let chunk_len = 16_usize;
+        let index = 2_u32;
+        let mut entropy = Vec::new();
+        irys_packing::compute_entropy(
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 1 },
+            irys_types::IrysAddress::repeat_byte(0xab),
+            3,
+            H256::repeat_byte(0xcd),
+            slot,
+            &mut entropy,
+            TEST_CHAIN_ID,
+        );
+        let mut bytes: Vec<u8> = (0..80)
+            .map(|i| u8::try_from(i % 251).expect("byte"))
+            .collect();
+        let at = slot * usize::try_from(index).expect("index") + chunk_len - 1;
+        bytes[at] = entropy[chunk_len - 1];
+        let (upload, trust) = upload_bytes(bytes);
+        let honest = packed_chunk(
+            index,
+            upload.receipt.proof.data_size,
+            &chunk_bytes_at(&upload.bytes, index),
+            false,
+            1,
+            0xcd,
+        );
+        assert_eq!(
+            honest.bytes.0[chunk_len - 1],
+            0,
+            "the omitted byte must be 0"
+        );
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, RangeFault::PackedOmitFinalPrefixByte);
+        let trust = trust.with_packing(&[1]);
+        let got = fetch_at(&server, &trust, tx_id, 70, 10).await;
+        server.shutdown();
+        let text = expect_chunk_verify(got);
+        assert!(text.contains("length") || text.contains("short"), "{text}");
+        assert!(!text.contains("do not match"), "{text}");
+        assert!(!text.contains("did not unpack"), "{text}");
+    }
+
+    #[rstest]
+    #[case::packed(32, RangeFault::Packed, &[1], 0, 32)]
+    // Break: allowing only the legacy count; Fission is a second count from the same trusted config.
+    #[case::fission_packing(32, RangeFault::PackedIterations(2), &[1, 2], 0, 32)]
+    // Break: trimming the packed body with the JSON data size instead of the verified size.
+    #[case::packed_lying_data_size(80, RangeFault::PackedLieSize, &[1], 70, 10)]
+    // One range: even chunks unpacked, odd chunks packed.
+    #[case::mixed_bodies(64, RangeFault::MixedBodies, &[1], 0, 64)]
+    #[tokio::test]
+    async fn chunk_range_packed_and_mixed_bodies_verify(
+        #[case] size: usize,
+        #[case] fault: RangeFault,
+        #[case] packings: &[u32],
+        #[case] start: u64,
+        #[case] len: u64,
+    ) {
+        let (upload, trust) = upload(size);
+        let original = upload.bytes.clone();
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, fault);
+        let trust = trust.with_packing(packings);
+        let got = fetch_at(&server, &trust, tx_id, start, len)
+            .await
+            .expect("packed/mixed range verifies");
+        let paths = server.shutdown();
+        let from = usize::try_from(start).expect("start");
+        let to = usize::try_from(start + len).expect("end");
+        assert_eq!(got.bytes(), &original[from..to]);
+        if matches!(fault, RangeFault::MixedBodies) {
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.contains("format=prefer-unpacked")),
+                "{paths:?}"
+            );
+        }
+    }
+
+    #[rstest]
+    // Break: unpacking with a built-in chain id, or checking body length before packed support.
+    #[case::normal_packed(32, RangeFault::Packed, 0, 32)]
+    #[case::short_packed(80, RangeFault::PackedOmitFinalPrefixByte, 70, 10)]
+    #[tokio::test]
+    async fn chunk_range_packed_without_support_is_missing(
+        #[case] size: usize,
+        #[case] fault: RangeFault,
+        #[case] start: u64,
+        #[case] len: u64,
+    ) {
+        let (upload, trust) = upload(size);
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, fault);
+        let got = fetch_at(&server, &trust, tx_id, start, len).await;
+        server.shutdown();
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunk_range_rejected_before_any_chunk_fetch() {
+        // Break: fetching chunks for an empty or past-the-end range, or
+        // rejecting that range before the receipt is checked.
+        let (upload, trust) = upload(80);
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, RangeFault::None);
+        for (start, len, expected) in [
+            (0, 0, ByteRangeError::Empty),
+            (70, 20, ByteRangeError::PastEnd),
+            (u64::MAX, 1, ByteRangeError::Overflow),
+        ] {
+            let got = fetch_at(&server, &trust, tx_id, start, len).await;
+            assert!(
+                matches!(got, Err(ReceiptClientError::InvalidByteRange(err)) if err == expected),
+                "({start}, {len}): expected {expected:?}, got {got:?}"
+            );
+        }
+        let paths = server.shutdown();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("/receipt") && !path.contains("chunk_start")),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains("/chunk/")),
+            "{paths:?}"
+        );
+    }
+
+    #[rstest]
+    // Break: reading the trusted config before the receipt or before ledger validation.
+    #[case::not_found(404, b"no such tx".as_slice(), DataLedger::Submit, false, None)]
+    #[case::server_error(500, b"db down".as_slice(), DataLedger::Submit, true, None)]
+    #[case::bad_json(200, b"{".as_slice(), DataLedger::Submit, true, None)]
+    #[case::unsupported_ledger(200, b"{}".as_slice(), DataLedger::OneYear, true, Some("Submit and Publish"))]
+    #[tokio::test]
+    async fn range_untrusted_error_does_not_read_trust(
+        #[case] status: u16,
+        #[case] body: &[u8],
+        #[case] ledger: DataLedger,
+        #[case] expect_fetch: bool,
+        #[case] expected_substr: Option<&str>,
+    ) {
+        let server = serve_one(status, body.to_vec());
+        let got = IrysApiClient::default()
+            .fetch_verified_chunk_range(
+                server.addr(),
+                &MockTrust::MustNotBeCalled,
+                H256::zero(),
+                ledger,
+                0,
+                1,
+            )
+            .await;
+        let paths = server.shutdown();
+        if ledger == DataLedger::OneYear {
+            assert!(
+                paths.is_empty(),
+                "an unsupported ledger is rejected before a request: {paths:?}"
+            );
+        }
+        match (expect_fetch, got) {
+            (false, Err(ReceiptClientError::NotFound)) => {}
+            (true, Err(ReceiptClientError::Fetch(error))) => {
+                if let Some(substr) = expected_substr {
+                    assert!(error.to_string().contains(substr), "{error}");
+                }
+            }
+            (_, other) => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    fn two_window_len() -> usize {
+        let chunk = Geometry::TESTING.chunk_size();
+        usize::try_from(chunk * u64::from(MAX_RECEIPT_CHUNK_SPAN) + 1).expect("len")
+    }
+
+    /// Second window is one chunk past the cache-read limit.
+    fn cache_limit_window_len() -> usize {
+        let chunk = Geometry::TESTING.chunk_size();
+        let chunks = u64::from(MAX_RECEIPT_CHUNK_SPAN)
+            + u64::from(irys_domain::MAX_CACHED_CHUNK_RECEIPT_CHUNKS)
+            + 1;
+        usize::try_from(chunk * chunks).expect("len")
+    }
+
+    fn serve_http_trust(
+        receipt: TxReceipt,
+        canonical: &TrustedCanonicalBlock,
+        config: ConsensusConfig,
+    ) -> RecordedServer {
+        let TrustedCanonicalBlock::Indexed { height, anchor } = canonical.clone() else {
+            panic!("upload trust is indexed");
+        };
+        let parent = H256::repeat_byte(0x11);
+        let child_header = header_json(false, height, anchor.block_hash, parent, None);
+        let parent_header = header_json(false, height - 1, parent, H256::repeat_byte(0x10), None);
+        let page = serde_json::to_vec(&vec![index_item(
+            anchor.block_hash,
+            DataLedger::Submit,
+            anchor.tx_root,
+            anchor.total_chunks,
+        )])
+        .expect("index json");
+        let body = serde_json::to_vec(&Canonical(config)).expect("config");
+        let mut trusted_receipt = receipt;
+        trusted_receipt.status = TxReceiptStatus::Final;
+        let hash_path = anchor.block_hash.to_string();
+        let height_text = height.to_string();
+        let parent_height = (height - 1).to_string();
+        let parent_text = parent.to_string();
+        let query_height = usize::try_from(height).expect("height");
+        serve_recorded(move |target| {
+            if target.contains("/network/config") {
+                return (200, body.clone());
+            }
+            if target.contains("block-index") {
+                if query_usize(target, "height") == Some(query_height)
+                    && query_usize(target, "limit") == Some(1)
+                {
+                    return (200, page.clone());
+                }
+                return (200, b"[]".to_vec());
+            }
+            if request_segment(target) == "receipt" {
+                return (
+                    200,
+                    serde_json::to_vec(&trusted_receipt).expect("trusted receipt"),
+                );
+            }
+            let segment = request_segment(target);
+            if segment == hash_path || segment == height_text {
+                return (200, child_header.clone());
+            }
+            if segment == parent_height || segment == parent_text {
+                return (200, parent_header.clone());
+            }
+            (404, Vec::new())
+        })
+    }
+
+    fn config_with_two_packings() -> ConsensusConfig {
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = 1;
+        config
+            .hardforks
+            .fission
+            .as_mut()
+            .expect("testing config has fission")
+            .entropy_packing_iterations = 2;
+        config
+    }
+
+    #[rstest]
+    // One range fetch reads the trusted consensus config once; both configured packings unpack; unlisted packings fail before unpack.
+    #[case::single_config_read(32, RangeFault::None, ConsensusConfig::testing(), true)]
+    #[case::both_configured_packings(
+        64,
+        RangeFault::DistinctPackings,
+        config_with_two_packings(),
+        true
+    )]
+    #[case::unlisted_packing_rejected(
+        32,
+        RangeFault::PackedIterations(3),
+        config_with_two_packings(),
+        false
+    )]
+    #[tokio::test]
+    async fn chunk_range_http_trusted_config_and_packings(
+        #[case] size: usize,
+        #[case] fault: RangeFault,
+        #[case] config: ConsensusConfig,
+        #[case] expect_ok: bool,
+    ) {
+        let (upload, scripted) = upload(size);
+        let original = upload.bytes.clone();
+        let tx_id = upload.receipt.proof.tx_id;
+        let trusted = serve_http_trust(upload.receipt.clone(), &scripted.canonical, config);
+        let server = serve_chunks(upload, fault);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), trusted.addr());
+        let got = fetch_at(&server, &trust, tx_id, 0, size as u64).await;
+        let paths = trusted.shutdown();
+        server.shutdown();
+        if expect_ok {
+            assert_eq!(got.expect("range verifies").bytes(), original.as_slice());
+        } else {
+            let text = expect_chunk_verify(got);
+            assert!(text.contains("packing"), "{text}");
+            assert!(!text.contains("did not unpack"), "{text}");
+        }
+        let config_reads = paths
+            .iter()
+            .filter(|path| path.contains("/network/config"))
+            .count();
+        assert_eq!(config_reads, 1, "{paths:?}");
+    }
+
+    #[rstest]
+    #[case::placement_stop(
+        two_window_len(),
+        RangeFault::StopSecondWindow,
+        "chunk_start=256",
+        true
+    )]
+    #[case::cache_limit(
+        cache_limit_window_len(),
+        RangeFault::CacheSecondWindow,
+        &format!(
+            "chunk_start={}&chunk_end={}",
+            MAX_RECEIPT_CHUNK_SPAN,
+            MAX_RECEIPT_CHUNK_SPAN + irys_domain::MAX_CACHED_CHUNK_RECEIPT_CHUNKS + 1
+        ),
+        true
+    )]
+    #[case::bad_proof(
+        two_window_len(),
+        RangeFault::DamageSecondWindow,
+        "chunk_start=256",
+        false
+    )]
+    #[tokio::test]
+    async fn chunk_range_second_window_failures_return_no_bytes(
+        #[case] upload_len: usize,
+        #[case] fault: RangeFault,
+        #[case] expected_query: &str,
+        #[case] expect_incomplete: bool,
+    ) {
+        let (upload, trust) = upload(upload_len);
+        let tx_id = upload.receipt.proof.tx_id;
+        let len = upload.bytes.len() as u64;
+        let server = serve_chunks(upload, fault);
+        let got = fetch_at(&server, &trust, tx_id, 0, len).await;
+        let paths = server.shutdown();
+        if expect_incomplete {
+            assert!(
+                matches!(got, Err(ReceiptClientError::Incomplete(_))),
+                "a later window must not return a prefix: {got:?}"
+            );
+        } else {
+            expect_chunk_verify(got);
+        }
+        assert!(
+            paths.iter().any(|path| path.contains(expected_query)),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains("/chunk/")),
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunk_range_slow_chunk_is_a_fetch_timeout() {
+        // The client timeout is [`CLIENT_TIMEOUT`]. `get_capped` maps the
+        // reqwest timeout to [`ReceiptClientError::Fetch`].
+        let (upload, trust) = upload(32);
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, RangeFault::DelayChunk);
+        let got = fetch_at(&server, &trust, tx_id, 0, 32).await;
+        drop(server);
+        match got {
+            Err(ReceiptClientError::Fetch(error)) => {
+                // `Display` is the outer reqwest line. The timeout is the cause.
+                let text = format!("{error:#}");
+                assert!(text.to_ascii_lowercase().contains("timed out"), "{text}");
+            }
+            other => panic!("a slow chunk is a fetch timeout, not bytes: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_range_exceeding_max_bytes_is_rejected_before_fetching_chunks() {
+        // Over-cap requests must fail locally with zero HTTP and zero trusted-chain calls;
+        // requests at the exact cap proceed to the normal receipt fetch.
+        let tx_id = H256::repeat_byte(0x31);
+        let server = serve_one(404, Vec::new());
+        let over = fetch_at(
+            &server,
+            &MockTrust::MustNotBeCalled,
+            tx_id,
+            0,
+            MAX_VERIFIED_CHUNK_RANGE_BYTES + 1,
+        )
+        .await;
+        let over_paths = server.shutdown();
+        let text = expect_chunk_verify(over);
+        assert!(
+            text.contains("exceeds maximum"),
+            "expected max-bytes error, got: {text}"
+        );
+        assert!(
+            over_paths.is_empty(),
+            "over-cap request must not contact server: {over_paths:?}"
+        );
+
+        let server = serve_one(404, Vec::new());
+        let at_cap = fetch_at(
+            &server,
+            &MockTrust::MustNotBeCalled,
+            tx_id,
+            0,
+            MAX_VERIFIED_CHUNK_RANGE_BYTES,
+        )
+        .await;
+        let cap_paths = server.shutdown();
+        assert!(
+            matches!(at_cap, Err(ReceiptClientError::NotFound)),
+            "exact cap should proceed to normal fetch, got: {at_cap:?}"
+        );
+        assert_eq!(cap_paths.len(), 1, "{cap_paths:?}");
     }
 }

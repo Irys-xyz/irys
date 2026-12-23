@@ -421,13 +421,21 @@ fn map_chunk_path_lookup_error(error: eyre::Report) -> ApiError {
         .downcast_ref::<irys_domain::CachedChunkReceiptLimit>()
         .is_some()
     {
-        return ApiError::Custom(error.to_string());
+        return ApiError::Coded {
+            message: error.to_string(),
+            code: crate::error::CACHE_CHUNK_LIMIT_ERROR_CODE,
+            status: StatusCode::BAD_REQUEST,
+        };
     }
     if error
         .downcast_ref::<irys_domain::PlacementSearchIncomplete>()
         .is_some()
     {
-        return ApiError::CustomWithStatus(error.to_string(), StatusCode::SERVICE_UNAVAILABLE);
+        return ApiError::Coded {
+            message: error.to_string(),
+            code: crate::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE,
+            status: StatusCode::SERVICE_UNAVAILABLE,
+        };
     }
     ApiError::Internal {
         err: format!("chunk path lookup failed: {error:#}"),
@@ -1312,6 +1320,7 @@ mod tests {
     #[test]
     fn chunk_receipt_cache_limit_is_a_bad_request() {
         use actix_web::ResponseError as _;
+        use actix_web::body::MessageBody as _;
 
         let error =
             map_chunk_path_lookup_error(eyre::Report::from(irys_domain::CachedChunkReceiptLimit));
@@ -1320,6 +1329,11 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "a request can read at most 16 chunks from the chunk cache; ask for a shorter range",
         );
+        let body: serde_json::Value =
+            serde_json::from_slice(&error.error_response().into_body().try_into_bytes().unwrap())
+                .unwrap();
+        assert_eq!(body["code"], crate::error::CACHE_CHUNK_LIMIT_ERROR_CODE);
+
         let stopped =
             map_chunk_path_lookup_error(eyre::Report::from(irys_domain::PlacementSearchIncomplete));
         assert_api_error(
@@ -1327,12 +1341,29 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "the placement search stopped before it finished; this node cannot serve this range now, try another node",
         );
+        let body: serde_json::Value = serde_json::from_slice(
+            &stopped
+                .error_response()
+                .into_body()
+                .try_into_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body["code"],
+            crate::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE
+        );
+
         let other = map_chunk_path_lookup_error(eyre::eyre!("disk failed"));
         assert_eq!(other.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(
             other.to_string().contains("chunk path lookup failed"),
             "{other}"
         );
+        let body: serde_json::Value =
+            serde_json::from_slice(&other.error_response().into_body().try_into_bytes().unwrap())
+                .unwrap();
+        assert!(body.get("code").is_none());
     }
 
     #[test]

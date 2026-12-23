@@ -1,0 +1,34 @@
+{
+  "geometry": {
+    "chunk_size": 262144,
+    "segments_per_chunk": 64,
+    "segment_size": 4096
+  },
+  "blob_size": 856433,
+  "blob_sha256": "5e92542b5e4cb1251ef801d389936b51c5eb236252ef74c72fd8cfb6a929cfc8",
+  "item_id": "2J2pcAg53aNPDxnvQKw5Lbavk1w9BqkSe9iunoREikUt",
+  "id_encoding": "bs58",
+  "ranges": [
+    {
+      "name": "outer_header",
+      "start": 0,
+      "len": 396,
+      "covers": "Outer bundle header and header index. inside chunk 0; starts on a 4096-byte multiple",
+      "sha256": "720a7cf35f61b8f285f9e9012963198a7ff2c60e8c12e061ed3ca1279f30d2fd"
+    },
+    {
+      "name": "inner_bundle",
+      "start": 650,
+      "len": 855783,
+      "covers": "Whole carrier payload (the inner bundle). crosses chunk boundaries from chunk 0 through chunk 3; ends on the last byte",
+      "sha256": "f887810633e84252795cb196522acc8795ef8cc5161e2aa62e72e3f596bfd3b8"
+    },
+    {
+      "name": "item",
+      "start": 262144,
+      "len": 594289,
+      "covers": "Target item, envelope and body. crosses chunk boundaries from chunk 1 through chunk 3; ends on the last byte; starts on a 4096-byte multiple",
+      "sha256": "5e19b7f828e245ff2ce9a6595017c4b0d973880602483b17b916ca15210d68d3"
+    }
+  ]
+}
