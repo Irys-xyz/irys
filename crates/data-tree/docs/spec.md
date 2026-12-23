@@ -137,7 +137,7 @@ This table is the L1 data-tree name registry. The block header tags are in `docs
 | `irys/l1/ingress-root/v1/segment-leaf` | `signer[20] ‖ segment_bytes` (20 to `20 + segment_size` B) | signer-bound segment leaf |
 | `irys/l1/ingress-root/v1/chunk-leaf` | `be32(c) ‖ R_c^(S)` (36 B) | absolute chunk index and signer-bound chunk root |
 | `irys/l1/ingress-root/v1/node` | `left ‖ right` (64 B) | every internal ingress-tree node |
-| `irys/l1/ingress-root/v2` | `range_root ‖ D ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_count)` (92 B) | final ingress root: range tree, commitment, signer and range |
+| `irys/l1/ingress-root/v2` | `range_root ‖ D ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B) | final ingress root: range tree, commitment, signer and half-open range `[chunk_start, chunk_end)` (start inclusive, end exclusive) |
 | `irys/l1/ingress-proof/v2/signature` | `be64(chain_id) ‖ tx_id[32] ‖ D[32] ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root[32] ‖ anchor[32]` (144 B) | signing digest of one ingress proof (§12.9). Not a tree node |
 | `irys/l1/tx-root/v2/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger transaction entry |
 | `irys/l1/tx-root/v2/leaf` | `value ‖ be64(width)` (40 B) | node `tx_root` Merkle sum leaf (§13) |
@@ -154,8 +154,8 @@ ingress_chunk_leaf(c, R) = tagged_hash("irys/l1/ingress-root/v1/chunk-leaf", be3
 ingress_node(l, r) = tagged_hash("irys/l1/ingress-root/v1/node", l ‖ r)
 data_commitment(G, T, n) = tagged_hash("irys/l1/data-commitment/v2",
     T ‖ be64(n) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
-ingress_root(range_root, D, S, chunk_start, chunk_count) = tagged_hash("irys/l1/ingress-root/v2",
-    range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count))
+ingress_root(range_root, D, S, chunk_start, chunk_end) = tagged_hash("irys/l1/ingress-root/v2",
+    range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end))
 ingress_proof_signing_digest(G, chain_id, tx_id, data_root, data_size,
     chunk_start, chunk_end, ingress_root, anchor) = tagged_hash(
     "irys/l1/ingress-proof/v2/signature",
@@ -688,13 +688,14 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-17 | The data commitment is `tagged_hash("irys/l1/data-commitment/v2", T ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC))`. The size witness and its name are retired. The verifier always computed the witness from its own inputs, so the 32 bytes in each proof proved nothing |
 | 2026-12-17 | A chunk path is `be32(c) ‖ R_c ‖ siblings`. It opens the chunk root with no chunk bytes, as a v1 path opened the leaf hash, and it lets a verifier reject a bad path before it hashes 256 KiB. The index in the path must equal the caller's index and is never a source for it. Given up: the exact size from a path with no bytes. A chunk length inside the chunk leaf would restore it, but it changes every data root, and the bytes of the rightmost segment already give the size |
 | 2026-12-17 | A range proof is `b(a) ‖ b(z) ‖ chunk-range part`. The part is one block of bytes that a node can serve without unpacking. A holder of the two end chunks puts the in-chunk hashes in front. A verifier checks the part before it hashes data. One segment still gives the segment proof bytes, and one chunk gives the chunk path bytes. superseded 2026-12-20 for the one-segment equality only: a single-segment proof starts with `be16(s)`, and a one-segment range proof does not. |
-| 2026-12-17 | The ingress root is one tagged hash over `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count)`. The range witness and its name are retired. `D` already binds `n` and the geometry, and the range byte size follows from them. An ingress path carries `be32(c) ‖ R_c^(S)`, so it opens the signer chunk root with no bytes |
+| 2026-12-17 | The ingress root is one tagged hash over `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count)`. The range witness and its name are retired. `D` already binds `n` and the geometry, and the range byte size follows from them. An ingress path carries `be32(c) ‖ R_c^(S)`, so it opens the signer chunk root with no bytes. superseded 2026-12-22 for the trailing range field: `be32(chunk_end)` replaces `be32(chunk_count)` (see 2026-12-22 row). |
 | 2026-12-17 | An ingress proof is signed over `tagged_hash("irys/l1/ingress-proof/v2/signature", be64(chain_id) ‖ tx_id ‖ D ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root ‖ anchor)`. The message is 144 bytes. `D` is `data_commitment(G, data_root, data_size)` under trusted geometry. The message carries `D` in place of `data_root`, `data_size` and geometry. The proof on the wire carries no `D` and no geometry. The node proof id is `keccak256(digest ‖ signature[65])`. The RLP signing preimage is not used |
 | 2026-12-18 | A tag's version changes only when the bytes hashed under it change. The ingress segment leaf, chunk leaf and node keep `irys/l1/ingress-root/v1/segment-leaf`, `irys/l1/ingress-root/v1/chunk-leaf` and `irys/l1/ingress-root/v1/node`. Their messages stay `signer ‖ bytes`, `be32(c) ‖ R` and `left ‖ right`. The final ingress root stays `irys/l1/ingress-root/v2` and the data commitment stays `irys/l1/data-commitment/v2`, because those messages changed. This row supersedes the 2026-12-14 name row where that row requires every part of one product to take a new version together. |
 | 2026-12-20 | A single-segment proof is `be16(s) ‖` the `h` in-chunk siblings `‖` the chunk path. `s` is the segment index. The verifier requires that index to equal the caller's `j` and to be strictly below `segments_per_chunk`. An embedded index at or above that bound is out of range. Climb direction bits come from the checked `(c, j)`, never from the proof. The segment leaf hash does not include `s`. A one-segment range proof is that proof without `be16(s)`. An ingress segment path has no `be16(s)`. The paired data path is the single-segment proof. This row replaces only the one-segment equality in the 2026-12-17 range-proof row. The range layout in that row stays. superseded 2026-12-22 for in-chunk sibling count and upper bound: `depth(j, s)` siblings and `j < s` (see 2026-12-22 row). |
 | 2026-12-20 | The node ledger `tx_root` uses `NotedTree<TxRootDomain>` (§13). The leaf, node, and count names stay `irys/l1/tx-root/v2/{leaf,node,count}`. Their messages are the noted layouts: `value ‖ be64(end)` (40 B), `left ‖ right ‖ be64(pivot)` (72 B), and `inner_root ‖ be32(N)` (36 B). Those plain v2 layouts never appeared in a block. No block has a data transaction, and an empty ledger root is 32 zero bytes in both formats. The tx-entry name and its 85-byte message do not change. The gateway bundle root stays on `irys/bundle/root/v1/*`. A receipt or a PoA check rejects an opened end above the trusted block total, `total_chunks - previous_total_chunks`. The last leaf must end on that total. The at-offset check rejects a start that is not the trusted offset. This row supersedes the 2026-12-15 plain-tree row. superseded 2026-12-22: `tx_root` uses the Merkle sum tree with subtree widths (see 2026-12-22 row). |
 | 2026-12-22 | Partial last chunks in both `DataTree` (§4) and `IngressTree` (§12) use an unpadded RFC 9162 pair-and-carry tree over only their `s = ceil(chunk_len / segment_size)` real segments (`1 ≤ s ≤ SPC`). `empty(level)`, `ingress_empty(S, k)`, and the empty-sibling pin are removed. Single-segment proofs have `depth(j, s)` in-chunk siblings and segment-range boundaries use `boundary(a_c, b_c, s_c)`. This row supersedes the 2026-10-22 empty-sibling pin rows. |
 | 2026-12-22 | The node ledger `tx_root` uses a zero-based Merkle sum `TxRootTree<TxRootDomain>` (§13) keeping tags `irys/l1/tx-root/v2/{leaf,node,count}`: leaf `value ‖ be64(width)` (40 B), node `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (80 B), and count root `inner_root ‖ be32(N)` (36 B when `N > 0`; 32 zero bytes when `N == 0`). Wire proofs carry only the `depth(leaf_index, N)` 40-byte sibling steps (0 bytes for a 1-tx block; no 40 B leaf step). Verification yields `(block_chunk_range, total_width)` directly: PoA checks `total_width` against the owning block's span, while receipt verifiers derive `previous_total_chunks = total_chunks - total_width` directly from `total_width` with no trusted previous total. This row supersedes the 2026-12-20 `tx_root` row. |
+| 2026-12-22 | Unify `irys/l1/ingress-root/v2` range encoding to half-open `[chunk_start, chunk_end)` (start inclusive, end exclusive): `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B). This matches `irys/l1/ingress-proof/v2/signature` (§12.9) and the 138 B in-block record. The tag name stays `irys/l1/ingress-root/v2` because no mainnet/v2 block has used the prior preimage. This row supersedes the trailing `be32(chunk_count)` field of the 2026-12-17 ingress-root row. |
 
 Status: binding. Every chunk (including a partial last chunk) uses an unpadded RFC 9162 pair-and-carry tree over its real segments, and the chunk level keeps today's RFC 9162 shape over chunk leaves.
 
@@ -718,7 +719,7 @@ The range must satisfy `chunk_start < chunk_end <= C`. Validate this before comp
 chunk_count = chunk_end - chunk_start      // at least 1
 ```
 
-The final root (§12.3) binds `D`, the signer, the absolute start and the chunk count. `n`, `G` and the byte size of the range are bound through `D`. Pairing an anchored commitment with inconsistent metadata cannot produce an accepted paired opening.
+The final root (§12.3) binds `D`, the signer, and the half-open range `[chunk_start, chunk_end)` (start inclusive, end exclusive). `n`, `G` and the byte size of the range are bound through `D`. Pairing an anchored commitment with inconsistent metadata cannot produce an accepted paired opening.
 
 `tx_id` and the proof anchor are not tree inputs. A root is reusable only for the same `(D, S, chunk_start, chunk_end)` under the same geometry and size.
 
@@ -746,7 +747,7 @@ Combine `L_chunk_start ..= L_(chunk_end-1)` with the RFC 9162 shape from §4, wi
 
 ```
 ingress_root = tagged_hash("irys/l1/ingress-root/v2",
-    range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count))
+    range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end))
 ```
 
 A one-chunk range has this final hash too. Its `range_root` is its `ingress_chunk_leaf`.
@@ -778,7 +779,7 @@ require chunk_start < chunk_end ≤ C and chunk_start ≤ c < chunk_end
 require len(path) == 36 + 32 × depth(r, chunk_count)
 require path[0 .. 4] == be32(c)
 range_root = climb with ingress_node from ingress_chunk_leaf(c, R_c^(S)), index r, count chunk_count
-require ingress_root(range_root, D, S, chunk_start, chunk_count) == ingress_root
+require ingress_root(range_root, D, S, chunk_start, chunk_end) == ingress_root
 return R_c^(S)
 ```
 
@@ -961,6 +962,7 @@ This section is the single source of truth for architectural choices across `iry
 | `TxRootTree` representation | Zero-based Merkle sum tree (subtree widths, no leaf step) | Every node commits to `(left_hash, left_width, right_hash, right_width)` and every proof is `depth × 40` bytes (0 bytes for 1-tx blocks). Eliminates the redundant 40 B leaf step, eliminates pivot-monotonicity edge cases, and yields `(block_chunk_range, total_width)` directly so `TxReceipt` needs no `blockChunks` field. |
 | Partial last-chunk segment subtree | Unpadded RFC 9162 pair-and-carry over `s` real segments only | Eliminates `empty(level)`, `ingress_empty(S, k)`, the empty-sibling pin, and the mixed-sibling gap; full chunks (`s == SPC`, power of 2) are unchanged; L1 PoA enforces zero-padding of packed chunks separately. |
 | `TxReceipt` / `TxInclusionProof` split | Immutable `TxInclusionProof` (`deny_unknown_fields`, raw `u32` `ledger_id`) wrapped by `TxReceipt { proof, chunk_range, status }` | Separates immutable L1 inclusion proof bytes (storable and verifiable directly by gateways and Receipt v3 consumers) from mutable serving-node finality `status` and optional query-scoped `chunkRange`. |
+| `ingress-root/v2` range encoding | Half-open `[chunk_start, chunk_end)` (`be32(chunk_start) ‖ be32(chunk_end)`, start inclusive, end exclusive) | Matches `ingress-proof/v2/signature` and the 138 B in-block record so every ingress commitment hashes the same range representation. |
 ## Appendix A. Measurements
 
 ### A.1 Proof order and RocksDB compression

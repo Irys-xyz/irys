@@ -627,6 +627,7 @@ fn exact_byte_length(bytes: &[u8], expected: u64) -> Result<(), u64> {
 /// One chunk inside a validated ingress range (spec §12).
 struct IngressRange {
     chunk_start: u32,
+    chunk_end: u32,
     range_chunk_count: u32,
     chunk_index: u32,
     tree_chunk_count: u32,
@@ -662,6 +663,7 @@ impl IngressRange {
             .expect("the range is non-empty and ordered");
         Ok(Self {
             chunk_start,
+            chunk_end,
             range_chunk_count,
             chunk_index,
             tree_chunk_count: chunk_count,
@@ -709,7 +711,7 @@ impl IngressRange {
             commitment,
             signer,
             self.chunk_start,
-            self.range_chunk_count,
+            self.chunk_end,
         );
         if root == *expected_root {
             Ok(signer_chunk_root)

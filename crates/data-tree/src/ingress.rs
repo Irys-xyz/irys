@@ -89,7 +89,7 @@ impl IngressTreeBuilder {
             &self.commitment,
             &self.signer,
             self.chunk_start,
-            expected,
+            self.chunk_end,
         ))
     }
 

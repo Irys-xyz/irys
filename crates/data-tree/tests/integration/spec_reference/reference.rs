@@ -440,9 +440,9 @@ pub(crate) fn ingress_range_root(chunk_start: u32, signer_chunk_roots: &[Hash]) 
     ingress_tree_root(&leaves)
 }
 
-/// Signer-bound ingress root over one absolute chunk range (spec §12).
+/// Signer-bound ingress root over one half-open chunk range `[chunk_start, chunk_end)` (spec §12).
 ///
-/// The message is `range_root ‖ D ‖ S ‖ be32(start) ‖ be32(count)`.
+/// The message is `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end)`.
 pub(crate) fn ingress_root(
     geometry: &Geometry,
     commitment: &Hash,
@@ -471,7 +471,7 @@ pub(crate) fn ingress_root(
     message.extend_from_slice(commitment);
     message.extend_from_slice(signer);
     message.extend_from_slice(&chunk_start.to_be_bytes());
-    message.extend_from_slice(&(chunk_end - chunk_start).to_be_bytes());
+    message.extend_from_slice(&chunk_end.to_be_bytes());
     tagged_hash(INGRESS_ROOT_TAG, &message)
 }
 

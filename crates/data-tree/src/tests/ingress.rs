@@ -88,7 +88,7 @@ fn reference_final_root(
     commitment: &DataCommitment,
     signer: &[u8; 20],
     chunk_start: u32,
-    chunk_count: u32,
+    chunk_end: u32,
 ) -> IngressRoot {
     let tag_hash = Sha256::digest(b"irys/l1/ingress-root/v2");
     let mut hasher = Sha256::new();
@@ -98,7 +98,7 @@ fn reference_final_root(
     hasher.update(commitment.as_bytes());
     hasher.update(signer);
     hasher.update(chunk_start.to_be_bytes());
-    hasher.update(chunk_count.to_be_bytes());
+    hasher.update(chunk_end.to_be_bytes());
     IngressRoot::from(<[u8; HASH_SIZE]>::from(hasher.finalize()))
 }
 
@@ -616,10 +616,10 @@ fn primitive_hashes_are_signer_index_geometry_and_range_bound() {
     for other in &commitments {
         assert_ne!(expected, hash_ingress_root(&root, other, &SIGNER, 0, 2));
     }
-    for (signer, chunk_start, chunk_count) in [([0x32; 20], 0, 2), (SIGNER, 1, 2), (SIGNER, 0, 3)] {
+    for (signer, chunk_start, chunk_end) in [([0x32; 20], 0, 2), (SIGNER, 1, 2), (SIGNER, 0, 3)] {
         assert_ne!(
             expected,
-            hash_ingress_root(&root, &commitment, &signer, chunk_start, chunk_count)
+            hash_ingress_root(&root, &commitment, &signer, chunk_start, chunk_end)
         );
     }
     let other_range_root = NodeHash::from([0x46; HASH_SIZE]);
@@ -1457,11 +1457,12 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
     let ingress_root = builder.finish().unwrap();
     let signer_root = crate::signer_chunk_root(&geometry, &SIGNER, &chunk).unwrap();
     let range_root = ingress_chunk_leaf(chunk_index, &signer_root);
-    let expected = reference_final_root(&range_root, &commitment, &SIGNER, chunk_index, 1);
+    let expected =
+        reference_final_root(&range_root, &commitment, &SIGNER, chunk_index, chunk_count);
     assert_eq!(ingress_root, expected);
     assert_eq!(
         ingress_root.to_string(),
-        "1406409535e433cb288cb990b75be5ee30e9f29bd7895f410d56f8979a93e6c2"
+        "4a8cfa81f0e344916c2903ca005c65160c2ba012974266ddf93b53d8472651ce"
     );
 
     let ingress_path = chunk_root_item(chunk_index, &signer_root);

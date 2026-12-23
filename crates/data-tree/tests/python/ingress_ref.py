@@ -197,10 +197,10 @@ def ingress_segment_leaves(signer, segments):
     return [ingress_segment_leaf(signer, s) for s in segments]
 
 
-def ingress_root(range_root, commitment, signer, chunk_start, chunk_count):
-    """§12.3 final root."""
-    assert chunk_count >= 1
-    message = range_root + commitment + signer + be32(chunk_start) + be32(chunk_count)
+def ingress_root(range_root, commitment, signer, chunk_start, chunk_end):
+    """§12.3 final root over half-open [chunk_start, chunk_end) (start inclusive, end exclusive)."""
+    assert chunk_start < chunk_end
+    message = range_root + commitment + signer + be32(chunk_start) + be32(chunk_end)
     assert len(message) == 92
     return tagged_hash(NAME_INGRESS_ROOT, message)
 
@@ -295,7 +295,7 @@ def compute_case(case):
     }
     range_leaves = [ingress_chunk_leaf(c, signer_roots[c]) for c in range(chunk_start, chunk_end)]
     final_root = ingress_root(
-        ingress_tree_root(range_leaves), commitment, signer, chunk_start, chunk_end - chunk_start
+        ingress_tree_root(range_leaves), commitment, signer, chunk_start, chunk_end
     )
 
     result = {

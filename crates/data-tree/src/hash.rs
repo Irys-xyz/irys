@@ -386,16 +386,18 @@ pub fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &NodeHash) -> Nod
 }
 
 /// Final ingress root: tagged hash of
-/// `range_root ‖ D ‖ signer ‖ be32(chunk_start) ‖ be32(chunk_count)` (spec §12).
+/// `range_root ‖ D ‖ signer ‖ be32(chunk_start) ‖ be32(chunk_end)` (spec §12).
 ///
-/// The data size, the geometry, and the byte size of the range are bound
-/// through `commitment`.
+/// `[chunk_start, chunk_end)` is a half-open chunk range (start inclusive, end
+/// exclusive), matching `ingress-proof/v2/signature` and the 138 B in-block
+/// record. The data size, the geometry, and the byte size of the range are
+/// bound through `commitment`.
 pub fn ingress_root(
     range_root: &NodeHash,
     commitment: &DataCommitment,
     signer: &[u8; 20],
     chunk_start: u32,
-    chunk_count: u32,
+    chunk_end: u32,
 ) -> IngressRoot {
     IngressRoot::from(digest(
         TreeDomainTag::IngressRoot,
@@ -404,7 +406,7 @@ pub fn ingress_root(
             commitment.as_bytes(),
             signer,
             &chunk_start.to_be_bytes(),
-            &chunk_count.to_be_bytes(),
+            &chunk_end.to_be_bytes(),
         ],
     ))
 }
