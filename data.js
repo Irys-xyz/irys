@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798028507951,
+  "lastUpdate": 1798029753718,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29419,6 +29419,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000002",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "83862cbaa75c3980b3174354ae850790e77ca24e",
+          "message": "fix(packing,types): use fixed-width u64 for packing seed and tighten config validation (#2000)\n\n* fix(packing,types): use fixed-width u64 for packing seed and tighten config validation\n\n- Replace platform-dependent std::ffi::c_ulong / unsigned long int with fixed-width u64 / uint64_t across CPU and CUDA packing APIs so the 68-byte little-endian seed hash preimage cannot diverge on non-LP64 targets (Windows LLP64 / 32-bit).\n- Tighten Fission::validate activation_difficulty check from != U256::MAX to U256::MAX - diff >= factor so child_cumulative_diff cannot clamp target to 1 and saturate cumulative_diff.\n- Tighten Config::validate and Fission::validate partition chunk ceiling from u32::MAX to i32::MAX to match RocksDB RelativeChunkOffset(i32) and chunk_index_in_placement.\n\n* fix(types,bench): require 2*factor activation_difficulty gap and drop c_ulong cast\n\n- Tighten Fission::validate activation_difficulty check to U256::MAX.saturating_sub(diff) >= 2 * factor so child_cumulative_diff / next_cumulative_diff cannot saturate cumulative_diff to U256::MAX in a single increment.\n- Expand fission_activation_difficulty_saturation_boundary to cover factor = 1 and factor = 5 at gaps f, 2f - 1, and 2f, and add fission_partition_chunks_i32_max_boundary.\n- Clarify comments on the i32::MAX conservative partition chunk count ceiling and activation_difficulty saturation guarantee.\n- Pass id.partition_offset (u64) directly to compute_entropy_chunk in tools/packing-variant-bench/src/lib.rs.",
+          "timestamp": "2026-12-23T12:23:23Z",
+          "tree_id": "91b13cb05f4af4386ad6a030338d75e4845729c8",
+          "url": "https://github.com/Irys-xyz/irys/commit/83862cbaa75c3980b3174354ae850790e77ca24e"
+        },
+        "date": 1798029750155,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010011,
+            "range": "± 0.000717",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.100174,
+            "range": "± 0.010448",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.995738,
+            "range": "± 0.054333",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.61037,
+            "range": "± 0.324556",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.069219,
+            "range": "± 0.000493",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 689.994647,
+            "range": "± 2.199131",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 897.947937,
+            "range": "± 5.34528",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.09898,
+            "range": "± 0.004259",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 990.183962,
+            "range": "± 28.430729",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1211.068944,
+            "range": "± 75.551315",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.085147,
+            "range": "± 0.028587",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 187.136207,
+            "range": "± 22.066969",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 177.676037,
+            "range": "± 0.688414",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000092,
+            "range": "± 0",
             "unit": "ms/iter"
           }
         ]
