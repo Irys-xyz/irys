@@ -2179,9 +2179,6 @@ mod tests {
         stored.poa.data_path = Some(Base64(vec![4; 16]));
         stored.block_hash = H256::repeat_byte(9);
         stored.height = 4;
-        for dl in &mut stored.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         let mut capacity = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
         capacity.poa.chunk = None;
         capacity.poa.tx_path = None;
@@ -2189,9 +2186,6 @@ mod tests {
         capacity.poa.ledger_id = None;
         capacity.block_hash = H256::repeat_byte(8);
         capacity.height = 3;
-        for dl in &mut capacity.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         let mut v1 = IrysBlockHeader::new_mock_header();
         v1.poa.chunk = None;
         v1.block_hash = H256::repeat_byte(7);

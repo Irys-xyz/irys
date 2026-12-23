@@ -4153,9 +4153,6 @@ mod tests {
                     header.poa.data_path = None;
                     header.poa.ledger_id = None;
                     header.poa.chunk = None;
-                    for dl in &mut header.data_ledgers {
-                        dl.block_chunks = Some(0);
-                    }
                     header.test_sign();
                     let pin = H256::repeat_byte(0xAB);
                     assert_ne!(pin, header.block_hash);

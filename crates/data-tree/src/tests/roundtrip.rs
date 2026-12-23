@@ -29,8 +29,10 @@ fn every_chunk_verifies() {
                 &chunk_proof,
             )
             .unwrap_or_else(|err| panic!("chunk n={data_size} c={chunk_index}: {err}"));
-            for segment_index in 0..geometry.segments_per_chunk() {
-                // A segment past `n` is an empty slice. Do not read past the data.
+            for segment_index in 0..geometry
+                .chunk_segment_count(data_size, chunk_index)
+                .unwrap()
+            {
                 let segment =
                     segment_slice(&geometry, &data, data_size, chunk_index, segment_index);
                 let segment_proof = tree

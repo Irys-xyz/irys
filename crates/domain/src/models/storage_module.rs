@@ -11719,7 +11719,7 @@ mod tests {
     fn stored_binding(data_root: H256, tx_id: H256, data_size: u64) -> (TxLeafBinding, Vec<u8>) {
         let binding = test_binding(data_root, tx_id, data_size);
         let tree =
-            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+            irys_types::data_tree::TxRootTree::<irys_types::data_tree::TxRootDomain>::from_entries(
                 &[binding.tx_root_entry(Geometry::TESTING.chunk_size())],
             )
             .expect("positive test data size");
@@ -11961,16 +11961,23 @@ mod tests {
             assert!(corrupt.check_stored_path(path_hash, &proof).is_err());
         }
 
+        // A 1-tx block has a 0-byte tx_root tx_path (0 sibling steps).
+        let empty_key = tx_path_hash(binding.tx_entry_hash(), &[]);
+        binding
+            .check_stored_path(empty_key, &[])
+            .expect("0-byte path is valid for a 1-tx block");
+
         let seventeen = [0_u8; 17];
-        for malformed in [&[][..], seventeen.as_slice()] {
+        let over_max = [0_u8; 33 * 40];
+        for malformed in [seventeen.as_slice(), over_max.as_slice()] {
             let key = tx_path_hash(binding.tx_entry_hash(), malformed);
             let error = binding
                 .check_stored_path(key, malformed)
-                .expect_err("path length must be 40 bytes times 1 to 33 noted steps");
+                .expect_err("path length must be 40 bytes times 0 to 32 tx_root steps");
             assert!(
                 error
                     .to_string()
-                    .contains("40 bytes times 1 to 33 noted steps")
+                    .contains("40 bytes times 0 to 32 tx_root steps")
             );
         }
     }

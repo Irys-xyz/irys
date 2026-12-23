@@ -2,7 +2,7 @@
 //!
 //! Mining calls [`derive_tx_path_at_offset_with`] when a submodule index has no
 //! stored tx path. The bench binary times the same function. The bytes are the
-//! noted tree from [`DataTransactionLedger::merklize_tx_root`], with only the
+//! `TxRootTree` from [`DataTransactionLedger::merklize_tx_root`], with only the
 //! requested leaf encoded.
 
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use irys_types::{
     DataCommitment, DataLedger, DataRoot, DataTransactionHeader, DataTransactionLedger, H256,
     TxChunkOffset, TxRootProof, checked_tx_chunk_count,
     data_tree::{
-        Geometry, NotedProof, NotedRoot, NotedTree, TxRootDomain, TxRootEntry, data_commitment,
+        Geometry, TxRoot, TxRootDomain, TxRootEntry, TxRootPath, TxRootTree, data_commitment,
         verify_data_chunk,
     },
     expected_chunk_byte_range, hash_sha256, verify_tx_root_proof_at_offset,
@@ -53,6 +53,8 @@ pub struct DerivedTxPath {
     pub tx_id: H256,
     /// Number of txs in the ledger at that height. This is the tree width.
     pub tx_count: usize,
+    /// Total chunks contributed by all txs in this block's ledger entry.
+    pub block_chunks: u64,
     /// `data_root` of the tx. The proof leaf commits to the complete receipt identity.
     pub data_root: H256,
     /// Recomputed ledger `tx_root`.
@@ -313,6 +315,7 @@ fn derive_tx_path_at_offset_timed(
             tx_index,
             tx_id: chosen.id,
             tx_count: headers.len(),
+            block_chunks: block_total,
             data_root: chosen.data_root.0,
             tx_root,
             ledger_start: bounds.start,
@@ -338,7 +341,7 @@ struct LoadedBlock {
     bounds: BlockBounds,
     headers: Vec<DataTransactionHeader>,
     tx_root: H256,
-    root: NotedTree<TxRootDomain>,
+    root: TxRootTree<TxRootDomain>,
     chunk_size: u64,
 }
 
@@ -383,8 +386,13 @@ pub fn derive_tx_path_at_offset_cached(
     let (last_chunk_index, proof) = proof_at(&block.root, &block.headers, tx_index, chunk_size)?;
     let chosen = &block.headers[tx_index];
     let block_chunk_start = tx_chunk_start(&block.headers, tx_index, chunk_size)?;
-    let root = NotedRoot::<TxRootDomain>::from_header(block.tx_root.0);
-    let opened = verify_tx_root_proof_at_offset(
+    let span = block
+        .bounds
+        .end
+        .checked_sub(block.bounds.start)
+        .ok_or_else(|| eyre!("ledger span underflow at height {}", block.bounds.height))?;
+    let root = TxRoot::<TxRootDomain>::from_header(block.tx_root.0);
+    let (_opened, verified_total) = verify_tx_root_proof_at_offset(
         &root,
         tx_index,
         block.headers.len(),
@@ -392,25 +400,10 @@ pub fn derive_tx_path_at_offset_cached(
         &DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
         block_chunk_start,
     )?;
-    let span = block
-        .bounds
-        .end
-        .checked_sub(block.bounds.start)
-        .ok_or_else(|| eyre!("ledger span underflow at height {}", block.bounds.height))?;
     eyre::ensure!(
-        opened.end <= span,
-        "opened end {} is past the ledger span {span} at height {}",
-        opened.end,
-        block.bounds.height
+        verified_total == span,
+        "derived tx_path total width {verified_total} does not match block span {span}"
     );
-    if tx_index + 1 == block.headers.len() {
-        eyre::ensure!(
-            opened.end == span,
-            "last leaf end {} does not match the ledger span {span} at height {}",
-            opened.end,
-            block.bounds.height
-        );
-    }
     let proof = TxRootProof {
         last_chunk_index,
         proof: proof.into_bytes(),
@@ -426,6 +419,7 @@ pub fn derive_tx_path_at_offset_cached(
             tx_index,
             tx_id: chosen.id,
             tx_count: block.headers.len(),
+            block_chunks: span,
             data_root: chosen.data_root.0,
             tx_root: block.tx_root,
             ledger_start: block.bounds.start,
@@ -632,7 +626,7 @@ pub fn derive_tx_path_synthetic_with(
     let headers = fetch_tx_headers(db, tx_ids, pool)?;
     let built = {
         let cpu_at = Instant::now();
-        let (tx_root, proof, _) = build_tx_root_proof(
+        let (tx_root, proof, block_chunks) = build_tx_root_proof(
             DataLedger::Publish.get_id(),
             &headers,
             leaf_index,
@@ -650,6 +644,7 @@ pub fn derive_tx_path_synthetic_with(
             tx_index: leaf_index,
             tx_id: chosen.id,
             tx_count: headers.len(),
+            block_chunks,
             data_root: chosen.data_root.0,
             tx_root,
             ledger_start: 0,
@@ -714,13 +709,13 @@ fn tree_for_headers(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
     chunk_size: u64,
-) -> eyre::Result<NotedTree<TxRootDomain>> {
+) -> eyre::Result<TxRootTree<TxRootDomain>> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
     let entries = headers
         .iter()
         .map(|header| DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size))
         .collect::<Vec<_>>();
-    Ok(NotedTree::<TxRootDomain>::from_entries(&entries)?)
+    Ok(TxRootTree::<TxRootDomain>::from_entries(&entries)?)
 }
 
 /// Build a transaction root, the proof for one leaf, and the sum of chunk widths.
@@ -737,10 +732,11 @@ pub fn build_tx_root_proof(
     );
     let tree = tree_for_headers(ledger_id, headers, chunk_size)?;
     let tx_root = H256(*tree.root().as_bytes());
+    let chunk_total = tree.total_width();
     let (last_chunk_index, proof) = proof_at(&tree, headers, index, chunk_size)?;
     let header = &headers[index];
     let root = tree.root();
-    verify_tx_root_proof_at_offset(
+    let (_opened, verified_total) = verify_tx_root_proof_at_offset(
         &root,
         index,
         headers.len(),
@@ -748,11 +744,10 @@ pub fn build_tx_root_proof(
         &DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size),
         tx_chunk_start(headers, index, chunk_size)?,
     )?;
-    let chunk_total = headers.iter().try_fold(0_u64, |total, header| {
-        total
-            .checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
-            .ok_or_else(|| eyre!("tx chunk range overflow"))
-    })?;
+    eyre::ensure!(
+        verified_total == chunk_total,
+        "built tx_path total width {verified_total} does not match tree total {chunk_total}"
+    );
     Ok((
         tx_root,
         TxRootProof {
@@ -764,11 +759,11 @@ pub fn build_tx_root_proof(
 }
 
 fn proof_at(
-    tree: &NotedTree<TxRootDomain>,
+    tree: &TxRootTree<TxRootDomain>,
     headers: &[DataTransactionHeader],
     index: usize,
     chunk_size: u64,
-) -> eyre::Result<(u64, NotedProof<TxRootDomain>)> {
+) -> eyre::Result<(u64, TxRootPath<TxRootDomain>)> {
     let end = headers[..=index].iter().try_fold(0_u64, |end, header| {
         end.checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
             .ok_or_else(|| eyre!("tx chunk range overflow"))
@@ -966,6 +961,7 @@ struct BuiltPath {
     tx_index: usize,
     tx_id: H256,
     tx_count: usize,
+    block_chunks: u64,
     data_root: H256,
     tx_root: H256,
     ledger_start: u64,
@@ -987,6 +983,7 @@ fn finish(started: Instant, cpu_nanos: u64, built: BuiltPath) -> eyre::Result<De
         tx_index: built.tx_index,
         tx_id: built.tx_id,
         tx_count: built.tx_count,
+        block_chunks: built.block_chunks,
         data_root: built.data_root,
         tx_root: built.tx_root,
         ledger_start: built.ledger_start,
@@ -1045,11 +1042,11 @@ pub fn cross_check_derived(
             .map_err(|error| {
                 eyre!("derived tx path does not prove offset {ledger_offset}: {error}")
             })?;
-    verify_tx_root_proof_at_offset(
-        &NotedRoot::<TxRootDomain>::from_header(derived.tx_root.0),
+    let (_opened, verified_total) = verify_tx_root_proof_at_offset(
+        &TxRoot::<TxRootDomain>::from_header(derived.tx_root.0),
         derived.tx_index,
         derived.tx_count,
-        &NotedProof::<TxRootDomain>::from_database(derived.proof.proof.clone()),
+        &TxRootPath::<TxRootDomain>::from_database(derived.proof.proof.clone()),
         &TxRootEntry {
             ledger_id: derived.ledger.get_id(),
             tx_id: derived.tx_id.0,
@@ -1062,6 +1059,11 @@ pub fn cross_check_derived(
         derived.tx_chunk_start,
     )
     .map_err(|error| eyre!("derived tx path does not prove offset {ledger_offset}: {error}"))?;
+    eyre::ensure!(
+        verified_total == derived.block_chunks,
+        "derived tx path total width {verified_total} does not match block_chunks {}",
+        derived.block_chunks
+    );
     let derived_commitment =
         data_commitment(geometry, DataRoot(derived.data_root), derived.data_size);
     verify_data_chunk(
@@ -1238,6 +1240,7 @@ mod tests {
         height: u64,
         tx_index: usize,
         tx_count: usize,
+        block_chunks: u64,
         h: &DataTransactionHeader,
         data_root: H256,
         tx_root: H256,
@@ -1253,6 +1256,7 @@ mod tests {
             tx_index,
             tx_id: h.id,
             tx_count,
+            block_chunks,
             data_root,
             tx_root,
             ledger_start,
@@ -1394,14 +1398,26 @@ mod tests {
         let data_path = tree.chunk_proof(0).unwrap();
         let mut header = tx_at(1, CS);
         header.data_root = DataRoot(data_root);
-        let (tx_root, proof, _) = build_tx_root_proof(
+        let (tx_root, proof, block_chunks) = build_tx_root_proof(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&header),
             0,
             CS,
         )
         .unwrap();
-        let derived = make_derived(4, 0, 1, &header, data_root, tx_root, 8, 8, 0, proof);
+        let derived = make_derived(
+            4,
+            0,
+            1,
+            block_chunks,
+            &header,
+            data_root,
+            tx_root,
+            8,
+            8,
+            0,
+            proof,
+        );
         let placement = PlacementCheck {
             data_commitment: data_commitment(&Geometry::TESTING, DataRoot(data_root), CS),
             ledger: Some(DataLedger::Publish.get_id()),
@@ -1545,6 +1561,7 @@ mod tests {
                     1,
                     tx_index,
                     headers.len(),
+                    chunk_total,
                     &headers[tx_index],
                     data_root,
                     tx_root,
@@ -1560,10 +1577,10 @@ mod tests {
                 let cross =
                     cross_check_derived(&derived, offset, &geometry, data_path, &chunk_data, None);
                 let validator = verify_tx_root_proof_at_offset(
-                    &NotedRoot::<TxRootDomain>::from_header(tx_root.0),
+                    &TxRoot::<TxRootDomain>::from_header(tx_root.0),
                     tx_index,
                     headers.len(),
-                    &NotedProof::<TxRootDomain>::from_database(proof.proof),
+                    &TxRootPath::<TxRootDomain>::from_database(proof.proof),
                     &DataTransactionLedger::tx_root_entry(
                         DataLedger::Publish.get_id(),
                         &headers[tx_index],
@@ -1572,7 +1589,8 @@ mod tests {
                     block_chunk_start,
                 )
                 .map_err(eyre::Report::new)
-                .and_then(|_| {
+                .and_then(|(_, verified_total)| {
+                    eyre::ensure!(verified_total == chunk_total);
                     let dc = irys_data_tree::data_commitment(
                         &geometry,
                         &irys_data_tree::DataRoot::from(derived.data_root.0),

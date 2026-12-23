@@ -7,8 +7,7 @@ use proptest::prelude::*;
 use super::strategies;
 use super::{chunk_root_item, verify_chunk_root_range, verify_segment, verify_segment_range};
 use crate::error::{ProofError, SizeError, VerifyError};
-use crate::geometry::SubtreeHeight;
-use crate::hash::{chunk_leaf, data_commitment, empty, leaf, node};
+use crate::hash::{chunk_leaf, data_commitment, leaf, node};
 use crate::range::{
     boundary_hash_count, chunk_range_part_len, in_chunk_boundary_len, validate_segment_range,
 };
@@ -96,8 +95,14 @@ impl Fixture {
         self.tree.segment_range_proof(first, count, a, b).unwrap()
     }
 
-    fn verify_range(&self, first: u64, bytes: &[u8], proof: &[u8]) -> Result<(), VerifyError> {
-        verify_segment_range(&self.g, &self.com, self.size(), first, bytes, proof)
+    fn verify_range(
+        &self,
+        first: u64,
+        count: u64,
+        bytes: &[u8],
+        proof: &[u8],
+    ) -> Result<(), VerifyError> {
+        verify_segment_range(&self.g, &self.com, self.size(), first, count, bytes, proof)
     }
 
     fn verify_chunk_range(
@@ -145,7 +150,7 @@ impl Fixture {
     }
 
     fn assert_same_acceptance(&self, global: u64, c: u32, s: u32, bytes: &[u8], proof: &[u8]) {
-        let range = self.verify_range(global, bytes, proof);
+        let range = self.verify_range(global, 1, bytes, proof);
         // A one-segment range proof is the single-segment proof without `be16(s)`.
         let mut seg_proof = u16::try_from(s).unwrap().to_be_bytes().to_vec();
         seg_proof.extend_from_slice(proof);
@@ -187,7 +192,7 @@ fn chunk_range_part_makes_the_same_segment_range_proof() {
             .unwrap();
         assert_eq!(from_part, from_tree, "first={first} count={count}");
         let bytes = f.range_bytes(first, count);
-        assert!(f.verify_range(first, bytes, &from_part).is_ok());
+        assert!(f.verify_range(first, count, bytes, &from_part).is_ok());
     }
 }
 
@@ -354,7 +359,8 @@ proptest! {
 
         // Round-trip & differential against individual segment proofs.
         let rp = f.range_proof(first, count);
-        f.verify_range(first, f.range_bytes(first, count), &rp).unwrap();
+        f.verify_range(first, count, f.range_bytes(first, count), &rp)
+            .unwrap();
         for global in first..first + count {
             let (c, s) = (
                 u32::try_from(global / f.spc()).unwrap(),
@@ -369,7 +375,8 @@ proptest! {
         let prefix_segs = u64::try_from(prefix_size).unwrap().div_ceil(f.g.segment_size());
         let prefix_bytes = f.range_bytes(0, prefix_segs);
         let prefix_proof = f.range_proof(0, prefix_segs);
-        f.verify_range(0, prefix_bytes, &prefix_proof).unwrap();
+        f.verify_range(0, prefix_segs, prefix_bytes, &prefix_proof)
+            .unwrap();
         assert!(prefix_bytes.starts_with(&f.data[..prefix_size]));
     }
 }
@@ -402,7 +409,7 @@ fn one_segment_range_proof_matches_segment_proof_and_verifier_acceptance() {
 }
 
 #[test]
-fn ranges_cover_boundaries_prehashed_builder_and_padding_empty_subtree() {
+fn ranges_cover_boundaries_prehashed_builder_and_short_last_chunk() {
     let f = Fixture::seq(117);
     for (first, count) in [
         (0, 1),  // first segment
@@ -415,6 +422,7 @@ fn ranges_cover_boundaries_prehashed_builder_and_padding_empty_subtree() {
     ] {
         f.verify_range(
             first,
+            count,
             f.range_bytes(first, count),
             &f.range_proof(first, count),
         )
@@ -440,17 +448,13 @@ fn ranges_cover_boundaries_prehashed_builder_and_padding_empty_subtree() {
         f.range_proof(3, 7)
     );
 
-    // Chunk count 5 (141 bytes). The range crosses from chunk 3 into the two data
-    // segments of the short last chunk. Its last segment has five bytes, and the
-    // other half of the chunk is the required empty(1) boundary subtree.
+    // Chunk count 5 (141 bytes). The range crosses from chunk 3 into the two real
+    // segments of the short last chunk (unpadded RFC 9162: 2 leaves, so no in-chunk
+    // boundary hashes for chunk 4).
     let pad = Fixture::seq(141);
     let (bytes, proof) = (pad.range_bytes(15, 3), pad.range_proof(15, 3));
     assert_eq!(bytes.len(), 2 * to_usize(pad.g.segment_size()) + 5);
-    assert_eq!(
-        &proof[2 * HASH_SIZE..3 * HASH_SIZE],
-        empty(SubtreeHeight::new(1).unwrap()).as_bytes()
-    );
-    pad.verify_range(15, bytes, &proof).unwrap();
+    pad.verify_range(15, 3, bytes, &proof).unwrap();
 }
 
 #[test]
@@ -463,7 +467,7 @@ fn mainnet_max_tail_ranges_overflow_guards_and_endpoint_boundary_counts() {
     for n in [max_n - 1, max_n] {
         for count in [1_u32, 2] {
             let (first, bytes, proof, com) = synthetic_tail_range(&g, n, count);
-            verify_segment_range(&g, &com, n, first, &bytes, &proof)
+            verify_segment_range(&g, &com, n, first, u64::from(count), &bytes, &proof)
                 .unwrap_or_else(|e| panic!("max tail n={n} first={first} count={count}: {e}"));
         }
     }
@@ -483,7 +487,7 @@ fn mainnet_max_tail_ranges_overflow_guards_and_endpoint_boundary_counts() {
         (u64::MAX, &bytes[..seg_len], 1_u64),
     ] {
         assert!(matches!(
-            verify_segment_range(&g, &com, max_n, first, slice, &[]),
+            verify_segment_range(&g, &com, max_n, first, expected_count, slice, &[]),
             Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange {
                 first_segment, segment_count, ..
             })) if first_segment == first && segment_count == expected_count
@@ -502,7 +506,7 @@ fn mainnet_max_tail_ranges_overflow_guards_and_endpoint_boundary_counts() {
     let (c0, c1) = (range.first_chunk(&g), range.last_chunk(&g));
     let ((s0, e0), (s1, e1)) = (range.in_chunk(&g, c0), range.in_chunk(&g, c1));
     let in_chunk = boundary_hash_count(s0, e0, w) + boundary_hash_count(s1, e1, w);
-    assert_eq!(in_chunk_boundary_len(&g, range), in_chunk * HASH_SIZE);
+    assert_eq!(in_chunk_boundary_len(&g, n, range), in_chunk * HASH_SIZE);
     let chunk_b = boundary_hash_count(c0, c1 + 1, cc);
     let chunks = range.chunks(&g);
     let items = usize::try_from(chunks.end - chunks.start).unwrap() * CHUNK_ROOT_ITEM_SIZE;
@@ -514,7 +518,7 @@ fn mainnet_max_tail_ranges_overflow_guards_and_endpoint_boundary_counts() {
 }
 
 #[test]
-fn invalid_ranges_mutations_swapped_boundaries_and_fake_empty_are_rejected() {
+fn invalid_ranges_mutations_and_swapped_boundaries_are_rejected() {
     let f = Fixture::seq(117);
     let (first, count) = (3_u64, 7_u64);
     let (bytes, proof) = (f.range_bytes(first, count), f.range_proof(first, count));
@@ -527,46 +531,58 @@ fn invalid_ranges_mutations_swapped_boundaries_and_fake_empty_are_rejected() {
         ));
     }
     assert!(matches!(
-        f.verify_range(0, &[], &proof),
+        f.verify_range(0, 0, &[], &proof),
         Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }))
     ));
+    // Explicit segment_count mismatch is rejected immediately.
+    assert!(matches!(
+        f.verify_range(first, count - 1, bytes, &proof),
+        Err(VerifyError::InvalidSegmentRangeLength { .. })
+    ));
+    assert!(matches!(
+        f.verify_range(first, count + 1, bytes, &proof),
+        Err(VerifyError::InvalidSegmentRangeLength { .. })
+    ));
     for shifted in [first + 1, first + f.spc()] {
-        assert!(f.verify_range(shifted, bytes, &proof).is_err());
+        assert!(f.verify_range(shifted, count, bytes, &proof).is_err());
     }
 
-    let mut flipped_b = bytes.to_vec();
-    flipped_b[0] ^= 1;
-    assert_eq!(
-        f.verify_range(first, &flipped_b, &proof),
-        Err(VerifyError::ChunkRootMismatch)
-    );
+    for byte_offset in [0, to_usize(f.g.segment_size()), bytes.len() - 1] {
+        let mut flipped_b = bytes.to_vec();
+        flipped_b[byte_offset] ^= 1;
+        assert_eq!(
+            f.verify_range(first, count, &flipped_b, &proof),
+            Err(VerifyError::ChunkRootMismatch),
+            "byte offset {byte_offset}"
+        );
+    }
     for i in 0..proof.len() {
         let mut flipped = proof.clone().into_bytes();
         flipped[i] ^= 1;
-        assert!(f.verify_range(first, bytes, &flipped).is_err());
+        assert!(f.verify_range(first, count, bytes, &flipped).is_err());
     }
     let mut long_p = proof.clone().into_bytes();
     long_p.extend([0; HASH_SIZE]);
     for bad in [&proof[..proof.len() - HASH_SIZE], long_p.as_slice()] {
         assert!(matches!(
-            f.verify_range(first, bytes, bad),
+            f.verify_range(first, count, bytes, bad),
             Err(VerifyError::InvalidProofLength { .. })
         ));
     }
     assert!(matches!(
-        f.verify_range(first, &bytes[..bytes.len() - 1], &proof),
+        f.verify_range(first, count, &bytes[..bytes.len() - 1], &proof),
         Err(VerifyError::InvalidSegmentRangeLength { .. })
     ));
     let mut long_b = bytes.to_vec();
     long_b.push(0);
-    assert!(f.verify_range(first, &long_b, &proof).is_err());
-    assert!(verify_segment_range(&f.g, &f.com, f.size() - 1, first, bytes, &proof).is_err());
+    assert!(f.verify_range(first, count, &long_b, &proof).is_err());
+    assert!(verify_segment_range(&f.g, &f.com, f.size() - 1, first, count, bytes, &proof).is_err());
     let wrong_g = Geometry::new(32, 2).unwrap();
-    assert!(verify_segment_range(&wrong_g, &f.com, f.size(), first, bytes, &proof).is_err());
+    assert!(verify_segment_range(&wrong_g, &f.com, f.size(), first, count, bytes, &proof).is_err());
 
     // Segments 3..=8: last of chunk 0, all of chunk 1, first of chunk 2.
     let (b6, p6) = (f.range_bytes(3, 6), f.range_proof(3, 6).into_bytes());
-    f.verify_range(3, b6, &p6).unwrap();
+    f.verify_range(3, 6, b6, &p6).unwrap();
     // `b(first)` and `b(last)` are two hashes each.
     let in_chunk = 4 * HASH_SIZE;
     assert_eq!(
@@ -577,47 +593,29 @@ fn invalid_ranges_mutations_swapped_boundaries_and_fake_empty_are_rejected() {
     swapped[..in_chunk].rotate_left(2 * HASH_SIZE);
     assert_ne!(swapped, p6);
     assert_eq!(
-        f.verify_range(3, b6, &swapped),
+        f.verify_range(3, 6, b6, &swapped),
         Err(VerifyError::ChunkRootMismatch)
     );
     let mut wrong_mid = p6.clone();
     wrong_mid[in_chunk + CHUNK_ROOT_ITEM_SIZE + size_of::<u32>()] ^= 1;
     assert_eq!(
-        f.verify_range(3, b6, &wrong_mid),
+        f.verify_range(3, 6, b6, &wrong_mid),
         Err(VerifyError::CommitmentMismatch)
     );
     // Wrong bytes and a wrong part together: the part is checked first.
     let mut wrong_b = b6.to_vec();
     wrong_b[0] ^= 1;
     assert_eq!(
-        f.verify_range(3, &wrong_b, &p6),
+        f.verify_range(3, 6, &wrong_b, &p6),
         Err(VerifyError::ChunkRootMismatch)
     );
     assert_eq!(
-        f.verify_range(3, &wrong_b, &wrong_mid),
+        f.verify_range(3, 6, &wrong_b, &wrong_mid),
         Err(VerifyError::CommitmentMismatch)
     );
     let mut reordered = p6;
     reordered.rotate_left(in_chunk);
-    assert!(f.verify_range(3, b6, &reordered).is_err());
-
-    // A non-empty hash cannot replace a required empty(0) boundary even under a
-    // forged commitment rebuilt from that stand-in hash.
-    let seg14 = f.range_bytes(14, 1);
-    let mut forged = f.range_proof(14, 1).into_bytes();
-    let stand_in = NodeHash::from([0xAB; HASH_SIZE]);
-    forged[..HASH_SIZE].copy_from_slice(stand_in.as_bytes());
-    let lvl1 =
-        NodeHash::from(<[u8; HASH_SIZE]>::try_from(&forged[HASH_SIZE..2 * HASH_SIZE]).unwrap());
-    let root = node(&lvl1, &node(&leaf(seg14), &stand_in));
-    let (ps, ss) = (2 * HASH_SIZE, 2 * HASH_SIZE + CHUNK_ROOT_ITEM_SIZE);
-    forged[ps..ss].copy_from_slice(&chunk_root_item(3, &root));
-    let climbed = climb(chunk_leaf(3, &root), 3, f.tree.chunk_count(), &forged[ss..]).unwrap();
-    let mal_com = data_commitment(&f.g, &DataRoot::from_hash(climbed), f.size());
-    assert_eq!(
-        verify_segment_range(&f.g, &mal_com, f.size(), 14, seg14, &forged),
-        Err(VerifyError::CommitmentMismatch)
-    );
+    assert!(f.verify_range(3, 6, b6, &reordered).is_err());
 }
 
 #[test]
@@ -922,7 +920,8 @@ fn segment_in_chunk_openings_and_rejections() {
     for (chunk, c) in f.data.chunks(32).zip(0_u32..) {
         let path = f.tree.chunk_proof(c).unwrap();
         let root = crate::verify_chunk_root(&f.g, &f.com, f.size(), c, &path).unwrap();
-        for s in 0..f.g.segments_per_chunk() {
+        let seg_count = f.g.chunk_segment_count(f.size(), c).unwrap();
+        for s in 0..seg_count {
             let sibs = crate::segment_in_chunk_siblings(&f.g, f.size(), c, s, chunk).unwrap();
             let mut sp = u16::try_from(s).unwrap().to_be_bytes().to_vec();
             sp.extend(sibs.clone().into_bytes());
@@ -938,17 +937,19 @@ fn segment_in_chunk_openings_and_rejections() {
                 check(&NodeHash::from([7; HASH_SIZE]), &sibs),
                 Err(VerifyError::ChunkRootMismatch)
             );
-            assert_eq!(
-                check(&root, &sibs[..HASH_SIZE]),
-                Err(VerifyError::InvalidProofLength {
-                    expected: 2 * HASH_SIZE,
-                    actual: HASH_SIZE
-                })
-            );
+            if sibs.len() >= HASH_SIZE {
+                assert_eq!(
+                    check(&root, &sibs[..sibs.len() - HASH_SIZE]),
+                    Err(VerifyError::InvalidProofLength {
+                        expected: sibs.len(),
+                        actual: sibs.len() - HASH_SIZE
+                    })
+                );
+            }
         }
     }
 
-    // 20 bytes in testing geometry: one chunk, three data segments, one empty leaf.
+    // 20 bytes in testing geometry: one chunk, three real data segments (unpadded).
     let p = Fixture::pattern(20);
     assert_eq!((p.size(), p.g.chunk_count(p.size()).unwrap()), (20, 1));
     let spc = p.g.segments_per_chunk();
@@ -971,7 +972,7 @@ fn segment_in_chunk_openings_and_rejections() {
         sibs(0, spc, &p.data),
         Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
             segment_index: spc,
-            segments_per_chunk: spc
+            segments_per_chunk: 3
         }))
     );
     for (bytes, actual) in [(&p.data[..19], 19_u64), (long_chunk.as_slice(), 21_u64)] {
@@ -996,7 +997,7 @@ fn segment_in_chunk_openings_and_rejections() {
         vseg(&dummy, 0, spc, &[1, 2, 3, 4], &[]),
         Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
             segment_index: spc,
-            segments_per_chunk: spc
+            segments_per_chunk: 3
         }))
     );
     for (bytes, actual) in [(&p.data[..7], 7_u64), (&p.data[..9], 9_u64)] {
@@ -1009,19 +1010,19 @@ fn segment_in_chunk_openings_and_rejections() {
         );
     }
 
-    // Segment 2 is the last data segment. Its level-0 sibling is leaf 3, past the
-    // data, so replacing the required empty(0) with a non-empty hash must fail.
+    // Segment 2 is the last data segment of 3 real segments (unpadded RFC 9162):
+    // depth(2, 3) == 1 (only sibling is node(L0, L1)), so flipping it gives ChunkRootMismatch.
     let root =
         crate::verify_chunk_root(&p.g, &p.com, 20, 0, &p.tree.chunk_proof(0).unwrap()).unwrap();
-    let (s, level, data_segs) = (2_u32, 0_u32, 3_u32);
-    assert!(((s ^ 1) << level) >= data_segs);
+    let s = 2_u32;
     let honest = sibs(0, s, &p.data).unwrap();
+    assert_eq!(honest.len(), HASH_SIZE);
     vseg(&root, 0, s, &p.data[16..20], &honest).unwrap();
     let mut filled = honest.into_bytes();
-    filled[usize::try_from(level).unwrap() * HASH_SIZE] ^= 0xff;
+    filled[0] ^= 0xff;
     assert_eq!(
         vseg(&root, 0, s, &p.data[16..20], &filled),
-        Err(VerifyError::CommitmentMismatch)
+        Err(VerifyError::ChunkRootMismatch)
     );
 }
 

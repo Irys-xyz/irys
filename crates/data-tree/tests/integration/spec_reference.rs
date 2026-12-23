@@ -138,6 +138,7 @@ enum NotedTreeCase {
     Positive {
         name: String,
         leaves: Vec<NotedLeafVector>,
+        total_width: u64,
         root: String,
         proofs: Vec<NotedProofVector>,
     },
@@ -175,10 +176,6 @@ enum PrimitiveCase {
         data_root: String,
         data_size: u64,
         geometry: GeometryJson,
-        hash: String,
-    },
-    Empty {
-        empty_height: u32,
         hash: String,
     },
     ChunkKey {
@@ -264,9 +261,6 @@ struct SegmentProofCase {
     data_commitment: String,
     proof: String,
     size_proof: bool,
-    /// Set when one empty leaf is replaced by a stand-in hash (spec §5).
-    #[serde(default)]
-    replaced_leaf: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -505,9 +499,6 @@ fn reference_matches_primitive_vectors() {
                     reference::data_commitment(&geometry.to_ref(), &hash_of(data_root), *data_size);
                 assert_hex(&c, hash, "data_commitment");
             }
-            PrimitiveCase::Empty { empty_height, hash } => {
-                assert_hex(&reference::empty(*empty_height), hash, "empty");
-            }
             PrimitiveCase::ChunkKey {
                 pattern,
                 data_size,
@@ -549,18 +540,29 @@ fn reference_matches_noted_tree_vectors() {
             NotedTreeCase::Positive {
                 name,
                 leaves,
+                total_width,
                 root,
                 proofs,
             } => {
                 let ls: Vec<_> = leaves.iter().map(|l| (hash_of(&l.value), l.size)).collect();
+                let exp_width: u64 = ls.iter().map(|(_, s)| *s).sum();
+                assert_eq!(exp_width, total_width, "{name}");
                 let exp = reference::noted_root(dom, &ls);
                 assert_hex(&exp, &root, &name);
                 for v in proofs {
                     let proof = reference::noted_proof(dom, &ls, v.leaf_index);
                     assert_hex(&proof, &v.proof, &name);
                     assert_eq!(
-                        reference::validate_noted(dom, &exp, v.leaf_index, ls.len(), &proof),
-                        Ok((hash_of(&v.value), v.start, v.end)),
+                        reference::validate_noted(
+                            dom,
+                            &exp,
+                            v.leaf_index,
+                            ls.len(),
+                            &proof,
+                            &hash_of(&v.value),
+                            ls[v.leaf_index].1,
+                        ),
+                        Ok((v.start, v.end, total_width)),
                         "{name}"
                     );
                 }
@@ -577,12 +579,18 @@ fn reference_matches_noted_tree_vectors() {
                 let ls: Vec<_> = leaves.iter().map(|l| (hash_of(&l.value), l.size)).collect();
                 let proof = hex::decode(proof).expect("proof hex");
                 let honest = reference::noted_root(dom, &ls);
-                if matches!(
-                    name.as_str(),
-                    "rule_a_leaf_note" | "rule_b_right_pivot" | "rule_c_left_pivot"
-                ) {
+                let (entry_value, entry_width) =
+                    ls.get(leaf_index).copied().unwrap_or(([0; 32], 1));
+                if matches!(name.as_str(), "zero_sibling_width" | "width_overflow") {
                     assert_hex(
-                        &reference::forged_noted_root(dom, leaf_index, leaf_count, &proof),
+                        &reference::forged_noted_root(
+                            dom,
+                            leaf_index,
+                            leaf_count,
+                            &entry_value,
+                            entry_width,
+                            &proof,
+                        ),
                         &root,
                         &name,
                     );
@@ -593,7 +601,15 @@ fn reference_matches_noted_tree_vectors() {
                     assert_hex(&honest, &root, &name);
                 }
                 assert_eq!(
-                    reference::validate_noted(dom, &hash_of(&root), leaf_index, leaf_count, &proof),
+                    reference::validate_noted(
+                        dom,
+                        &hash_of(&root),
+                        leaf_index,
+                        leaf_count,
+                        &proof,
+                        &entry_value,
+                        entry_width,
+                    ),
                     Err(expected_error.as_str()),
                     "{name}"
                 );
@@ -688,25 +704,18 @@ fn reference_rederives_every_printed_ingress_value() {
         "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002",
         "segment leaf",
     );
-    assert_hex(
-        &reference::ingress_empty(&signer, 0),
-        "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d",
-        "empty(0)",
-    );
-    for (g, exp_empty, exp_chunk, exp_range, exp_root) in [
+    for (g, exp_chunk, exp_range, exp_root) in [
         (
             Geometry::new(32, 4).unwrap(),
-            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
-            "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
-            "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
-            "91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6",
+            "6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180",
+            "d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c",
+            "f81de01ab520ad68b9de19b70163fcc92fcdcc4f6244d83ae21ef1806606ad54",
         ),
         (
             Geometry::new(262_144, 64).unwrap(),
-            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
-            "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
-            "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
-            "c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40",
+            "53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89",
+            "4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b",
+            "36cb831e1942a7aecaa0a076ff3428f2e4cd4a04e5d55dc32e6c8e1890f3a6cc",
         ),
     ] {
         let (n, cs) = (g.chunk_size + 1, to_usize(g.chunk_size));
@@ -721,11 +730,6 @@ fn reference_rederives_every_printed_ingress_value() {
             .chunks(cs)
             .map(|ch| reference::ingress_chunk_root(&g, &signer, ch))
             .collect();
-        assert_hex(
-            &reference::ingress_empty(&signer, g.subtree_height()),
-            exp_empty,
-            "empty",
-        );
         assert_hex(
             &reference::ingress_chunk_root(&g, &signer, &data[cs..]),
             exp_chunk,
@@ -799,18 +803,12 @@ fn reference_matches_chunk_segment_and_multi_segment_proof_vectors() {
             (c.chunk_index, c.segment_index) == reference::rightmost_segment(&u.g, c.data_size),
             "{lbl}"
         );
-        if c.replaced_leaf.is_some() {
-            // spec §5: a bad hash in an empty leaf of a mixed sibling does not fail these
-            // data segments; the commitment is the malicious one.
-            assert_ne!(hex::encode(u.commitment()), c.data_commitment, "{lbl}");
-        } else {
-            assert_hex(&u.commitment(), &c.data_commitment, &lbl);
-            assert_hex(
-                &u.segment_proof(c.chunk_index, c.segment_index),
-                &c.proof,
-                &lbl,
-            );
-        }
+        assert_hex(&u.commitment(), &c.data_commitment, &lbl);
+        assert_hex(
+            &u.segment_proof(c.chunk_index, c.segment_index),
+            &c.proof,
+            &lbl,
+        );
         reference::verify_segment(
             &u.g,
             &hash_of(&c.data_commitment),
@@ -830,15 +828,15 @@ fn reference_matches_chunk_segment_and_multi_segment_proof_vectors() {
         let u = uploads.get(multi_geo, &c.pattern, c.data_size);
         let com = u.commitment();
         assert_hex(&com, &c.data_commitment, "multi");
-        let (at, slen) = (
-            reference::SEGMENT_INDEX_LEN,
-            reference::HASH_SIZE * u.g.subtree_height() as usize,
-        );
+        let at = reference::SEGMENT_INDEX_LEN;
         for ch in &c.chunks {
             let cp = u.chunk_proof(ch.chunk_index);
             assert_hex(&cp, &ch.chunk_proof, "multi chunk");
+            let data_segments = u.g.chunk_segment_count(c.data_size, ch.chunk_index);
             for seg in &ch.segments {
                 let lbl = format!("multi c={} s={}", ch.chunk_index, seg.segment_index);
+                let slen = reference::HASH_SIZE
+                    * reference::depth(seg.segment_index, data_segments) as usize;
                 let full = u.segment_proof(ch.chunk_index, seg.segment_index);
                 assert_eq!(
                     &full[..at],
@@ -892,6 +890,7 @@ fn reference_matches_segment_range_positive_and_negative_vectors() {
             &u.commitment(),
             c.data_size,
             c.first_segment,
+            c.segment_count,
             &bytes,
             &proof,
         )
@@ -909,17 +908,17 @@ fn reference_matches_segment_range_positive_and_negative_vectors() {
         match c.mutation.as_str() {
             "flip_boundary_bit0" => {
                 let s = usize::try_from(c.sibling_index.expect("sibling index")).unwrap();
-                // Three in-chunk siblings, two chunk root items, two chunk-level siblings.
-                let off = if s < 3 {
+                // Two in-chunk siblings, two chunk root items, two chunk-level siblings.
+                let off = if s < 2 {
                     s * reference::HASH_SIZE
                 } else {
                     s * reference::HASH_SIZE + 2 * reference::CHUNK_ROOT_ITEM_SIZE
                 };
                 proof[off] ^= 1;
             }
-            // The first chunk root item follows three in-chunk siblings.
-            "flip_first_chunk_index_bit0" => proof[3 * reference::HASH_SIZE + 3] ^= 1,
-            "flip_first_chunk_root_bit0" => proof[3 * reference::HASH_SIZE + 4] ^= 1,
+            // The first chunk root item follows two in-chunk siblings.
+            "flip_first_chunk_index_bit0" => proof[2 * reference::HASH_SIZE + 3] ^= 1,
+            "flip_first_chunk_root_bit0" => proof[2 * reference::HASH_SIZE + 4] ^= 1,
             "append_one_zero_hash" => proof.extend_from_slice(&[0_u8; reference::HASH_SIZE]),
             "drop_one_boundary_hash" => {
                 assert!(proof.len() >= 2 * reference::HASH_SIZE);
@@ -939,6 +938,7 @@ fn reference_matches_segment_range_positive_and_negative_vectors() {
                 &u.commitment(),
                 c.data_size,
                 c.first_segment,
+                c.byte_segment_count,
                 &bytes,
                 &proof
             ),
@@ -997,22 +997,6 @@ fn claimed_inputs(
                 case.data_size,
             );
             (bytes, src.chunk_proof(case.chunk_index), com)
-        }
-        "padding_slot_as_rightmost_segment" => {
-            // Source siblings of a padding slot, claimed upload's bytes there.
-            let s = case.segment_index.expect("segment index");
-            let src = uploads.get(gj, pat, case.source_data_size);
-            let (proof, com) = (
-                src.segment_proof(case.chunk_index, s),
-                reference::data_commitment(&src.g, &src.data_root(), case.data_size),
-            );
-            let cl = uploads.get(gj, pat, case.data_size);
-            assert_eq!(
-                (case.chunk_index, s),
-                reference::rightmost_segment(&cl.g, case.data_size),
-                "{name}"
-            );
-            (cl.segment_bytes(case.chunk_index, s), proof, com)
         }
         _ => return None,
     };
@@ -1095,8 +1079,8 @@ fn reference_matches_negative_vectors() {
 mod differential {
     use super::{BTreeSet, Geometry, Hash, MOD251, Rejection, pattern_bytes, reference, to_usize};
     use irys_data_tree::{
-        DataCommitment, DataTree, Geometry as CrateGeometry, MAX_SUBTREE_HEIGHT, NotedTree,
-        SubtreeHeight, TxRootDomain, TxRootEntry, VerifyError, depth, empty,
+        DataCommitment, DataTree, Geometry as CrateGeometry, TxRootDomain, TxRootEntry, TxRootTree,
+        VerifyError, depth,
     };
     use rstest::rstest;
 
@@ -1177,10 +1161,20 @@ mod differential {
 
             let path = match i.j {
                 None => i.proof.as_slice(),
-                Some(_) => {
-                    let off = reference::SEGMENT_INDEX_LEN
-                        + self.g.subtree_height() as usize * reference::HASH_SIZE;
-                    i.proof.get(off..).unwrap_or(&[])
+                Some(j) => {
+                    if i.n >= 1 && i.n <= self.g.max_data_size() && i.c < self.g.chunk_count(i.n) {
+                        let data_segments = self.g.chunk_segment_count(i.n, i.c);
+                        if j < data_segments {
+                            let off = reference::SEGMENT_INDEX_LEN
+                                + reference::depth(j, data_segments) as usize
+                                    * reference::HASH_SIZE;
+                            i.proof.get(off..).unwrap_or(&[])
+                        } else {
+                            &[]
+                        }
+                    } else {
+                        &[]
+                    }
                 }
             };
             let o_root = reference::verify_chunk_root(&self.g, com, i.n, i.c, path);
@@ -1315,10 +1309,14 @@ mod differential {
         // Flip one bit in `be16(s)` (if present), each in-chunk sibling, chunk index,
         // chunk root, and each chunk-level sibling.
         let (prefix, item) = match h.j {
-            Some(_) => (
-                reference::SEGMENT_INDEX_LEN,
-                reference::SEGMENT_INDEX_LEN + g.subtree_height() as usize * reference::HASH_SIZE,
-            ),
+            Some(j) => {
+                let data_segments = g.chunk_segment_count(h.n, h.c);
+                (
+                    reference::SEGMENT_INDEX_LEN,
+                    reference::SEGMENT_INDEX_LEN
+                        + reference::depth(j, data_segments) as usize * reference::HASH_SIZE,
+                )
+            }
             None => (0, 0),
         };
         let sibs = item + reference::CHUNK_ROOT_ITEM_SIZE;
@@ -1353,10 +1351,12 @@ mod differential {
             push("wrong chunk_index", u64::from(next), &|i| i.c = next);
         }
         if let Some(j) = h.j {
-            let spc = g.segments_per_chunk;
-            push("wrong segment_index", u64::from(spc), &|i| i.j = Some(spc));
-            if spc > 1 {
-                let next = (j + 1) % spc;
+            let data_segments = g.chunk_segment_count(h.n, h.c);
+            push("wrong segment_index", u64::from(data_segments), &|i| {
+                i.j = Some(data_segments)
+            });
+            if data_segments > 1 {
+                let next = (j + 1) % data_segments;
                 push("wrong segment_index", u64::from(next), &|i| {
                     i.j = Some(next)
                 });
@@ -1390,22 +1390,16 @@ mod differential {
         out
     }
 
-    /// Segment indexes at the data edge (spec §5 pin boundary), middle, and both ends.
+    /// Segment indexes at the data edge, middle, and both ends of the real segments.
     fn selected_segments(g: &Geometry, n: u64, c: u32) -> Vec<u32> {
-        let data_segs = u32::try_from(g.chunk_len(n, c).div_ceil(g.segment_size())).unwrap();
-        let last = g.segments_per_chunk - 1;
-        [
-            0,
-            data_segs.saturating_sub(1),
-            data_segs,
-            g.segments_per_chunk / 2,
-            last,
-        ]
-        .into_iter()
-        .filter(|&i| i <= last)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+        let data_segs = g.chunk_segment_count(n, c);
+        let last = data_segs - 1;
+        [0, data_segs / 2, last]
+            .into_iter()
+            .filter(|&i| i <= last)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     fn compare_upload(pair: &Pair, plan: &Plan, n: u64, tally: &mut Tally) {
@@ -1471,9 +1465,10 @@ mod differential {
                 }
             }
 
+            let data_segs = g.chunk_segment_count(n, c);
             let sel = selected_segments(g, n, c);
             let segs: Vec<u32> = if plan.every_segment {
-                (0..g.segments_per_chunk).collect()
+                (0..data_segs).collect()
             } else {
                 sel.clone()
             };
@@ -1583,7 +1578,7 @@ mod differential {
             .collect();
 
         let dom = &reference::TEST_NOTED_DOMAIN;
-        let tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("noted tx_root tree");
+        let tree = TxRootTree::<TxRootDomain>::from_entries(&entries).expect("tx_root tree");
         let ref_root = reference::noted_root(dom, &ref_leaves);
         assert_eq!(tree.root().as_bytes(), &ref_root);
 
@@ -1597,8 +1592,16 @@ mod differential {
             );
             let end = start + width;
             assert_eq!(
-                reference::validate_noted(dom, &ref_root, i, ref_leaves.len(), proof.as_bytes()),
-                Ok((*val, start, end))
+                reference::validate_noted(
+                    dom,
+                    &ref_root,
+                    i,
+                    ref_leaves.len(),
+                    proof.as_bytes(),
+                    val,
+                    *width,
+                ),
+                Ok((start, end, tree.total_width()))
             );
             start = end;
         }
@@ -1673,14 +1676,7 @@ mod differential {
     }
 
     #[test]
-    fn reference_matches_crate_on_empty_subtrees_and_depth() {
-        for h in 0..=MAX_SUBTREE_HEIGHT {
-            assert_eq!(
-                empty(SubtreeHeight::new(h).unwrap()).as_bytes(),
-                &reference::empty(h),
-                "empty({h})"
-            );
-        }
+    fn reference_matches_crate_on_geometry_and_depth() {
         assert_eq!(
             CrateGeometry::TESTING,
             CrateGeometry::new(TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK).unwrap()

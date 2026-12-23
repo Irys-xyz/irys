@@ -422,13 +422,15 @@ fn every_flipped_proof_bit_is_rejected() {
     .unwrap();
     // `s = 2`: the sibling of segment 1 at level 0 holds data, and the sibling at
     // level 1 is past the data.
-    let in_chunk_bytes = 2 * HASH_SIZE;
-    assert_eq!(geometry.height(), 2);
+    // `n = 112` has chunk 3 with 16 bytes (`s = 2` real segments), so `depth(1, 2) = 1`.
+    let data_segments = geometry.chunk_segment_count(data_size, 3).unwrap();
+    let in_chunk_bytes =
+        usize::try_from(crate::depth(1, data_segments).unwrap()).unwrap() * HASH_SIZE;
     assert_every_bit_flip_mismatches(
         &segment_proof,
         SEGMENT_INDEX_LEN,
         in_chunk_bytes,
-        geometry.segments_per_chunk(),
+        data_segments,
         |flipped_proof| {
             verify_segment(
                 &geometry,
@@ -657,6 +659,10 @@ fn unanchored_n56_segment_sweep(segment_index: u32, first_accepted: u64) {
     let root = tree.data_root();
 
     let first_full_segment = chunk_size + u64::from(segment_index + 1) * segment_size;
+    let honest_segments = geometry
+        .chunk_segment_count(data_size, chunk_index)
+        .unwrap();
+    let honest_depth = crate::depth(segment_index, honest_segments).unwrap();
     for claimed in chunk_size + 1..=2 * chunk_size {
         let rederived = hash::data_commitment(&geometry, &root, claimed);
         let result = verify_segment(
@@ -668,7 +674,33 @@ fn unanchored_n56_segment_sweep(segment_index: u32, first_accepted: u64) {
             segment,
             &honest,
         );
-        if claimed >= first_accepted {
+        let claimed_segments = geometry.chunk_segment_count(claimed, chunk_index).unwrap();
+        if segment_index >= claimed_segments {
+            assert_eq!(
+                result,
+                Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+                    segment_index,
+                    segments_per_chunk: claimed_segments,
+                })),
+                "s={segment_index} n'={claimed}"
+            );
+        } else if claimed < first_full_segment {
+            assert_eq!(
+                result,
+                Err(VerifyError::InvalidSegmentLength {
+                    expected: geometry
+                        .segment_len(claimed, chunk_index, segment_index)
+                        .unwrap(),
+                    actual: segment_size,
+                }),
+                "s={segment_index} n'={claimed}"
+            );
+        } else if crate::depth(segment_index, claimed_segments).unwrap() != honest_depth {
+            assert!(
+                matches!(result, Err(VerifyError::InvalidProofLength { .. })),
+                "s={segment_index} n'={claimed}: {result:?}"
+            );
+        } else if claimed >= first_accepted {
             result
                 .unwrap_or_else(|err| panic!("s={segment_index} n'={claimed} should pass: {err}"));
             let anchored_res = verify_segment(
@@ -689,17 +721,6 @@ fn unanchored_n56_segment_sweep(segment_index: u32, first_accepted: u64) {
                     "n'={claimed}"
                 );
             }
-        } else if claimed < first_full_segment {
-            assert_eq!(
-                result,
-                Err(VerifyError::InvalidSegmentLength {
-                    expected: geometry
-                        .segment_len(claimed, chunk_index, segment_index)
-                        .unwrap(),
-                    actual: segment_size,
-                }),
-                "s={segment_index} n'={claimed}"
-            );
         } else {
             assert_eq!(
                 result,
@@ -743,7 +764,7 @@ fn unanchored_n56_segment_sweep(segment_index: u32, first_accepted: u64) {
             ),
             Err(VerifyError::InvalidProofLength {
                 expected: SEGMENT_INDEX_LEN + CHUNK_ROOT_ITEM_SIZE + 4 * HASH_SIZE,
-                actual: SEGMENT_INDEX_LEN + CHUNK_ROOT_ITEM_SIZE + 3 * HASH_SIZE,
+                actual: honest.len(),
             }),
             "n'={claimed}"
         );

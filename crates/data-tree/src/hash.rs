@@ -3,16 +3,13 @@
 //! Each function finalizes one hasher. Parts are not hashed on their own and then
 //! hashed again: v1 did that, and the inner hashes add no binding (spec §9).
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::error::NotedError;
-use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
+use crate::error::TxRootError;
+use crate::geometry::Geometry;
 use crate::types::{ChunkKey, DataCommitment, DataRoot, HASH_SIZE, IngressRoot, NodeHash};
-
-/// `empty(0) ..= empty(MAX_SUBTREE_HEIGHT)` (spec §3, §8).
-const EMPTY_TABLE_LEN: usize = MAX_SUBTREE_HEIGHT as usize + 1;
 
 /// Tagged-hash domains owned by the node (spec §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -39,9 +36,9 @@ pub enum TreeDomainTag {
     DataCommitment,
     /// A transaction entry used as a `tx_root` leaf value (spec §13).
     TxEntry,
-    /// A `tx_root` noted leaf: `value ‖ be64(end)` (spec §13).
+    /// A `tx_root` leaf: `value ‖ be64(width)` (spec §13).
     TxRootLeaf,
-    /// A `tx_root` noted node: `left ‖ right ‖ be64(pivot)` (spec §13).
+    /// A `tx_root` node: `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (spec §13).
     TxRootNode,
     /// A `tx_root` count root: `inner_root ‖ be32(leaf_count)` (spec §13).
     TxRootCount,
@@ -116,7 +113,7 @@ impl TreeDomainTag {
 
 /// One tagged-hash domain with a lazily cached BIP-340 prefix state.
 ///
-/// A static value can be returned from a [`NotedTreeDomain`] implementation.
+/// A static value can be returned from a [`TxRootTreeDomain`] implementation.
 #[derive(Debug)]
 pub struct TaggedHashDomain {
     name: &'static str,
@@ -159,8 +156,8 @@ impl TaggedHashDomain {
     }
 }
 
-/// Hash domains for one use of the generic offset-annotated tree.
-pub trait NotedTreeDomain {
+/// Hash domains for one use of the generic Merkle sum tree (`TxRootTree`).
+pub trait TxRootTreeDomain {
     /// Complete entry whose value and size are committed by this domain.
     type Entry;
 
@@ -168,19 +165,19 @@ pub trait NotedTreeDomain {
     fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE];
 
     /// Derive the positive width committed by the tree leaf.
-    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError>;
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, TxRootError>;
 
-    /// Domain for `value ‖ be64(end)` leaves.
+    /// Domain for `value ‖ be64(width)` leaves.
     fn leaf_hash_domain() -> &'static TaggedHashDomain;
 
-    /// Domain for `left ‖ right ‖ be64(pivot)` nodes.
+    /// Domain for `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` nodes.
     fn node_hash_domain() -> &'static TaggedHashDomain;
 
     /// Domain for `inner_root ‖ be32(leaf_count)` count roots.
     fn count_hash_domain() -> &'static TaggedHashDomain;
 }
 
-/// Node `tx_root` domain for the generic offset-annotated tree.
+/// Node `tx_root` domain for [`crate::TxRootTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TxRootDomain {}
 
@@ -199,30 +196,30 @@ pub struct TxRootEntry {
     pub prefix_size: u64,
     /// Prefix metadata format. Included in the entry hash.
     pub metadata_format: u8,
-    /// Consensus chunk size used only to derive the noted-tree leaf width.
+    /// Consensus chunk size used only to derive the `TxRootTree` leaf width.
     /// It is not included in the transaction-entry hash.
     pub chunk_size: u64,
 }
 
 /// Return a transaction's chunk count, rejecting a zero chunk size or data size.
-pub fn checked_tx_chunk_count(data_size: u64, chunk_size: u64) -> Result<u64, NotedError> {
+pub fn checked_tx_chunk_count(data_size: u64, chunk_size: u64) -> Result<u64, TxRootError> {
     if chunk_size == 0 {
-        return Err(NotedError::ChunkSizeZero);
+        return Err(TxRootError::ChunkSizeZero);
     }
     if data_size == 0 {
-        return Err(NotedError::DataSizeZero);
+        return Err(TxRootError::DataSizeZero);
     }
     Ok(data_size / chunk_size + u64::from(!data_size.is_multiple_of(chunk_size)))
 }
 
-impl NotedTreeDomain for TxRootDomain {
+impl TxRootTreeDomain for TxRootDomain {
     type Entry = TxRootEntry;
 
     fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE] {
         tx_entry_hash(entry)
     }
 
-    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, TxRootError> {
         checked_tx_chunk_count(entry.data_size, entry.chunk_size)
     }
 
@@ -321,43 +318,46 @@ pub fn chunk_leaf(chunk_index: u32, chunk_root: &NodeHash) -> NodeHash {
     ))
 }
 
-/// Tagged hash of `value ‖ be64(end)`: a noted-tree leaf (spec §13).
-pub(crate) fn noted_leaf<D: NotedTreeDomain>(value: &[u8; HASH_SIZE], end: u64) -> NodeHash {
-    NodeHash::from(D::leaf_hash_domain().digest(&[value, &end.to_be_bytes()]))
+/// Tagged hash of `value ‖ be64(width)`: a `TxRootTree` leaf (spec §13).
+pub(crate) fn tx_root_leaf<D: TxRootTreeDomain>(value: &[u8; HASH_SIZE], width: u64) -> NodeHash {
+    NodeHash::from(D::leaf_hash_domain().digest(&[value, &width.to_be_bytes()]))
 }
 
-/// Tagged hash of `left ‖ right ‖ be64(pivot)`: a noted-tree node (spec §13).
-pub(crate) fn noted_node<D: NotedTreeDomain>(
+/// Tagged hash of `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)`:
+/// a `TxRootTree` Merkle sum node (spec §13).
+pub(crate) fn tx_root_node<D: TxRootTreeDomain>(
     left: &NodeHash,
+    left_width: u64,
     right: &NodeHash,
-    pivot: u64,
+    right_width: u64,
 ) -> NodeHash {
     NodeHash::from(D::node_hash_domain().digest(&[
         left.as_bytes(),
+        &left_width.to_be_bytes(),
         right.as_bytes(),
-        &pivot.to_be_bytes(),
+        &right_width.to_be_bytes(),
     ]))
 }
 
-pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedError> {
-    u32::try_from(leaf_count).map_err(|_| NotedError::LeafCountOutOfRange { leaf_count })
+pub(crate) fn checked_tx_root_leaf_count(leaf_count: usize) -> Result<u32, TxRootError> {
+    u32::try_from(leaf_count).map_err(|_| TxRootError::LeafCountOutOfRange { leaf_count })
 }
 
-/// Noted-tree root (spec §13).
+/// `TxRootTree` count root (spec §13).
 ///
 /// `leaf_count == 0` returns 32 zero bytes and ignores `inner_root`. The count
-/// wrapper is not applied. An empty tree keeps this zero root.
-/// Any other count uses the noted count-root tagged hash over
-/// `inner_root ‖ be32(leaf_count)`.
-/// A count above `u32::MAX` returns [`NotedError::LeafCountOutOfRange`].
-pub(crate) fn noted_count_root<D: NotedTreeDomain>(
+/// wrapper is not applied so an empty tree keeps the protocol zero root
+/// (`H256::zero()`). Any other count uses the count-root tagged hash over
+/// `inner_root ‖ be32(leaf_count)`. The inner Merkle sum tree already binds the
+/// total width. A count above `u32::MAX` returns [`TxRootError::LeafCountOutOfRange`].
+pub(crate) fn tx_root_count_root<D: TxRootTreeDomain>(
     inner_root: &NodeHash,
     leaf_count: usize,
-) -> Result<NodeHash, NotedError> {
+) -> Result<NodeHash, TxRootError> {
     if leaf_count == 0 {
         return Ok(NodeHash::from([0; HASH_SIZE]));
     }
-    let leaf_count = checked_noted_leaf_count(leaf_count)?;
+    let leaf_count = checked_tx_root_leaf_count(leaf_count)?;
     Ok(NodeHash::from(D::count_hash_domain().digest(&[
         inner_root.as_bytes(),
         &leaf_count.to_be_bytes(),
@@ -377,18 +377,6 @@ pub fn ingress_node(left: &NodeHash, right: &NodeHash) -> NodeHash {
     ))
 }
 
-/// Signer-bound empty perfect subtree of height `k` (spec §12).
-///
-/// `ingress_empty(signer, 0)` is the ingress segment tagged hash of `signer`, and higher levels use
-/// [`ingress_node`] with two equal children.
-pub fn ingress_empty(signer: &[u8; 20], empty_height: SubtreeHeight) -> NodeHash {
-    let mut hash = ingress_segment_leaf(signer, b"");
-    for _ in 0..empty_height.get() {
-        hash = ingress_node(&hash, &hash);
-    }
-    hash
-}
-
 /// Tagged hash of `be32(c) ‖ R_c^(S)`: absolute-index ingress chunk leaf (spec §12).
 pub fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &NodeHash) -> NodeHash {
     NodeHash::from(digest(
@@ -398,16 +386,18 @@ pub fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &NodeHash) -> Nod
 }
 
 /// Final ingress root: tagged hash of
-/// `range_root ‖ D ‖ signer ‖ be32(chunk_start) ‖ be32(chunk_count)` (spec §12).
+/// `range_root ‖ D ‖ signer ‖ be32(chunk_start) ‖ be32(chunk_end)` (spec §12).
 ///
-/// The data size, the geometry, and the byte size of the range are bound
-/// through `commitment`.
+/// `[chunk_start, chunk_end)` is a half-open chunk range (start inclusive, end
+/// exclusive), matching `ingress-proof/v2/signature` and the 138 B in-block
+/// record. The data size, the geometry, and the byte size of the range are
+/// bound through `commitment`.
 pub fn ingress_root(
     range_root: &NodeHash,
     commitment: &DataCommitment,
     signer: &[u8; 20],
     chunk_start: u32,
-    chunk_count: u32,
+    chunk_end: u32,
 ) -> IngressRoot {
     IngressRoot::from(digest(
         TreeDomainTag::IngressRoot,
@@ -416,29 +406,9 @@ pub fn ingress_root(
             commitment.as_bytes(),
             signer,
             &chunk_start.to_be_bytes(),
-            &chunk_count.to_be_bytes(),
+            &chunk_end.to_be_bytes(),
         ],
     ))
-}
-
-/// Root of an empty perfect subtree of height `k` (spec §3, §8).
-///
-/// `empty(0)` is `leaf("")`. `empty(k)` is `node(empty(k - 1), empty(k - 1))`.
-/// [`SubtreeHeight`] holds at most [`MAX_SUBTREE_HEIGHT`], so every height has
-/// a table entry (spec §2).
-///
-/// `k` is `empty_height`.
-pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
-    static TABLE: LazyLock<[NodeHash; EMPTY_TABLE_LEN]> = LazyLock::new(|| {
-        let mut table = [NodeHash::from([0; HASH_SIZE]); EMPTY_TABLE_LEN];
-        table[0] = leaf(b"");
-        for height in 1..table.len() {
-            table[height] = node(&table[height - 1], &table[height - 1]);
-        }
-        table
-    });
-    let index = usize::try_from(empty_height.get()).expect("subtree height fits usize");
-    TABLE[index]
 }
 
 /// Tagged hash of `data_root ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC)` (spec §3, §4).
@@ -560,21 +530,32 @@ mod tagged_hash_tests {
         assert_eq!(TxRootDomain::leaf_value(&entry), tx_entry_hash(&entry));
         assert_eq!(TxRootDomain::leaf_size(&entry), Ok(1));
         let value = TxRootDomain::leaf_value(&entry);
-        let end = 7_u64.to_be_bytes();
-        let pivot = 7_u64.to_be_bytes();
+        let left_width = 7_u64.to_be_bytes();
+        let right_width = 11_u64.to_be_bytes();
         let left = [8_u8; HASH_SIZE];
         let right = [9_u8; HASH_SIZE];
         let count = 13_u32.to_be_bytes();
         for (tag, parts, message) in [
             (
                 TreeDomainTag::TxRootLeaf,
-                vec![value.as_slice(), end.as_slice()],
-                [value.as_slice(), end.as_slice()].concat(),
+                vec![value.as_slice(), left_width.as_slice()],
+                [value.as_slice(), left_width.as_slice()].concat(),
             ),
             (
                 TreeDomainTag::TxRootNode,
-                vec![left.as_slice(), right.as_slice(), pivot.as_slice()],
-                [left.as_slice(), right.as_slice(), pivot.as_slice()].concat(),
+                vec![
+                    left.as_slice(),
+                    left_width.as_slice(),
+                    right.as_slice(),
+                    right_width.as_slice(),
+                ],
+                [
+                    left.as_slice(),
+                    left_width.as_slice(),
+                    right.as_slice(),
+                    right_width.as_slice(),
+                ]
+                .concat(),
             ),
             (
                 TreeDomainTag::TxRootCount,
@@ -585,10 +566,10 @@ mod tagged_hash_tests {
             assert_eq!(tag.domain().digest(&parts), plain(tag.name(), &message));
         }
         assert_eq!(
-            TxRootDomain::leaf_hash_domain().digest(&[value.as_slice(), end.as_slice()]),
+            TxRootDomain::leaf_hash_domain().digest(&[value.as_slice(), left_width.as_slice()]),
             TreeDomainTag::TxRootLeaf
                 .domain()
-                .digest(&[value.as_slice(), end.as_slice()])
+                .digest(&[value.as_slice(), left_width.as_slice()])
         );
     }
 

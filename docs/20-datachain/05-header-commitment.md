@@ -83,9 +83,9 @@ system_ledgers = tagged("irys/l1/header/v2/system-ledgers",
   system_ledger_0 || system_ledger_1 || ...)
 ```
 
-The hash reads the system ledgers in header order. This document reserves
-ascending `ledger_id` order for a later rule. Validation does not require
-that order.
+The hash reads the system ledgers in header order. Version 2 validation
+requires `system_ledgers` in strictly ascending `ledger_id` order (no
+duplicates).
 
 ### Data ledgers
 
@@ -99,7 +99,6 @@ data_ledger_i = tagged("irys/l1/header/v2/data-ledger",
   be32(ledger_id)
   || tx_root[32]
   || be64(total_chunks)
-  || opt(be64(block_chunks))
   || ledger_detail_i)
 data_ledgers = tagged("irys/l1/header/v2/data-ledgers",
   data_ledger_0 || data_ledger_1 || ...)
@@ -174,7 +173,10 @@ header, is 27 or 28. It leaves `r` and `s` unchanged.
 
 Validation rejects a version 2 header that has one of these values:
 
-- A PoA path that is present and empty, or one PoA path without the other.
+- A `poa.data_path` that is present and empty, or one PoA path without the
+  other. (A 1-transaction block has a 0-byte Merkle sum tree `poa.tx_path`, so
+  `Some(vec![])` is canonical for `poa.tx_path` whenever `poa.data_path` is
+  present and non-empty.)
 - `poa.ledger_id` without PoA paths. A capacity PoA names no ledger, also when
   its partition is in a data ledger.
 - A `poa.chunk` on a capacity PoA. A capacity PoA has no ledger id, no paths,
@@ -183,9 +185,8 @@ Validation rejects a version 2 header that has one of these values:
   A data PoA carries both paths, the ledger id, and the packed chunk.
 - PoA paths without `poa.ledger_id`.
 - A system ledger entry with no transaction IDs. The header omits the entry.
-- A data ledger with `block_chunks` unset. Every version 2 data ledger must set
-  `block_chunks` to the sum of chunk widths contributed by its transactions
-  (`Some(0)` when empty). Version 1 headers must leave `block_chunks` unset.
+- System ledgers that are not in strictly ascending `ledger_id` order (including
+  duplicate ledger IDs).
 - A value in `vdf_difficulty` or `next_vdf_difficulty`. No rule reads these
   fields. They keep their place in the hash, so a later fork can permit values
   with no format change.
@@ -213,7 +214,8 @@ A valid block uses one data-ledger list, in this order:
   ThirtyDay (20).
 
 The parent epoch selects the list. The Publish ledger has `expires` unset.
-Each system ledger id appears at most once.
+System ledgers appear in strictly ascending `ledger_id` order, so each system
+ledger id appears at most once.
 
 Two version 2 headers with the same `block_hash` are the same block. A reader
 uses the signature only to check the signer.
@@ -224,13 +226,15 @@ uses the signature only to check the signer.
 the block hash:
 
 - `ledger_position`: The position in the data ledger list, not the ledger ID.
-- `total_chunks`, `block_chunks`, `tx_root` and `ledger_detail_hash` of that ledger.
+- `total_chunks`, `tx_root` and `ledger_detail_hash` of that ledger.
 - `other_data_ledger_hashes`: The hashes of the other data ledgers, in list order.
 - `chain`, `detail` and `system_ledgers`.
 
 [Ledger transaction root](04-transaction-root.md) gives the steps of the
-receipt verifier. A version 1 block hash is the hash of a signature, so a
-version 1 header has no block header proof.
+receipt verifier, and `crates/data-tree/docs/spec.md` §15 records the
+single-source-of-truth design decisions and constraints across the data tree,
+`tx_root`, and receipt structures. A version 1 block hash is the hash of a
+signature, so a version 1 header has no block header proof.
 
 The proof binds the ledger to a block hash that consensus already trusts.
 It does not bind the ledger to a standalone signature. A miner signature does

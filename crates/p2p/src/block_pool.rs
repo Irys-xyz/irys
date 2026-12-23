@@ -1678,7 +1678,6 @@ mod tests {
                 expires: None,
                 proofs: None,
                 required_proof_count: None,
-                block_chunks: None,
             });
         }
 
@@ -2074,7 +2073,6 @@ mod tests {
                     expires: None,
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
                 irys_types::DataTransactionLedger {
                     ledger_id: DataLedger::Submit as u32, // Index 1
@@ -2084,7 +2082,6 @@ mod tests {
                     expires: None,
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
             ],
             system_ledgers: vec![SystemTransactionLedger {
@@ -2169,7 +2166,6 @@ mod tests {
                     expires: None,
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
                 irys_types::DataTransactionLedger {
                     ledger_id: DataLedger::Submit as u32,
@@ -2179,7 +2175,6 @@ mod tests {
                     expires: None,
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
             ],
             system_ledgers: vec![],
@@ -2251,7 +2246,6 @@ mod tests {
                     expires: None,
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
                 irys_types::DataTransactionLedger {
                     ledger_id: DataLedger::Submit as u32,
@@ -2261,7 +2255,6 @@ mod tests {
                     expires: None,
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
             ],
             system_ledgers: vec![],
@@ -2391,7 +2384,6 @@ mod tests {
                     expires: None,
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
                 irys_types::DataTransactionLedger {
                     ledger_id: DataLedger::Submit as u32,
@@ -2401,7 +2393,6 @@ mod tests {
                     expires: None,
                     proofs: None,
                     required_proof_count: None,
-                    block_chunks: None,
                 },
             ],
             system_ledgers: vec![],

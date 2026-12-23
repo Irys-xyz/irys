@@ -123,7 +123,6 @@ impl HeaderCommitment {
                     ledger.ledger_id,
                     &ledger.tx_root,
                     ledger.total_chunks,
-                    ledger.block_chunks,
                     &detail,
                 )
             })
@@ -163,34 +162,28 @@ pub(crate) fn block_signature_digest(block_hash: &H256) -> [u8; 32] {
     SIGNATURE.digest(&[&block_hash.0])
 }
 
-/// A receipt opens `tx_root`, `total_chunks`, and `block_chunks` at this
-/// level. The other fields stay behind one hash.
-///
-/// `block_chunks` uses the presence-byte [`optional`] encoding so `None` and
-/// `Some(0)` never produce the same block hash.
+/// A receipt opens `tx_root` and `total_chunks` at this level. The other
+/// fields stay behind one hash.
 pub(crate) fn data_ledger_hash(
     ledger_id: u32,
     tx_root: &H256,
     total_chunks: u64,
-    block_chunks: Option<u64>,
     detail: &H256,
 ) -> H256 {
     H256(DATA_LEDGER.digest(&[
         &ledger_id.to_be_bytes(),
         &tx_root.0,
         &total_chunks.to_be_bytes(),
-        &optional(block_chunks.map(u64::to_be_bytes)),
         &detail.0,
     ]))
 }
 
 pub(crate) fn data_ledger_detail_hash(ledger: &DataTransactionLedger) -> H256 {
     let DataTransactionLedger {
-        // `data_ledger_hash` covers these four.
+        // `data_ledger_hash` covers these three.
         ledger_id: _,
         tx_root: _,
         total_chunks: _,
-        block_chunks: _,
         tx_ids,
         expires,
         proofs,
@@ -502,7 +495,6 @@ mod tests {
                 expires: Some(28),
                 proofs: Some(IngressProofsList(vec![vec![proof(29)]])),
                 required_proof_count: Some(30),
-                block_chunks: Some(44),
             }],
             evm_block_hash: B256::repeat_byte(31),
             vdf_limiter_info: VDFLimiterInfo {
@@ -630,7 +622,6 @@ mod tests {
         |h| &mut h.data_ledgers[0].tx_root,
         |h| &mut h.data_ledgers[0].tx_ids.0[0],
         |h| &mut h.data_ledgers[0].total_chunks,
-        |h| h.data_ledgers[0].block_chunks.as_mut().unwrap(),
         |h| h.data_ledgers[0].expires.as_mut().unwrap(),
         |h| h.data_ledgers[0].required_proof_count.as_mut().unwrap(),
         |h| &mut first_proof(h).signature,
@@ -752,8 +743,6 @@ mod tests {
             |h| h.vdf_limiter_info.last_step_checkpoints = H256List(vec![]),
             |h| h.data_ledgers[0].expires = None,
             |h| h.data_ledgers[0].expires = Some(0),
-            |h| h.data_ledgers[0].block_chunks = None,
-            |h| h.data_ledgers[0].block_chunks = Some(0),
             |h| h.data_ledgers[0].required_proof_count = None,
             |h| h.data_ledgers[0].required_proof_count = Some(0),
             |h| h.data_ledgers[0].proofs = None,
@@ -810,7 +799,6 @@ mod tests {
         h.vdf_limiter_info.vdf_difficulty = Some(0);
         h.vdf_limiter_info.next_vdf_difficulty = Some(0);
         h.data_ledgers[0].expires = Some(0);
-        h.data_ledgers[0].block_chunks = Some(0);
         h.data_ledgers[0].required_proof_count = Some(0);
         h.data_ledgers[0].proofs = Some(IngressProofsList(vec![]));
         assert_codecs_keep_the_hash(&IrysBlockHeader::V2(h));
@@ -986,7 +974,6 @@ mod tests {
                     ledger_id: u(&l["ledger_id"]) as u32,
                     tx_root: v_h256(&l["tx_root_hex"]),
                     total_chunks: u(&l["total_chunks"]),
-                    block_chunks: l["block_chunks"].as_u64(),
                     expires: l["expires"].as_u64(),
                     required_proof_count: l["required_proof_count"].as_u64().map(|n| n as u8),
                     tx_ids: v_h256s(&l["tx_ids_hex"]),

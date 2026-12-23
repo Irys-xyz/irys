@@ -188,7 +188,6 @@ pub fn plant_canonical_block(
             expires: None,
             proofs: None,
             required_proof_count: None,
-            block_chunks: None,
         })
         .collect();
     let block_hash = header.block_hash;

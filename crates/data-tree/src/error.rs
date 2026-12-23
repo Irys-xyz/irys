@@ -52,12 +52,10 @@ pub enum SizeError {
         /// Chunk count for the data size.
         chunk_count: u32,
     },
-    /// Segment index `j` is not strictly below the applicable segment count.
+    /// Segment index `j` is not strictly below the chunk's real segment count.
     ///
-    /// For ingress segment openings this is the chunk's real, non-empty
-    /// segment count. Other APIs use the geometry's `segments_per_chunk`.
     /// A single-segment proof whose embedded `be16(s)` is not strictly below
-    /// `segments_per_chunk` uses this error as well.
+    /// that count uses this error as well.
     #[error("segment index {segment_index} is outside 0..{segments_per_chunk}")]
     SegmentIndexOutOfRange {
         /// Rejected segment index (`j`).
@@ -196,10 +194,10 @@ pub enum VerifyError {
         /// Length of the supplied slice.
         actual: u64,
     },
-    /// `bytes` does not end on the boundary of the derived segment range.
+    /// `bytes` does not have the exact byte length of the requested segment range.
     #[error("segment range length {actual} does not match {expected}")]
     InvalidSegmentRangeLength {
-        /// Byte length required by the derived range.
+        /// Byte length required by the requested range.
         expected: u64,
         /// Length of the supplied slice.
         actual: u64,
@@ -245,16 +243,15 @@ pub enum VerifyError {
     },
     /// The proof does not open the anchored commitment or ingress root (spec §5, §12).
     ///
-    /// A bad climb, a climbed root that does not match the commitment, an
-    /// in-chunk sibling that must be empty but is not, and an index outside a
-    /// valid ingress range all fail here.
+    /// A bad climb, a climbed root that does not match the commitment, and an
+    /// index outside a valid ingress range all fail here.
     #[error("commitment does not match")]
     CommitmentMismatch,
 }
 
-/// A noted-tree build, proof request, or proof check failed (spec §13).
+/// A `TxRootTree` build, proof request, or proof check failed (spec §13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum NotedError {
+pub enum TxRootError {
     /// The chain chunk size must be positive.
     #[error("chunk_size must be greater than 0")]
     ChunkSizeZero,
@@ -270,79 +267,56 @@ pub enum NotedError {
         width: u64,
     },
     /// A leaf size must be positive.
-    #[error("noted leaf {leaf_index} has size 0")]
+    #[error("tx_root leaf {leaf_index} has size 0")]
     ZeroSizeLeaf {
         /// Index of the rejected leaf.
         leaf_index: usize,
     },
     /// The cumulative exclusive end does not fit in `u64`.
-    #[error("noted leaf {leaf_index} end overflows u64")]
+    #[error("tx_root leaf {leaf_index} end overflows u64")]
     OffsetOverflow {
         /// Index of the leaf whose end overflowed.
         leaf_index: usize,
     },
     /// The leaf count does not fit in the count root's `u32` field.
-    #[error("noted leaf count {leaf_count} does not fit in u32")]
+    #[error("tx_root leaf count {leaf_count} does not fit in u32")]
     LeafCountOutOfRange {
         /// Supplied leaf count.
         leaf_count: usize,
     },
     /// The leaf index and count do not identify a leaf.
-    #[error("noted leaf index {leaf_index} is outside 0..{leaf_count}")]
+    #[error("tx_root leaf index {leaf_index} is outside 0..{leaf_count}")]
     LeafIndexOutOfRange {
         /// Rejected leaf index.
         leaf_index: usize,
         /// Supplied leaf count.
         leaf_count: usize,
     },
-    /// The proof is not exactly one 40-byte leaf step and one 40-byte step per level.
-    #[error("noted proof length {actual} does not match {expected}")]
+    /// The proof is not exactly `depth` 40-byte sibling steps.
+    #[error("tx_root proof length {actual} does not match {expected}")]
     InvalidProofLength {
         /// Byte length required by `(leaf_index, leaf_count)`.
         expected: usize,
         /// Supplied byte length.
         actual: usize,
     },
-    /// The leaf end is 0, or its derived start is not below its end.
-    #[error("noted leaf range is not positive")]
-    InvalidLeafNote,
-    /// A pivot for a current right child is not positive and strictly decreasing.
-    #[error("noted right-child pivot is not valid")]
-    InvalidRightPivot,
-    /// A pivot for a current left child does not start at the leaf end and increase.
-    #[error("noted left-child pivot is not valid")]
-    InvalidLeftPivot,
+    /// A sibling step in a `tx_root` proof has width 0.
+    #[error("tx_root sibling width must be greater than 0")]
+    ZeroSiblingWidth,
+    /// Accumulated subtree width in a `tx_root` proof overflows `u64`.
+    #[error("tx_root subtree width overflows u64")]
+    WidthOverflow,
     /// The proof does not open the supplied root.
-    #[error("noted root does not match")]
+    #[error("tx_root does not match")]
     RootMismatch,
 }
 
-/// A typed noted proof did not open the expected entry and range width.
+/// A typed transaction-root proof did not open the expected entry and range offset.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum NotedVerifyError {
-    /// The noted tree rejected the proof structure or entry size.
+pub enum TxRootVerifyError {
+    /// The transaction-root tree rejected the proof structure, entry, or width.
     #[error(transparent)]
-    Noted(#[from] NotedError),
-    /// The proof opened another entry value.
-    #[error("noted proof opened entry {actual:?} instead of {expected:?}")]
-    EntryMismatch {
-        /// Value derived from the expected entry.
-        expected: [u8; 32],
-        /// Value opened by the proof.
-        actual: [u8; 32],
-    },
-    /// The opened range width differs from the entry size.
-    #[error("noted proof range width {actual} does not match entry size {expected}")]
-    RangeWidthMismatch {
-        /// Size derived from the expected entry.
-        expected: u64,
-        /// Width opened by the proof.
-        actual: u64,
-        /// Opened range start.
-        actual_start: u64,
-        /// Opened range end.
-        actual_end: u64,
-    },
+    TxRoot(#[from] TxRootError),
     /// The opened range does not start at the trusted offset.
     #[error("transaction starts at {actual}, expected trusted offset {expected}")]
     StartMismatch {

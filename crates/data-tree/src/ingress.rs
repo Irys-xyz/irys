@@ -18,7 +18,6 @@ pub struct IngressTreeBuilder {
     chunk_end: u32,
     pushed: u32,
     frontier: Vec<Option<NodeHash>>,
-    signer_empties: Option<Vec<NodeHash>>,
 }
 
 impl IngressTreeBuilder {
@@ -41,7 +40,6 @@ impl IngressTreeBuilder {
             chunk_end,
             pushed: 0,
             frontier: Vec::new(),
-            signer_empties: None,
         })
     }
 
@@ -49,13 +47,7 @@ impl IngressTreeBuilder {
     pub fn push_chunk(&mut self, bytes: &[u8]) -> Result<(), BuildError> {
         let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
         let chunk_index = self.prepare_push(chunk_length)?;
-        let geometry = self.geometry;
-        let signer = self.signer;
-        let signer_empties = self
-            .signer_empties
-            .get_or_insert_with(|| signer_empty_table(&geometry, &signer));
-        let signer_chunk_root =
-            signer_chunk_root_with_empties(&geometry, &signer, signer_empties, bytes);
+        let signer_chunk_root = signer_chunk_root_unchecked(&self.geometry, &self.signer, bytes);
         self.commit_push(chunk_index, signer_chunk_root);
         Ok(())
     }
@@ -97,7 +89,7 @@ impl IngressTreeBuilder {
             &self.commitment,
             &self.signer,
             self.chunk_start,
-            expected,
+            self.chunk_end,
         ))
     }
 
@@ -222,17 +214,8 @@ pub fn ingress_path_from_chunk_roots(
     Ok(IngressPath::from_generated(path))
 }
 
-pub(crate) fn signer_empty_table(geometry: &Geometry, signer: &[u8; 20]) -> Vec<NodeHash> {
-    let table_length = usize::try_from(geometry.height()).expect("height fits usize") + 1;
-    let mut table = Vec::with_capacity(table_length);
-    table.push(ingress_segment_leaf(signer, b""));
-    for height in 1..table_length {
-        table.push(ingress_node(&table[height - 1], &table[height - 1]));
-    }
-    table
-}
-
-/// Compute the signer-bound root of one chunk, with canonical empty segments.
+/// Compute the signer-bound root of one chunk over its real segments using
+/// RFC 9162 pair-and-carry (spec §12).
 ///
 /// `bytes` must be in `1..=chunk_size`. A longer slice is an error. It is not
 /// truncated.
@@ -251,81 +234,31 @@ pub fn signer_chunk_root(
             chunk_size: geometry.chunk_size(),
         });
     }
-    let signer_empties = signer_empty_table(geometry, signer);
-    Ok(signer_chunk_root_with_empties(
-        geometry,
-        signer,
-        &signer_empties,
-        bytes,
-    ))
+    Ok(signer_chunk_root_unchecked(geometry, signer, bytes))
 }
 
 /// Root of a chunk whose length is already in `1..=chunk_size`.
-///
-/// The streaming builder checks the length before this call. Bytes past
-/// `chunk_size` are not part of the hash, so an unchecked caller must not use it.
-fn signer_chunk_root_with_empties(
-    geometry: &Geometry,
-    signer: &[u8; 20],
-    signer_empties: &[NodeHash],
-    bytes: &[u8],
-) -> NodeHash {
-    signer_subtree(
-        geometry,
-        signer,
-        signer_empties,
-        bytes,
-        0,
-        geometry.height(),
-    )
-}
-
-fn signer_subtree(
-    geometry: &Geometry,
-    signer: &[u8; 20],
-    signer_empties: &[NodeHash],
-    bytes: &[u8],
-    start_leaf: u32,
-    subtree_height: u32,
-) -> NodeHash {
-    let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
-    let range_start = u64::from(start_leaf)
-        .checked_mul(geometry.segment_size())
-        .expect("segment start is below chunk_size");
-    if range_start >= chunk_length {
-        return signer_empties[usize::try_from(subtree_height).expect("subtree height fits usize")];
+fn signer_chunk_root_unchecked(geometry: &Geometry, signer: &[u8; 20], bytes: &[u8]) -> NodeHash {
+    let seg_size = usize::try_from(geometry.segment_size()).unwrap_or(bytes.len());
+    let mut layer: Vec<NodeHash> = bytes
+        .chunks(seg_size)
+        .map(|segment| ingress_segment_leaf(signer, segment))
+        .collect();
+    while layer.len() > 1 {
+        let mut write = 0;
+        let mut read = 0;
+        while read + 1 < layer.len() {
+            layer[write] = ingress_node(&layer[read], &layer[read + 1]);
+            write += 1;
+            read += 2;
+        }
+        if read < layer.len() {
+            layer[write] = layer[read];
+            write += 1;
+        }
+        layer.truncate(write);
     }
-    if subtree_height == 0 {
-        let end = range_start
-            .checked_add(geometry.segment_size())
-            .expect("segment end fits u64")
-            .min(chunk_length);
-        let start = usize::try_from(range_start).expect("slice start fits usize");
-        let end = usize::try_from(end).expect("slice end fits usize");
-        return ingress_segment_leaf(signer, &bytes[start..end]);
-    }
-
-    let half_leaf_count = 1_u32 << (subtree_height - 1);
-    let left = signer_subtree(
-        geometry,
-        signer,
-        signer_empties,
-        bytes,
-        start_leaf,
-        subtree_height - 1,
-    );
-    let right_start = start_leaf
-        .checked_add(half_leaf_count)
-        .expect("right subtree starts within the chunk");
-    let right = signer_subtree(
-        geometry,
-        signer,
-        signer_empties,
-        bytes,
-        right_start,
-        subtree_height - 1,
-    );
-    ingress_node(&left, &right)
+    layer[0]
 }
 
 #[cfg(test)]
@@ -355,53 +288,5 @@ mod tests {
                 chunk_size: 32,
             }
         );
-    }
-
-    #[test]
-    fn signer_empty_table_matches_the_public_formula() {
-        let geometry = Geometry::MAINNET;
-        let signer = [0x51; 20];
-        let table = signer_empty_table(&geometry, &signer);
-        for height in 0..=geometry.height() {
-            assert_eq!(
-                table[usize::try_from(height).unwrap()],
-                crate::hash::ingress_empty(
-                    &signer,
-                    crate::geometry::SubtreeHeight::new(height).unwrap(),
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn byte_pushes_lazily_reuse_signer_empties() {
-        let geometry = Geometry::TESTING;
-        let signer = [0x51; 20];
-        let mut builder = IngressTreeBuilder::new(
-            geometry,
-            DataCommitment::from([0x52; 32]),
-            geometry.chunk_size() * 3,
-            signer,
-            0,
-            3,
-        )
-        .unwrap();
-
-        assert!(builder.signer_empties.is_none());
-        builder
-            .push_signer_chunk_root(NodeHash::from([0x53; 32]), geometry.chunk_size())
-            .unwrap();
-        assert!(builder.signer_empties.is_none());
-
-        let bytes = vec![0x54; usize::try_from(geometry.chunk_size()).unwrap()];
-        builder.push_chunk(&bytes).unwrap();
-        let table = builder.signer_empties.as_ref().unwrap();
-        let table_address = table.as_ptr();
-        let table_contents = table.clone();
-
-        builder.push_chunk(&bytes).unwrap();
-        let reused = builder.signer_empties.as_ref().unwrap();
-        assert_eq!(reused.as_ptr(), table_address);
-        assert_eq!(reused, &table_contents);
     }
 }

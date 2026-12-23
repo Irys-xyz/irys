@@ -2,9 +2,9 @@ use super::{
     chunk_root_item, verify_ingress_chunk, verify_ingress_chunk_root, verify_ingress_segment,
 };
 use crate::error::{BuildError, SizeError, VerifyError};
-use crate::geometry::{Geometry, SubtreeHeight};
+use crate::geometry::Geometry;
 use crate::hash::{
-    chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_node,
+    chunk_leaf, data_commitment, ingress_chunk_leaf, ingress_node,
     ingress_root as hash_ingress_root, ingress_segment_leaf,
 };
 use crate::types::{
@@ -88,7 +88,7 @@ fn reference_final_root(
     commitment: &DataCommitment,
     signer: &[u8; 20],
     chunk_start: u32,
-    chunk_count: u32,
+    chunk_end: u32,
 ) -> IngressRoot {
     let tag_hash = Sha256::digest(b"irys/l1/ingress-root/v2");
     let mut hasher = Sha256::new();
@@ -98,7 +98,7 @@ fn reference_final_root(
     hasher.update(commitment.as_bytes());
     hasher.update(signer);
     hasher.update(chunk_start.to_be_bytes());
-    hasher.update(chunk_count.to_be_bytes());
+    hasher.update(chunk_end.to_be_bytes());
     IngressRoot::from(<[u8; HASH_SIZE]>::from(hasher.finalize()))
 }
 
@@ -297,140 +297,27 @@ impl OpeningFixture {
     fn ingress_segment_path(&self, chunk_index: u32, segment_index: u32) -> Vec<u8> {
         let bytes = &self.chunks[usize::try_from(chunk_index).unwrap()];
         let segment_size = usize::try_from(self.geometry.segment_size()).unwrap();
-        let mut layer = (0..self.geometry.segments_per_chunk())
-            .map(|index| {
-                let start = usize::try_from(index).unwrap() * segment_size;
-                if start >= bytes.len() {
-                    ingress_empty(&SIGNER, SubtreeHeight::new(0).unwrap())
-                } else {
-                    let end = start.saturating_add(segment_size).min(bytes.len());
-                    ingress_segment_leaf(&SIGNER, &bytes[start..end])
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut layer: Vec<NodeHash> = bytes
+            .chunks(segment_size)
+            .map(|seg| ingress_segment_leaf(&SIGNER, seg))
+            .collect();
         let mut index = usize::try_from(segment_index).unwrap();
         let mut path = Vec::new();
         while layer.len() > 1 {
-            path.extend_from_slice(layer[index ^ 1].as_bytes());
+            if let Some(sibling) = layer.get(index ^ 1) {
+                path.extend_from_slice(sibling.as_bytes());
+            }
             layer = layer
-                .chunks_exact(2)
-                .map(|pair| ingress_node(&pair[0], &pair[1]))
+                .chunks(2)
+                .map(|pair| match pair {
+                    [left, right] => ingress_node(left, right),
+                    carried => carried[0],
+                })
                 .collect();
             index >>= 1;
         }
         path.extend(self.ingress_chunk_path(chunk_index));
         path
-    }
-}
-
-/// The ingress root that a segment path opens when no sibling is pinned, and the
-/// path with the rebuilt signer chunk root.
-fn open_malformed_segment_path(
-    fixture: &OpeningFixture,
-    chunk_index: u32,
-    segment_index: u32,
-    segment: &[u8],
-    ingress_path: &[u8],
-) -> (IngressRoot, Vec<u8>) {
-    let in_chunk_bytes = usize::try_from(fixture.geometry.height()).unwrap() * HASH_SIZE;
-    let mut chunk_root = ingress_segment_leaf(&SIGNER, segment);
-    let mut node_index = segment_index;
-    for sibling in ingress_path[..in_chunk_bytes].chunks_exact(HASH_SIZE) {
-        let sibling = NodeHash::from(<[u8; HASH_SIZE]>::try_from(sibling).unwrap());
-        chunk_root = if node_index & 1 == 0 {
-            ingress_node(&chunk_root, &sibling)
-        } else {
-            ingress_node(&sibling, &chunk_root)
-        };
-        node_index >>= 1;
-    }
-    let mut leaves = ingress_leaves(
-        fixture.geometry,
-        &SIGNER,
-        &fixture.chunks,
-        fixture.chunk_start,
-        fixture.chunk_end,
-    );
-    leaves[usize::try_from(chunk_index - fixture.chunk_start).unwrap()] =
-        ingress_chunk_leaf(chunk_index, &chunk_root);
-    let mut path = ingress_path.to_vec();
-    path[in_chunk_bytes..in_chunk_bytes + CHUNK_ROOT_ITEM_SIZE]
-        .copy_from_slice(&chunk_root_item(chunk_index, &chunk_root));
-    let root = reference_final_root(
-        &rfc_root(leaves),
-        &fixture.commitment,
-        &SIGNER,
-        fixture.chunk_start,
-        fixture.chunk_end - fixture.chunk_start,
-    );
-    (root, path)
-}
-
-fn assert_malicious_empty_sibling_rejected(
-    fixture: &OpeningFixture,
-    chunk_index: u32,
-    segment_index: u32,
-    level: u32,
-    replacement: NodeHash,
-) {
-    let chunk = &fixture.chunks[usize::try_from(chunk_index).unwrap()];
-    let segment_size = usize::try_from(fixture.geometry.segment_size()).unwrap();
-    let start = usize::try_from(segment_index).unwrap() * segment_size;
-    let length = usize::try_from(
-        fixture
-            .geometry
-            .segment_len(fixture.data_size, chunk_index, segment_index)
-            .unwrap(),
-    )
-    .unwrap();
-    let segment = &chunk[start..start + length];
-    let data_path = fixture
-        .tree
-        .segment_proof(chunk_index, segment_index, chunk)
-        .unwrap();
-    let mut ingress_path = fixture.ingress_segment_path(chunk_index, segment_index);
-    let offset = usize::try_from(level).unwrap() * HASH_SIZE;
-    ingress_path[offset..offset + HASH_SIZE].copy_from_slice(replacement.as_bytes());
-    let (malicious_root, ingress_path) =
-        open_malformed_segment_path(fixture, chunk_index, segment_index, segment, &ingress_path);
-    assert_eq!(
-        verify_ingress_segment(
-            &fixture.geometry,
-            &fixture.commitment,
-            fixture.data_size,
-            &malicious_root,
-            &SIGNER,
-            fixture.chunk_start,
-            fixture.chunk_end,
-            chunk_index,
-            segment_index,
-            segment,
-            &data_path,
-            &ingress_path,
-        ),
-        Err(VerifyError::CommitmentMismatch)
-    );
-}
-
-#[test]
-fn ingress_segment_pins_wholly_empty_siblings_to_the_signer() {
-    let level_zero = OpeningFixture::new();
-    let other_signer = [0x32; 20];
-    for replacement in [
-        NodeHash::from([0x7b; HASH_SIZE]),
-        empty(SubtreeHeight::new(0).unwrap()),
-        ingress_empty(&other_signer, SubtreeHeight::new(0).unwrap()),
-    ] {
-        assert_malicious_empty_sibling_rejected(&level_zero, 4, 2, 0, replacement);
-    }
-
-    let higher_level = OpeningFixture::with(Geometry::TESTING, 1, 0, 1);
-    for replacement in [
-        NodeHash::from([0x7c; HASH_SIZE]),
-        empty(SubtreeHeight::new(1).unwrap()),
-        ingress_empty(&other_signer, SubtreeHeight::new(1).unwrap()),
-    ] {
-        assert_malicious_empty_sibling_rejected(&higher_level, 0, 0, 1, replacement);
     }
 }
 
@@ -534,6 +421,12 @@ fn one_chunk_ingress_path_is_the_index_and_the_signer_root() {
         &ingress_path,
     )
     .unwrap();
+    // `data_size = 1` has 1 real segment (`depth(0, 1) = 0`), so the ingress path is just `CHUNK_ROOT_ITEM_SIZE`.
+    let in_chunk_depth = depth(
+        segment_index,
+        geometry.chunk_segment_count(data_size, 0).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         verify_ingress_segment(
             &geometry,
@@ -550,8 +443,7 @@ fn one_chunk_ingress_path_is_the_index_and_the_signer_root() {
             &ingress_path[..ingress_path.len() - HASH_SIZE],
         ),
         Err(VerifyError::InvalidProofLength {
-            expected: CHUNK_ROOT_ITEM_SIZE
-                + usize::try_from(geometry.height()).unwrap() * HASH_SIZE,
+            expected: CHUNK_ROOT_ITEM_SIZE + usize::try_from(in_chunk_depth).unwrap() * HASH_SIZE,
             actual: ingress_path.len() - HASH_SIZE,
         })
     );
@@ -637,6 +529,10 @@ fn segment_opening_checks_data_indexes_before_hashing_ingress_root() {
 
     // Out-of-range `be16(s) == SPC` must report `SegmentIndexOutOfRange`, not `CommitmentMismatch`.
     let spc = fixture.geometry.segments_per_chunk();
+    let data_segments = fixture
+        .geometry
+        .chunk_segment_count(fixture.data_size, chunk_index)
+        .unwrap();
     let mut oob_segment = valid_data_path.clone().into_bytes();
     oob_segment[..crate::SEGMENT_INDEX_LEN]
         .copy_from_slice(&u16::try_from(spc).unwrap().to_be_bytes());
@@ -657,7 +553,7 @@ fn segment_opening_checks_data_indexes_before_hashing_ingress_root() {
         ),
         Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
             segment_index: spc,
-            segments_per_chunk: spc,
+            segments_per_chunk: data_segments,
         }))
     );
 
@@ -720,10 +616,10 @@ fn primitive_hashes_are_signer_index_geometry_and_range_bound() {
     for other in &commitments {
         assert_ne!(expected, hash_ingress_root(&root, other, &SIGNER, 0, 2));
     }
-    for (signer, chunk_start, chunk_count) in [([0x32; 20], 0, 2), (SIGNER, 1, 2), (SIGNER, 0, 3)] {
+    for (signer, chunk_start, chunk_end) in [([0x32; 20], 0, 2), (SIGNER, 1, 2), (SIGNER, 0, 3)] {
         assert_ne!(
             expected,
-            hash_ingress_root(&root, &commitment, &signer, chunk_start, chunk_count)
+            hash_ingress_root(&root, &commitment, &signer, chunk_start, chunk_end)
         );
     }
     let other_range_root = NodeHash::from([0x46; HASH_SIZE]);
@@ -1347,8 +1243,11 @@ fn segment_opening_rejects_exact_negative_cases() {
             actual: 8,
         })
     );
+    // Padding segment 3 does not exist in unpadded RFC 9162 for a 3-segment chunk.
+    let mut padding = segment_attempt(&fixture, 4, 2);
+    padding.segment_index = 3;
     assert_eq!(
-        segment_result(&segment_attempt(&fixture, 4, 3)),
+        segment_result(&padding),
         Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
             segment_index: 3,
             segments_per_chunk: 3,
@@ -1558,11 +1457,12 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
     let ingress_root = builder.finish().unwrap();
     let signer_root = crate::signer_chunk_root(&geometry, &SIGNER, &chunk).unwrap();
     let range_root = ingress_chunk_leaf(chunk_index, &signer_root);
-    let expected = reference_final_root(&range_root, &commitment, &SIGNER, chunk_index, 1);
+    let expected =
+        reference_final_root(&range_root, &commitment, &SIGNER, chunk_index, chunk_count);
     assert_eq!(ingress_root, expected);
     assert_eq!(
         ingress_root.to_string(),
-        "1406409535e433cb288cb990b75be5ee30e9f29bd7895f410d56f8979a93e6c2"
+        "4a8cfa81f0e344916c2903ca005c65160c2ba012974266ddf93b53d8472651ce"
     );
 
     let ingress_path = chunk_root_item(chunk_index, &signer_root);
@@ -1612,17 +1512,17 @@ fn ingress_range_roots_match_v1_inner_tags() {
         (
             Geometry::TESTING,
             33,
-            "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
+            "d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c",
         ),
         (
             Geometry::MAINNET,
             262_145,
-            "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
+            "4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b",
         ),
         (
             Geometry::TESTING,
             1,
-            "218bbbcb65c81177449c534a41586f8400d4eb6e3394224575f3ef18cca29429",
+            "b76f42500dd49de4dd4a4132ebdae22b594f2a10e57e843d171cf3cb29ab0e3f",
         ),
         (
             Geometry::TESTING,
@@ -1649,23 +1549,4 @@ fn ingress_hash_vectors() {
         ingress_segment_leaf(&SIGNER, b"segment").as_bytes(),
         "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002",
     );
-    for (height, expected) in [
-        (
-            0,
-            "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d",
-        ),
-        (
-            Geometry::TESTING.height(),
-            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
-        ),
-        (
-            Geometry::MAINNET.height(),
-            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
-        ),
-    ] {
-        super::assert_hex(
-            ingress_empty(&SIGNER, SubtreeHeight::new(height).unwrap()).as_bytes(),
-            expected,
-        );
-    }
 }

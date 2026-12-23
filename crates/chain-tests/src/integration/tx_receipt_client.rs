@@ -9,7 +9,7 @@ use irys_api_client::{
     VerifiedReceipt,
 };
 use irys_chain::IrysNodeCtx;
-use irys_data_tree::{NotedError, NotedVerifyError};
+use irys_data_tree::{TxRootError, TxRootVerifyError};
 use irys_macros_diag_slow::diag_slow;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
@@ -220,24 +220,24 @@ fn apply_rewrite(body: &[u8], rewrite: ReceiptRewrite) -> eyre::Result<Vec<u8>> 
             let mut r: TxReceipt = serde_json::from_slice(body)?;
             match rw {
                 ReceiptRewrite::Replace(_) => unreachable!(),
-                ReceiptRewrite::OtherLedger => r.ledger_id = DataLedger::Publish.get_id(),
+                ReceiptRewrite::OtherLedger => r.proof.ledger_id = DataLedger::Publish.get_id(),
                 ReceiptRewrite::FlipSiblingByte => {
-                    eyre::ensure!(r.tx_path.0.len() > 40, "no sibling byte");
-                    r.tx_path.0[40] ^= 0xff;
+                    eyre::ensure!(r.proof.tx_path.0.len() >= 40, "no sibling byte");
+                    r.proof.tx_path.0[0] ^= 0xff;
                 }
-                ReceiptRewrite::FlipDataRoot => r.data_root.0.0[0] ^= 0xff,
+                ReceiptRewrite::FlipDataRoot => r.proof.data_root.0.0[0] ^= 0xff,
                 ReceiptRewrite::IncrementBlockTotal => {
-                    eyre::ensure!(r.tx_path.0.len() >= 40, "no leaf end");
-                    let n = u64::from_be_bytes(r.tx_path.0[32..40].try_into().unwrap())
+                    eyre::ensure!(r.proof.tx_path.0.len() >= 40, "no sibling width");
+                    let n = u64::from_be_bytes(r.proof.tx_path.0[32..40].try_into().unwrap())
                         .checked_add(1)
-                        .ok_or_else(|| eyre::eyre!("block total overflow"))?;
-                    r.tx_path.0[32..40].copy_from_slice(&n.to_be_bytes());
+                        .ok_or_else(|| eyre::eyre!("sibling width overflow"))?;
+                    r.proof.tx_path.0[32..40].copy_from_slice(&n.to_be_bytes());
                 }
                 ReceiptRewrite::TruncatePath => {
-                    eyre::ensure!(r.tx_path.0.pop().is_some(), "empty path");
+                    eyre::ensure!(r.proof.tx_path.0.pop().is_some(), "empty path");
                 }
-                ReceiptRewrite::ExtendPath => r.tx_path.0.push(0),
-                ReceiptRewrite::BlockHash(h) => r.block_hash = h,
+                ReceiptRewrite::ExtendPath => r.proof.tx_path.0.push(0),
+                ReceiptRewrite::BlockHash(h) => r.proof.block_hash = h,
                 ReceiptRewrite::StatusFinal => r.status = TxReceiptStatus::Final,
             }
             r
@@ -457,10 +457,10 @@ impl Nodes<'_> {
             .rewritten(off.tx_id, ReceiptRewrite::FlipDataRoot)
             .await
             .expect_err("flipped root must fail");
-        assert!(matches!(
+        assert_eq!(
             verify_error(err),
-            TxReceiptError::TransactionPath(NotedVerifyError::EntryMismatch { .. })
-        ));
+            TxReceiptError::TransactionPath(TxRootVerifyError::TxRoot(TxRootError::RootMismatch))
+        );
         Ok(())
     }
 
@@ -562,7 +562,7 @@ async fn migration_during_one_fetch(nodes: &Nodes<'_>, off: &Offset) -> eyre::Re
         .position(|p| p.contains("block-index"))
         .unwrap_or_else(|| panic!("no index req: {paths:?}"));
     assert!(
-        paths[idx].contains(&format!("height={}&limit=2", off.height - 1)),
+        paths[idx].contains(&format!("height={}&limit=1", off.height)),
         "bad index page: {}",
         paths[idx]
     );
@@ -599,15 +599,15 @@ async fn reject_bad_receipts(
     nodes.assert_pending(off).await?;
 
     let raw = fetch_receipt(nodes.client, nodes.peer, off.tx_id, DataLedger::Submit).await?;
-    let path_len = raw.tx_path.0.len();
+    let path_len = raw.proof.tx_path.0.len();
     eyre::ensure!(
-        path_len > 40 && raw.leaf_index + 1 == raw.leaf_count,
+        path_len >= 40 && raw.proof.leaf_index + 1 == raw.proof.leaf_count,
         "unexpected raw receipt"
     );
     let sibling = fetch_receipt(nodes.client, nodes.peer, sibling_id, DataLedger::Submit).await?;
-    eyre::ensure!(sibling.tx_id == sibling_id);
+    eyre::ensure!(sibling.proof.tx_id == sibling_id);
 
-    let path_err = |e: NotedError| TxReceiptError::TransactionPath(NotedVerifyError::Noted(e));
+    let path_err = |e: TxRootError| TxReceiptError::TransactionPath(TxRootVerifyError::TxRoot(e));
     for (rw, expected) in [
         (
             ReceiptRewrite::Replace(sibling),
@@ -625,22 +625,22 @@ async fn reject_bad_receipts(
         ),
         (
             ReceiptRewrite::FlipSiblingByte,
-            path_err(NotedError::RootMismatch),
+            path_err(TxRootError::RootMismatch),
         ),
         (
             ReceiptRewrite::IncrementBlockTotal,
-            path_err(NotedError::RootMismatch),
+            path_err(TxRootError::RootMismatch),
         ),
         (
             ReceiptRewrite::TruncatePath,
-            path_err(NotedError::InvalidProofLength {
+            path_err(TxRootError::InvalidProofLength {
                 expected: path_len,
                 actual: path_len - 1,
             }),
         ),
         (
             ReceiptRewrite::ExtendPath,
-            path_err(NotedError::InvalidProofLength {
+            path_err(TxRootError::InvalidProofLength {
                 expected: path_len,
                 actual: path_len + 1,
             }),
@@ -717,19 +717,21 @@ async fn wait_for_final_status(
 #[tokio::test]
 async fn proxy_sends_the_armed_final_status() -> eyre::Result<()> {
     let receipt = TxReceipt {
-        block_hash: H256::repeat_byte(0x44),
-        ledger_id: DataLedger::Submit.get_id(),
-        tx_id: H256::repeat_byte(0x01),
-        leaf_index: 0,
-        leaf_count: 1,
-        data_root: irys_types::DataRoot(H256::repeat_byte(0x07)),
-        data_size: 1,
-        prefix_size: 0,
-        metadata_format: 0,
-        tx_path: irys_types::Base64(Vec::new()),
+        proof: irys_types::TxInclusionProof {
+            block_hash: H256::repeat_byte(0x44),
+            ledger_id: DataLedger::Submit.get_id(),
+            tx_id: H256::repeat_byte(0x01),
+            leaf_index: 0,
+            leaf_count: 1,
+            data_root: irys_types::DataRoot(H256::repeat_byte(0x07)),
+            data_size: 1,
+            prefix_size: 0,
+            metadata_format: 0,
+            tx_path: irys_types::Base64(Vec::new()),
+            header_proof: None,
+        },
         status: TxReceiptStatus::Pending,
         chunk_range: None,
-        header_proof: None,
     };
     let body = serde_json::to_vec(&receipt)?;
     let (upstream, _up) = spawn_http_proxy(move |_, _| {
@@ -740,7 +742,7 @@ async fn proxy_sends_the_armed_final_status() -> eyre::Result<()> {
     let proxy = ReceiptProxy::start(upstream).await?;
     proxy.arm(ReceiptRewrite::StatusFinal);
     let got = IrysApiClient::default()
-        .get_tx_receipt(proxy.addr, receipt.tx_id, DataLedger::Submit)
+        .get_tx_receipt(proxy.addr, receipt.proof.tx_id, DataLedger::Submit)
         .await?
         .unwrap();
     proxy.assert_rewrite_sent();

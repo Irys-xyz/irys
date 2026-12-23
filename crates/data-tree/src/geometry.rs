@@ -11,32 +11,6 @@ pub const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
 /// Largest chunk count the tree encodes: `c` is be32 in `chunk_key` and `chunk_leaf`.
 pub const MAX_CHUNK_COUNT: u32 = u32::MAX;
 
-/// `log2(MAX_SEGMENTS_PER_CHUNK)`. A chunk subtree is never taller (spec §2).
-pub const MAX_SUBTREE_HEIGHT: u32 = MAX_SEGMENTS_PER_CHUNK.trailing_zeros();
-
-/// Height of a perfect subtree inside one chunk: `0 ..= MAX_SUBTREE_HEIGHT` (spec §2, §3).
-///
-/// [`empty`](crate::hash::empty) takes this type, so no call can ask for a
-/// height that no chunk has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SubtreeHeight(u32);
-
-impl SubtreeHeight {
-    /// `None` above [`MAX_SUBTREE_HEIGHT`].
-    pub const fn new(height: u32) -> Option<Self> {
-        if height <= MAX_SUBTREE_HEIGHT {
-            Some(Self(height))
-        } else {
-            None
-        }
-    }
-
-    /// The height as a number.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
 /// Mainnet and testnet chunk size, 256 KiB (spec §2).
 const MAINNET_CHUNK_SIZE: u64 = 262_144;
 
@@ -165,6 +139,16 @@ impl Geometry {
         } else {
             self.chunk_size
         })
+    }
+
+    /// Number of real segments in chunk `c`: `ceil(chunk_len(n, c) / segment_size)`.
+    ///
+    /// Full chunks have `segments_per_chunk` segments; a partial last chunk has
+    /// `1..=segments_per_chunk` segments.
+    pub fn chunk_segment_count(&self, data_size: u64, chunk_index: u32) -> Result<u32, SizeError> {
+        let chunk_length = self.chunk_len(data_size, chunk_index)?;
+        Ok(u32::try_from(chunk_length.div_ceil(self.segment_size()))
+            .expect("ceil(chunk_len / segment_size) is at most segments_per_chunk"))
     }
 
     /// Number of data bytes in segment `j` of chunk `c` (spec §2 `segment_len`).

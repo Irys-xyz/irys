@@ -22,9 +22,9 @@ use alloy_rlp::{Decodable, Encodable};
 /// A crate that matches on the tree crate's error variants depends on it
 /// directly.
 pub use irys_data_tree::{
-    DataCommitment as RawDataCommitment, DataPath, Geometry, IngressPath, NodeHash, NotedError,
-    NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry,
-    verify_noted_path,
+    DataCommitment as RawDataCommitment, DataPath, Geometry, IngressPath, NodeHash, TxRoot,
+    TxRootDomain, TxRootEntry, TxRootError, TxRootPath, TxRootTree, TxRootVerifyError,
+    verify_tx_root_path,
 };
 use irys_data_tree::{SizeError, VerifyError};
 use reth_codecs::Compact;
@@ -167,32 +167,8 @@ pub fn generate_signer_chunk_root(
     chunk: &[u8],
     address: IrysAddress,
 ) -> eyre::Result<H256> {
-    eyre::ensure!(!chunk.is_empty(), "ingress chunk must be non-empty");
-    eyre::ensure!(
-        u64::try_from(chunk.len())? <= geometry.chunk_size(),
-        "ingress chunk exceeds the geometry chunk size"
-    );
-    let segment_size = usize::try_from(geometry.segment_size())?;
-    let segment_count = usize::try_from(geometry.segments_per_chunk())?;
-    let signer = address.0.0;
-    let mut level = Vec::with_capacity(segment_count);
-    for segment in chunk.chunks(segment_size) {
-        level.push(irys_data_tree::ingress_segment_leaf(&signer, segment));
-    }
-    if level.len() < segment_count {
-        let empty_segment = irys_data_tree::ingress_segment_leaf(&signer, b"");
-        level.resize(segment_count, empty_segment);
-    }
-    // Collapse Merkle levels in-place to avoid allocating a new Vec per level.
-    let mut width = level.len();
-    while width > 1 {
-        let next_width = width / 2;
-        for i in 0..next_width {
-            level[i] = irys_data_tree::ingress_node(&level[2 * i], &level[2 * i + 1]);
-        }
-        width = next_width;
-    }
-    Ok(H256::from(*level[0].as_bytes()))
+    let root = irys_data_tree::signer_chunk_root(geometry, &address.0.0, chunk)?;
+    Ok(H256::from(*root.as_bytes()))
 }
 
 /// Checks that `bytes` is chunk `chunk_index` of the data under

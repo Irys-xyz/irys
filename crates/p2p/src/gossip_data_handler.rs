@@ -2184,9 +2184,6 @@ mod tests {
         h.poa.tx_path = None;
         h.poa.data_path = None;
         h.poa.chunk = None;
-        for dl in &mut h.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         h.test_sign();
         h
     }
@@ -3294,9 +3291,9 @@ mod tests {
         0x67,
         |h: &mut IrysBlockHeader| {
             h.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
-            h.poa.tx_path = Some(Base64(vec![]));
+            h.poa.data_path = Some(Base64(vec![]));
         },
-        "PoA must carry tx_path and data_path both non-empty, or neither"
+        "PoA must carry tx_path and a non-empty data_path, or neither"
     )]
     #[case::admission_bound(
         0x69,
@@ -3312,7 +3309,6 @@ mod tests {
         |h: &mut IrysBlockHeader| {
             h.data_ledgers = vec![irys_types::DataTransactionLedger {
                 ledger_id: 99,
-                block_chunks: Some(0),
                 ..Default::default()
             }];
         },

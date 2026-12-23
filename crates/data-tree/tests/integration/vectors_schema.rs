@@ -86,6 +86,7 @@ pub(crate) enum NotedTreeCase {
     Positive {
         name: String,
         leaves: Vec<NotedLeafVector>,
+        total_width: u64,
         root: String,
         proofs: Vec<NotedProofVector>,
     },
@@ -134,10 +135,6 @@ pub(crate) enum PrimitiveCase {
         data_root: String,
         data_size: u64,
         geometry: GeometryJson,
-        hash: String,
-    },
-    Empty {
-        empty_height: u32,
         hash: String,
     },
     ChunkKey {
@@ -209,10 +206,6 @@ pub(crate) struct SegmentProofCase {
     pub data_commitment: String,
     pub proof: String,
     pub size_proof: bool,
-    /// Set when leaf `leaf_index` is the stand-in hash instead of `empty(0)`.
-    /// Honest segment proofs omit it (spec §5).
-    #[serde(default)]
-    pub replaced_leaf: Option<ReplacedLeaf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,13 +252,6 @@ pub(crate) enum SegmentRangeMutation {
     WrongFirstSegment,
     BytesOneSegmentLonger,
     BytesOneSegmentShorter,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ReplacedLeaf {
-    pub leaf_index: u32,
-    pub hash: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -350,11 +336,6 @@ pub(crate) enum Mutation {
     IndexOutOfRange,
     DataSizeZero,
     SegmentEqualsLeftAndRight,
-    /// One in-chunk sibling that the pin requires to be `empty(ℓ)` is the stand-in hash.
-    /// `sibling_index` is the level (spec §5).
-    PinnedSiblingNotEmpty,
-    /// Leaf `segments_per_chunk - 1` is the stand-in hash. Test geometry, `n = 20` (spec §5).
-    BadEmptyLeaf,
     /// `be32(c)` in the proof is 1. The claim stays chunk 0 (spec §5).
     OtherChunkIndex,
     /// `R_c` in the proof is the stand-in hash (spec §5).
@@ -369,6 +350,4 @@ pub(crate) enum Mutation {
     RightmostProofOfClaimedSize,
     /// One-chunk proof against a commitment built from `R_0` (spec §4).
     CommitmentOverChunkRoot,
-    /// The source siblings of a padding slot as the claimed rightmost data segment (spec §9).
-    PaddingSlotAsRightmostSegment,
 }

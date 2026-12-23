@@ -391,16 +391,12 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
             &txs,
             consensus.chunk_size,
         )?;
-        let is_v2 = matches!(header, IrysBlockHeader::V2(_));
         let ledger = &mut header.data_ledgers[ledger_kind];
         ledger.tx_ids = tx_ids.clone();
         ledger.tx_root = tx_root;
         ledger.total_chunks = ctx.parent_block.data_ledgers[ledger_kind]
             .total_chunks
             .saturating_add(added_chunks);
-        if is_v2 {
-            ledger.block_chunks = Some(added_chunks);
-        }
         if ledger_kind == DataLedger::Publish {
             ledger.proofs = Some(IngressProofsList(proof_groups.clone()));
             ledger.required_proof_count = Some(10);
@@ -547,9 +543,6 @@ fn reseal_as_version(
         let bytes = vec![0_u8; chunk_size];
         inner.chunk_hash = H256(irys_types::hash_sha256(&bytes));
         inner.poa.chunk = Some(Base64(bytes));
-    }
-    for dl in &mut inner.data_ledgers {
-        dl.block_chunks = (version == 2).then_some(0);
     }
     let mut header = if version == 2 {
         IrysBlockHeader::V2(inner)

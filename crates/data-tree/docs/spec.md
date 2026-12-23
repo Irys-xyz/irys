@@ -26,14 +26,13 @@ Chunk tree node(L_0, L_1)  node(L_2, L_3)          same shape as v1; leaves are
             |       |        |       |             L_c = tagged_hash("irys/l1/data-root/v1/chunk-leaf", be32(c) ‖ R_c)
             R0      R1       R2      R3            chunk roots
             /\      /\       /\      /\
-Segment   64 leaves each (4 KiB)    32 data + 32 empty leaves
-subtrees  [########][########][########][####....]     # segment with data
-                                                       . empty segment, leaf("")
+Segment   64 leaves each (4 KiB)    32 real leaves (unpadded RFC 9162)
+subtrees  [########][########][########][####]         # segment with data
 Data      chunk 0   chunk 1   chunk 2   chunk 3
           256 KiB   256 KiB   256 KiB   128 KiB
 
-A segment proof climbs both levels: be16(s), then 6 siblings in its segment
-subtree, then its chunk path (the chunk index, the chunk root, and the
+A segment proof climbs both levels: be16(s), then depth(s, s_c) siblings in its
+segment subtree, then its chunk path (the chunk index, the chunk root, and the
 chunk-tree siblings). The climb does not read be16(s).
 ```
 
@@ -138,18 +137,16 @@ This table is the L1 data-tree name registry. The block header tags are in `docs
 | `irys/l1/ingress-root/v1/segment-leaf` | `signer[20] ‖ segment_bytes` (20 to `20 + segment_size` B) | signer-bound segment leaf |
 | `irys/l1/ingress-root/v1/chunk-leaf` | `be32(c) ‖ R_c^(S)` (36 B) | absolute chunk index and signer-bound chunk root |
 | `irys/l1/ingress-root/v1/node` | `left ‖ right` (64 B) | every internal ingress-tree node |
-| `irys/l1/ingress-root/v2` | `range_root ‖ D ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_count)` (92 B) | final ingress root: range tree, commitment, signer and range |
+| `irys/l1/ingress-root/v2` | `range_root ‖ D ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B) | final ingress root: range tree, commitment, signer and half-open range `[chunk_start, chunk_end)` (start inclusive, end exclusive) |
 | `irys/l1/ingress-proof/v2/signature` | `be64(chain_id) ‖ tx_id[32] ‖ D[32] ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root[32] ‖ anchor[32]` (144 B) | signing digest of one ingress proof (§12.9). Not a tree node |
 | `irys/l1/tx-root/v2/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger transaction entry |
-| `irys/l1/tx-root/v2/leaf` | `value ‖ be64(end)` (40 B) | node `tx_root` noted leaf (§13) |
-| `irys/l1/tx-root/v2/node` | `left ‖ right ‖ be64(pivot)` (72 B) | node `tx_root` noted node (§13) |
-| `irys/l1/tx-root/v2/count` | `inner_root ‖ be32(N)` (36 B when `N > 0`) | node `tx_root` noted count root (§13) |
+| `irys/l1/tx-root/v2/leaf` | `value ‖ be64(width)` (40 B) | node `tx_root` Merkle sum leaf (§13) |
+| `irys/l1/tx-root/v2/node` | `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (80 B) | node `tx_root` Merkle sum node (§13) |
+| `irys/l1/tx-root/v2/count` | `inner_root ‖ be32(N)` (36 B when `N > 0`) | node `tx_root` count root (§13) |
 
 ```
 leaf(bytes) = tagged_hash("irys/l1/data-root/v1/segment-leaf", bytes)
 node(l, r) = tagged_hash("irys/l1/data-root/v1/node", l ‖ r)
-empty(0) = leaf("")
-empty(k) = node(empty(k−1), empty(k−1))
 chunk_key(D, c) = tagged_hash("irys/l1/chunk-key/v1", D ‖ be32(c))
 chunk_leaf(c, R) = tagged_hash("irys/l1/data-root/v1/chunk-leaf", be32(c) ‖ R)
 ingress_segment_leaf(S, bytes) = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S ‖ bytes)
@@ -157,8 +154,8 @@ ingress_chunk_leaf(c, R) = tagged_hash("irys/l1/ingress-root/v1/chunk-leaf", be3
 ingress_node(l, r) = tagged_hash("irys/l1/ingress-root/v1/node", l ‖ r)
 data_commitment(G, T, n) = tagged_hash("irys/l1/data-commitment/v2",
     T ‖ be64(n) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
-ingress_root(range_root, D, S, chunk_start, chunk_count) = tagged_hash("irys/l1/ingress-root/v2",
-    range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count))
+ingress_root(range_root, D, S, chunk_start, chunk_end) = tagged_hash("irys/l1/ingress-root/v2",
+    range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end))
 ingress_proof_signing_digest(G, chain_id, tx_id, data_root, data_size,
     chunk_start, chunk_end, ingress_root, anchor) = tagged_hash(
     "irys/l1/ingress-proof/v2/signature",
@@ -179,7 +176,7 @@ Implementation note: an implementation can hash `name` once, initialize a SHA-25
 
 ## 4. Tree
 
-**Chunk subtree.** Every chunk, the last one included, is a perfect binary tree of SPC leaves and height `h`. Leaf `j` is `leaf(segment j)` at its exact length. A segment past the data is `leaf("") = empty(0)`. The chunk root `R_c` depends only on the chunk bytes.
+**Chunk subtree.** Every chunk builds an RFC 9162 pair-and-carry binary tree over only its `s = ceil(chunk_len / segment_size)` real segments (`1 ≤ s ≤ SPC`). Leaf `j` (`0 ≤ j < s`) is `leaf(segment j)` at its exact length, with no empty-leaf padding. For full chunks (`s == SPC`, a power of two), this is identical to a perfect binary tree of height `h`. For a partial last chunk with `s < SPC` real segments (including `s = 1`, where `R_c = leaf(segment 0)`), no empty leaves exist and no empty-sibling pin is needed. The chunk root `R_c` depends only on the chunk bytes. The same unpadded RFC 9162 shape is used in `IngressTree` (§12).
 
 **Chunk level.** Each chunk root is wrapped with its index: `L_c = chunk_leaf(c, R_c)`. The `C` chunk leaves combine into one root with the same shape as today's v1 builder (`build_layer`): pair nodes left to right, and carry an unpaired last node up one level unchanged. Only the node hash changes, to `node()`. The chunk leaves are already hashes, so this level does not hash them again. Written recursively, the shape is:
 
@@ -215,13 +212,13 @@ data_commitment for 3.5 chunks (917,504 bytes)
                       /         \
      node(L_0, L_1)   node(L_2, L_3)
         /      \         /      \
-     L_0      L_1     L_2      L_3 = chunk_leaf(3, R3), R3 = node(A, empty(5))
-                                      /          \
-                     A: tree over segments 0..=31  empty(5): segments 32..=63,
-                        (data)                     all leaf("")
+     L_0      L_1     L_2      L_3 = chunk_leaf(3, R3)
+                                      |
+                     R3: unpadded RFC 9162 tree over segments 0..=31
+                         (s = 32 real segments; no empty leaves)
 ```
 
-**Example: 3.5 chunks.** `data_size = 917,504`, so `C = 4`. Chunks 0 to 2 are full. Chunk 3 holds segments 0 to 31; segments 32 to 63 are empty, so `R_3 = node(A, empty(5))`, where `A` is the tree over segments 0 to 31. `L_c = chunk_leaf(c, R_c)` for `c` in `0 ..= 3`, and `T = node(node(L_0, L_1), node(L_2, L_3))`. Then `data_commitment = tagged_hash("irys/l1/data-commitment/v2", T ‖ be64(917504) ‖ be64(262144) ‖ be16(64))`.
+**Example: 3.5 chunks.** `data_size = 917,504`, so `C = 4`. Chunks 0 to 2 are full (`s = 64`). Chunk 3 holds `s = 32` real segments (`0..=31`), so `R_3` is the unpadded RFC 9162 tree over those 32 segments (height 5, no empty leaves). `L_c = chunk_leaf(c, R_c)` for `c` in `0 ..= 3`, and `T = node(node(L_0, L_1), node(L_2, L_3))`. Then `data_commitment = tagged_hash("irys/l1/data-commitment/v2", T ‖ be64(917504) ‖ be64(262144) ‖ be16(64))`.
 
 **Non-power-of-two.** With `C = 5`, `T = node(node(node(L_0, L_1), node(L_2, L_3)), L_4)`. The chunk path for `c = 4` has one sibling. The chunk path for `c = 0` has three siblings.
 
@@ -238,8 +235,8 @@ path(c, L[0..C]):                         // siblings of chunk c, leaf to root (
 A caller that hashes chunk roots in parallel pushes `R_c`. The push index is the chunk index `c`.
 
 - The chunk path is `be32(c) ‖ R_c ‖ path(c)`.
-- A segment proof is `be16(s)`, then the `h` in-chunk siblings built from the chunk bytes, then the chunk path. The climb does not read `be16(s)`.
-- A segment range proof rebuilds in-chunk boundary siblings from the first and last covered chunk bytes that the caller supplies. The tree does not store segment leaves.
+- A segment proof is `be16(j)`, then the `depth(j, s_c)` in-chunk siblings built from the chunk bytes over its `s_c` real segments, then the chunk path. The climb does not read `be16(j)`.
+- A segment range proof rebuilds in-chunk boundary siblings over the real segment counts of the first and last covered chunks from the chunk bytes that the caller supplies. The tree does not store segment leaves.
 - For `C = 1` the root is `L_0 = chunk_leaf(0, R_0)`, not `R_0`.
 - `path` is empty when `C = 1`. The chunk path is not: it is `be32(0) ‖ R_0`. The sibling count is `depth(c, C)` (§5). Do not read the proof length from the streaming builder's stack: after the final merges, a stack height is not the height of the subtree it holds.
 
@@ -247,14 +244,14 @@ A caller that hashes chunk roots in parallel pushes `R_c`. The push index is the
 
 ```
 chunk path       = be32(c) ‖ R_c ‖ chunk siblings                            36 + 32 × depth(c, C)
-segment proof    = be16(s) ‖ in-chunk siblings (h) ‖ chunk path              2 + 32 × h + 36 + 32 × depth(c, C)
+segment proof    = be16(j) ‖ in-chunk siblings (d) ‖ chunk path              2 + 32 × depth(j, s_c) + 36 + 32 × depth(c, C)
 chunk-range part = be32(a) ‖ R_a ‖ ... ‖ be32(z) ‖ R_z ‖ chunk-level boundary hashes of [a, z + 1)
 range proof      = b(a) ‖ b(z) ‖ chunk-range part
 ```
 
 `a` and `z` are the first and last covered chunks. `b(k)` is the list of in-chunk boundary hashes of chunk `k`. `b(z)` is absent when `a == z`. There are no other headers and no notes. Siblings and boundary hashes are leaf to root. Leaf to root is the default order for every proof in the protocol. Why the order changes from v1: a v1 proof holds both children of every node plus an offset note, so a verifier can check it from the root down. A v2 proof holds only the sibling at each level, so the check must start at the leaf and climb, because a parent's hash cannot be computed before the child's.
 
-The verifier computes the exact length from `(data_size, c[, j])` and rejects any other length. It takes `c` and `j` from the caller. The index in a chunk path must equal the caller's `c`. The `be16(s)` in a single-segment proof must equal the caller's `j`, and it must be strictly below `segments_per_chunk`. A consumer that requests chunk `c` and segment `j` passes those indexes, never the ones it reads from the proof. Chunk-level direction bits come from `(c, C)`. In-chunk direction bits come from the checked `(c, j)`. Neither climb reads a direction from the proof.
+The verifier computes the exact length from `(data_size, c[, j])` and rejects any other length. It takes `c` and `j` from the caller. The index in a chunk path must equal the caller's `c`. The `be16(s)` in a single-segment proof must equal the caller's `j`, and it must be strictly below `s_c = ceil(chunk_len(data_size, c) / segment_size)`. A consumer that requests chunk `c` and segment `j` passes those indexes, never the ones it reads from the proof. Chunk-level direction bits come from `(c, C)`. In-chunk direction bits come from the checked `(c, j)`. Neither climb reads a direction from the proof.
 
 ```
 depth(c, C):                              // chunk-level siblings in the proof of chunk c
@@ -288,10 +285,10 @@ A path with no bytes is never a size proof. `verify_chunk_root` of the rightmost
 | Proof | Content | Bytes |
 | --- | --- | --- |
 | Chunk path (`data_path`) | `be32(c) ‖ R_c`, then the chunk-level siblings | `36 + 32 × depth(c, C)` |
-| Segment | `be16(s)`, then `h` in-chunk siblings (level 0 first), then the chunk path. `s` must equal the caller's segment index. The climb does not read it | `2 + 32 × h + 36 + 32 × depth(c, C)` |
+| Segment | `be16(j)`, then `d = depth(j, s_c)` in-chunk siblings (level 0 first, where `s_c = ceil(chunk_len(n, c) / segment_size)`), then the chunk path. The embedded index must equal the caller's `j`. The climb does not read it | `2 + 32 × depth(j, s_c) + 36 + 32 × depth(c, C)` |
 | Chunk-range part | `be32(k) ‖ R_k` for each covered chunk in increasing index, then the chunk-level boundary hashes, level 0 first, left boundary before right boundary | `36 × (z − a + 1) + 32 × boundary(a, z + 1, C)` |
-| Segment range | the in-chunk boundary hashes of the first covered chunk, those of the last covered chunk if it is another chunk, then the chunk-range part. A chunk between them is fully covered and has none | `32 × (boundary(a_c, b_c, SPC) for each end chunk)` + the chunk-range part |
-| Multi-segment (`m` segments of one chunk) | `m` sets of `h` in-chunk siblings that share one chunk path. Those siblings have no `be16(s)` prefix. The verifier opens `R_c` once with the chunk path, then checks each segment against `R_c` (`verify_segment_in_chunk`). The full single-segment proof is `be16(s)`, those siblings, and the chunk path. How a multi-segment answer is framed (segment order, index rules, where the shared chunk path goes) belongs to the consumer that sends it | `32 × m × h + 36 + 32 × depth(c, C)` |
+| Segment range | the in-chunk boundary hashes of the first covered chunk (over `s_a` real segments), those of the last covered chunk if it is another chunk (over `s_z` real segments), then the chunk-range part. A chunk between them is fully covered and has none | `32 × (boundary(a_c, b_c, s_c) for each end chunk)` + the chunk-range part |
+| Multi-segment (`m` segments of one chunk) | `m` sets of `depth(j_i, s_c)` in-chunk siblings that share one chunk path. Those siblings have no `be16(j)` prefix. The verifier opens `R_c` once with the chunk path, then checks each segment against `R_c` (`verify_segment_in_chunk`). The full single-segment proof is `be16(j)`, those siblings, and the chunk path. How a multi-segment answer is framed (segment order, index rules, where the shared chunk path goes) belongs to the consumer that sends it | `32 × Σ_i depth(j_i, s_c) + 36 + 32 × depth(c, C)` |
 | Size check | `(G, data_commitment, data_root, data_size)`; no proof bytes | none |
 
 ```
@@ -313,26 +310,25 @@ verify_chunk(G, D, n, c, bytes, path):
     require chunk_root(bytes) == R_c
 
 verify_segment(G, D, n, c, j, bytes, proof):
-    require 1 ≤ n ≤ max; C = ceil(n / chunk_size); require c < C and j < SPC
+    require 1 ≤ n ≤ max; C = ceil(n / chunk_size); require c < C
+    s = ceil(chunk_len(n, c) / segment_size)
+    require j < s                              // else the segment index is out of range
     require len(bytes) == segment_len(n, c, j)
-    require len(proof) == 2 + 32 × h + 36 + 32 × depth(c, C)
-    embedded = integer(proof[0 .. 2])          // big-endian; be16(s)
-    require embedded < SPC                     // else the segment index is out of range
+    d = depth(j, s)
+    require len(proof) == 2 + 32 × d + 36 + 32 × depth(c, C)
+    embedded = integer(proof[0 .. 2])          // big-endian; be16(j)
+    require embedded < s                       // else the segment index is out of range
     require embedded == j                      // else the proof is for another segment
-    R_c = verify_chunk_root(G, D, n, c, proof[2 + 32 × h ..])
-    verify_segment_in_chunk(G, R_c, n, c, j, bytes, proof[2 .. 2 + 32 × h])
+    R_c = verify_chunk_root(G, D, n, c, proof[2 + 32 × d ..])
+    verify_segment_in_chunk(G, R_c, n, c, j, bytes, proof[2 .. 2 + 32 × d])
 
 verify_segment_in_chunk(G, R_c, n, c, j, bytes, siblings):    // R_c: a trusted chunk root of chunk c
-    require 1 ≤ n ≤ max; require c < C and j < SPC
+    require 1 ≤ n ≤ max; require c < C
+    s = ceil(chunk_len(n, c) / segment_size)
+    require j < s
     require len(bytes) == segment_len(n, c, j)
-    require len(siblings) == 32 × h
-    s = ceil(chunk_len(n, c) / segment_size)   // a segment at or past s is empty
-    r = leaf(bytes); i = j
-    for level in 0 .. h:                  // bit `level` of j picks the side
-        start = ((j >> level) ^ 1) << level    // first segment of the sibling subtree
-        if start ≥ s: require siblings[level] == empty(level)
-        r = node(r, siblings[level]) if i is even else node(siblings[level], r)
-        i = i >> 1
+    require len(siblings) == 32 × depth(j, s)
+    r = climb(leaf(bytes), j, s, siblings)
     require r == R_c
 
 climb(r, c, C, hashes):                   // RFC 9162 §2.1.3.2 inclusion walk, node() as the hash
@@ -380,9 +376,9 @@ the generator builds a boundary hash. If the range is in one chunk, the caller
 supplies that chunk twice and the two slices must be equal. A tree built from
 prehashed chunk roots can generate the proof when the caller supplies these bytes.
 
-The verifier derives `m` from `len(bytes)`. If the length is zero, `m` is zero
-and the range fails. Otherwise, `m = ceil(len(bytes) / segment_size)`. Let
-`S = ceil(n / segment_size)`. The verifier requires
+The verifier takes `segment_count` (`m`) explicitly as an argument:
+`verify_segment_range(G, D, n, first_segment, segment_count, bytes, proof)`.
+Let `S = ceil(n / segment_size)`. The verifier requires `m >= 1` and
 `first_segment + m <= S`, with checked addition, and requires:
 
 ```
@@ -390,14 +386,12 @@ len(bytes) = min(n, (first_segment + m) * segment_size)
              - first_segment * segment_size
 ```
 
-The products use checked arithmetic. This equality requires `bytes` to end at
-the exact end of the derived segment range. The last segment can be short only
-when it is the last data segment.
+The products use checked arithmetic. This equality requires `bytes` to have the
+exact length of the requested `[first_segment, first_segment + m)` range. The
+last segment can be short only when it is the last data segment.
 
-Verification binds `bytes` to `first_segment`, the derived `m`, `G`, `n`, and
-`D`. A caller must compare `first_segment` with the requested first segment.
-The caller must compare the derived `m` with the requested count. The caller
-must use an anchored `D` (§6).
+Verification binds `bytes` to `first_segment`, `segment_count`, `G`, `n`, and
+`D`. The caller must use an anchored `D` (§6).
 
 For a half-open node interval `[a, b)` in a pair-and-carry tree with `N`
 nodes at level 0, `boundary(a, b, N)` is the number of missing boundary
@@ -415,16 +409,17 @@ boundary(a, b, N):
     return count
 ```
 
-Inside each covered chunk, `[a_c, b_c)` is the local part of the global range.
-The chunk subtree is perfect, so `N = SPC`. Only the first and the last covered
-chunk can be partly covered, so only they have in-chunk boundary hashes. Those
-of the first chunk come first, then those of the last chunk.
+Inside each covered chunk `c`, `[a_c, b_c)` is the local part of the global
+range, and the chunk subtree uses its real segment count `N = s_c = ceil(chunk_len(n, c) / segment_size)`.
+Only the first and the last covered chunk can be partly covered, so only they
+have in-chunk boundary hashes. Those of the first chunk come first, then those
+of the last chunk.
 
 The verifier does these steps in order:
 
-1. Check the range, the exact byte length, and the exact proof length, with checked arithmetic.
+1. Check the range (`first_segment`, `segment_count`), the exact byte length, and the exact proof length, with checked arithmetic.
 2. Run `verify_chunk_root_range` on the chunk-range part. A range with a bad part fails here, before any data byte is hashed.
-3. For each covered chunk, hash the exact segment bytes, add the supplied boundary hashes in the specified order, rebuild the chunk root, and require it to equal `R_k` from the part. A supplied in-chunk boundary subtree whose first segment is at or past the data-segment count of that chunk must equal `empty(level)`.
+3. For each covered chunk, hash the exact segment bytes, add the supplied boundary hashes in the specified order, rebuild the chunk root using RFC 9162 pair-and-carry over `s_c` real segments, and require it to equal `R_k` from the part.
 
 At the chunk level, an unpaired last node is carried without a hash, as in the
 RFC 9162 shape.
@@ -433,9 +428,8 @@ For `m = 1`, each in-chunk level has exactly the sibling of that segment. The
 chunk-level walk has exactly the RFC audit path of that chunk. For one segment
 that contains data, the range proof bytes are the single-segment proof without
 the leading `be16(s)`. The segment verifier accepts `be16(j) ‖` those bytes at
-the same location. The segment verifier also accepts an empty segment in a
-valid chunk. The range verifier rejects empty bytes and a first segment at or
-after the data-segment count.
+the same location. Both verifiers reject a segment index at or after the
+chunk's real segment count `s_c`, and the range verifier rejects empty bytes.
 
 **Range proofs from stored chunk paths.** A range proof costs 36 bytes for each covered chunk and needs the path of each covered chunk, because the part proves each chunk root with no bytes. Two helpers build these proofs without a materialized data tree. `chunk_root_range_proof` takes the stored path of every covered chunk, and no bytes. `segment_range_proof_from_chunk_proofs` also takes the complete bytes of the first and last covered chunks. Because storage nodes index chunk-level paths rather than per-segment subtrees, building a sub-chunk (segment-level) proof can require fetching and unpacking the 1–2 partial boundary chunks to compute their missing in-chunk segment sibling hashes; chunk-aligned range proofs (`chunk_root_range_proof`) require no chunk bytes. Both require exactly one path per covered chunk, in increasing index, each with the exact length for its index. The caller has these paths, because each of them carries its `R_k`.
 
@@ -447,8 +441,7 @@ The leaf that `climb` starts from is `chunk_leaf(c, R_c)`. The index is hashed i
 
 - **Size check.** The inputs are `(G, data_commitment, data_root, data_size)`. There are no proof bytes. `verify_size` takes any `u64` `data_size` as input and does not range-check it. The check recomputes the data-commitment tagged hash. It fails unless `data_size` and the geometry are the committed ones.
 - **Packed bytes:** unpack, then trim to `chunk_len` or `segment_len` before hashing.
-- **Empty in-chunk siblings.** At level `ℓ` the sibling subtree starts at `start = ((j >> ℓ) ^ 1) << ℓ`. Let `s = ceil(chunk_len(n, c) / segment_size)`. A segment at or past `s` is empty (`segment_len` is 0). If `start ≥ s`, that subtree is entirely past the data, and the sibling must be `empty(ℓ)`. `(n, c, j)` fixes `start` and `s` before the climb. An honest proof already carries `empty(ℓ)`. Any other hash at that sibling fails, the same way a bad climb fails. The same rule applies to the in-chunk boundary hashes of a segment range. The pin does not open a sibling that is only partly past the data. A bad hash in an empty leaf of that mixed sibling leaves the other data segments verifying. Test geometry (`chunk_size` 32, SPC 4, `segment_size` 8), `n = 20`, `s = 3`: a hash other than `empty(0)` at leaf 3, segments 0 and 1 verify, and segments 2 and 3 fail. The rightmost data segment's path meets every empty leaf through a sibling that lies entirely past the data. That holds for every power-of-two `segments_per_chunk` in `1..=256` and every data-segment count. A hash other than `empty(0)` at an empty leaf therefore fails that proof. `verify_chunk` fails for every byte string of length `chunk_len`. `chunk_root` places `empty(k)` on every subtree that starts at or past the bytes. Rejecting the mixed sibling would reject an honest proof of a data segment whose sibling is only partly past the data.
-- **Empty segments carry no data.** A segment proof for `j ≥ s` has `segment_len` 0 and verifies with empty bytes. It is valid but proves nothing about the data. A consumer that uses segment proofs as evidence of holding data must require `j < s`.
+- **Real segments only.** A chunk subtree has `s = ceil(chunk_len(n, c) / segment_size)` real segments; there are no empty padding leaves and no empty-sibling pin. Any segment index `j >= s` is rejected with `SegmentIndexOutOfRange`.
 - **No chunk or segment proof is empty.** Each contains a chunk path, which is at least 36 bytes. For `C = 1` the chunk path is `be32(0) ‖ R_0`. A missing proof and a present proof differ in length, so a container does not have to tell an empty value from an absent one (§11 Q10).
 - **Path lengths are never a multiple of 32.** A chunk path is 4 modulo 32. A single-segment proof is 6 modulo 32 (`be16(s)` plus a chunk path). A consumer can use that to refuse paths of the format that ended with a size witness, whose length was always a multiple of 32.
 
@@ -472,7 +465,7 @@ The bytes that pass are always honest bytes of that tree. They are never bytes f
 
 Under the same geometry, a chunk with its path for `(c, C)` passes `verify_chunk` as `(c', C')` against the re-derived commitment when, and only when, three checks hold. `c' = c`. The left/right step sequence of `(c, C')` equals that of `(c, C)` at every level. `chunk_len(n', c)` equals `chunk_len(n, c)`. The first check comes from the index in the chunk leaf: the leaf hash differs for another index. For the rightmost chunk, `c = C − 1`, the steps are all left and there are `popcount(C − 1)` of them; the same holds for `(c, C')` only when `C' = c + 1 = C`. Then `chunk_len(n', C − 1) = chunk_len(n, C − 1)` forces `n' = n`. A rightmost chunk with its path passes for no other size (§9). `verify_chunk_root` has no bytes and so only the first two checks: the rightmost path then fixes `C' = C`, and passes for every `n'` with that chunk count. A step is the side `path` and `climb` give the sibling at that level, left or right (§4, §5).
 
-Under the same geometry, a segment proof passes as `(c', j)` against the re-derived commitment when four checks hold, and only after its `be16(s)` equals `j`. After the range and length checks pass, when a size claim moves `j`, the honest proof of the old index fails at that prefix check first. `c' = c`. The chunk-level left/right steps of `(c, C')` equal those of `(c, C)`. `segment_len(n', c, j)` equals `segment_len(n, c, j)`. Every in-chunk sibling at or past the claimed data-segment count is already `empty(ℓ)`. `chunk_len(n', c)` need not equal `chunk_len(n, c)` when `j` is not the last data segment of the claim. The claimed data-segment count is `s' = ceil(chunk_len(n', c) / segment_size)`. When the claim is a size proof, `c = C' − 1` and `j = s' − 1` computed from `n'`, the pinned siblings cover every segment index at or past `s'`, so `chunk_len(n', c) = chunk_len(n, c)` and `n' = n` (§9). At level `ℓ` the sibling subtree starts at `start = ((j >> ℓ) ^ 1) << ℓ` (§5). That sibling is at or past the claimed data when `start ≥ s'`.
+Under the same geometry, a segment proof passes as `(c', j)` against the re-derived commitment when four checks hold, and only after its `be16(j)` equals `j`. After the range and length checks pass, when a size claim moves `j`, the honest proof of the old index fails at that prefix check first. `c' = c`. The chunk-level left/right steps of `(c, C')` equal those of `(c, C)`. The in-chunk left/right steps of `(j, s')` equal those of `(j, s)`, where `s' = ceil(chunk_len(n', c) / segment_size)`. `segment_len(n', c, j)` equals `segment_len(n, c, j)`. When the claim is a size proof, `c = C' − 1` and `j = s' − 1` computed from `n'`, the in-chunk climb is all left steps of length `popcount(s' − 1)`, which fixes `s' = s`, and `segment_len(n', c, s − 1) = segment_len(n, c, s − 1)` forces `n' = n` (§9).
 
 The data-commitment tagged hash for the claimed size equals the re-derived commitment, so the proof passes against it and fails against the anchored commitment.
 
@@ -488,7 +481,7 @@ Test geometry, full chunks, same geometry. Both proofs fail against the anchored
 | Honest segment proof | Passes against the re-derived commitment as |
 | --- | --- |
 | `n = 56` (`C = 2`), chunk 1, segment 0, `chunk_len = 24` | segment 0 of chunk 1 for every `n'` in `49..=64` (`C' = 2`). `chunk_len(n', 1)` is 17 to 32. `n'` in `33..=48` does not pass |
-| `n = 56` (`C = 2`), chunk 1, segment 2 (the rightmost data segment) | segment 2 of chunk 1 for every `n'` in `57..=64`, where segment 2 is not the rightmost data segment (`s' = 4`). As a size proof, with `j` computed from `n'`, nothing else passes: `n'` in `49..=55` keeps `j = 2` but gives `segment_len` 1 to 7, not 8; `n'` in `33..=48` moves the rightmost data segment to `j ≤ 1`, and `n'` in `57..=64` moves it to `j = 3`. The honest proof starts with `be16(2)`, so both fail before the climb. Every `n'` ≤ 32 or ≥ 65 fails in both senses: chunk 1 does not exist (`n'` ≤ 32), or the byte length, the proof length or the chunk leaf differs (`n'` ≥ 65) |
+| `n = 56` (`C = 2`), chunk 1, segment 2 (the rightmost data segment) | nothing else passes. `n'` in `57..=64` has `s' = 4`, so `depth(2, 4) = 2 ≠ depth(2, 3) = 1` and fails `InvalidProofLength`; `n'` in `49..=55` keeps `s' = 3` and `j = 2` but gives `segment_len` 1 to 7, not 8; `n'` in `33..=48` has `s' ≤ 2`, rejecting `j = 2` as out of range (and moving the rightmost segment to `j ≤ 1`, which fails the `be16(2)` prefix check). Every `n'` ≤ 32 or ≥ 65 fails because chunk 1 does not exist (`n'` ≤ 32), or the byte length, proof length, or chunk leaf differs (`n'` ≥ 65) |
 
 Test geometry, same geometry. The last chunk holds three segments (`s = 3`). The anchored commitment rejects each of those claims whose size is not 56.
 
@@ -530,7 +523,7 @@ in-chunk boundary subtrees. Verification hashes each covered segment once and
 hashes the nodes that join the covered range and its boundary siblings.
 
 - Chunk roots and chunk leaves are independent, so tree building parallelizes per chunk, as v1's leaf hashes do.
-- The empty-segment hashes of a last chunk come from a fixed table of `h + 1` values.
+- A partial last chunk hashes only its `s` real segments (`1 ≤ s < SPC`), with no empty-segment padding.
 - Other tx-creation steps (signing, upload) do not change.
 
 ## 9. Security properties
@@ -547,8 +540,8 @@ hashes the nodes that join the covered range and its boundary siblings.
 | Identical data | Identity is `chunk_key`, never proof bytes (§7) |
 | Denial of service | Length checks run before any hashing. The chunk path is checked before the chunk bytes are hashed. A range verifier computes the exact byte length and proof length, and checks the chunk-range part, before it hashes a segment. Work per proof is bounded by the covered segment count and the boundary hash count. |
 | Determinism | Integers and bytes only, checked arithmetic, no map iteration order |
-| Size proof | Let `T` be a `data_root` and `G` a geometry. Let `D(G, T, n)` be `data_commitment(G, T, n)`. A verifier that computes `C = ceil(n / chunk_size)` and `c = C − 1` from the `n` it checks, and accepts `verify_chunk(G, D(G, T, n), n, c, bytes, proof)`, has a size proof for `n`. So has one that computes `j = ceil(chunk_len(n, c) / segment_size) − 1` and accepts `verify_segment(G, D(G, T, n), n, c, j, bytes, proof)`. Two size proofs against one `T` for sizes `n'` and `n''` give `n' = n''` or a SHA-256 collision (binding). If `T` is the root the builder returns for bytes of size `n`, the honest proof of the rightmost chunk is a size proof for `n`, so every size proof against `T` is for `n` (correctness). The proof holds for `C = 1` (the climb is empty and `T` is the chunk leaf), a full last chunk, a last chunk that ends on a segment boundary, and one that ends mid-segment. A chunk with its path pins the tail: the byte-length check fixes `chunk_len(n, c)`, and `R_c` is the root of exact-length segment leaves with `empty(0)` past the data. A segment proof pins it with three checks, after the range and length checks pass and `be16(s)` equals the claimed `j`: the exact-length leaf of the rightmost data segment; the empty-sibling pin, which covers every segment index past the rightmost data segment (at or past `real_segment_count`); and the in-chunk left/right steps of the claimed segment index, which must match the honest steps, or the climb does not reach the root (§6). The claimed rightmost segment has at least one byte, so a padding leaf cannot stand in for it. A proof of any other chunk or segment is not a size proof: §6 lists what it still aliases. A path with no bytes is not a size proof: `verify_chunk_root` of the rightmost chunk fixes `C` only (§5) |
-| Availability | Not proven by any root or by any path. A verified chunk root says what was committed, not that a party holds the bytes. A dishonest builder can commit to a tree with no preimage for some chunks. A segment proof pins an in-chunk sibling to `empty(ℓ)` only when that subtree lies entirely past the data (§5). A bad hash in an empty leaf of a mixed sibling does not fail every data segment. Test geometry, `n = 20`: segments 0 and 1 verify, and segments 2 and 3 fail. The rightmost data segment's proof fails. `verify_chunk` fails for every byte string of length `chunk_len` |
+| Size proof | Let `T` be a `data_root` and `G` a geometry. Let `D(G, T, n)` be `data_commitment(G, T, n)`. A verifier that computes `C = ceil(n / chunk_size)` and `c = C − 1` from the `n` it checks, and accepts `verify_chunk(G, D(G, T, n), n, c, bytes, proof)`, has a size proof for `n`. So has one that computes `j = ceil(chunk_len(n, c) / segment_size) − 1` and accepts `verify_segment(G, D(G, T, n), n, c, j, bytes, proof)`. Two size proofs against one `T` for sizes `n'` and `n''` give `n' = n''` or a SHA-256 collision (binding). If `T` is the root the builder returns for bytes of size `n`, the honest proof of the rightmost chunk is a size proof for `n`, so every size proof against `T` is for `n` (correctness). The proof holds for `C = 1` (the climb is empty and `T` is the chunk leaf), a full last chunk, a last chunk that ends on a segment boundary, and one that ends mid-segment. A chunk with its path pins the tail: the byte-length check fixes `chunk_len(n, c)`, and `R_c` is the unpadded RFC 9162 root of its `s` exact-length real segment leaves. A segment proof pins it with three checks, after the range and length checks pass and `be16(j)` equals the claimed `j`: the chunk-level all-left climb fixes `C = c + 1`; the in-chunk all-left climb over `s` real segments fixes `s = j + 1` (since `j = s − 1` has `popcount(s − 1)` left siblings and no right siblings); and the exact-length leaf of the rightmost data segment fixes `segment_len(n, c, s − 1)` and therefore `n` (§6). A proof of any other chunk or segment is not a size proof: §6 lists what it still aliases. A path with no bytes is not a size proof: `verify_chunk_root` of the rightmost chunk fixes `C` only (§5) |
+| Availability | Not proven by any root or by any path. A verified chunk root says what was committed, not that a party holds the bytes. A dishonest builder can commit to a tree with no preimage for some chunks or segments, though there are no unused empty-padding slots in a partial last chunk. |
 
 ## 10. Test vectors
 
@@ -569,90 +562,87 @@ Data is `b[i] = i mod 251`. Siblings are leaf to root.
 
 ```
 leaf("")              8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1
-empty(6)  (SPC 64)    a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a
 ```
 
 Test geometry (`chunk_size` 32, SPC 4, `segment_size` 8):
 
 ```
 n    C  data_root                                                    data_commitment
-1    1  f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382  fe1e836ac9a2462f1165f1dffd55281f6b835bed57692a6ba605f1c573cfa679
-8    1  7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c  d5dfed24f995792ff09f38d684c71f3a95f7d58f85552948d10db8b4a10b6fd4
-9    1  64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e  06b9ce11cff4f92e38466cc26f076b2195f5c04260552d2651393e5ffd604036
+1    1  dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5  d7db6cb5dbd8f18ef7909908f608c4527f1ac38314a11f3b4a2f06726e284d4a
+8    1  7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49  a1968637b883542680d8e3ea89860693dc174ecd3a54d7a0d7f68642f29cb3c4
+9    1  d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3  ff10ee1796e0879d3810532318b91751c2eee2b9fedb982d73d5c21a281dbe52
 32   1  4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d  69a78b2153f6e91a3e66f8176d6334f273510355a1ee5e94933588c1505b5be2
-33   2  92e460157dc6ff6b6932a47d88072910ebf513dc7936158f800cdc15c508be2d  0e32792f72d73cfa263ab6c5dfdec20018f994c1bd439f486c4cb9c128465912
-112  4  fbe819b8e5a6a056cfd8d4b8243d5c5c6693afea2912bab29f2f7de68729e29b  2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05
+33   2  7a30db5bcdad151f8fb0d45628ad38e5cac50045d6ae4ced02756d9a934e6755  fcf4a2f5fae927bbfabcb757ac7e468295589b819ce6b7c5dd09258560bbf787
+112  4  a6f282feab927c626bb97531beaaff8fa33eaaf7ca42a0a0d2b33f5f96d3ae82  75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b
 157  5  5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903  7e6fe027aaa70f9d22ad518fd42a8fd9d97e649f2772f6c9996392f75a91f885
 
 For C = 1 the data_root is the chunk leaf chunk_leaf(0, R_0) (§4):
 n = 1, chunk_leaf(0, R_0):
-  f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382
+  dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5
 n = 32, chunk_leaf(0, R_0):
   4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d
 n = 112, R_3 and chunk_leaf(3, R_3):
-  0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2
-  c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742
+  3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7c
+  0171795a70e762f8faf1d79ca15438c7846419c3f5611e240182b1c1279c953a
 
 n = 112, chunk path c = 2 (be32(2), R_2, siblings):
   00000002
   7405ba8c3e47f4e6801ebe82f359b2ef77c686214b57faac553e185f5042edab
-  c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742
+  0171795a70e762f8faf1d79ca15438c7846419c3f5611e240182b1c1279c953a
   8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934
-n = 112, segment proof (c = 3, j = 1) (be16(1), in-chunk siblings, be32(3), R_3, chunk siblings):
+n = 112, segment proof (c = 3, j = 1) (be16(1), 1 in-chunk sibling for s = 2, be32(3), R_3, chunk siblings):
   0001
   c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31
-  a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10
   00000003
-  0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2
+  3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7c
   9f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd3972
   8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934
 n = 112, chunk_key(c = 3):
-  6b0af64cce2dc3f09364703da84bb1b901e517a632b0e0759ee814bd2ee26ae1
+  be3531d844030083439cf3e3e8f9b72c5248c7c77e0b97e9353c0a57748cc388
 ```
 
 Mainnet geometry (`chunk_size` 262,144, SPC 64):
 
 ```
 n        C  data_root                                                    data_commitment
-1        1  7232f1b5d5fa7d49cc2ea4ebf5399bc9f4ca5282d5127295dcc9b40d309e700b  80cdbef8e8f5fd198597b71b82c620446026da22b16b31af390bfbdfc12ae1be
-4095     1  ed96c8f7d57d511c8e617b3de0398fc27ee58d7123cefc8029f0a1ac44127328  e81c93cfc9d0f79879c83040b3a941fbb3e8aa9013694507ec20b548c7e4e6c9
-4096     1  348af6752f79447afc7328d6a3f7c16a5a1117bfac1a45f4eba2ccd346d4a1b8  1102e429ac735a2e14862366d910b49a1a3ea0980ee9945453bfd8f190249e4d
-4097     1  ced9b1beb0e51841ad80ab8bc7d2e494655d4bb0f8443b0249d886c095f2caf0  5d9844ccb285f0e8a4b4f2012d54f4aa32daf1a3cce1e5a3e2ede14992f6c8c4
+1        1  dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5  178c2278fa0445dc236f5af15b7012e3252da7dbfaa3d62e543708ae48ca7512
+4095     1  d2ca8e20e74b080cfec5dab1d520269af4bcbd85b777de33359aed64254b27dc  2b5731733dacb7cbc3c14b3f2562343bddabfc219d16be4f7a76d495ac1c999f
+4096     1  f55095c26b395c04fe3f93bf3ff648564770b0f3b787dc66f89d22f9eca1c2e3  0c896726c5613aa5b210cadc9c0fcee78dea7fa1b97ade4cea8c10524919e330
+4097     1  a4d17438d154b815ff1f526f73ff67b5a03fc7670e1bedc8d23d2974b6869f16  e74a0e53f333dd859f61eb121e215971b03812eb726c578834cc7ef8305026aa
 262143   1  c843ec0da8fa1c48315f51fdc55dae90e48a9663cbd879448bcc0648ba7f3d22  1f5a47b9fb23910a0ce1344e9b7c643c7c605ec6a54a29004ae0bceb851f1366
 262144   1  d775a5ca8d6b94197bfa1217233194c3edbba1984c8571383947228a6fd0c3ef  700064c0b96561131e090315d2f4bfcb2658e14935a6f179116103ce3517d054
-262145   2  9129ad6cb023e604714a761d3a3a768cfec298e546f2adbd104dfd4eb561da0b  3a089acbceda165f29756272929c07c80cb098af61aaa895ae9b9cab4e753534
-917504   4  bae320586048e4ae1bae0348fd6a584e81592fbf7c511a6dead603c12ed0e5b6  e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8
+262145   2  2b44582c7a324f0af64da58a0745107bfa00e442bd984ff21e321180f15e6cf2  7b2e4b28860a46083e0d9cb42a778b3b44c73a74c32c3033b472d2a2a70f6102
+917504   4  4f8056329fd6acfddfe3b0d676dfacecac76ce3b6fca403e91f31993e932baa7  5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42
 1310720  5  ce139d506bd3d9486a2bad5f5a3dd44465d6aa00a0ceabbef60e1deb4552b71c  5563822a608ed6e6e0b0b507c19ea60a191e96f663fa4204419d605347bea06a
 ```
 
-**Signer-bound ingress vectors.** These use signer `0x31` repeated 20 times, data `b[i] = i mod 251`, `n = chunk_size + 1`, and range `[0, 2)`. The final chunk is one byte, so every remaining segment position uses the signer-bound empty tree. The naive RFC-shaped tree and `IngressTreeBuilder` both produce these values. `src/tests/ingress.rs` pins them.
+**Signer-bound ingress vectors.** These use signer `0x31` repeated 20 times, data `b[i] = i mod 251`, `n = chunk_size + 1`, and range `[0, 2)`. The final chunk is one byte and uses an unpadded single-segment subtree (`s = 1`, `R_1^(S) = ingress_segment_leaf(S, bytes)`). The naive RFC-shaped tree and `IngressTreeBuilder` both produce these values. `src/tests/ingress.rs` pins them.
 
-| Geometry | `ingress_empty(S, h)` | final signer chunk root | range root | ingress root |
-| --- | --- | --- | --- | --- |
-| testing (`chunk_size = 32`, SPC 4) | `c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981` | `6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc` | `681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c` | `91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6` |
-| mainnet (`chunk_size = 262144`, SPC 64) | `91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a` | `c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004` | `62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de` | `c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40` |
+| Geometry | final signer chunk root | range root | ingress root |
+| --- | --- | --- | --- |
+| testing (`chunk_size = 32`, SPC 4) | `6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180` | `d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c` | `f81de01ab520ad68b9de19b70163fcc92fcdcc4f6244d83ae21ef1806606ad54` |
+| mainnet (`chunk_size = 262144`, SPC 64) | `53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89` | `4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b` | `36cb831e1942a7aecaa0a076ff3428f2e4cd4a04e5d55dc32e6c8e1890f3a6cc` |
 
 For both geometries:
 
 ```
 ingress_segment_leaf(S, "segment") = d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002
-ingress_empty(S, 0)                 = e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d
 ```
 
 **Full shared set.** The shared vector files under `crates/data-tree/vectors/` are generated by `examples/gen_vectors.rs` (`cargo run -p irys-data-tree --example gen_vectors -- <out_dir>`). `tests/integration/vectors.rs` checks them. These generated files are `chunk_proofs.json`, `ingress.json`, `multi_segment.json`, `negative.json`, `noted_tree.json`, `primitives.json`, `roots_mainnet.json`, `roots_testing.json`, `segment_proofs.json`, `segment_range_negative.json`, and `segment_range_proofs.json`. `ingress-independent.json` is a separate implementation's signer-bound set. `tests/python/ingress_ref.py` writes all its output fields. That script uses the Python standard library only and is written from this spec only (§2–§5, §12). With `--check-data` it also checks `chunk_proofs.json`, `segment_proofs.json` and `segment_range_proofs.json` against its own data tree. It reads no crate source. CI does not run it. Run it again after a change to those hashes. `tests/integration/ingress_independent.rs` checks all 39 cases and both paired verifiers against the file. Do not regenerate the file with the crate. `ingress-proof-signature.json` is a separate implementation's signing-digest set. `tests/python/ingress_proof_signature_ref.py` writes the three cases from §3 and §12.9. That script uses the Python standard library only and reads no crate source. CI does not run it. `tests/integration/ingress_proof_signature.rs` checks the commitment and the digest. Do not regenerate the file with the crate.
 
 | Group | Cases |
 | --- | --- |
-| Primitives | `leaf` of 0, 1, 4,095 and 4,096 B; `node`; `data_commitment` of one fixed root at sizes 1, 4,096, 262,144, 917,504, `2^40` and 5 TiB; `empty(0..=8)`; `chunk_key` at `c` = 0, 1, `2^24`, and the printed `c` = 3; `chunk_leaf` at `(c, R)` = `(0, leaf(""))`, `(1, empty(6))`, `(2^24, empty(6))`, `(20,971,519, empty(6))`, and the printed `(3, R_3)` of `n = 112` |
+| Primitives | `leaf` of 0, 1, 4,095 and 4,096 B; `node`; `data_commitment` of one fixed root at sizes 1, 4,096, 262,144, 917,504, `2^40` and 5 TiB; `chunk_key` at `c` = 0, 1, `2^24`, and the printed `c` = 3; `chunk_leaf` at `(c, R)` = `(0, leaf(""))`, `(1, leaf([0]))`, `(2^24, leaf([0]))`, `(20,971,519, leaf([0]))`, and the printed `(3, R_3)` of `n = 112` |
 | Roots, mainnet geometry | `data_size` 1; 4,095; 4,096; 4,097; 262,143; 262,144; 262,145; 524,288; 786,432; 917,504; 1,310,720; `C` = 8, 9, 16, 17; 1 GiB; 1 GiB + 1. Each with `i mod 251` bytes and with all-zero bytes. Output: chunk roots, chunk leaves, `data_root`, `data_commitment` |
 | Roots, test geometry | `chunk_size` 32, SPC 4: `data_size` 1, 8, 9, 32, 33, 112, 157. Same output |
 | Chunk proofs | every chunk for `C ≤ 17`; chunks 0, 2,047 and 4,095 of 1 GiB; `C = 5`, `c = 4` (one sibling); every chunk of the printed testing upload `n` = 112. `size_proof` is true for `rightmost_chunk(n)` (§5); every upload has that case |
 | Signer-bound ingress | testing and mainnet geometry; `n = chunk_size + 1`; signer `0x31` repeated 20 times; range `[0, 2)`; output: data commitment, signer chunk roots, range root, and ingress root |
-| Segment proofs | every segment for `C ≤ 2`; for 917,504: `(3, 5)`, `(3, 31)` (last full), `(3, 32)` (first empty), `(3, 63)`; the partial segment `(0, 1)` of 4,097 B; the printed testing proof `(n = 112, c = 3, j = 1)`; testing geometry, `n = 20`, segments 0 and 1, under the commitment whose leaf 3 is not `empty(0)` (§5). `size_proof` is true for `rightmost_segment(n)` (§5); every upload under an honest commitment has that case |
-| Segment range proofs | testing geometry, `n = 117`: one segment; a range inside one chunk; a range across a chunk boundary; one whole chunk; multiple chunks; the first segment; the last partial segment; and the whole data. The one-segment range proof is the single-segment proof without `be16(s)` |
-| Multi-segment | option B. In one chunk, `m` = 1, 2, 4 and 64: each case is `m` segment proofs (the `h` in-chunk siblings each) and one shared chunk path. The full segment proof is `be16(s)`, those siblings, and the chunk path, including when `C = 1`. The stored siblings have no `be16(s)`. An adjacent pair in one chunk. A pair in two chunks, which is two chunk proofs |
-| Negative | wrong `data_size` with the same `C` and with another `C`; `c ≥ C`; proof one hash too long and too short; empty proof for `C > 1`; chunk length ±1; one flipped bit per sibling; a zero-padded segment; `data_size = 0`; a valid proof shown at another index with different bytes; a 64 B segment equal to `l ‖ r`; a commitment re-derived from an unauthenticated pair (§6); a pinned sibling that is not `empty(ℓ)`, one at level 0 and one at a higher level, each under its malicious commitment; test geometry, `n = 20`, a hash other than `empty(0)` at leaf 3: segments 0 and 1 verify and segments 2 and 3 fail (§5); a chunk path and a segment proof with another chunk index, another chunk root, or with the chunk index removed (a chunk proof is then a multiple of 32; a segment proof is then 2 more than a multiple of 32); `n = 96` chunk 2 shown as chunk 1 of `n' = 64` against the re-derived commitment (§6); `size_proof_wrong_size`: for `n` in {1, 8, 9, 32, 33, 112, 157}, test geometry, the honest rightmost chunk proof and rightmost segment proof of the `n'`-byte upload against the re-derived commitment for `n'`, for `n' = n − 1`, `n + 1`, the nearest size with another `C`, and the nearest segment boundary with the same `C`; `chunk_root_as_leaf`: a one-chunk proof against a commitment built from `R_0` instead of `chunk_leaf(0, R_0)`; `rightmost_segment_padding_slot`: `n = 20`, claimed `n' = 25` (`s' = 4`, `j = 3`, one byte), the honest siblings of position 3 and the re-derived commitment for 25, which fails because the honest leaf 3 is `leaf("")` |
-| Noted tree | node `tx_root` domains `irys/l1/tx-root/v2/{leaf,node,count}`. Positive trees with 0, 1, 2, 3, 5, and 8 leaves; first, middle, and last proofs for each applicable non-empty shape. The empty tree root is 32 zero bytes and has no proof. Negative cases use a wrong leaf index, a wrong leaf count that changes the path length, a wrong count with the same path shape (`N = 3` against `N = 4`), one bad note for each of rules a, b, and c in §13 (each against the count root of that mutated proof), one extra step, one missing step, `leaf_index >= leaf_count`, a non-zero root when the leaf count is 0, and a leaf count of `2^32` |
+| Segment proofs | every real segment for `C ≤ 2`; for 917,504: `(3, 5)` and `(3, 31)` (last real segment); the partial segment `(0, 1)` of 4,097 B; the printed testing proof `(n = 112, c = 3, j = 1)`. `size_proof` is true for `rightmost_segment(n)` (§5); every upload under an honest commitment has that case |
+| Segment range proofs | testing geometry, `n = 117`: one segment; a range inside one chunk; a range across a chunk boundary; one whole chunk; multiple chunks; the first segment; the last partial segment; and the whole data. The one-segment range proof is the single-segment proof without `be16(j)` |
+| Multi-segment | option B. In one chunk, `m` = 1, 2, 4 and 64: each case is `m` segment proofs (the `depth(j_i, s_c)` in-chunk siblings each) and one shared chunk path. The full segment proof is `be16(j)`, those siblings, and the chunk path, including when `C = 1`. The stored siblings have no `be16(j)`. An adjacent pair in one chunk. A pair in two chunks, which is two chunk proofs |
+| Negative | wrong `data_size` with the same `C` and with another `C`; `c ≥ C`; `j ≥ s_c`; proof one hash too long and too short; empty proof for `C > 1`; chunk length ±1; one flipped bit per sibling; a zero-padded segment; `data_size = 0`; a valid proof shown at another index with different bytes; a 64 B segment equal to `l ‖ r`; a commitment re-derived from an unauthenticated pair (§6); a chunk path and a segment proof with another chunk index, another chunk root, or with the chunk index removed (a chunk proof is then a multiple of 32; a segment proof is then 2 more than a multiple of 32); `n = 96` chunk 2 shown as chunk 1 of `n' = 64` against the re-derived commitment (§6); `size_proof_wrong_size`: for `n` in {1, 8, 9, 32, 33, 112, 157}, test geometry, the honest rightmost chunk proof and rightmost segment proof of the `n'`-byte upload against the re-derived commitment for `n'`, for `n' = n − 1`, `n + 1`, the nearest size with another `C`, and the nearest segment boundary with the same `C`; `chunk_root_as_leaf`: a one-chunk proof against a commitment built from `R_0` instead of `chunk_leaf(0, R_0)` |
+| Noted tree | node `tx_root` domains `irys/l1/tx-root/v2/{leaf,node,count}`. Positive trees with 0, 1, 2, 3, 5, and 8 leaves; first, middle, and last proofs for each applicable non-empty shape (0-byte proof for `N = 1`). The empty tree root is 32 zero bytes and has no proof. Negative cases use a wrong leaf index, a wrong leaf count that changes the path length, a wrong count with the same path shape (`N = 3` against `N = 4`), zero sibling width, width overflow, one extra step, one missing step, `leaf_index >= leaf_count`, a non-zero root when the leaf count is 0, and a leaf count of `2^32` |
 
 ## 11. Decision log
 
@@ -672,9 +662,9 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-10-18 | `segments_per_chunk` is a validated consensus config field (64 on mainnet and testnet, 4 in `testing()`) |
 | 2026-10-18 | Names: `data_tree_root`, `size_witness`, `data_commitment`; `data_root` means v1 only; a newtype per value. superseded 2026-12-17: `size_witness` is retired. |
 | 2026-10-18 | Witness layout: `data_commitment = node(data_root, size_witness)`, the size witness as the root's right child. superseded 2026-12-08: the commitment uses its own domain. |
-| 2026-10-22 | A segment proof pins each in-chunk sibling whose subtree lies entirely past the data to `empty(ℓ)` (§5). The subtree starts at `start = ((j >> ℓ) ^ 1) << ℓ`. It is pinned when `start ≥ ceil(chunk_len(n, c) / segment_size)`. Those indexes follow from `(n, c, j)` before the climb. Honest proofs already carry `empty(ℓ)` there. Without the pin, a last chunk can put another hash in that position: every data segment of the chunk verifies, and no bytes pass `verify_chunk`. Segment proofs would then miss a chunk with no preimage |
+| 2026-10-22 | A segment proof pins each in-chunk sibling whose subtree lies entirely past the data to `empty(ℓ)` (§5). The subtree starts at `start = ((j >> ℓ) ^ 1) << ℓ`. It is pinned when `start ≥ ceil(chunk_len(n, c) / segment_size)`. Those indexes follow from `(n, c, j)` before the climb. Honest proofs already carry `empty(ℓ)` there. Without the pin, a last chunk can put another hash in that position: every data segment of the chunk verifies, and no bytes pass `verify_chunk`. Segment proofs would then miss a chunk with no preimage. superseded 2026-12-22: partial last chunks use an unpadded RFC 9162 tree over real segments only; empty leaves and the empty-sibling pin are removed. |
 | 2026-10-22 | The size witness binds size and geometry. The name stays `size_witness`. Its message is `be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (18 B). Every field is fixed width, so distinct `(data_size, chunk_size, segments_per_chunk)` give distinct messages. A commitment and a `chunk_key` are specific to one geometry. Two geometries that split the same bytes do not share a key. A change of `chunk_size` or `segments_per_chunk` does not alias those keys, so that change needs no reset and no re-key. Geometry stays on the consensus surface a client already has. The witness repeats it, so a commitment describes its own geometry. Supersedes Q5. superseded 2026-12-08: the commitment no longer uses the internal-node formula. superseded 2026-12-17: the commitment binds the size and the geometry directly and no proof carries a witness. |
-| 2026-10-22 | The empty-sibling pin does not fail every data segment of a malformed last chunk. It applies only to a sibling whose subtree lies entirely past the data (§5). A bad hash in an empty leaf of a mixed sibling is not opened. Other data segments of that chunk still verify. Test geometry, `n = 20`, SPC 4: segments 0 and 1 verify, and segments 2 and 3 fail. The rightmost data segment's path meets every empty leaf, for every power-of-two `segments_per_chunk` in `1..=256` and every data-segment count, so that proof fails. `verify_chunk` fails for every byte string of length `chunk_len`. Rejecting the mixed sibling would reject an honest proof. The 2026-10-22 empty-sibling row's "every data segment verifies" is the tree with the pin removed. It is not the result of this check |
+| 2026-10-22 | The empty-sibling pin does not fail every data segment of a malformed last chunk. It applies only to a sibling whose subtree lies entirely past the data (§5). A bad hash in an empty leaf of a mixed sibling is not opened. Other data segments of that chunk still verify. Test geometry, `n = 20`, SPC 4: segments 0 and 1 verify, and segments 2 and 3 fail. The rightmost data segment's path meets every empty leaf, for every power-of-two `segments_per_chunk` in `1..=256` and every data-segment count, so that proof fails. `verify_chunk` fails for every byte string of length `chunk_len`. Rejecting the mixed sibling would reject an honest proof. The 2026-10-22 empty-sibling row's "every data segment verifies" is the tree with the pin removed. It is not the result of this check. superseded 2026-12-22: partial last chunks use an unpadded RFC 9162 tree over real segments only; empty leaves and the empty-sibling pin are removed. |
 | 2026-10-22 | Size-witness formula. The witness in Q10 is `size_witness(G, n)`. See the row that supersedes Q5. The verifier computes it from `G` and `n`. It checks the derived data commitment. Q10's witness-last rule stays. superseded 2026-12-08: the derived commitment uses its own domain. superseded 2026-12-17: the commitment binds the size and the geometry directly and no proof carries a witness. |
 | 2026-10-28 | The chunk-level leaf is the chunk-leaf tagged hash of `be32(c) ‖ R_c`. The chunk root `R_c` keeps its meaning and the chunk level keeps its shape. A proof has the same length and layout. Its chunk-level sibling hashes change; its in-chunk siblings and size witness do not. The verifier hashes the chunk root with its index before the chunk-level climb. A chunk root shown at another index fails at the leaf. A verified proof of the rightmost chunk, or of the rightmost data segment, is a size proof: no other `n` passes against that root (§9). `chunk_key` stays over the commitment and the index: the chunk leaf does not cover the commitment. Considered and rejected: the index in every segment leaf, which costs SPC hashes of index bytes per chunk and pins nothing the chunk leaf does not; the chunk count in the chunk leaf, which the index and the all-left rightmost path already fix. superseded 2026-12-08: the commitment no longer uses the internal-node formula. superseded 2026-12-17: the commitment binds the size and the geometry directly and no proof carries a witness. |
 | 2026-10-28 | A consumer signs `data_root` and `data_size` and derives `data_commitment` (§6). It does not sign the commitment beside a separate size. A separate size can disagree with the size inside the commitment, and a verifier cannot check it without the root. The divergent record shares the honest record's key, so state bound only to the commitment (a signature over it, a key-scoped row) also covers the divergent record, and the divergent size reaches size-scoped state. A derived commitment cannot disagree with the signed size. Considered and rejected: signing the commitment directly to bind the geometry in the signature. Neither form authenticates a geometry that the consumer chooses. The node gets the geometry from trusted consensus configuration. superseded 2026-12-17: the ingress proof signature signs D derived from the signed data_root, data_size and trusted G; D is never read from the wire |
@@ -698,17 +688,20 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-17 | The data commitment is `tagged_hash("irys/l1/data-commitment/v2", T ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC))`. The size witness and its name are retired. The verifier always computed the witness from its own inputs, so the 32 bytes in each proof proved nothing |
 | 2026-12-17 | A chunk path is `be32(c) ‖ R_c ‖ siblings`. It opens the chunk root with no chunk bytes, as a v1 path opened the leaf hash, and it lets a verifier reject a bad path before it hashes 256 KiB. The index in the path must equal the caller's index and is never a source for it. Given up: the exact size from a path with no bytes. A chunk length inside the chunk leaf would restore it, but it changes every data root, and the bytes of the rightmost segment already give the size |
 | 2026-12-17 | A range proof is `b(a) ‖ b(z) ‖ chunk-range part`. The part is one block of bytes that a node can serve without unpacking. A holder of the two end chunks puts the in-chunk hashes in front. A verifier checks the part before it hashes data. One segment still gives the segment proof bytes, and one chunk gives the chunk path bytes. superseded 2026-12-20 for the one-segment equality only: a single-segment proof starts with `be16(s)`, and a one-segment range proof does not. |
-| 2026-12-17 | The ingress root is one tagged hash over `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count)`. The range witness and its name are retired. `D` already binds `n` and the geometry, and the range byte size follows from them. An ingress path carries `be32(c) ‖ R_c^(S)`, so it opens the signer chunk root with no bytes |
+| 2026-12-17 | The ingress root is one tagged hash over `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count)`. The range witness and its name are retired. `D` already binds `n` and the geometry, and the range byte size follows from them. An ingress path carries `be32(c) ‖ R_c^(S)`, so it opens the signer chunk root with no bytes. superseded 2026-12-22 for the trailing range field: `be32(chunk_end)` replaces `be32(chunk_count)` (see 2026-12-22 row). |
 | 2026-12-17 | An ingress proof is signed over `tagged_hash("irys/l1/ingress-proof/v2/signature", be64(chain_id) ‖ tx_id ‖ D ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root ‖ anchor)`. The message is 144 bytes. `D` is `data_commitment(G, data_root, data_size)` under trusted geometry. The message carries `D` in place of `data_root`, `data_size` and geometry. The proof on the wire carries no `D` and no geometry. The node proof id is `keccak256(digest ‖ signature[65])`. The RLP signing preimage is not used |
 | 2026-12-18 | A tag's version changes only when the bytes hashed under it change. The ingress segment leaf, chunk leaf and node keep `irys/l1/ingress-root/v1/segment-leaf`, `irys/l1/ingress-root/v1/chunk-leaf` and `irys/l1/ingress-root/v1/node`. Their messages stay `signer ‖ bytes`, `be32(c) ‖ R` and `left ‖ right`. The final ingress root stays `irys/l1/ingress-root/v2` and the data commitment stays `irys/l1/data-commitment/v2`, because those messages changed. This row supersedes the 2026-12-14 name row where that row requires every part of one product to take a new version together. |
-| 2026-12-20 | A single-segment proof is `be16(s) ‖` the `h` in-chunk siblings `‖` the chunk path. `s` is the segment index. The verifier requires that index to equal the caller's `j` and to be strictly below `segments_per_chunk`. An embedded index at or above that bound is out of range. Climb direction bits come from the checked `(c, j)`, never from the proof. The segment leaf hash does not include `s`. A one-segment range proof is that proof without `be16(s)`. An ingress segment path has no `be16(s)`. The paired data path is the single-segment proof. This row replaces only the one-segment equality in the 2026-12-17 range-proof row. The range layout in that row stays |
-| 2026-12-20 | The node ledger `tx_root` uses `NotedTree<TxRootDomain>` (§13). The leaf, node, and count names stay `irys/l1/tx-root/v2/{leaf,node,count}`. Their messages are the noted layouts: `value ‖ be64(end)` (40 B), `left ‖ right ‖ be64(pivot)` (72 B), and `inner_root ‖ be32(N)` (36 B). Those plain v2 layouts never appeared in a block. No block has a data transaction, and an empty ledger root is 32 zero bytes in both formats. The tx-entry name and its 85-byte message do not change. The gateway bundle root stays on `irys/bundle/root/v1/*`. A receipt or a PoA check rejects an opened end above the trusted block total, `total_chunks - previous_total_chunks`. The last leaf must end on that total. The at-offset check rejects a start that is not the trusted offset. This row supersedes the 2026-12-15 plain-tree row. |
+| 2026-12-20 | A single-segment proof is `be16(s) ‖` the `h` in-chunk siblings `‖` the chunk path. `s` is the segment index. The verifier requires that index to equal the caller's `j` and to be strictly below `segments_per_chunk`. An embedded index at or above that bound is out of range. Climb direction bits come from the checked `(c, j)`, never from the proof. The segment leaf hash does not include `s`. A one-segment range proof is that proof without `be16(s)`. An ingress segment path has no `be16(s)`. The paired data path is the single-segment proof. This row replaces only the one-segment equality in the 2026-12-17 range-proof row. The range layout in that row stays. superseded 2026-12-22 for in-chunk sibling count and upper bound: `depth(j, s)` siblings and `j < s` (see 2026-12-22 row). |
+| 2026-12-20 | The node ledger `tx_root` uses `NotedTree<TxRootDomain>` (§13). The leaf, node, and count names stay `irys/l1/tx-root/v2/{leaf,node,count}`. Their messages are the noted layouts: `value ‖ be64(end)` (40 B), `left ‖ right ‖ be64(pivot)` (72 B), and `inner_root ‖ be32(N)` (36 B). Those plain v2 layouts never appeared in a block. No block has a data transaction, and an empty ledger root is 32 zero bytes in both formats. The tx-entry name and its 85-byte message do not change. The gateway bundle root stays on `irys/bundle/root/v1/*`. A receipt or a PoA check rejects an opened end above the trusted block total, `total_chunks - previous_total_chunks`. The last leaf must end on that total. The at-offset check rejects a start that is not the trusted offset. This row supersedes the 2026-12-15 plain-tree row. superseded 2026-12-22: `tx_root` uses the Merkle sum tree with subtree widths (see 2026-12-22 row). |
+| 2026-12-22 | Partial last chunks in both `DataTree` (§4) and `IngressTree` (§12) use an unpadded RFC 9162 pair-and-carry tree over only their `s = ceil(chunk_len / segment_size)` real segments (`1 ≤ s ≤ SPC`). `empty(level)`, `ingress_empty(S, k)`, and the empty-sibling pin are removed. Single-segment proofs have `depth(j, s)` in-chunk siblings and segment-range boundaries use `boundary(a_c, b_c, s_c)`. This row supersedes the 2026-10-22 empty-sibling pin rows. |
+| 2026-12-22 | The node ledger `tx_root` uses a zero-based Merkle sum `TxRootTree<TxRootDomain>` (§13) keeping tags `irys/l1/tx-root/v2/{leaf,node,count}`: leaf `value ‖ be64(width)` (40 B), node `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (80 B), and count root `inner_root ‖ be32(N)` (36 B when `N > 0`; 32 zero bytes when `N == 0`). Wire proofs carry only the `depth(leaf_index, N)` 40-byte sibling steps (0 bytes for a 1-tx block; no 40 B leaf step). Verification yields `(block_chunk_range, total_width)` directly: PoA checks `total_width` against the owning block's span, while receipt verifiers derive `previous_total_chunks = total_chunks - total_width` directly from `total_width` with no trusted previous total. This row supersedes the 2026-12-20 `tx_root` row. |
+| 2026-12-22 | Unify `irys/l1/ingress-root/v2` range encoding to half-open `[chunk_start, chunk_end)` (start inclusive, end exclusive): `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B). This matches `irys/l1/ingress-proof/v2/signature` (§12.9) and the 138 B in-block record. The tag name stays `irys/l1/ingress-root/v2` because no mainnet/v2 block has used the prior preimage. This row supersedes the trailing `be32(chunk_count)` field of the 2026-12-17 ingress-root row. |
 
-Status: binding. The last chunk is a perfect subtree with empty leaves, and the chunk level keeps today's RFC 6962 shape over chunk leaves. Those shape rules are part of the confirmed data tree. They are not a separate log row.
+Status: binding. Every chunk (including a partial last chunk) uses an unpadded RFC 9162 pair-and-carry tree over its real segments, and the chunk level keeps today's RFC 9162 shape over chunk leaves.
 
 ## 12. Signer-bound ingress tree
 
-This section is normative. An ingress root commits one signer to the exact segment bytes in one non-empty, half-open chunk range. It reuses the geometry, perfect in-chunk shape, and RFC 9162 chunk-level shape defined above, with the ingress node name from §3. It does not reuse the data-tree node name or the v1 offset-note ingress tree.
+This section is normative. An ingress root commits one signer to the exact segment bytes in one non-empty, half-open chunk range. It reuses the geometry, unpadded RFC 9162 in-chunk shape, and RFC 9162 chunk-level shape defined above, with the ingress node name from §3. It does not reuse the data-tree node name or the v1 offset-note ingress tree.
 
 ### 12.1 Inputs and range
 
@@ -726,7 +719,7 @@ The range must satisfy `chunk_start < chunk_end <= C`. Validate this before comp
 chunk_count = chunk_end - chunk_start      // at least 1
 ```
 
-The final root (§12.3) binds `D`, the signer, the absolute start and the chunk count. `n`, `G` and the byte size of the range are bound through `D`. Pairing an anchored commitment with inconsistent metadata cannot produce an accepted paired opening.
+The final root (§12.3) binds `D`, the signer, and the half-open range `[chunk_start, chunk_end)` (start inclusive, end exclusive). `n`, `G` and the byte size of the range are bound through `D`. Pairing an anchored commitment with inconsistent metadata cannot produce an accepted paired opening.
 
 `tx_id` and the proof anchor are not tree inputs. A root is reusable only for the same `(D, S, chunk_start, chunk_end)` under the same geometry and size.
 
@@ -739,15 +732,7 @@ S_(c,j) = ingress_segment_leaf(S, exact_segment_bytes)
         = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S ‖ exact_segment_bytes)
 ```
 
-Unused trailing positions in a short final chunk use signer-bound empty subtrees:
-
-```
-ingress_empty(S, 0) = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S)
-ingress_empty(S, k) = ingress_node(ingress_empty(S, k - 1),
-                                   ingress_empty(S, k - 1))
-```
-
-An implementation precomputes heights `0..=h` in `h + 1` hashes for one signer. Fold all `SPC = geometry.segments_per_chunk()` positions into the same perfect binary tree used by a data chunk: pair adjacent leaves left to right at every level. Because `SPC` is a power of two, this is also `T` over those positions. It is not a chained left fold. The result is the signer-bound chunk root `R_c^(S)`. Wrap it with the absolute chunk index:
+Let `s = ceil(chunk_len(n, c) / segment_size)` be the chunk's real segment count (`1 ≤ s ≤ SPC`). Fold only the `s` real segment leaves `S_(c,0) ..= S_(c,s-1)` with the same unpadded RFC 9162 pair-and-carry shape used by a data chunk (§4), using `ingress_node` as the internal node hash. No empty-leaf padding is added for a partial final chunk (when `s == 1`, `R_c^(S) = S_(c,0)`). For a full chunk (`s == SPC`, a power of two), this is a perfect binary tree of height `h = geometry.height()`. The result is the signer-bound chunk root `R_c^(S)`. Wrap it with the absolute chunk index:
 
 ```
 L_c = ingress_chunk_leaf(c, R_c^(S))
@@ -762,12 +747,12 @@ Combine `L_chunk_start ..= L_(chunk_end-1)` with the RFC 9162 shape from §4, wi
 
 ```
 ingress_root = tagged_hash("irys/l1/ingress-root/v2",
-    range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count))
+    range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end))
 ```
 
 A one-chunk range has this final hash too. Its `range_root` is its `ingress_chunk_leaf`.
 
-`IngressTreeBuilder::new(G, D, n, S, chunk_start, chunk_end)` validates the fixed range before hashing. Each push corresponds to the next absolute chunk index `c`; this is the transaction-relative `TxChunkOffset` used in the `ingress_chunk_leaf` preimage. `push_chunk(bytes)` requires exactly `Geometry::chunk_len(n, c)` bytes, hashes the exact signer-bound segment leaves, and fills only the unused tail with signer-bound empties. `push_signer_chunk_root(root, chunk_len)` requires the same exact length and wraps the supplied signer-bound chunk root with `c`. The latter is the compact-cache path. The builder cannot validate a supplied root: the caller must compute it from chunk bytes that the caller verified against `D`, using the same signer and geometry. A root supplied from any other bytes is invalid input even if `chunk_len` matches.
+`IngressTreeBuilder::new(G, D, n, S, chunk_start, chunk_end)` validates the fixed range before hashing. Each push corresponds to the next absolute chunk index `c`; this is the transaction-relative `TxChunkOffset` used in the `ingress_chunk_leaf` preimage. `push_chunk(bytes)` requires exactly `Geometry::chunk_len(n, c)` bytes and hashes only the exact signer-bound real segment leaves into the unpadded RFC 9162 subtree. `push_signer_chunk_root(root, chunk_len)` requires the same exact length and wraps the supplied signer-bound chunk root with `c`. The latter is the compact-cache path. The builder cannot validate a supplied root: the caller must compute it from chunk bytes that the caller verified against `D`, using the same signer and geometry. A root supplied from any other bytes is invalid input even if `chunk_len` matches.
 
 The builder requires exactly `chunk_end - chunk_start` successful pushes. It keeps a binary-counter frontier of at most one peak per level: a push starts at level 0 and carries `ingress_node(old_peak, new_hash)` through occupied levels. Memory is `O(log chunk_count)`. `finish` visits occupied peaks from lowest to highest, which is rightmost to leftmost, and sets `acc = ingress_node(left_peak, acc)`. This is the RFC shape for odd and non-power-of-two counts. It applies the final ingress-root hash only after that fold.
 
@@ -777,10 +762,10 @@ Let `r = c - chunk_start` be the relative index of chunk `c` in the range.
 
 ```
 ingress chunk path   = be32(c) ‖ R_c^(S) ‖ range siblings of r        36 + 32 × depth(r, chunk_count)
-ingress segment path = signer-bound in-chunk siblings (h) ‖ ingress chunk path
+ingress segment path = signer-bound in-chunk siblings (d) ‖ ingress chunk path
 ```
 
-An ingress segment path has no `be16(s)`. The paired `data_path` is the §5 single-segment proof, which starts with `be16(s)`. `be32(c)` is the absolute chunk index. The range siblings are the RFC siblings for `(r, chunk_count)`, leaf to root. The path is never empty.
+where `d = depth(j, s)` for the chunk's real segment count `s = ceil(chunk_len(n, c) / segment_size)`. An ingress segment path has no `be16(j)`. The paired `data_path` is the §5 single-segment proof, which starts with `be16(j)`. `be32(c)` is the absolute chunk index. The range siblings are the RFC siblings for `(r, chunk_count)`, leaf to root. The path is never empty.
 
 `ingress_path_from_chunk_roots` builds the ingress chunk path from `chunk_start`, `c` and the signer chunk roots of the whole range. It needs no chunk bytes.
 
@@ -794,7 +779,7 @@ require chunk_start < chunk_end ≤ C and chunk_start ≤ c < chunk_end
 require len(path) == 36 + 32 × depth(r, chunk_count)
 require path[0 .. 4] == be32(c)
 range_root = climb with ingress_node from ingress_chunk_leaf(c, R_c^(S)), index r, count chunk_count
-require ingress_root(range_root, D, S, chunk_start, chunk_count) == ingress_root
+require ingress_root(range_root, D, S, chunk_start, chunk_end) == ingress_root
 return R_c^(S)
 ```
 
@@ -811,29 +796,22 @@ A consumer of a signed ingress proof recovers `S` from the signature over the si
 
 ### 12.7 Paired segment opening
 
-`verify_ingress_segment` accepts one exact segment, its segment proof from §5 as `data_path`, and an ingress segment path. It verifies the segment against both roots. `data_path` starts with `be16(j)`. The ingress path does not. The exact lengths are:
+`verify_ingress_segment` accepts one exact segment, its segment proof from §5 as `data_path`, and an ingress segment path. It verifies the segment against both roots. `data_path` starts with `be16(j)`. The ingress path does not. Let `real_segment_count = ceil(Geometry::chunk_len(n, c) / geometry.segment_size())` and `d = depth(j, real_segment_count)`. The exact lengths are:
 
 ```
-data_path     = 2 + 32 × h + 36 + 32 × depth(c, C)
-ingress path  =     32 × h + 36 + 32 × depth(r, chunk_count)
+data_path     = 2 + 32 × d + 36 + 32 × depth(c, C)
+ingress path  =     32 × d + 36 + 32 × depth(r, chunk_count)
 ```
 
 Before hashing, the verifier performs every size, range, index, byte-length, and path-length check. In particular, the sampled segment index must be below the chunk's real segment count:
 
 ```
-real_segment_count = ceil(Geometry::chunk_len(n, c) / geometry.segment_size())
 j < real_segment_count
 ```
 
-Checking only `j < geometry.segments_per_chunk()` is invalid for a short final chunk. Padding positions are not sampling targets.
+Checking only `j < geometry.segments_per_chunk()` is invalid for a short final chunk.
 
-The verifier opens `R_c^(S)` from the ingress chunk path and calls `verify_segment(G, D, n, c, j, bytes, data_path)`. It then starts at `ingress_segment_leaf(S, bytes)` and processes the `h` in-chunk siblings, level 0 first. At level `k`, the running index is `j >> k`; even means the sibling is on the right and odd means it is on the left. The sibling subtree starts at
-
-```
-sibling_start = ((j >> k) ^ 1) << k
-```
-
-When `sibling_start >= real_segment_count`, the whole sibling subtree is unused and the supplied hash must equal `ingress_empty(S, k)`. A mixed subtree whose start is below `real_segment_count` is not pinned. The result must equal the opened `R_c^(S)`. A bad data path, signer, empty-tail sibling, chunk index, or ingress climb fails the paired opening. These are raw verifier inputs; any container encoding for a larger proof format is outside this crate.
+The verifier opens `R_c^(S)` from the ingress chunk path and calls `verify_segment(G, D, n, c, j, bytes, data_path)`. It then starts at `ingress_segment_leaf(S, bytes)` and climbs the `d` in-chunk siblings using RFC 9162 directions for `(j, real_segment_count)` with `ingress_node`, requiring the result to equal the opened `R_c^(S)`. A bad data path, signer, chunk index, or ingress climb fails the paired opening. These are raw verifier inputs; any container encoding for a larger proof format is outside this crate.
 
 ### 12.8 Standalone check of a signed ingress proof
 
@@ -870,95 +848,84 @@ The message is 144 bytes. Each field has one width:
 
 The node proof id is `keccak256(digest ‖ signature[65])`. The 65 bytes are `be256(r) ‖ be256(s) ‖ u8(27 + y_parity)`. A verifier rejects a signature with `s` above half the secp256k1 order. That id is not a tagged hash, and this crate does not compute it. A change of any message field, of `G`, or of the signature changes the id.
 
-## 13. Noted tree
+## 13. `TxRootTree` (Merkle sum tree)
 
-The noted tree is an offset-annotated Merkle tree. It is for an index whose leaves have no fixed position. Each leaf is a 32-byte value and a positive size. A proof of a leaf also proves its half-open range. The tree does not define the unit of that range.
+`TxRootTree` is a zero-based Merkle sum tree. It is for an index whose leaves have no fixed position. Each leaf is a 32-byte value and a positive width. A proof of a leaf also proves its half-open range and the tree's total width. The tree does not define the unit of that range.
 
-The tree is generic over three caller-supplied tagged-hash names: leaf, node, and count root. One domain container supplies all three. A built tree and its verifier use the same container, so the domain is fixed by type.
+The tree is generic over three caller-supplied tagged-hash names: leaf, node, and count root (`TxRootTreeDomain`). One domain container supplies all three. A built tree and its verifier use the same container, so the domain is fixed by type.
 
-The Bundle V2 codec in the gateway uses the generic noted tree. It sizes leaves in bytes and uses `irys/bundle/root/v1/leaf`, `irys/bundle/root/v1/node`, and `irys/bundle/root/v1/count`. Each verifier rebuilds every leaf value from its complete preimage.
+The gateway's Bundle V2 codec maintains its own separate bundle-index tree outside this crate and does not share the L1 `tx_root` tags.
 
-The node ledger `tx_root` uses this noted tree. Its domain is `TxRootDomain`. A leaf value is the tx-entry hash. A leaf size is `ceil(data_size / chunk_size)`, so notes are cumulative chunk counts inside the block ledger. The names are `irys/l1/tx-root/v2/leaf`, `irys/l1/tx-root/v2/node`, and `irys/l1/tx-root/v2/count`. The builder rejects a chunk size of 0 and a data size of 0 before it builds a leaf. Geometry comes from trusted consensus configuration. The gateway bundle root does not use these names.
+The node ledger `tx_root` uses `TxRootTree<TxRootDomain>`. A leaf value is the tx-entry hash. A leaf width is `ceil(data_size / chunk_size)`, so subtree widths are zero-based chunk counts inside the block ledger. The names are `irys/l1/tx-root/v2/leaf`, `irys/l1/tx-root/v2/node`, and `irys/l1/tx-root/v2/count`. The builder rejects a chunk size of 0 and a data size of 0 before it builds a leaf. Geometry comes from trusted consensus configuration. The gateway bundle root does not use these names.
 
 ### 13.1 Hashes and shape
 
 ```
-noted_leaf(domain, value, end) = tagged_hash(domain.leaf, value ‖ be64(end))
-noted_node(domain, left, right, pivot) = tagged_hash(domain.node,
-    left ‖ right ‖ be64(pivot))
-noted_count_root(domain, inner_root, leaf_count) = tagged_hash(domain.count,
-    inner_root ‖ be32(leaf_count))    when leaf_count > 0
-                                         = 32 zero bytes when leaf_count = 0
+tx_root_leaf(domain, value, width) = tagged_hash(domain.leaf, value ‖ be64(width))
+tx_root_node(domain, left_hash, left_width, right_hash, right_width) = tagged_hash(
+    domain.node,
+    left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width))
+tx_root_count_root(domain, inner_root, leaf_count) = tagged_hash(
+    domain.count,
+    inner_root ‖ be32(leaf_count))   when leaf_count > 0
+                                     = 32 zero bytes when leaf_count = 0
 ```
 
-When `leaf_count` is 0, the result ignores `inner_root`. The noted-leaf message is 40 bytes. The noted-node message is 72 bytes. The count-root message is 36 bytes when `leaf_count` is greater than 0. `end` is the cumulative exclusive end. It is the sum of the sizes from the first leaf through this leaf. `pivot` is the left child's end. Both notes are big-endian `u64` values. The leaf count must fit in `u32`.
+When `leaf_count` is 0, the root is 32 zero bytes (`H256::zero()`) and ignores `inner_root`; the count wrapper is not applied. The leaf message is 40 bytes. The node message is 80 bytes. The count-root message is 36 bytes when `leaf_count > 0`. Each node carries its positive subtree width (`width` for a leaf, `left_width + right_width` for a branch, checked `u64` addition). All widths are big-endian `u64` values. The leaf count must fit in `u32`.
 
 The shape is the RFC 9162 shape. For `n` leaves, `k` is the largest power of two that is strictly below `n`.
 
 ```
 T(domain, L):
-    if |L| == 1: return noted_leaf(domain, L[0].value, L[0].end)
+    if |L| == 1: return (tx_root_leaf(domain, L[0].value, L[0].width), L[0].width)
     k = largest power of two below |L|
-    return noted_node(domain, T(domain, L[0..k]), T(domain, L[k..]), L[k - 1].end)
+    (lh, lw) = T(domain, L[0..k])
+    (rh, rw) = T(domain, L[k..])
+    return (tx_root_node(domain, lh, lw, rh, rw), lw + rw)
 
-root(domain, L) = 32 zero bytes                                if |L| = 0
-                = noted_count_root(domain, T(domain, L), |L|)  if |L| > 0
+root(domain, L) = 32 zero bytes                                      if |L| = 0
+                = tx_root_count_root(domain, T(domain, L).hash, |L|) if |L| > 0
 ```
 
-A one-leaf inner tree is its noted leaf hash. The count root wraps every non-empty inner tree, including a one-leaf tree. An empty leaf list has a root of 32 zero bytes. The builder does not apply the count wrapper. It rejects a leaf count above `u32::MAX`. It rejects a size of 0 at every position. It uses checked addition for each cumulative end. It rejects a sum that is greater than `u64::MAX`.
+A one-leaf inner tree is its leaf hash (which already binds `width == total_width`). The count root wraps every non-empty inner tree, including a one-leaf tree. An empty leaf list has a root of 32 zero bytes and `total_width` 0. The builder rejects a leaf count above `u32::MAX`, a width of 0 at every position, and a total width above `u64::MAX`.
 
 ### 13.2 Proof format
 
-A proof is leaf to root. The first step is:
+A proof is leaf to root and contains only the sibling steps (no leaf step):
 
 ```
-value[32] ‖ be64(end)
-```
-
-Each later step is:
-
-```
-sibling[32] ‖ be64(pivot)
+sibling_hash[32] ‖ be64(sibling_width)
 ```
 
 Each step is 40 bytes. `leaf_index` and `leaf_count` are verifier inputs. They are not proof bytes. Let `depth(leaf_index, leaf_count)` be the RFC 9162 path length. The exact proof length is:
 
 ```
-40 + 40 × depth(leaf_index, leaf_count)
+40 × depth(leaf_index, leaf_count)
 ```
 
-The verifier rejects any other length before it hashes. It rejects a count above `u32::MAX` and `leaf_index >= leaf_count`. For `leaf_count == 0` the root must be 32 zero bytes. There is no leaf, so the path check then fails. The verifier does not hash a proof for an empty tree.
+For `leaf_count == 1`, `depth == 0` and the proof is 0 bytes. The verifier rejects any other length before it hashes. It rejects a count above `u32::MAX` and `leaf_index >= leaf_count`. For `leaf_count == 0`, the root must be 32 zero bytes and there is no valid leaf index. The verifier does not hash a proof for an empty tree.
 
 ### 13.3 Verification
 
-The verifier does these steps in order:
+The verifier takes `(root, leaf_index, leaf_count, proof_bytes, entry_hash, leaf_width)` (in Rust, `verify_tx_root_path` derives `entry_hash` and `leaf_width` from the typed domain `entry`) and does these steps in order:
 
-1. If `leaf_count` is 0, require the supplied root to be 32 zero bytes. Then reject the path: no leaf index is valid. Do not apply the count wrapper. Otherwise check that `leaf_count` fits in `u32` and that `leaf_index < leaf_count`.
-2. Compute the RFC 9162 depth. Check the exact proof length.
-3. Read the leaf value and `end`. Require `end > 0`. Start with `noted_leaf(domain, value, end)`.
-4. Get all directions from `(leaf_index, leaf_count)` with the RFC 9162 inclusion walk. A pivot does not select a direction.
-5. Walk from the leaf to the root. Apply these note rules:
-   a. The leaf `start` is the pivot of the first step where the current node is a right child. If there is no such step, `start` is 0. Require `start < end`.
-   b. At a right-child step, the sibling is on the left. The first pivot is `start`. Each later right-child pivot is strictly below the previous right-child pivot. Each right-child pivot is greater than 0. These checks show that each left sibling is non-empty.
-   c. At a left-child step, the sibling is on the right. The first pivot equals the leaf `end`. Each later left-child pivot is strictly above the previous left-child pivot. Each left-child pivot is less than `u64::MAX`. These checks show that each right sibling is non-empty.
-6. At a right-child step, compute `noted_node(domain, sibling, current, pivot)`. At a left-child step, compute `noted_node(domain, current, sibling, pivot)`.
-7. Let the computed value be `inner_root`. Compute `noted_count_root(domain, inner_root, leaf_count)`.
-8. Require the count root to equal the supplied root.
-9. Derive the expected entry value from the domain's complete entry. Require it to equal the opened value.
-10. Derive the expected entry width from the domain. Require `end - start` to equal that width.
+1. If `leaf_count` is 0, require the supplied root to be 32 zero bytes, then reject with `LeafIndexOutOfRange`. Otherwise check that `leaf_count` fits in `u32`, `leaf_index < leaf_count`, and `leaf_width > 0`.
+2. Compute `depth = depth(leaf_index, leaf_count)` and require `len(proof_bytes) == 40 × depth`.
+3. Initialize `running_hash = tx_root_leaf(domain, entry_hash, leaf_width)`, `total_width = leaf_width`, and `start = 0`.
+4. Get all directions from `(leaf_index, leaf_count)` with the RFC 9162 inclusion walk.
+5. For each `(sibling_hash, sibling_width)` step and direction:
+   - Require `sibling_width > 0` (`ZeroSiblingWidth` otherwise).
+   - If sibling is on the left: `start = checked_add(start, sibling_width)`, `running_hash = tx_root_node(domain, sibling_hash, sibling_width, running_hash, total_width)`.
+   - If sibling is on the right: `running_hash = tx_root_node(domain, running_hash, total_width, sibling_hash, sibling_width)`.
+   - Update `total_width = checked_add(total_width, sibling_width)`.
+6. Compute `end = checked_add(start, leaf_width)`.
+7. Require `tx_root_count_root(domain, running_hash, leaf_count) == root`.
 
-The result is the proven range `[start, end)`.
-
-The caller applies these rules that are not part of the verifier:
-
-- Take `leaf_index` and `leaf_count` from the containing protocol data, such as the block's transaction list. They are not proof bytes. The count root binds `leaf_count`, so another count fails even when it gives the same path shape.
-- A receipt or a PoA check compares the opened `end` with the trusted block total `total_chunks - previous_total_chunks`. It rejects `end` above that total. When `leaf_index == leaf_count - 1`, it also requires `end` to equal that total.
-- The at-offset check rejects a trusted offset that is not the opened `start`.
-- Apply any other protocol-specific range rule.
+The result is `(start..end, total_width)`.
 
 ### 13.4 Cost
 
-For zero leaves the builder hashes nothing and returns 32 zero bytes. For `n > 0` leaves, the builder hashes `n` leaves, `n - 1` nodes, and one count root. It uses `O(n)` memory. A proof has `depth + 1` steps and uses `40 × (depth + 1)` bytes. Verification hashes one leaf, one node for each path step, and one count root. It uses `O(depth)` proof bytes and constant working memory. An empty path check hashes nothing.
+For zero leaves the builder hashes nothing and returns 32 zero bytes. For `n > 0` leaves, the builder hashes `n` leaves, `n - 1` nodes, and one count root. It uses `O(n)` memory. A proof has `depth` steps and uses `40 × depth` bytes (0 bytes for `n == 1`). Verification hashes one leaf, one node for each path step, and one count root. It uses `O(depth)` proof bytes and constant working memory. An empty path check hashes nothing.
 
 ## 14. Capabilities against the v1 tree
 
@@ -977,11 +944,25 @@ Each thing that a holder of a v1 path or root could do is listed here. "Provided
 | Open the signer-bound leaf hash of an ingress proof with no bytes | Provided by `verify_ingress_chunk_root`; `ingress_path_opens_the_signer_root_without_bytes` |
 | Check an ingress proof from the bytes of its range | Provided by `verify_ingress_proof` in `irys-types` (§12.8), which also proves that the bytes are the named data; `standalone_check_accepts_full_and_partial_ranges` |
 | Build every path up front | Provided by `DataTree::chunk_proof`, on demand; `every_chunk_verifies` |
-| Read the leaf hash from a stored transaction path | Provided by the noted path's 40-byte first step (§13): the first 32 bytes give the transaction entry hash (leaf value) and the remaining 8 bytes give its note, supplying the inputs to the noted leaf hash (`H(0x00 ‖ value ‖ be64(note))`), verified against the rebuilt transaction entry hash |
-| Non-overlapping ranges in `tx_root` | Provided structurally by `NotedTree<TxRootDomain>` (§13), even without rebuilding the block |
+| Read the leaf hash from a stored transaction path | Rebuilt directly by the verifier from the complete transaction entry and trusted chunk size (`tx_root_leaf = tagged_hash("irys/l1/tx-root/v2/leaf", entry_hash ‖ be64(leaf_width))`, §13); the wire path carries only the `depth` 40-byte sibling steps (no redundant leaf step) |
+| Non-overlapping ranges in `tx_root` | Provided structurally by `TxRootTree<TxRootDomain>` (§13), even without rebuilding the block |
 | Build an ingress segment path | No public function builds one. One can be added with no format change |
 
-New abilities: one chunk-range part for consecutive chunks with no bytes (`verify_chunk_root_range`, `chunk_root_range_proof`). A range proof costs 36 bytes for each covered chunk and needs the path of each covered chunk, because the part proves each chunk root with no bytes. Also 4 KiB segment proofs (`verify_segment`, `verify_segment_range`), and many segments of one chunk under one chunk path (`verify_segment_in_chunk`, `segment_in_chunk_siblings`).
+New abilities: one chunk-range part for consecutive chunks with no bytes (`verify_chunk_root_range`, `chunk_root_range_proof`). A range proof costs 36 bytes for each covered chunk and needs the path of each covered chunk, because the part proves each chunk root with no bytes. Also 4 KiB segment proofs (`verify_segment`, `verify_segment_range`), many segments of one chunk under one chunk path (`verify_segment_in_chunk`, `segment_in_chunk_siblings`), and `O(log C)` root-only streaming (`DataRootBuilder`).
+
+## 15. Design Decisions & Constraints
+
+This section is the single source of truth for architectural choices across `irys-data-tree`, `tx_root`, and `TxReceipt`:
+
+| Decision | Choice | Rationale & Constraints |
+| --- | --- | --- |
+| Embedded proof indexes (`be32(c) ‖ R_c`, `be32(k) ‖ R_k`, `be16(s)`) | Intentionally kept in wire proofs | Lets storage/verification paths open chunk roots without chunk bytes, gives self-describing index checks before hashing, and keeps chunk/segment proof lengths non-multiples of 32 (4 mod 32 and 6 mod 32) so legacy v1 proofs are rejected immediately. Direction bits always come from the caller's checked `(c, C)` / `(j, s)`, never from the embedded bytes. |
+| `ChunkRangeProof` opens chunk roots | Server builds from stored chunk paths without reading `chunks.dat` | Keeps the receipt route free of disk/unpack I/O; clients authenticate every chunk root in `[chunk_start, chunk_end)` up front before fetching chunk bytes from untrusted peers. |
+| Empty `TxRootTree` root | `H256::zero()` (`[0; 32]`) for `leaf_count == 0` | Preserves V1 genesis `tx_root: H256::zero()` and the pinned mainnet genesis digest with no fork switch; block validation still recomputes `total_chunks = parent.total_chunks + tree.total_width()`. |
+| `TxRootTree` representation | Zero-based Merkle sum tree (subtree widths, no leaf step) | Every node commits to `(left_hash, left_width, right_hash, right_width)` and every proof is `depth × 40` bytes (0 bytes for 1-tx blocks). Eliminates the redundant 40 B leaf step, eliminates pivot-monotonicity edge cases, and yields `(block_chunk_range, total_width)` directly so `TxReceipt` needs no `blockChunks` field. |
+| Partial last-chunk segment subtree | Unpadded RFC 9162 pair-and-carry over `s` real segments only | Eliminates `empty(level)`, `ingress_empty(S, k)`, the empty-sibling pin, and the mixed-sibling gap; full chunks (`s == SPC`, power of 2) are unchanged; L1 PoA enforces zero-padding of packed chunks separately. |
+| `TxReceipt` / `TxInclusionProof` split | Immutable `TxInclusionProof` (`deny_unknown_fields`, raw `u32` `ledger_id`) wrapped by `TxReceipt { proof, chunk_range, status }` | Separates immutable L1 inclusion proof bytes (storable and verifiable directly by gateways and Receipt v3 consumers) from mutable serving-node finality `status` and optional query-scoped `chunkRange`. |
+| `ingress-root/v2` range encoding | Half-open `[chunk_start, chunk_end)` (`be32(chunk_start) ‖ be32(chunk_end)`, start inclusive, end exclusive) | Matches `ingress-proof/v2/signature` and the 138 B in-block record so every ingress commitment hashes the same range representation. |
 ## Appendix A. Measurements
 
 ### A.1 Proof order and RocksDB compression

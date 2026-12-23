@@ -1,12 +1,14 @@
-//! One chunk is a perfect subtree of `segments_per_chunk` leaves (spec §4).
+//! One chunk is an RFC 9162 pair-and-carry subtree over its real segments (spec §4).
 //!
-//! A segment hashes at its exact length. A segment past the bytes is `empty(0)`.
-//! A fully empty right subtree is `empty(k)` from the fixed table, not a walk
-//! over empty leaves (spec §8).
+//! Each segment hashes at its exact byte length. Full chunks have
+//! `segments_per_chunk` segments (a power of two, so a perfect binary tree);
+//! a partial last chunk has `s = ceil(chunk_len / segment_size)` real segments
+//! with no empty-leaf padding.
 
 use crate::error::{ChunkLengthError, ProofError, SizeError};
-use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
-use crate::hash::{empty, leaf, node};
+use crate::geometry::Geometry;
+use crate::hash::{leaf, node};
+use crate::shape::depth;
 use crate::types::{DataPath, NodeHash};
 
 #[cfg(test)]
@@ -19,6 +21,7 @@ thread_local! {
 pub(crate) fn take_chunk_root_calls() -> u64 {
     CHUNK_ROOT_CALLS.with(|cell| cell.replace(0))
 }
+
 /// Chunk root of `bytes`. The length must be in `1..=chunk_size` (spec §4).
 pub fn chunk_root(geometry: &Geometry, bytes: &[u8]) -> Result<NodeHash, ChunkLengthError> {
     #[cfg(test)]
@@ -34,7 +37,43 @@ pub fn chunk_root(geometry: &Geometry, bytes: &[u8]) -> Result<NodeHash, ChunkLe
             chunk_size: geometry.chunk_size(),
         });
     }
-    Ok(subtree(geometry, bytes, 0, geometry.height()))
+    let seg_size = usize::try_from(geometry.segment_size()).unwrap_or(bytes.len());
+    let mut layer: Vec<NodeHash> = bytes.chunks(seg_size).map(leaf).collect();
+    while layer.len() > 1 {
+        let mut write = 0;
+        let mut read = 0;
+        while read + 1 < layer.len() {
+            layer[write] = node(&layer[read], &layer[read + 1]);
+            write += 1;
+            read += 2;
+        }
+        if read < layer.len() {
+            layer[write] = layer[read];
+            write += 1;
+        }
+        layer.truncate(write);
+    }
+    Ok(layer[0])
+}
+
+/// Build all RFC 9162 pair-and-carry layers for a validated non-empty chunk.
+fn segment_layers(geometry: &Geometry, bytes: &[u8]) -> Vec<Vec<NodeHash>> {
+    let seg_size = usize::try_from(geometry.segment_size()).unwrap_or(bytes.len());
+    let first_layer: Vec<NodeHash> = bytes.chunks(seg_size).map(leaf).collect();
+    let mut layers = vec![first_layer];
+    while layers.last().is_some_and(|layer| layer.len() > 1) {
+        let prev = layers.last().expect("layers is non-empty");
+        let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+        let mut pairs = prev.chunks_exact(2);
+        for pair in &mut pairs {
+            next.push(node(&pair[0], &pair[1]));
+        }
+        if let Some(carried) = pairs.remainder().first() {
+            next.push(*carried);
+        }
+        layers.push(next);
+    }
+    layers
 }
 
 /// Append the in-chunk boundary hashes of segments `[start, end)`, level 0
@@ -48,57 +87,53 @@ pub(crate) fn append_in_chunk_boundaries(
     mut end: u32,
     proof: &mut Vec<u8>,
 ) {
-    let mut width = geometry.segments_per_chunk();
-    let mut level = 0_u32;
-    while width > 1 {
+    let layers = segment_layers(geometry, bytes);
+    for layer in &layers {
+        let width = u32::try_from(layer.len()).expect("segment layer width fits u32");
+        if width <= 1 {
+            break;
+        }
         if start & 1 == 1 {
-            proof.extend_from_slice(
-                chunk_boundary_hash(geometry, bytes, level, start - 1).as_bytes(),
-            );
+            let index = usize::try_from(start - 1).expect("segment index fits usize");
+            proof.extend_from_slice(layer[index].as_bytes());
         }
         if end & 1 == 1 && end < width {
-            proof.extend_from_slice(chunk_boundary_hash(geometry, bytes, level, end).as_bytes());
+            let index = usize::try_from(end).expect("segment index fits usize");
+            proof.extend_from_slice(layer[index].as_bytes());
         }
         start >>= 1;
         end = end.div_ceil(2);
-        width /= 2;
-        level += 1;
     }
 }
 
-/// One aligned boundary subtree from a validated chunk.
-fn chunk_boundary_hash(geometry: &Geometry, bytes: &[u8], level: u32, node_index: u32) -> NodeHash {
-    let start_leaf = node_index
-        .checked_shl(level)
-        .expect("a chunk boundary index fits u32");
-    subtree(geometry, bytes, start_leaf, level)
-}
-
-/// `h` in-chunk siblings for segment `j`, level 0 first (spec §4, §5).
+/// In-chunk siblings for segment `j`, level 0 first (spec §4, §5).
 ///
-/// The caller guarantees `j < segments_per_chunk` and that `bytes` is a legal chunk.
+/// The caller guarantees `j < s` (where `s = ceil(bytes.len() / segment_size)`)
+/// and that `bytes` is a legal chunk.
 ///
 /// `j` is `segment_index`.
 fn segment_siblings(geometry: &Geometry, bytes: &[u8], segment_index: u32) -> Vec<NodeHash> {
-    debug_assert!(segment_index < geometry.segments_per_chunk());
-    let subtree_height = geometry.height();
-    // `h = log2(segments_per_chunk)` fits `usize`.
+    let layers = segment_layers(geometry, bytes);
+    let segment_count = u32::try_from(layers[0].len()).expect("segment count fits u32");
+    debug_assert!(segment_index < segment_count);
+    let expected_depth = depth(segment_index, segment_count)
+        .expect("segment_index < segment_count has a valid depth");
     let mut siblings =
-        Vec::with_capacity(usize::try_from(subtree_height).expect("height fits usize"));
-    // `node_index` starts as `j` and is `j >> ℓ` at level `ℓ` (spec §5).
-    let mut node_index = segment_index;
-    for level in 0..subtree_height {
-        // Sibling of the current node: flip bit 0 (`i ^ 1`), then move that
-        // leaf back to this level. `j < segments_per_chunk <= MAX_SEGMENTS_PER_CHUNK`
-        // and `level < h <= MAX_SUBTREE_HEIGHT`, so the shift fits in `u32`.
-        let start_leaf = (node_index ^ 1) << level;
-        siblings.push(subtree(geometry, bytes, start_leaf, level));
-        node_index >>= 1;
+        Vec::with_capacity(usize::try_from(expected_depth).expect("depth fits usize"));
+    for (level, layer) in layers.iter().enumerate() {
+        if layer.len() <= 1 {
+            break;
+        }
+        let node_index = usize::try_from(segment_index >> level).expect("index fits usize");
+        if let Some(&sibling) = layer.get(node_index ^ 1) {
+            siblings.push(sibling);
+        }
     }
+    debug_assert_eq!(siblings.len(), expected_depth as usize);
     siblings
 }
 
-/// The `h` in-chunk siblings of segment `j`, level 0 first (spec §5).
+/// The in-chunk siblings of segment `j`, level 0 first (spec §5).
 ///
 /// These siblings open the segment against the chunk root with
 /// [`crate::verify_segment_in_chunk`]. They have no `be16(s)` prefix. A
@@ -115,10 +150,11 @@ pub fn segment_in_chunk_siblings(
     chunk_bytes: &[u8],
 ) -> Result<DataPath, ProofError> {
     let expected = geometry.chunk_len(data_size, chunk_index)?;
-    if segment_index >= geometry.segments_per_chunk() {
+    let segment_count = geometry.chunk_segment_count(data_size, chunk_index)?;
+    if segment_index >= segment_count {
         return Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
             segment_index,
-            segments_per_chunk: geometry.segments_per_chunk(),
+            segments_per_chunk: segment_count,
         }));
     }
     let actual = u64::try_from(chunk_bytes.len()).expect("byte length fits u64");
@@ -132,44 +168,4 @@ pub fn segment_in_chunk_siblings(
             .flat_map(|sibling| *sibling.as_bytes())
             .collect(),
     ))
-}
-
-/// Root of the aligned subtree of height `subtree_height` whose first leaf is `start_leaf`.
-fn subtree(geometry: &Geometry, bytes: &[u8], start_leaf: u32, subtree_height: u32) -> NodeHash {
-    // `chunk_root` already rejected an empty or over-long slice, and a slice
-    // length fits `u64`. `start_leaf` stays below `segments_per_chunk`, so
-    // `start_leaf * segment_size` is strictly below `chunk_size` and fits `u64`.
-    let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
-    let range_start = (u64::from(start_leaf))
-        .checked_mul(geometry.segment_size())
-        .expect("segment start fits u64");
-    if range_start >= chunk_length {
-        // Past the bytes: `empty(k)` (spec §4, §8).
-        return empty(
-            SubtreeHeight::new(subtree_height)
-                .expect("a chunk subtree height is at most MAX_SUBTREE_HEIGHT"),
-        );
-    }
-    if subtree_height == 0 {
-        // `min(segment_size, chunk_length - range_start)` (spec §2). The sum fits:
-        // it is at most `chunk_size`.
-        let segment_end = range_start
-            .checked_add(geometry.segment_size())
-            .expect("segment end fits u64");
-        let end = segment_end.min(chunk_length);
-        // `range_start < chunk_length` and `chunk_length` came from `bytes.len()`.
-        let start = usize::try_from(range_start).expect("range start fits usize");
-        let end = usize::try_from(end).expect("range end fits usize");
-        return leaf(&bytes[start..end]);
-    }
-    // Left half of this perfect subtree. `subtree_height` is at most
-    // `MAX_SUBTREE_HEIGHT`, so the shift fits.
-    debug_assert!(subtree_height <= MAX_SUBTREE_HEIGHT);
-    let left_subtree_size = 1_u32 << (subtree_height - 1);
-    let left = subtree(geometry, bytes, start_leaf, subtree_height - 1);
-    let right_start = start_leaf
-        .checked_add(left_subtree_size)
-        .expect("right subtree start fits");
-    let right = subtree(geometry, bytes, right_start, subtree_height - 1);
-    node(&left, &right)
 }

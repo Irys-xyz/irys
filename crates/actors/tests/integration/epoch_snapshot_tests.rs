@@ -523,7 +523,6 @@ async fn new_ledger_activation_slots_test(
             expires: Some(expires),
             proofs: None,
             required_proof_count: None,
-            block_chunks: None,
         });
     }
 

@@ -160,7 +160,6 @@
           "ledger_id": 0,
           "tx_root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
           "total_chunks": 0,
-          "block_chunks": 0,
           "expires": 0,
           "required_proof_count": 0,
           "tx_ids_hex": [],
@@ -177,11 +176,11 @@
       "detail": "2207a5b9b448339c06d403668eb70b2f73ccaa00a0d9321c68bddf410756586e",
       "system_ledgers": "1e4b4b7b5e2a18862b924f152b7447f8c2c88dc86429525972eeb88f2c072977",
       "data_ledger_hashes": [
-        "213cd7d68e4cd5d96af708075daae295f7b034bfb1b45b5a88d728dea7afd652"
+        "fa5e87fff2555532af9084c528d42283c0bd45680233fd2b9ac6c7010fa499a7"
       ],
-      "data_ledgers": "9f9f1d40f486859ddd836f28d66d545370411e11b78c1671cb6ac0c6167f1774",
-      "block_hash": "034e7cc9347cd7db158b80ce2073ecc457b08982ff1cd3159ed7b161599b8096",
-      "signature_digest": "b5e30dba00a32905f9812df36436c30448eab29b00683d4b6177392c0a59be07"
+      "data_ledgers": "45a2b0aadb58ac99a98031ee8c122b4b7874a9fe51ecd962949c543c7fd5b69f",
+      "block_hash": "ae0469d670dcaf50149e509bd66e77d40c46d43d52ff1a7fcd144b4ae487e4d1",
+      "signature_digest": "eb715e924bfe28a8ded2bdf92ff065887106bf47f900b3629f23ef453b630da9"
     }
   },
   {
@@ -242,7 +241,6 @@
           "ledger_id": 0,
           "tx_root_hex": "061728394a5b6c7d8e9fb0c1d2e3f40a1b2c3d4e5f708192a3b4c5d6e7f80e1f",
           "total_chunks": 66051,
-          "block_chunks": 515,
           "expires": null,
           "required_proof_count": 1,
           "tx_ids_hex": [
@@ -284,7 +282,6 @@
           "ledger_id": 1,
           "tx_root_hex": "08192a3b4c5d6e7f90a1b2c3d4e5f60c1d2e3f5061728394a5b6c7d8e9fa1021",
           "total_chunks": 263430,
-          "block_chunks": 1286,
           "expires": 460809,
           "required_proof_count": null,
           "tx_ids_hex": [
@@ -302,12 +299,12 @@
       "detail": "19edc5faea65ee597319a02f319206a97b91a22c2c6a56b5d045ea3cdffacf51",
       "system_ledgers": "7c969b3946863f5c3d436f1eac37112bafff3053337cfdf99a361d0bccddf1c3",
       "data_ledger_hashes": [
-        "12fd68b9f7d7450c1077bef22079acd9af4a6387d0f3d74263ad67c0da09b192",
-        "7ca020f01fe88b6fa2d22c4dfa6f68f3a857e40a7c292754f2a585fe8421baf3"
+        "bb9a439dff816b73277e5e06eab882b87b33d4a873bc5054263327070317606e",
+        "38f21d3c0d0b1126d41cd7dd67bdb8ef1e95e60d92a15c0cf90f1c558e5307bf"
       ],
-      "data_ledgers": "df18f689485eab680cae783cca80fc494d94d12c2004f362cb4138a6d4cbffd4",
-      "block_hash": "2689b4c7e7429cef47793ea73ff3a41185dc70a17425e7f128819e702e326269",
-      "signature_digest": "082aa865b27783092a33ccaf8b1e46dbbccafc71acd6a74a84ec2c0fded13f72"
+      "data_ledgers": "0e65f0333f16bef38b83a5b2e30844d87b0b372e1d01374555fa37b7782db8c0",
+      "block_hash": "7f418d3d93ac6d969c5e6ba99f02d5fad08500ab0254ac738cd3802ecc276c14",
+      "signature_digest": "04f3cc408c4a15a6fb77a57e26315034dfeea101961c064db546353f1170f42a"
     }
   }
 ]

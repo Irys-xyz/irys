@@ -397,10 +397,11 @@ pub enum PreValidationError {
     /// header signature cannot tell `ledger_id = None` from `Some(0)`.
     #[error("PoA carries a tx_path or data_path but no ledger_id")]
     PoALedgerIdMissing => (Consensus, LocalFault, "poa_ledger_id_missing"),
-    /// A PoA carries `tx_path` and `data_path` both non-empty, or neither.
-    /// PoA validation checks the paths of a data PoA only, so a path on any
-    /// other PoA would be unchecked bytes in the signed header.
-    #[error("PoA must carry tx_path and data_path both non-empty, or neither")]
+    /// A PoA carries `tx_path` and a non-empty `data_path` (data PoA; `tx_path`
+    /// is 0 bytes for a 1-tx block), or neither (capacity PoA). PoA validation
+    /// checks the paths of a data PoA only, so a path on any other PoA would be
+    /// unchecked bytes in the signed header.
+    #[error("PoA must carry tx_path and a non-empty data_path, or neither")]
     PoAPathsNotCanonical => (Consensus, LocalFault, "poa_paths_not_canonical"),
     /// A version 2 capacity PoA has no paths. A ledger id there is not read,
     /// so it would be free bytes in the block hash. Version 1 still allows it:
@@ -415,6 +416,11 @@ pub enum PreValidationError {
     /// input that validation does not read.
     #[error("system ledger {ledger_id} has no transaction ids")]
     SystemLedgerEmpty { ledger_id: u32 } => (Consensus, LocalFault, "system_ledger_empty"),
+    /// Version 2 system ledgers must appear in strictly ascending `ledger_id`
+    /// order (no duplicates or inversions) so the block hash has a single
+    /// canonical form.
+    #[error("system ledgers not in strictly ascending ledger_id order: {prev} followed by {next}")]
+    SystemLedgersNotOrdered { prev: u32, next: u32 } => (Consensus, LocalFault, "system_ledgers_not_ordered"),
     #[error(
         "PoA chunk length {got} exceeds packing limit {limit} (configured chunk size {chunk_size})"
     )]
@@ -651,7 +657,7 @@ pub enum PreValidationError {
     #[error("Too many publish transactions: max {max}, got {got}")]
     TooManyPublishTxs { max: u64, got: usize } => (Consensus, SelectedTx, "too_many_publish_txs"),
 
-    /// The ledger `tx_root` does not match the noted root of its transactions.
+    /// The ledger `tx_root` does not match the `TxRootTree` root of its transactions.
     #[error("tx_root mismatch for ledger {ledger_id}: header {expected}, recomputed {recomputed}")]
     TxRootMismatch {
         ledger_id: u32,
@@ -671,29 +677,6 @@ pub enum PreValidationError {
         expected: u64,
         recomputed: u64,
     } => (Consensus, LocalFault, "total_chunks_mismatch"),
-
-    /// A version 1 header set `block_chunks` on a data ledger. Version 1 headers
-    /// must omit `block_chunks` to preserve canonical RLP signing bytes.
-    #[error("version 1 header data ledger {ledger_id} must omit block_chunks")]
-    V1LedgerHasBlockChunks { ledger_id: u32 } => (Consensus, LocalFault, "v1_ledger_has_block_chunks"),
-
-    /// A version 2 header omitted `block_chunks` on a data ledger. Every version 2
-    /// data ledger must commit `block_chunks` (including `Some(0)` when empty).
-    #[error("version 2 header data ledger {ledger_id} is missing block_chunks")]
-    V2LedgerMissingBlockChunks { ledger_id: u32 } => (Consensus, LocalFault, "v2_ledger_missing_block_chunks"),
-
-    /// A version 2 ledger's `block_chunks` does not equal `chunks_added(included txs)`.
-    /// Light clients rely on `block_chunks` committed in the block hash to derive
-    /// `previous_total_chunks = total_chunks - block_chunks`, so consensus must enforce
-    /// this equality independently of `tx_root` and `total_chunks`.
-    #[error(
-        "block_chunks mismatch for ledger {ledger_id}: header {expected}, recomputed {recomputed}"
-    )]
-    BlockChunksMismatch {
-        ledger_id: u32,
-        expected: u64,
-        recomputed: u64,
-    } => (Consensus, LocalFault, "block_chunks_mismatch"),
 
     /// Parent `total_chunks` plus this block's chunk counts does not fit in `u64`.
     /// A saturated header would disagree with the transaction root and with the
@@ -1256,17 +1239,12 @@ pub fn block_header_fields_are_canonical(
                     "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
                 ));
             }
-            for dl in &block.data_ledgers {
-                if dl.block_chunks.is_some() {
-                    return Err(PreValidationError::V1LedgerHasBlockChunks {
-                        ledger_id: dl.ledger_id,
-                    });
-                }
-            }
         }
         IrysBlockHeader::V2(block) => {
-            // Paths are both absent or both non-empty here. A data PoA reads its
-            // ledger id. A capacity PoA does not, so the id would be free bytes.
+            // Paths are both absent (capacity) or both present with a non-empty
+            // data_path (data; tx_path may be 0 bytes for a 1-tx block). A data
+            // PoA reads its ledger id; a capacity PoA does not, so the id would
+            // be free bytes.
             if block.poa.ledger_id.is_some() && !block.poa.is_data_poa() {
                 return Err(PreValidationError::PoACapacityLedgerId);
             }
@@ -1285,19 +1263,22 @@ pub fn block_header_fields_are_canonical(
                     "v2 header must leave vdf_difficulty and next_vdf_difficulty unset".to_owned(),
                 ));
             }
+            let mut prev_ledger_id: Option<u32> = None;
             for ledger in &block.system_ledgers {
                 if ledger.tx_ids.is_empty() {
                     return Err(PreValidationError::SystemLedgerEmpty {
                         ledger_id: ledger.ledger_id,
                     });
                 }
-            }
-            for dl in &block.data_ledgers {
-                if dl.block_chunks.is_none() {
-                    return Err(PreValidationError::V2LedgerMissingBlockChunks {
-                        ledger_id: dl.ledger_id,
+                if let Some(prev) = prev_ledger_id
+                    && prev >= ledger.ledger_id
+                {
+                    return Err(PreValidationError::SystemLedgersNotOrdered {
+                        prev,
+                        next: ledger.ledger_id,
                     });
                 }
+                prev_ledger_id = Some(ledger.ledger_id);
             }
         }
     }
@@ -1327,11 +1308,12 @@ pub fn block_header_fields_are_canonical(
 ///   `#[rlp(trailing)]`, both encode as an empty string when a path follows.
 ///   The producer takes `ledger_id` from the partition assignment in the parent
 ///   epoch snapshot, and drops a solution whose partition has no data ledger there.
-/// - `tx_path` and `data_path` are both present and non-empty (a data PoA), or
-///   both absent (a capacity PoA, with or without `ledger_id`). `poa_is_valid`
-///   checks the paths only when it reads a data PoA ([`PoaData::is_data_poa`]),
-///   and checks any other PoA against entropy alone. So a path on a capacity
-///   PoA would be unchecked bytes in the signed header.
+/// - `tx_path` and a non-empty `data_path` are both present (a data PoA; a
+///   1-tx block has a 0-byte `tx_path`), or both are absent (a capacity PoA,
+///   with or without `ledger_id`). `poa_is_valid` checks the paths only when it
+///   reads a data PoA ([`PoaData::is_data_poa`]), and checks any other PoA
+///   against entropy alone. So a path on a capacity PoA would be unchecked
+///   bytes in the signed header.
 ///
 /// The producer applies the same rule before it signs.
 pub fn poa_fields_are_canonical(poa: &PoaData) -> Result<(), PreValidationError> {
@@ -1340,9 +1322,9 @@ pub fn poa_fields_are_canonical(poa: &PoaData) -> Result<(), PreValidationError>
     }
     match (&poa.tx_path, &poa.data_path) {
         (None, None) => Ok(()),
-        (Some(tx_path), Some(data_path)) if !tx_path.0.is_empty() && !data_path.0.is_empty() => {
-            Ok(())
-        }
+        // A 1-tx block has a 0-byte tx_root tx_path (depth 0, no sibling steps),
+        // so `Some(vec![])` is canonical for `tx_path`; `data_path` is always at least 36 bytes.
+        (Some(_tx_path), Some(data_path)) if !data_path.0.is_empty() => Ok(()),
         _ => Err(PreValidationError::PoAPathsNotCanonical),
     }
 }
@@ -1375,7 +1357,7 @@ fn expected_ledger_total_chunks(
 ) -> Result<u64, PreValidationError> {
     irys_types::checked_ledger_total_chunks(parent.ledger_total_chunks(ledger), txs, chunk_size)
         .map_err(|error| match error {
-            irys_types::data_tree::NotedError::ChunkRangeOverflow { start, width } => {
+            irys_types::data_tree::TxRootError::ChunkRangeOverflow { start, width } => {
                 PreValidationError::LedgerChunkTotalOverflow {
                     ledger_id: ledger.get_id(),
                     start,
@@ -2084,7 +2066,7 @@ pub async fn prevalidate_block(
 
     // Recompute each ledger integrity field from its transactions. Compare each
     // result with the signed header:
-    //   * `tx_root` is the noted root of the ordered transaction leaves.
+    //   * `tx_root` is the `TxRootTree` root of the ordered transaction leaves.
     //   * `total_chunks` — cumulative chunk frontier = parent total + chunks contributed
     //     by this block's txs (same formula the producer writes). Without this check a
     //     peer can inflate/deflate capacity/expiry/PoA bounds while keeping a valid
@@ -2146,8 +2128,8 @@ pub async fn prevalidate_block(
                 }
             });
         }
-        let recomputed_tx_root =
-            DataTransactionLedger::compute_tx_root(dl.ledger_id, ledger_txs, chunk_size)
+        let (recomputed_tx_root, recomputed_block_chunks) =
+            DataTransactionLedger::compute_tx_root_and_width(dl.ledger_id, ledger_txs, chunk_size)
                 .map_err(|error| PreValidationError::MerkleProofInvalid(error.to_string()))?;
         if recomputed_tx_root != dl.tx_root {
             return Err(PreValidationError::TxRootMismatch {
@@ -2155,41 +2137,6 @@ pub async fn prevalidate_block(
                 expected: dl.tx_root,
                 recomputed: recomputed_tx_root,
             });
-        }
-        let recomputed_block_chunks = irys_types::calculate_chunks_added(ledger_txs, chunk_size)
-            .map_err(|error| match error {
-                irys_types::data_tree::NotedError::ChunkRangeOverflow { start, width } => {
-                    PreValidationError::LedgerChunkTotalOverflow {
-                        ledger_id: dl.ledger_id,
-                        start,
-                        added: width,
-                    }
-                }
-                other => PreValidationError::MerkleProofInvalid(other.to_string()),
-            })?;
-        match block.as_ref() {
-            IrysBlockHeader::V1(_) => {
-                if dl.block_chunks.is_some() {
-                    return Err(PreValidationError::V1LedgerHasBlockChunks {
-                        ledger_id: dl.ledger_id,
-                    });
-                }
-            }
-            IrysBlockHeader::V2(_) => match dl.block_chunks {
-                None => {
-                    return Err(PreValidationError::V2LedgerMissingBlockChunks {
-                        ledger_id: dl.ledger_id,
-                    });
-                }
-                Some(header_block_chunks) if header_block_chunks != recomputed_block_chunks => {
-                    return Err(PreValidationError::BlockChunksMismatch {
-                        ledger_id: dl.ledger_id,
-                        expected: header_block_chunks,
-                        recomputed: recomputed_block_chunks,
-                    });
-                }
-                Some(_) => {}
-            },
         }
         let parent_total = previous_block.ledger_total_chunks(ledger);
         let recomputed_total_chunks = parent_total.checked_add(recomputed_block_chunks).ok_or(
@@ -3098,35 +3045,29 @@ fn validate_poa_tx_path(
     chunk_size: u64,
 ) -> Result<(), PreValidationError> {
     let tx_entry = DataTransactionLedger::tx_root_entry(ledger_id, owning_tx, chunk_size);
-    let root = irys_types::data_tree::NotedRoot::<irys_types::data_tree::TxRootDomain>::from_header(
+    let root = irys_types::data_tree::TxRoot::<irys_types::data_tree::TxRootDomain>::from_header(
         tx_root.0,
     );
-    let opened = irys_types::verify_tx_root_proof_at_offset(
+    let (_opened, total_width) = irys_types::verify_tx_root_proof_at_offset(
         &root,
         leaf_index,
         leaf_count,
-        &irys_types::data_tree::NotedProof::from_block(tx_path.to_vec()),
+        &irys_types::data_tree::TxRootPath::from_block(tx_path.to_vec()),
         &tx_entry,
         block_chunk_start,
     )
     .map_err(|error| match error {
-        irys_types::data_tree::NotedVerifyError::StartMismatch { .. } => {
+        irys_types::data_tree::TxRootVerifyError::StartMismatch { .. } => {
             PreValidationError::PoAChunkOffsetOutOfTxBounds
         }
         error => PreValidationError::MerkleProofInvalid(error.to_string()),
     })?;
-    // The prover cannot choose the local ledger span. A range past that span,
-    // or a last leaf that does not end on it, is a local bounds fault.
-    if opened.end > trusted_block_total {
+    if total_width != trusted_block_total {
+        // The path already opened cleanly against the owning block's local
+        // `tx_root`. Any mismatch with the local block-index span is a local
+        // index discrepancy, not a consensus proof failure.
         return Err(PreValidationError::BlockBoundsLookupError(format!(
-            "opened ledger end {} is past the local block total of {trusted_block_total} chunks",
-            opened.end
-        )));
-    }
-    if leaf_index + 1 == leaf_count && opened.end != trusted_block_total {
-        return Err(PreValidationError::BlockBoundsLookupError(format!(
-            "last leaf end {} does not match the local block total of {trusted_block_total} chunks",
-            opened.end
+            "tx_path total width {total_width} does not match local block span {trusted_block_total}"
         )));
     }
     Ok(())
@@ -3560,14 +3501,13 @@ pub fn poa_is_valid(
         // full path check follows that lookup. A buffer that cannot be a proof
         // is invalid for every target. Reject it first, or a missing header
         // turns an empty path into a node fault. The same holds for the data path.
-        // One 40-byte leaf step, then at most 32 sibling steps. The tx count is a u32.
-        const NOTED_STEP: usize = 32 + size_of::<u64>();
-        if tx_path.is_empty()
-            || !tx_path.len().is_multiple_of(NOTED_STEP)
+        // Up to 32 sibling steps (0 steps for a 1-tx block). The tx count is a u32.
+        const TX_ROOT_STEP: usize = 32 + size_of::<u64>();
+        if !tx_path.len().is_multiple_of(TX_ROOT_STEP)
             || tx_path.len() > irys_types::max_tx_path_len()
         {
             return Err(PreValidationError::MerkleProofInvalid(
-                "tx_path length is not 40 bytes times 1 to 33 noted steps".to_owned(),
+                "tx_path length is not 40 bytes times 0 to 32 tx_root steps".to_owned(),
             ));
         }
         let data_tree_geometry = config
@@ -6682,7 +6622,6 @@ mod tests {
             expires: None,
             proofs: None,
             required_proof_count: None,
-            block_chunks: None,
         }
     }
 
@@ -7652,13 +7591,12 @@ mod tests {
     #[rstest]
     #[case::only_tx_path(Some(vec![1, 2, 3]), None, false)]
     #[case::only_data_path(None, Some(vec![4, 5, 6]), true)]
-    #[case::empty_tx_path(Some(vec![]), Some(vec![4, 5, 6]), true)]
     #[case::empty_data_path(Some(vec![1, 2, 3]), Some(vec![]), false)]
     #[case::both_paths_empty(Some(vec![]), Some(vec![]), false)]
     #[case::only_empty_tx_path(Some(vec![]), None, false)]
     #[case::only_empty_data_path(None, Some(vec![]), false)]
     #[tokio::test]
-    async fn poa_paths_must_be_both_non_empty_or_both_absent(
+    async fn poa_paths_must_be_canonical_or_both_absent(
         #[case] tx_path: Option<Vec<u8>>,
         #[case] data_path: Option<Vec<u8>>,
         #[case] check_prevalidate: bool,
@@ -11227,26 +11165,33 @@ mod tests {
             let (root, paths) = DataTransactionLedger::merklize_tx_root(lid, &headers, cs).unwrap();
             let p1 = &paths[1].proof;
             validate_poa_tx_path(root, p1, 1, 3, 1, 3, lid, &headers[1], cs).unwrap();
-            assert!(
-                validate_poa_tx_path(root, p1, 1, 3, 1, 1, lid, &headers[1], cs)
-                    .unwrap_err()
-                    .is_node_fault()
-            );
-            assert!(
-                validate_poa_tx_path(root, &paths[2].proof, 2, 3, 2, 4, lid, &headers[2], cs)
-                    .unwrap_err()
-                    .is_node_fault()
-            );
+            for (label, res) in [
+                (
+                    "total width below leaf end",
+                    validate_poa_tx_path(root, p1, 1, 3, 1, 1, lid, &headers[1], cs),
+                ),
+                (
+                    "last leaf end != total width",
+                    validate_poa_tx_path(root, &paths[2].proof, 2, 3, 2, 4, lid, &headers[2], cs),
+                ),
+            ] {
+                let err = res.expect_err(label);
+                assert!(
+                    matches!(err, PreValidationError::BlockBoundsLookupError(_))
+                        && err.is_node_fault(),
+                    "{label}: expected node-fault BlockBoundsLookupError, got {err:?}"
+                );
+            }
             assert_eq!(
                 irys_types::verify_tx_root_proof_at_offset(
-                    &irys_types::data_tree::NotedRoot::from_header(root.0),
+                    &irys_types::data_tree::TxRoot::from_header(root.0),
                     1,
                     3,
-                    &irys_types::data_tree::NotedProof::from_block(p1.clone()),
+                    &irys_types::data_tree::TxRootPath::from_block(p1.clone()),
                     &DataTransactionLedger::tx_root_entry(lid, &headers[1], cs),
                     2,
                 ),
-                Err(irys_types::data_tree::NotedVerifyError::StartMismatch {
+                Err(irys_types::data_tree::TxRootVerifyError::StartMismatch {
                     expected: 2,
                     actual: 1
                 })
@@ -11387,7 +11332,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            for len in [0, 17, 39, 34 * 40] {
+            for len in [17, 39, 33 * 40] {
                 let mut m = built.poas[0].clone();
                 m.poa.tx_path = Some(Base64(vec![0_u8; len]));
                 let err = validate_indexed_poa(&ctx, &built, &m).unwrap_err();
@@ -11395,7 +11340,7 @@ mod tests {
                     matches!(err, PreValidationError::MerkleProofInvalid(_))
                         && err
                             .to_string()
-                            .contains("40 bytes times 1 to 33 noted steps")
+                            .contains("40 bytes times 0 to 32 tx_root steps")
                         && !err.is_node_fault()
                 );
             }
@@ -12364,9 +12309,6 @@ mod tests {
         block.poa.data_path = None;
         block.poa.ledger_id = None;
         block.poa.chunk = None;
-        for dl in &mut block.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         let transactions = BlockTransactions {
             data_txs: std::collections::HashMap::from([(DataLedger::Publish, vec![tx])]),
             ..Default::default()
@@ -12506,9 +12448,6 @@ mod tests {
         let mut header = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
         // The mock body is a capacity PoA that still carries the version 1 chunk.
         header.poa.chunk = None;
-        for dl in &mut header.data_ledgers {
-            dl.block_chunks = Some(0);
-        }
         header
     }
 
@@ -12693,208 +12632,33 @@ mod tests {
     }
 
     #[test]
-    fn v2_requires_block_chunks_and_v1_rejects_it() {
+    fn v2_rejects_unsorted_or_duplicate_system_ledgers() {
+        let entry = |ledger_id: u32| irys_types::SystemTransactionLedger {
+            ledger_id,
+            tx_ids: H256List(vec![H256::repeat_byte(1)]),
+        };
+
         let mut v2 = v2_header();
-        assert!(block_header_fields_are_canonical(&v2).is_ok());
-        v2.data_ledgers[DataLedger::Submit].block_chunks = None;
+        v2.system_ledgers = vec![entry(1), entry(0)];
         assert_eq!(
             block_header_fields_are_canonical(&v2),
-            Err(PreValidationError::V2LedgerMissingBlockChunks {
-                ledger_id: DataLedger::Submit.into(),
-            })
+            Err(PreValidationError::SystemLedgersNotOrdered { prev: 1, next: 0 })
         );
+
+        v2.system_ledgers = vec![entry(0), entry(0)];
         assert_eq!(
-            PreValidationError::V2LedgerMissingBlockChunks { ledger_id: 1 }.metric_reason(),
-            "v2_ledger_missing_block_chunks"
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::SystemLedgersNotOrdered { prev: 0, next: 0 })
         );
+
+        v2.system_ledgers = vec![entry(0), entry(1)];
+        assert!(block_header_fields_are_canonical(&v2).is_ok());
 
         let mut v1 = IrysBlockHeader::new_mock_header();
+        v1.system_ledgers = vec![entry(1), entry(0)];
         assert!(block_header_fields_are_canonical(&v1).is_ok());
-        v1.data_ledgers[DataLedger::Submit].block_chunks = Some(0);
-        assert_eq!(
-            block_header_fields_are_canonical(&v1),
-            Err(PreValidationError::V1LedgerHasBlockChunks {
-                ledger_id: DataLedger::Submit.into(),
-            })
-        );
-        assert_eq!(
-            PreValidationError::V1LedgerHasBlockChunks { ledger_id: 1 }.metric_reason(),
-            "v1_ledger_has_block_chunks"
-        );
-        assert_eq!(
-            PreValidationError::BlockChunksMismatch {
-                ledger_id: 1,
-                expected: 2,
-                recomputed: 1,
-            }
-            .metric_reason(),
-            "block_chunks_mismatch"
-        );
-    }
 
-    #[tokio::test]
-    async fn prevalidation_rejects_inflated_v2_block_chunks() {
-        let mut node_config = NodeConfig::testing();
-        let consensus = node_config.consensus.get_mut();
-        consensus.hardforks.aurora = None;
-        consensus.hardforks.borealis = None;
-        consensus.hardforks.cascade = None;
-        consensus.hardforks.delta = None;
-        consensus.hardforks.echo = None;
-        let fission = consensus
-            .hardforks
-            .fission
-            .expect("testing config enables fission");
-        let config = Config::new_with_random_peer_id(node_config);
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        let resize_state = irys_types::partition_resize::PartitionResizeState::activate(
-            fission,
-            &config.consensus,
-            &genesis,
-            0,
-        )
-        .unwrap();
-        let snapshot = EpochSnapshot {
-            config: config.clone(),
-            partition_resize: Some(resize_state),
-            ..Default::default()
-        };
-        let chunk_size = config.consensus.chunk_size;
-        let signer = IrysSigner::random_signer(&config.consensus);
-
-        let mut previous_block = IrysBlockHeader::new_mock_header();
-        previous_block.height = 1;
-        previous_block.data_ledgers[DataLedger::Submit].total_chunks = 10;
-        signer.sign_block_header(&mut previous_block).unwrap();
-
-        let mut submit_tx = DataTransactionHeader::new(&config.consensus);
-        submit_tx.data_root = DataRoot(H256::repeat_byte(0x44));
-        submit_tx.data_size = chunk_size; // 1 chunk
-        submit_tx.ledger_id = DataLedger::Submit.into();
-        let submit_tx = submit_tx.sign(&signer).unwrap();
-
-        let tx_root = DataTransactionLedger::compute_tx_root(
-            DataLedger::Submit.get_id(),
-            std::slice::from_ref(&submit_tx),
-            chunk_size,
-        )
-        .unwrap();
-
-        let mut inner = IrysBlockHeaderV1::new_mock_header();
-        inner.height = previous_block.height + 1;
-        inner.previous_block_hash = previous_block.block_hash();
-        inner.timestamp = UnixTimestampMs::from_millis(previous_block.timestamp.as_millis() + 1);
-        inner.previous_cumulative_diff = previous_block.cumulative_diff;
-        let consensus_context = snapshot.consensus_context();
-        inner.diff = consensus_context
-            .child_difficulty(inner.height, inner.timestamp, &previous_block)
-            .0;
-        inner.last_diff_timestamp = consensus_context.child_last_diff_timestamp(
-            inner.height,
-            inner.timestamp,
-            &previous_block,
-        );
-        inner.cumulative_diff = consensus_context.child_cumulative_diff(
-            inner.height,
-            inner.timestamp,
-            &previous_block,
-            inner.diff,
-        );
-        inner.previous_solution_hash = previous_block.solution_hash;
-        inner.last_epoch_hash = previous_block.last_epoch_hash;
-        inner.poa.chunk = None;
-        let num_checkpoints = config.vdf.num_checkpoints_in_vdf_step;
-        let mut checkpoints = vec![H256::zero(); num_checkpoints];
-        let mut vdf_seed = previous_block.vdf_limiter_info.output;
-        irys_vdf::vdf_sha(
-            irys_vdf::step_number_to_salt_number(&config.vdf, 0).into(),
-            &mut vdf_seed,
-            num_checkpoints,
-            config.vdf.num_iterations_per_checkpoint(),
-            &mut checkpoints,
-        );
-        inner.vdf_limiter_info.global_step_number = 1;
-        inner.vdf_limiter_info.prev_output = previous_block.vdf_limiter_info.output;
-        inner.vdf_limiter_info.output = *checkpoints.last().unwrap();
-        inner.vdf_limiter_info.steps = H256List(vec![inner.vdf_limiter_info.output]);
-        inner.vdf_limiter_info.last_step_checkpoints = H256List(checkpoints);
-        inner.vdf_limiter_info.vdf_difficulty = None;
-        inner.vdf_limiter_info.next_vdf_difficulty = None;
-
-        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
-        let ema_rules = config.consensus.ema_rules_at(inner.timestamp.to_secs());
-        inner.oracle_irys_price = previous_block.oracle_irys_price;
-        inner.ema_irys_price = parent_ema_snapshot
-            .calculate_ema_for_new_block(&previous_block, inner.oracle_irys_price, &ema_rules)
-            .ema;
-
-        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
-            &config.consensus,
-        ));
-        let full_reward = full_block_reward(
-            &reward_curve,
-            config.consensus.difficulty_adjustment.block_time,
-            previous_block.height(),
-        )
-        .unwrap();
-        inner.reward_amount = split_block_reward(
-            full_reward,
-            &config.consensus,
-            inner.timestamp.to_secs(),
-            true,
-        )
-        .unwrap()
-        .miner
-        .amount;
-        inner.miner_address = signer.address();
-        inner.reward_address = signer.address();
-
-        inner.data_ledgers[DataLedger::Publish].block_chunks = Some(0);
-        inner.data_ledgers[DataLedger::Publish].required_proof_count =
-            Some(required_ingress_proofs_total(
-                &config.consensus.hardforks,
-                inner.timestamp.to_secs(),
-                &snapshot,
-            ));
-        let submit = &mut inner.data_ledgers[DataLedger::Submit];
-        submit.tx_root = tx_root;
-        submit.tx_ids = H256List(vec![submit_tx.id]);
-        submit.total_chunks = 11; // honest: 10 + 1
-        submit.block_chunks = Some(2); // inflated: actual tx width is 1
-        submit.expires = Some(config.consensus.epoch.submit_ledger_epoch_length);
-
-        let mut block = IrysBlockHeader::V2(inner);
-        signer.sign_block_header(&mut block).unwrap();
-
-        let sealed_block = SealedBlock::new_unchecked(
-            Arc::new(block),
-            BlockTransactions {
-                data_txs: HashMap::from([(DataLedger::Submit, vec![submit_tx])]),
-                ..Default::default()
-            },
-        );
-        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
-
-        let error = prevalidate_block(
-            &sealed_block,
-            &previous_block,
-            Arc::new(snapshot),
-            config,
-            pool,
-            reward_curve,
-            &parent_ema_snapshot,
-        )
-        .await
-        .expect_err("inflated block_chunks must be rejected");
-
-        assert_eq!(
-            error,
-            PreValidationError::BlockChunksMismatch {
-                ledger_id: DataLedger::Submit.into(),
-                expected: 2,
-                recomputed: 1,
-            }
-        );
+        v1.system_ledgers = vec![entry(0), entry(0)];
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
     }
 }
