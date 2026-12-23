@@ -9,7 +9,9 @@ use crate::hash::{
     tx_root_count_root, tx_root_leaf, tx_root_node,
 };
 use crate::shape::{SiblingSide, path_steps};
-use crate::tx_root::{TxRoot, TxRootOpening, TxRootPath, TxRootTree, verify_tx_root_path};
+use crate::tx_root::{
+    TxRoot, TxRootLeaf, TxRootOpening, TxRootPath, TxRootTree, verify_tx_root_path,
+};
 use crate::types::{HASH_SIZE, NodeHash};
 
 use super::TestTxRootDomain;
@@ -75,6 +77,48 @@ fn leaves(sizes: &[u64]) -> Vec<([u8; HASH_SIZE], u64)> {
             (value, *size)
         })
         .collect()
+}
+
+#[test]
+fn saved_leaves_build_the_same_tree() {
+    for count in [0_usize, 1, 2, 3, 100] {
+        let sizes: Vec<u64> = (1..=count as u64).collect();
+        let entries = leaves(&sizes);
+        let tree = TestTxRootTree::from_entries(&entries).unwrap();
+        let saved_leaves = TxRootLeaf::from_entries::<TestTxRootDomain>(&entries).unwrap();
+        let saved = TestTxRootTree::from_leaves(&saved_leaves).unwrap();
+        assert_eq!(saved.root(), tree.root());
+        assert_eq!(saved.total_width(), tree.total_width());
+        assert_eq!(saved.leaf_count(), tree.leaf_count());
+        for index in 0..count {
+            assert_eq!(saved.proof(index), tree.proof(index));
+        }
+    }
+}
+
+#[test]
+fn saved_leaves_reject_zero_width_and_overflow() {
+    let mut saved = TxRootLeaf::from_entries::<TestTxRootDomain>(&leaves(&[1, 2, 3])).unwrap();
+    saved[1].width = 0;
+    assert_eq!(
+        TestTxRootTree::from_leaves(&saved).unwrap_err(),
+        TxRootError::ZeroSizeLeaf { leaf_index: 1 }
+    );
+
+    let overflow = [
+        TxRootLeaf {
+            leaf_hash: [1; HASH_SIZE],
+            width: u64::MAX,
+        },
+        TxRootLeaf {
+            leaf_hash: [2; HASH_SIZE],
+            width: 1,
+        },
+    ];
+    assert_eq!(
+        TestTxRootTree::from_leaves(&overflow).unwrap_err(),
+        TxRootError::OffsetOverflow { leaf_index: 1 }
+    );
 }
 
 #[test]

@@ -28,7 +28,7 @@ use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
 use derive_more::Display;
 pub use irys_data_tree::checked_tx_chunk_count;
 use irys_data_tree::{
-    TxRootDomain, TxRootEntry, TxRootError, TxRootPath, TxRootTree, TxRootVerifyError,
+    TxRootDomain, TxRootEntry, TxRootError, TxRootLeaf, TxRootPath, TxRootTree, TxRootVerifyError,
     verify_tx_root_path,
 };
 
@@ -1150,6 +1150,17 @@ impl DataTransactionLedger {
             .iter()
             .map(|tx| Self::tx_root_entry(ledger_id, tx, chunk_size))
             .collect()
+    }
+
+    /// Hash the `tx_root` leaves of a ledger, in transaction order.
+    pub fn tx_root_leaves(
+        ledger_id: u32,
+        data_txs: &[DataTransactionHeader],
+        chunk_size: u64,
+    ) -> Result<Vec<TxRootLeaf>, TxRootError> {
+        let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
+        TxRootLeaf::from_entries::<TxRootDomain>(&entries)
+            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))
     }
 
     /// Compute a ledger `tx_root` and all transaction paths.

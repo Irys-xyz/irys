@@ -23,7 +23,7 @@ use alloy_rlp::{Decodable, Encodable};
 /// directly.
 pub use irys_data_tree::{
     DataCommitment as RawDataCommitment, DataPath, Geometry, IngressPath, NodeHash, TxRoot,
-    TxRootDomain, TxRootEntry, TxRootError, TxRootPath, TxRootTree, TxRootVerifyError,
+    TxRootDomain, TxRootEntry, TxRootError, TxRootLeaf, TxRootPath, TxRootTree, TxRootVerifyError,
     verify_tx_root_path,
 };
 use irys_data_tree::{SizeError, VerifyError};

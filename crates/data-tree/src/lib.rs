@@ -44,7 +44,7 @@ pub use range::{
     segment_range_proof_from_chunk_range_part,
 };
 pub use shape::{depth, is_chunk_path_length, max_chunk_path_len};
-pub use tx_root::{TxRoot, TxRootPath, TxRootTree, verify_tx_root_path};
+pub use tx_root::{TxRoot, TxRootLeaf, TxRootPath, TxRootTree, verify_tx_root_path};
 pub use types::{
     CHUNK_ROOT_ITEM_SIZE, ChunkKey, DataCommitment, DataPath, DataRoot, HASH_SIZE, IngressPath,
     IngressRoot, NodeHash, SEGMENT_INDEX_LEN,
