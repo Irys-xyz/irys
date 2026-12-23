@@ -102,7 +102,7 @@ Trusted Inputs:  trusted block hash (32 B, canonical on caller's chain) + networ
 - **Legacy vs Fission packing asymmetry:** Legacy partitions remain at `1M` iterations while newly assigned partitions use `66M`, temporarily favoring incumbent hardware until legacy partitions rotate out.
 - **No MDBX auto-migration:** Operators upgrading storage modules from legacy MDBX submodule indexes must migrate or resync rather than relying on automatic startup conversion.
 - **Trusted-sync PoA skip:** Prevalidation still enforces post-Echo partition ownership, difficulty, and cumulative difficulty, but trusted sync skips V2 capacity entropy links and data-PoA unpacking/tail checks.
-- **Light-client trust boundary:** The light receipt verifier takes no chain ID (embedded in the header chain group) and proves inclusion only — never canonicality or finality. Strict `deny_unknown_fields` on the inner inclusion proof favors safety over forward-compatibility for unknown fields.
+- **Light-client trust boundary:** The light receipt verifier takes no chain ID (chain identity is inherited from the caller's trusted block hash, which already commits to chain ID in its chain group) and proves inclusion only — never canonicality or finality. Strict `deny_unknown_fields` on the inner inclusion proof favors safety over forward-compatibility for unknown fields.
 - **Serving & 5 TiB client memory:** Chunk-range clients hit `/receipt` per 256-chunk window (rebuilding the transaction root and header commitment per window until `#1937` lands), buffer roots and output in memory, and fetch chunks serially.
 
 ### Known Open Limitations & Post-Fission Follow-Ups
