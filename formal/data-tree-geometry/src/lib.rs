@@ -178,10 +178,11 @@ mod proofs {
 
     /// Spec §5. `None` outside `c < C`. Otherwise `depth` is the sibling count:
     /// `log2(C)` when `C` is a power of two, and otherwise the left/right split
-    /// on the greatest power of two strictly below `C`. The loop at least
-    /// halves, so 32 iterations cover every `u32`.
+    /// on the greatest power of two strictly below `C`.
+    ///
+    /// `path_steps().count()` walks at most 32 siblings; Kani needs unwind 33.
     #[kani::proof]
-    #[kani::unwind(32)]
+    #[kani::unwind(33)]
     fn depth_matches_spec() {
         let chunk_index: u32 = kani::any();
         let chunk_count: u32 = kani::any();

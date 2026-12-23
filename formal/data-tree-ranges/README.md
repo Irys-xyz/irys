@@ -20,8 +20,10 @@ unreachable.
 - `SegmentRange::in_chunk` (`TESTING`, `MAINNET`, up to 4 chunks): returns
   non-empty contiguous subintervals whose lengths sum to `range.end - range.first`.
 - `boundary_hash_count`: for every `u32` `start < end <= width`, returns at
-  most `64` with no panic, returns `0` for the full tree, and equals
-  `depth(start, width)` for every single-leaf range `start..start + 1`.
+  most `64` with no panic, returns `0` for the full tree, and for every
+  single-leaf range `start..start + 1` matches spec §5 `depth` (the same
+  closed-form left/right split as `data-tree-geometry`, not a second call to
+  `depth()`).
 - `range_proof_hash_count` (`TESTING`, `MAINNET`, `chunk_count <= 128`, up to 4
   chunks): never overflows and equals
   `1 + sum(in-chunk boundary) + chunk-tree boundary`.
@@ -41,7 +43,8 @@ formal/data-tree-ranges/verify.sh
 To run all suites, put `bitwuzla` and `lake` (Lean 4.35.0) on `PATH`
 and run `formal/verify.sh`.
 
-Checked: 12 harnesses, 0 failures, in 34 minutes 19 seconds (Kani 0.68.0 /
-CBMC 6.11.0, 2026-12-18). `boundary_hash_count_single_matches_depth` accounts
-for ~31m47s (1,907s) of that total; the other 11 harnesses finish in ~2 minutes
-combined (`1.7s–28.2s` each).
+Checked historically: 12 harnesses, 0 failures, in 34 minutes 19 seconds
+(Kani 0.68.0 / CBMC 6.11.0, 2026-12-18). Composing `boundary_hash_count` with
+`depth()` (`path_steps().count()`) did not finish after rebase; the singleton
+harness now uses that geometry spec instead (13 minutes 9 seconds on
+2026-12-23).

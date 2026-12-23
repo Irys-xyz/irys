@@ -61,6 +61,9 @@ mod proofs {
         }
     }
 
+    /// Spec §5 singleton: `boundary_hash_count(start, start + 1, width)` equals
+    /// `depth(start, width)`. Compared against the same closed-form split as
+    /// `data-tree-geometry`'s `depth_matches_spec`, not `path_steps().count()`.
     #[kani::proof]
     #[kani::unwind(34)]
     fn boundary_hash_count_single_matches_depth() {
@@ -69,9 +72,30 @@ mod proofs {
         kani::assume(start < width);
 
         let count = boundary_hash_count(start, start + 1, width);
-        let depth = irys_data_tree::depth(start, width).expect("start < width has a depth");
-        let expected = usize::try_from(depth).expect("depth fits usize");
-        assert_eq!(count, expected);
+        assert!(count <= 32);
+        if width.is_power_of_two() {
+            let expected = usize::try_from(width.trailing_zeros()).expect("depth fits usize");
+            assert_eq!(count, expected);
+        } else {
+            let k = spec_largest_power_of_two_below(width);
+            assert!(k.is_power_of_two() && k < width);
+            match k.checked_mul(2) {
+                Some(twice) => assert!(twice >= width),
+                None => assert_eq!(k, 1_u32 << 31),
+            }
+            if start < k {
+                let expected = usize::try_from(1 + k.trailing_zeros()).expect("depth fits usize");
+                assert_eq!(count, expected);
+            } else {
+                let rest = boundary_hash_count(start - k, start - k + 1, width - k);
+                assert_eq!(count, rest + 1);
+            }
+        }
+    }
+
+    /// Spec §4: greatest power of two strictly below `chunk_count` (`chunk_count >= 2`).
+    fn spec_largest_power_of_two_below(chunk_count: u32) -> u32 {
+        1_u32 << (u32::BITS - 1 - (chunk_count - 1).leading_zeros())
     }
 
     #[kani::proof]
