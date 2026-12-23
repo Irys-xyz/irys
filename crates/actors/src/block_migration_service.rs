@@ -1082,12 +1082,29 @@ impl BlockMigrationService {
 
     /// Persists block data and block index in a single atomic DB transaction.
     /// When `emit_stream` is true, also appends a durable `finalized` stream frame in that txn.
+    /// Optional `IrysTxRootLeaves` are persisted afterward in a separate best-effort transaction.
     #[tracing::instrument(level = "trace", skip_all, fields(block.hash = %sealed_block.header().block_hash, block.height = sealed_block.header().height))]
     fn persist_block(
         &self,
         sealed_block: &SealedBlock,
         emit_stream: bool,
     ) -> eyre::Result<Option<StreamFrame>> {
+        self.persist_block_inner(sealed_block, emit_stream, |block_hash, leaves| {
+            self.db.update_eyre_at("persist_tx_root_leaves", |tx| {
+                insert_tx_root_leaves(tx, block_hash, leaves)
+            })
+        })
+    }
+
+    fn persist_block_inner<F>(
+        &self,
+        sealed_block: &SealedBlock,
+        emit_stream: bool,
+        write_tx_root_leaves: F,
+    ) -> eyre::Result<Option<StreamFrame>>
+    where
+        F: FnOnce(H256, &[(u32, Vec<irys_types::data_tree::TxRootLeaf>)]) -> eyre::Result<()>,
+    {
         // Mirror of the `persist_metadata` guard: a stripped body would write
         // ledger metadata + block index from `header.data_ledgers` while
         // inserting zero tx-header rows from `transactions().get_ledger_txs`,
@@ -1189,7 +1206,6 @@ impl BlockMigrationService {
             self.persist_commitment_inclusions(tx, header)?;
 
             irys_database::insert_block_header(tx, &migrated_block)?;
-            insert_tx_root_leaves(tx, header.block_hash, &tx_root_leaves)?;
 
             BlockIndex::push_block(tx, sealed_block, chunk_size)?;
 
@@ -1212,6 +1228,21 @@ impl BlockMigrationService {
                 Self::note_stream_frames_locked(dedup, std::slice::from_ref(frame));
             }
         }
+        drop(finalized_dedup);
+
+        // Derived receipt acceleration data: persist in a separate best-effort
+        // MDBX write transaction after the canonical block commit succeeds so
+        // an error here cannot abort canonical migration.
+        if !tx_root_leaves.is_empty()
+            && let Err(error) = write_tx_root_leaves(header.block_hash, &tx_root_leaves)
+        {
+            warn!(
+                block.hash = %header.block_hash,
+                %error,
+                "failed to persist optional tx_root leaves after canonical block commit"
+            );
+        }
+
         Ok(frame)
     }
 
@@ -2036,6 +2067,57 @@ mod tests {
                 DataLedger::Publish.get_id(),
             )?;
             assert_eq!(leaves, None);
+            Ok(())
+        })
+    }
+
+    /// Saving `IrysTxRootLeaves` runs in a separate best-effort transaction after
+    /// the canonical block commit, so a write failure there must not abort
+    /// migration or roll back the block header / tx metadata.
+    #[tokio::test]
+    async fn persist_block_succeeds_when_saving_tx_root_leaves_fails() -> eyre::Result<()> {
+        let (db, _db_tmp) = open_db()?;
+        let (svc, _svc_tmp) = make_service(db.clone());
+        let ledger_id = DataLedger::Submit.get_id();
+        let tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: H256::random(),
+                data_root: DataRoot(H256::random()),
+                data_size: 2 * svc.chunk_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let tx_id = tx.id;
+        let header = make_block_header(0, H256::zero(), 0, vec![tx_id]);
+        let block_hash = header.block_hash;
+        let body = BlockTransactions {
+            data_txs: HashMap::from([(DataLedger::Submit, vec![tx])]),
+            ..Default::default()
+        };
+        let sealed = SealedBlock::new_unchecked(Arc::new(header), body);
+
+        let mut leaf_writer_called = false;
+        svc.persist_block_inner(&sealed, false, |called_hash, called_leaves| {
+            leaf_writer_called = true;
+            assert_eq!(called_hash, block_hash);
+            assert_eq!(called_leaves.len(), 1);
+            assert_eq!(called_leaves[0].0, ledger_id);
+            Err(eyre::eyre!("simulated mdbx put failure"))
+        })?;
+        assert!(leaf_writer_called);
+
+        db.view_eyre(|tx| {
+            assert!(block_header_by_hash(tx, &block_hash, false)?.is_some());
+            assert!(tx_header_by_txid(tx, &tx_id)?.is_some());
+            assert_eq!(
+                irys_database::canonical_submit_height(tx, &tx_id, 0)?,
+                Some(0)
+            );
+            assert_eq!(
+                irys_database::tx_root_leaves::tx_root_leaves(tx, &block_hash, ledger_id)?,
+                None
+            );
             Ok(())
         })
     }

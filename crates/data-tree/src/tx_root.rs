@@ -253,6 +253,12 @@ impl<D: TxRootTreeDomain> TxRootTree<D> {
     ///
     /// Compare [`Self::root`] with a trusted root before using a path: the
     /// leaves carry no proof of their own.
+    ///
+    /// For a 1-leaf singleton tree, no internal node is hashed, so the count
+    /// root consumes only `(leaf_hash, leaf_count)` and not `width`. Callers
+    /// verifying a singleton from saved leaves must still check the target
+    /// leaf's `width` against the trusted entry rather than relying on
+    /// [`Self::root`] alone.
     pub fn from_leaves(leaves: &[TxRootLeaf]) -> Result<Self, TxRootError> {
         if leaves.is_empty() {
             return Ok(Self {

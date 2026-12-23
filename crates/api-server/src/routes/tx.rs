@@ -2891,5 +2891,103 @@ mod tests {
         let (_, body) = response_text(resp).await;
         let from_missing: TxReceipt = serde_json::from_str(&body).expect("decode missing fallback");
         assert_eq!(from_missing.proof, expected.proof);
+
+        // Singleton width mismatch: for a 1-leaf tree, the count root binds
+        // `(leaf_hash, 1)` but not `width`, so a saved row with matching
+        // `leaf_hash` and wrong `width` must still be rejected and fall back
+        // to headers rather than trusting the wrong width.
+        let singleton_tx = make_tx(H256::repeat_byte(0x44), H256::repeat_byte(0xA4), 2 * cs);
+        let (singleton_tx_root, singleton_total_width) =
+            DataTransactionLedger::compute_tx_root_and_width(
+                submit,
+                std::slice::from_ref(&singleton_tx),
+                cs,
+            )
+            .expect("singleton tx_root");
+        let singleton_leaves =
+            DataTransactionLedger::tx_root_leaves(submit, std::slice::from_ref(&singleton_tx), cs)
+                .expect("singleton leaves");
+        let mut singleton_block = signed_block(
+            2,
+            block_hash,
+            DataLedger::Submit,
+            total_width + singleton_total_width,
+            vec![singleton_tx.id],
+        );
+        singleton_block
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == submit)
+            .expect("submit ledger")
+            .tx_root = singleton_tx_root;
+        singleton_block.test_sign();
+        let singleton_hash = singleton_block.block_hash();
+        let singleton_ledger_entry = singleton_block
+            .data_ledgers
+            .iter()
+            .find(|entry| entry.ledger_id == submit)
+            .expect("submit ledger");
+
+        store_block(&db, &singleton_block, true);
+        store_tx_at(&db, &singleton_tx, 2, false);
+
+        // Smaller wrong width: root still matches, but `try_saved_tx_root_proof` rejects it.
+        let mut wrong_smaller = singleton_leaves.clone();
+        wrong_smaller[0].width = 1;
+        let rebuilt_smaller =
+            TxRootTree::<TxRootDomain>::from_leaves(&wrong_smaller).expect("singleton tree");
+        assert_eq!(*rebuilt_smaller.root().as_bytes(), singleton_tx_root.0);
+        assert!(
+            super::try_saved_tx_root_proof(
+                singleton_hash,
+                singleton_ledger_entry,
+                &singleton_tx,
+                0,
+                cs,
+                &wrong_smaller,
+            )
+            .is_none(),
+            "singleton leaf with matching leaf_hash and wrong width must fall back"
+        );
+
+        // Larger wrong width saved in DB: trusting it would exceed `total_chunks`
+        // and fail with 500; falling back to headers returns 200 with a valid receipt.
+        let mut wrong_larger = singleton_leaves;
+        wrong_larger[0].width = singleton_ledger_entry.total_chunks + 1;
+        let rebuilt_larger =
+            TxRootTree::<TxRootDomain>::from_leaves(&wrong_larger).expect("singleton tree");
+        assert_eq!(*rebuilt_larger.root().as_bytes(), singleton_tx_root.0);
+        db.update_eyre(|db_tx| {
+            insert_tx_root_leaves(db_tx, singleton_hash, &[(submit, wrong_larger)])
+        })
+        .expect("insert wrong-width singleton leaf");
+
+        let singleton_app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(3),
+            db.clone(),
+            None,
+            None,
+        ));
+        let singleton_uri = receipt_uri(singleton_tx.id, "submit");
+        let resp = actix_web::test::call_service(
+            &singleton_app,
+            actix_web::test::TestRequest::get()
+                .uri(&singleton_uri)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (_, body) = response_text(resp).await;
+        let singleton_receipt: TxReceipt =
+            serde_json::from_str(&body).expect("decode singleton fallback receipt");
+        irys_types::verify_tx_receipt(
+            singleton_tx.id,
+            DataLedger::Submit,
+            &singleton_receipt.proof,
+            singleton_hash,
+            &geometry,
+        )
+        .expect("singleton fallback receipt verifies");
     }
 }
