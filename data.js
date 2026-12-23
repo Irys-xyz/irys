@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798039181808,
+  "lastUpdate": 1798049174331,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29851,6 +29851,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000001",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "47326593822fcc44b46603c43fbe0559f998f08d",
+          "message": "feat(receipts): serve receipts from saved tx_root leaves (#1937)\n\n* feat(receipts): serve receipts from saved tx_root leaves\n\nBuilding a receipt for a migrated block loaded every transaction header of the\ninclusion block. Block migration now saves the hashed Merkle sum tree leaves\n(leaf_hash[32] || be64(width), 40 bytes per transaction) of each ledger in\nIrysTxRootLeaves, keyed by block hash, and the receipt route rebuilds the\nTxRootTree from them with zero sibling tx-header reads and zero leaf\nre-hashing. The rebuilt root must equal the block header's tx_root and the\nrequested transaction's leaf must match its header; a missing, damaged, or\nmismatched row falls back to loading the transaction headers.\n\nA receipt for a finalized block never changes, so it is now served with\nCache-Control: public, max-age=31536000, immutable. Unfinalized receipts are\nserved with Cache-Control: no-cache. The finalized height is read before the\ninclusion lookup, so a block that finalizes during the lookup cannot make an\nolder answer permanent.\n\n* fix(migration): write optional tx_root leaves in separate best-effort transaction",
+          "timestamp": "2026-12-23T17:47:01Z",
+          "tree_id": "48b702107c5d78750592ed62b884876a4e9c2053",
+          "url": "https://github.com/Irys-xyz/irys/commit/47326593822fcc44b46603c43fbe0559f998f08d"
+        },
+        "date": 1798049171878,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010092,
+            "range": "± 0.000301",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.101542,
+            "range": "± 0.004099",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.017349,
+            "range": "± 0.029971",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.553617,
+            "range": "± 0.305811",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.06936,
+            "range": "± 0.000652",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 688.161219,
+            "range": "± 5.111853",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 907.393832,
+            "range": "± 31.809285",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.093611,
+            "range": "± 0.003828",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 952.335059,
+            "range": "± 68.913162",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1189.450842,
+            "range": "± 7.91122",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026806,
+            "range": "± 0.000983",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.905389,
+            "range": "± 1.414472",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.84202,
+            "range": "± 5.995896",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000101,
+            "range": "± 0.000004",
             "unit": "ms/iter"
           }
         ]
