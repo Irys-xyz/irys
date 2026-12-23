@@ -39,7 +39,7 @@ int irys_cuda_packer_start(irys_cuda_packer *p, const unsigned char *mining_addr
 int irys_cuda_packer_next(irys_cuda_packer *p, const unsigned char **bytes, uint64_t *first_chunk,
                           uint64_t *chunk_count);
 
-entropy_chunk_errors compute_entropy_chunks_cuda(const unsigned char *mining_addr, size_t mining_addr_size, unsigned long int chunk_offset_start, unsigned long int chain_id, long int chunks_count, const unsigned char *partition_hash, size_t partition_hash_size, unsigned char *chunks, unsigned int packing_sha_1_5_s, int blocks, int thread_per_blocks);
+entropy_chunk_errors compute_entropy_chunks_cuda(const unsigned char *mining_addr, size_t mining_addr_size, uint64_t chunk_offset_start, uint64_t chain_id, long int chunks_count, const unsigned char *partition_hash, size_t partition_hash_size, unsigned char *chunks, unsigned int packing_sha_1_5_s, int blocks, int thread_per_blocks);
 
 int get_registers();
 

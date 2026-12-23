@@ -462,13 +462,15 @@ impl Config {
             self.consensus.num_chunks_in_recall_range > 0,
             "num_chunks_in_recall_range must be > 0"
         );
-        // Packing ranges index a partition with `u32` chunk offsets; a larger
-        // partition would silently truncate them.
+        // Conservative chunk count ceiling matching RocksDB
+        // `RelativeChunkOffset(i32)` and `chunk_index_in_placement`: leaves
+        // room for `0..=i32::MAX - 1` chunk offsets plus a one-past-the-end
+        // offset in `i32`.
         ensure!(
-            self.consensus.num_chunks_in_partition <= u64::from(u32::MAX),
-            "num_chunks_in_partition ({}) must be <= {} (u32::MAX): chunk offsets within a partition are u32",
+            self.consensus.num_chunks_in_partition <= u64::from(i32::MAX as u32),
+            "num_chunks_in_partition ({}) must be <= {} (i32::MAX): RelativeChunkOffset is signed i32",
             self.consensus.num_chunks_in_partition,
-            u32::MAX
+            i32::MAX
         );
         if let Some(resize) = self.consensus.hardforks.fission {
             resize.validate(&self.consensus)?;
@@ -3080,14 +3082,14 @@ mod validate_tests {
         },
         "vdf.reset_frequency must be > 0"
     )]
-    #[case::partition_chunks_exceed_u32(
+    #[case::partition_chunks_exceed_i32(
         |c: &mut ConsensusConfig| {
-            // The value stays a multiple of the recall range. The u32 check runs
+            // The value stays a multiple of the recall range. The i32::MAX check runs
             // before the VDF step-capacity check, so that check is not reached.
             c.num_chunks_in_partition =
-                (u64::from(u32::MAX) / c.num_chunks_in_recall_range + 1) * c.num_chunks_in_recall_range;
+                (u64::from(i32::MAX as u32) / c.num_chunks_in_recall_range + 1) * c.num_chunks_in_recall_range;
         },
-        "num_chunks_in_partition"
+        "i32::MAX"
     )]
     fn validate_rejects_runtime_panic_configs(
         #[case] mutate: fn(&mut ConsensusConfig),
@@ -3099,6 +3101,32 @@ mod validate_tests {
         assert!(
             err_str.contains(expected_msg),
             "expected error containing {expected_msg:?}, got: {err_str}"
+        );
+    }
+
+    #[test]
+    fn validate_num_chunks_in_partition_i32_max_boundary() {
+        let max_chunks = u64::from(i32::MAX as u32);
+        let ok_cfg = config_with_consensus(|c| {
+            c.hardforks.fission = None;
+            c.num_chunks_in_partition = max_chunks;
+            c.num_chunks_in_recall_range = max_chunks;
+        });
+        ok_cfg
+            .validate()
+            .expect("num_chunks_in_partition == i32::MAX must be accepted");
+
+        let err_cfg = config_with_consensus(|c| {
+            c.hardforks.fission = None;
+            c.num_chunks_in_partition = max_chunks + 1;
+            c.num_chunks_in_recall_range = max_chunks + 1;
+        });
+        let err = err_cfg
+            .validate()
+            .expect_err("num_chunks_in_partition == i32::MAX + 1 must be rejected");
+        assert!(
+            err.to_string().contains("i32::MAX"),
+            "expected i32::MAX in error, got: {err}"
         );
     }
 

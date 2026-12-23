@@ -46,7 +46,7 @@ fn sha256_blocks(blocks: &[Block], out: &mut [u8]) {
 #[inline]
 pub fn compute_seed_hash(
     address: IrysAddress,
-    partition_offset: std::ffi::c_ulong,
+    partition_offset: u64,
     hash: [u8; SHA_HASH_SIZE],
     irys_chain_id: u64,
 ) -> [u8; SHA_HASH_SIZE] {
@@ -65,7 +65,7 @@ pub fn compute_seed_hash(
 #[inline]
 pub fn compute_entropy_chunk(
     mining_address: IrysAddress,
-    partition_chunk_offset: std::ffi::c_ulong,
+    partition_chunk_offset: u64,
     partition_hash: [u8; SHA_HASH_SIZE],
     iterations: u32,
     chunk_size: usize,
@@ -173,11 +173,34 @@ mod tests {
     fn seed_hash_known_answers(#[case] offset: u64, #[case] chain_id: u64, #[case] expected: &str) {
         let seed = capacity_single::compute_seed_hash(
             kat_address(),
-            offset as std::ffi::c_ulong,
+            offset,
             kat_partition_hash(),
             chain_id,
         );
         assert_eq!(hex(&seed), expected);
+    }
+
+    /// Pins the exact 68-byte little-endian `u64` preimage:
+    /// `SHA256(address[20] || partition_hash[32] || chain_id.to_le_bytes()[8] || partition_offset.to_le_bytes()[8])`,
+    /// including a `partition_offset > u32::MAX` so 32-bit `c_ulong` truncation would fail.
+    #[test]
+    fn seed_hash_pins_68_byte_le_u64_preimage() {
+        let address = kat_address();
+        let partition_hash = kat_partition_hash();
+        let chain_id: u64 = 0x0102_0304_0506_0708;
+        let partition_offset: u64 = u64::from(u32::MAX) + 0x1234_5678;
+
+        let mut preimage = Vec::with_capacity(68);
+        preimage.extend_from_slice(address.as_slice());
+        preimage.extend_from_slice(&partition_hash);
+        preimage.extend_from_slice(&chain_id.to_le_bytes());
+        preimage.extend_from_slice(&partition_offset.to_le_bytes());
+        assert_eq!(preimage.len(), 68);
+
+        let expected: [u8; SHA_HASH_SIZE] = Sha256::digest(&preimage).into();
+        let actual =
+            capacity_single::compute_seed_hash(address, partition_offset, partition_hash, chain_id);
+        assert_eq!(actual, expected);
     }
 
     /// SHA-256 of the 256 KiB entropy chunk, generated from the former C/OpenSSL implementation
@@ -244,7 +267,7 @@ mod tests {
         let mut chunk = Vec::with_capacity(chunk_size);
         compute_entropy_chunk(
             kat_address(),
-            offset as std::ffi::c_ulong,
+            offset,
             kat_partition_hash(),
             iterations,
             chunk_size,
@@ -336,7 +359,7 @@ mod tests {
             #[test]
             fn deterministic(
                 addr_bytes in any::<[u8; 20]>(),
-                partition_offset in any::<std::ffi::c_ulong>(),
+                partition_offset in any::<u64>(),
                 hash_bytes in any::<[u8; 32]>(),
                 chain_id in any::<u64>(),
             ) {
@@ -349,8 +372,8 @@ mod tests {
             #[test]
             fn differs_with_different_offset(
                 addr_bytes in any::<[u8; 20]>(),
-                offset_a in any::<std::ffi::c_ulong>(),
-                offset_b in any::<std::ffi::c_ulong>(),
+                offset_a in any::<u64>(),
+                offset_b in any::<u64>(),
                 hash_bytes in any::<[u8; 32]>(),
                 chain_id in any::<u64>(),
             ) {

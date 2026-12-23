@@ -123,7 +123,7 @@ pub fn entropy(variant: Variant, id: &ChunkId, iterations: u32, buf: &mut Chunk)
 pub fn reference_a(id: &ChunkId, iterations: u32, out: &mut Vec<u8>) {
     irys_c::capacity_single::compute_entropy_chunk(
         irys_types::IrysAddress::from(id.address),
-        id.partition_offset as std::ffi::c_ulong,
+        id.partition_offset,
         id.partition_hash,
         iterations,
         CHUNK_SIZE,
