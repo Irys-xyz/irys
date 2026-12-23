@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797947615535,
+  "lastUpdate": 1798028507951,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -29311,6 +29311,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000092,
             "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d86aec01e9795c84f70495a28cf443d984e47640",
+          "message": "refactor!: Merkle sum tree tx_root, unpadded last-chunk subtrees, TxInclusionProof split, and streaming DataRoot (#1999)\n\n* refactor!: commit total_width in tx_root NotedRoot and remove DataTransactionLedger.block_chunks\n\n* refactor!: Merkle sum tree tx_root, unpadded last-chunk subtrees, TxInclusionProof split, and streaming DataRoot\n\n* fix: address Codex and Grok review findings on #1999\n\n* docs: align spec.md segment-proof rules and block_validation comment with unpadded subtrees\n\n* refactor: rename NotedTree to TxRootTree\n\n* fix: rename TRE test alias to TxRootErr for typos check\n\n* fix: enforce strictly ascending system_ledgers order on V2 headers\n\n* refactor: keep tx-root domain tags on v2\n\n* test(receipt): add 4-layer bytes-free receipt and segment verification test\n\n* test(receipt): tighten receipt verification, JSON, and range coverage\n\n* refactor(data-tree): unify ingress-root/v2 range to half-open [chunk_start, chunk_end)\n\n* docs(data-tree): fix segment index prefix typo and Bundle V2 note in spec",
+          "timestamp": "2026-12-23T12:02:04Z",
+          "tree_id": "46e0dd39967a50737f9afe0b89251f4b78247ed1",
+          "url": "https://github.com/Irys-xyz/irys/commit/d86aec01e9795c84f70495a28cf443d984e47640"
+        },
+        "date": 1798028506362,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007928,
+            "range": "± 0.000527",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.09586,
+            "range": "± 0.00321",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.954195,
+            "range": "± 0.034576",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.436915,
+            "range": "± 0.43253",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065627,
+            "range": "± 0.001965",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 659.003785,
+            "range": "± 8.156891",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 919.527555,
+            "range": "± 34.262686",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.097115,
+            "range": "± 0.002239",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 949.498557,
+            "range": "± 16.394775",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1207.455905,
+            "range": "± 9.441185",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027611,
+            "range": "± 0.000452",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.857653,
+            "range": "± 0.449359",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 178.925972,
+            "range": "± 0.819873",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000002",
             "unit": "ms/iter"
           }
         ]
