@@ -57,7 +57,7 @@ Trusted Inputs:  trusted block hash (32 B, canonical on caller's chain) + networ
 - **Embedded index prefixes & explicit segment count:** Keeping chunk/segment index prefixes inside proof bytes lets chunk paths and chunk-range proofs open chunk roots with zero chunk bytes (rejecting bad paths before hashing or unpacking 256 KiB, ensuring chunk proofs are never 0 bytes, and rejecting wrong-segment replay before climbing). Indexes are validated against caller inputs and never drive the climb. Segment-range verification requires an explicit expected segment count so a malicious server cannot answer a 10-segment request with a valid 2-segment prefix.
 - **WASM-clean data-tree crate & streaming root builder:** Enables gateway JS/WASM SDKs, rejects oversize payloads before hashing, and reduces 5 TiB root-only memory from ~1.34 GB to ~1 KiB (`O(log C)`).
 - **Range-scoped Ingress Tree with per-segment miner binding:** Large transactions span multiple partition slots that no single miner holds, so miners prove only the chunk slice they store. Hashing the miner address into every 4 KiB segment leaf prevents copying public data-tree chunk roots.
-- **Unified half-open `[chunk_start, chunk_end)` across Ingress Proof V2:** Every Ingress Proof V2 interface now uses start-inclusive, end-exclusive `[chunk_start, chunk_end)` bounds — `ingress-root/v2` hashes `be32(chunk_start) ‖ be32(chunk_end)`, matching `ingress-proof/v2/signature`, the 138-byte in-block record, chunk-range proofs, and HTTP `/receipt` query parameters. Mixing `(start, count)` in the root tag with `(start, end)` everywhere else was rejected to eliminate off-by-one conversion bugs.
+- **Unified half-open `[chunk_start, chunk_end)` across Ingress Proof V2:** Every Ingress Proof V2 interface now uses start-inclusive, end-exclusive `[chunk_start, chunk_end)` bounds — `ingress-root/v1` hashes `be32(chunk_start) ‖ be32(chunk_end)`, matching `ingress-proof/v2/signature`, the 138-byte in-block record, chunk-range proofs, and HTTP `/receipt` query parameters. Mixing `(start, count)` in the root tag with `(start, end)` everywhere else was rejected to eliminate off-by-one conversion bugs.
 - **Compact tagged ingress signing (144 B) & compact in-block proofs (138 B):** Retires RLP ingress signing, cleanly binds chain ID, data commitment, range, and anchor, and strips transaction-redundant fields from block headers.
 - **Deterministic ingress coverage, assignee quota & stake-clamped proof count:** Eliminates consensus divergence on overlapping or partial proofs by filling any configured assignee quota first (0 on mainnet), then ranking by width, deterministic tie-breaker, and index; rejects idle proofs; pins the required proof count even on empty Publish ledgers; credits actual bytes and assigns any rounding remainder to the first credited proof.
 
@@ -68,7 +68,7 @@ Trusted Inputs:  trusted block hash (32 B, canonical on caller's chain) + networ
     - *Storing per-block chunk count on the ledger header (`#1997`):* Duplicated the same width three ways and required runtime presence checks across five validation sites.
     - *Cumulative-end notes + total width in the count root:* Added 48 B per proof and three pivot-ordering rules.
     - *Absolute/ledger-relative offsets:* Coupled the transaction root to parent block state (forcing reorgs to rehash identical transaction lists), broke the leaf-0 invariant, and still required cumulative total chunks for empty ledgers.
-- **Keep the all-zero empty root & `v2` domain tags:** Empty ledgers hash to `[0; 32]` directly (skipping the count tag) because empty is semantically identical to uninitialized and preserves V1 genesis and the pinned mainnet genesis digest without a fork switch. The `irys/l1/tx-root/v2/*` tags are kept as-is without a `v3` bump.
+- **Keep the all-zero empty root & normalize pre-release domain tags to `v1`:** Empty ledgers hash to `[0; 32]` directly (skipping the count tag) because empty is semantically identical to uninitialized and preserves V1 genesis and the pinned mainnet genesis digest without a fork switch. All 6 pre-release data-tree tags with no shipped v1 wire predecessor (`data-commitment/v1`, `ingress-root/v1`, `tx-root/v1/{tx-entry,leaf,node,count}`) are normalized to `/v1`, while protocol-object aligned tags (`ingress-proof/v2/signature`, `header/v2/*`) stay `/v2`.
 
 ### 5. V2 Header Commitment & Block Header Proof
 
@@ -125,8 +125,8 @@ Trusted Inputs:  trusted block hash (32 B, canonical on caller's chain) + networ
 
 ### A.1 Normative Revisions & PR / Issue Matrix
 
-- **`origin/master` @ `e73f6b361d` (`#1997`, superseded by `#1999`):** Interim `master` baseline (`block_chunks` in `DataTransactionLedger` / V2 `data_ledger_hash` / `BlockHeaderProof`, `irys/l1/tx-root/v2/*`).
-- **`#1999` (`feat/noted-root-total-width` @ `d9a571112e`, merged into `master`) — NORMATIVE SOURCE:** Zero-based Merkle sum `TxRootTree` (`v2` tags), drops `block_chunks` & leaf step, unpadded last-chunk subtrees, `TxInclusionProof` split, `DataRootBuilder`, explicit `segment_count`, unified `[chunk_start, chunk_end)` in `ingress-root/v2`. All unprefixed pointers below target `d9a571112e`.
+- **`origin/master` @ `e73f6b361d` (`#1997`, superseded by `#1999`):** Interim `master` baseline (`block_chunks` in `DataTransactionLedger` / V2 `data_ledger_hash` / `BlockHeaderProof`).
+- **`#1999` (`feat/noted-root-total-width` @ `d9a571112e`, merged into `master`) — NORMATIVE SOURCE:** Zero-based Merkle sum `TxRootTree`, drops `block_chunks` & leaf step, unpadded last-chunk subtrees, `TxInclusionProof` split, `DataRootBuilder`, explicit `segment_count`, unified `[chunk_start, chunk_end)` in `ingress-root/v1` (normalized from pre-release `/v2` tags). All unprefixed pointers below target `d9a571112e`.
 - **`#2000` (merged into `master`):** Pure-Rust CPU packing fixed-width `u64` / `uint64_t` 68-byte seed preimage & P1-4 config bounds (`U256::MAX - diff >= 2 * factor`, `num_chunks_in_partition <= i32::MAX`).
 - **`#1996` (`feat/chunk-range-client` @ `b1be6ebb96`, active stacked PR, tagged `[#1996]`):** Pending rebase onto `master` (`#1999`); adds `fetch_verified_chunk_range`, `TrustedConsensus`, `ApiError::Coded`, and chunk store selection (`prefer-packed` default).
 - **Checkout note:** Local `crates/data-tree/docs/spec.md` on `feat/tree-v2` (`b3a859072d`) is the retired padded spec; open all referenced docs from `#1999` (`d9a571112e`).
@@ -146,14 +146,14 @@ Conventions: `tagged(t, m) = SHA-256(SHA-256(t) ‖ SHA-256(t) ‖ m)`; `opt(x) 
 | `irys/l1/data-root/v1/segment-leaf` | `segment_bytes` (`1..=segment_size` B exact) |
 | `irys/l1/data-root/v1/node` | `left[32] ‖ right[32]` (64 B) |
 | `irys/l1/data-root/v1/chunk-leaf` | `be32(c) ‖ R_c[32]` (36 B) |
-| `irys/l1/data-commitment/v2` | `data_root[32] ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC)` (50 B) |
+| `irys/l1/data-commitment/v1` | `data_root[32] ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC)` (50 B) |
 | `irys/l1/chunk-key/v1` | `data_commitment[32] ‖ be32(c)` (36 B) |
 | `irys/l1/ingress-root/v1/segment-leaf` | `signer[20] ‖ segment_bytes` |
 | `irys/l1/ingress-root/v1/chunk-leaf` / `node` | `be32(c) ‖ R_c^(S)[32]` (36 B) / `left[32] ‖ right[32]` (64 B) |
-| `irys/l1/ingress-root/v2` | `range_root[32] ‖ D[32] ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B; half-open `[chunk_start, chunk_end)`) |
+| `irys/l1/ingress-root/v1` | `range_root[32] ‖ D[32] ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B; half-open `[chunk_start, chunk_end)`) |
 | `irys/l1/ingress-proof/v2/signature` | `be64(chain_id) ‖ tx_id[32] ‖ D[32] ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root[32] ‖ anchor[32]` (144 B message → 32 B digest; proof ID = `keccak256(digest[32] ‖ sig[65])`, 97 B) |
-| `irys/l1/tx-root/v2/tx-entry` | `be32(ledger_id) ‖ tx_id[32] ‖ data_root[32] ‖ be64(n) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B → 32 B `tx_entry_hash`) |
-| `irys/l1/tx-root/v2/leaf` / `node` / `count` | `tx_entry_hash[32] ‖ be64(w)` (40 B) / `L_h ‖ be64(L_w) ‖ R_h ‖ be64(R_w)` (80 B) / `inner[32] ‖ be32(N)` (36 B; `[0;32]` directly when `N == 0`, skipping count tag) |
+| `irys/l1/tx-root/v1/tx-entry` | `be32(ledger_id) ‖ tx_id[32] ‖ data_root[32] ‖ be64(n) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B → 32 B `tx_entry_hash`) |
+| `irys/l1/tx-root/v1/leaf` / `node` / `count` | `tx_entry_hash[32] ‖ be64(w)` (40 B) / `L_h ‖ be64(L_w) ‖ R_h ‖ be64(R_w)` (80 B) / `inner[32] ‖ be32(N)` (36 B; `[0;32]` directly when `N == 0`, skipping count tag) |
 | `irys/l1/header/v2` & `.../signature` | `chain[32] ‖ detail[32] ‖ system_ledgers[32] ‖ data_ledgers[32]` (128 B); `irys/l1/header/v2/signature` hashes `block_hash[32]` |
 | `irys/l1/header/v2/{chain,detail,state,mining}` | `chain`: `be64(chain_id)‖be64(h)‖prev[32]‖be128(ts_ms)‖be256(cum_diff)‖evm[32]‖miner[20]`; `detail`: `state[32]‖mining[32]`; `state`: `be256(diff)‖be256(prev_cum)‖be128(last_diff_ts_ms)‖last_epoch[32]‖reward_addr[20]‖be256(reward_amt)‖be256(oracle)‖be256(ema)‖be256(treasury)`; `mining`: `sol[32]‖prev_sol[32]‖chunk_hash[32]‖be32(offset)‖part_hash[32]‖opt(be32(lid))‖opt(bytes(tx_path))‖opt(bytes(data_path))‖vdf.{output[32],be64(step),seed[32],next_seed[32],prev_output[32],bytes(checkpoints),bytes(steps),opt(be64(diff)),opt(be64(next_diff))}` |
 | `irys/l1/header/v2/{system-ledger,system-ledgers}` | `be32(lid) ‖ bytes(tx_ids)` / concat of ordered system ledger hashes (strictly ascending `ledger_id` on V2) |

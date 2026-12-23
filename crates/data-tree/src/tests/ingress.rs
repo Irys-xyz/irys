@@ -90,7 +90,7 @@ fn reference_final_root(
     chunk_start: u32,
     chunk_end: u32,
 ) -> IngressRoot {
-    let tag_hash = Sha256::digest(b"irys/l1/ingress-root/v2");
+    let tag_hash = Sha256::digest(b"irys/l1/ingress-root/v1");
     let mut hasher = Sha256::new();
     hasher.update(tag_hash);
     hasher.update(tag_hash);
@@ -1462,7 +1462,7 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
     assert_eq!(ingress_root, expected);
     assert_eq!(
         ingress_root.to_string(),
-        "4a8cfa81f0e344916c2903ca005c65160c2ba012974266ddf93b53d8472651ce"
+        "b62e7b0be601bfe27cda5131f9ffdf764297c79ae4765a6fb4d0e191117ec9f2"
     );
 
     let ingress_path = chunk_root_item(chunk_index, &signer_root);

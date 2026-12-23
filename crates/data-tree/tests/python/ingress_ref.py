@@ -33,11 +33,11 @@ import sys
 NAME_SEGMENT_LEAF = "irys/l1/data-root/v1/segment-leaf"
 NAME_NODE = "irys/l1/data-root/v1/node"
 NAME_CHUNK_LEAF = "irys/l1/data-root/v1/chunk-leaf"
-NAME_DATA_COMMITMENT = "irys/l1/data-commitment/v2"
+NAME_DATA_COMMITMENT = "irys/l1/data-commitment/v1"
 NAME_INGRESS_SEGMENT_LEAF = "irys/l1/ingress-root/v1/segment-leaf"
 NAME_INGRESS_CHUNK_LEAF = "irys/l1/ingress-root/v1/chunk-leaf"
 NAME_INGRESS_NODE = "irys/l1/ingress-root/v1/node"
-NAME_INGRESS_ROOT = "irys/l1/ingress-root/v2"
+NAME_INGRESS_ROOT = "irys/l1/ingress-root/v1"
 
 
 def sha256(data):
@@ -362,19 +362,19 @@ def spec_section_10_self_check():
 
     printed_testing = {
         1: ("dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5",
-            "d7db6cb5dbd8f18ef7909908f608c4527f1ac38314a11f3b4a2f06726e284d4a"),
+            "5bbeeeea7fbf4174b12310a8d12987939697b1428fdd7cf5a55dca3034ddfaf8"),
         8: ("7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49",
-            "a1968637b883542680d8e3ea89860693dc174ecd3a54d7a0d7f68642f29cb3c4"),
+            "0cc6fa3cf21b3bd0163e0a6735f9f68624eb6bf7ba77685d6e4198834e7df0af"),
         9: ("d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3",
-            "ff10ee1796e0879d3810532318b91751c2eee2b9fedb982d73d5c21a281dbe52"),
+            "c5d034b31ddc319ac3e6ba17668a97d723ad3f28945fd0e895a3ac22197516c5"),
         32: ("4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
-             "69a78b2153f6e91a3e66f8176d6334f273510355a1ee5e94933588c1505b5be2"),
+             "2bb770531aa0350bcaf6c070eae07dad9c4c90b0372bfeb97440b4fa3f8ce34b"),
         33: ("7a30db5bcdad151f8fb0d45628ad38e5cac50045d6ae4ced02756d9a934e6755",
-             "fcf4a2f5fae927bbfabcb757ac7e468295589b819ce6b7c5dd09258560bbf787"),
+             "37c3053d49fd87e524445f0e62ebde3cb68f0f42bc1dd3cb3f743d88f43f7790"),
         112: ("a6f282feab927c626bb97531beaaff8fa33eaaf7ca42a0a0d2b33f5f96d3ae82",
-              "75fd3aaff9bcb8057e1052706ddf17f193ba8543e30f4f1683127e6b7945dc8b"),
+              "d5f274c9e26bfa600debce8ae95a51871a7f6155ad8bf0bc616c61e00eb53598"),
         157: ("5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903",
-              "7e6fe027aaa70f9d22ad518fd42a8fd9d97e649f2772f6c9996392f75a91f885"),
+              "c1ec5696016e5db87c5a9b5246abc1a5297cf8a55b4cd4082e25fce6e51d64cc"),
     }
     for n, (want_root, want_commitment) in printed_testing.items():
         _, _, root, commitment = roots(testing, plain_data(n))
@@ -382,23 +382,23 @@ def spec_section_10_self_check():
         expect(f"testing commitment n={n}", commitment, want_commitment)
     printed_mainnet = {
         1: ("dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5",
-            "178c2278fa0445dc236f5af15b7012e3252da7dbfaa3d62e543708ae48ca7512"),
+            "bc7ee6e7a1ca2db165abd0057e43143289d1351c1bdca292706395f1901d488b"),
         4095: ("d2ca8e20e74b080cfec5dab1d520269af4bcbd85b777de33359aed64254b27dc",
-               "2b5731733dacb7cbc3c14b3f2562343bddabfc219d16be4f7a76d495ac1c999f"),
+               "f4401c8df4d729ac1dd5221f27c9526b53c91fc776dafba9fdb3dcecd8e6f36b"),
         4096: ("f55095c26b395c04fe3f93bf3ff648564770b0f3b787dc66f89d22f9eca1c2e3",
-               "0c896726c5613aa5b210cadc9c0fcee78dea7fa1b97ade4cea8c10524919e330"),
+               "15d2ee7d5f6e5cc94101948782428e1ba8fa5c0010ae75d8c3afb33a796b1a73"),
         4097: ("a4d17438d154b815ff1f526f73ff67b5a03fc7670e1bedc8d23d2974b6869f16",
-               "e74a0e53f333dd859f61eb121e215971b03812eb726c578834cc7ef8305026aa"),
+               "bf08f03ecdd426067d010d3a0486cd656a05b0bd6fd01a14a4d5d51be1c41dc8"),
         262143: ("c843ec0da8fa1c48315f51fdc55dae90e48a9663cbd879448bcc0648ba7f3d22",
-                 "1f5a47b9fb23910a0ce1344e9b7c643c7c605ec6a54a29004ae0bceb851f1366"),
+                 "9ac8618c97bd5e1785a30096dd9d64724ef143d2a7eb41c6f5f2848a01db6686"),
         262144: ("d775a5ca8d6b94197bfa1217233194c3edbba1984c8571383947228a6fd0c3ef",
-                 "700064c0b96561131e090315d2f4bfcb2658e14935a6f179116103ce3517d054"),
+                 "e5b42ea47fbdfd99421c5831c3c2107d34a20e8a51bcb4d4b1ad1ece95728a71"),
         262145: ("2b44582c7a324f0af64da58a0745107bfa00e442bd984ff21e321180f15e6cf2",
-                 "7b2e4b28860a46083e0d9cb42a778b3b44c73a74c32c3033b472d2a2a70f6102"),
+                 "edbe837eda6658c0f6eb12bd2f4c7668a2a884af8a85e66567ef7af21be596c9"),
         917504: ("4f8056329fd6acfddfe3b0d676dfacecac76ce3b6fca403e91f31993e932baa7",
-                 "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42"),
+                 "d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d"),
         1310720: ("ce139d506bd3d9486a2bad5f5a3dd44465d6aa00a0ceabbef60e1deb4552b71c",
-                  "5563822a608ed6e6e0b0b507c19ea60a191e96f663fa4204419d605347bea06a"),
+                  "c2f6cc7b24251addc2119ce89a7c2934395dfff09deb2b1bb2180d44729135b5"),
     }
     for n, (want_root, want_commitment) in printed_mainnet.items():
         _, _, root, commitment = roots(mainnet, plain_data(n))
@@ -437,11 +437,11 @@ def spec_section_10_self_check():
         (testing,
          "6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180",
          "d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c",
-         "f81de01ab520ad68b9de19b70163fcc92fcdcc4f6244d83ae21ef1806606ad54"),
+         "740efa5e6cd42a88ed78922d2442cb3789e465ffc66d0304a6c9ab9f8a104455"),
         (mainnet,
          "53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89",
          "4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b",
-         "36cb831e1942a7aecaa0a076ff3428f2e4cd4a04e5d55dc32e6c8e1890f3a6cc"),
+         "d533674cd70f698dadf3bb541104f7e35a34d4b7091f3bf16d49a567201698b2"),
     ]
     for geometry, want_final_root, want_range_root, want_ingress_root in printed_ingress:
         n = geometry.chunk_size + 1

@@ -8,7 +8,7 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42",
+      "data_commitment": "d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d",
       "chunks": [
         {
           "chunk_index": 0,
@@ -25,7 +25,7 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42",
+      "data_commitment": "d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d",
       "chunks": [
         {
           "chunk_index": 0,
@@ -46,7 +46,7 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42",
+      "data_commitment": "d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d",
       "chunks": [
         {
           "chunk_index": 0,
@@ -75,7 +75,7 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42",
+      "data_commitment": "d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d",
       "chunks": [
         {
           "chunk_index": 0,
@@ -344,7 +344,7 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42",
+      "data_commitment": "d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d",
       "chunks": [
         {
           "chunk_index": 3,
@@ -365,7 +365,7 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "5152a7099a3f6872894102c6a616217411deb28be554a15287be3b6544b25d42",
+      "data_commitment": "d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d",
       "chunks": [
         {
           "chunk_index": 2,

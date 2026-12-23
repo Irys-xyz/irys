@@ -104,17 +104,17 @@ impl TxRootTreeDomain for VectorTxRootDomain {
     }
 
     fn leaf_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v2/leaf");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/leaf");
         &DOMAIN
     }
 
     fn node_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v2/node");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/node");
         &DOMAIN
     }
 
     fn count_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v2/count");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/count");
         &DOMAIN
     }
 }
@@ -807,7 +807,7 @@ fn forged_noted_root(
         "a forged proof is whole steps"
     );
     let mut inner = tagged_digest(
-        "irys/l1/tx-root/v2/leaf",
+        "irys/l1/tx-root/v1/leaf",
         &[&entry_value, &entry_width.to_be_bytes()],
     );
     let mut width = entry_width;
@@ -827,7 +827,7 @@ fn forged_noted_root(
         );
         inner = match side {
             ForgedSiblingSide::Left => tagged_digest(
-                "irys/l1/tx-root/v2/node",
+                "irys/l1/tx-root/v1/node",
                 &[
                     sibling.as_bytes(),
                     &sibling_width.to_be_bytes(),
@@ -836,7 +836,7 @@ fn forged_noted_root(
                 ],
             ),
             ForgedSiblingSide::Right => tagged_digest(
-                "irys/l1/tx-root/v2/node",
+                "irys/l1/tx-root/v1/node",
                 &[
                     inner.as_bytes(),
                     &width.to_be_bytes(),
@@ -850,7 +850,7 @@ fn forged_noted_root(
     assert!(steps.next().is_none(), "the path has no step left");
     let count = u32::try_from(leaf_count).expect("a forged vector count fits u32");
     tagged_digest(
-        "irys/l1/tx-root/v2/count",
+        "irys/l1/tx-root/v1/count",
         &[inner.as_bytes(), &count.to_be_bytes()],
     )
 }

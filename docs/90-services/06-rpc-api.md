@@ -183,7 +183,7 @@ and a different `dataSize` are different data. A client computes the commitment 
 `dataRoot` and `dataSize` and the chain's geometry:
 
 ```text
-data_commitment = tagged_hash("irys/l1/data-commitment/v2",
+data_commitment = tagged_hash("irys/l1/data-commitment/v1",
                               data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
 ```
 
