@@ -765,7 +765,7 @@ ingress chunk path   = be32(c) ‖ R_c^(S) ‖ range siblings of r        36 + 3
 ingress segment path = signer-bound in-chunk siblings (d) ‖ ingress chunk path
 ```
 
-where `d = depth(j, s)` for the chunk's real segment count `s = ceil(chunk_len(n, c) / segment_size)`. An ingress segment path has no `be16(s)`. The paired `data_path` is the §5 single-segment proof, which starts with `be16(s)`. `be32(c)` is the absolute chunk index. The range siblings are the RFC siblings for `(r, chunk_count)`, leaf to root. The path is never empty.
+where `d = depth(j, s)` for the chunk's real segment count `s = ceil(chunk_len(n, c) / segment_size)`. An ingress segment path has no `be16(j)`. The paired `data_path` is the §5 single-segment proof, which starts with `be16(j)`. `be32(c)` is the absolute chunk index. The range siblings are the RFC siblings for `(r, chunk_count)`, leaf to root. The path is never empty.
 
 `ingress_path_from_chunk_roots` builds the ingress chunk path from `chunk_start`, `c` and the signer chunk roots of the whole range. It needs no chunk bytes.
 
@@ -854,7 +854,7 @@ The node proof id is `keccak256(digest ‖ signature[65])`. The 65 bytes are `be
 
 The tree is generic over three caller-supplied tagged-hash names: leaf, node, and count root (`TxRootTreeDomain`). One domain container supplies all three. A built tree and its verifier use the same container, so the domain is fixed by type.
 
-The Bundle V2 codec in the gateway uses the generic `TxRootTree` construction. It sizes leaves in bytes and uses `irys/bundle/root/v1/leaf`, `irys/bundle/root/v1/node`, and `irys/bundle/root/v1/count`. Each verifier rebuilds every leaf value from its complete preimage.
+The gateway's Bundle V2 codec maintains its own separate bundle-index tree outside this crate and does not share the L1 `tx_root` tags.
 
 The node ledger `tx_root` uses `TxRootTree<TxRootDomain>`. A leaf value is the tx-entry hash. A leaf width is `ceil(data_size / chunk_size)`, so subtree widths are zero-based chunk counts inside the block ledger. The names are `irys/l1/tx-root/v2/leaf`, `irys/l1/tx-root/v2/node`, and `irys/l1/tx-root/v2/count`. The builder rejects a chunk size of 0 and a data size of 0 before it builds a leaf. Geometry comes from trusted consensus configuration. The gateway bundle root does not use these names.
 
