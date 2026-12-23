@@ -14,7 +14,7 @@ import hashlib
 import json
 from pathlib import Path
 
-NAME_DATA_COMMITMENT = "irys/l1/data-commitment/v2"
+NAME_DATA_COMMITMENT = "irys/l1/data-commitment/v1"
 NAME_SIGNATURE = "irys/l1/ingress-proof/v2/signature"
 MESSAGE_LEN = 8 + 32 + 32 + 4 + 4 + 32 + 32
 

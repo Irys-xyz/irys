@@ -666,16 +666,16 @@ mod tests {
     fn pinned_vector_signature(name: &str) -> (&'static str, &'static str) {
         match name {
             "testing-one-chunk" => (
-                "29d40e8c54e8518d825cd6d97f141b83dcac28d4b197100a257f4194559503f14ac4e79e25a2e9f2e00e0a07e73f19f8c174c794dd33ece4cc278029a73043c71b",
-                "196bd20f622beff4dab837a45935dad126f05f33e11cbcdf86c64ef3d68c5c23",
+                "48be4d9b64dec07218243372e2af953142e53816dab37c06c892fa37a4b2c984159694332bfe7feab9ee173ad84563501dacafbe5a32ca172aadd2e919d5e7041c",
+                "ab62f83d0bda5312ad1c01f7764f17d4f24574b7a3c92e3453a9687d736ecbab",
             ),
             "mainnet-partial" => (
-                "195f02ea58e745471c249a7595c3ef46ac78d6edd83748ad17e0627c99f6575a21cdeac5232c890e21ee99a210cfbb9fddf60fe00f330b1a777109140baa4e501b",
-                "5e83583998069deb50169b2732a0f68bf647722e20ab0472a67ea4f27f4c538b",
+                "2d3efcbe4f942216a487089607915921097693502c89922a74450e3d5f770a7a796eeb427dcb4a7eab0bc216b8ac89eeaa2a80f9adf496c404d5acaf503ecb4b1c",
+                "07896802de5a5eeff77be86bf4bd9715c043a453521bd301c9e94ec2c2a214b7",
             ),
             "wide-chain-and-range" => (
-                "fba44c13f3adb5be65e16846edba2eb423caa78ffdc03b2854ff6ad8b8b6383a76825cae38b0591f234697fa689eb2a837521de0ad388d3c4c68ee52f76b30d01c",
-                "27b000a141d93a0abe8ec2795efe29c06c47a093d43d9f6758bfcca8da8bc0f9",
+                "6fbb4f61291fc538ff85e497c412ccc63e9c72040ff3fb1efa9321baad44574d3b82772b05b52eb2b9801e7aea92084215b82fa4cc895a70a7d8429f5f2fd5e71c",
+                "d0e3f423baaa6e7fbede01b8d42722d6eccabbc579865b97ade3c3f40ae00757",
             ),
             other => panic!("no pinned signature for {other}"),
         }

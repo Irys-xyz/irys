@@ -21,11 +21,11 @@ const LEAF_TAG: &str = "irys/l1/data-root/v1/segment-leaf";
 const NODE_TAG: &str = "irys/l1/data-root/v1/node";
 const CHUNK_KEY_TAG: &str = "irys/l1/chunk-key/v1";
 const CHUNK_LEAF_TAG: &str = "irys/l1/data-root/v1/chunk-leaf";
-const COMMITMENT_TAG: &str = "irys/l1/data-commitment/v2";
+const COMMITMENT_TAG: &str = "irys/l1/data-commitment/v1";
 const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-root/v1/segment-leaf";
 const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-root/v1/chunk-leaf";
 const INGRESS_NODE_TAG: &str = "irys/l1/ingress-root/v1/node";
-const INGRESS_ROOT_TAG: &str = "irys/l1/ingress-root/v2";
+const INGRESS_ROOT_TAG: &str = "irys/l1/ingress-root/v1";
 const INGRESS_PROOF_SIGNATURE_TAG: &str = "irys/l1/ingress-proof/v2/signature";
 
 /// Three caller-selected names for the generic offset-annotated tree (spec §13).
@@ -37,9 +37,9 @@ pub(crate) struct NotedDomain {
 
 /// Node `tx_root` domain used by the shared noted-tree vectors.
 pub(crate) const TEST_NOTED_DOMAIN: NotedDomain = NotedDomain {
-    leaf: "irys/l1/tx-root/v2/leaf",
-    node: "irys/l1/tx-root/v2/node",
-    count: "irys/l1/tx-root/v2/count",
+    leaf: "irys/l1/tx-root/v1/leaf",
+    node: "irys/l1/tx-root/v1/node",
+    count: "irys/l1/tx-root/v1/count",
 };
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).

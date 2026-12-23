@@ -25,7 +25,7 @@ validate.
 For transaction `tx` in `ledger_id`, define:
 
 ```text
-entry = tagged_hash("irys/l1/tx-root/v2/tx-entry",
+entry = tagged_hash("irys/l1/tx-root/v1/tx-entry",
   be32(ledger_id)
   || tx.id[32]
   || data_root[32]
@@ -69,8 +69,8 @@ Let `N` be the transaction count. For each transaction in ledger order:
 ```text
 width = ceil(data_size / chunk_size)
 
-leaf = tagged_hash("irys/l1/tx-root/v2/leaf", entry || be64(width))
-node = tagged_hash("irys/l1/tx-root/v2/node",
+leaf = tagged_hash("irys/l1/tx-root/v1/leaf", entry || be64(width))
+node = tagged_hash("irys/l1/tx-root/v1/node",
   left_hash || be64(left_width) || right_hash || be64(right_width))
 ```
 
@@ -80,7 +80,7 @@ above `u32::MAX`, and a total width overflow. It combines leaves with the
 RFC 9162 split. For a non-empty tree:
 
 ```text
-tx_root = tagged_hash("irys/l1/tx-root/v2/count",
+tx_root = tagged_hash("irys/l1/tx-root/v1/count",
   inner_root || be32(N))
 ```
 

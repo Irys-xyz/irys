@@ -709,13 +709,13 @@ fn reference_rederives_every_printed_ingress_value() {
             Geometry::new(32, 4).unwrap(),
             "6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180",
             "d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c",
-            "f81de01ab520ad68b9de19b70163fcc92fcdcc4f6244d83ae21ef1806606ad54",
+            "740efa5e6cd42a88ed78922d2442cb3789e465ffc66d0304a6c9ab9f8a104455",
         ),
         (
             Geometry::new(262_144, 64).unwrap(),
             "53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89",
             "4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b",
-            "36cb831e1942a7aecaa0a076ff3428f2e4cd4a04e5d55dc32e6c8e1890f3a6cc",
+            "d533674cd70f698dadf3bb541104f7e35a34d4b7091f3bf16d49a567201698b2",
         ),
     ] {
         let (n, cs) = (g.chunk_size + 1, to_usize(g.chunk_size));
@@ -1571,7 +1571,7 @@ mod differential {
                 msg.push(e.metadata_format);
                 assert_eq!(msg.len(), 85);
                 (
-                    reference::tagged_hash("irys/l1/tx-root/v2/tx-entry", &msg),
+                    reference::tagged_hash("irys/l1/tx-root/v1/tx-entry", &msg),
                     e.data_size.div_ceil(e.chunk_size),
                 )
             })
