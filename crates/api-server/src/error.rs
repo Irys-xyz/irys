@@ -4,6 +4,9 @@ use serde::Serialize;
 
 use actix_web::http::StatusCode;
 
+pub const CACHE_CHUNK_LIMIT_ERROR_CODE: &str = "cache_chunk_limit";
+pub const PLACEMENT_SEARCH_STOPPED_ERROR_CODE: &str = "placement_search_stopped";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("No ID found: {id} - {err}")]
@@ -33,12 +36,25 @@ pub enum ApiError {
     Custom(String),
     #[error("{0}")]
     CustomWithStatus(String, StatusCode),
+    #[error("{message}")]
+    Coded {
+        message: String,
+        code: &'static str,
+        status: StatusCode,
+    },
 }
 
 impl ApiError {
     /// Helper method for converting eyre errors to canonical chain errors
     pub fn canonical_chain_error(err: impl std::fmt::Display) -> Self {
         Self::CanonicalChainError(err.to_string())
+    }
+
+    pub const fn error_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Coded { code, .. } => Some(code),
+            _ => None,
+        }
     }
 }
 
@@ -56,7 +72,7 @@ impl ResponseError for ApiError {
             Self::InvalidBlockParameter { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidTransactionVersion { .. } => StatusCode::BAD_REQUEST,
             Self::Custom(_) => StatusCode::BAD_REQUEST,
-            Self::CustomWithStatus(_, sc) => *sc,
+            Self::CustomWithStatus(_, sc) | Self::Coded { status: sc, .. } => *sc,
         }
     }
 
@@ -64,10 +80,13 @@ impl ResponseError for ApiError {
         #[derive(Serialize)]
         struct ErrorResponse {
             error: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            code: Option<&'static str>,
         }
 
         let error_response = ErrorResponse {
             error: self.to_string(),
+            code: self.error_code(),
         };
 
         let body = serde_json::to_string(&error_response).unwrap();

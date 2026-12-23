@@ -1,11 +1,12 @@
 use crate::{ApiState, error::ApiError};
 use actix_web::{
-    HttpResponse,
+    HttpRequest, HttpResponse,
     http::header::ContentType,
     web::{self},
 };
 
 use actix_web::http::StatusCode;
+use irys_domain::{ChunkProvider, ChunkStoreOrder};
 use irys_types::{ChunkFormat, DataCommitment, H256};
 use serde::Deserialize;
 use tracing::debug;
@@ -65,23 +66,68 @@ fn parse_data_commitment(text: &str) -> Result<DataCommitment, ApiError> {
     Ok(DataCommitment(H256(hash)))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ChunkFormatQuery {
+    /// `prefer-packed`, `prefer-unpacked`, `unpacked`, or `packed`.
+    /// Absent means `prefer-packed`.
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// The `format` query selects a store. It does not unpack.
+fn parse_chunk_format(value: Option<&str>) -> Result<ChunkStoreOrder, ApiError> {
+    match value {
+        None | Some("prefer-packed") => Ok(ChunkStoreOrder::PreferPacked),
+        Some("prefer-unpacked") => Ok(ChunkStoreOrder::PreferUnpacked),
+        Some("unpacked") => Ok(ChunkStoreOrder::Unpacked),
+        Some("packed") => Ok(ChunkStoreOrder::Packed),
+        Some(other) => Err((
+            format!("unknown chunk format \"{other}\""),
+            StatusCode::BAD_REQUEST,
+        )
+            .into()),
+    }
+}
+
 /// Chunk `offset` of the data with `data_commitment`.
 ///
 /// Data is keyed by the data commitment, which fixes the tree root and the
-/// data size. The lookup is a point lookup: the local placements of the
-/// commitment, then the chunk cache row of the commitment.
+/// data size. `format` selects the storage module, the chunk cache, or a
+/// preference between them. The route returns the stored bytes. It does not
+/// unpack.
 pub async fn get_chunk_by_data_commitment_offset(
-    state: web::Data<ApiState>,
+    request: HttpRequest,
     path: web::Path<DataCommitmentChunkApiPath>,
+    query: web::Query<ChunkFormatQuery>,
 ) -> Result<HttpResponse, ApiError> {
+    let provider = chunk_provider(&request)?;
     let ledger = crate::routes::parse_ledger_id(path.ledger_id)?;
     let data_commitment = parse_data_commitment(&path.data_commitment)?;
+    let order = parse_chunk_format(query.format.as_deref())?;
 
-    data_commitment_chunk_response(state.chunk_provider.get_chunk_by_commitment(
+    data_commitment_chunk_response(provider.get_chunk_by_commitment_with_order(
         ledger,
         data_commitment,
         path.offset.into(),
+        order,
     ))
+}
+
+/// The node stores [`ApiState`]. A route test stores the provider alone.
+/// Both call this handler.
+fn chunk_provider(request: &HttpRequest) -> Result<&ChunkProvider, ApiError> {
+    if let Some(state) = request.app_data::<web::Data<ApiState>>() {
+        return Ok(state.chunk_provider.as_ref());
+    }
+    #[cfg(test)]
+    if let Some(provider) = request.app_data::<web::Data<ChunkProvider>>() {
+        return Ok(provider.get_ref());
+    }
+    Err((
+        "chunk provider is not configured",
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+        .into())
 }
 
 /// HTTP response for a data commitment chunk lookup.
@@ -160,5 +206,182 @@ mod tests {
     async fn storage_error_is_an_internal_error() {
         let error = data_commitment_chunk_response(Err(eyre::eyre!("disk"))).expect_err("error");
         assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// One commitment stored in both the packed storage module (0x11) and the
+    /// unpacked cache (0x22), so the wire body names the store.
+    struct StoredCommitment {
+        provider: std::sync::Arc<irys_domain::ChunkProvider>,
+        commitment: DataCommitment,
+        _tmp: irys_testing_utils::utils::tempfile::TempDir,
+    }
+
+    fn stored_commitment() -> StoredCommitment {
+        use irys_database::DatabaseProviderTestExt as _;
+        use irys_database::db::DatabaseProviderCacheExt as _;
+        use irys_testing_utils::TempDirBuilder;
+        use irys_types::{
+            Base64, Config, ConsensusConfig, ConsensusOptions, DataLedger, DataTransactionLedger,
+            LedgerChunkOffset, LedgerChunkRange, NodeConfig, PartitionChunkOffset, UnpackedChunk,
+            ii, irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
+            partition_chunk_offset_ie, partition_packing::PartitionPacking,
+        };
+        use std::sync::{Arc, RwLock};
+
+        let tmp = TempDirBuilder::new()
+            .prefix("chunk-format-route")
+            .with_tracing()
+            .build();
+        let mut consensus = ConsensusConfig::testing();
+        consensus.chunk_size = 32;
+        consensus.num_chunks_in_partition = 10;
+        consensus.entropy_packing_iterations = 1;
+        if let Some(fission) = consensus.hardforks.fission.as_mut() {
+            fission.entropy_packing_iterations = 1;
+        }
+        let config = Config::new_with_random_peer_id(NodeConfig {
+            consensus: ConsensusOptions::Custom(consensus),
+            base_directory: tmp.path().to_path_buf(),
+            ..NodeConfig::testing()
+        });
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let bytes = vec![0x11_u8; config.consensus.chunk_size as usize];
+        let tx = signer
+            .create_transaction(bytes, H256::zero())
+            .expect("transaction");
+        let tx = signer.sign_transaction(tx).expect("sign");
+        let chunks = tx.data_chunks().expect("one chunk");
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let db = irys_database::DatabaseProvider::for_testing(
+            &tmp.path().join("irys_db"),
+            &tmp.path().join("irys_db").join("cache"),
+        )
+        .expect("db");
+
+        let info = irys_domain::StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash: H256::zero(),
+                miner_address: irys_types::IrysAddress::ZERO,
+                ledger_id: Some(u32::from(DataLedger::Publish)),
+                slot_index: Some(0),
+                packing: PartitionPacking::Sha256Matrix { iterations: 1 },
+            }),
+            submodules: vec![(partition_chunk_offset_ie!(0, 10), "hdd0".into())],
+        };
+        let module = irys_domain::StorageModule::new(&info, &config).expect("module");
+        module.pack_with_zeros();
+        let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .expect("tx root");
+        let range = LedgerChunkRange(ledger_chunk_offset_ii!(0, 0));
+        module
+            .index_transaction_data(&tx.header, &proofs[0].proof, range, 0, DataLedger::Publish)
+            .expect("index");
+        for chunk in &chunks {
+            module.write_data_chunk(chunk).expect("write");
+        }
+        module.sync_pending_chunks().expect("sync");
+
+        let cached = UnpackedChunk {
+            bytes: Base64(vec![0x22_u8; chunks[0].bytes.0.len()]),
+            ..chunks[0].clone()
+        };
+        let geometry = config.data_tree_geometry();
+        db.update_cache_eyre(|write| {
+            irys_database::cache_data_root(write, &tx.header, None, &geometry)?;
+            irys_database::cache_chunk(write, &cached, &geometry)?;
+            Ok(())
+        })
+        .expect("cache");
+
+        let provider = Arc::new(irys_domain::ChunkProvider::new(
+            config,
+            irys_domain::StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![Arc::new(
+                module,
+            )]))),
+            db,
+        ));
+        StoredCommitment {
+            provider,
+            commitment,
+            _tmp: tmp,
+        }
+    }
+
+    #[actix_web::test]
+    async fn chunk_format_on_the_real_handler_selects_the_store() {
+        // Break: this handler ignores `format` and always uses PreferPacked.
+        use irys_types::DataLedger;
+
+        let fixture = stored_commitment();
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::from(std::sync::Arc::clone(&fixture.provider)))
+                .route(
+                    "/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}",
+                    web::get().to(get_chunk_by_data_commitment_offset),
+                ),
+        )
+        .await;
+        let ledger = u32::from(DataLedger::Publish);
+        let app = &app;
+        let call = |uri: String| async move {
+            let response =
+                test::call_service(app, test::TestRequest::get().uri(&uri).to_request()).await;
+            let status = response.status();
+            let body = test::read_body(response).await;
+            (status, String::from_utf8(body.to_vec()).expect("utf8"))
+        };
+
+        for (format, want_packed) in [
+            (None, true),
+            (Some("prefer-packed"), true),
+            (Some("prefer-unpacked"), false),
+            (Some("unpacked"), false),
+            (Some("packed"), true),
+        ] {
+            let query = format.map_or_else(String::new, |v| format!("?format={v}"));
+            let uri = format!(
+                "/chunk/data-commitment/{ledger}/{}/0{query}",
+                fixture.commitment
+            );
+            let (status, body) = call(uri).await;
+            let label = format!("format={format:?} want_packed={want_packed}");
+            let (wire_type, byte) = if want_packed {
+                ("packed", 0x11_u8)
+            } else {
+                ("unpacked", 0x22_u8)
+            };
+            assert_eq!(status, StatusCode::OK, "{label}: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("chunk json");
+            assert_eq!(json["type"], wire_type, "{label}: {body}");
+            let chunk: ChunkFormat = serde_json::from_str(&body).expect("chunk format");
+            let bytes = match (&chunk, want_packed) {
+                (ChunkFormat::Packed(chunk), true) => &chunk.bytes.0,
+                (ChunkFormat::Unpacked(chunk), false) => &chunk.bytes.0,
+                _ => panic!("{label}: wrong variant {chunk:?}"),
+            };
+            assert_eq!(bytes, &vec![byte; 32], "{label}");
+        }
+
+        let (status, body) = call(format!(
+            "/chunk/data-commitment/{ledger}/{}/0?format=raw",
+            fixture.commitment
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("unknown chunk format"), "{body}");
+
+        let (status, body) = call(format!(
+            "/chunk/data-commitment/{ledger}/{}/0",
+            H256::repeat_byte(9)
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("Chunk not found"), "{body}");
     }
 }

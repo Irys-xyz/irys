@@ -1,0 +1,41 @@
+{
+  "geometry": {
+    "chunk_size": 32,
+    "segments_per_chunk": 4,
+    "segment_size": 8
+  },
+  "blob_size": 9613,
+  "blob_sha256": "11f8306d3677fc7b24ea631cbacea279073bf8d45ac14582607515d885176b94",
+  "item_id": "7sLGE5ufobFnQPcfRp2kudmCEGSiqE3LTooEKE921L21",
+  "id_encoding": "bs58",
+  "ranges": [
+    {
+      "name": "outer_header",
+      "start": 0,
+      "len": 396,
+      "covers": "Outer bundle header and header index. crosses chunk boundaries from chunk 0 through chunk 12",
+      "sha256": "dd44461a89f92ca7e96a65e5773bb600f5465fb866a81ba6508d8d9c03a47ce4"
+    },
+    {
+      "name": "inner_bundle",
+      "start": 650,
+      "len": 8963,
+      "covers": "Whole carrier payload (the inner bundle). crosses chunk boundaries from chunk 20 through chunk 300; ends on the last byte; crosses the 256-chunk window boundary at byte 8192",
+      "sha256": "15e9c67e4f30e242b2c733c5807baeb36a4ce488f03aeb9f8bdbd4f94b037021"
+    },
+    {
+      "name": "item",
+      "start": 7800,
+      "len": 800,
+      "covers": "Target item, envelope and body. crosses chunk boundaries from chunk 243 through chunk 268; crosses the 256-chunk window boundary at byte 8192",
+      "sha256": "63fbeec4b8b7cbbdad291926d23d5c7f54e3fa013ca18817de0d5317c197ffa6"
+    },
+    {
+      "name": "inside_chunk",
+      "start": 7808,
+      "len": 8,
+      "covers": "One segment of the target item at the start of a chunk. inside chunk 244",
+      "sha256": "1d26eb922cea000501cb6c5725e39d95819782e3be0fe7fa79fed32c64cd7586"
+    }
+  ]
+}

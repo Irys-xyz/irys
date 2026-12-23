@@ -12,8 +12,9 @@ pub mod ext;
 pub use ext::ApiClientExt;
 pub mod receipt;
 pub use receipt::{
-    HttpTrustedChain, ReceiptClientError, TrustedCanonicalBlock, TrustedChain, TrustedReceipt,
-    VerifiedReceipt,
+    ByteRangeError, HttpTrustedChain, MAX_VERIFIED_CHUNK_RANGE_BYTES, ReceiptClientError,
+    TrustedCanonicalBlock, TrustedChain, TrustedConsensus, TrustedPacking, TrustedReceipt,
+    VerifiedDataRange, VerifiedReceipt, chunk_range_for_bytes,
 };
 
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,13 +26,19 @@ const ERROR_BODY_PREVIEW_BYTES: usize = 512;
 /// value and the configured peer response limit.
 pub(crate) const TX_RECEIPT_RESPONSE_CAP: u64 = 64 * 1024;
 
-fn error_body_preview(text: &str) -> &str {
+pub(crate) fn error_body_preview(text: &str) -> &str {
     if text.len() <= ERROR_BODY_PREVIEW_BYTES {
         text
     } else {
         let end = text.floor_char_boundary(ERROR_BODY_PREVIEW_BYTES);
         &text[..end]
     }
+}
+
+/// Status and body from one capped GET. The body is at most `cap` bytes.
+pub(crate) struct CappedBody {
+    pub status: StatusCode,
+    pub body: Vec<u8>,
 }
 
 /// A JSON body, an empty 200, or a 404. Callers decide which of the last two
@@ -57,13 +64,21 @@ pub fn peer_base_url(peer: SocketAddr) -> Result<Url> {
     Ok(url)
 }
 
-fn extend_url(base: &Url, segments: &[&str]) -> Result<Url> {
+pub(crate) fn extend_url(base: &Url, segments: &[&str]) -> Result<Url> {
     let mut url = base.clone(); // clone: Url has no borrow-friendly path_segments_mut API
     url.path_segments_mut()
         .map_err(|()| eyre::eyre!("URL cannot be a base: {}", base))?
         .pop_if_empty()
         .extend(segments);
     Ok(url)
+}
+
+pub(crate) fn receipt_ledger_name(ledger: irys_types::DataLedger) -> Result<&'static str> {
+    match ledger {
+        irys_types::DataLedger::Submit => Ok("submit"),
+        irys_types::DataLedger::Publish => Ok("publish"),
+        _ => eyre::bail!("transaction receipts support only Submit and Publish"),
+    }
 }
 
 pub enum Method {
@@ -245,6 +260,23 @@ impl IrysApiClient {
                 JsonResponse::Empty | JsonResponse::NotFound => None,
             },
         )
+    }
+
+    /// GET that keeps the HTTP status and a capped body.
+    ///
+    /// Uses the private no-redirect client, not `client`. The ranged receipt
+    /// path classifies two statuses itself. Other callers stay on
+    /// [`Self::get_json_capped`].
+    pub(crate) async fn get_capped(&self, url: &str, cap: u64) -> Result<CappedBody> {
+        let response = self.receipt_client.get(url).send().await?;
+        let status = response.status();
+        let body = self
+            .read_capped_bytes(response, cap)
+            .await
+            .map_err(|error| {
+                eyre::eyre!("API request {url} failed with status: {status} - {error}")
+            })?;
+        Ok(CappedBody { status, body })
     }
 
     /// JSON GET. Only 404 is absence. An empty 200 is an error: it is not a
@@ -950,6 +982,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_blocked(&err.to_string(), Some(port), &hits);
+
+        let (capped_port, capped_hits) = spawn_redirect_pair();
+        let capped = api_client
+            .get_capped(&format!("http://127.0.0.1:{capped_port}/v1/x"), 64)
+            .await
+            .unwrap();
+        assert_eq!(capped.status, StatusCode::FOUND);
+        assert_eq!(capped_hits.load(Ordering::SeqCst), 0, "followed redirect");
 
         let (trusted_port, trusted_hits) = spawn_redirect_pair();
         let trusted = HttpTrustedChain::new(

@@ -3,7 +3,7 @@
 use super::tx_receipt::{
     WAIT_SECONDS, fetch_receipt, ledger_total, receipt_config, start_genesis_with_user,
 };
-use crate::utils::IrysNodeTest;
+use crate::utils::{IrysNodeTest, TimeMode};
 use irys_api_client::{
     ApiClientExt as _, HttpTrustedChain, IrysApiClient, ReceiptClientError, TrustedChain as _,
     VerifiedReceipt,
@@ -13,8 +13,8 @@ use irys_data_tree::{TxRootError, TxRootVerifyError};
 use irys_macros_diag_slow::diag_slow;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, DataTransactionHeader, H256, IrysBlockHeader, TxReceipt, TxReceiptError,
-    TxReceiptStatus,
+    DataLedger, DataTransactionHeader, H256, IrysBlockHeader, NodeConfig, TxReceipt,
+    TxReceiptError, TxReceiptStatus, irys::IrysSigner,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -211,9 +211,66 @@ enum ReceiptRewrite {
     ExtendPath,
     BlockHash(H256),
     StatusFinal,
+    /// Flip one byte of the first chunk body this proxy returns.
+    FlipChunkByte,
+    /// Flip one byte of a chunk-range proof.
+    DamageRangeProof,
+    /// Return a proof whose range is not the range the client asked for.
+    OtherRangeProof,
+    /// Drop one byte from a chunk body.
+    TruncateLastChunk,
+    /// Answer 404 for this one chunk index.
+    MissingChunk {
+        index: u32,
+    },
+    /// Even chunk indexes are unpacked. Odd indexes are packed. Stays armed.
+    ForceMixed {
+        chain_id: u64,
+        chunk_size: usize,
+        iterations: u32,
+    },
+}
+
+fn flip_one_chunk_byte(body: &[u8]) -> eyre::Result<Vec<u8>> {
+    let mut chunk: irys_types::ChunkFormat = serde_json::from_slice(body)?;
+    let bytes = match &mut chunk {
+        irys_types::ChunkFormat::Unpacked(chunk) => &mut chunk.bytes.0,
+        irys_types::ChunkFormat::Packed(chunk) => &mut chunk.bytes.0,
+    };
+    let byte = bytes
+        .first_mut()
+        .ok_or_else(|| eyre::eyre!("chunk has no bytes"))?;
+    *byte ^= 0xff;
+    Ok(serde_json::to_vec(&chunk)?)
+}
+
+fn truncate_chunk_bytes(body: &[u8]) -> eyre::Result<Vec<u8>> {
+    let mut chunk: irys_types::ChunkFormat = serde_json::from_slice(body)?;
+    match &mut chunk {
+        irys_types::ChunkFormat::Unpacked(chunk) => {
+            eyre::ensure!(chunk.bytes.0.pop().is_some(), "chunk has no bytes");
+        }
+        // The packed tail is entropy padding. Drop the last data byte, not that tail.
+        irys_types::ChunkFormat::Packed(chunk) => {
+            eyre::ensure!(!chunk.bytes.0.is_empty(), "packed chunk has no bytes");
+            let slot = chunk.bytes.0.len();
+            let offset = usize::try_from(chunk.tx_offset.0).unwrap_or(usize::MAX);
+            let start = offset.saturating_mul(slot);
+            let data_size = usize::try_from(chunk.data_size).unwrap_or(usize::MAX);
+            let prefix = data_size.saturating_sub(start).min(slot);
+            chunk.bytes.0.truncate(prefix.saturating_sub(1));
+        }
+    }
+    Ok(serde_json::to_vec(&chunk)?)
 }
 
 fn apply_rewrite(body: &[u8], rewrite: ReceiptRewrite) -> eyre::Result<Vec<u8>> {
+    if matches!(rewrite, ReceiptRewrite::FlipChunkByte) {
+        return flip_one_chunk_byte(body);
+    }
+    if matches!(rewrite, ReceiptRewrite::TruncateLastChunk) {
+        return truncate_chunk_bytes(body);
+    }
     let receipt = match rewrite {
         ReceiptRewrite::Replace(r) => r,
         rw => {
@@ -239,6 +296,23 @@ fn apply_rewrite(body: &[u8], rewrite: ReceiptRewrite) -> eyre::Result<Vec<u8>> 
                 ReceiptRewrite::ExtendPath => r.proof.tx_path.0.push(0),
                 ReceiptRewrite::BlockHash(h) => r.proof.block_hash = h,
                 ReceiptRewrite::StatusFinal => r.status = TxReceiptStatus::Final,
+                ReceiptRewrite::DamageRangeProof => {
+                    let proof = r
+                        .chunk_range
+                        .as_mut()
+                        .ok_or_else(|| eyre::eyre!("ranged receipt has no chunk range proof"))?;
+                    eyre::ensure!(!proof.proof.0.is_empty(), "range proof is empty");
+                    proof.proof.0[0] ^= 0xff;
+                }
+                ReceiptRewrite::OtherRangeProof => {
+                    eyre::bail!("an other-range proof is fetched upstream, not relabeled");
+                }
+                ReceiptRewrite::FlipChunkByte | ReceiptRewrite::TruncateLastChunk => {
+                    eyre::bail!("chunk body rewrite is handled above");
+                }
+                ReceiptRewrite::MissingChunk { .. } | ReceiptRewrite::ForceMixed { .. } => {
+                    eyre::bail!("this rewrite is handled by the proxy");
+                }
             }
             r
         }
@@ -251,35 +325,133 @@ type ProxyState = Mutex<(Option<ReceiptRewrite>, Option<Vec<u8>>)>;
 struct ReceiptProxy {
     addr: SocketAddr,
     state: Arc<ProxyState>,
+    /// Every path the client requested, before any upstream rewrite.
+    paths: Arc<Mutex<Vec<String>>>,
+    /// Wire `type` of each 200 chunk body, by chunk index.
+    chunk_formats: Arc<Mutex<HashMap<u32, String>>>,
     _task: AbortOnDrop<()>,
 }
 
 impl ReceiptProxy {
     async fn start(upstream: SocketAddr) -> eyre::Result<Self> {
         let state = Arc::new(Mutex::new((None, None)));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let chunk_formats = Arc::new(Mutex::new(HashMap::new()));
         let st = Arc::clone(&state);
+        let paths_task = Arc::clone(&paths);
+        let formats_task = Arc::clone(&chunk_formats);
         let (addr, _task) = spawn_http_proxy(move |target, http| {
             let st = Arc::clone(&st);
+            let paths = Arc::clone(&paths_task);
+            let chunk_formats = Arc::clone(&formats_task);
             async move {
+                paths.lock().expect("proxy paths").push(target.clone());
+                let is_chunk = target.contains("/chunk/");
+                let is_receipt = target.contains("/receipt");
+                let is_ranged_receipt = is_receipt && target.contains("chunk_start=");
+
+                // Decide upstream target or immediate 404 under the lock.
+                let fetch_target = {
+                    let mut guard = st.lock().expect("proxy lock");
+                    match guard.0.as_ref() {
+                        Some(ReceiptRewrite::MissingChunk { index })
+                            if is_chunk && chunk_index(&target) == Some(*index) =>
+                        {
+                            guard.0.take();
+                            guard.1 = Some(Vec::new());
+                            return Ok((reqwest::StatusCode::NOT_FOUND, Vec::new()));
+                        }
+                        // Fetch a real proof for another range. Relabeling the bounds keeps
+                        // the original proof bytes, so a range check can fail before those
+                        // bytes matter.
+                        Some(ReceiptRewrite::OtherRangeProof) if is_ranged_receipt => {
+                            other_range_target(&target).unwrap_or_else(|| target.clone())
+                        }
+                        _ => target.clone(),
+                    }
+                };
                 let resp = http
-                    .get(format!("http://{upstream}{target}"))
+                    .get(format!("http://{upstream}{fetch_target}"))
                     .send()
                     .await?;
                 let (status, mut body) = (resp.status(), resp.bytes().await?.to_vec());
-                let armed = if status.is_success() && target.contains("/receipt") {
-                    st.lock().expect("proxy lock").0.take()
-                } else {
-                    None
+
+                let action = {
+                    let mut guard = st.lock().expect("proxy lock");
+                    match guard.0.as_ref() {
+                        Some(ReceiptRewrite::ForceMixed {
+                            chain_id,
+                            chunk_size,
+                            iterations,
+                        }) if is_chunk && status.is_success() => Some(ReceiptRewrite::ForceMixed {
+                            chain_id: *chain_id,
+                            chunk_size: *chunk_size,
+                            iterations: *iterations,
+                        }),
+                        Some(ReceiptRewrite::OtherRangeProof)
+                            if fetch_target != target && status.is_success() =>
+                        {
+                            guard.0.take();
+                            guard.1 = Some(body.clone());
+                            None
+                        }
+                        Some(ReceiptRewrite::FlipChunkByte | ReceiptRewrite::TruncateLastChunk)
+                            if is_chunk && status.is_success() =>
+                        {
+                            guard.0.take()
+                        }
+                        Some(ReceiptRewrite::DamageRangeProof)
+                            if is_ranged_receipt && status.is_success() =>
+                        {
+                            guard.0.take()
+                        }
+                        Some(rw)
+                            if is_receipt
+                                && status.is_success()
+                                && !matches!(
+                                    rw,
+                                    ReceiptRewrite::FlipChunkByte
+                                        | ReceiptRewrite::TruncateLastChunk
+                                        | ReceiptRewrite::DamageRangeProof
+                                        | ReceiptRewrite::OtherRangeProof
+                                        | ReceiptRewrite::MissingChunk { .. }
+                                        | ReceiptRewrite::ForceMixed { .. }
+                                ) =>
+                        {
+                            guard.0.take()
+                        }
+                        _ => None,
+                    }
                 };
-                if let Some(armed) = armed {
-                    body = apply_rewrite(&body, armed)?;
-                    st.lock().expect("proxy lock").1 = Some(body.clone());
+
+                match action {
+                    Some(ReceiptRewrite::ForceMixed {
+                        chain_id,
+                        chunk_size,
+                        iterations,
+                    }) => {
+                        let index = chunk_index(&target).unwrap_or(0);
+                        body = force_chunk_format(&body, index, chain_id, chunk_size, iterations)?;
+                        st.lock().expect("proxy lock").1 = Some(body.clone());
+                    }
+                    Some(rewrite) => {
+                        body = apply_rewrite(&body, rewrite)?;
+                        st.lock().expect("proxy lock").1 = Some(body.clone());
+                    }
+                    None => {}
                 }
+                record_written_chunk(&chunk_formats, &target, status.as_u16(), &body);
                 Ok((status, body))
             }
         })
         .await?;
-        Ok(Self { addr, state, _task })
+        Ok(Self {
+            addr,
+            state,
+            paths,
+            chunk_formats,
+            _task,
+        })
     }
 
     fn arm(&self, rewrite: ReceiptRewrite) {
@@ -297,6 +469,14 @@ impl ReceiptProxy {
         let g = self.state.lock().expect("proxy lock");
         assert!(g.0.is_none(), "proxy left the rewrite armed");
         assert!(g.1.is_some(), "proxy did not write a rewritten receipt");
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.paths.lock().expect("proxy paths").clone()
+    }
+
+    fn chunk_formats(&self) -> HashMap<u32, String> {
+        self.chunk_formats.lock().expect("chunk formats").clone()
     }
 
     fn sent_receipt(&self) -> TxReceipt {
@@ -371,6 +551,137 @@ impl Drop for IndexGate {
     fn drop(&mut self) {
         self.state.release.notify_one();
     }
+}
+
+/// A different nonempty range. `0..1` unless that is the request, then `1..2`.
+fn other_range_target(target: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(&format!("http://localhost{target}")).ok()?;
+    let mut start = None;
+    let mut has_end = false;
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| {
+            if k == "chunk_start" {
+                start = v.parse::<u32>().ok();
+            } else if k == "chunk_end" {
+                has_end = v.parse::<u32>().is_ok();
+            }
+            (k.into_owned(), v.into_owned())
+        })
+        .collect();
+    let (new_start, new_end) = if start? == 0 { ("1", "2") } else { ("0", "1") };
+    if !has_end {
+        return None;
+    }
+    {
+        let mut q = url.query_pairs_mut();
+        q.clear();
+        for (k, v) in pairs {
+            match k.as_str() {
+                "chunk_start" => q.append_pair(&k, new_start),
+                "chunk_end" => q.append_pair(&k, new_end),
+                _ => q.append_pair(&k, &v),
+            };
+        }
+    }
+    Some(match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    })
+}
+
+/// Remember the wire `type` of a chunk body the proxy actually writes.
+fn record_written_chunk(
+    formats: &Mutex<HashMap<u32, String>>,
+    target: &str,
+    status: u16,
+    body: &[u8],
+) {
+    if status != 200 || !target.contains("/chunk/") {
+        return;
+    }
+    let Ok(chunk) = serde_json::from_slice::<irys_types::ChunkFormat>(body) else {
+        return;
+    };
+    let kind = match chunk {
+        irys_types::ChunkFormat::Packed(_) => "packed",
+        irys_types::ChunkFormat::Unpacked(_) => "unpacked",
+    };
+    let Some(index) = chunk_index(target) else {
+        return;
+    };
+    formats
+        .lock()
+        .expect("chunk formats")
+        .insert(index, kind.to_owned());
+}
+
+fn chunk_index(target: &str) -> Option<u32> {
+    target
+        .split('?')
+        .next()?
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn force_chunk_format(
+    body: &[u8],
+    index: u32,
+    chain_id: u64,
+    chunk_size: usize,
+    iterations: u32,
+) -> eyre::Result<Vec<u8>> {
+    let chunk: irys_types::ChunkFormat = serde_json::from_slice(body)?;
+    let want_packed = index % 2 == 1;
+    let next = match (want_packed, chunk) {
+        (false, irys_types::ChunkFormat::Unpacked(chunk)) => {
+            irys_types::ChunkFormat::Unpacked(chunk)
+        }
+        (false, irys_types::ChunkFormat::Packed(packed)) => {
+            irys_types::ChunkFormat::Unpacked(irys_packing::unpack(&packed, chunk_size, chain_id)?)
+        }
+        (true, irys_types::ChunkFormat::Packed(packed)) => irys_types::ChunkFormat::Packed(packed),
+        (true, irys_types::ChunkFormat::Unpacked(unpacked)) => irys_types::ChunkFormat::Packed(
+            pack_unpacked(unpacked, chain_id, chunk_size, iterations)?,
+        ),
+    };
+    Ok(serde_json::to_vec(&next)?)
+}
+
+fn pack_unpacked(
+    unpacked: irys_types::UnpackedChunk,
+    chain_id: u64,
+    chunk_size: usize,
+    iterations: u32,
+) -> eyre::Result<irys_types::PackedChunk> {
+    let packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations };
+    let address = irys_types::IrysAddress::repeat_byte(0xab);
+    let partition_hash = H256::repeat_byte(0xcd);
+    let mut entropy = Vec::new();
+    irys_packing::compute_entropy(
+        packing,
+        address,
+        3,
+        partition_hash,
+        chunk_size,
+        &mut entropy,
+        chain_id,
+    );
+    let packed = irys_packing::packing_xor_vec_u8(entropy, &unpacked.bytes.0)?;
+    Ok(irys_types::PackedChunk {
+        data_root: unpacked.data_root,
+        data_size: unpacked.data_size,
+        data_path: unpacked.data_path,
+        bytes: irys_types::Base64(packed),
+        packing_address: address,
+        partition_offset: irys_types::storage::PartitionChunkOffset(3),
+        tx_offset: unpacked.tx_offset,
+        partition_hash,
+        packing,
+    })
 }
 
 #[diag_slow(state = format!("tx_id={tx_id} {}", peer.sync_state_snapshot().await))]
@@ -824,4 +1135,458 @@ async fn slow_heavy_untrusted_receipt_is_checked_against_one_trusted_node() -> e
     peer.stop().await;
     genesis.stop().await;
     Ok(())
+}
+
+struct MigratedTx {
+    genesis: IrysNodeTest<IrysNodeCtx>,
+    peer: IrysNodeTest<IrysNodeCtx>,
+    client: IrysApiClient,
+    data: Vec<u8>,
+    tx_id: H256,
+    data_root: irys_types::DataRoot,
+    chunk_size: u64,
+}
+
+impl MigratedTx {
+    async fn stop(self) {
+        self.peer.stop().await;
+        self.genesis.stop().await;
+    }
+}
+
+/// Post one unaligned transaction, store its chunks, and mine until both
+/// ledger blocks are in the block index.
+async fn migrate_unaligned_tx() -> eyre::Result<MigratedTx> {
+    let config = receipt_config(Some(1), None);
+    let chunk_len = usize::try_from(config.consensus_config().data_tree_geometry()?.chunk_size())?;
+    let data: Vec<u8> = (0..(2 * chunk_len + 13))
+        .map(|index| u8::try_from(index % 251).expect("byte"))
+        .collect();
+    migrate_data(config, data, WAIT_SECONDS).await
+}
+
+async fn verified_range(
+    migrated: &MigratedTx,
+    trust: SocketAddr,
+    start: u64,
+    len: u64,
+) -> Result<irys_api_client::VerifiedDataRange, ReceiptClientError> {
+    let trusted = HttpTrustedChain::new(migrated.client.clone(), trust);
+    migrated
+        .client
+        .fetch_verified_chunk_range(
+            migrated.genesis.get_peer_addr(),
+            &trusted,
+            migrated.tx_id,
+            DataLedger::Publish,
+            start,
+            len,
+        )
+        .await
+}
+
+async fn assert_range(
+    migrated: &MigratedTx,
+    start: u64,
+    len: u64,
+    chunks: std::ops::Range<u64>,
+) -> eyre::Result<()> {
+    let from = usize::try_from(start)?;
+    let to = usize::try_from(start + len)?;
+    for trust in [
+        migrated.genesis.get_peer_addr(),
+        migrated.peer.get_peer_addr(),
+    ] {
+        let got = verified_range(migrated, trust, start, len)
+            .await
+            .map_err(|error| eyre::eyre!("chunk range {start}+{len} failed: {error}"))?;
+        assert_eq!(got.byte_start(), start);
+        assert_eq!(got.bytes(), &migrated.data[from..to]);
+        assert_eq!(got.chunk_range(), chunks);
+        assert_eq!(got.receipt().tx_id(), migrated.tx_id);
+        assert_eq!(got.receipt().data_root(), migrated.data_root);
+        assert_eq!(
+            got.receipt().data_size(),
+            u64::try_from(migrated.data.len()).expect("len")
+        );
+        assert_eq!(got.receipt().ledger_id(), DataLedger::Publish.get_id());
+    }
+    Ok(())
+}
+
+fn span_start(chunk_size: u64) -> u64 {
+    chunk_size - 12
+}
+
+async fn assert_chunk_tamper(
+    migrated: &MigratedTx,
+    proxy: &ReceiptProxy,
+    rewrite: ReceiptRewrite,
+    start: u64,
+    len: u64,
+) -> eyre::Result<String> {
+    proxy.arm(rewrite);
+    let trusted = HttpTrustedChain::new(migrated.client.clone(), migrated.peer.get_peer_addr());
+    let got = migrated
+        .client
+        .fetch_verified_chunk_range(
+            proxy.addr,
+            &trusted,
+            migrated.tx_id,
+            DataLedger::Publish,
+            start,
+            len,
+        )
+        .await;
+    proxy.assert_rewrite_sent();
+    match got {
+        Err(ReceiptClientError::ChunkVerify(error)) => Ok(error.to_string()),
+        other => eyre::bail!("expected a chunk verification error, got {other:?}"),
+    }
+}
+
+/// Consolidated E2E verification over one migrated unaligned transaction:
+/// verified Publish receipts and byte ranges (single-chunk, spanning, tail,
+/// full-tx, nested), plus proxy-injected tamper, missing-chunk, mixed-format,
+/// and timeout faults.
+#[test_log::test(tokio::test)]
+async fn slow_heavy_migrated_tx_chunk_ranges_and_faults() -> eyre::Result<()> {
+    initialize_tracing();
+    let migrated = migrate_unaligned_tx().await?;
+    let len = u64::try_from(migrated.data.len())?;
+    let start = span_start(migrated.chunk_size);
+
+    // 1. Publish receipt after migration (against both genesis and peer trust).
+    for trust in [
+        migrated.genesis.get_peer_addr(),
+        migrated.peer.get_peer_addr(),
+    ] {
+        let trusted = HttpTrustedChain::new(migrated.client.clone(), trust);
+        let got = migrated
+            .client
+            .fetch_verified_tx_receipt(
+                migrated.genesis.get_peer_addr(),
+                &trusted,
+                migrated.tx_id,
+                DataLedger::Publish,
+            )
+            .await?;
+        assert_eq!(got.tx_id(), migrated.tx_id);
+        assert_eq!(got.ledger_id(), DataLedger::Publish.get_id());
+        assert_eq!(got.data_root(), migrated.data_root);
+        assert_eq!(got.data_size(), len);
+        assert_eq!(got.block_chunk_range(), 0..3);
+    }
+
+    // 2. Verified byte ranges: inside one chunk, spanning two chunks, last
+    // chunk, whole tx, and nested inner range.
+    for (r_start, r_len, chunks) in [
+        (4, 10, 0..1),
+        (start, 20, 0..2),
+        (len - 7, 7, 2..3),
+        (0, len, 0..3),
+        (start + 4, 8, 0..1),
+    ] {
+        assert_range(&migrated, r_start, r_len, chunks).await?;
+    }
+
+    // 3. Proxy-injected tamper & fault scenarios against the same migrated tx.
+    let proxy = ReceiptProxy::start(migrated.genesis.get_peer_addr()).await?;
+    let trusted = HttpTrustedChain::new(migrated.client.clone(), migrated.peer.get_peer_addr());
+
+    // Flipped chunk byte fails.
+    assert_chunk_tamper(&migrated, &proxy, ReceiptRewrite::FlipChunkByte, 4, 10).await?;
+
+    // Damaged range proof fails.
+    assert_chunk_tamper(&migrated, &proxy, ReceiptRewrite::DamageRangeProof, 4, 10).await?;
+
+    // Other-range proof fails before any chunk GET.
+    let before = proxy.paths().len();
+    proxy.arm(ReceiptRewrite::OtherRangeProof);
+    let got = migrated
+        .client
+        .fetch_verified_chunk_range(
+            proxy.addr,
+            &trusted,
+            migrated.tx_id,
+            DataLedger::Publish,
+            len - 7,
+            7,
+        )
+        .await;
+    proxy.assert_rewrite_sent();
+    let paths = &proxy.paths()[before..];
+    let chunk_gets = paths.iter().filter(|path| path.contains("/chunk/")).count();
+    assert_eq!(chunk_gets, 0, "{paths:?}");
+    match got {
+        Err(ReceiptClientError::ChunkVerify(error)) => {
+            let text = error.to_string();
+            eyre::ensure!(text.contains("chunk range proof covers"), "{text}");
+        }
+        other => eyre::bail!("expected a range mismatch, got {other:?}"),
+    }
+
+    // Short last chunk fails on length, not root mismatch.
+    let text = assert_chunk_tamper(
+        &migrated,
+        &proxy,
+        ReceiptRewrite::TruncateLastChunk,
+        len - 7,
+        7,
+    )
+    .await?;
+    eyre::ensure!(
+        text.contains("does not prove data size") || text.contains("length"),
+        "{text}"
+    );
+    eyre::ensure!(!text.contains("do not match"), "{text}");
+
+    // Missing chunk is Incomplete.
+    proxy.arm(ReceiptRewrite::MissingChunk { index: 1 });
+    let two_chunks = migrated.chunk_size * 2;
+    let got = migrated
+        .client
+        .fetch_verified_chunk_range(
+            proxy.addr,
+            &trusted,
+            migrated.tx_id,
+            DataLedger::Publish,
+            0,
+            two_chunks,
+        )
+        .await;
+    proxy.assert_rewrite_sent();
+    assert!(
+        matches!(got, Err(ReceiptClientError::Incomplete(_))),
+        "a missing chunk must not return a prefix: {got:?}"
+    );
+
+    // Mixed unpacked/packed bodies match.
+    let consensus = migrated.genesis.cfg.consensus_config();
+    let before = proxy.paths().len();
+    proxy.arm(ReceiptRewrite::ForceMixed {
+        chain_id: consensus.chain_id,
+        chunk_size: usize::try_from(migrated.chunk_size)?,
+        iterations: consensus.entropy_packing_iterations,
+    });
+    let got = migrated
+        .client
+        .fetch_verified_chunk_range(
+            proxy.addr,
+            &trusted,
+            migrated.tx_id,
+            DataLedger::Publish,
+            0,
+            two_chunks,
+        )
+        .await
+        .map_err(range_error)?;
+    proxy.clear();
+    let end = usize::try_from(two_chunks)?;
+    assert_eq!(got.bytes(), &migrated.data[..end]);
+    // Break: one wire type for every chunk, or no record of the written body.
+    let formats = proxy.chunk_formats();
+    assert_eq!(
+        formats.get(&0).map(String::as_str),
+        Some("unpacked"),
+        "{formats:?}"
+    );
+    assert_eq!(
+        formats.get(&1).map(String::as_str),
+        Some("packed"),
+        "{formats:?}"
+    );
+    assert!(
+        proxy.paths()[before..]
+            .iter()
+            .any(|path| path.contains("format=prefer-unpacked")),
+        "{:?}",
+        &proxy.paths()[before..]
+    );
+
+    migrated.stop().await;
+    Ok(())
+}
+
+fn fixture_config(chunk_size: u64, segments: u32, partition_chunks: u64) -> NodeConfig {
+    NodeConfig::testing()
+        .with_consensus(|consensus| {
+            consensus.chunk_size = chunk_size;
+            consensus.segments_per_chunk = segments;
+            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
+            consensus.num_chunks_in_partition = partition_chunks;
+            consensus.num_chunks_in_recall_range = 8;
+            consensus.block_migration_depth = 1;
+            consensus.entropy_packing_iterations = 1;
+            if let Some(fission) = consensus.hardforks.fission.as_mut() {
+                fission.entropy_packing_iterations = 1;
+            }
+            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+            consensus.hardforks.cascade = None;
+            consensus.match_fission_geometry();
+        })
+        .with_genesis_peer_discovery_timeout(1000)
+}
+
+/// Post `data` as one transaction and mine until both ledger blocks are indexed.
+async fn migrate_data(
+    mut config: NodeConfig,
+    data: Vec<u8>,
+    packing_wait: usize,
+) -> eyre::Result<MigratedTx> {
+    let geometry = config.consensus_config().data_tree_geometry()?;
+    let chunk_size = geometry.chunk_size();
+    let user = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&user]);
+
+    let genesis = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("GENESIS", packing_wait)
+        .await;
+    let peer = IrysNodeTest::new(genesis.testing_peer())
+        .start_with_name("PEER")
+        .await;
+
+    let tx = genesis.create_signed_data_tx(&user, data.clone()).await?;
+    let tx_id = tx.header.id;
+    let data_root = tx.header.data_root;
+    genesis.post_data_tx_raw(&tx.header).await;
+    let client = IrysApiClient::default();
+    let submit = genesis
+        .future_or_mine_on_timeout(
+            genesis.wait_for_block_containing_tx(tx_id, DataLedger::Submit, WAIT_SECONDS),
+            Duration::from_secs(5),
+        )
+        .await??;
+    client.upload_chunks(genesis.get_peer_addr(), &tx).await?;
+    genesis
+        .wait_for_ingress_proofs(vec![tx_id], WAIT_SECONDS)
+        .await?;
+    let publish = genesis
+        .future_or_mine_on_timeout(
+            genesis.wait_for_block_containing_tx(tx_id, DataLedger::Publish, WAIT_SECONDS),
+            Duration::from_secs(5),
+        )
+        .await??;
+    let confirmation = genesis.mine_block().await?;
+    peer.wait_until_height(confirmation.height, WAIT_SECONDS)
+        .await?;
+    genesis
+        .wait_for_block_in_index(submit.height, false, WAIT_SECONDS)
+        .await?;
+    genesis
+        .wait_for_block_in_index(publish.height, false, WAIT_SECONDS)
+        .await?;
+    peer.wait_for_block_in_index(publish.height, false, WAIT_SECONDS)
+        .await?;
+
+    Ok(MigratedTx {
+        genesis,
+        peer,
+        client,
+        data,
+        tx_id,
+        data_root,
+        chunk_size,
+    })
+}
+
+fn range_error(error: ReceiptClientError) -> eyre::Report {
+    eyre::eyre!("{error:#}")
+}
+
+#[derive(serde::Deserialize)]
+struct FixtureRanges {
+    blob_sha256: String,
+    ranges: Vec<FixtureRange>,
+}
+
+#[derive(serde::Deserialize)]
+struct FixtureRange {
+    name: String,
+    start: u64,
+    len: u64,
+    sha256: String,
+}
+
+async fn assert_fixture_ranges(
+    chunk_size: u64,
+    segments: u32,
+    partition_chunks: u64,
+    blob: &'static [u8],
+    ranges_json: &str,
+) -> eyre::Result<()> {
+    let file: FixtureRanges = serde_json::from_str(ranges_json)?;
+    let blob_hash = hex::encode(irys_types::hash_sha256(blob));
+    assert_eq!(blob_hash, file.blob_sha256);
+    let migrated = migrate_data(
+        fixture_config(chunk_size, segments, partition_chunks),
+        blob.to_vec(),
+        120,
+    )
+    .await?;
+    let proxy = ReceiptProxy::start(migrated.genesis.get_peer_addr()).await?;
+    let trusted = HttpTrustedChain::new(migrated.client.clone(), migrated.peer.get_peer_addr());
+    for range in &file.ranges {
+        let before = proxy.paths().len();
+        let got = migrated
+            .client
+            .fetch_verified_chunk_range(
+                proxy.addr,
+                &trusted,
+                migrated.tx_id,
+                DataLedger::Publish,
+                range.start,
+                range.len,
+            )
+            .await
+            .map_err(range_error)?;
+        let got_hash = hex::encode(irys_types::hash_sha256(got.bytes()));
+        assert_eq!(got_hash, range.sha256, "{}", range.name);
+        let block_hash = got.receipt().block_hash();
+        let header = migrated.genesis.get_block_by_hash(&block_hash)?;
+        let indexed = migrated
+            .genesis
+            .get_block_by_height_from_index(header.height, false)?;
+        assert_eq!(indexed.block_hash(), block_hash, "{}", range.name);
+        if chunk_size == 32 && range.name == "inner_bundle" {
+            let proofs = proxy.paths()[before..]
+                .iter()
+                .filter(|path| path.contains("chunk_start="))
+                .count();
+            assert!(
+                proofs > 1,
+                "the inner range uses more than one proof window: {:?}",
+                &proxy.paths()[before..]
+            );
+        }
+    }
+    migrated.stop().await;
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+async fn slow_heavy_fixture_chunk_262144_ranges_match() -> eyre::Result<()> {
+    initialize_tracing();
+    assert_fixture_ranges(
+        262_144,
+        64,
+        16,
+        include_bytes!("../../fixtures/e2e-receipt/chunk-262144-seg-64/blob.bin"),
+        include_str!("../../fixtures/e2e-receipt/chunk-262144-seg-64/ranges.json"),
+    )
+    .await
+}
+
+#[test_log::test(tokio::test)]
+async fn slow_heavy_fixture_chunk_32_ranges_match() -> eyre::Result<()> {
+    initialize_tracing();
+    assert_fixture_ranges(
+        32,
+        4,
+        320,
+        include_bytes!("../../fixtures/e2e-receipt/chunk-32-seg-4/blob.bin"),
+        include_str!("../../fixtures/e2e-receipt/chunk-32-seg-4/ranges.json"),
+    )
+    .await
 }

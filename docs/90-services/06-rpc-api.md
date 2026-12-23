@@ -169,6 +169,14 @@ JSON object (packed or unpacked), or `404` when the node does not hold it.
   `10`, and ThirtyDay is `20`.
 - `data_commitment` — base58, 32 bytes. A malformed value is `400`.
 - `offset` — the chunk index in the tx's data, from `0`.
+- `format` — which stored copy to read. The node does not unpack for this
+  route. The parameter only selects the store.
+  - `prefer-packed` — the storage module (packed), then the chunk cache
+    (unpacked). This is the default when `format` is absent.
+  - `prefer-unpacked` — the chunk cache, then the storage module.
+  - `unpacked` — the chunk cache only. `404` when the cache has no copy.
+  - `packed` — the storage module only. `404` when the module has no copy.
+  - Any other value is `400`.
 
 The node keys data by the data commitment, not by the data tree root: two txs with the same `dataRoot`
 and a different `dataSize` are different data. A client computes the commitment from the tx header's
@@ -305,7 +313,8 @@ separate read and check them against `dataRoot` with their data paths.
   inverted (`chunk range is empty`). The range is longer than 256 chunks
   (`chunk range is longer than 256 chunks`). More than 16 chunks would be read
   from the chunk cache after a finished storage-module search
-  (`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`).
+  (`"code": "cache_chunk_limit"`, message
+  `a request can read at most 16 chunks from the chunk cache; ask for a shorter range`).
   Range length is checked before building the transaction part.
 - `404`: The transaction is unknown, is not in the requested ledger, or its
   canonical inclusion block is unavailable. A chunk range past the end of the
@@ -321,7 +330,8 @@ separate read and check them against `dataRoot` with their data paths.
   healthy chain, so retry later;
   `Too many receipt lookups in flight. Please try again later.`). On a
   chunk-range request, the placement search stopped before it finished
-  (`the placement search stopped before it finished; this node cannot serve this range now, try another node`), or
+  (`"code": "placement_search_stopped"`, message
+  `the placement search stopped before it finished; this node cannot serve this range now, try another node`), or
   too many chunk-path reads are in flight
   (`Too many chunk path reads in flight. Please try again later.`).
 
