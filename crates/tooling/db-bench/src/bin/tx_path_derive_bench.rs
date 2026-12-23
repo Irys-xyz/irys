@@ -57,14 +57,13 @@ Cold drops file cache with posix_fadvise(DONTNEED) before each sample. Pages
 this process still has mapped can stay resident. Device read counters show
 whether the disk was read.
 
-A V8 stamp is the current stamp. It does not prove the tx-header bytes.
-A V7 stamp stores the previous row layout. This binary still reads those rows.
+A V5 stamp is the current stamp. It does not prove the tx-header bytes.
 Read headers only when the store already uses the current layout. Populated
-schema V3, V4, V5, or V6 is refused. A V6 store can still contain prefix_hash
-before the fees. A V3, V4, or V5 store can hold ingress proofs this binary
-rejects. A stamp older than V3 is refused. A read-only open does not migrate.
+schema V3 or V4 is refused. A V3 or V4 store can hold data transactions from
+the old data tree or ingress proofs this binary rejects. A stamp older than
+V3 is refused. A read-only open does not migrate.
 --migrate-copy refuses an empty copy and does not create a database.
---prepare writes a populated V8 fixture. A blocks-only copy has no spans for
+--prepare writes a populated V5 fixture. A blocks-only copy has no spans for
 the default run.
   tx-path-derive-bench --prepare /tmp/fixture.copy
   tx-path-derive-bench --db /tmp/fixture.copy/consensus --samples 30
@@ -149,7 +148,7 @@ fn entry() -> eyre::Result<i32> {
 
 /// Text printed for a schema stamp once the offline header guard has decided.
 ///
-/// An accepted V3, V4, V5, or V6 store has no header bytes this binary rejects.
+/// An accepted V3 or V4 store has no header bytes this binary rejects.
 /// The classifier still calls that stamp unreadable, so that text is not printed.
 fn schema_notice(version: Option<u32>, accepted: bool) -> Option<String> {
     let schema = tx_header_schema(version);
@@ -1037,7 +1036,7 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
 
     println!("prepared consensus {}", consensus.display());
     println!(
-        "schema V8, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
+        "schema V5, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
     );
     println!(
         "run: tx-path-derive-bench --db {} --samples 30",
@@ -1487,25 +1486,21 @@ mod tests {
     use super::{parse_args, percentile, schema_notice};
 
     #[test]
-    fn accepted_v3_to_v5_does_not_print_a_refusal() {
-        for version in [3, 4, 5] {
+    fn accepted_v3_to_v4_does_not_print_a_refusal() {
+        for version in [3, 4] {
             let notice = schema_notice(Some(version), true);
             assert!(
                 notice.is_none(),
                 "an accepted V{version} store must not print a refusal: {notice:?}"
             );
+            let refused =
+                schema_notice(Some(version), false).expect("a refusal still names the stamp");
+            assert!(refused.contains("not the current"), "{refused}");
         }
-        let refused = schema_notice(Some(3), false).expect("a refusal still names the stamp");
-        assert!(refused.contains("not the current"), "{refused}");
-        let empty_v6 = schema_notice(Some(6), true);
-        assert!(
-            empty_v6.is_none(),
-            "an accepted V6 store must not print a refusal: {empty_v6:?}"
-        );
-        let current = schema_notice(Some(8), true).expect("V8 still describes the stamp");
+        let current = schema_notice(Some(5), true).expect("V5 still describes the stamp");
         assert!(current.contains("current stamp"), "{current}");
-        let previous = schema_notice(Some(7), true).expect("V7 still describes the stamp");
-        assert!(previous.contains("previous row layout"), "{previous}");
+        let newer = schema_notice(Some(6), false).expect("V6 is refused as newer than V5");
+        assert!(newer.contains("newer than V5"), "{newer}");
     }
 
     fn temp() -> irys_testing_utils::tempfile::TempDir {
