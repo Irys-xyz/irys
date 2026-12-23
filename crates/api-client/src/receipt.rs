@@ -488,6 +488,11 @@ impl IrysApiClient {
         byte_start: u64,
         byte_len: u64,
     ) -> Result<VerifiedDataRange, ReceiptClientError> {
+        if byte_len > MAX_VERIFIED_CHUNK_RANGE_BYTES {
+            return Err(ReceiptClientError::ChunkVerify(eyre!(
+                "requested byte range length {byte_len} exceeds maximum {MAX_VERIFIED_CHUNK_RANGE_BYTES} bytes"
+            )));
+        }
         let (verified, consensus) = self
             .verified_tx_receipt(server, trust, tx_id, ledger)
             .await?;
@@ -496,11 +501,6 @@ impl IrysApiClient {
         let chunk_size = geometry.chunk_size();
         let range = chunk_range_for_bytes(byte_start, byte_len, chunk_size, data_size)
             .map_err(ReceiptClientError::InvalidByteRange)?;
-        if byte_len > MAX_VERIFIED_CHUNK_RANGE_BYTES {
-            return Err(ReceiptClientError::ChunkVerify(eyre!(
-                "requested byte range length {byte_len} exceeds maximum {MAX_VERIFIED_CHUNK_RANGE_BYTES} bytes"
-            )));
-        }
         let start = u32::try_from(range.start)
             .map_err(|_| ReceiptClientError::InvalidByteRange(ByteRangeError::Overflow))?;
         let end = u32::try_from(range.end)
@@ -574,10 +574,9 @@ pub fn chunk_range_for_bytes(
     Ok(start_chunk..end_chunk)
 }
 
-fn envelope_error_code(body: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(body).ok()?;
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    value.get("code")?.as_str().map(str::to_owned)
+#[derive(serde::Deserialize)]
+struct CodedError {
+    code: Option<String>,
 }
 
 /// Incomplete only for the two route error codes under their expected statuses.
@@ -585,11 +584,22 @@ fn envelope_error_code(body: &[u8]) -> Option<String> {
 fn classify_ranged_http(status: crate::StatusCode, body: &[u8]) -> ReceiptClientError {
     let preview = std::str::from_utf8(body).unwrap_or("peer response is not valid utf-8");
     let report = eyre!("HTTP {status}: {}", crate::error_body_preview(preview));
-    let code = envelope_error_code(body);
-    let incomplete = (status == crate::StatusCode::SERVICE_UNAVAILABLE
-        && code.as_deref() == Some(irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE))
-        || (status == crate::StatusCode::BAD_REQUEST
-            && code.as_deref() == Some(irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE));
+    let expected_code = match status {
+        crate::StatusCode::SERVICE_UNAVAILABLE => {
+            Some(irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE)
+        }
+        crate::StatusCode::BAD_REQUEST => {
+            Some(irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE)
+        }
+        _ => None,
+    };
+    let incomplete = expected_code.is_some_and(|want| {
+        serde_json::from_slice::<CodedError>(body)
+            .ok()
+            .and_then(|err| err.code)
+            .as_deref()
+            == Some(want)
+    });
     if incomplete {
         ReceiptClientError::Incomplete(report)
     } else {
@@ -827,11 +837,7 @@ async fn collect_range_bytes(
     let chunk_size = geometry.chunk_size();
     let chunk_size_usize = usize::try_from(chunk_size)
         .map_err(|_| missing(eyre!("trusted chunk size does not fit usize")))?;
-    if byte_len > MAX_VERIFIED_CHUNK_RANGE_BYTES {
-        return Err(ReceiptClientError::ChunkVerify(eyre!(
-            "requested byte range length {byte_len} exceeds maximum {MAX_VERIFIED_CHUNK_RANGE_BYTES} bytes"
-        )));
-    }
+    debug_assert!(byte_len <= MAX_VERIFIED_CHUNK_RANGE_BYTES);
     let byte_len_usize = usize::try_from(byte_len).map_err(|_| {
         ReceiptClientError::ChunkVerify(eyre!("requested length does not fit in memory"))
     })?;
@@ -2430,10 +2436,9 @@ mod tests {
         if end > data_size {
             return None;
         }
-        // `ceil(data_size / chunk_size)`, or 0 when the transaction is empty.
-        let chunk_count = data_size.div_ceil(chunk_size);
+        // Derive the exclusive chunk end from the last covered byte rather than `div_ceil`.
         let start_chunk = byte_start / chunk_size;
-        let end_chunk = end.div_ceil(chunk_size).min(chunk_count);
+        let end_chunk = ((end - 1) / chunk_size) + 1;
         Some(start_chunk..end_chunk)
     }
 
@@ -2920,28 +2925,20 @@ mod tests {
 
     #[tokio::test]
     async fn chunk_range_verifies_via_header_proof() {
-        let (mut upload, _) = upload(80);
+        let (mut upload, scripted) = upload(80);
         let original = upload.bytes.clone();
         let geometry = Geometry::TESTING;
         let ledger = DataLedger::Submit;
-        let ledger_id = u32::from(ledger);
-        let chunk_count = u64::from(upload.tree.chunk_count());
-        let mut tx = irys_types::DataTransactionHeader::default();
-        tx.id = upload.receipt.proof.tx_id;
-        tx.data_root = upload.receipt.proof.data_root;
-        tx.data_size = upload.receipt.proof.data_size;
-        let (tx_root, _) = irys_types::DataTransactionLedger::merklize_tx_root(
-            ledger_id,
-            std::slice::from_ref(&tx),
-            geometry.chunk_size(),
-        )
-        .expect("tx root");
+        let tx_id = upload.receipt.proof.tx_id;
+        let TrustedCanonicalBlock::Indexed { anchor, .. } = scripted.canonical else {
+            panic!("upload trust is indexed");
+        };
         let mut header = IrysBlockHeader::new_mock_header();
         header.data_ledgers = vec![irys_types::DataTransactionLedger {
-            ledger_id,
-            tx_root,
-            tx_ids: irys_types::H256List(vec![tx.id]),
-            total_chunks: chunk_count,
+            ledger_id: anchor.ledger_id,
+            tx_root: anchor.tx_root,
+            tx_ids: irys_types::H256List(vec![tx_id]),
+            total_chunks: anchor.total_chunks,
             ..Default::default()
         }];
         let inner = match header {
@@ -2968,7 +2965,7 @@ mod tests {
             trusted_receipt_calls: AtomicUsize::new(0),
         };
         let srv = serve_chunks(upload, RangeFault::None);
-        let got = fetch_at(&srv, &trust, tx.id, 17, 50)
+        let got = fetch_at(&srv, &trust, tx_id, 17, 50)
             .await
             .expect("chunk range verifies via header proof");
         srv.shutdown();
@@ -2981,21 +2978,15 @@ mod tests {
 
     #[tokio::test]
     async fn chunk_range_bytes_match_the_requested_slice() {
-        // Break: returning bytes from the wrong offset, or cutting the chunk
-        // before the root check. Expected bytes are the original upload.
+        // Break: returning bytes from the wrong offset, cutting the chunk
+        // before the root check, or omitting `format=prefer-unpacked`.
         let (upload, trust) = upload(80);
         let original = upload.bytes.clone();
         let tx_id = upload.receipt.proof.tx_id;
         let data_root = upload.receipt.proof.data_root;
         let data_size = upload.receipt.proof.data_size;
         let server = serve_chunks(upload, RangeFault::None);
-        let cases = [
-            (4_u64, 10_u64, 0_u64..1_u64),
-            (20, 20, 0..2),
-            (70, 10, 2..3),
-            (0, 80, 0..3),
-        ];
-        for (start, len, chunks) in cases {
+        for (start, len, chunks) in [(4, 10, 0..1), (20, 20, 0..2), (70, 10, 2..3), (0, 80, 0..3)] {
             let got = fetch_at(&server, &trust, tx_id, start, len)
                 .await
                 .expect("range verifies");
@@ -3023,6 +3014,10 @@ mod tests {
                 "{path}"
             );
             assert!(!path.contains(&bogus.to_string()), "{path}");
+            assert!(
+                path.contains("format=prefer-unpacked"),
+                "chunk GET must ask for unpacked first: {path}"
+            );
         }
     }
 
@@ -3100,49 +3095,37 @@ mod tests {
         );
     }
 
+    #[rstest]
+    // Break: mapping a 404 on the ranged receipt to NotFound, or treating every 503 as incomplete.
+    #[case::missing_proof(RangeFault::MissingProof, Some("no chunk-range proof"), None)]
+    #[case::other_503(RangeFault::OtherUnavailable, None, Some("incomplete"))]
     #[tokio::test]
-    async fn chunk_range_reads_the_trusted_config_once() {
-        // Break: a second consensus() after the receipt check.
-        // One range fetch reads the trusted consensus config once.
-        let (upload, scripted) = upload(32);
-        let original = upload.bytes.clone();
-        let tx_id = upload.receipt.proof.tx_id;
-        let trusted = serve_http_trust(
-            upload.receipt.clone(),
-            &scripted.canonical,
-            ConsensusConfig::testing(),
-        );
-        let server = serve_chunks(upload, RangeFault::None);
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), trusted.addr());
-        let got = fetch_at(&server, &trust, tx_id, 0, 32).await;
-        let paths = trusted.shutdown();
-        server.shutdown();
-        let got = got.expect("unpacked range against one trusted config");
-        assert_eq!(got.bytes(), original.as_slice());
-        let config_reads = paths
-            .iter()
-            .filter(|path| path.contains("/network/config"))
-            .count();
-        assert_eq!(config_reads, 1, "{paths:?}");
-    }
-
-    #[tokio::test]
-    async fn chunk_range_missing_proof_is_not_not_found() {
-        // Break: mapping a 404 on the ranged receipt to NotFound. The plain
-        // receipt was already found.
+    async fn chunk_range_ranged_receipt_fetch_errors(
+        #[case] fault: RangeFault,
+        #[case] must_contain: Option<&str>,
+        #[case] must_not_contain: Option<&str>,
+    ) {
         let (upload, trust) = upload(80);
         let tx_id = upload.receipt.proof.tx_id;
-        let server = serve_chunks(upload, RangeFault::MissingProof);
+        let server = serve_chunks(upload, fault);
         let got = fetch_at(&server, &trust, tx_id, 0, 32).await;
-        server.shutdown();
+        let paths = server.shutdown();
+        // The ranged request has to happen so a stub cannot look like this fetch error.
+        assert!(
+            paths.iter().any(|path| path.contains("chunk_start=")),
+            "{paths:?}"
+        );
         match got {
-            Err(ReceiptClientError::Fetch(error)) => {
-                assert!(
-                    error.to_string().contains("no chunk-range proof"),
-                    "{error}"
-                );
+            Err(error @ ReceiptClientError::Fetch(_)) => {
+                let text = error.to_string();
+                if let Some(needle) = must_contain {
+                    assert!(text.contains(needle), "{text}");
+                }
+                if let Some(forbidden) = must_not_contain {
+                    assert!(!text.contains(forbidden), "{text}");
+                }
             }
-            other => panic!("a missing range proof is not a missing transaction: {other:?}"),
+            other => panic!("expected a fetch error, got {other:?}"),
         }
     }
 
@@ -3183,14 +3166,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::placement_stop(RangeFault::PlacementStopped)]
-    #[case::cache_limit(RangeFault::CacheLimit)]
+    #[case::placement_stop(80, RangeFault::PlacementStopped, 32)]
+    #[case::cache_limit(80, RangeFault::CacheLimit, 32)]
+    #[case::missing_chunk(64, RangeFault::MissingChunk { index: 1 }, 64)]
     #[tokio::test]
-    async fn chunk_range_server_incomplete_routes(#[case] fault: RangeFault) {
-        let (upload, trust) = upload(80);
+    async fn chunk_range_server_incomplete_routes(
+        #[case] size: usize,
+        #[case] fault: RangeFault,
+        #[case] len: u64,
+    ) {
+        let (upload, trust) = upload(size);
         let tx_id = upload.receipt.proof.tx_id;
         let server = serve_chunks(upload, fault);
-        let got = fetch_at(&server, &trust, tx_id, 0, 32).await;
+        let got = fetch_at(&server, &trust, tx_id, 0, len).await;
         server.shutdown();
         assert!(
             matches!(got, Err(ReceiptClientError::Incomplete(_))),
@@ -3198,84 +3186,65 @@ mod tests {
         );
     }
 
-    #[rstest]
-    // Break: accepting either error code under the wrong status, inside a 200 body, or in another JSON field.
-    #[case::placement_on_500(
-        crate::StatusCode::INTERNAL_SERVER_ERROR,
-        coded_error_body("stopped", irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE),
-        "500"
-    )]
-    #[case::cache_on_500(
-        crate::StatusCode::INTERNAL_SERVER_ERROR,
-        coded_error_body("limit", irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE),
-        "500"
-    )]
-    #[case::code_in_ok(
-        crate::StatusCode::OK,
-        coded_error_body("ok", irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE),
-        "200"
-    )]
-    #[case::placement_on_400(
-        crate::StatusCode::BAD_REQUEST,
-        coded_error_body("stopped", irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE),
-        "400"
-    )]
-    #[case::cache_on_503(
-        crate::StatusCode::SERVICE_UNAVAILABLE,
-        coded_error_body("limit", irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE),
-        "503"
-    )]
-    #[case::code_in_other_field(
-        crate::StatusCode::SERVICE_UNAVAILABLE,
-        serde_json::to_vec(&serde_json::json!({
-            "error": irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE,
-            "detail": irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE,
-        }))
-        .expect("error json"),
-        "503"
-    )]
-    fn classify_ranged_http_rejects_mismatched_status_or_field(
-        #[case] status: crate::StatusCode,
-        #[case] body: Vec<u8>,
-        #[case] expected_status: &str,
-    ) {
-        match classify_ranged_http(status, &body) {
-            ReceiptClientError::Incomplete(error) => {
-                panic!("status {expected_status} was classified incomplete: {error}")
+    #[test]
+    fn classify_ranged_http_rejects_mismatched_status_or_field() {
+        // Break: accepting either error code under the wrong status, inside a 200 body, or in another JSON field.
+        use crate::StatusCode;
+        use irys_api_server::error::{
+            CACHE_CHUNK_LIMIT_ERROR_CODE as CACHE_CODE,
+            PLACEMENT_SEARCH_STOPPED_ERROR_CODE as PLACEMENT_CODE,
+        };
+        let cases = [
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                coded_error_body("stopped", PLACEMENT_CODE),
+                "500",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                coded_error_body("limit", CACHE_CODE),
+                "500",
+            ),
+            (
+                StatusCode::OK,
+                coded_error_body("ok", PLACEMENT_CODE),
+                "200",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                coded_error_body("stopped", PLACEMENT_CODE),
+                "400",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                coded_error_body("limit", CACHE_CODE),
+                "503",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::to_vec(&serde_json::json!({
+                    "error": PLACEMENT_CODE,
+                    "detail": PLACEMENT_CODE,
+                }))
+                .expect("error json"),
+                "503",
+            ),
+        ];
+        for (status, body, expected_status) in cases {
+            match classify_ranged_http(status, &body) {
+                ReceiptClientError::Incomplete(error) => {
+                    panic!("status {expected_status} was classified incomplete: {error}")
+                }
+                ReceiptClientError::Fetch(error) => {
+                    let text = error.to_string();
+                    assert!(text.contains(expected_status), "{text}");
+                    assert!(
+                        text.contains(PLACEMENT_CODE) || text.contains(CACHE_CODE),
+                        "{text}"
+                    );
+                }
+                other => panic!("expected a fetch error, got {other:?}"),
             }
-            ReceiptClientError::Fetch(error) => {
-                let text = error.to_string();
-                assert!(text.contains(expected_status), "{text}");
-                assert!(
-                    text.contains(irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE)
-                        || text.contains(irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE),
-                    "{text}"
-                );
-            }
-            other => panic!("expected a fetch error, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn chunk_range_other_503_is_fetch() {
-        // Break: treating every 503 as incomplete. An empty chain is a fetch
-        // failure, not a short range.
-        let (upload, trust) = upload(80);
-        let tx_id = upload.receipt.proof.tx_id;
-        let server = serve_chunks(upload, RangeFault::OtherUnavailable);
-        let got = fetch_at(&server, &trust, tx_id, 0, 32).await;
-        let paths = server.shutdown();
-        // The ranged request has to happen. A stub that never asks the server
-        // must not look like this fetch error.
-        assert!(
-            paths.iter().any(|path| path.contains("chunk_start=")),
-            "{paths:?}"
-        );
-        match got {
-            Err(error @ ReceiptClientError::Fetch(_)) => {
-                assert!(!error.to_string().contains("incomplete"), "{error}");
-            }
-            other => panic!("expected a fetch error, got {other:?}"),
         }
     }
 
@@ -3358,50 +3327,42 @@ mod tests {
         assert!(!text.contains("did not unpack"), "{text}");
     }
 
+    #[rstest]
+    #[case::packed(32, RangeFault::Packed, &[1], 0, 32)]
+    // Break: allowing only the legacy count; Fission is a second count from the same trusted config.
+    #[case::fission_packing(32, RangeFault::PackedIterations(2), &[1, 2], 0, 32)]
+    // Break: trimming the packed body with the JSON data size instead of the verified size.
+    #[case::packed_lying_data_size(80, RangeFault::PackedLieSize, &[1], 70, 10)]
+    // One range: even chunks unpacked, odd chunks packed.
+    #[case::mixed_bodies(64, RangeFault::MixedBodies, &[1], 0, 64)]
     #[tokio::test]
-    async fn chunk_range_fission_packing_is_accepted() {
-        // Break: allowing only the legacy count. Fission is a second count
-        // from the same trusted config.
-        let (upload, trust) = upload(32);
+    async fn chunk_range_packed_and_mixed_bodies_verify(
+        #[case] size: usize,
+        #[case] fault: RangeFault,
+        #[case] packings: &[u32],
+        #[case] start: u64,
+        #[case] len: u64,
+    ) {
+        let (upload, trust) = upload(size);
         let original = upload.bytes.clone();
         let tx_id = upload.receipt.proof.tx_id;
-        let server = serve_chunks(upload, RangeFault::PackedIterations(2));
-        let trust = trust.with_packing(&[1, 2]);
-        let got = fetch_at(&server, &trust, tx_id, 0, 32)
+        let server = serve_chunks(upload, fault);
+        let trust = trust.with_packing(packings);
+        let got = fetch_at(&server, &trust, tx_id, start, len)
             .await
-            .expect("fission iterations unpack");
-        server.shutdown();
-        assert_eq!(got.bytes(), original.as_slice());
-    }
-
-    #[tokio::test]
-    async fn chunk_range_packed_chunk_verifies() {
-        let (upload, trust) = upload(32);
-        let original = upload.bytes.clone();
-        let tx_id = upload.receipt.proof.tx_id;
-        let server = serve_chunks(upload, RangeFault::Packed);
-        let trust = trust.with_packing(&[1]);
-        let got = fetch_at(&server, &trust, tx_id, 0, 32)
-            .await
-            .expect("packed chunk unpacks");
-        server.shutdown();
-        assert_eq!(got.bytes(), original.as_slice());
-    }
-
-    #[tokio::test]
-    async fn chunk_range_packed_lying_data_size_still_verifies() {
-        // Break: trimming the packed body with the JSON data size. The last
-        // chunk is 16 bytes. The JSON says the size is 1.
-        let (upload, trust) = upload(80);
-        let original = upload.bytes.clone();
-        let tx_id = upload.receipt.proof.tx_id;
-        let server = serve_chunks(upload, RangeFault::PackedLieSize);
-        let trust = trust.with_packing(&[1]);
-        let got = fetch_at(&server, &trust, tx_id, 70, 10)
-            .await
-            .expect("packed trim uses the verified size");
-        server.shutdown();
-        assert_eq!(got.bytes(), &original[70..80]);
+            .expect("packed/mixed range verifies");
+        let paths = server.shutdown();
+        let from = usize::try_from(start).expect("start");
+        let to = usize::try_from(start + len).expect("end");
+        assert_eq!(got.bytes(), &original[from..to]);
+        if matches!(fault, RangeFault::MixedBodies) {
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.contains("format=prefer-unpacked")),
+                "{paths:?}"
+            );
+        }
     }
 
     #[rstest]
@@ -3433,35 +3394,18 @@ mod tests {
         let (upload, trust) = upload(80);
         let tx_id = upload.receipt.proof.tx_id;
         let server = serve_chunks(upload, RangeFault::None);
-        let empty = fetch_at(&server, &trust, tx_id, 0, 0).await;
-        let past = fetch_at(&server, &trust, tx_id, 70, 20).await;
-        let overflow = fetch_at(&server, &trust, tx_id, u64::MAX, 1).await;
+        for (start, len, expected) in [
+            (0, 0, ByteRangeError::Empty),
+            (70, 20, ByteRangeError::PastEnd),
+            (u64::MAX, 1, ByteRangeError::Overflow),
+        ] {
+            let got = fetch_at(&server, &trust, tx_id, start, len).await;
+            assert!(
+                matches!(got, Err(ReceiptClientError::InvalidByteRange(err)) if err == expected),
+                "({start}, {len}): expected {expected:?}, got {got:?}"
+            );
+        }
         let paths = server.shutdown();
-        assert!(
-            matches!(
-                empty,
-                Err(ReceiptClientError::InvalidByteRange(ByteRangeError::Empty))
-            ),
-            "{empty:?}"
-        );
-        assert!(
-            matches!(
-                past,
-                Err(ReceiptClientError::InvalidByteRange(
-                    ByteRangeError::PastEnd
-                ))
-            ),
-            "{past:?}"
-        );
-        assert!(
-            matches!(
-                overflow,
-                Err(ReceiptClientError::InvalidByteRange(
-                    ByteRangeError::Overflow
-                ))
-            ),
-            "{overflow:?}"
-        );
         assert!(
             paths
                 .iter()
@@ -3472,29 +3416,6 @@ mod tests {
             paths.iter().all(|path| !path.contains("/chunk/")),
             "{paths:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn chunk_range_requests_prefer_unpacked() {
-        // Break: fetching the chunk route with no format, or with prefer-packed.
-        let (upload, trust) = upload(32);
-        let tx_id = upload.receipt.proof.tx_id;
-        let server = serve_chunks(upload, RangeFault::None);
-        fetch_at(&server, &trust, tx_id, 0, 32)
-            .await
-            .expect("range verifies");
-        let paths = server.shutdown();
-        let chunk_paths: Vec<_> = paths
-            .iter()
-            .filter(|path| path.contains("/chunk/"))
-            .collect();
-        assert!(!chunk_paths.is_empty(), "{paths:?}");
-        for path in chunk_paths {
-            assert!(
-                path.contains("format=prefer-unpacked"),
-                "chunk GET must ask for unpacked first: {path}"
-            );
-        }
     }
 
     #[rstest]
@@ -3538,21 +3459,6 @@ mod tests {
             }
             (_, other) => panic!("unexpected result: {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn chunk_range_missing_chunk_is_incomplete() {
-        // Break: mapping a chunk 404 to Fetch, or returning the bytes already
-        // read. Chunk 0 is present. Chunk 1 is not.
-        let (upload, trust) = upload(64);
-        let tx_id = upload.receipt.proof.tx_id;
-        let server = serve_chunks(upload, RangeFault::MissingChunk { index: 1 });
-        let got = fetch_at(&server, &trust, tx_id, 0, 64).await;
-        server.shutdown();
-        assert!(
-            matches!(got, Err(ReceiptClientError::Incomplete(_))),
-            "a missing chunk is incomplete, not a partial range: {got:?}"
-        );
     }
 
     fn two_window_len() -> usize {
@@ -3636,76 +3542,49 @@ mod tests {
         config
     }
 
+    #[rstest]
+    // One range fetch reads the trusted consensus config once; both configured packings unpack; unlisted packings fail before unpack.
+    #[case::single_config_read(32, RangeFault::None, ConsensusConfig::testing(), true)]
+    #[case::both_configured_packings(
+        64,
+        RangeFault::DistinctPackings,
+        config_with_two_packings(),
+        true
+    )]
+    #[case::unlisted_packing_rejected(
+        32,
+        RangeFault::PackedIterations(3),
+        config_with_two_packings(),
+        false
+    )]
     #[tokio::test]
-    async fn chunk_range_http_accepts_both_configured_packings() {
-        // Break: dropping the fission count from the trusted list. Index 0
-        // uses that count. Index 1 uses the legacy count. The partition
-        // hashes differ, so the two bodies are not one packing identity.
-        let (upload, scripted) = upload(64);
+    async fn chunk_range_http_trusted_config_and_packings(
+        #[case] size: usize,
+        #[case] fault: RangeFault,
+        #[case] config: ConsensusConfig,
+        #[case] expect_ok: bool,
+    ) {
+        let (upload, scripted) = upload(size);
         let original = upload.bytes.clone();
         let tx_id = upload.receipt.proof.tx_id;
-        let trusted = serve_http_trust(
-            upload.receipt.clone(),
-            &scripted.canonical,
-            config_with_two_packings(),
-        );
-        let server = serve_chunks(upload, RangeFault::DistinctPackings);
+        let trusted = serve_http_trust(upload.receipt.clone(), &scripted.canonical, config);
+        let server = serve_chunks(upload, fault);
         let trust = HttpTrustedChain::new(IrysApiClient::default(), trusted.addr());
-        let got = fetch_at(&server, &trust, tx_id, 0, 64).await;
+        let got = fetch_at(&server, &trust, tx_id, 0, size as u64).await;
         let paths = trusted.shutdown();
         server.shutdown();
-        let got = got.expect("both configured counts unpack");
-        assert_eq!(got.bytes(), original.as_slice());
+        if expect_ok {
+            assert_eq!(got.expect("range verifies").bytes(), original.as_slice());
+        } else {
+            let text = expect_chunk_verify(got);
+            assert!(text.contains("packing"), "{text}");
+            assert!(!text.contains("did not unpack"), "{text}");
+        }
         let config_reads = paths
             .iter()
             .filter(|path| path.contains("/network/config"))
             .count();
         assert_eq!(config_reads, 1, "{paths:?}");
-    }
-
-    #[tokio::test]
-    async fn chunk_range_http_rejects_an_unlisted_packing_before_unpack() {
-        let (upload, scripted) = upload(32);
-        let tx_id = upload.receipt.proof.tx_id;
-        let trusted = serve_http_trust(
-            upload.receipt.clone(),
-            &scripted.canonical,
-            config_with_two_packings(),
-        );
-        let server = serve_chunks(upload, RangeFault::PackedIterations(3));
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), trusted.addr());
-        let got = fetch_at(&server, &trust, tx_id, 0, 32).await;
-        let paths = trusted.shutdown();
-        server.shutdown();
-        let text = expect_chunk_verify(got);
-        assert!(text.contains("packing"), "{text}");
-        assert!(!text.contains("did not unpack"), "{text}");
-        let config_reads = paths
-            .iter()
-            .filter(|path| path.contains("/network/config"))
-            .count();
-        assert_eq!(config_reads, 1, "{paths:?}");
-    }
-
-    #[tokio::test]
-    async fn chunk_range_mixed_bodies_match() {
-        // One range. Even chunks are unpacked. Odd chunks are packed.
-        let (upload, trust) = upload(64);
-        let original = upload.bytes.clone();
-        let tx_id = upload.receipt.proof.tx_id;
-        let server = serve_chunks(upload, RangeFault::MixedBodies);
-        let trust = trust.with_packing(&[1]);
-        let got = fetch_at(&server, &trust, tx_id, 0, 64)
-            .await
-            .expect("mixed bodies verify");
-        let paths = server.shutdown();
-        assert_eq!(got.bytes(), original.as_slice());
-        assert!(
-            paths
-                .iter()
-                .any(|path| path.contains("format=prefer-unpacked")),
-            "{paths:?}"
-        );
     }
 
     #[rstest]
@@ -3783,70 +3662,43 @@ mod tests {
 
     #[tokio::test]
     async fn chunk_range_exceeding_max_bytes_is_rejected_before_fetching_chunks() {
-        // A valid receipt for a transaction larger than MAX_VERIFIED_CHUNK_RANGE_BYTES
-        // must reject a request for MAX_VERIFIED_CHUNK_RANGE_BYTES + 1 bytes
-        // immediately before allocating or issuing chunk-range / chunk requests.
-        let geometry = Geometry::MAINNET;
-        let over_cap = MAX_VERIFIED_CHUNK_RANGE_BYTES + 1;
-        let chunk_count = geometry.chunk_count(over_cap).expect("chunk count");
-        let mut tx = irys_types::DataTransactionHeader::default();
-        tx.id = H256::repeat_byte(0x31);
-        tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x32));
-        tx.data_size = over_cap;
-        let ledger_id = u32::from(DataLedger::Submit);
-        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-            ledger_id,
-            std::slice::from_ref(&tx),
-            geometry.chunk_size(),
+        // Over-cap requests must fail locally with zero HTTP and zero trusted-chain calls;
+        // requests at the exact cap proceed to the normal receipt fetch.
+        let tx_id = H256::repeat_byte(0x31);
+        let server = serve_one(404, Vec::new());
+        let over = fetch_at(
+            &server,
+            &MockTrust::MustNotBeCalled,
+            tx_id,
+            0,
+            MAX_VERIFIED_CHUNK_RANGE_BYTES + 1,
         )
-        .expect("tx root");
-        let block_hash = H256::repeat_byte(0x44);
-        let receipt = TxReceipt {
-            proof: irys_types::TxInclusionProof {
-                block_hash,
-                ledger_id,
-                tx_id: tx.id,
-                leaf_index: 0,
-                leaf_count: 1,
-                data_root: tx.data_root,
-                data_size: tx.data_size,
-                prefix_size: 0,
-                metadata_format: 0,
-                tx_path: irys_types::Base64(proofs[0].proof.clone()),
-                header_proof: None,
-            },
-            chunk_range: None,
-            status: TxReceiptStatus::Pending,
-        };
-        let trust = ScriptedTrust {
-            geometry,
-            block_hash,
-            canonical: TrustedCanonicalBlock::Indexed {
-                height: 8,
-                anchor: TxRootAnchor {
-                    block_hash,
-                    ledger_id,
-                    tx_root,
-                    total_chunks: u64::from(chunk_count),
-                },
-            },
-            trusted_block_hash: Some(block_hash),
-            trusted_status: TxReceiptStatus::Final,
-            packing: None,
-        };
-        let server = serve_json(&receipt);
-        let got = fetch_at(&server, &trust, tx.id, 0, over_cap).await;
-        let paths = server.shutdown();
-        let text = expect_chunk_verify(got);
+        .await;
+        let over_paths = server.shutdown();
+        let text = expect_chunk_verify(over);
         assert!(
             text.contains("exceeds maximum"),
             "expected max-bytes error, got: {text}"
         );
         assert!(
-            paths
-                .iter()
-                .all(|path| !path.contains("chunk_start=") && !path.contains("/chunk/")),
-            "must not issue chunk-range or chunk requests when over cap: {paths:?}"
+            over_paths.is_empty(),
+            "over-cap request must not contact server: {over_paths:?}"
         );
+
+        let server = serve_one(404, Vec::new());
+        let at_cap = fetch_at(
+            &server,
+            &MockTrust::MustNotBeCalled,
+            tx_id,
+            0,
+            MAX_VERIFIED_CHUNK_RANGE_BYTES,
+        )
+        .await;
+        let cap_paths = server.shutdown();
+        assert!(
+            matches!(at_cap, Err(ReceiptClientError::NotFound)),
+            "exact cap should proceed to normal fetch, got: {at_cap:?}"
+        );
+        assert_eq!(cap_paths.len(), 1, "{cap_paths:?}");
     }
 }
