@@ -76,7 +76,7 @@ Trusted Inputs:  trusted block hash (32 B, canonical on caller's chain) + networ
 - **Retained fields & symmetric proof groups (explicitly kept):**
   - *`vdf_difficulty` and `next_vdf_difficulty`:* Reserved in the V2 mining group so dynamic VDF difficulty can be activated in a future hardfork without bumping the header version.
   - *`poa.ledger_id` and `poa.tx_path`:* Kept in the V2 mining group to enable header-only light PoA verification against a historical `tx_root` without storing full past block bodies or indexes.
-  - *5 symmetric top-level header groups in the block header proof:* Kept as-is rather than collapsing non-data groups to save 64 B, allowing future symmetric header proofs for any other group (e.g., EVM or system ledgers) using the same proof structure.
+  - *4 symmetric top-level header groups in the block header proof (`chain`, `detail`, `system_ledgers`, `data_ledgers`):* Kept as-is rather than collapsing non-data groups to save 64 B, allowing future symmetric header proofs for any other group (e.g., EVM or system ledgers) using the same proof structure.
 - **Exclude PoA chunk bytes & allow 0-byte single-tx PoA paths:** Excludes raw PoA chunk bytes from the V2 header hash and from capacity PoAs (verified via entropy link instead) so pruned V2 headers remain signature-verifiable, and permits 0-byte transaction paths on single-transaction data PoAs to match the sum tree.
 - **Replay, malleability & DoS hardening:** Injects chain ID from config (preventing cross-chain replay), enforces canonical low-`s` signatures (preventing signature malleability), requires strictly ascending `ledger_id` order for `system_ledgers` on V2 (eliminating order malleability and duplicates), and caps gossip field sizes before hashing.
 
@@ -112,29 +112,29 @@ Trusted Inputs:  trusted block hash (32 B, canonical on caller's chain) + networ
 - **V1/V2 typed header split (`#1998`):** V1 and V2 still share a single header/ledger struct; splitting them into distinct typed variants is deferred to `#1998` (alongside wire-format follow-ups `#1980`, `#1938`, `#1918`).
 - **All-ledger receipts (`#1987`):** Receipt serving currently targets Publish/Submit flows; full term-ledger receipt support is tracked under `#1987`.
 
+## Source
+
+- Issue #1772 — Fission hardfork tracking
+- PR #1999 — refactor!: Merkle sum tree tx_root, unpadded last-chunk subtrees, TxInclusionProof split, and streaming DataRoot
+- PR #2000 — fix(packing,types): use fixed-width u64 for packing seed and tighten config validation
+- PR #1996 — feat(api-client): verify byte ranges against chunk-range receipts
+
 ---
 
 ## Appendix
 
-> [!IMPORTANT]
-> ### Instructions for Reviewing Agents
-> Before running deep automated verification against the repository, **ask your user for permission** to run:
-> 1. **Completeness check** — verify every Fission consensus/protocol change across `#1772`, `origin/master`, `#1999`, `#2000`, and `#1996` is accurately represented with no missing invariants or edge cases.
-> 2. **Implementation fidelity check** — verify every hash preimage, BIP-340 tag, byte length, validation gate, error class, and `file:line` pointer below directly against the pinned commits and reference test vectors (`header_commitment_ref.py`, `ingress_ref.py`, `ingress_proof_signature_ref.py`, `noted_tree.json`).
-> 3. **Additional warranted checks/reviews** — e.g., cryptographic/protocol soundness probing, cross-branch `#1996`/`#1999` interoperability audit, or economic/operational rollout analysis on the open tradeoffs above.
-
 ### A.1 Normative Revisions & PR / Issue Matrix
 
-- **`origin/master` @ `e73f6b361d` (`#1997`):** Interim default branch (`block_chunks` in `DataTransactionLedger` / V2 `data_ledger_hash` / `BlockHeaderProof`, `irys/l1/tx-root/v2/*`).
-- **`#1999` (`feat/noted-root-total-width` @ `d9a571112e`) — NORMATIVE SOURCE:** Zero-based Merkle sum `TxRootTree` (`v2` tags), drops `block_chunks` & leaf step, unpadded last-chunk subtrees, `TxInclusionProof` split, `DataRootBuilder`, explicit `segment_count`, unified `[chunk_start, chunk_end)` in `ingress-root/v2`. All unprefixed pointers below target `d9a571112e`.
-- **`#2000`:** Pure-Rust CPU packing fixed-width `u64` / `uint64_t` 68-byte seed preimage & P1-4 config bounds (`U256::MAX - diff >= 2 * factor`, `num_chunks_in_partition <= i32::MAX`).
-- **`#1996` (`feat/chunk-range-client` @ `b1be6ebb96`, tagged `[#1996]`):** Pending rebase onto `#1999`; adds `fetch_verified_chunk_range`, `TrustedConsensus`, `ApiError::Coded`, and chunk store selection (`prefer-packed` default).
+- **`origin/master` @ `e73f6b361d` (`#1997`, superseded by `#1999`):** Interim `master` baseline (`block_chunks` in `DataTransactionLedger` / V2 `data_ledger_hash` / `BlockHeaderProof`, `irys/l1/tx-root/v2/*`).
+- **`#1999` (`feat/noted-root-total-width` @ `d9a571112e`, merged into `master`) — NORMATIVE SOURCE:** Zero-based Merkle sum `TxRootTree` (`v2` tags), drops `block_chunks` & leaf step, unpadded last-chunk subtrees, `TxInclusionProof` split, `DataRootBuilder`, explicit `segment_count`, unified `[chunk_start, chunk_end)` in `ingress-root/v2`. All unprefixed pointers below target `d9a571112e`.
+- **`#2000` (merged into `master`):** Pure-Rust CPU packing fixed-width `u64` / `uint64_t` 68-byte seed preimage & P1-4 config bounds (`U256::MAX - diff >= 2 * factor`, `num_chunks_in_partition <= i32::MAX`).
+- **`#1996` (`feat/chunk-range-client` @ `b1be6ebb96`, active stacked PR, tagged `[#1996]`):** Pending rebase onto `master` (`#1999`); adds `fetch_verified_chunk_range`, `TrustedConsensus`, `ApiError::Coded`, and chunk store selection (`prefer-packed` default).
 - **Checkout note:** Local `crates/data-tree/docs/spec.md` on `feat/tree-v2` (`b3a859072d`) is the retired padded spec; open all referenced docs from `#1999` (`d9a571112e`).
 
 | Scope | PRs / Issues |
 | --- | --- |
-| **Merged Fission base** | `#1655`/`#1853` (resize), `#1797`/`#1907` (ingress coverage/hardening), `#1822` (re-anchor), `#1823` (rolling hash), `#1825` (foreign `chain_id`), `#1833`/`#1849`/`#1943` (RocksDB-only/drive verdict/V1 gossip GETs), `#1856` (Rust `sha2` packing), `#1857` (per-partition packing), `#1887`/`#1893`/`#1901`/`#1944` (VDF/PoA/EVM hardening), `#1904`/`#1920`/`#1931` (DataTree v2 + partial ingress), `#1906`/`#1909`/`#1927` (genesis Fission), `#1924` (compact block proofs), `#1947` (bytes-free chunk paths), `#1948` (V2 header + DB V8), `#1949` (144 B ingress digest), `#1950`/`#1975`/`#1995` (receipts + `headerProof`, closing `#1994`), `#1972` (tx header input), `#1997` (interim `block_chunks` on `master`) |
-| **Active / Stacked PRs** | `#1999` (normative stack), `#2000` (`u64`/`uint64_t` packing seed + config bounds), `#1996` (chunk-range client, needs rebase), `#1937` (serve receipts from saved `tx_root` leaves), `#1925`/`#1926`/`#1936` (sweep/ingress) |
+| **Merged Fission base** | `#1655`/`#1853` (resize), `#1797`/`#1907` (ingress coverage/hardening), `#1822` (re-anchor), `#1823` (rolling hash), `#1825` (foreign `chain_id`), `#1833`/`#1849`/`#1943` (RocksDB-only/drive verdict/V1 gossip GETs), `#1856` (Rust `sha2` packing), `#1857` (per-partition packing), `#1887`/`#1893`/`#1901`/`#1944` (VDF/PoA/EVM hardening), `#1904`/`#1920`/`#1931` (DataTree v2 + partial ingress), `#1906`/`#1909`/`#1927` (genesis Fission), `#1924` (compact block proofs), `#1947` (bytes-free chunk paths), `#1948` (V2 header + DB V8), `#1949` (144 B ingress digest), `#1950`/`#1975`/`#1995` (receipts + `headerProof`, closing `#1994`), `#1972` (tx header input), `#1997` (interim `block_chunks`), `#1999` (Merkle sum `TxRootTree`, unpadded last-chunk subtrees, `TxInclusionProof` split, streaming `DataRootBuilder`), `#2000` (`u64`/`uint64_t` packing seed + config bounds) |
+| **Active / Stacked PRs** | `#1996` (chunk-range client, needs rebase onto `master`), `#1937` (serve receipts from saved `tx_root` leaves), `#1925`/`#1926`/`#1936` (sweep/ingress) |
 | **Open Issues** | `#1772` (Fission tracker: packing/VDF tweaks + post-reset Delta Publish pricing gate), `#1693` (Actix blocking on `get_chunk.rs`), `#1998` (split V1/V2 `DataTransactionLedger`/header body), `#1989` (corrupt `Cf::DataRoots`/offset repair), `#1980` (binary wire/slim v2 header), `#1938` (ingress proofs header→body), `#1918` (4 KiB segment PoA), `#1987` (all-ledger / term receipts), `#1959` (`u32::MAX` `i32` overflow), `#1912` (genesis Fission follow-ups) |
 
 ### A.2 Exact Tags, Preimages, Signatures, Formulas & Constants
@@ -160,7 +160,7 @@ Conventions: `tagged(t, m) = SHA-256(SHA-256(t) ‖ SHA-256(t) ‖ m)`; `opt(x) 
 | `irys/l1/header/v2/{data-ledger-detail,data-ledger,data-ledgers}` | detail: `opt(be64(expires))‖opt(u8(req_cnt))‖bytes(tx_ids)‖opt(proofs_hash)`; ledger: `be32(lid)‖tx_root[32]‖be64(total_chunks)‖detail[32]`; ledgers: concat of ordered data ledger hashes |
 | `irys/l1/header/v2/{ingress-proof-group,ingress-proofs}` | concat of 138 B records (`u8(2)‖sig[65]‖be32(start)‖be32(end)‖ingress_root[32]‖anchor[32]`) / concat of ordered group hashes |
 
-- **Signatures:** Pre-recovery check requires `1 <= s <= floor(n/2)` (rejects **high-`s`**); canonical 65 B output uses `v in {27, 28}`; raw/JSON decode maps `0/1` and EIP-155 `v >= 35` to `27/28`; RLP uses boolean parity; local storage uses `0/1`.
+- **Signatures:** Pre-recovery check requires `1 <= s <= floor(N_secp256k1 / 2)` where `N_secp256k1` is the secp256k1 curve order (rejects **high-`s`**); canonical 65 B output uses `v in {27, 28}`; raw/JSON decode maps `0/1` and EIP-155 `v >= 35` to `27/28`; RLP uses boolean parity; local storage uses `0/1`.
 - **Fork-choice scaling (`factor > 1`):** `target = max(1, floor((U256::MAX - diff) / factor))`; `child_cum_diff = parent.cum_diff.saturating_add(floor(U256::MAX / target))` (`factor == 1` uses legacy routine). Config bound (`#2000`): `U256::MAX - diff >= 2 * factor` and `num_chunks_in_partition <= i32::MAX`.
 - **PoA / Packing:** Post-Delta `solution_hash = SHA-256(vdf_output ‖ le32(offset) ‖ chunk)`; CPU/CUDA packing seed (`#2000`) = `miner[20] ‖ partition_hash[32] ‖ le64(chain_id) ‖ le64(offset)` (fixed-width 68 B, `u64` / `uint64_t`, distinct from `le32` solution offset & `be32` header offset).
 - **Live mainnet vs proposed Fission values:** Live `ConsensusConfig::mainnet()` has `fission: None`, `partition_chunks = 75_534_400`, `recall_chunks = 400`, `entropy_packing_iterations = 1_000_000`, `max_allowed_vdf_fork_steps = 190_000` (built-in testnet: `190_735`; `testnet_config.toml`: `64_840`). Proposed Fission values: `partition_chunks = 14_500_000`, `recall_chunks = 80` (`181,250` ranges/partition), `reserve_chunks = 6_591_797` (at `20_000_000 B/s`), `entropy_packing_iterations = 66_000_000`. Common defaults: `chunk_size = 262_144`, `SPC = 64`, `max_publish_txs = 110`, `100` term txs, `80` proofs/tx, `8` proofs/signer/tx, `2_200` proofs/block, `N = 10`, `required_assignees = 0`, `enable_full_ingress_proof_validation = false`.
