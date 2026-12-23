@@ -1,12 +1,5 @@
 [
   {
-    "date": "2026-10-25T22:04:23Z",
-    "commit": "8cea373fb5fc",
-    "total_lines": 196478,
-    "covered_lines": 161721,
-    "percentage": 82.31
-  },
-  {
     "date": "2026-10-26T17:08:50Z",
     "commit": "643752c2d9c8",
     "total_lines": 197304,
@@ -761,5 +754,21 @@
     "total_functions": 28845,
     "covered_functions": 19218,
     "function_percentage": 66.63
+  },
+  {
+    "date": "2026-12-23T15:32:55Z",
+    "commit": "b8b0321e8193",
+    "total_lines": 108551,
+    "covered_lines": 85615,
+    "percentage": 78.87,
+    "total_regions": 157869,
+    "covered_regions": 120026,
+    "region_percentage": 76.03,
+    "total_fn_regions": 373082,
+    "covered_fn_regions": 239148,
+    "fn_region_percentage": 64.1,
+    "total_functions": 28820,
+    "covered_functions": 19192,
+    "function_percentage": 66.59
   }
 ]
