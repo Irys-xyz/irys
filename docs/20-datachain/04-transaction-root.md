@@ -186,36 +186,22 @@ the data-tree spec and does not import the implementation.
 ## Transaction receipt
 
 A `TxReceipt` proves that one data transaction is in one data ledger of one
-block. It has three verification paths:
+version 2 block. Verification uses a single path,
+`verify_tx_receipt(tx_id, ledger, &proof, trusted_block_hash, &geometry)`,
+with the proof's mandatory `BlockHeaderProof` and a canonical block hash that
+the caller trusts. It uses no signature, no full block header, no transaction
+header, and no parent-block lookup.
 
-- The header path uses the receipt and a signed block header. The caller must
-  trust that the block is on its chain. A valid signature alone does not prove
-  chain membership.
-- The anchor path uses the receipt and the block-index values (`block_hash`,
-  `ledger_id`, `tx_root`, `total_chunks`) from a block index that the caller
-  trusts, such as its own synced node. The receipt must not supply any anchor
-  value.
-- The header-proof path uses the receipt, a `BlockHeaderProof`, and a block
-  hash that the caller trusts. This path is for a version 2 block. It uses no
-  signature, no full header, and no parent-block lookup.
+Opening `tx_path` against `tx_root` yields both the transaction's
+`block_chunk_range` and the block's `total_width` directly, and the verifier
+derives `previous_total_chunks = total_chunks - total_width` without a
+caller-supplied previous ledger total or a `blockChunks` field.
 
-In all three paths, opening `tx_path` against `tx_root` yields both the
-transaction's `block_chunk_range` and the block's `total_width` directly,
-and the verifier derives `previous_total_chunks = total_chunks - total_width`
-without a caller-supplied previous ledger total or a `blockChunks` field.
-
-The header path, the anchor path, and the header-proof path require the
-transaction id the caller requested. The header path and the header-proof
-path also require the ledger the caller requested. The header-proof path
-checks those two values before the block hash. A mismatch does not verify.
-The anchor fixes the ledger, so that path takes only the requested
-transaction id.
-
-No path needs a transaction header or checks a transaction signature.
-
-Each path takes a geometry. The caller takes it from the consensus config of a
-chain that the caller trusts. The receipt has no geometry field. The node that
-served the receipt is not a source for the geometry.
+`verify_tx_receipt` requires both the transaction id and the ledger the caller
+requested, checking those two values before the block hash. A mismatch does not
+verify. It also takes a geometry from the consensus config of a chain that the
+caller trusts. The receipt has no geometry field; the node that served the
+receipt is not a source for the geometry.
 
 For header version activation, signing, and why a version 1 header requires
 its signed PoA chunk while a version 2 header stays verifiable with
@@ -266,30 +252,30 @@ verifier does these steps:
    at `ledger_position`. Hash that data-ledger list with `chain`, `detail`, and
    `system_ledgers` to rebuild the block hash. Require it to equal the trusted
    block hash.
-3. Open `txPath` against `tx_root` with the proof's `leafIndex`, `leafCount`,
+3. Require `proof.leafIndex < proof.leafCount` (`TxReceiptError::InvalidLeafHints`
+   if `leafIndex >= leafCount`).
+4. Open `txPath` against `tx_root` with the proof's `leafIndex`, `leafCount`,
    transaction fields, and the trusted geometry's chunk size to obtain
    `(block_chunk_range, total_width)`.
-4. Derive `previous_total_chunks = total_chunks - total_width` with checked
+5. Derive `previous_total_chunks = total_chunks - total_width` with checked
    subtraction (`BlockChunksExceedTotal` if `total_width > total_chunks`). The
    absolute ledger chunk offset is `previous_total_chunks + start`, with
    checked addition.
 
-The header-proof verifier checks no signature. It uses no keccak, no full
-header, and no caller-supplied previous total. A version 1 block hash is the
-hash of a signature, so a version 1 header has no block header proof.
+`verify_tx_receipt` checks no signature. It uses no keccak, no full header, and
+no caller-supplied previous total. A version 1 block hash is the hash of a
+signature, so a version 1 header has no block header proof.
 
-On the anchor path and the header-proof path, `leafIndex` and `leafCount` are
-safe hints. The count root binds `leafCount`, so another count cannot verify
-against the trusted `tx_root`. `leafIndex` selects the opened leaf. Another
-index either makes the path fail or opens another transaction entry, which
-fails root verification because the entry binds `txId`. The anchor path stays
-sound without a uniqueness rule: a second leaf for the same transaction would
-contain the same true entry. Consensus block admission also ensures that one
-transaction ID appears at most once in one ledger.
-`SealedBlock::order_transactions` in `crates/types/src/block.rs` inserts every
-transaction ID into `seen_in_ledger` and rejects a repeated ID. This rule gives
-each transaction a unique position and makes every verification path return
-the same result.
+`leafIndex` and `leafCount` are safe hints. The count root binds `leafCount`,
+so another count cannot verify against the trusted `tx_root`. `leafIndex`
+selects the opened leaf. Another index either makes the path fail or opens
+another transaction entry, which fails root verification because the entry
+binds `txId`. Verification stays sound even without a uniqueness rule: a second
+leaf for the same transaction would contain the same true entry. Consensus
+block admission also ensures that one transaction ID appears at most once in
+one ledger. `SealedBlock::order_transactions` in `crates/types/src/block.rs`
+inserts every transaction ID into `seen_in_ledger` and rejects a repeated ID,
+giving each transaction a unique position.
 
 The result contains all bound transaction-entry fields, the proved block chunk
 range, and the absolute ledger chunk offset `S` of the first chunk. The
