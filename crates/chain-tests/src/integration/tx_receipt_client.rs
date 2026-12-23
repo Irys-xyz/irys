@@ -19,12 +19,10 @@ use irys_types::{
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
 
 struct Offset {
     block_hash: H256,
@@ -493,68 +491,6 @@ impl ReceiptProxy {
     }
 }
 
-struct GateState {
-    paths: Mutex<Vec<String>>,
-    first_header: Notify,
-    first_header_pending: AtomicBool,
-    release: Notify,
-    hold_index: AtomicBool,
-}
-
-/// Forwards one trusted node. The first block header is answered as-is; the first
-/// block-index request waits until `release` so a test can migrate that block
-/// before the client chooses a verifier.
-struct IndexGate {
-    addr: SocketAddr,
-    state: Arc<GateState>,
-    _task: AbortOnDrop<()>,
-}
-
-impl IndexGate {
-    async fn start(upstream: SocketAddr) -> eyre::Result<Self> {
-        let state = Arc::new(GateState {
-            paths: Mutex::new(Vec::new()),
-            first_header: Notify::new(),
-            first_header_pending: AtomicBool::new(true),
-            release: Notify::new(),
-            hold_index: AtomicBool::new(true),
-        });
-        let st = Arc::clone(&state);
-        let (addr, _task) = spawn_http_proxy(move |target, http| {
-            let st = Arc::clone(&st);
-            async move {
-                st.paths.lock().expect("paths").push(target.clone());
-                // `/v1/block/...` is a header; `/v1/block-index` chooses the verifier.
-                let is_header = target.contains("/block/") && !target.contains("block-index");
-                if target.contains("block-index") && st.hold_index.swap(false, Ordering::SeqCst) {
-                    st.release.notified().await;
-                }
-                let resp = http
-                    .get(format!("http://{upstream}{target}"))
-                    .send()
-                    .await?;
-                let (status, body) = (resp.status(), resp.bytes().await?.to_vec());
-                if is_header && st.first_header_pending.swap(false, Ordering::SeqCst) {
-                    st.first_header.notify_one();
-                }
-                Ok((status, body))
-            }
-        })
-        .await?;
-        Ok(Self { addr, state, _task })
-    }
-
-    fn paths(&self) -> Vec<String> {
-        self.state.paths.lock().expect("paths").clone()
-    }
-}
-
-impl Drop for IndexGate {
-    fn drop(&mut self) {
-        self.state.release.notify_one();
-    }
-}
-
 /// A different nonempty range. `0..1` unless that is the request, then `1..2`.
 fn other_range_target(target: &str) -> Option<String> {
     let mut url = reqwest::Url::parse(&format!("http://localhost{target}")).ok()?;
@@ -706,20 +642,6 @@ async fn wait_for_peer_receipt(
     eyre::bail!("peer has no Submit receipt for {tx_id} after {WAIT_SECONDS}s")
 }
 
-async fn wait_until(
-    timeout: Duration,
-    poll: Duration,
-    mut pred: impl FnMut() -> bool,
-    msg: &str,
-) -> eyre::Result<()> {
-    let start = Instant::now();
-    while !pred() {
-        eyre::ensure!(start.elapsed() < timeout, "{msg}");
-        tokio::time::sleep(poll).await;
-    }
-    Ok(())
-}
-
 struct Nodes<'a> {
     genesis: &'a IrysNodeTest<IrysNodeCtx>,
     peer: &'a IrysNodeTest<IrysNodeCtx>,
@@ -813,79 +735,6 @@ impl Nodes<'_> {
         self.assert_pending(off).await?;
         self.assert_status_lie_and_flipped_root(off).await
     }
-}
-
-/// The block is live when the fetch starts. The first trusted header is answered then,
-/// and the block-index request waits while one mined block migrates this inclusion.
-/// The client must switch to the indexed anchor (next trusted request is `/network/config`,
-/// not the live parent header), preserving the pre-migration offset.
-async fn migration_during_one_fetch(nodes: &Nodes<'_>, off: &Offset) -> eyre::Result<()> {
-    eyre::ensure!(off.height > 0, "a live parent is required");
-    nodes.ensure_not_indexed(off.height)?;
-    let gate = IndexGate::start(nodes.genesis.get_peer_addr()).await?;
-    let header_seen = gate.state.first_header.notified();
-    tokio::pin!(header_seen);
-    let (server, trust_addr, client, tx_id) =
-        (nodes.proxy.addr, gate.addr, nodes.client.clone(), off.tx_id);
-    nodes.proxy.clear();
-    let mut fetch = AbortOnDrop(Some(tokio::spawn(async move {
-        let trust = HttpTrustedChain::new(client.clone(), trust_addr);
-        client
-            .fetch_verified_tx_receipt(server, &trust, tx_id, DataLedger::Submit)
-            .await
-    })));
-    tokio::time::timeout(Duration::from_secs(5), header_seen)
-        .await
-        .map_err(|_| eyre::eyre!("trusted header request did not arrive"))?;
-    // Hold block-index until after mining migrates the block (within the 5s client budget).
-    wait_until(
-        Duration::from_secs(2),
-        Duration::from_millis(10),
-        || gate.paths().iter().any(|p| p.contains("block-index")),
-        "trusted index request did not arrive",
-    )
-    .await?;
-    let _ = nodes.genesis.mine_block().await?;
-    wait_until(
-        Duration::from_secs(4),
-        Duration::from_millis(20),
-        || {
-            nodes
-                .genesis
-                .node_ctx
-                .block_index_guard
-                .read()
-                .latest_height()
-                >= off.height
-        },
-        "block did not enter index during fetch",
-    )
-    .await?;
-    gate.state.release.notify_one();
-    let got = fetch
-        .0
-        .take()
-        .unwrap()
-        .await
-        .map_err(|e| eyre::eyre!("fetch stopped: {e}"))??;
-    assert_offset(&got, off, TxReceiptStatus::Pending);
-
-    let paths = gate.paths();
-    let idx = paths
-        .iter()
-        .position(|p| p.contains("block-index"))
-        .unwrap_or_else(|| panic!("no index req: {paths:?}"));
-    assert!(
-        paths[idx].contains(&format!("height={}&limit=1", off.height)),
-        "bad index page: {}",
-        paths[idx]
-    );
-    let next = paths.get(idx + 1).map(String::as_str).unwrap_or("");
-    assert!(
-        next.contains("/network/config"),
-        "expected /network/config after index page; next={next}; paths={paths:?}"
-    );
-    Ok(())
 }
 
 /// One confirmation puts the block in the index while still Pending; verify every tamper fails.
@@ -1042,7 +891,16 @@ async fn proxy_sends_the_armed_final_status() -> eyre::Result<()> {
             prefix_size: 0,
             metadata_format: 0,
             tx_path: irys_types::Base64(Vec::new()),
-            header_proof: None,
+            header_proof: irys_types::BlockHeaderProof {
+                ledger_position: 0,
+                total_chunks: 1,
+                tx_root: H256::zero(),
+                ledger_detail_hash: H256::zero(),
+                other_data_ledger_hashes: Vec::new(),
+                chain: H256::zero(),
+                detail: H256::zero(),
+                system_ledgers: H256::zero(),
+            },
         },
         status: TxReceiptStatus::Pending,
         chunk_range: None,
@@ -1131,7 +989,6 @@ async fn slow_heavy_untrusted_receipt_is_checked_against_one_trusted_node() -> e
     eyre::ensure!(second.parent_total > 0 && second.range == (2..4));
     nodes.assert_pending_before_index(&second).await?;
 
-    migration_during_one_fetch(&nodes, &second).await?;
     reject_bad_receipts(&nodes, &second, sibling_id).await?;
     wait_for_final_status(&nodes, &first, &second).await?;
 

@@ -240,51 +240,19 @@ decoded with `deny_unknown_fields`) from mutable serving-node metadata
   - `metadataFormat`: The metadata format as a JSON number.
   - `txPath`: The base64url, unpadded (no `=`) path bytes described above
     (`depth * 40` bytes; empty string `""` for a 1-tx block).
-  - `headerProof`: Optional version 2 block header proof. Present when the
-    inclusion block is a version 2 header and omitted for version 1 blocks; see
+  - `headerProof`: Mandatory version 2 block header proof; see
     [Block header proof](05-header-commitment.md#block-header-proof).
 - `chunkRange`: Optional chunk-range proof (omitted when not requested).
-- `status`: `final` or `pending`. The verifiers accept `&TxInclusionProof`
-  directly and do not read this field. It is the serving node's view, not part
-  of the proof. To decide finality, check the block against a chain that you
-  trust.
+- `status`: `final` or `pending`. The verifier accepts `&TxInclusionProof`
+  directly and does not read this field. It is the serving node's view, not
+  part of the proof. To decide finality, check the block against a chain that
+  you trust.
 
-The header verifier does these steps in this order:
-
-1. Require `txId` to equal the transaction id the caller requested. A mismatch
-   is `TxIdMismatch`. Require `ledgerId` to equal the ledger the caller
-   requested. A mismatch is `LedgerIdMismatch`. Then check the block-header
-   signature. Check that `blockHash` equals the header block hash. The caller
-   must also check that the header is on a chain that the caller trusts.
-   Receipt verification does not check chain membership.
-2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
-   `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
-   length from the signed header.
-3. Open `txPath` with the trusted root, position, and count, and with the entry
-   rebuilt from the proof fields and the trusted geometry's chunk size. The
-   Merkle sum tree verifier returns `(block_chunk_range, total_width)`.
-4. Derive `previous_total_chunks = total_chunks - total_width` with checked
-   subtraction (`BlockChunksExceedTotal` if `total_width > total_chunks`).
-5. Add `previous_total_chunks` to `block_chunk_range.start` with checked
-   addition. The result is the absolute ledger chunk offset.
-
-The anchor verifier takes the transaction id the caller requested, a
-`&TxInclusionProof`, and a `TxRootAnchor` with `block_hash`, `ledger_id`,
-`tx_root`, and `total_chunks`. Every anchor field must come from the caller's
-trusted block index. It first requires `txId` to equal the requested
-transaction id. The anchor fixes the ledger. It then checks that the block hash
-and ledger ID match the proof. It requires `leafIndex < leafCount`. Both values
-come from the proof. Both are in the `u32` range. It opens `txPath` with the
-anchor root, the proof position, count, transaction fields, and the trusted
-geometry's chunk size to obtain `(block_chunk_range, total_width)`. It derives
-`previous_total_chunks = total_chunks - total_width` with checked subtraction
-and adds `previous_total_chunks` to `block_chunk_range.start`. The result is
-the absolute ledger chunk offset.
-
-The header-proof verifier takes the transaction id the caller requested, the
-ledger the caller requested, a `&TxInclusionProof`, a `BlockHeaderProof`
-(defined in [Block header proof](05-header-commitment.md#block-header-proof)),
-the trusted block hash, and the configured geometry of the chain. The ledger
+`verify_tx_receipt` takes the transaction id the caller requested, the ledger
+the caller requested, a `&TxInclusionProof` (including its mandatory
+`BlockHeaderProof`, defined in
+[Block header proof](05-header-commitment.md#block-header-proof)), the trusted
+canonical block hash, and the configured geometry of the chain. The ledger
 count (`other_data_ledger_hashes.len() + 1`) cannot exceed the protocol's
 data-ledger count, and `ledger_position` must be within that count. The
 verifier does these steps:

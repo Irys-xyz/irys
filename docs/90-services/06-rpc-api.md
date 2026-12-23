@@ -206,10 +206,9 @@ required. Use `submit` for the first inclusion block. Use `publish` for the
 promotion block. Receipts are available only for the Submit and Publish
 ledgers. Term-ledger receipts are not supported.
 
-The receipt can be verified against a signed block header, a version 2
-`BlockHeaderProof`, or a trusted block-index anchor (see
-[Block header commitment](../20-datachain/05-header-commitment.md) for version
-1 vs. version 2 header and `poa.chunk` rules).
+The receipt is verified against a trusted version 2 canonical block hash and
+static chain geometry using its mandatory `BlockHeaderProof` (see
+[Block header commitment](../20-datachain/05-header-commitment.md)).
 
 The response separates the immutable L1 inclusion proof (`proof`) from mutable
 serving-node metadata (`status`, optional `chunkRange`):
@@ -225,14 +224,13 @@ serving-node metadata (`status`, optional `chunkRange`):
     Opening `txPath` against `tx_root` yields both the transaction's
     `block_chunk_range` and the block's `total_width` directly, so no separate
     `blockChunks` field is needed.
-  - `headerProof`: Present when the inclusion block is a version 2 header;
-    omitted (not `null`) for version 1 blocks. Contains `ledgerPosition` (JSON
-    number), `totalChunks` (decimal JSON string), `txRoot`, `ledgerDetailHash`,
-    `otherDataLedgerHashes` (array of Base58 strings), `chain`, `detail`, and
-    `systemLedgers` (all Base58 strings). Allows a client with only a trusted
-    block hash and static chain geometry to verify `proof` with
-    `verify_tx_receipt_with_header_proof` without fetching the full block header
-    or parent ledger total.
+  - `headerProof`: Mandatory version 2 block header proof. Contains
+    `ledgerPosition` (JSON number), `totalChunks` (decimal JSON string),
+    `txRoot`, `ledgerDetailHash`, `otherDataLedgerHashes` (array of Base58
+    strings), `chain`, `detail`, and `systemLedgers` (all Base58 strings).
+    Allows a client with only a trusted block hash and static chain geometry to
+    verify `proof` with `verify_tx_receipt` without fetching the full block
+    header or parent ledger total.
 - `chunkRange`: Optional chunk-range proof (omitted when no chunk query is
   present).
 - `status`: `final` or `pending`. This is the serving node's view of whether
@@ -242,7 +240,7 @@ serving-node metadata (`status`, optional `chunkRange`):
   `status`. It is not part of the proof. To decide finality, check the block
   against your own trusted chain.
 
-Example (version 1 receipt body; `headerProof` is omitted for version 1 blocks):
+Example receipt body:
 
 ```json
 {
@@ -256,7 +254,17 @@ Example (version 1 receipt body; `headerProof` is omitted for version 1 blocks):
     "dataSize": "524289",
     "prefixSize": "32",
     "metadataFormat": 1,
-    "txPath": "base64url-tx-root-path"
+    "txPath": "base64url-tx-root-path",
+    "headerProof": {
+      "ledgerPosition": 0,
+      "totalChunks": "10",
+      "txRoot": "base58-tx-root",
+      "ledgerDetailHash": "base58-ledger-detail-hash",
+      "otherDataLedgerHashes": ["base58-other-ledger-hash"],
+      "chain": "base58-chain-commitment",
+      "detail": "base58-detail-commitment",
+      "systemLedgers": "base58-system-ledgers-commitment"
+    }
   },
   "status": "pending"
 }
@@ -284,10 +292,9 @@ When both bounds are set, the response adds `chunkRange`:
 `proof` does not repeat `dataRoot`, `dataSize`, or the geometry. When the query
 has no chunk bounds, `chunkRange` is absent. It is not `null`.
 
-Verify the transaction receipt first, against a signed header, a trusted
-block-index anchor, or a version 2 block header proof. `verify_tx_receipt`,
-`verify_tx_receipt_against_anchor`, and `verify_tx_receipt_with_header_proof`
-do not check `chunkRange`. After that check, open `proof` for the same
+Verify the transaction receipt first against a trusted canonical block hash and
+consensus geometry with `verify_tx_receipt`, which does not check `chunkRange`.
+After that check, open `proof` for the same
 `[chunk_start, chunk_end)` with `verify_chunk_range_proof`, under the verified
 data root, data size, and the caller's geometry. It returns the chunk roots in
 order. A proof for another range is rejected before the bytes are opened.
