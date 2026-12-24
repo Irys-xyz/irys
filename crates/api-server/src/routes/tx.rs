@@ -770,6 +770,10 @@ fn migrated_receipt_source(
 }
 
 /// Handles the HTTP POST request for adding a transaction to the mempool.
+/// Returns 503 while admission is saturated or while the chunk cache is at its
+/// size watermark for data transactions with a non-empty payload, so
+/// un-uploadable headers do not land at the Submit write frontier while
+/// `POST /v1/chunk` is rejecting.
 pub async fn post_tx(
     state: web::Data<ApiState>,
     body: Json<DataTransactionHeader>,
@@ -3027,5 +3031,23 @@ mod tests {
             &geometry,
         )
         .expect("singleton fallback receipt verifies");
+    }
+
+    #[test]
+    fn post_tx_watermark_guard_rejects_non_empty_data_with_503() {
+        use crate::routes::tx_ingress::check_data_tx_cache_watermark;
+        use actix_web::ResponseError as _;
+        use irys_actors::HttpChunkEnqueueError;
+
+        assert!(check_data_tx_cache_watermark(1024, false).is_ok());
+        assert!(check_data_tx_cache_watermark(0, true).is_ok());
+        let err = check_data_tx_cache_watermark(1024, true)
+            .expect_err("non-empty data tx must be rejected at cache watermark");
+        assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            err.to_string()
+                .contains(&HttpChunkEnqueueError::CacheFull.to_string()),
+            "unexpected error text: {err}"
+        );
     }
 }

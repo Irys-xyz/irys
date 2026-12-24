@@ -1398,14 +1398,45 @@ impl InnerCacheTask {
         offsets: &BTreeSet<TxChunkOffset>,
     ) -> eyre::Result<ChunkPlacementStatus> {
         let mut combined = ChunkPlacementStatus::default();
+        let mut publish_placed = BTreeSet::new();
+        let mut publish_unpersisted = BTreeSet::new();
+        let mut submit_unpersisted = BTreeSet::new();
         for storage_module in storage_modules {
             let status = storage_module
                 .chunk_placement_status(root, offsets)
                 .wrap_err_with(|| {
                     format!("storage module {} placement lookup", storage_module.id)
                 })?;
-            combined.placed.extend(status.placed);
-            combined.unpersisted.extend(status.unpersisted);
+            combined.placed.extend(status.placed.iter().copied());
+            match storage_module
+                .partition_assignment()
+                .and_then(|a| a.ledger_id)
+                .and_then(|id| DataLedger::try_from(id).ok())
+            {
+                Some(DataLedger::Publish) => {
+                    publish_placed.extend(status.placed);
+                    publish_unpersisted.extend(status.unpersisted);
+                }
+                Some(DataLedger::Submit) => {
+                    submit_unpersisted.extend(status.unpersisted);
+                }
+                _ => {
+                    combined.unpersisted.extend(status.unpersisted);
+                }
+            }
+        }
+        // Once a chunk is durably persisted in Publish (placed in at least one
+        // local Publish module with no unpersisted local Publish placement),
+        // Submit staging has been superseded and must not pin the cached body.
+        combined
+            .unpersisted
+            .extend(publish_unpersisted.iter().copied());
+        for offset in submit_unpersisted {
+            let durable_in_publish =
+                publish_placed.contains(&offset) && !publish_unpersisted.contains(&offset);
+            if !durable_in_publish {
+                combined.unpersisted.insert(offset);
+            }
         }
         Ok(combined)
     }
@@ -1492,8 +1523,11 @@ impl InnerCacheTask {
         let spans = resolved.spans;
         for tx_offset in candidates {
             let raw = u64::from(**tx_offset);
-            let mut keep_offset = false;
-            'spans: for span in &spans {
+            let mut publish_assigned_persisted = false;
+            let mut publish_unpersisted = false;
+            let mut submit_unpersisted = false;
+            let mut other_unpersisted = false;
+            for span in &spans {
                 if raw >= span.chunk_count {
                     continue;
                 }
@@ -1524,8 +1558,12 @@ impl InnerCacheTask {
                     // A refused mapping (width clamped below the chain's) does
                     // not show that this module holds no copy. Keep the body.
                     if sm.get_storage_module_ledger_offsets().is_err() {
-                        keep_offset = true;
-                        break 'spans;
+                        match span.ledger {
+                            DataLedger::Publish => publish_unpersisted = true,
+                            DataLedger::Submit => submit_unpersisted = true,
+                            _ => other_unpersisted = true,
+                        }
+                        continue;
                     }
                     if !sm.contains_offset(ledger_offset) {
                         continue;
@@ -1544,15 +1582,37 @@ impl InnerCacheTask {
                     });
                     // A stored placement for a different chunk means the Data
                     // label is that chunk's bytes, not this one's.
-                    if (indexed.is_some() && !names_this_chunk)
-                        || !sm.is_data_chunk_persisted_at(partition_offset)
-                    {
-                        keep_offset = true;
-                        break 'spans;
+                    let is_unpersisted = (indexed.is_some() && !names_this_chunk)
+                        || !sm.is_data_chunk_persisted_at(partition_offset);
+                    match span.ledger {
+                        DataLedger::Publish => {
+                            if is_unpersisted {
+                                publish_unpersisted = true;
+                            } else {
+                                publish_assigned_persisted = true;
+                            }
+                        }
+                        DataLedger::Submit => {
+                            if is_unpersisted {
+                                submit_unpersisted = true;
+                            }
+                        }
+                        _ => {
+                            if is_unpersisted {
+                                other_unpersisted = true;
+                            }
+                        }
                     }
                 }
             }
-            if keep_offset {
+            // Once a chunk is durably persisted in Publish (and no local
+            // Publish assignment is still unpersisted), Submit staging has
+            // been superseded and must not pin the cached body.
+            let durable_in_publish = publish_assigned_persisted && !publish_unpersisted;
+            if publish_unpersisted
+                || other_unpersisted
+                || (submit_unpersisted && !durable_in_publish)
+            {
                 keep.insert(*tx_offset);
             }
         }
@@ -7031,6 +7091,164 @@ mod tests {
                     .contains(&tx_z))
             })?);
         }
+        Ok(())
+    }
+
+    /// Regression: once a chunk is durably persisted in `Publish` (with no
+    /// unpersisted local `Publish` placement), an unpersisted `Submit` staging
+    /// placement must not pin the cached body in `irys_cache_data`.
+    /// Conversely, if `Publish` is still unpersisted (or a second local
+    /// `Publish` module is unpersisted), the body must remain pinned.
+    #[test]
+    fn publish_durable_supersedes_unpersisted_submit_placement() -> eyre::Result<()> {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let chunk_size = config.consensus.chunk_size;
+        let (_tmp, db) = open_test_db()?;
+        let local_address = config.node_config.miner_address();
+
+        let tx = random_tx(chunk_size, DataLedger::Publish);
+        let data_key = testing_commitment(&tx);
+        let offset0 = TxChunkOffset::from(0_u32);
+        let offsets = BTreeSet::from([offset0]);
+
+        // Seed cached body + compact leaf + migrated Submit (h=1) & Publish (h=2) blocks.
+        db.update(|wtx| {
+            db.update_cache_eyre(|cache_tx| {
+                database::cache_data_root(cache_tx, &tx, None, &Geometry::TESTING)?;
+                let chunk = UnpackedChunk {
+                    data_root: tx.data_root,
+                    data_size: tx.data_size,
+                    tx_offset: offset0,
+                    data_path: Base64(vec![1_u8; 32]),
+                    bytes: Base64(vec![7_u8; chunk_size as usize]),
+                };
+                database::cache_chunk(cache_tx, &chunk, &Geometry::TESTING)?;
+                // Age the cached chunk so it is eligible for reclamation.
+                let mut cur = cache_tx.cursor_dup_write::<CachedChunksIndex>()?;
+                if let Some((_k, mut entry)) = cur.seek_exact(data_key)? {
+                    entry.meta.updated_at = UnixTimestamp::from_secs(1);
+                    cache_tx.put::<CachedChunksIndex>(data_key, entry)?;
+                }
+                database::store_signer_chunk_root(
+                    cache_tx,
+                    data_key,
+                    local_address,
+                    offset0,
+                    H256::repeat_byte(0xAA),
+                )?;
+                insert_tx_header(wtx, &tx)?;
+                set_included(wtx, &tx.id, 1)?;
+                set_promoted(wtx, &tx.id, 2)
+            })
+        })??;
+        install_migrated_submit_block(&db, vec![tx.id])?;
+        let mut publish_block = IrysBlockHeader::new_mock_header();
+        publish_block.height = 2;
+        publish_block.block_hash = H256::random();
+        publish_block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx.id]);
+        publish_block.data_ledgers[DataLedger::Publish].total_chunks = 1;
+        publish_block.data_ledgers[DataLedger::Submit].total_chunks = 1;
+        db.update_eyre(|wtx| {
+            database::insert_block_header(wtx, &publish_block)?;
+            wtx.put::<MigratedBlockHashes>(publish_block.height, publish_block.block_hash)?;
+            Ok(())
+        })?;
+
+        // Submit SM: placement indexed, NOT persisted (still Entropy).
+        let submit_dir = TempDirBuilder::new().build();
+        let submit_guard = storage_modules_guard_with_durable_on(
+            submit_dir.path().to_path_buf(),
+            tx.data_root,
+            chunk_size,
+            &[],
+            DataLedger::Submit,
+        )?;
+        let submit_sm = submit_guard.read()[0].clone();
+
+        // Publish SM: placement indexed AND durably persisted as Data.
+        let publish_dir = TempDirBuilder::new().build();
+        let publish_guard = storage_modules_guard_with_durable_on(
+            publish_dir.path().to_path_buf(),
+            tx.data_root,
+            chunk_size,
+            &[0],
+            DataLedger::Publish,
+        )?;
+        let publish_sm = publish_guard.read()[0].clone();
+
+        // 1. Durable Publish supersedes unpersisted Submit.
+        let combined_guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![
+            Arc::clone(&submit_sm),
+            Arc::clone(&publish_sm),
+        ])));
+        let status = InnerCacheTask::local_chunk_placement_status(
+            &combined_guard.read(),
+            data_key,
+            &offsets,
+        )?;
+        assert_eq!(status.placed, offsets);
+        assert!(
+            status.unpersisted.is_empty(),
+            "durable Publish must supersede unpersisted Submit placement"
+        );
+
+        let (task, _) = default_task(
+            db,
+            config,
+            combined_guard.clone(),
+            ReplicaCustody::all_replicated(),
+        );
+        let mut span_cache = PruneSpanCache::default();
+        let owed = task.assigned_unpersisted_offsets(
+            data_key,
+            &offsets,
+            &combined_guard.read(),
+            2,
+            &mut span_cache,
+        )?;
+        assert!(
+            owed.is_empty(),
+            "assigned_unpersisted_offsets must not pin Submit when Publish is durable"
+        );
+
+        // Negative case: a second local Publish SM with an unpersisted placement
+        // must still pin the body.
+        let publish_unpersisted_dir = TempDirBuilder::new().build();
+        let publish_unpersisted_guard = storage_modules_guard_with_durable_on(
+            publish_unpersisted_dir.path().to_path_buf(),
+            tx.data_root,
+            chunk_size,
+            &[],
+            DataLedger::Publish,
+        )?;
+        let publish_unpersisted_sm = publish_unpersisted_guard.read()[0].clone();
+        let two_publish_modules = vec![
+            Arc::clone(&submit_sm),
+            Arc::clone(&publish_sm),
+            Arc::clone(&publish_unpersisted_sm),
+        ];
+        let status_two_publish =
+            InnerCacheTask::local_chunk_placement_status(&two_publish_modules, data_key, &offsets)?;
+        assert_eq!(
+            status_two_publish.unpersisted, offsets,
+            "an unpersisted local Publish placement must still pin the body"
+        );
+        let owed_two_publish = task.assigned_unpersisted_offsets(
+            data_key,
+            &offsets,
+            &two_publish_modules,
+            2,
+            &mut span_cache,
+        )?;
+        assert_eq!(
+            owed_two_publish, offsets,
+            "assigned_unpersisted_offsets must keep offset when any local Publish placement is unpersisted"
+        );
+
+        // End-to-end prune reclaims the cached body once Publish is durable.
+        let tally = task.prune_durably_migrated_chunk_bodies(2)?;
+        assert_eq!(tally.deleted_durable, 1);
+        assert_eq!(tally.not_durable, 0);
         Ok(())
     }
 }
