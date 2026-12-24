@@ -14,7 +14,11 @@ pub async fn get_node_info(
     chain_id: u64,
     consensus_config_hash: H256,
 ) -> eyre::Result<NodeInfo> {
-    let (block_index_height, block_index_hash) = {
+    // `BlockIndex::latest_height` and `get_latest_item` read MDBX synchronously:
+    // offload them alongside `get_canonical_chain` so callers (such as `GET /v1/info`)
+    // never block an async/Actix worker thread.
+    let block_index = block_index.clone();
+    let (block_index_height, block_index_hash) = tokio::task::spawn_blocking(move || {
         let state = block_index.read();
         (
             state.latest_height(),
@@ -22,7 +26,8 @@ pub async fn get_node_info(
                 .get_latest_item()
                 .map_or(H256::zero(), |i| i.block_hash),
         )
-    };
+    })
+    .await?;
 
     let (chain, blocks) = get_canonical_chain(block_tree.clone()).await?;
     let latest = chain

@@ -26,52 +26,64 @@ pub async fn get_block_without_poa(
     get_block(state, path, false).await
 }
 
-#[expect(clippy::unused_async, reason = "actix-web handlers must be async")]
 pub async fn get_block(
     state: web::Data<ApiState>,
     path: web::Path<String>,
     with_poa: bool,
 ) -> Result<Json<CombinedBlockHeader>, ApiError> {
-    let tag_param = BlockParam::from_str(&path).map_err(|_| ApiError::ErrNoId {
-        id: path.to_string(),
+    let path_str = path.into_inner();
+    let tag_param = BlockParam::from_str(&path_str).map_err(|_| ApiError::ErrNoId {
+        id: path_str.clone(),
         err: String::from("Invalid block tag"),
     })?;
+    if matches!(tag_param, BlockParam::Finalized | BlockParam::Pending) {
+        return Err(ApiError::NotImplemented {
+            feature: format!("Block tag '{tag_param}' is not yet supported"),
+        });
+    }
+    let state = state.into_inner();
 
-    let block_hash: H256 = match tag_param {
-        BlockParam::Latest => state.block_tree.read().tip,
-        BlockParam::BlockHeight(height) => 'outer: {
-            let in_block_tree = state
-                .block_tree
-                .read()
-                .get_canonical_chain()
-                .0
-                .iter()
-                .find_map(|e| {
-                    if e.height() == height {
-                        Some(e.block_hash())
-                    } else {
-                        None
-                    }
-                });
-            if let Some(hash) = in_block_tree {
-                break 'outer hash;
+    // Block-tree lock, MDBX header/index reads, and Reth block lookups are
+    // synchronous: keep them off the Actix worker thread.
+    let cbh = tokio::task::spawn_blocking(move || {
+        let block_hash: H256 = match tag_param {
+            BlockParam::Latest => state.block_tree.read().tip,
+            BlockParam::BlockHeight(height) => 'outer: {
+                let in_block_tree = state
+                    .block_tree
+                    .read()
+                    .get_canonical_chain()
+                    .0
+                    .iter()
+                    .find_map(|e| {
+                        if e.height() == height {
+                            Some(e.block_hash())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(hash) = in_block_tree {
+                    break 'outer hash;
+                }
+                hash_from_migrated_index(
+                    height,
+                    state
+                        .db
+                        .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, height)),
+                    path_str.as_str(),
+                )?
             }
-            hash_from_migrated_index(
-                height,
-                state
-                    .db
-                    .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, height)),
-                path.as_str(),
-            )?
-        }
-        BlockParam::Finalized | BlockParam::Pending => {
-            return Err(ApiError::NotImplemented {
-                feature: format!("Block tag '{tag_param}' is not yet supported"),
-            });
-        }
-        BlockParam::Hash(hash) => hash,
-    };
-    get_block_by_hash(&state, block_hash, with_poa)
+            BlockParam::Finalized | BlockParam::Pending => unreachable!("rejected above"),
+            BlockParam::Hash(hash) => hash,
+        };
+        get_block_by_hash(&state, block_hash, with_poa)
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("block lookup task failed: {e}"),
+    })??;
+
+    Ok(web::Json(cbh))
 }
 
 /// The height route needs the hash only. `None` is a missing row.
@@ -94,10 +106,10 @@ fn hash_from_migrated_index(
 }
 
 fn get_block_by_hash(
-    state: &web::Data<ApiState>,
+    state: &ApiState,
     block_hash: H256,
     with_poa: bool,
-) -> Result<Json<CombinedBlockHeader>, ApiError> {
+) -> Result<CombinedBlockHeader, ApiError> {
     let irys_header =
         block_tree_service::get_block_header(&state.block_tree, &state.db, block_hash, with_poa)
             .map_err(|e| {
@@ -136,15 +148,13 @@ fn get_block_by_hash(
         .map(|tx| *tx.hash())
         .collect::<Vec<TxHash>>();
 
-    let cbh = CombinedBlockHeader {
+    Ok(CombinedBlockHeader {
         irys: irys_header,
         execution: ExecutionHeader {
             header: reth_block.header,
             transactions: exec_txs,
         },
-    };
-
-    Ok(web::Json(cbh))
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]

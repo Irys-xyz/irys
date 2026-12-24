@@ -189,43 +189,54 @@ pub async fn get_intervals(
     query: Query<StorageIntervalsQuery>,
     app_state: Data<ApiState>,
 ) -> Result<Json<StorageIntervalsResponse>, ApiError> {
-    let storage_modules = app_state.chunk_provider.storage_modules_guard.read();
-
-    let storage_module = storage_modules.iter().find(|sm| {
-        sm.partition_assignment()
-            .map(|pa| {
-                pa.ledger_id == Some(params.ledger.into())
-                    && pa.slot_index == Some(params.slot_index)
-            })
-            .unwrap_or(false)
-    });
-
-    if query.start.is_none() && query.end.is_none() {
-        let intervals = storage_module
-            .map(|sm| module_intervals(sm, params.chunk_type))
-            .unwrap_or_default();
-        return Ok(Json(StorageIntervalsResponse::new(&params, intervals)));
-    }
-
+    let is_windowed = query.start.is_some() || query.end.is_some();
     let start = query.start.unwrap_or(0);
     let end = query.end.unwrap_or(u32::MAX);
-    if start > end {
+    if is_windowed && start > end {
         return Err(ApiError::CustomWithStatus(
             format!("interval window start {start} is above end {end}"),
             StatusCode::BAD_REQUEST,
         ));
     }
-    let (intervals, covered_end) = storage_module
-        .map(|sm| {
-            module_intervals_in_window(sm, params.chunk_type, start, end, MAX_INTERVALS_PER_WINDOW)
+
+    // Clone the module Arc and release the registry lock before scanning intervals
+    // on the blocking pool.
+    let storage_module = slot_module(
+        &app_state.chunk_provider.storage_modules_guard.read(),
+        params.ledger,
+        params.slot_index,
+    );
+    let chunk_type = params.chunk_type;
+
+    if !is_windowed {
+        let intervals = match storage_module {
+            Some(sm) => tokio::task::spawn_blocking(move || module_intervals(&sm, chunk_type))
+                .await
+                .map_err(|e| ApiError::Internal {
+                    err: format!("storage intervals task failed: {e}"),
+                })?,
+            None => Vec::new(),
+        };
+        return Ok(Json(StorageIntervalsResponse::new(&params, intervals)));
+    }
+
+    let assigned = storage_module.is_some();
+    let (intervals, covered_end) = match storage_module {
+        Some(sm) => tokio::task::spawn_blocking(move || {
+            module_intervals_in_window(&sm, chunk_type, start, end, MAX_INTERVALS_PER_WINDOW)
         })
-        .unwrap_or((Vec::new(), end));
+        .await
+        .map_err(|e| ApiError::Internal {
+            err: format!("storage intervals task failed: {e}"),
+        })?,
+        None => (Vec::new(), end),
+    };
     let mut response = StorageIntervalsResponse::new(&params, intervals);
     response.range = Some(ChunkInterval {
         start,
         end: covered_end,
     });
-    response.assigned = Some(storage_module.is_some());
+    response.assigned = Some(assigned);
     Ok(Json(response))
 }
 
@@ -457,10 +468,17 @@ pub async fn get_partition_intervals(
         ));
     };
 
+    let chunk_type = params.chunk_type;
+    let intervals = tokio::task::spawn_blocking(move || module_intervals(&module, chunk_type))
+        .await
+        .map_err(|e| ApiError::Internal {
+            err: format!("partition intervals task failed: {e}"),
+        })?;
+
     Ok(Json(PartitionIntervalsResponse {
         partition_hash,
-        chunk_type: params.chunk_type,
-        intervals: module_intervals(&module, params.chunk_type),
+        chunk_type,
+        intervals,
     }))
 }
 
@@ -468,42 +486,42 @@ pub async fn get_chunk_counts(
     params: Path<ChunkCountsParams>,
     app_state: Data<ApiState>,
 ) -> Result<Json<ChunkCountsResponse>, ApiError> {
-    let storage_modules = app_state.chunk_provider.storage_modules_guard.read();
+    let storage_module = slot_module(
+        &app_state.chunk_provider.storage_modules_guard.read(),
+        params.ledger,
+        params.slot_index,
+    );
 
-    let storage_module = storage_modules.iter().find(|sm| {
-        sm.partition_assignment()
-            .map(|pa| {
-                pa.ledger_id == Some(params.ledger.into())
-                    && pa.slot_index == Some(params.slot_index)
-            })
-            .unwrap_or(false)
-    });
+    let (data_chunks, packed_chunks) = match storage_module {
+        Some(sm) => tokio::task::spawn_blocking(move || {
+            let data_intervals = sm.get_intervals(ChunkType::Data);
+            let packed_intervals = sm.get_intervals(ChunkType::Entropy);
 
-    let (data_chunks, packed_chunks) = if let Some(sm) = storage_module {
-        let data_intervals = sm.get_intervals(ChunkType::Data);
-        let packed_intervals = sm.get_intervals(ChunkType::Entropy);
+            let data_count: usize = data_intervals
+                .iter()
+                .map(|interval| {
+                    let start: u32 = interval.start().into();
+                    let end: u32 = interval.end().into();
+                    (end - start + 1) as usize
+                })
+                .sum();
 
-        let data_count: usize = data_intervals
-            .iter()
-            .map(|interval| {
-                let start: u32 = interval.start().into();
-                let end: u32 = interval.end().into();
-                (end - start + 1) as usize
-            })
-            .sum();
+            let packed_count: usize = packed_intervals
+                .iter()
+                .map(|interval| {
+                    let start: u32 = interval.start().into();
+                    let end: u32 = interval.end().into();
+                    (end - start + 1) as usize
+                })
+                .sum();
 
-        let packed_count: usize = packed_intervals
-            .iter()
-            .map(|interval| {
-                let start: u32 = interval.start().into();
-                let end: u32 = interval.end().into();
-                (end - start + 1) as usize
-            })
-            .sum();
-
-        (data_count, packed_count)
-    } else {
-        (0, 0)
+            (data_count, packed_count)
+        })
+        .await
+        .map_err(|e| ApiError::Internal {
+            err: format!("chunk counts task failed: {e}"),
+        })?,
+        None => (0, 0),
     };
 
     Ok(Json(ChunkCountsResponse::new(

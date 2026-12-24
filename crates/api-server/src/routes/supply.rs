@@ -36,8 +36,14 @@ pub struct SupplyResponse {
 /// GET /supply - Returns total token supply.
 /// Uses actual cumulative emissions when available, falls back to estimated if not ready.
 pub async fn supply(state: web::Data<ApiState>) -> impl Responder {
-    match calculate_supply(&state) {
-        Ok(response) => HttpResponse::Ok().json(response),
+    let state = state.into_inner();
+    match tokio::task::spawn_blocking(move || calculate_supply(&state)).await {
+        Ok(Ok(response)) => HttpResponse::Ok().json(response),
+        Ok(Err(e)) => ApiError::CustomWithStatus(
+            format!("Error calculating supply: {}", e),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .error_response(),
         Err(e) => ApiError::CustomWithStatus(
             format!("Error calculating supply: {}", e),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -47,20 +53,26 @@ pub async fn supply(state: web::Data<ApiState>) -> impl Responder {
 }
 
 fn get_latest_block(state: &ApiState) -> Result<IrysBlockHeader> {
-    let tree = state.block_tree.read();
-    let (canonical, _) = tree.get_canonical_chain();
+    let last_hash = {
+        let tree = state.block_tree.read();
+        let (canonical, _) = tree.get_canonical_chain();
 
-    let last_entry = canonical
-        .last()
-        .ok_or_else(|| eyre!("No blocks in canonical chain"))?;
+        let last_entry = canonical
+            .last()
+            .ok_or_else(|| eyre!("No blocks in canonical chain"))?;
 
-    if let Some(block) = tree.get_block(&last_entry.block_hash()) {
-        return Ok(block.clone());
-    }
+        let hash = last_entry.block_hash();
+        if let Some(block) = tree.get_block(&hash) {
+            return Ok(block.clone());
+        }
+        hash
+    };
 
+    // Release the block-tree read lock before touching MDBX so a slow DB read
+    // cannot stall block-tree writers or other readers.
     state
         .db
-        .view_eyre(|tx| block_header_by_hash(tx, &last_entry.block_hash(), false))?
+        .view_eyre(|tx| block_header_by_hash(tx, &last_hash, false))?
         .ok_or_else(|| eyre!("Block header not found for tip in tree or database"))
 }
 

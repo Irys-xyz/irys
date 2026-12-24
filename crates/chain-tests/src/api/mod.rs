@@ -14,6 +14,7 @@ mod reth_rpc;
 mod supply_endpoint;
 mod tx_commitments;
 mod tx_duplicates;
+mod worker_contention;
 
 pub(crate) async fn client_request(url: &str) -> reqwest::Response {
     let client = reqwest::Client::new();

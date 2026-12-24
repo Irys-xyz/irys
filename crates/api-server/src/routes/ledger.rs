@@ -634,13 +634,19 @@ pub async fn get_tx_by_ledger_offset(
     path: Path<LedgerOffsetPath>,
 ) -> Result<Json<LedgerOffsetTxResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
-    let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    Ok(Json(resolve_tx_by_ledger_offset(
-        &state,
-        geometry,
-        ledger,
-        path.ledger_offset,
-    )?))
+    let ledger_offset = path.ledger_offset;
+    let state = state.into_inner();
+    let response = tokio::task::spawn_blocking(move || {
+        let geometry = state
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .geometry();
+        resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset)
+    })
+    .await
+    .map_err(|e| internal(format!("ledger offset lookup task failed: {e}")))??;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -667,21 +673,28 @@ pub async fn get_tx_by_slot_offset(
     path: Path<SlotOffsetPath>,
 ) -> Result<Json<LedgerOffsetTxResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
-    let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    let ledger_offset =
-        slot_to_ledger_offset(path.slot_index, path.slot_offset, geometry.partition_chunks)
-            .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
-    resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset)
-        .map(Json)
-        .map_err(|err| {
+    let slot_index = path.slot_index;
+    let slot_offset = path.slot_offset;
+    let state = state.into_inner();
+    let response = tokio::task::spawn_blocking(move || {
+        let geometry = state
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .geometry();
+        let ledger_offset =
+            slot_to_ledger_offset(slot_index, slot_offset, geometry.partition_chunks)
+                .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
+        resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset).map_err(|err| {
             with_slot_not_found_context(
                 err,
-                format_args!(
-                    "requested slot {}, slot offset {}",
-                    path.slot_index, path.slot_offset
-                ),
+                format_args!("requested slot {slot_index}, slot offset {slot_offset}"),
             )
         })
+    })
+    .await
+    .map_err(|e| internal(format!("slot offset lookup task failed: {e}")))??;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -707,10 +720,20 @@ pub async fn get_txs_by_ledger_offset_range(
     query: Query<LedgerTxRangeQuery>,
 ) -> Result<Json<LedgerOffsetTxsResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
-    let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    Ok(Json(resolve_txs_by_ledger_range(
-        &state, geometry, ledger, query.from, query.to,
-    )?))
+    let from = query.from;
+    let to = query.to;
+    let state = state.into_inner();
+    let response = tokio::task::spawn_blocking(move || {
+        let geometry = state
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .geometry();
+        resolve_txs_by_ledger_range(&state, geometry, ledger, from, to)
+    })
+    .await
+    .map_err(|e| internal(format!("ledger range lookup task failed: {e}")))??;
+    Ok(Json(response))
 }
 
 pub async fn get_txs_by_slot_offset_range(
@@ -719,25 +742,29 @@ pub async fn get_txs_by_slot_offset_range(
     query: Query<LedgerTxRangeQuery>,
 ) -> Result<Json<LedgerOffsetTxsResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
-    let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    let (from, to) = slot_range_to_ledger_range(
-        path.slot_index,
-        query.from,
-        query.to,
-        geometry.partition_chunks,
-    )
-    .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
-    resolve_txs_by_ledger_range(&state, geometry, ledger, from, to)
-        .map(Json)
-        .map_err(|err| {
+    let slot_index = path.slot_index;
+    let from = query.from;
+    let to = query.to;
+    let state = state.into_inner();
+    let response = tokio::task::spawn_blocking(move || {
+        let geometry = state
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .geometry();
+        let (from_abs, to_abs) =
+            slot_range_to_ledger_range(slot_index, from, to, geometry.partition_chunks)
+                .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
+        resolve_txs_by_ledger_range(&state, geometry, ledger, from_abs, to_abs).map_err(|err| {
             with_slot_not_found_context(
                 err,
-                format_args!(
-                    "requested slot {}, slot offsets [{}, {})",
-                    path.slot_index, query.from, query.to
-                ),
+                format_args!("requested slot {slot_index}, slot offsets [{from}, {to})"),
             )
         })
+    })
+    .await
+    .map_err(|e| internal(format!("slot range lookup task failed: {e}")))??;
+    Ok(Json(response))
 }
 
 fn internal(msg: impl Into<String>) -> ApiError {

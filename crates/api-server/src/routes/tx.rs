@@ -790,8 +790,14 @@ pub fn get_storage_transaction(
     state: &web::Data<ApiState>,
     tx_id: H256,
 ) -> Result<DataTransactionHeader, ApiError> {
-    let opt = state
-        .db
+    get_storage_transaction_from_db(&state.db, tx_id)
+}
+
+fn get_storage_transaction_from_db(
+    db: &DatabaseProvider,
+    tx_id: H256,
+) -> Result<DataTransactionHeader, ApiError> {
+    let opt = db
         .view_eyre(|tx| database::tx_header_by_txid(tx, &tx_id))
         .map_err(|_| ApiError::Internal {
             err: String::from("db error while looking up Irys transaction"),
@@ -844,34 +850,40 @@ pub async fn get_tx_local_start_offset(
 ) -> Result<Json<TxOffset>, ApiError> {
     let tx_id: H256 = path.into_inner();
     info!("Get tx data metadata by tx_id: {}", tx_id);
+    let state = state.into_inner();
 
-    // Only works for storage transaction header
-    // read storage tx from mempool or database
-    let tx_header = get_storage_transaction(&state, tx_id)?;
-    let ledger = DataLedger::try_from(tx_header.ledger_id).map_err(|_| ApiError::Internal {
-        err: String::from("invalid ledger id"),
-    })?;
+    // MDBX header lookup and storage-module offset lookup are synchronous:
+    // keep them off the Actix worker thread.
+    let offset = tokio::task::spawn_blocking(move || {
+        let tx_header = get_storage_transaction_from_db(&state.db, tx_id)?;
+        let ledger = DataLedger::try_from(tx_header.ledger_id).map_err(|_| ApiError::Internal {
+            err: String::from("invalid ledger id"),
+        })?;
 
-    match state.chunk_provider.get_ledger_offsets_for_commitment(
-        ledger,
-        tx_header.data_commitment(&state.config.data_tree_geometry()),
-    ) {
-        Err(_error) => Err(ApiError::Internal {
-            err: String::from("db error"),
-        }),
-        Ok(None) => Err(ApiError::ErrNoId {
-            id: tx_id.to_string(),
-            err: String::from("Transaction data isn't stored by this node"),
-        }),
-        Ok(Some(offsets)) => {
-            let offset = offsets.first().copied().ok_or(ApiError::Internal {
+        match state.chunk_provider.get_ledger_offsets_for_commitment(
+            ledger,
+            tx_header.data_commitment(&state.config.data_tree_geometry()),
+        ) {
+            Err(_error) => Err(ApiError::Internal {
+                err: String::from("db error"),
+            }),
+            Ok(None) => Err(ApiError::ErrNoId {
+                id: tx_id.to_string(),
+                err: String::from("Transaction data isn't stored by this node"),
+            }),
+            Ok(Some(offsets)) => offsets.first().copied().ok_or(ApiError::Internal {
                 err: String::from("ChunkProvider error"), // the ChunkProvider should only return a Some if the vec has at least one element
-            })?;
-            Ok(web::Json(TxOffset {
-                data_start_offset: offset,
-            }))
+            }),
         }
-    }
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("tx local start offset task failed: {e}"),
+    })??;
+
+    Ok(web::Json(TxOffset {
+        data_start_offset: offset,
+    }))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -892,15 +904,20 @@ pub async fn get_tx_promotion_status(
     let tx_id: H256 = path.into_inner();
     debug!("Get tx_is_promoted by tx_id: {}", tx_id);
 
-    // DB metadata is authoritative; fetch it first
-    let db_metadata = state
-        .db
-        .view_eyre(|db_tx| {
+    // DB metadata is authoritative; fetch it off the Actix worker first
+    let db = state.db.clone();
+    let db_metadata = tokio::task::spawn_blocking(move || {
+        db.view_eyre(|db_tx| {
             irys_database::get_data_tx_metadata(db_tx, &tx_id).map_err(|e| eyre::eyre!("{:?}", e))
         })
-        .map_err(|e| ApiError::Internal {
-            err: format!("Database error: {}", e),
-        })?;
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("Promotion status lookup task failed: {e}"),
+    })?
+    .map_err(|e| ApiError::Internal {
+        err: format!("Database error: {}", e),
+    })?;
 
     // `promoted_height` is written to the DB only at migration, so a
     // confirmed-but-unmigrated promotion lives only in the live mempool. Prefer
@@ -1034,25 +1051,28 @@ pub async fn get_tx_ingress_status(
             header.ledger_id
         )));
     }
-    let tip = read_canonical_tip(&state)?;
-    // Publish membership on the tip's branch, the check the selector uses. The
-    // header's `promoted_height` is a branch-variant local hint.
-    let promotion_height = ingress_status::canonical_promotion_height(
-        tx_id,
-        tip.hash,
-        tip.height,
-        &state.config,
-        &state.block_tree,
-        &state.db,
-    )
-    .map_err(|e| ApiError::Internal {
-        err: format!("promotion lookup failed: {e:#}"),
-    })?;
+    let state = state.into_inner();
+    // Canonical-tip lookup, promotion height lookup, and proof-cache assessment
+    // take the block-tree lock and read MDBX: keep them off the Actix worker.
+    let status = tokio::task::spawn_blocking(move || {
+        let tip = read_canonical_tip(&state)?;
+        // Publish membership on the tip's branch, the check the selector uses. The
+        // header's `promoted_height` is a branch-variant local hint.
+        let promotion_height = ingress_status::canonical_promotion_height(
+            tx_id,
+            tip.hash,
+            tip.height,
+            &state.config,
+            &state.block_tree,
+            &state.db,
+        )
+        .map_err(|e| ApiError::Internal {
+            err: format!("promotion lookup failed: {e:#}"),
+        })?;
 
-    // A sufficient eligible count is not promotion. Only a recorded height is.
-    let status =
+        // A sufficient eligible count is not promotion. Only a recorded height is.
         if let Some(height) = promotion_height {
-            promoted_ingress_status(&header, &tip, height)
+            Ok::<IngressStatus, ApiError>(promoted_ingress_status(&header, &tip, height))
         } else {
             let query = IngressStatusQuery {
                 parent_height: tip.height,
@@ -1066,8 +1086,13 @@ pub async fn get_tx_ingress_status(
                 .map_err(|e| ApiError::Internal {
                     err: format!("ingress status assessment failed: {e:#}"),
                 })?;
-            unpromoted_ingress_status(&header, &tip, &assessment)
-        };
+            Ok(unpromoted_ingress_status(&header, &tip, &assessment))
+        }
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("ingress status task failed: {e}"),
+    })??;
 
     Ok(web::Json(status))
 }
@@ -1091,9 +1116,12 @@ async fn lookup_data_tx_header(
         }
     }
 
-    state
-        .db
-        .view_eyre(|tx| database::tx_header_by_txid(tx, &tx_id))
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.view_eyre(|tx| database::tx_header_by_txid(tx, &tx_id)))
+        .await
+        .map_err(|e| ApiError::Internal {
+            err: format!("data tx header lookup task failed: {e}"),
+        })?
         .map_err(|e| ApiError::Internal {
             err: format!("data tx header lookup failed: {e:#}"),
         })?
@@ -1198,34 +1226,44 @@ pub async fn get_tx_status(
     let tx_id: H256 = path.into_inner();
     info!("Get tx status by tx_id: {}", tx_id);
 
-    let current_head_height = {
-        // Get current head height from the block tree
-        let block_tree = state.block_tree.read();
-        let tip_block =
-            block_tree
-                .get_block(&block_tree.tip)
-                .ok_or_else(|| ApiError::Internal {
-                    err: "Unable to get block tree tip".to_owned(),
-                })?;
-        tip_block.height
-    };
+    // Block-tree read and MDBX metadata lookup are synchronous: keep them off
+    // the Actix worker thread.
+    let block_tree = state.block_tree.clone();
+    let db = state.db.clone();
+    let (current_head_height, db_metadata) = tokio::task::spawn_blocking(move || {
+        let current_head_height = {
+            let block_tree = block_tree.read();
+            let tip_block =
+                block_tree
+                    .get_block(&block_tree.tip)
+                    .ok_or_else(|| ApiError::Internal {
+                        err: "Unable to get block tree tip".to_owned(),
+                    })?;
+            tip_block.height
+        };
 
-    // Load metadata from DB (if present) - check both data and commitment transactions metadata
-    let db_metadata = state
-        .db
-        .view_eyre(|db_tx| {
-            let data_metadata = irys_database::get_data_tx_metadata(db_tx, &tx_id)
-                .map_err(|e| eyre::eyre!("{:?}", e))?;
-            let commitment_metadata = irys_database::get_commitment_tx_metadata(db_tx, &tx_id)
-                .map_err(|e| eyre::eyre!("{:?}", e))?;
-            Ok(irys_actors::db_metadata_to_tx_metadata(
-                commitment_metadata,
-                data_metadata,
-            ))
-        })
-        .map_err(|e| ApiError::Internal {
-            err: format!("Database error: {}", e),
-        })?;
+        // Load metadata from DB (if present) - check both data and commitment transactions metadata
+        let db_metadata = db
+            .view_eyre(|db_tx| {
+                let data_metadata = irys_database::get_data_tx_metadata(db_tx, &tx_id)
+                    .map_err(|e| eyre::eyre!("{:?}", e))?;
+                let commitment_metadata = irys_database::get_commitment_tx_metadata(db_tx, &tx_id)
+                    .map_err(|e| eyre::eyre!("{:?}", e))?;
+                Ok(irys_actors::db_metadata_to_tx_metadata(
+                    commitment_metadata,
+                    data_metadata,
+                ))
+            })
+            .map_err(|e| ApiError::Internal {
+                err: format!("Database error: {}", e),
+            })?;
+
+        Ok::<_, ApiError>((current_head_height, db_metadata))
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("Status lookup task failed: {e}"),
+    })??;
 
     // Compute status (async mempool reads)
     let status = irys_actors::compute_transaction_status(

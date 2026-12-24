@@ -39,11 +39,23 @@ pub async fn ready_route() -> HttpResponse {
 }
 
 pub async fn genesis_route(state: web::Data<ApiState>) -> HttpResponse {
-    let genesis_hash = state
-        .block_index
-        .read()
-        .get_item(0)
-        .map(|item| item.block_hash);
+    let block_index = state.block_index.clone();
+    // `BlockIndex::get_item` reads MDBX synchronously: keep it off the Actix worker.
+    let genesis_hash = match tokio::task::spawn_blocking(move || {
+        block_index.read().get_item(0).map(|item| item.block_hash)
+    })
+    .await
+    {
+        Ok(hash) => hash,
+        Err(e) => {
+            tracing::error!(error = %e, "Genesis lookup task failed");
+            return ApiError::from((
+                "Failed to retrieve genesis block",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ))
+            .error_response();
+        }
+    };
 
     if let Some(hash) = genesis_hash {
         let genesis_info = serde_json::json!({

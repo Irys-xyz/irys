@@ -9,7 +9,24 @@ use actix_web::http::StatusCode;
 use irys_domain::{ChunkProvider, RequestedChunkFormat};
 use irys_types::{ChunkFormat, DataCommitment, H256};
 use serde::Deserialize;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
+
+/// Chunk reads running at once across the ledger-offset and data-commitment
+/// chunk GET routes. Each read can touch RocksDB/MDBX and disk storage
+/// modules, so bounding concurrency protects both the Actix workers (via
+/// `spawn_blocking`) and the shared blocking thread pool / disk queue.
+pub const MAX_IN_FLIGHT_CHUNK_READS: usize = 32;
+
+fn admit_chunk_read(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    Arc::clone(admission).try_acquire_owned().map_err(|_| {
+        ApiError::from((
+            "Too many chunk reads in flight. Please try again later.",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ))
+    })
+}
 
 #[derive(Deserialize)]
 pub struct LedgerChunkApiPath {
@@ -22,11 +39,24 @@ pub async fn get_chunk_by_ledger_offset(
     path: web::Path<LedgerChunkApiPath>,
 ) -> Result<HttpResponse, ApiError> {
     let ledger = crate::routes::parse_ledger_id(path.ledger_id)?;
+    let permit = admit_chunk_read(&state.chunk_read_admission)?;
+    let provider = Arc::clone(&state.chunk_provider);
+    let ledger_id = path.ledger_id;
+    let ledger_offset = path.ledger_offset;
 
-    match state
-        .chunk_provider
-        .get_chunk_by_ledger_offset(ledger, path.ledger_offset.into())
-    {
+    // Storage-module and RocksDB/MDBX chunk reads perform blocking disk I/O:
+    // keep them off the Actix worker. The blocking task owns the permit so a
+    // client disconnect does not free it while disk I/O is still in flight.
+    let lookup = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        provider.get_chunk_by_ledger_offset(ledger, ledger_offset.into())
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("chunk read task failed: {e}"),
+    })?;
+
+    match lookup {
         Ok(Some(chunk)) => Ok(HttpResponse::Ok()
             .content_type(ContentType::json())
             .json(ChunkFormat::Packed(chunk))),
@@ -34,7 +64,7 @@ pub async fn get_chunk_by_ledger_offset(
         Err(e) => {
             debug!(
                 "Error retrieving chunk: ledger_id:{} chunk_offset: {} {}",
-                path.ledger_id, path.ledger_offset, e
+                ledger_id, ledger_offset, e
             );
             Err((
                 format!("Error retrieving chunk: {e}"),
@@ -100,34 +130,61 @@ pub async fn get_chunk_by_data_commitment_offset(
     path: web::Path<DataCommitmentChunkApiPath>,
     query: web::Query<ChunkFormatQuery>,
 ) -> Result<HttpResponse, ApiError> {
-    let provider = chunk_provider(&request)?;
+    let (provider, admission) = chunk_read_state(&request)?;
     let ledger = crate::routes::parse_ledger_id(path.ledger_id)?;
     let data_commitment = parse_data_commitment(&path.data_commitment)?;
     let order = parse_chunk_format(query.format.as_deref())?;
+    let permit = admission.as_ref().map(admit_chunk_read).transpose()?;
+    let offset = path.offset;
 
-    data_commitment_chunk_response(provider.get_chunk_by_commitment_with_order(
-        ledger,
-        data_commitment,
-        path.offset.into(),
-        order,
-    ))
+    // Storage-module and chunk-cache reads perform blocking DB/disk I/O:
+    // keep them off the Actix worker. The blocking task owns the permit so a
+    // client disconnect does not free it while I/O is still in flight.
+    let lookup = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        provider.get_chunk_by_commitment_with_order(ledger, data_commitment, offset.into(), order)
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("chunk read task failed: {e}"),
+    })?;
+
+    data_commitment_chunk_response(lookup)
 }
 
-/// The node stores [`ApiState`]. A route test stores the provider alone.
-/// Both call this handler.
-fn chunk_provider(request: &HttpRequest) -> Result<&ChunkProvider, ApiError> {
+/// The node stores [`ApiState`]. A route test may store the provider alone
+/// (or a provider + semaphore pair for admission tests). Both call this handler.
+fn chunk_read_state(
+    request: &HttpRequest,
+) -> Result<(Arc<ChunkProvider>, Option<Arc<Semaphore>>), ApiError> {
     if let Some(state) = request.app_data::<web::Data<ApiState>>() {
-        return Ok(state.chunk_provider.as_ref());
+        return Ok((
+            Arc::clone(&state.chunk_provider),
+            Some(Arc::clone(&state.chunk_read_admission)),
+        ));
+    }
+    #[cfg(test)]
+    if let Some(route) = request.app_data::<web::Data<ChunkReadTestState>>() {
+        return Ok((
+            Arc::clone(&route.provider),
+            Some(Arc::clone(&route.admission)),
+        ));
     }
     #[cfg(test)]
     if let Some(provider) = request.app_data::<web::Data<ChunkProvider>>() {
-        return Ok(provider.get_ref());
+        return Ok((provider.clone().into_inner(), None));
     }
     Err((
         "chunk provider is not configured",
         StatusCode::INTERNAL_SERVER_ERROR,
     )
         .into())
+}
+
+#[cfg(test)]
+struct ChunkReadTestState {
+    provider: Arc<ChunkProvider>,
+    admission: Arc<Semaphore>,
 }
 
 /// HTTP response for a data commitment chunk lookup.
@@ -383,5 +440,40 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(body.contains("Chunk not found"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn chunk_read_admission_returns_503_when_saturated_and_recovers() {
+        use irys_types::DataLedger;
+
+        let fixture = stored_commitment();
+        let admission = Arc::new(Semaphore::new(1));
+        let test_state = web::Data::new(ChunkReadTestState {
+            provider: Arc::clone(&fixture.provider),
+            admission: Arc::clone(&admission),
+        });
+        let app = test::init_service(App::new().app_data(test_state).route(
+            "/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}",
+            web::get().to(get_chunk_by_data_commitment_offset),
+        ))
+        .await;
+
+        let ledger = u32::from(DataLedger::Publish);
+        let uri = format!("/chunk/data-commitment/{ledger}/{}/0", fixture.commitment);
+
+        let held = admission.try_acquire().expect("single permit");
+        let resp = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = String::from_utf8(test::read_body(resp).await.to_vec()).expect("utf8");
+        assert!(body.contains("Too many chunk reads in flight"), "{body}");
+
+        drop(held);
+        let resp = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            admission.available_permits(),
+            1,
+            "permit must be released after blocking chunk read completes"
+        );
     }
 }
