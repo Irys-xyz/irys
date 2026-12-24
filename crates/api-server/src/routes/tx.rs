@@ -384,40 +384,14 @@ fn build_admitted_receipt(
     } else {
         TxReceiptStatus::Pending
     };
-    // A missing ledger is reported before a missing path. The path read stays
-    // before the transaction tree, so a missing path does not rebuild that tree.
-    let range_paths = match chunk_range {
-        Some((range, path_permit)) => {
-            let tx = &source.tx;
-            reject_chunk_range_past_end(tx.data_size, &route.geometry, range)?;
-            reject_expired_chunk_range(route, ledger, &source, range)?;
-            #[cfg(test)]
-            if let Some(hold) = route.path_hold.as_ref() {
-                hold.wait();
-            }
-            let provider = route
-                .chunk_provider
-                .as_deref()
-                .ok_or_else(|| ApiError::Internal {
-                    err: "receipt route has no chunk provider".to_owned(),
-                })?;
-            let commitment =
-                irys_types::data_tree::data_commitment(&route.geometry, tx.data_root, tx.data_size);
-            let paths = provider
-                .get_stored_chunk_paths(commitment, tx.data_size, range.start, range.end)
-                .map_err(map_chunk_path_lookup_error)?
-                .ok_or_else(|| {
-                    ApiError::CustomWithStatus(
-                        "this node does not store a chunk path for every chunk in the range"
-                            .to_owned(),
-                        StatusCode::NOT_FOUND,
-                    )
-                })?;
-            Some((range, paths, path_permit))
-        }
-        None => None,
-    };
-    let mut receipt = build_tx_receipt(
+    // Past-end ranges are rejected before building the inclusion proof. The
+    // inclusion proof validates any saved leaves (falling back to headers if
+    // corrupt) and yields the verified ledger chunk offset used to check
+    // term-slot expiry before reading chunk paths.
+    if let Some((range, _)) = chunk_range.as_ref() {
+        reject_chunk_range_past_end(source.tx.data_size, &route.geometry, *range)?;
+    }
+    let (mut receipt, ledger_chunk_offset) = build_tx_receipt(
         route.geometry,
         route.chain_id,
         ledger,
@@ -426,7 +400,30 @@ fn build_admitted_receipt(
         Some(&route.db),
         status,
     )?;
-    if let Some((range, paths, _path_permit)) = range_paths {
+    if let Some((range, _path_permit)) = chunk_range {
+        reject_expired_chunk_range(route, ledger, ledger_chunk_offset, range)?;
+        #[cfg(test)]
+        if let Some(hold) = route.path_hold.as_ref() {
+            hold.wait();
+        }
+        let tx = &source.tx;
+        let provider = route
+            .chunk_provider
+            .as_deref()
+            .ok_or_else(|| ApiError::Internal {
+                err: "receipt route has no chunk provider".to_owned(),
+            })?;
+        let commitment =
+            irys_types::data_tree::data_commitment(&route.geometry, tx.data_root, tx.data_size);
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.data_size, range.start, range.end)
+            .map_err(map_chunk_path_lookup_error)?
+            .ok_or_else(|| {
+                ApiError::CustomWithStatus(
+                    "this node does not store a chunk path for every chunk in the range".to_owned(),
+                    StatusCode::NOT_FOUND,
+                )
+            })?;
         receipt.chunk_range = Some(
             build_chunk_range_proof(
                 receipt.proof.data_root,
@@ -447,15 +444,13 @@ fn build_admitted_receipt(
 fn reject_expired_chunk_range(
     route: &ReceiptRouteState,
     ledger: DataLedger,
-    source: &CanonicalReceiptSource,
+    ledger_chunk_offset: u64,
     range: ChunkReceiptRange,
 ) -> Result<(), ApiError> {
     let epoch_snapshot = route.block_tree.read().canonical_epoch_snapshot();
     if !epoch_snapshot.has_any_expired_slot(ledger) {
         return Ok(());
     }
-    let ledger_chunk_offset =
-        compute_tx_ledger_chunk_offset(route.geometry, ledger, source, &route.db)?;
     let abs_start = ledger_chunk_offset
         .checked_add(u64::from(range.start))
         .ok_or_else(|| ApiError::Internal {
@@ -474,112 +469,6 @@ fn reject_expired_chunk_range(
         });
     }
     Ok(())
-}
-
-fn compute_tx_ledger_chunk_offset(
-    geometry: Geometry,
-    ledger: DataLedger,
-    source: &CanonicalReceiptSource,
-    db: &DatabaseProvider,
-) -> Result<u64, ApiError> {
-    let ledger_entry = source
-        .header
-        .data_ledgers
-        .iter()
-        .find(|entry| entry.ledger_id == u32::from(ledger))
-        .ok_or_else(|| ApiError::Internal {
-            err: format!("inclusion block has no {ledger:?} ledger"),
-        })?;
-
-    let (start_in_block, total_width) = match &source.tree_input {
-        ReceiptTreeInput::SavedLeaves(leaves) if leaves.len() == ledger_entry.tx_ids.len() => {
-            match widths_from_leaves(leaves, source.leaf_index) {
-                Some(widths) if widths.1 <= ledger_entry.total_chunks => widths,
-                _ => {
-                    let headers = db
-                        .view_eyre(|db_tx| block_ledger_tx_headers(db_tx, &source.header, ledger))
-                        .map_err(|error| ApiError::Internal {
-                            err: format!(
-                                "cannot load inclusion block transaction headers: {error:#}"
-                            ),
-                        })?;
-                    widths_from_headers(&headers, source.leaf_index, geometry)?
-                }
-            }
-        }
-        ReceiptTreeInput::SavedLeaves(_) => {
-            let headers = db
-                .view_eyre(|db_tx| block_ledger_tx_headers(db_tx, &source.header, ledger))
-                .map_err(|error| ApiError::Internal {
-                    err: format!("cannot load inclusion block transaction headers: {error:#}"),
-                })?;
-            widths_from_headers(&headers, source.leaf_index, geometry)?
-        }
-        ReceiptTreeInput::Headers(headers) => {
-            widths_from_headers(headers, source.leaf_index, geometry)?
-        }
-    };
-
-    let previous_total = ledger_entry
-        .total_chunks
-        .checked_sub(total_width)
-        .ok_or_else(|| ApiError::Internal {
-            err: format!(
-                "rebuilt chunk total {total_width} exceeds ledger total {}",
-                ledger_entry.total_chunks
-            ),
-        })?;
-    previous_total
-        .checked_add(start_in_block)
-        .ok_or_else(|| ApiError::Internal {
-            err: "absolute ledger chunk offset overflows u64".to_owned(),
-        })
-}
-
-fn widths_from_leaves(leaves: &[TxRootLeaf], leaf_index: usize) -> Option<(u64, u64)> {
-    let mut total = 0_u64;
-    let mut start_in_block = 0_u64;
-    for (idx, leaf) in leaves.iter().enumerate() {
-        if idx == leaf_index {
-            start_in_block = total;
-        }
-        total = total.checked_add(leaf.width)?;
-    }
-    (leaf_index < leaves.len()).then_some((start_in_block, total))
-}
-
-fn widths_from_headers(
-    headers: &[DataTransactionHeader],
-    leaf_index: usize,
-    geometry: Geometry,
-) -> Result<(u64, u64), ApiError> {
-    let mut total = 0_u64;
-    let mut start_in_block = 0_u64;
-    for (idx, tx) in headers.iter().enumerate() {
-        if idx == leaf_index {
-            start_in_block = total;
-        }
-        let width =
-            u64::from(
-                geometry
-                    .chunk_count(tx.data_size)
-                    .map_err(|error| ApiError::Internal {
-                        err: format!("cannot compute transaction chunk count: {error}"),
-                    })?,
-            );
-        total = total.checked_add(width).ok_or_else(|| ApiError::Internal {
-            err: "block chunk total overflows u64".to_owned(),
-        })?;
-    }
-    if leaf_index >= headers.len() {
-        return Err(ApiError::Internal {
-            err: format!(
-                "leaf index {leaf_index} out of bounds for {} headers",
-                headers.len()
-            ),
-        });
-    }
-    Ok((start_in_block, total))
 }
 
 fn map_chunk_path_lookup_error(error: eyre::Report) -> ApiError {
@@ -610,6 +499,12 @@ fn map_chunk_path_lookup_error(error: eyre::Report) -> ApiError {
     }
 }
 
+struct BuiltTxRootProof {
+    tx_path_bytes: Vec<u8>,
+    block_start: u64,
+    chunk_total: u64,
+}
+
 fn build_tx_receipt(
     geometry: Geometry,
     chain_id: u64,
@@ -618,7 +513,7 @@ fn build_tx_receipt(
     source: &CanonicalReceiptSource,
     db: Option<&DatabaseProvider>,
     status: TxReceiptStatus,
-) -> Result<TxReceipt, ApiError> {
+) -> Result<(TxReceipt, u64), ApiError> {
     // The node builds the path with its own consensus geometry.
     let tx = &source.tx;
     let leaf_index = source.leaf_index;
@@ -636,7 +531,7 @@ fn build_tx_receipt(
         .ok_or_else(|| ApiError::Internal {
             err: format!("inclusion block has no {ledger:?} ledger"),
         })?;
-    let (tx_path_bytes, chunk_total) = match &source.tree_input {
+    let built = match &source.tree_input {
         ReceiptTreeInput::SavedLeaves(leaves) => match try_saved_tx_root_proof(
             source.header.block_hash(),
             ledger_entry,
@@ -655,26 +550,27 @@ fn build_tx_receipt(
                     .map_err(|error| ApiError::Internal {
                         err: format!("cannot load inclusion block transaction headers: {error:#}"),
                     })?;
-                tx_root_proof_from_headers(
-                    ledger_entry,
-                    &headers,
-                    leaf_index,
-                    geometry.chunk_size(),
-                )?
+                tx_root_proof_from_headers(ledger_entry, &headers, leaf_index, geometry)?
             }
         },
         ReceiptTreeInput::Headers(headers) => {
-            tx_root_proof_from_headers(ledger_entry, headers, leaf_index, geometry.chunk_size())?
+            tx_root_proof_from_headers(ledger_entry, headers, leaf_index, geometry)?
         }
     };
-    if chunk_total > ledger_entry.total_chunks {
-        return Err(ApiError::Internal {
+    let previous_total = ledger_entry
+        .total_chunks
+        .checked_sub(built.chunk_total)
+        .ok_or_else(|| ApiError::Internal {
             err: format!(
-                "rebuilt chunk total {chunk_total} exceeds ledger total {}",
-                ledger_entry.total_chunks
+                "rebuilt chunk total {} exceeds ledger total {}",
+                built.chunk_total, ledger_entry.total_chunks
             ),
-        });
-    }
+        })?;
+    let ledger_chunk_offset = previous_total
+        .checked_add(built.block_start)
+        .ok_or_else(|| ApiError::Internal {
+            err: String::from("absolute ledger chunk offset overflows u64"),
+        })?;
 
     let header_proof =
         BlockHeaderProof::from_header(&source.header, ledger, chain_id).map_err(|error| {
@@ -694,13 +590,13 @@ fn build_tx_receipt(
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
             metadata_format: tx.metadata_format,
-            tx_path: Base64(tx_path_bytes),
+            tx_path: Base64(built.tx_path_bytes),
             header_proof,
         },
         chunk_range: None,
         status,
     };
-    Ok(receipt)
+    Ok((receipt, ledger_chunk_offset))
 }
 
 /// Rebuild the `tx_root` proof from saved migration leaves. Returns `None` if
@@ -712,8 +608,8 @@ fn try_saved_tx_root_proof(
     leaf_index: usize,
     chunk_size: u64,
     leaves: &[TxRootLeaf],
-) -> Option<(Vec<u8>, u64)> {
-    let result: eyre::Result<(Vec<u8>, u64)> = (|| {
+) -> Option<BuiltTxRootProof> {
+    let result: eyre::Result<BuiltTxRootProof> = (|| {
         eyre::ensure!(
             leaves.len() == ledger_entry.tx_ids.len(),
             "saved leaf count {} does not match block ledger tx count {}",
@@ -734,8 +630,16 @@ fn try_saved_tx_root_proof(
             *tree.root().as_bytes() == ledger_entry.tx_root.0,
             "saved leaves do not match the block tx_root"
         );
+        let block_start = leaves[..leaf_index]
+            .iter()
+            .try_fold(0_u64, |acc, leaf| acc.checked_add(leaf.width))
+            .ok_or_else(|| eyre::eyre!("saved leaf widths overflow u64"))?;
         let proof = tree.proof(leaf_index)?;
-        Ok((proof.into_bytes(), tree.total_width()))
+        Ok(BuiltTxRootProof {
+            tx_path_bytes: proof.into_bytes(),
+            block_start,
+            chunk_total: tree.total_width(),
+        })
     })();
     match result {
         Ok(built) => Some(built),
@@ -754,20 +658,41 @@ fn tx_root_proof_from_headers(
     ledger_entry: &DataTransactionLedger,
     headers: &[DataTransactionHeader],
     leaf_index: usize,
-    chunk_size: u64,
-) -> Result<(Vec<u8>, u64), ApiError> {
-    let (tx_root, tx_proof, chunk_total) =
-        build_tx_root_proof(ledger_entry.ledger_id, headers, leaf_index, chunk_size).map_err(
-            |error| ApiError::Internal {
-                err: format!("cannot build transaction path: {error}"),
-            },
-        )?;
+    geometry: Geometry,
+) -> Result<BuiltTxRootProof, ApiError> {
+    let (tx_root, tx_proof, chunk_total) = build_tx_root_proof(
+        ledger_entry.ledger_id,
+        headers,
+        leaf_index,
+        geometry.chunk_size(),
+    )
+    .map_err(|error| ApiError::Internal {
+        err: format!("cannot build transaction path: {error}"),
+    })?;
     if tx_root != ledger_entry.tx_root {
         return Err(ApiError::Internal {
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
-    Ok((tx_proof.proof, chunk_total))
+    let tx_chunks = u64::from(
+        geometry
+            .chunk_count(headers[leaf_index].data_size)
+            .map_err(|error| ApiError::Internal {
+                err: format!("cannot compute transaction chunk count: {error}"),
+            })?,
+    );
+    let block_start = tx_proof
+        .last_chunk_index
+        .checked_add(1)
+        .and_then(|end| end.checked_sub(tx_chunks))
+        .ok_or_else(|| ApiError::Internal {
+            err: String::from("transaction block chunk start overflows u64"),
+        })?;
+    Ok(BuiltTxRootProof {
+        tx_path_bytes: tx_proof.proof,
+        block_start,
+        chunk_total,
+    })
 }
 
 enum ReceiptTreeInput {
@@ -3870,5 +3795,52 @@ mod tests {
                 "{label}: unexpected partial proof: {body}"
             );
         }
+
+        // 5. Corrupted saved leaves in `IrysTxRootLeaves` whose widths still fit
+        // `total_chunks` (shifting an unvalidated offset into expired slot 0)
+        // must be rejected before checking expiry, falling back to tx headers
+        // and still serving the live slot 1 range with 200 OK.
+        let mut corrupt_leaves =
+            DataTransactionLedger::tx_root_leaves(ledger_id, &txs, cs).expect("saved leaves");
+        corrupt_leaves[0].width = 1;
+        corrupt_leaves[1].width = 5;
+        let corrupt_total = corrupt_leaves[0].width + corrupt_leaves[1].width;
+        assert!(
+            corrupt_total <= total_width,
+            "corrupt widths must still fit total_chunks"
+        );
+        let naive_corrupt_offset = (total_width - corrupt_total) + corrupt_leaves[0].width;
+        assert!(
+            naive_corrupt_offset + 2 < chunks_per_slot,
+            "corrupt widths must shift naive live-range start into expired slot 0"
+        );
+        db.update_eyre(|db_tx| {
+            irys_database::tx_root_leaves::insert_tx_root_leaves(
+                db_tx,
+                block_hash,
+                &[(ledger_id, corrupt_leaves)],
+            )
+        })
+        .expect("insert corrupt saved leaves");
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&live_uri)
+                .to_request(),
+        )
+        .await;
+        let (status, body) = response_text(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let fallback_receipt: TxReceipt =
+            serde_json::from_str(&body).expect("decode fallback live receipt");
+        let fallback_range_proof = fallback_receipt
+            .chunk_range
+            .as_ref()
+            .expect("corrupt saved leaves fallback must still include chunkRange");
+        let fallback_opened =
+            irys_types::verify_chunk_range_proof(&verified, fallback_range_proof, 2, 4, &geometry)
+                .expect("fallback live slot chunk range proof verifies");
+        assert_eq!(fallback_opened.roots().len(), 2);
     }
 }
