@@ -545,6 +545,10 @@ struct PendingWrites {
     /// Monotonic counter stamped onto `skipped_uncovered` entries on each
     /// durable point that rejects at least one uncovered write.
     uncovered_retry_seq: u64,
+    /// Monotonic generation stamped onto each parked `WrittenAhead` entry so
+    /// durable points can verify and retire parked entries in O(1) without
+    /// cloning or memcmp'ing chunk payloads.
+    next_parked_gen: u64,
 }
 
 /// One parked pwrite. `priority` and `queued_at` are the values the chunk had
@@ -553,6 +557,8 @@ struct PendingWrites {
 struct WrittenAhead {
     bytes: ChunkBytes,
     chunk_type: ChunkType,
+    crc: u32,
+    parked_gen: u64,
     priority: disk_lane::WritePriority,
     queued_at: Instant,
     /// When the pwrite returned. `None` if that stamp was not kept.
@@ -560,6 +566,18 @@ struct WrittenAhead {
     /// When this entry was parked. The oldest one opens an ingress gather
     /// window that starts after the interval from the last point had passed.
     parked_at: Instant,
+}
+
+/// Lightweight snapshot of a parked `WrittenAhead` entry (24 bytes vs 256 KiB).
+/// Lets `finish_durable_point` commit RocksDB presence/CRC rows and retire
+/// parked entries without cloning or re-hashing chunk bodies while the HDD is
+/// idle.
+#[derive(Clone, Copy, Debug)]
+struct ParkedMeta {
+    offset: PartitionChunkOffset,
+    chunk_type: ChunkType,
+    crc: u32,
+    parked_gen: u64,
 }
 
 /// Offsets not committed by `commit_presence_and_intervals`.
@@ -2219,6 +2237,21 @@ struct WriteRun {
     offsets: Vec<PartitionChunkOffset>,
 }
 
+/// CPU-prepared HDD write sub-extent (sorted batch + contiguous `WriteRun`s +
+/// pre-computed CRC32C checksums), built asynchronously on `HddPrepWorker`
+/// while the dedicated spindle thread streams the previous sub-extent.
+pub(super) struct PreparedHddSubExtent {
+    chunk_type: ChunkType,
+    write_batch: Vec<(
+        PartitionChunkOffset,
+        (ChunkBytes, ChunkType),
+        disk_lane::WritePriority,
+    )>,
+    runs: Vec<WriteRun>,
+    crcs: Vec<u32>,
+    bytes_written: u64,
+}
+
 /// Mining-recall `pread`s kept in the kernel together. The lane window is
 /// separate: the lane waits for the whole recall before it submits.
 const RECALL_INFLIGHT: usize = 2;
@@ -2487,9 +2520,18 @@ fn rocks_index_present(rocks_dir: &Path) -> bool {
 }
 
 /// Opens `rocks/`. RocksDB v1 is the only submodule index engine.
+#[cfg(test)]
 fn open_submodule_index(
     module_dir: &Path,
     database: &DatabaseConfig,
+) -> eyre::Result<RocksSubmoduleStore> {
+    open_submodule_index_with_media(module_dir, database, irys_types::MediaClass::Nvme)
+}
+
+fn open_submodule_index_with_media(
+    module_dir: &Path,
+    database: &DatabaseConfig,
+    media_class: irys_types::MediaClass,
 ) -> eyre::Result<RocksSubmoduleStore> {
     let path = module_dir.join("rocks");
     debug!("submodule_db_path: {:?}", path);
@@ -2514,8 +2556,13 @@ fn open_submodule_index(
             migrated_mdbx_dat.display(),
         ))
     } else {
+        let tuning = match media_class {
+            irys_types::MediaClass::Hdd => irys_database::submodule::RocksTuning::hdd_baseline(),
+            irys_types::MediaClass::Nvme => irys_database::submodule::RocksTuning::baseline(),
+        };
         // The first submodule installs the process cache. The rest share it.
-        install_process_rocks_resources(database).and_then(|_| RocksSubmoduleStore::open(&path))
+        install_process_rocks_resources(database)
+            .and_then(|_| RocksSubmoduleStore::open_with(&path, tuning))
     };
 
     opened.map_err(|error| {
@@ -3669,8 +3716,13 @@ impl StorageModule {
         }
         // Production open, including `new` compiled with the bench feature.
         // The free function opens RocksDB. It refuses an empty index beside
-        // a live MDBX index.
-        open_submodule_index(sub_base_path, &config.node_config.database)
+        // a live MDBX index. Detect HDD vs NVMe so colocated HDD RocksDBs cap
+        // background compaction jobs and write rate.
+        let (_, media_class) = super::io_device::detect_io_device(
+            sub_base_path,
+            config.node_config.storage.media_class_override,
+        );
+        open_submodule_index_with_media(sub_base_path, &config.node_config.database, media_class)
     }
 
     fn open_submodule_file(
@@ -6321,41 +6373,28 @@ impl StorageModule {
         queued.saturating_add(ahead).saturating_mul(chunk)
     }
 
-    /// Write one `max_bytes` (32 MiB) sequential sub-extent of `chunk_type`
-    /// on the shared HDD device lane, clean its dirty pages via
-    /// `sync_file_range(WRITE | WAIT_AFTER)`, and park it into `written_ahead`.
-    ///
-    /// Returns `Ok(None)` if an external caller holds `sync_in_progress`,
-    /// `Ok(Some(0))` if no pending chunks of `chunk_type` exist, or
-    /// `Ok(Some(bytes_written))` on success. Releases `sync_in_progress` before
-    /// returning so the HDD lane can yield to recalls with zero SM locks held.
-    pub(super) fn write_hdd_sub_extent(
+    /// Pre-built 32 MiB HDD sub-extent ready for gapless dispatch on the
+    /// spindle thread. Built off the spindle critical path with zero SM write
+    /// locks held (`sync_in_progress` and `intervals` are untouched).
+    pub(super) fn prepare_hdd_sub_extent(
         &self,
         chunk_type: ChunkType,
         max_bytes: u64,
-    ) -> eyre::Result<Option<u64>> {
-        self.sync_in_progress.clear_poison();
-        let _sync_guard = match self.sync_in_progress.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        };
-
+        exclude: &BTreeSet<PartitionChunkOffset>,
+    ) -> Option<PreparedHddSubExtent> {
         let chunk = self.config.consensus.chunk_size.max(1);
         let max_chunks = (max_bytes / chunk).max(1) as usize;
         let run_cap = disk_lane::HDD_WRITE_RUN_MAX_BYTES.max(chunk);
 
         let write_batch = {
             let pending = self.pending_writes.read().unwrap();
-            // Sort lightweight keys first and clone only the selected sub-extent
-            // payloads (instead of cloning the full 256 MiB pending queue).
             let mut keys: Vec<(u64, PartitionChunkOffset)> = pending
                 .iter()
-                .filter(|(_, (_, kind))| *kind == chunk_type)
+                .filter(|(offset, (_, kind))| *kind == chunk_type && !exclude.contains(offset))
                 .map(|(offset, _)| (pending.uncovered_retry_seq(offset), *offset))
                 .collect();
             if keys.is_empty() {
-                return Ok(Some(0));
+                return None;
             }
             keys.sort_unstable();
             keys.truncate(max_chunks);
@@ -6370,11 +6409,66 @@ impl StorageModule {
 
         let runs = self.plan_write_runs(&write_batch, run_cap);
         if runs.is_empty() {
-            return Ok(Some(0));
+            return None;
         }
+        let crcs: Vec<u32> = write_batch
+            .iter()
+            .map(|(_, (bytes, _), _)| chunk_crc::checksum(bytes))
+            .collect();
+        let bytes_written = (write_batch.len() as u64).saturating_mul(chunk);
+        Some(PreparedHddSubExtent {
+            chunk_type,
+            write_batch,
+            runs,
+            crcs,
+            bytes_written,
+        })
+    }
+
+    /// Execute one `max_bytes` (32 MiB) sequential sub-extent of `chunk_type`
+    /// on the shared HDD spindle thread, consuming an optional pre-built
+    /// `PreparedHddSubExtent` (validating it still matches `pending_writes` in
+    /// O(chunks)) and invoking `on_before_io` right before issuing `pwrite` so
+    /// the async prep worker can prepare sub-extent `N+1` while `N` streams to
+    /// the platter.
+    ///
+    /// Returns `Ok(None)` if an external caller holds `sync_in_progress`,
+    /// `Ok(Some(0))` if no pending chunks of `chunk_type` exist, or
+    /// `Ok(Some(bytes_written))` on success. Releases `sync_in_progress` before
+    /// returning so the HDD lane can yield to recalls with zero SM locks held.
+    pub(super) fn write_hdd_sub_extent(
+        &self,
+        chunk_type: ChunkType,
+        max_bytes: u64,
+        prepared: Option<PreparedHddSubExtent>,
+        on_before_io: impl FnOnce(&BTreeSet<PartitionChunkOffset>),
+    ) -> eyre::Result<Option<u64>> {
+        self.sync_in_progress.clear_poison();
+        let _sync_guard = match self.sync_in_progress.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+
+        // Validate that the async-prepared batch still matches live
+        // `pending_writes`; if any chunk was replaced or cancelled in the
+        // meantime, fall back to a fresh synchronous prep.
+        let valid_prepared = prepared.filter(|prep| {
+            prep.chunk_type == chunk_type && {
+                let pending = self.pending_writes.read().unwrap();
+                prep.write_batch
+                    .iter()
+                    .all(|(offset, state, _)| pending.get(offset) == Some(state))
+            }
+        });
+        let Some(prep) = valid_prepared
+            .or_else(|| self.prepare_hdd_sub_extent(chunk_type, max_bytes, &BTreeSet::new()))
+        else {
+            return Ok(Some(0));
+        };
 
         let mut touched_starts = BTreeSet::new();
-        for run in &runs {
+        for run in &prep.runs {
             let (interval, _) = self.get_submodule_for_offset(run.start)?;
             touched_starts.insert(interval.start());
         }
@@ -6387,8 +6481,8 @@ impl StorageModule {
                 .intervals
                 .write()
                 .map_err(|e| eyre::eyre!("Failed to acquire write lock on intervals: {}", e))?;
-            let mut captured = Vec::with_capacity(write_batch.len());
-            for (chunk_offset, _, _) in write_batch.iter() {
+            let mut captured = Vec::with_capacity(prep.write_batch.len());
+            for (chunk_offset, _, _) in prep.write_batch.iter() {
                 captured.push((
                     *chunk_offset,
                     intervals.get_at_point(*chunk_offset).copied(),
@@ -6418,21 +6512,31 @@ impl StorageModule {
             return Err(err);
         }
 
+        // Kick off async preparation of the *next* sub-extent (excluding the
+        // offsets we are about to write) right before starting the ~136 ms
+        // platter writeback so prep overlaps 100% with disk I/O.
+        let inflight_offsets: BTreeSet<PartitionChunkOffset> = prep
+            .write_batch
+            .iter()
+            .map(|(offset, _, _)| *offset)
+            .collect();
+        on_before_io(&inflight_offsets);
+
         let _write_hold = self.disk.hold_writes();
-        self.write_runs_window(&runs, 1)?;
+        self.write_runs_window(&prep.runs, 1)?;
 
         // Clean dirty pages sequentially via `sync_file_range(WRITE | WAIT_AFTER)`
         // so Linux's background flusher cannot interleave SMs on the HDD and
         // subsequent `O_DIRECT` recalls do not stall behind dirty writeback.
-        for run in &runs {
+        for run in &prep.runs {
             let (file_arc, file_offset, _) = self.locate_io(run.start, true)?;
             if let Err(err) = super::io_device::sync_file_range_blocking(
                 file_arc.file(),
                 file_offset,
                 run.bytes.len() as u64,
             ) {
-                let ahead = self.snapshot_written_ahead();
-                self.requeue_written_ahead_after_sync_error(&ahead);
+                let ahead = self.snapshot_written_ahead_meta();
+                self.requeue_written_ahead_by_meta(&ahead);
                 return Err(eyre::eyre!(
                     "sync_file_range failed for storage_module {} @ {}: {err}",
                     self.id,
@@ -6441,9 +6545,8 @@ impl StorageModule {
             }
         }
 
-        let bytes_written = (write_batch.len() as u64).saturating_mul(chunk);
-        self.park_written_ahead(&write_batch);
-        Ok(Some(bytes_written))
+        self.park_written_ahead_with_crcs(&prep.write_batch, &prep.crcs);
+        Ok(Some(prep.bytes_written))
     }
 
     /// Commit parked `written_ahead` bytes for this module at an HDD quantum
@@ -6528,8 +6631,26 @@ impl StorageModule {
             disk_lane::WritePriority,
         )],
     ) {
+        // Compute CRCs outside the `pending_writes` write lock so producers are
+        // never blocked while hashing.
+        let crcs: Vec<u32> = batch
+            .iter()
+            .map(|(_, (bytes, _), _)| chunk_crc::checksum(bytes))
+            .collect();
+        self.park_written_ahead_with_crcs(batch, &crcs);
+    }
+
+    fn park_written_ahead_with_crcs(
+        &self,
+        batch: &[(
+            PartitionChunkOffset,
+            (ChunkBytes, ChunkType),
+            disk_lane::WritePriority,
+        )],
+        crcs: &[u32],
+    ) {
         let mut pending = self.pending_writes.write().unwrap();
-        for (offset, state, priority) in batch {
+        for ((offset, state, priority), &crc) in batch.iter().zip(crcs.iter()) {
             if pending.get(offset) == Some(state) {
                 let (bytes, chunk_type) = pending.remove(offset).expect("pending state matched");
                 let queued_at = pending
@@ -6538,11 +6659,15 @@ impl StorageModule {
                     .unwrap_or_else(Instant::now);
                 let pwrite_at = pending.pwrite_at.remove(offset);
                 pending.priorities.remove(offset);
+                pending.next_parked_gen = pending.next_parked_gen.wrapping_add(1);
+                let parked_gen = pending.next_parked_gen;
                 pending.written_ahead.insert(
                     *offset,
                     WrittenAhead {
                         bytes,
                         chunk_type,
+                        crc,
+                        parked_gen,
                         priority: *priority,
                         queued_at,
                         pwrite_at,
@@ -6553,55 +6678,42 @@ impl StorageModule {
         }
     }
 
-    /// Put this point's parked bytes back on the pwrite queue.
+    /// Put this point's parked bytes back on the pwrite queue after a sync error.
     ///
-    /// Only an entry still identical to the snapshot moves. A newer enqueue
-    /// already replaced it and must stay. `priority` and `queued_at` are the
-    /// values saved when the bytes were parked. Bytes pwritten in this call
-    /// are still in `pending.chunks`; this function does not touch them.
-    fn requeue_written_ahead_after_sync_error(
-        &self,
-        ahead: &[(
-            PartitionChunkOffset,
-            (ChunkBytes, ChunkType),
-            disk_lane::WritePriority,
-        )],
-    ) {
+    /// Only an entry with a matching `parked_gen` moves (zero clones). A newer
+    /// enqueue already replaced it and must stay.
+    fn requeue_written_ahead_by_meta(&self, ahead: &[ParkedMeta]) {
         let mut pending = self.pending_writes.write().unwrap();
-        for (offset, state, _) in ahead {
-            let Some(parked) = pending.written_ahead.get(offset) else {
+        for meta in ahead {
+            let Some(parked) = pending.written_ahead.get(&meta.offset) else {
                 continue;
             };
-            if parked.bytes != state.0 || parked.chunk_type != state.1 {
+            if parked.parked_gen != meta.parked_gen || parked.chunk_type != meta.chunk_type {
                 continue;
             }
-            let parked = pending.written_ahead.remove(offset).expect("matched above");
-            if pending.contains_key(offset) {
+            let parked = pending
+                .written_ahead
+                .remove(&meta.offset)
+                .expect("matched above");
+            if pending.contains_key(&meta.offset) {
                 continue;
             }
-            pending.priorities.insert(*offset, parked.priority);
-            pending.queued_at.insert(*offset, parked.queued_at);
-            pending.insert(*offset, (parked.bytes, parked.chunk_type));
+            pending.priorities.insert(meta.offset, parked.priority);
+            pending.queued_at.insert(meta.offset, parked.queued_at);
+            pending.insert(meta.offset, (parked.bytes, parked.chunk_type));
         }
     }
 
-    fn snapshot_written_ahead(
-        &self,
-    ) -> Vec<(
-        PartitionChunkOffset,
-        (ChunkBytes, ChunkType),
-        disk_lane::WritePriority,
-    )> {
+    fn snapshot_written_ahead_meta(&self) -> Vec<ParkedMeta> {
         let pending = self.pending_writes.read().unwrap();
         pending
             .written_ahead
             .iter()
-            .map(|(offset, ahead)| {
-                (
-                    *offset,
-                    (ahead.bytes.clone(), ahead.chunk_type),
-                    ahead.priority,
-                )
+            .map(|(offset, ahead)| ParkedMeta {
+                offset: *offset,
+                chunk_type: ahead.chunk_type,
+                crc: ahead.crc,
+                parked_gen: ahead.parked_gen,
             })
             .collect()
     }
@@ -6651,18 +6763,16 @@ impl StorageModule {
         touched_starts: &BTreeSet<PartitionChunkOffset>,
         cause: DurablePointCause,
     ) -> eyre::Result<()> {
-        let ahead = self.snapshot_written_ahead();
+        let ahead = self.snapshot_written_ahead_meta();
         if write_batch.is_empty() && ahead.is_empty() {
             return Ok(());
         }
         // Parked means an earlier window already wrote these bytes and waited.
         // A headroom or ceiling cause that ends that wait counts as immediate.
         let parked = !ahead.is_empty();
-        let mut durable_batch = write_batch.to_vec();
-        durable_batch.extend(ahead.iter().cloned());
         let mut touched = touched_starts.clone();
-        for (offset, _, _) in &ahead {
-            let (interval, _) = self.get_submodule_for_offset(*offset)?;
+        for meta in &ahead {
+            let (interval, _) = self.get_submodule_for_offset(meta.offset)?;
             touched.insert(interval.start());
         }
 
@@ -6674,7 +6784,7 @@ impl StorageModule {
         if let Err(error) = self.sync_touched_chunk_files(&touched) {
             error!("Failed to sync data to disk: {error}");
             super::index_read_metrics::note_chunk_fsync_failure();
-            self.requeue_written_ahead_after_sync_error(&ahead);
+            self.requeue_written_ahead_by_meta(&ahead);
             return Err(error);
         }
 
@@ -6682,7 +6792,7 @@ impl StorageModule {
         // presence/CRC rows AND completed chunk-type intervals together. A
         // synced RocksDB write also covers registrations waiting on group commit.
         let index_started = Instant::now();
-        let outcome = self.commit_presence_and_intervals(&durable_batch)?;
+        let outcome = self.commit_presence_and_intervals(write_batch, &ahead)?;
         // fdatasync has returned and no chunk command is in the kernel.
         // This commit is HDD-idle time on the lane thread.
         if self.disk.no_chunk_command() {
@@ -6738,30 +6848,30 @@ impl StorageModule {
                 }
             }
         }
-        for (chunk_offset, state, _) in &ahead {
-            if skipped.contains(chunk_offset) {
-                if outcome.uncovered.contains(chunk_offset)
-                    && let Some(parked) = pending.written_ahead.get_mut(chunk_offset)
-                    && parked.bytes == state.0
-                    && parked.chunk_type == state.1
+        for meta in &ahead {
+            if skipped.contains(&meta.offset) {
+                if outcome.uncovered.contains(&meta.offset)
+                    && let Some(parked) = pending.written_ahead.get_mut(&meta.offset)
+                    && parked.parked_gen == meta.parked_gen
+                    && parked.chunk_type == meta.chunk_type
                 {
                     parked.queued_at = retry_at;
                     parked.parked_at = retry_at;
-                    pending.skipped_uncovered.insert(*chunk_offset, retry_seq);
+                    pending.skipped_uncovered.insert(meta.offset, retry_seq);
                 }
                 continue;
             }
             if pending
                 .written_ahead
-                .get(chunk_offset)
-                .is_some_and(|ahead| ahead.bytes == state.0 && ahead.chunk_type == state.1)
+                .get(&meta.offset)
+                .is_some_and(|p| p.parked_gen == meta.parked_gen && p.chunk_type == meta.chunk_type)
             {
                 let parked = pending
                     .written_ahead
-                    .remove(chunk_offset)
+                    .remove(&meta.offset)
                     .expect("matched above");
-                pending.proofs.remove(chunk_offset);
-                pending.skipped_uncovered.remove(chunk_offset);
+                pending.proofs.remove(&meta.offset);
+                pending.skipped_uncovered.remove(&meta.offset);
                 if parked.priority == disk_lane::WritePriority::Ingress
                     && let Some(pwrite_at) = parked.pwrite_at
                 {
@@ -7001,6 +7111,7 @@ impl StorageModule {
             (ChunkBytes, ChunkType),
             disk_lane::WritePriority,
         )],
+        ahead: &[ParkedMeta],
     ) -> eyre::Result<CommitPresenceOutcome> {
         type SubmoduleBatch = (
             Vec<PackedOffsetRow>,
@@ -7048,6 +7159,57 @@ impl StorageModule {
                     proof,
                 });
                 entry.1.insert(*offset, chunk_type_to_db(*chunk_type));
+            }
+            for meta in ahead {
+                if !matches!(meta.chunk_type, ChunkType::Data | ChunkType::Entropy) {
+                    continue;
+                }
+                let (interval, submodule) = self.get_submodule_for_offset(meta.offset)?;
+                let entry = by_start
+                    .entry(PartitionChunkOffset(*interval.start()))
+                    .or_default();
+                let mut proof = if meta.chunk_type == ChunkType::Data {
+                    pending
+                        .proofs
+                        .get(&meta.offset)
+                        .map(|(_, path)| path.clone())
+                } else {
+                    None
+                };
+                if meta.chunk_type == ChunkType::Data && proof.is_none() {
+                    proof = submodule
+                        .db
+                        .view(|tx| tx.get_offset_meta(meta.offset))?
+                        .and_then(|row| row.proof);
+                }
+                if meta.chunk_type == ChunkType::Data && proof.is_none() {
+                    let matches = if let Some((queued, kind)) = pending.get(&meta.offset) {
+                        *kind == meta.chunk_type
+                            && pending.written_ahead.get(&meta.offset).is_some_and(|p| {
+                                p.parked_gen == meta.parked_gen
+                                    && p.bytes.as_slice() == queued.as_slice()
+                            })
+                    } else {
+                        pending.written_ahead.get(&meta.offset).is_some_and(|p| {
+                            p.parked_gen == meta.parked_gen && p.chunk_type == meta.chunk_type
+                        })
+                    };
+                    if !matches {
+                        replaced.insert(meta.offset);
+                        entry
+                            .1
+                            .insert(meta.offset, ChunkIntervalType::Uninitialized);
+                        continue;
+                    }
+                }
+                entry.0.push(PackedOffsetRow {
+                    offset: meta.offset,
+                    crc: Some(meta.crc),
+                    proof,
+                });
+                entry
+                    .1
+                    .insert(meta.offset, chunk_type_to_db(meta.chunk_type));
             }
         }
         // The copies are no longer tied to `pending`. A test can run `reset`
@@ -14366,11 +14528,17 @@ mod tests {
         let parked = off(2);
         {
             let mut pending = storage.pending_writes.write().unwrap();
+            let bytes = vec![0xA1; 32];
+            let crc = chunk_crc::checksum(&bytes);
+            pending.next_parked_gen = pending.next_parked_gen.wrapping_add(1);
+            let parked_gen = pending.next_parked_gen;
             pending.written_ahead.insert(
                 parked,
                 WrittenAhead {
-                    bytes: vec![0xA1; 32],
+                    bytes,
                     chunk_type: ChunkType::Data,
+                    crc,
+                    parked_gen,
                     priority: disk_lane::WritePriority::Ingress,
                     queued_at: Instant::now(),
                     pwrite_at: None,
@@ -15043,22 +15211,26 @@ mod tests {
             let (_tmp, _config, storage) = open_assigned_module("rollback_unfenced", 30)?;
             let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
             assert!(storage.is_data_chunk_durable_at(offset));
-            storage
-                .pending_writes
-                .write()
-                .unwrap()
-                .written_ahead
-                .insert(
+            {
+                let mut pending = storage.pending_writes.write().unwrap();
+                let bytes = vec![0xA1; 32];
+                let crc = chunk_crc::checksum(&bytes);
+                pending.next_parked_gen = pending.next_parked_gen.wrapping_add(1);
+                let parked_gen = pending.next_parked_gen;
+                pending.written_ahead.insert(
                     offset,
                     WrittenAhead {
-                        bytes: vec![0xA1; 32],
+                        bytes,
                         chunk_type: ChunkType::Data,
+                        crc,
+                        parked_gen,
                         priority: disk_lane::WritePriority::Ingress,
                         queued_at: Instant::now(),
                         pwrite_at: None,
                         parked_at: Instant::now(),
                     },
                 );
+            }
             storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
             let err = storage
                 .rollback_unassigned_range(offset, end, &[data_commitment])

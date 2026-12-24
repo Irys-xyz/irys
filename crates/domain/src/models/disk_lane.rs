@@ -4456,12 +4456,71 @@ impl StorageModule {
     }
 }
 
+struct HddPrepRequest {
+    sm: Arc<StorageModule>,
+    chunk_type: ChunkType,
+    max_bytes: u64,
+    exclude: BTreeSet<PartitionChunkOffset>,
+}
+
+/// Off-spindle CPU worker that sorts, coalesces, and CRC32C-hashes sub-extent
+/// `N+1` while the dedicated spindle thread streams sub-extent `N` to disk.
+struct HddPrepWorker {
+    tx: Option<std::sync::mpsc::SyncSender<HddPrepRequest>>,
+    rx: std::sync::mpsc::Receiver<Option<super::PreparedHddSubExtent>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HddPrepWorker {
+    fn spawn(device_id: crate::io_device::IoDeviceId) -> Option<Self> {
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<HddPrepRequest>(1);
+        let (res_tx, res_rx) =
+            std::sync::mpsc::sync_channel::<Option<super::PreparedHddSubExtent>>(1);
+        let handle = std::thread::Builder::new()
+            .name(format!("hdd-prep-{device_id}"))
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let prepared =
+                        req.sm
+                            .prepare_hdd_sub_extent(req.chunk_type, req.max_bytes, &req.exclude);
+                    if res_tx.send(prepared).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(req_tx),
+            rx: res_rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, req: HddPrepRequest) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.try_send(req).is_ok())
+    }
+
+    fn recv(&self) -> Option<super::PreparedHddSubExtent> {
+        self.rx.recv().ok().flatten()
+    }
+}
+
+impl Drop for HddPrepWorker {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn run_hdd_device_lane(device: &HddDevice, modules: &[Arc<StorageModule>]) {
     for module in modules {
         module.disk.bind_lane_thread();
     }
     device.on_lane_start();
     let _exit = HddLaneExit { device, modules };
+    let prep = HddPrepWorker::spawn(device.device_id());
 
     let mut seen = 0_u64;
     let mut data_cursor = 0_usize;
@@ -4475,6 +4534,7 @@ fn run_hdd_device_lane(device: &HddDevice, modules: &[Arc<StorageModule>]) {
         let did_work = hdd_device_lane_pass(
             device,
             modules,
+            prep.as_ref(),
             &mut data_cursor,
             &mut ledger_entropy_cursor,
             &mut capacity_entropy_cursor,
@@ -4487,6 +4547,7 @@ fn run_hdd_device_lane(device: &HddDevice, modules: &[Arc<StorageModule>]) {
         }
     }
 
+    drop(prep);
     finish_hdd_device_lane(device, modules);
 }
 
@@ -4550,6 +4611,7 @@ fn commit_due_parked_modules(
 fn hdd_device_lane_pass(
     device: &HddDevice,
     modules: &[Arc<StorageModule>],
+    prep: Option<&HddPrepWorker>,
     data_cursor: &mut usize,
     ledger_entropy_cursor: &mut usize,
     capacity_entropy_cursor: &mut usize,
@@ -4587,7 +4649,7 @@ fn hdd_device_lane_pass(
             device.yield_for_recalls();
         }
         if sm.has_pending_chunk_type(ChunkType::Data) {
-            if run_hdd_write_quantum(device, modules, sm, ChunkType::Data, false) {
+            if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Data, false) {
                 did_work = true;
             }
         } else if sm.has_fresh_parked_data()
@@ -4623,7 +4685,7 @@ fn hdd_device_lane_pass(
     ) {
         *ledger_entropy_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Entropy, true) {
+        if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Entropy, true) {
             did_work = true;
         }
         return did_work;
@@ -4638,7 +4700,7 @@ fn hdd_device_lane_pass(
     ) {
         *capacity_entropy_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Entropy, true) {
+        if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Entropy, true) {
             did_work = true;
         }
         return did_work;
@@ -4648,7 +4710,7 @@ fn hdd_device_lane_pass(
     if let Some(idx) = pick_sm_with_entropy_work(modules, *ledger_entropy_cursor, true, 1) {
         *ledger_entropy_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Entropy, true) {
+        if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Entropy, true) {
             did_work = true;
         }
         return did_work;
@@ -4656,7 +4718,7 @@ fn hdd_device_lane_pass(
     if let Some(idx) = pick_sm_with_entropy_work(modules, *capacity_entropy_cursor, false, 1) {
         *capacity_entropy_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Entropy, true) {
+        if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Entropy, true) {
             did_work = true;
         }
         return did_work;
@@ -4672,18 +4734,21 @@ fn hdd_device_lane_pass(
 }
 
 /// Write up to `HDD_QUANTUM_BYTES` (128 MiB) of `chunk_type` for `sm` in
-/// `HDD_WRITEBACK_EXTENT_BYTES` (32 MiB) sub-extents, yielding to recalls and
-/// sibling handoffs between every 32 MiB step with zero SM locks held, then
-/// committing a boundary durable point (`fdatasync` + RocksDB commit) when due.
+/// `HDD_WRITEBACK_EXTENT_BYTES` (32 MiB) sub-extents, overlapping CPU prep +
+/// CRC32C of sub-extent `N+1` on `HddPrepWorker` while the spindle streams `N`,
+/// yielding to recalls and sibling handoffs between every 32 MiB step with zero
+/// SM locks held, then committing one zero-clone boundary durable point.
 fn run_hdd_write_quantum(
     device: &HddDevice,
     modules: &[Arc<StorageModule>],
+    prep: Option<&HddPrepWorker>,
     sm: &Arc<StorageModule>,
     chunk_type: ChunkType,
     preempt_for_data: bool,
 ) -> bool {
     let mut written_total = 0_u64;
     let mut did_work = false;
+    let mut inflight_prep = false;
 
     while written_total < HDD_QUANTUM_BYTES {
         if hdd_lane_stop_requested(device, modules) {
@@ -4699,8 +4764,31 @@ fn run_hdd_write_quantum(
             break;
         }
 
+        let prepared = if inflight_prep {
+            prep.and_then(HddPrepWorker::recv)
+        } else {
+            None
+        };
+
         let step_budget = HDD_WRITEBACK_EXTENT_BYTES.min(HDD_QUANTUM_BYTES - written_total);
-        match sm.write_hdd_sub_extent(chunk_type, step_budget) {
+        let next_budget = HDD_WRITEBACK_EXTENT_BYTES
+            .min(HDD_QUANTUM_BYTES.saturating_sub(written_total + step_budget));
+        let mut submitted_next = false;
+        let result = sm.write_hdd_sub_extent(chunk_type, step_budget, prepared, |exclude| {
+            if next_budget > 0
+                && let Some(worker) = prep
+            {
+                submitted_next = worker.submit(HddPrepRequest {
+                    sm: Arc::clone(sm),
+                    chunk_type,
+                    max_bytes: next_budget,
+                    exclude: exclude.clone(),
+                });
+            }
+        });
+        inflight_prep = submitted_next;
+
+        match result {
             Ok(Some(0)) => break,
             Ok(Some(bytes)) => {
                 sm.disk.clear_write_retry();
@@ -4716,10 +4804,17 @@ fn run_hdd_write_quantum(
                     "Couldn't write HDD sub-extent for storage_module {}: {error}",
                     sm.id
                 );
+                if inflight_prep {
+                    let _ = prep.and_then(HddPrepWorker::recv);
+                }
                 sm.disk.arm_write_retry();
                 return did_work;
             }
         }
+    }
+
+    if inflight_prep {
+        let _ = prep.and_then(HddPrepWorker::recv);
     }
 
     if device.recalls_pending() {
@@ -5225,11 +5320,18 @@ mod tests {
         }
         fn park_ahead(&self, o: u32, byte: u8, with_pwrite: bool) {
             let now = Instant::now();
-            self.pending_writes.write().unwrap().written_ahead.insert(
+            let bytes = vec![byte; 32];
+            let crc = super::super::chunk_crc::checksum(&bytes);
+            let mut pending = self.pending_writes.write().unwrap();
+            pending.next_parked_gen = pending.next_parked_gen.wrapping_add(1);
+            let parked_gen = pending.next_parked_gen;
+            pending.written_ahead.insert(
                 off(o),
                 WrittenAhead {
-                    bytes: vec![byte; 32],
+                    bytes,
                     chunk_type: ChunkType::Entropy,
+                    crc,
+                    parked_gen,
                     priority: WritePriority::Packing,
                     queued_at: now,
                     pwrite_at: with_pwrite.then_some(now),
