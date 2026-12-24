@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798050249918,
+  "lastUpdate": 1798113416181,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -30067,6 +30067,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000091,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ac856ee7ef0295cae76eded6fe2dc6c526bfc228",
+          "message": "fix(api-server): offload blocking lock, DB, Reth, and chunk I/O from Actix workers (#2008)\n\n* fix(api-server): offload blocking lock, DB, Reth, and chunk I/O from Actix workers (#1693)\n\n* fix(api-server): address multi-model review findings on worker blocking and pool sizing",
+          "timestamp": "2026-12-24T11:35:20Z",
+          "tree_id": "ab753f9e1f9b87c74702a987fde0e18892204995",
+          "url": "https://github.com/Irys-xyz/irys/commit/ac856ee7ef0295cae76eded6fe2dc6c526bfc228"
+        },
+        "date": 1798113414346,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007858,
+            "range": "± 0.000101",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.078783,
+            "range": "± 0.001731",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.947311,
+            "range": "± 0.086634",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 5.349625,
+            "range": "± 0.464087",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065529,
+            "range": "± 0.001714",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 659.86415,
+            "range": "± 7.050027",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 860.214874,
+            "range": "± 38.096638",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.12077,
+            "range": "± 0.010965",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 915.613245,
+            "range": "± 11.60815",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1198.018397,
+            "range": "± 18.984496",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.028135,
+            "range": "± 0.000973",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.847169,
+            "range": "± 0.547784",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.310684,
+            "range": "± 1.173697",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000094,
+            "range": "± 0.000004",
             "unit": "ms/iter"
           }
         ]
