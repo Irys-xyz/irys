@@ -63,6 +63,7 @@ use crate::{CircularBuffer, StorageModulesReadGuard};
 
 #[path = "disk_lane.rs"]
 mod disk_lane;
+pub use disk_lane::HddDevice;
 pub(crate) use disk_lane::SharedChunkFile;
 
 #[path = "chunk_crc.rs"]
@@ -1421,6 +1422,10 @@ pub struct StorageModule {
     index_write_generation: Arc<AtomicU64>,
     /// Physical storage locations indexed by chunk ranges
     submodules: SubmoduleMap,
+    /// Physical backing device identity for shared-spindle HDD scheduling.
+    io_device_id: super::io_device::IoDeviceId,
+    /// Detected (or overridden) storage media class (`Hdd` vs `Nvme`).
+    media_class: irys_types::MediaClass,
     /// Track the speed/throughput of recent disk writes
     recent_chunk_times: Arc<RwLock<CircularBuffer<ChunkTimeRecord>>>,
     /// Runtime configuration parameters
@@ -2180,8 +2185,33 @@ struct RunMeta {
     oldest: Instant,
 }
 
-/// One `pwrite` of strictly adjacent chunks: same type, same `chunks.dat`,
-/// no hole, and no mix of priorities. A short chunk is its own run.
+/// Guard over `sync_in_progress` that wakes any attached HDD device lane
+/// *after* releasing the mutex so a skipped SM is immediately reconsidered.
+struct SyncGuard<'a> {
+    guard: Option<std::sync::MutexGuard<'a, ()>>,
+    disk: &'a disk_lane::DiskGate,
+}
+
+impl<'a> std::ops::Deref for SyncGuard<'a> {
+    type Target = std::sync::MutexGuard<'a, ()>;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard
+            .as_ref()
+            .expect("SyncGuard dereferenced after drop")
+    }
+}
+
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        // Release the mutex before notifying the HDD lane so the awakened
+        // thread does not observe `try_lock() == WouldBlock` and go back to
+        // sleep.
+        drop(self.guard.take());
+        self.disk.notify_hdd_wake();
+    }
+}
+
 struct WriteRun {
     start: PartitionChunkOffset,
     chunk_type: ChunkType,
@@ -2198,7 +2228,16 @@ const RECALL_INFLIGHT: usize = 2;
 /// A run that fits in one `num_chunks_in_recall_range` slice is split in
 /// half so two commands reach the controller. A longer run keeps that
 /// slice width and pairs the slices. A one-chunk tail stays one `pread`.
+#[cfg(test)]
 fn recall_piece_plan(len: u64, max_chunks: u64) -> Vec<(u64, u64)> {
+    recall_piece_plan_with_split(len, max_chunks, true)
+}
+
+fn recall_piece_plan_with_split(
+    len: u64,
+    max_chunks: u64,
+    split_for_inflight: bool,
+) -> Vec<(u64, u64)> {
     let mut pieces = Vec::new();
     let mut done = 0_u64;
     let cap = max_chunks.max(1);
@@ -2207,7 +2246,8 @@ fn recall_piece_plan(len: u64, max_chunks: u64) -> Vec<(u64, u64)> {
         pieces.push((done, n));
         done += n;
     }
-    if pieces.len() % RECALL_INFLIGHT != 0
+    if split_for_inflight
+        && pieces.len() % RECALL_INFLIGHT != 0
         && let Some((off, n)) = pieces.pop()
     {
         if n > 1 {
@@ -2310,6 +2350,7 @@ fn read_recall_run(
     buffered: &Arc<disk_lane::SharedChunkFile>,
     direct: Option<&Arc<File>>,
     direct_requested: bool,
+    split_for_inflight: bool,
     start: PartitionChunkOffset,
     len: u64,
     chunk_type: ChunkType,
@@ -2324,8 +2365,13 @@ fn read_recall_run(
     note: &impl Fn(&'static str),
 ) -> eyre::Result<()> {
     const _: () = assert!(RECALL_INFLIGHT == 2);
-    let pieces = recall_piece_plan(len, max_chunks);
-    for wave in pieces.chunks(RECALL_INFLIGHT) {
+    let pieces = recall_piece_plan_with_split(len, max_chunks, split_for_inflight);
+    let wave_width = if split_for_inflight {
+        RECALL_INFLIGHT
+    } else {
+        1
+    };
+    for wave in pieces.chunks(wave_width) {
         let make_item = |&(done, n): &(u64, u64)| {
             let piece = PartitionChunkOffset(start.0 + done as u32);
             let file_offset =
@@ -3480,6 +3526,24 @@ impl StorageModule {
         #[cfg(not(any(test, feature = "test-utils")))]
         drop(index_commit_fail_next);
 
+        let (io_device_id, media_class) = submodule_map
+            .iter()
+            .next()
+            .map(|(_, sub)| {
+                super::io_device::detect_io_device(
+                    &sub.path,
+                    config.node_config.storage.media_class_override,
+                )
+            })
+            .unwrap_or((
+                super::io_device::IoDeviceId::FsDevice(0),
+                config
+                    .node_config
+                    .storage
+                    .media_class_override
+                    .unwrap_or(irys_types::MediaClass::Nvme),
+            ));
+
         let module = Self {
             id: storage_module_info.id,
             assignment_state: RwLock::new(ModuleAssignmentState {
@@ -3532,6 +3596,8 @@ impl StorageModule {
             entropy_write_epoch: AtomicU64::new(0),
             index_write_generation,
             submodules: submodule_map,
+            io_device_id,
+            media_class,
             recent_chunk_times: Arc::new(RwLock::new(CircularBuffer::new(8_000))), // sample window 10s = 10s x 800 chunks/s = capacity 8_000
             config: config.clone(),
             disk: disk_lane::DiskGate::new(config.node_config.storage.recall_io_priority),
@@ -4200,7 +4266,32 @@ impl StorageModule {
     /// Producers that can outrun the disk (packing) wait for this: the disk
     /// lane drains asynchronously, so `sync_pending_chunks` does not block.
     pub fn has_pending_room(&self) -> bool {
+        if self.media_class == irys_types::MediaClass::Hdd
+            && self.disk.hdd_lane_attached()
+            && self.pending_entropy_bytes() >= disk_lane::HDD_SM_ENTROPY_CEILING_BYTES
+        {
+            return false;
+        }
         self.pending_write_bytes() < self.pending_memory_ceiling_bytes()
+    }
+
+    /// Physical backing device identity for this storage module.
+    pub fn io_device_id(&self) -> super::io_device::IoDeviceId {
+        self.io_device_id
+    }
+
+    /// Detected (or configured) storage media class (`Hdd` vs `Nvme`).
+    pub fn media_class(&self) -> irys_types::MediaClass {
+        self.media_class
+    }
+
+    /// Phase-aligned recall wave gate for shared HDDs (`hdd_recall_min_interval_ms`).
+    /// Always returns `true` on NVMe or when `hdd_recall_min_interval_ms == 0`.
+    pub fn hdd_recall_step_allowed(&self, global_step: u64) -> bool {
+        self.disk.hdd_recall_step_allowed(
+            global_step,
+            self.config.node_config.storage.hdd_recall_min_interval_ms,
+        )
     }
 
     /// Number of submodules (independent disks) backing this module.
@@ -5137,11 +5228,16 @@ impl StorageModule {
     /// `into_inner` alone leaves the flag set, and a later `try_lock` would
     /// still report poison. The caller still has to finish or retry the
     /// work that panicked.
-    fn lock_sync(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock_sync(&self) -> SyncGuard<'_> {
         self.sync_in_progress.clear_poison();
-        self.sync_in_progress
+        let guard = self
+            .sync_in_progress
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        SyncGuard {
+            guard: Some(guard),
+            disk: &self.disk,
+        }
     }
 
     /// Record whether `sync_in_progress` is already held.
@@ -6088,14 +6184,283 @@ impl StorageModule {
             .num_writes_before_sync
             .saturating_mul(chunk)
             .saturating_mul(submodules);
-        match storage.max_pending_write_bytes {
+        let base = match storage.max_pending_write_bytes {
             Some(configured) => configured.max(one_batch),
             None => Self::PENDING_MEMORY_CEILING_BATCHES
                 .saturating_mul(storage.num_writes_before_sync)
                 .max(Self::PENDING_MEMORY_CEILING_MIN_CHUNKS)
                 .saturating_mul(chunk)
                 .saturating_mul(submodules),
+        };
+        if self.media_class == irys_types::MediaClass::Hdd
+            && self.disk.hdd_lane_attached()
+            && storage.max_pending_write_bytes.is_none()
+        {
+            base.max(disk_lane::HDD_SM_PENDING_CEILING_BYTES)
+        } else {
+            base
         }
+    }
+
+    pub(super) fn pending_chunk_type_bytes(&self, kind: ChunkType) -> u64 {
+        let chunk = self.config.consensus.chunk_size;
+        let pending = self.pending_writes.read().unwrap();
+        let count = pending
+            .values()
+            .filter(|(_, chunk_type)| *chunk_type == kind)
+            .count() as u64;
+        count.saturating_mul(chunk)
+    }
+
+    pub(super) fn is_sync_locked(&self) -> bool {
+        matches!(
+            self.sync_in_progress.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    pub(super) fn has_pending_chunk_type(&self, kind: ChunkType) -> bool {
+        let pending = self.pending_writes.read().unwrap();
+        pending.values().any(|(_, chunk_type)| *chunk_type == kind)
+    }
+
+    /// Queued (not yet parked) `Data` bytes waiting to be written. Excludes
+    /// `written_ahead` so already-parked Data cannot trigger preemption loops.
+    pub(super) fn pending_queued_data_bytes(&self) -> u64 {
+        self.pending_chunk_type_bytes(ChunkType::Data)
+    }
+
+    /// True when `written_ahead` contains at least one fresh (non-uncovered)
+    /// `Data` chunk waiting for a durable point.
+    pub(super) fn has_fresh_parked_data(&self) -> bool {
+        let pending = self.pending_writes.read().unwrap();
+        pending.written_ahead.iter().any(|(offset, ahead)| {
+            ahead.chunk_type == ChunkType::Data && !pending.skipped_uncovered.contains_key(offset)
+        })
+    }
+
+    /// Time until this module's parked `written_ahead` entries are due for an
+    /// HDD durable point, or `None` if nothing is parked.
+    ///
+    /// - Full quantum (`>= HDD_QUANTUM_BYTES`) of fresh entries: due now.
+    /// - Fresh parked `Data`: batched up to `min_durable_interval_ms` from the
+    ///   oldest parked entry (immediate when `min_durable_interval_ms == 0`).
+    /// - Fresh partial `Entropy`: due after `max_entropy_age` from the oldest
+    ///   parked entry (immediate when `min_durable_interval_ms == 0`).
+    /// - Uncovered-only parked entries: paced by `max(min_durable_interval, 250ms)`
+    ///   so missing placements never spin `fdatasync` + RocksDB in a tight loop.
+    pub(super) fn hdd_parked_commit_remaining(
+        &self,
+        max_entropy_age: Duration,
+    ) -> Option<Duration> {
+        let chunk = self.config.consensus.chunk_size;
+        let pending = self.pending_writes.read().unwrap();
+        if pending.written_ahead.is_empty() {
+            return None;
+        }
+        let mut fresh_count = 0_u64;
+        let mut fresh_data = false;
+        let mut oldest_fresh: Option<Instant> = None;
+        let mut oldest_uncovered: Option<Instant> = None;
+        for (offset, ahead) in &pending.written_ahead {
+            if pending.skipped_uncovered.contains_key(offset) {
+                oldest_uncovered = Some(match oldest_uncovered {
+                    Some(prev) => prev.min(ahead.parked_at),
+                    None => ahead.parked_at,
+                });
+            } else {
+                fresh_count += 1;
+                if ahead.chunk_type == ChunkType::Data {
+                    fresh_data = true;
+                }
+                oldest_fresh = Some(match oldest_fresh {
+                    Some(prev) => prev.min(ahead.parked_at),
+                    None => ahead.parked_at,
+                });
+            }
+        }
+        drop(pending);
+
+        let min_interval = self.min_durable_interval();
+        if let Some(oldest) = oldest_fresh {
+            let ceiling = self.pending_memory_ceiling_bytes();
+            let quantum_target = disk_lane::HDD_QUANTUM_BYTES.min(ceiling);
+            if fresh_count.saturating_mul(chunk) >= quantum_target
+                || self.config.node_config.storage.durable_headroom_permille == 0
+                || self.pending_write_bytes() >= ceiling
+            {
+                return Some(Duration::ZERO);
+            }
+            let deadline = if min_interval.is_zero() {
+                Duration::ZERO
+            } else if fresh_data {
+                min_interval
+            } else {
+                min_interval.max(max_entropy_age)
+            };
+            return Some(deadline.saturating_sub(oldest.elapsed()));
+        }
+
+        let oldest = oldest_uncovered?;
+        let retry_pace = min_interval.max(Duration::from_millis(250));
+        Some(retry_pace.saturating_sub(oldest.elapsed()))
+    }
+
+    fn pending_entropy_bytes(&self) -> u64 {
+        let chunk = self.config.consensus.chunk_size;
+        let pending = self.pending_writes.read().unwrap();
+        let queued = pending
+            .values()
+            .filter(|(_, chunk_type)| *chunk_type == ChunkType::Entropy)
+            .count() as u64;
+        let ahead = pending
+            .written_ahead
+            .values()
+            .filter(|ahead| ahead.chunk_type == ChunkType::Entropy)
+            .count() as u64;
+        queued.saturating_add(ahead).saturating_mul(chunk)
+    }
+
+    /// Write one `max_bytes` (32 MiB) sequential sub-extent of `chunk_type`
+    /// on the shared HDD device lane, clean its dirty pages via
+    /// `sync_file_range(WRITE | WAIT_AFTER)`, and park it into `written_ahead`.
+    ///
+    /// Returns `Ok(None)` if an external caller holds `sync_in_progress`,
+    /// `Ok(Some(0))` if no pending chunks of `chunk_type` exist, or
+    /// `Ok(Some(bytes_written))` on success. Releases `sync_in_progress` before
+    /// returning so the HDD lane can yield to recalls with zero SM locks held.
+    pub(super) fn write_hdd_sub_extent(
+        &self,
+        chunk_type: ChunkType,
+        max_bytes: u64,
+    ) -> eyre::Result<Option<u64>> {
+        self.sync_in_progress.clear_poison();
+        let _sync_guard = match self.sync_in_progress.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+
+        let chunk = self.config.consensus.chunk_size.max(1);
+        let max_chunks = (max_bytes / chunk).max(1) as usize;
+        let run_cap = disk_lane::HDD_WRITE_RUN_MAX_BYTES.max(chunk);
+
+        let write_batch = {
+            let pending = self.pending_writes.read().unwrap();
+            // Sort lightweight keys first and clone only the selected sub-extent
+            // payloads (instead of cloning the full 256 MiB pending queue).
+            let mut keys: Vec<(u64, PartitionChunkOffset)> = pending
+                .iter()
+                .filter(|(_, (_, kind))| *kind == chunk_type)
+                .map(|(offset, _)| (pending.uncovered_retry_seq(offset), *offset))
+                .collect();
+            if keys.is_empty() {
+                return Ok(Some(0));
+            }
+            keys.sort_unstable();
+            keys.truncate(max_chunks);
+            keys.into_iter()
+                .filter_map(|(_, offset)| {
+                    let state = pending.get(&offset)?;
+                    let priority = pending.priority_of(&offset, state.1);
+                    Some((offset, state.clone(), priority))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let runs = self.plan_write_runs(&write_batch, run_cap);
+        if runs.is_empty() {
+            return Ok(Some(0));
+        }
+
+        let mut touched_starts = BTreeSet::new();
+        for run in &runs {
+            let (interval, _) = self.get_submodule_for_offset(run.start)?;
+            touched_starts.insert(interval.start());
+        }
+
+        #[cfg(test)]
+        self.disk.record_commit_thread();
+
+        let pre_flip: Vec<(PartitionChunkOffset, Option<ChunkType>)> = {
+            let mut intervals = self
+                .intervals
+                .write()
+                .map_err(|e| eyre::eyre!("Failed to acquire write lock on intervals: {}", e))?;
+            let mut captured = Vec::with_capacity(write_batch.len());
+            for (chunk_offset, _, _) in write_batch.iter() {
+                captured.push((
+                    *chunk_offset,
+                    intervals.get_at_point(*chunk_offset).copied(),
+                ));
+                Self::cut_then_insert_interval_if_touching(
+                    &mut intervals,
+                    *chunk_offset,
+                    ChunkType::Interrupted,
+                );
+            }
+            captured
+        };
+
+        if let Err(err) = self
+            .persist_write_ahead(&touched_starts, &pre_flip)
+            .wrap_err("Could not persist write-ahead Interrupted chunk intervals")
+        {
+            if let Ok(mut intervals) = self.intervals.write() {
+                for (offset, prev) in pre_flip {
+                    if let Some(prev) = prev
+                        && intervals.get_at_point(offset).copied() == Some(ChunkType::Interrupted)
+                    {
+                        Self::cut_then_insert_interval_if_touching(&mut intervals, offset, prev);
+                    }
+                }
+            }
+            return Err(err);
+        }
+
+        let _write_hold = self.disk.hold_writes();
+        self.write_runs_window(&runs, 1)?;
+
+        // Clean dirty pages sequentially via `sync_file_range(WRITE | WAIT_AFTER)`
+        // so Linux's background flusher cannot interleave SMs on the HDD and
+        // subsequent `O_DIRECT` recalls do not stall behind dirty writeback.
+        for run in &runs {
+            let (file_arc, file_offset, _) = self.locate_io(run.start, true)?;
+            if let Err(err) = super::io_device::sync_file_range_blocking(
+                file_arc.file(),
+                file_offset,
+                run.bytes.len() as u64,
+            ) {
+                let ahead = self.snapshot_written_ahead();
+                self.requeue_written_ahead_after_sync_error(&ahead);
+                return Err(eyre::eyre!(
+                    "sync_file_range failed for storage_module {} @ {}: {err}",
+                    self.id,
+                    run.start
+                ));
+            }
+        }
+
+        let bytes_written = (write_batch.len() as u64).saturating_mul(chunk);
+        self.park_written_ahead(&write_batch);
+        Ok(Some(bytes_written))
+    }
+
+    /// Commit parked `written_ahead` bytes for this module at an HDD quantum
+    /// boundary. Returns `Ok(false)` if an external caller holds
+    /// `sync_in_progress`.
+    pub(super) fn finish_hdd_durable_point(&self) -> eyre::Result<bool> {
+        self.sync_in_progress.clear_poison();
+        let _sync_guard = match self.sync_in_progress.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        if !self.has_written_ahead() {
+            return Ok(true);
+        }
+        self.finish_durable_point(&[], &BTreeSet::new(), DurablePointCause::Interval)?;
+        Ok(true)
     }
 
     fn load_last_durable_at(&self) -> Option<Instant> {
@@ -6586,7 +6951,9 @@ impl StorageModule {
         // covers the flush so an entropy read does not cut in, and it ends
         // before this function returns.
         let _write_hold = self.disk.hold_writes();
-        let max_inflight = if self.disk.lane_running() {
+        let max_inflight = if self.disk.lane_running()
+            && !(self.media_class == irys_types::MediaClass::Hdd && self.disk.hdd_lane_attached())
+        {
             disk_lane::INFLIGHT_WRITES
         } else {
             1
@@ -7829,6 +8196,7 @@ impl StorageModule {
                     &file_arc,
                     direct,
                     direct_requested,
+                    self.media_class != irys_types::MediaClass::Hdd,
                     start,
                     len,
                     chunk_type,
@@ -8477,18 +8845,14 @@ impl StorageModule {
             }
             match submodule
                 .db
-                .view(|tx| tx.offset_crc_missing(scan_start, interval.end()))
+                .view(|tx| tx.first_missing_offset_crc(scan_start, interval.end()))
             {
-                Ok(true) => {
-                    if let Some(gap) =
-                        Self::first_missing_checksum(&submodule.db, scan_start, interval.end())
-                    {
-                        self.store_crc_gap(sub_start, u64::from(gap.0));
-                    }
+                Ok(Some(gap)) => {
+                    self.store_crc_gap(sub_start, u64::from(gap.0));
                     self.crc_scan_done.store(true, Ordering::SeqCst);
                     return;
                 }
-                Ok(false) => {
+                Ok(None) => {
                     if resume.is_some_and(|(gap_sub, _)| gap_sub == sub_start) {
                         self.clear_crc_gap();
                     }
@@ -8557,41 +8921,6 @@ impl StorageModule {
         };
         u64::from(submodule_start.0) == gap_sub
             && rows.iter().any(|row| u64::from(row.offset.0) >= gap_off)
-    }
-
-    /// First offset in `[start, end]` with no checksum.
-    ///
-    /// The span scan already walked to the hole. This records where the
-    /// next scan starts. A present prefix is not decoded again: the next
-    /// probe begins at the first offset the previous probe did not cover.
-    fn first_missing_checksum(
-        index: &RocksSubmoduleStore,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> Option<PartitionChunkOffset> {
-        let missing = |from: PartitionChunkOffset, to: PartitionChunkOffset| -> Option<bool> {
-            index.view(|tx| tx.offset_crc_missing(from, to)).ok()
-        };
-        if missing(start, start)? {
-            return Some(start);
-        }
-        let mut lo = u64::from(start.0).saturating_add(1);
-        let mut hi = u64::from(end.0);
-        if lo > hi {
-            return None;
-        }
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let from = PartitionChunkOffset(u32::try_from(lo).ok()?);
-            let to = PartitionChunkOffset(u32::try_from(mid).ok()?);
-            if missing(from, to)? {
-                hi = mid;
-            } else {
-                lo = mid.saturating_add(1);
-            }
-        }
-        let found = PartitionChunkOffset(u32::try_from(lo).ok()?);
-        missing(found, found)?.then_some(found)
     }
 
     #[cfg(test)]
@@ -9474,9 +9803,24 @@ impl StorageModule {
     /// Make this module's visible index rows durable.
     ///
     /// One synced WAL write per submodule that still has unsynced rows.
-    /// A clean submodule does not sync. Do not call this while holding an
-    /// index write lock.
+    /// A clean submodule does not sync. On a shared HDD lane, hands off the
+    /// WAL sync to the device lane so it runs at the next 32 MiB boundary
+    /// instead of interrupting an active sequential write. Do not call this
+    /// while holding an index write lock.
     pub fn sync_index_registrations(&self) -> eyre::Result<()> {
+        if self.media_class == irys_types::MediaClass::Hdd && self.disk.hdd_lane_attached() {
+            match self.disk.request_lane_sync_index() {
+                Ok(()) => return Ok(()),
+                Err(disk_lane::LaneHandoffError::Failed(cause)) => {
+                    return Err(eyre::eyre!("{cause}"));
+                }
+                Err(disk_lane::LaneHandoffError::Stopped) => {}
+            }
+        }
+        self.sync_index_registrations_direct()
+    }
+
+    pub(super) fn sync_index_registrations_direct(&self) -> eyre::Result<()> {
         for (_, submodule) in self.submodules.iter() {
             submodule.db.sync_group()?;
         }
