@@ -249,6 +249,8 @@ pub enum ReceiptClientError {
     ChunkVerify(eyre::Report),
     /// The node stopped before the range was complete. Try another node or a shorter range.
     Incomplete(eyre::Report),
+    /// The requested chunk range overlaps an expired term-ledger slot.
+    Expired(eyre::Report),
 }
 
 impl fmt::Display for ReceiptClientError {
@@ -276,6 +278,10 @@ impl fmt::Display for ReceiptClientError {
                 formatter,
                 "chunk range is incomplete, try another node or a shorter range: {error}"
             ),
+            Self::Expired(error) => write!(
+                formatter,
+                "chunk range overlaps an expired term-ledger slot: {error}"
+            ),
         }
     }
 }
@@ -286,7 +292,9 @@ impl std::error::Error for ReceiptClientError {
             Self::Fetch(error) | Self::MissingTrustedData(error) => Some(error.as_ref()),
             Self::Verify(error) => Some(error),
             Self::InvalidByteRange(error) => Some(error),
-            Self::ChunkVerify(error) | Self::Incomplete(error) => Some(error.as_ref()),
+            Self::ChunkVerify(error) | Self::Incomplete(error) | Self::Expired(error) => {
+                Some(error.as_ref())
+            }
             Self::NotFound | Self::BlockNotCanonical { .. } => None,
         }
     }
@@ -465,31 +473,28 @@ struct CodedError {
     code: Option<String>,
 }
 
-/// Incomplete only for the two route error codes under their expected statuses.
-/// The same code under another status, or inside a 200 body, stays a fetch error.
+/// Incomplete only for the two route error codes under their expected statuses,
+/// and Expired only for `410 Gone` with `slot_expired`.
+/// Any code under another status, or inside a 200 body, stays a fetch error.
 fn classify_ranged_http(status: crate::StatusCode, body: &[u8]) -> ReceiptClientError {
     let preview = std::str::from_utf8(body).unwrap_or("peer response is not valid utf-8");
     let report = eyre!("HTTP {status}: {}", crate::error_body_preview(preview));
-    let expected_code = match status {
-        crate::StatusCode::SERVICE_UNAVAILABLE => {
-            Some(irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE)
+    let code = serde_json::from_slice::<CodedError>(body)
+        .ok()
+        .and_then(|err| err.code);
+    match (status, code.as_deref()) {
+        (
+            crate::StatusCode::SERVICE_UNAVAILABLE,
+            Some(irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE),
+        )
+        | (
+            crate::StatusCode::BAD_REQUEST,
+            Some(irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE),
+        ) => ReceiptClientError::Incomplete(report),
+        (crate::StatusCode::GONE, Some(irys_api_server::error::SLOT_EXPIRED_ERROR_CODE)) => {
+            ReceiptClientError::Expired(report)
         }
-        crate::StatusCode::BAD_REQUEST => {
-            Some(irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE)
-        }
-        _ => None,
-    };
-    let incomplete = expected_code.is_some_and(|want| {
-        serde_json::from_slice::<CodedError>(body)
-            .ok()
-            .and_then(|err| err.code)
-            .as_deref()
-            == Some(want)
-    });
-    if incomplete {
-        ReceiptClientError::Incomplete(report)
-    } else {
-        ReceiptClientError::Fetch(report)
+        _ => ReceiptClientError::Fetch(report),
     }
 }
 
@@ -2615,7 +2620,17 @@ mod tests {
         use irys_api_server::error::{
             CACHE_CHUNK_LIMIT_ERROR_CODE as CACHE_CODE,
             PLACEMENT_SEARCH_STOPPED_ERROR_CODE as PLACEMENT_CODE,
+            SLOT_EXPIRED_ERROR_CODE as EXPIRED_CODE,
         };
+        let expired_body = coded_error_body("expired", EXPIRED_CODE);
+        match classify_ranged_http(StatusCode::GONE, &expired_body) {
+            ReceiptClientError::Expired(error) => {
+                let text = error.to_string();
+                assert!(text.contains("410"), "{text}");
+                assert!(text.contains(EXPIRED_CODE), "{text}");
+            }
+            other => panic!("expected an expired error, got {other:?}"),
+        }
         let cases = [
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2628,10 +2643,16 @@ mod tests {
                 "500",
             ),
             (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                coded_error_body("expired", EXPIRED_CODE),
+                "500",
+            ),
+            (
                 StatusCode::OK,
                 coded_error_body("ok", PLACEMENT_CODE),
                 "200",
             ),
+            (StatusCode::OK, coded_error_body("ok", EXPIRED_CODE), "200"),
             (
                 StatusCode::BAD_REQUEST,
                 coded_error_body("stopped", PLACEMENT_CODE),
@@ -2641,6 +2662,19 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE,
                 coded_error_body("limit", CACHE_CODE),
                 "503",
+            ),
+            (
+                StatusCode::GONE,
+                coded_error_body("stopped", PLACEMENT_CODE),
+                "410",
+            ),
+            (
+                StatusCode::GONE,
+                serde_json::to_vec(&serde_json::json!({
+                    "error": EXPIRED_CODE,
+                }))
+                .expect("error json"),
+                "410",
             ),
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2657,11 +2691,16 @@ mod tests {
                 ReceiptClientError::Incomplete(error) => {
                     panic!("status {expected_status} was classified incomplete: {error}")
                 }
+                ReceiptClientError::Expired(error) => {
+                    panic!("status {expected_status} was classified expired: {error}")
+                }
                 ReceiptClientError::Fetch(error) => {
                     let text = error.to_string();
                     assert!(text.contains(expected_status), "{text}");
                     assert!(
-                        text.contains(PLACEMENT_CODE) || text.contains(CACHE_CODE),
+                        text.contains(PLACEMENT_CODE)
+                            || text.contains(CACHE_CODE)
+                            || text.contains(EXPIRED_CODE),
                         "{text}"
                     );
                 }

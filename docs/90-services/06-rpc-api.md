@@ -343,6 +343,14 @@ tree from the transaction headers.
   transaction returns `chunk range is past the end of the transaction`. A range
   whose stored paths are not all on this node returns
   `this node does not store a chunk path for every chunk in the range`.
+- `410`: On a chunk-range request, the requested range overlaps an expired
+  term-ledger slot in the canonical epoch snapshot (`"code": "slot_expired"`,
+  message `requested chunk range overlaps an expired term-ledger slot`). This
+  applies to ranges wholly inside an expired slot as well as ranges of a
+  straddling transaction that cross from an expired slot into a still-live slot.
+  Plain receipts (without `chunk_start`/`chunk_end`) still return `200` after
+  expiry, and ranged requests wholly within a still-live slot of a straddling
+  transaction continue to return `200`.
 - `500`: Receipt construction fails, a required
   transaction header is unavailable, a chunk-path read fails, or another
   internal error occurs. A missing path is not a 500.

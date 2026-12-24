@@ -390,6 +390,7 @@ fn build_admitted_receipt(
         Some((range, path_permit)) => {
             let tx = &source.tx;
             reject_chunk_range_past_end(tx.data_size, &route.geometry, range)?;
+            reject_expired_chunk_range(route, ledger, &source, range)?;
             #[cfg(test)]
             if let Some(hold) = route.path_hold.as_ref() {
                 hold.wait();
@@ -441,6 +442,144 @@ fn build_admitted_receipt(
         );
     }
     Ok(receipt)
+}
+
+fn reject_expired_chunk_range(
+    route: &ReceiptRouteState,
+    ledger: DataLedger,
+    source: &CanonicalReceiptSource,
+    range: ChunkReceiptRange,
+) -> Result<(), ApiError> {
+    let epoch_snapshot = route.block_tree.read().canonical_epoch_snapshot();
+    if !epoch_snapshot.has_any_expired_slot(ledger) {
+        return Ok(());
+    }
+    let ledger_chunk_offset =
+        compute_tx_ledger_chunk_offset(route.geometry, ledger, source, &route.db)?;
+    let abs_start = ledger_chunk_offset
+        .checked_add(u64::from(range.start))
+        .ok_or_else(|| ApiError::Internal {
+            err: "ledger chunk range start overflows u64".to_owned(),
+        })?;
+    let abs_end = ledger_chunk_offset
+        .checked_add(u64::from(range.end))
+        .ok_or_else(|| ApiError::Internal {
+            err: "ledger chunk range end overflows u64".to_owned(),
+        })?;
+    if epoch_snapshot.is_chunk_range_expired(ledger, abs_start, abs_end) {
+        return Err(ApiError::Coded {
+            message: "requested chunk range overlaps an expired term-ledger slot".to_owned(),
+            code: crate::error::SLOT_EXPIRED_ERROR_CODE,
+            status: StatusCode::GONE,
+        });
+    }
+    Ok(())
+}
+
+fn compute_tx_ledger_chunk_offset(
+    geometry: Geometry,
+    ledger: DataLedger,
+    source: &CanonicalReceiptSource,
+    db: &DatabaseProvider,
+) -> Result<u64, ApiError> {
+    let ledger_entry = source
+        .header
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == u32::from(ledger))
+        .ok_or_else(|| ApiError::Internal {
+            err: format!("inclusion block has no {ledger:?} ledger"),
+        })?;
+
+    let (start_in_block, total_width) = match &source.tree_input {
+        ReceiptTreeInput::SavedLeaves(leaves) if leaves.len() == ledger_entry.tx_ids.len() => {
+            match widths_from_leaves(leaves, source.leaf_index) {
+                Some(widths) if widths.1 <= ledger_entry.total_chunks => widths,
+                _ => {
+                    let headers = db
+                        .view_eyre(|db_tx| block_ledger_tx_headers(db_tx, &source.header, ledger))
+                        .map_err(|error| ApiError::Internal {
+                            err: format!(
+                                "cannot load inclusion block transaction headers: {error:#}"
+                            ),
+                        })?;
+                    widths_from_headers(&headers, source.leaf_index, geometry)?
+                }
+            }
+        }
+        ReceiptTreeInput::SavedLeaves(_) => {
+            let headers = db
+                .view_eyre(|db_tx| block_ledger_tx_headers(db_tx, &source.header, ledger))
+                .map_err(|error| ApiError::Internal {
+                    err: format!("cannot load inclusion block transaction headers: {error:#}"),
+                })?;
+            widths_from_headers(&headers, source.leaf_index, geometry)?
+        }
+        ReceiptTreeInput::Headers(headers) => {
+            widths_from_headers(headers, source.leaf_index, geometry)?
+        }
+    };
+
+    let previous_total = ledger_entry
+        .total_chunks
+        .checked_sub(total_width)
+        .ok_or_else(|| ApiError::Internal {
+            err: format!(
+                "rebuilt chunk total {total_width} exceeds ledger total {}",
+                ledger_entry.total_chunks
+            ),
+        })?;
+    previous_total
+        .checked_add(start_in_block)
+        .ok_or_else(|| ApiError::Internal {
+            err: "absolute ledger chunk offset overflows u64".to_owned(),
+        })
+}
+
+fn widths_from_leaves(leaves: &[TxRootLeaf], leaf_index: usize) -> Option<(u64, u64)> {
+    let mut total = 0_u64;
+    let mut start_in_block = 0_u64;
+    for (idx, leaf) in leaves.iter().enumerate() {
+        if idx == leaf_index {
+            start_in_block = total;
+        }
+        total = total.checked_add(leaf.width)?;
+    }
+    (leaf_index < leaves.len()).then_some((start_in_block, total))
+}
+
+fn widths_from_headers(
+    headers: &[DataTransactionHeader],
+    leaf_index: usize,
+    geometry: Geometry,
+) -> Result<(u64, u64), ApiError> {
+    let mut total = 0_u64;
+    let mut start_in_block = 0_u64;
+    for (idx, tx) in headers.iter().enumerate() {
+        if idx == leaf_index {
+            start_in_block = total;
+        }
+        let width =
+            u64::from(
+                geometry
+                    .chunk_count(tx.data_size)
+                    .map_err(|error| ApiError::Internal {
+                        err: format!("cannot compute transaction chunk count: {error}"),
+                    })?,
+            );
+        total = total.checked_add(width).ok_or_else(|| ApiError::Internal {
+            err: "block chunk total overflows u64".to_owned(),
+        })?;
+    }
+    if leaf_index >= headers.len() {
+        return Err(ApiError::Internal {
+            err: format!(
+                "leaf index {leaf_index} out of bounds for {} headers",
+                headers.len()
+            ),
+        });
+    }
+    Ok((start_in_block, total))
 }
 
 fn map_chunk_path_lookup_error(error: eyre::Report) -> ApiError {
@@ -3525,5 +3664,211 @@ mod tests {
             !body.contains("chunkRange"),
             "unexpected partial proof: {body}"
         );
+    }
+
+    #[actix_web::test]
+    async fn term_ledger_straddling_slot_expiry_returns_410_and_serves_live_slot() {
+        use irys_database::DatabaseProviderCacheExt as _;
+
+        let (db, _tmp) = open_db();
+        let geometry = Geometry::TESTING;
+        let cs = geometry.chunk_size();
+        let ledger = DataLedger::ThirtyDay;
+        let ledger_id = u32::from(ledger);
+
+        // Build a canonical EpochSnapshot where ThirtyDay slot 0 is expired and slot 1 is live.
+        let mut epoch_snapshot = irys_domain::EpochSnapshot::default();
+        let config = epoch_snapshot.config.clone();
+        epoch_snapshot.ledgers.activate_cascade(&config.consensus);
+        let chunks_per_slot = epoch_snapshot.partition_chunks();
+        assert!(chunks_per_slot >= 4, "need at least 4 chunks per slot");
+        epoch_snapshot.ledgers[ledger].allocate_slots(2, 0);
+        let cascade = config
+            .consensus
+            .hardforks
+            .cascade_for_block(UnixTimestamp::from_secs(u64::MAX));
+        epoch_snapshot.ledgers.touch_filled_slots(
+            ledger,
+            0,
+            chunks_per_slot,
+            chunks_per_slot,
+            0,
+            cascade,
+        );
+        let expiry_height = config
+            .consensus
+            .hardforks
+            .cascade
+            .as_ref()
+            .expect("cascade config")
+            .thirty_day_epoch_length
+            * config.consensus.epoch.num_blocks_in_epoch;
+        epoch_snapshot.ledgers.expire_partitions(
+            expiry_height,
+            cascade,
+            |_| chunks_per_slot,
+            chunks_per_slot,
+        );
+        let slots = epoch_snapshot.ledgers.get_slots(ledger);
+        assert_eq!(slots.len(), 2);
+        assert!(slots[0].is_expired, "slot 0 must be expired");
+        assert!(!slots[1].is_expired, "slot 1 must be live");
+
+        // Build a 4-chunk ThirtyDay tx placed at ledger offset `chunks_per_slot - 2`:
+        // chunks 0..2 fall in expired slot 0; chunks 2..4 fall in live slot 1.
+        let signer = irys_types::irys::IrysSigner::random_signer(&config.consensus);
+        let mut unsigned = signer
+            .create_transaction(vec![0xAB_u8; (4 * cs) as usize], H256::zero())
+            .expect("transaction");
+        unsigned.header.ledger_id = ledger_id;
+        let signed_tx = signer.sign_transaction(unsigned).expect("sign");
+        let chunks = signed_tx.data_chunks().expect("four chunks");
+        assert_eq!(chunks.len(), 4);
+
+        let filler_chunks = chunks_per_slot - 2;
+        let filler_tx = make_ledger_tx(
+            ledger,
+            H256::repeat_byte(0x70),
+            H256::repeat_byte(0xE0),
+            filler_chunks * cs,
+        );
+        let txs = [filler_tx, signed_tx.header.clone()];
+        let tx_ids: Vec<H256> = txs.iter().map(|t| t.id).collect();
+        let (tx_root, total_width) =
+            DataTransactionLedger::compute_tx_root_and_width(ledger_id, &txs, cs).expect("tx_root");
+        assert_eq!(total_width, chunks_per_slot + 2);
+
+        let parent =
+            signed_four_ledger_v2_block(0, H256::zero(), ledger, 0, Vec::new(), H256::zero());
+        let inclusion = signed_four_ledger_v2_block(
+            1,
+            parent.block_hash(),
+            ledger,
+            total_width,
+            tx_ids,
+            tx_root,
+        );
+        let block_hash = inclusion.block_hash();
+
+        store_block(&db, &parent, true);
+        store_block(&db, &inclusion, true);
+        for tx in &txs {
+            store_tx_at(&db, tx, 1, false);
+        }
+        db.update_eyre(|db_tx| {
+            irys_database::advance_finalized_block(
+                db_tx,
+                &irys_database::FinalizedBlock {
+                    height: 1,
+                    block_hash,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("set finalized height");
+
+        // Cache only slot 1's chunks (tx chunk indices 2 and 3). Slot 0's chunks are gone.
+        db.update_cache_eyre(|write| {
+            irys_database::cache_data_root(write, &signed_tx.header, None, &geometry)?;
+            irys_database::cache_chunk(write, &chunks[2], &geometry)?;
+            irys_database::cache_chunk(write, &chunks[3], &geometry)?;
+            Ok(())
+        })
+        .expect("cache live slot 1 chunks");
+
+        let tip_header = signed_block(2, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut tree = BlockTree::new(&tip_header, config.consensus.clone());
+        let tip_hash = tree.tip;
+        tree.blocks
+            .get_mut(&tip_hash)
+            .expect("tip entry")
+            .epoch_snapshot = Arc::new(epoch_snapshot);
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+
+        let mut route = receipt_route(one_receipt_permit(), guard, db.clone(), None, None);
+        route.chunk_provider = Some(empty_chunk_provider(&db));
+        let app = mount_receipt!(route);
+
+        let plain_uri = receipt_uri(signed_tx.header.id, "thirty_day");
+
+        // 1. Plain receipt succeeds with immutable caching and verifies historical inclusion.
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&plain_uri)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(super::FINAL_RECEIPT_CACHE)
+        );
+        let (_, body) = response_text(resp).await;
+        let plain: TxReceipt = serde_json::from_str(&body).expect("decode plain receipt");
+        assert!(plain.chunk_range.is_none());
+        let verified = irys_types::verify_tx_receipt(
+            signed_tx.header.id,
+            ledger,
+            &plain.proof,
+            block_hash,
+            &geometry,
+        )
+        .expect("plain receipt verifies");
+        assert_eq!(verified.ledger_chunk_offset(), filler_chunks);
+
+        // 2. Ranged receipt wholly inside live slot 1 returns 200 OK with a valid ChunkRangeProof.
+        let live_uri = format!("{plain_uri}&chunk_start=2&chunk_end=4");
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&live_uri)
+                .to_request(),
+        )
+        .await;
+        let (status, body) = response_text(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let live_receipt: TxReceipt = serde_json::from_str(&body).expect("decode live receipt");
+        let range_proof = live_receipt
+            .chunk_range
+            .as_ref()
+            .expect("live slot range must include chunkRange");
+        let opened = irys_types::verify_chunk_range_proof(&verified, range_proof, 2, 4, &geometry)
+            .expect("live slot chunk range proof verifies");
+        assert_eq!(opened.roots().len(), 2);
+
+        // 3. Ranged receipt wholly inside expired slot 0 returns 410 Gone with code=slot_expired.
+        // 4. Ranged receipt straddling slot 0 -> slot 1 returns 410 Gone with code=slot_expired.
+        for (start, end, label) in [(0, 2, "expired slot 0"), (1, 3, "straddling slot 0 -> 1")] {
+            let expired_uri = format!("{plain_uri}&chunk_start={start}&chunk_end={end}");
+            let resp = actix_web::test::call_service(
+                &app,
+                actix_web::test::TestRequest::get()
+                    .uri(&expired_uri)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::GONE, "{label}");
+            assert!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok())
+                    .is_none_or(|v| !v.contains("immutable")),
+                "{label}: 410 response must not carry immutable Cache-Control"
+            );
+            let (_, body) = response_text(resp).await;
+            let parsed: serde_json::Value = serde_json::from_str(&body).expect("error json");
+            assert_eq!(
+                parsed.get("code").and_then(|v| v.as_str()),
+                Some(crate::error::SLOT_EXPIRED_ERROR_CODE),
+                "{label}: {body}"
+            );
+            assert!(
+                !body.contains("chunkRange"),
+                "{label}: unexpected partial proof: {body}"
+            );
+        }
     }
 }

@@ -6,6 +6,7 @@ use actix_web::http::StatusCode;
 
 pub const CACHE_CHUNK_LIMIT_ERROR_CODE: &str = "cache_chunk_limit";
 pub const PLACEMENT_SEARCH_STOPPED_ERROR_CODE: &str = "placement_search_stopped";
+pub const SLOT_EXPIRED_ERROR_CODE: &str = "slot_expired";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
