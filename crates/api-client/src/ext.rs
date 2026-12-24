@@ -41,7 +41,7 @@ pub trait ApiClientExt: ApiClient {
         tx_id: H256,
     ) -> eyre::Result<Option<IngressStatus>>;
 
-    /// Fetch a Submit or Publish transaction receipt.
+    /// Fetch a transaction inclusion receipt for any data ledger.
     async fn get_tx_receipt(
         &self,
         peer: SocketAddr,
@@ -148,7 +148,7 @@ impl ApiClientExt for IrysApiClient {
         tx_id: H256,
         ledger: DataLedger,
     ) -> eyre::Result<Option<TxReceipt>> {
-        let ledger = crate::receipt_ledger_name(ledger)?;
+        let ledger = crate::receipt_ledger_name(ledger);
         let mut url = crate::extend_url(
             &crate::peer_base_url(peer)?,
             &["tx", &tx_id.to_string(), "receipt"],

@@ -10,13 +10,13 @@ use irys_actors::block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in
 use irys_actors::ingress_status::{
     self, IngressProofAssessment, IngressProofSigner, IngressStatusQuery,
 };
-#[cfg(test)]
-use irys_database::block_header_by_hash;
 use irys_database::{
-    DatabaseProvider, block_ledger_tx_headers, canonical_header_at_height,
-    canonical_promoted_height, canonical_submit_height, database, db::IrysDatabaseExt as _,
-    tx_path_derive::build_tx_root_proof, tx_root_leaves::tx_root_leaves,
+    DatabaseProvider, block_ledger_tx_headers, canonical_header_at_height, canonical_ledger_height,
+    database, db::IrysDatabaseExt as _, tx_path_derive::build_tx_root_proof,
+    tx_root_leaves::tx_root_leaves,
 };
+#[cfg(test)]
+use irys_database::{block_header_by_hash, canonical_promoted_height, canonical_submit_height};
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
     Base64, BlockHeaderProof, DataLedger, DataRoot, DataTransactionHeader, DataTransactionLedger,
@@ -49,18 +49,42 @@ pub const MAX_IN_FLIGHT_RECEIPT_QUERIES: usize = 8;
 /// permit and before the blocking task. The task keeps both until it returns.
 pub const MAX_IN_FLIGHT_CHUNK_PATH_READS: usize = 4;
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum ReceiptLedger {
-    Submit,
+    #[serde(rename = "publish", alias = "0")]
     Publish,
+    #[serde(rename = "submit", alias = "1")]
+    Submit,
+    #[serde(rename = "one_year", alias = "one-year", alias = "10")]
+    OneYear,
+    #[serde(
+        rename = "thirty_day",
+        alias = "thirty-day",
+        alias = "one_month",
+        alias = "one-month",
+        alias = "20"
+    )]
+    ThirtyDay,
 }
 
 impl From<ReceiptLedger> for DataLedger {
     fn from(value: ReceiptLedger) -> Self {
         match value {
-            ReceiptLedger::Submit => Self::Submit,
             ReceiptLedger::Publish => Self::Publish,
+            ReceiptLedger::Submit => Self::Submit,
+            ReceiptLedger::OneYear => Self::OneYear,
+            ReceiptLedger::ThirtyDay => Self::ThirtyDay,
+        }
+    }
+}
+
+impl From<DataLedger> for ReceiptLedger {
+    fn from(value: DataLedger) -> Self {
+        match value {
+            DataLedger::Publish => Self::Publish,
+            DataLedger::Submit => Self::Submit,
+            DataLedger::OneYear => Self::OneYear,
+            DataLedger::ThirtyDay => Self::ThirtyDay,
         }
     }
 }
@@ -272,7 +296,7 @@ impl Drop for ReleasePathReads {
     }
 }
 
-/// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}
+/// GET /v1/tx/{tx_id}/receipt?ledger={publish|submit|one_year|thirty_day|0|1|10|20}
 ///
 /// Optional `chunk_start` and `chunk_end` add a chunk-range proof. Set both, or
 /// set neither. `chunk_end` is exclusive.
@@ -705,12 +729,7 @@ fn migrated_receipt_source(
     max_height: u64,
 ) -> Result<Option<CanonicalReceiptSource>, ApiError> {
     db.view_eyre(|tx| {
-        let height = match ledger {
-            DataLedger::Publish => canonical_promoted_height(tx, &tx_id, max_height)?,
-            DataLedger::Submit => canonical_submit_height(tx, &tx_id, max_height)?,
-            _ => return Ok(None),
-        };
-        let Some(height) = height else {
+        let Some(height) = canonical_ledger_height(tx, &tx_id, ledger, max_height)? else {
             return Ok(None);
         };
         let header = canonical_header_at_height(tx, height)?.ok_or_else(|| {
@@ -2989,5 +3008,346 @@ mod tests {
             &geometry,
         )
         .expect("singleton fallback receipt verifies");
+    }
+
+    fn make_ledger_tx(
+        ledger: DataLedger,
+        tx_id: H256,
+        data_root: H256,
+        data_size: u64,
+    ) -> DataTransactionHeader {
+        DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(data_root),
+                ledger_id: u32::from(ledger),
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        })
+    }
+
+    /// Build a signed post-Cascade 4-ledger V2 block header with `ledger` populated.
+    fn signed_four_ledger_v2_block(
+        height: u64,
+        previous_block_hash: H256,
+        ledger: DataLedger,
+        total_chunks: u64,
+        tx_ids: Vec<H256>,
+        tx_root: H256,
+    ) -> IrysBlockHeader {
+        let IrysBlockHeader::V1(mut inner) = IrysBlockHeader::new_mock_header() else {
+            unreachable!()
+        };
+        inner.height = height;
+        inner.previous_block_hash = previous_block_hash;
+        inner.cumulative_diff = U256::from(height.saturating_add(1));
+        inner.poa.chunk = None;
+        inner.data_ledgers = DataLedger::ALL
+            .into_iter()
+            .map(|dl| {
+                if dl == ledger {
+                    DataTransactionLedger {
+                        ledger_id: u32::from(dl),
+                        tx_root,
+                        tx_ids: H256List(tx_ids.clone()),
+                        total_chunks,
+                        ..Default::default()
+                    }
+                } else {
+                    DataTransactionLedger {
+                        ledger_id: u32::from(dl),
+                        ..Default::default()
+                    }
+                }
+            })
+            .collect();
+        let mut header = IrysBlockHeader::V2(inner);
+        header.test_sign();
+        header
+    }
+
+    #[rstest]
+    #[case("publish", DataLedger::Publish)]
+    #[case("0", DataLedger::Publish)]
+    #[case("submit", DataLedger::Submit)]
+    #[case("1", DataLedger::Submit)]
+    #[case("one_year", DataLedger::OneYear)]
+    #[case("one-year", DataLedger::OneYear)]
+    #[case("10", DataLedger::OneYear)]
+    #[case("thirty_day", DataLedger::ThirtyDay)]
+    #[case("thirty-day", DataLedger::ThirtyDay)]
+    #[case("one_month", DataLedger::ThirtyDay)]
+    #[case("one-month", DataLedger::ThirtyDay)]
+    #[case("20", DataLedger::ThirtyDay)]
+    fn receipt_ledger_query_accepts_all_names_and_ids(
+        #[case] raw: &str,
+        #[case] expected: DataLedger,
+    ) {
+        let query: TxReceiptQuery =
+            serde_json::from_value(serde_json::json!({ "ledger": raw })).expect("valid ledger");
+        assert_eq!(DataLedger::from(query.ledger), expected);
+        assert_eq!(ReceiptLedger::from(expected), query.ledger);
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_rejects_unknown_ledger_with_bad_request() {
+        let (db, _tmp) = open_db();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            None,
+            None,
+        ));
+        for bad in ["unknown", "2", "99", ""] {
+            let resp = actix_web::test::call_service(
+                &app,
+                actix_web::test::TestRequest::get()
+                    .uri(&receipt_uri(H256::repeat_byte(0x01), bad))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "ledger={bad:?}");
+        }
+    }
+
+    #[rstest]
+    #[case::one_year(DataLedger::OneYear, &["one_year", "one-year", "10"], DataLedger::ThirtyDay)]
+    #[case::thirty_day(DataLedger::ThirtyDay, &["thirty_day", "thirty-day", "one_month", "20"], DataLedger::OneYear)]
+    #[actix_web::test]
+    async fn term_ledger_live_v2_four_ledger_receipt_verifies(
+        #[case] ledger: DataLedger,
+        #[case] query_params: &[&str],
+        #[case] other_term: DataLedger,
+    ) {
+        let (db, _tmp) = open_db();
+        let geometry = Geometry::TESTING;
+        let cs = geometry.chunk_size();
+        let txs = [
+            make_ledger_tx(ledger, H256::repeat_byte(0x41), H256::repeat_byte(0xB1), cs),
+            make_ledger_tx(
+                ledger,
+                H256::repeat_byte(0x42),
+                H256::repeat_byte(0xB2),
+                2 * cs,
+            ),
+        ];
+        let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
+        let (tx_root, total_width) =
+            DataTransactionLedger::compute_tx_root_and_width(u32::from(ledger), &txs, cs)
+                .expect("tx_root");
+
+        let genesis =
+            signed_four_ledger_v2_block(0, H256::zero(), ledger, 0, Vec::new(), H256::zero());
+        let inclusion = signed_four_ledger_v2_block(
+            1,
+            genesis.block_hash(),
+            ledger,
+            total_width,
+            tx_ids,
+            tx_root,
+        );
+
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
+        let mut data_txs = std::collections::HashMap::new();
+        data_txs.insert(ledger, txs.to_vec());
+        let sealed = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(inclusion.clone()),
+            BlockTransactions {
+                data_txs,
+                ..Default::default()
+            },
+        ));
+        tree.add_block(
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(EpochSnapshot::default()),
+            EmaSnapshot::genesis(&inclusion),
+        )
+        .expect("add 4-ledger v2 block");
+        tree.mark_block_as_validation_scheduled(&inclusion.block_hash)
+            .expect("schedule validation");
+        tree.mark_block_as_valid(&inclusion.block_hash)
+            .expect("mark valid");
+        assert!(tree.mark_tip(&inclusion.block_hash()).expect("mark tip"));
+
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let app = mount_receipt!(receipt_route(one_receipt_permit(), guard, db, None, None));
+
+        let target_tx = txs[1].id;
+        for param in query_params {
+            let resp = actix_web::test::call_service(
+                &app,
+                actix_web::test::TestRequest::get()
+                    .uri(&receipt_uri(target_tx, param))
+                    .to_request(),
+            )
+            .await;
+            let (status, body) = response_text(resp).await;
+            assert_eq!(status, StatusCode::OK, "param={param}: {body}");
+            let receipt: TxReceipt = serde_json::from_str(&body).expect("decode receipt");
+            assert_eq!(receipt.proof.header_proof.other_data_ledger_hashes.len(), 3);
+            let verified = irys_types::verify_tx_receipt(
+                target_tx,
+                ledger,
+                &receipt.proof,
+                inclusion.block_hash(),
+                &geometry,
+            )
+            .expect("4-ledger v2 term receipt verifies");
+            assert_eq!(verified.ledger_id(), u32::from(ledger));
+            assert_eq!(verified.ledger_chunk_offset(), 1);
+            assert_eq!(verified.block_chunk_range(), 1..3);
+        }
+
+        // Querying the same tx under another ledger must return 404.
+        for wrong in ["submit", "publish", &u32::from(other_term).to_string()] {
+            let resp = actix_web::test::call_service(
+                &app,
+                actix_web::test::TestRequest::get()
+                    .uri(&receipt_uri(target_tx, wrong))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "wrong={wrong}");
+        }
+    }
+
+    #[rstest]
+    #[case::one_year(DataLedger::OneYear, "one_year", "10")]
+    #[case::thirty_day(DataLedger::ThirtyDay, "thirty_day", "20")]
+    #[actix_web::test]
+    async fn term_ledger_migrated_receipt_supports_saved_leaves_and_header_fallback(
+        #[case] ledger: DataLedger,
+        #[case] name_param: &str,
+        #[case] id_param: &str,
+    ) {
+        use irys_database::{
+            reth_db::transaction::DbTxMut as _,
+            tables::{IrysDataTxHeaders, IrysTxRootLeaves},
+            tx_root_leaves::insert_tx_root_leaves,
+        };
+
+        let (db, _tmp) = open_db();
+        let geometry = Geometry::TESTING;
+        let cs = geometry.chunk_size();
+        let ledger_id = u32::from(ledger);
+        let txs = [
+            make_ledger_tx(ledger, H256::repeat_byte(0x51), H256::repeat_byte(0xC1), cs),
+            make_ledger_tx(
+                ledger,
+                H256::repeat_byte(0x52),
+                H256::repeat_byte(0xC2),
+                2 * cs,
+            ),
+            make_ledger_tx(ledger, H256::repeat_byte(0x53), H256::repeat_byte(0xC3), cs),
+        ];
+        let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
+        let (tx_root, total_width) =
+            DataTransactionLedger::compute_tx_root_and_width(ledger_id, &txs, cs).expect("tx_root");
+        let leaves = DataTransactionLedger::tx_root_leaves(ledger_id, &txs, cs).expect("leaves");
+
+        let parent =
+            signed_four_ledger_v2_block(0, H256::zero(), ledger, 0, Vec::new(), H256::zero());
+        let inclusion = signed_four_ledger_v2_block(
+            1,
+            parent.block_hash(),
+            ledger,
+            total_width,
+            tx_ids,
+            tx_root,
+        );
+        let block_hash = inclusion.block_hash();
+
+        store_block(&db, &parent, true);
+        store_block(&db, &inclusion, true);
+        // Term-ledger txs record included_height (not promoted_height).
+        for tx in &txs {
+            store_tx_at(&db, tx, 1, false);
+        }
+        db.update_eyre(|db_tx| {
+            insert_tx_root_leaves(db_tx, block_hash, &[(ledger_id, leaves.clone())])
+        })
+        .expect("insert saved leaves");
+
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(2),
+            db.clone(),
+            None,
+            None,
+        ));
+        let target_tx = txs[1].id;
+
+        // 1. Saved leaves path: remove sibling tx headers so only IrysTxRootLeaves can build it.
+        db.update_eyre(|db_tx| {
+            db_tx.delete::<IrysDataTxHeaders>(txs[0].id, None)?;
+            db_tx.delete::<IrysDataTxHeaders>(txs[2].id, None)?;
+            Ok(())
+        })
+        .expect("delete sibling headers");
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&receipt_uri(target_tx, name_param))
+                .to_request(),
+        )
+        .await;
+        let (status, body) = response_text(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let from_leaves: TxReceipt = serde_json::from_str(&body).expect("decode receipt");
+        assert_eq!(
+            from_leaves
+                .proof
+                .header_proof
+                .other_data_ledger_hashes
+                .len(),
+            3
+        );
+        let verified = irys_types::verify_tx_receipt(
+            target_tx,
+            ledger,
+            &from_leaves.proof,
+            block_hash,
+            &geometry,
+        )
+        .expect("migrated term receipt from saved leaves verifies");
+        assert_eq!(verified.ledger_id(), ledger_id);
+        assert_eq!(verified.ledger_chunk_offset(), 1);
+        assert_eq!(verified.block_chunk_range(), 1..3);
+
+        // 2. Fallback to tx headers when IrysTxRootLeaves row is missing.
+        store_tx_at(&db, &txs[0], 1, false);
+        store_tx_at(&db, &txs[2], 1, false);
+        db.update_eyre(|db_tx| {
+            db_tx.delete::<IrysTxRootLeaves>(block_hash, None)?;
+            Ok(())
+        })
+        .expect("delete saved leaves");
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&receipt_uri(target_tx, id_param))
+                .to_request(),
+        )
+        .await;
+        let (status, body) = response_text(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let from_headers: TxReceipt = serde_json::from_str(&body).expect("decode fallback receipt");
+        assert_eq!(from_headers.proof, from_leaves.proof);
+
+        // 3. Querying Submit for a term-ledger tx must return 404 (content check rejects it).
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&receipt_uri(target_tx, "submit"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

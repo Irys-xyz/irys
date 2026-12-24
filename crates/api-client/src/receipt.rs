@@ -324,8 +324,6 @@ impl IrysApiClient {
         tx_id: H256,
         ledger: DataLedger,
     ) -> Result<(VerifiedReceipt, TrustedConsensus), ReceiptClientError> {
-        let _ = crate::receipt_ledger_name(ledger).map_err(ReceiptClientError::Fetch)?;
-
         let receipt = self
             .get_tx_receipt(server, tx_id, ledger)
             .await
@@ -536,7 +534,7 @@ async fn get_chunk_range_receipt(
     chunk_start: u32,
     chunk_end: u32,
 ) -> Result<TxReceipt, ReceiptClientError> {
-    let ledger_name = crate::receipt_ledger_name(ledger).map_err(ReceiptClientError::Fetch)?;
+    let ledger_name = crate::receipt_ledger_name(ledger);
     let base = crate::peer_base_url(server).map_err(ReceiptClientError::Fetch)?;
     let mut url = crate::extend_url(&base, &["tx", &tx_id.to_string(), "receipt"])
         .map_err(ReceiptClientError::Fetch)?;
@@ -1992,19 +1990,24 @@ mod tests {
     }
 
     fn upload_bytes(bytes: Vec<u8>) -> (Uploaded, ScriptedTrust) {
+        upload_bytes_for_ledger(bytes, DataLedger::Submit)
+    }
+
+    fn upload_bytes_for_ledger(bytes: Vec<u8>, ledger: DataLedger) -> (Uploaded, ScriptedTrust) {
         assert!(!bytes.is_empty(), "an empty upload has no tree");
         let geometry = Geometry::TESTING;
         let tree = irys_data_tree::DataTree::from_bytes(geometry, &bytes).expect("tree");
         let data_root = irys_types::DataRoot(H256(*tree.data_root().as_bytes()));
         let mut tx = irys_types::DataTransactionHeader::default();
         tx.id = H256::repeat_byte(0x21);
+        tx.ledger_id = u32::from(ledger);
         tx.data_root = data_root;
         tx.data_size = tree.data_size();
         tx.prefix_size = 0;
         tx.metadata_format = 0;
         let config = ConsensusConfig::testing();
         let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-            u32::from(DataLedger::Submit),
+            u32::from(ledger),
             std::slice::from_ref(&tx),
             geometry.chunk_size(),
         )
@@ -2014,25 +2017,37 @@ mod tests {
         };
         inner.height = 8;
         inner.poa.chunk = None;
-        inner.data_ledgers = vec![irys_types::DataTransactionLedger {
-            ledger_id: u32::from(DataLedger::Submit),
-            tx_root,
-            tx_ids: irys_types::H256List(vec![tx.id]),
-            total_chunks: u64::from(tree.chunk_count()),
-            ..Default::default()
-        }];
+        inner.data_ledgers = DataLedger::ALL
+            .into_iter()
+            .map(|dl| {
+                if dl == ledger {
+                    irys_types::DataTransactionLedger {
+                        ledger_id: u32::from(dl),
+                        tx_root,
+                        tx_ids: irys_types::H256List(vec![tx.id]),
+                        total_chunks: u64::from(tree.chunk_count()),
+                        ..Default::default()
+                    }
+                } else {
+                    irys_types::DataTransactionLedger {
+                        ledger_id: u32::from(dl),
+                        ..Default::default()
+                    }
+                }
+            })
+            .collect();
         let mut header = IrysBlockHeader::V2(inner);
         irys_types::irys::IrysSigner::random_signer(&config)
             .sign_block_header(&mut header)
             .expect("sign block header");
         let block_hash = header.block_hash();
         let header_proof =
-            irys_types::BlockHeaderProof::from_header(&header, DataLedger::Submit, config.chain_id)
+            irys_types::BlockHeaderProof::from_header(&header, ledger, config.chain_id)
                 .expect("v2 block header proof");
         let receipt = irys_types::TxReceipt {
             proof: irys_types::TxInclusionProof {
                 block_hash,
-                ledger_id: u32::from(DataLedger::Submit),
+                ledger_id: u32::from(ledger),
                 tx_id: tx.id,
                 leaf_index: 0,
                 leaf_count: 1,
@@ -2826,18 +2841,16 @@ mod tests {
     }
 
     #[rstest]
-    // Break: reading the trusted config before the receipt or before ledger validation.
-    #[case::not_found(404, b"no such tx".as_slice(), DataLedger::Submit, false, None)]
-    #[case::server_error(500, b"db down".as_slice(), DataLedger::Submit, true, None)]
-    #[case::bad_json(200, b"{".as_slice(), DataLedger::Submit, true, None)]
-    #[case::unsupported_ledger(200, b"{}".as_slice(), DataLedger::OneYear, true, Some("Submit and Publish"))]
+    // Break: reading the trusted config before the receipt.
+    #[case::not_found(404, b"no such tx".as_slice(), DataLedger::Submit, false)]
+    #[case::server_error(500, b"db down".as_slice(), DataLedger::Submit, true)]
+    #[case::bad_json(200, b"{".as_slice(), DataLedger::Submit, true)]
     #[tokio::test]
     async fn range_untrusted_error_does_not_read_trust(
         #[case] status: u16,
         #[case] body: &[u8],
         #[case] ledger: DataLedger,
         #[case] expect_fetch: bool,
-        #[case] expected_substr: Option<&str>,
     ) {
         let server = serve_one(status, body.to_vec());
         let got = IrysApiClient::default()
@@ -2850,22 +2863,59 @@ mod tests {
                 1,
             )
             .await;
-        let paths = server.shutdown();
-        if ledger == DataLedger::OneYear {
-            assert!(
-                paths.is_empty(),
-                "an unsupported ledger is rejected before a request: {paths:?}"
-            );
-        }
+        server.shutdown();
         match (expect_fetch, got) {
             (false, Err(ReceiptClientError::NotFound)) => {}
-            (true, Err(ReceiptClientError::Fetch(error))) => {
-                if let Some(substr) = expected_substr {
-                    assert!(error.to_string().contains(substr), "{error}");
-                }
-            }
+            (true, Err(ReceiptClientError::Fetch(_))) => {}
             (_, other) => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::one_year(DataLedger::OneYear, "one_year", 10)]
+    #[case::thirty_day(DataLedger::ThirtyDay, "thirty_day", 20)]
+    #[tokio::test]
+    async fn term_ledger_receipt_and_chunk_range_verify(
+        #[case] ledger: DataLedger,
+        #[case] ledger_param: &str,
+        #[case] ledger_id: u32,
+    ) {
+        let bytes: Vec<u8> = (0..80)
+            .map(|i| u8::try_from(i % 251).expect("byte"))
+            .collect();
+        let (upload, trust) = upload_bytes_for_ledger(bytes.clone(), ledger);
+        let tx_id = upload.receipt.proof.tx_id;
+        let block_hash = upload.receipt.proof.block_hash;
+        let server = serve_chunks(upload, RangeFault::None);
+
+        let verified_receipt = IrysApiClient::default()
+            .fetch_verified_tx_receipt(server.addr(), &trust, tx_id, ledger)
+            .await
+            .expect("term ledger receipt verifies");
+        assert_eq!(verified_receipt.block_hash(), block_hash);
+        assert_eq!(verified_receipt.ledger_id(), ledger_id);
+        assert_eq!(verified_receipt.tx_id(), tx_id);
+        assert_eq!(verified_receipt.status(), TxReceiptStatus::Final);
+
+        let verified_range = IrysApiClient::default()
+            .fetch_verified_chunk_range(server.addr(), &trust, tx_id, ledger, 17, 50)
+            .await
+            .expect("term ledger chunk range verifies");
+        assert_eq!(verified_range.bytes(), &bytes[17..67]);
+        assert_eq!(verified_range.receipt().ledger_id(), ledger_id);
+        assert_eq!(verified_range.receipt().status(), TxReceiptStatus::Final);
+
+        let paths = server.shutdown();
+        let expected_receipt_query = format!("/v1/tx/{tx_id}/receipt?ledger={ledger_param}");
+        assert!(
+            paths.iter().any(|p| p == &expected_receipt_query),
+            "expected {expected_receipt_query} in {paths:?}"
+        );
+        let expected_chunk_prefix = format!("/v1/chunk/data-commitment/{ledger_id}/");
+        assert!(
+            paths.iter().any(|p| p.starts_with(&expected_chunk_prefix)),
+            "expected {expected_chunk_prefix} in {paths:?}"
+        );
     }
 
     fn two_window_len() -> usize {
