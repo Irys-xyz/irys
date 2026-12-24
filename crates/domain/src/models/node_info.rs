@@ -1,7 +1,4 @@
-use crate::{
-    BlockIndexReadGuard, BlockTreeReadGuard, PeerList, chain_sync_state::ChainSyncState,
-    get_canonical_chain,
-};
+use crate::{BlockIndexReadGuard, BlockTreeReadGuard, PeerList, chain_sync_state::ChainSyncState};
 use irys_types::{DatabaseVersion, H256, NodeInfo, ProtocolVersion};
 
 pub async fn get_node_info(
@@ -14,22 +11,24 @@ pub async fn get_node_info(
     chain_id: u64,
     consensus_config_hash: H256,
 ) -> eyre::Result<NodeInfo> {
-    // `BlockIndex::latest_height` and `get_latest_item` read MDBX synchronously:
-    // offload them alongside `get_canonical_chain` so callers (such as `GET /v1/info`)
-    // never block an async/Actix worker thread.
+    // Combine the atomic MDBX block-index lookup and the canonical-chain read into
+    // a single blocking task so `GET /v1/info` never blocks an Actix worker and only
+    // consumes one blocking-pool hop.
     let block_index = block_index.clone();
-    let (block_index_height, block_index_hash) = tokio::task::spawn_blocking(move || {
-        let state = block_index.read();
-        (
-            state.latest_height(),
-            state
-                .get_latest_item()
-                .map_or(H256::zero(), |i| i.block_hash),
-        )
-    })
-    .await?;
+    let block_tree = block_tree.clone();
+    let (block_index_height, block_index_hash, chain, blocks) =
+        tokio::task::spawn_blocking(move || {
+            let (block_index_height, block_index_hash) = block_index
+                .read()
+                .try_latest_item()?
+                .map_or((0, H256::zero()), |(height, item)| {
+                    (height, item.block_hash)
+                });
+            let (chain, blocks) = block_tree.read().get_canonical_chain();
+            Ok::<_, eyre::Report>((block_index_height, block_index_hash, chain, blocks))
+        })
+        .await??;
 
-    let (chain, blocks) = get_canonical_chain(block_tree.clone()).await?;
     let latest = chain
         .last()
         .ok_or_else(|| eyre::eyre!("canonical chain is empty"))?;

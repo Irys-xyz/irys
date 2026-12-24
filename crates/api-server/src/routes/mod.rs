@@ -34,3 +34,21 @@ pub(crate) fn parse_ledger_id(
             .into()
     })
 }
+
+/// Acquires an owned permit from the shared heavy-read semaphore, or returns
+/// 503 when saturated. Callers must move the returned permit into the blocking
+/// task so a client disconnect does not release it while the blocking scan is
+/// still running.
+pub(crate) fn admit_heavy_read(
+    admission: &std::sync::Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, crate::error::ApiError> {
+    std::sync::Arc::clone(admission)
+        .try_acquire_owned()
+        .map_err(|_| {
+            (
+                "Too many expensive read queries in flight. Please try again later.",
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            )
+                .into()
+        })
+}

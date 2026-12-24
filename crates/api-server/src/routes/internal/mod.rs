@@ -195,10 +195,12 @@ async fn blocks_range(
             ),
         });
     }
+    let permit = crate::routes::admit_heavy_read(&state.heavy_read_admission)?;
     let from_height = query.from_height;
     let to_height = query.to_height;
     let state = state.into_inner();
     let events = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let snapshot = snapshot_canonical_range(&state, from_height, to_height)?;
         let events = snapshot
             .into_iter()
@@ -291,14 +293,16 @@ async fn chunks_range(
     }
     // Unpacking recomputes packing entropy per chunk (CPU-bound, millions of hash rounds at
     // mainnet packing strength), so the read loop runs on the blocking pool, gated by
-    // [`UNPACK_GATE`]. The semaphore is never closed, so acquire cannot fail.
-    let _permit = UNPACK_GATE
+    // [`UNPACK_GATE`]. Move the `'static` permit into the blocking closure so a client
+    // disconnect cannot release it while CPU-bound unpacking is still running.
+    let permit = UNPACK_GATE
         .acquire()
         .await
         .map_err(|e| ApiError::Internal { err: e.to_string() })?;
     let provider = Arc::clone(&state.chunk_provider);
     let ledger_id = query.ledger;
     let chunks = web::block(move || {
+        let _permit = permit;
         provider.get_unpacked_chunks_by_ledger_span(
             ledger,
             LedgerChunkOffset::from(from),

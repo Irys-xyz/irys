@@ -17,7 +17,7 @@ use tracing::debug;
 /// chunk GET routes. Each read can touch RocksDB/MDBX and disk storage
 /// modules, so bounding concurrency protects both the Actix workers (via
 /// `spawn_blocking`) and the shared blocking thread pool / disk queue.
-pub const MAX_IN_FLIGHT_CHUNK_READS: usize = 32;
+pub const MAX_IN_FLIGHT_CHUNK_READS: usize = 16;
 
 fn admit_chunk_read(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
     Arc::clone(admission).try_acquire_owned().map_err(|_| {

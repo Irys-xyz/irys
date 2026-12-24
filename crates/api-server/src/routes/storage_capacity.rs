@@ -154,20 +154,26 @@ fn capacity_report(
 pub async fn get_capacity(
     state: Data<ApiState>,
 ) -> Result<Json<StorageCapacityResponse>, ApiError> {
-    let (epoch, tip) = {
-        let tree = state.block_tree.read();
-        (
-            tree.canonical_epoch_snapshot(),
-            tree.get_latest_canonical_entry().header().clone(),
-        )
-    };
-    let modules = state.chunk_provider.storage_modules_guard.read().clone();
-    // Interval aggregation may be substantial on a fragmented disk. No chain or
-    // registry lock is held while sampling it on the blocking pool.
-    let report = tokio::task::spawn_blocking(move || capacity_report(&epoch, &tip, &modules))
-        .await
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?;
+    let permit = crate::routes::admit_heavy_read(&state.heavy_read_admission)?;
+    let block_tree = state.block_tree.clone();
+    let storage_modules_guard = state.chunk_provider.storage_modules_guard.clone();
+    // Snapshot the chain tip and module list on the blocking pool, releasing
+    // both locks before aggregating intervals.
+    let report = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (epoch, tip) = {
+            let tree = block_tree.read();
+            (
+                tree.canonical_epoch_snapshot(),
+                tree.get_latest_canonical_entry().header().clone(),
+            )
+        };
+        let modules = storage_modules_guard.read().clone();
+        capacity_report(&epoch, &tip, &modules)
+    })
+    .await
+    .map_err(|e| ApiError::Internal { err: e.to_string() })?
+    .map_err(|e| ApiError::Internal { err: e.to_string() })?;
     Ok(Json(report))
 }
 

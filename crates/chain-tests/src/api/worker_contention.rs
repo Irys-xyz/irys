@@ -29,11 +29,12 @@ async fn heavy_test_post_tx_and_info_stay_responsive_under_concurrent_get_load()
         .start_and_wait_for_packing("GENESIS", 30)
         .await;
 
-    // Seed a mined + migrated data tx and chunk so GET routes exercise real DB,
-    // Reth, block-index, and storage-module reads.
+    // Seed a mined + migrated data tx AND upload its chunks so GET routes
+    // exercise real MDBX, Reth, block-index, storage-module, and chunk reads.
     let chunk_size = node.node_ctx.config.consensus.chunk_size as usize;
     let data = vec![0xAB_u8; chunk_size * 2];
     let seeded_tx = node.post_publish_data_tx(&signer, data).await?;
+    node.upload_chunks(&seeded_tx).await?;
     let migration_depth = node.node_ctx.config.consensus.block_migration_depth as usize;
     node.mine_blocks(1 + migration_depth).await?;
     node.wait_until_block_index_height(1, 10).await?;
@@ -48,6 +49,7 @@ async fn heavy_test_post_tx_and_info_stay_responsive_under_concurrent_get_load()
         .data_commitment(&node.node_ctx.config.data_tree_geometry());
     let address = signer.address();
 
+    let chunk_path = format!("/v1/chunk/data-commitment/1/{commitment}/0");
     let get_paths = Arc::new(vec![
         "/v1/supply".to_owned(),
         format!("/v1/balance/{address}"),
@@ -57,27 +59,62 @@ async fn heavy_test_post_tx_and_info_stay_responsive_under_concurrent_get_load()
         format!("/v1/tx/{tx_id}/status"),
         format!("/v1/tx/{tx_id}/promotion-status"),
         format!("/v1/tx/{tx_id}/ingress-status"),
-        format!("/v1/tx/{tx_id}/local/data-start-offset"),
         "/v1/storage/intervals/Submit/0/Data".to_owned(),
         "/v1/storage/counts/Submit/0".to_owned(),
-        format!("/v1/chunk/data-commitment/1/{commitment}/0"),
-        "/v1/chunk/ledger/1/0".to_owned(),
+        chunk_path.clone(),
         "/v1/anchor".to_owned(),
     ]);
 
-    let client = reqwest::Client::builder()
+    // Use a tighter 5s timeout for the measured POST /v1/tx and GET /v1/info
+    // probes, and a generous 30s timeout for the background GET storm so slow
+    // background reads don't spuriously fail the test.
+    let probe_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
+    let storm_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    // Pre-flight: wait briefly for the seeded chunk to be retrievable via the
+    // chunk endpoint, then verify every route in `get_paths` returns 200 OK
+    // before launching the concurrent storm (so no 404 silently passes as load).
+    let chunk_ready_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let resp = storm_client
+            .get(format!("{api_base}{chunk_path}"))
+            .send()
+            .await?;
+        if resp.status() == StatusCode::OK {
+            break;
+        }
+        eyre::ensure!(
+            Instant::now() < chunk_ready_deadline,
+            "seeded chunk at {chunk_path} did not become 200 OK (last status: {})",
+            resp.status()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for path in get_paths.iter() {
+        let resp = storm_client.get(format!("{api_base}{path}")).send().await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "pre-flight GET {path} must return 200 OK before starting load"
+        );
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let completed_gets = Arc::new(AtomicUsize::new(0));
+    let completed_chunk_gets = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
     for worker_idx in 0..12 {
-        let client = client.clone();
+        let client = storm_client.clone();
         let api_base = api_base.clone();
         let get_paths = Arc::clone(&get_paths);
+        let chunk_path = chunk_path.clone();
         let stop = Arc::clone(&stop);
         let completed_gets = Arc::clone(&completed_gets);
+        let completed_chunk_gets = Arc::clone(&completed_chunk_gets);
         workers.push(tokio::spawn(async move {
             let mut step = worker_idx;
             while !stop.load(Ordering::Relaxed) {
@@ -86,19 +123,33 @@ async fn heavy_test_post_tx_and_info_stay_responsive_under_concurrent_get_load()
                 let url = format!("{api_base}{path}");
                 let resp = client.get(&url).send().await?;
                 let status = resp.status();
+                // Every route passed pre-flight 200 OK; only 200 OK or 503
+                // (admission gate backpressure) is valid under load.
                 eyre::ensure!(
-                    status != StatusCode::REQUEST_TIMEOUT && !status.is_server_error()
-                        || status == StatusCode::SERVICE_UNAVAILABLE,
+                    status == StatusCode::OK || status == StatusCode::SERVICE_UNAVAILABLE,
                     "unexpected status {status} from GET {path}"
                 );
-                completed_gets.fetch_add(1, Ordering::Relaxed);
+                if status == StatusCode::OK {
+                    completed_gets.fetch_add(1, Ordering::Relaxed);
+                    if *path == chunk_path {
+                        completed_chunk_gets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             Ok::<(), eyre::Report>(())
         }));
     }
 
-    // Wait briefly so the GET storm is actively hitting the single Actix worker.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Synchronize until the GET storm is actively completing requests against
+    // the single Actix worker.
+    let storm_start_deadline = Instant::now() + Duration::from_secs(10);
+    while completed_gets.load(Ordering::Relaxed) < 12 {
+        eyre::ensure!(
+            Instant::now() < storm_start_deadline,
+            "background GET storm did not start completing requests in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let price_info = node
         .get_data_price(DataLedger::Publish, chunk_size as u64)
@@ -117,7 +168,7 @@ async fn heavy_test_post_tx_and_info_stay_responsive_under_concurrent_get_load()
         let tx = signer.sign_transaction(tx)?;
 
         let post_start = Instant::now();
-        let post_resp = client
+        let post_resp = probe_client
             .post(format!("{api_base}/v1/tx"))
             .json(&tx.header)
             .send()
@@ -131,7 +182,10 @@ async fn heavy_test_post_tx_and_info_stay_responsive_under_concurrent_get_load()
         );
 
         let info_start = Instant::now();
-        let info_resp = client.get(format!("{api_base}/v1/info")).send().await?;
+        let info_resp = probe_client
+            .get(format!("{api_base}/v1/info"))
+            .send()
+            .await?;
         let info_elapsed = info_start.elapsed();
         assert_eq!(
             info_resp.status(),
@@ -145,8 +199,8 @@ async fn heavy_test_post_tx_and_info_stay_responsive_under_concurrent_get_load()
         handle.await??;
     }
     assert!(
-        completed_gets.load(Ordering::Relaxed) > 0,
-        "background GET load should have completed requests"
+        completed_chunk_gets.load(Ordering::Relaxed) > 0,
+        "background GET load should have completed seeded chunk reads"
     );
 
     node.stop().await;
