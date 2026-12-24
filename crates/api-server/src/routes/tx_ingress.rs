@@ -4,10 +4,11 @@ use crate::{
 };
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
+use irys_actors::HttpChunkEnqueueError;
 use irys_actors::mempool_service::{MempoolServiceMessage, TxIngressError};
 use irys_types::{IrysTransaction, SendTraced as _, Traced};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{Semaphore, mpsc::UnboundedSender, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc::UnboundedSender, oneshot};
 
 /// Bounds the ingress messages that the mempool has not yet handled. A permit is held until the
 /// mempool replies or drops the message, so a reply timeout or a client disconnect does not free
@@ -18,13 +19,52 @@ pub const MAX_IN_FLIGHT_TX_INGRESS: usize = 256;
 /// to free the client and permit before typical HTTP client timeouts.
 pub const MEMPOOL_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(super) fn check_data_tx_cache_watermark(
+    data_size: u64,
+    cache_watermark_reached: bool,
+) -> Result<(), ApiError> {
+    if data_size > 0 && cache_watermark_reached {
+        return Err((
+            HttpChunkEnqueueError::CacheFull.to_string(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+            .into());
+    }
+    Ok(())
+}
+
+fn acquire_tx_ingress_permit(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    Arc::clone(admission).try_acquire_owned().map_err(|_| {
+        tracing::warn!("API: tx ingress admission limit reached");
+        ApiError::from((
+            "Too many transactions in flight. Please try again later.",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ))
+    })
+}
+
 pub(super) async fn ingest_transaction(
     state: &ApiState,
     tx: IrysTransaction,
 ) -> Result<HttpResponse, ApiError> {
+    let permit = acquire_tx_ingress_permit(&state.tx_ingress_admission)?;
+    if let IrysTransaction::Data(ref data_tx) = tx
+        && data_tx.data_size > 0
+    {
+        // `cache_watermark_reached` opens a cache MDBX read transaction: keep it
+        // off the Actix worker while holding the admission permit so concurrent
+        // requests stay bounded by `MAX_IN_FLIGHT_TX_INGRESS`.
+        let ingress_state = state.chunk_ingress_state.clone();
+        let cache_watermark_reached =
+            tokio::task::spawn_blocking(move || ingress_state.cache_watermark_reached())
+                .await
+                .unwrap_or(false);
+        check_data_tx_cache_watermark(data_tx.data_size, cache_watermark_reached)?;
+    }
+
     let is_commitment = matches!(tx, IrysTransaction::Commitment(_));
-    let result = ingest_via_mempool(
-        &state.tx_ingress_admission,
+    let result = ingest_via_mempool_with_permit(
+        permit,
         &state.mempool_service,
         MEMPOOL_REPLY_TIMEOUT,
         |reply| match tx {
@@ -178,20 +218,29 @@ fn ingress_error_response(
 /// Returns 503 without queueing when no admission permit is free, or when the mempool
 /// does not reply within `reply_timeout`. The permit is held until the mempool replies or
 /// drops the message, also after a timeout.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "ingest_transaction acquires the permit before the cache watermark check; tests exercise the combined helper directly"
+    )
+)]
 pub(crate) async fn ingest_via_mempool(
     admission: &Arc<Semaphore>,
     mempool: &UnboundedSender<Traced<MempoolServiceMessage>>,
     reply_timeout: Duration,
     build_message: impl FnOnce(oneshot::Sender<Result<(), TxIngressError>>) -> MempoolServiceMessage,
 ) -> Result<Result<(), TxIngressError>, ApiError> {
-    let permit = Arc::clone(admission).try_acquire_owned().map_err(|_| {
-        tracing::warn!("API: tx ingress admission limit reached");
-        ApiError::from((
-            "Too many transactions in flight. Please try again later.",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ))
-    })?;
+    let permit = acquire_tx_ingress_permit(admission)?;
+    ingest_via_mempool_with_permit(permit, mempool, reply_timeout, build_message).await
+}
 
+async fn ingest_via_mempool_with_permit(
+    permit: OwnedSemaphorePermit,
+    mempool: &UnboundedSender<Traced<MempoolServiceMessage>>,
+    reply_timeout: Duration,
+    build_message: impl FnOnce(oneshot::Sender<Result<(), TxIngressError>>) -> MempoolServiceMessage,
+) -> Result<Result<(), TxIngressError>, ApiError> {
     let (reply_tx, reply_rx) = oneshot::channel();
     if let Err(err) = mempool.send_traced(build_message(reply_tx)) {
         tracing::error!("API: {}", err);

@@ -6,7 +6,6 @@ use actix_web::{
     http::{StatusCode, header::CACHE_CONTROL},
     web::{self, Json},
 };
-use irys_actors::HttpChunkEnqueueError;
 use irys_actors::block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel};
 use irys_actors::ingress_status::{
     self, IngressProofAssessment, IngressProofSigner, IngressStatusQuery,
@@ -770,46 +769,16 @@ fn migrated_receipt_source(
     })
 }
 
-fn check_data_tx_cache_watermark(
-    data_size: u64,
-    cache_watermark_reached: bool,
-) -> Result<(), ApiError> {
-    if data_size > 0 && cache_watermark_reached {
-        return Err((
-            HttpChunkEnqueueError::CacheFull.to_string(),
-            StatusCode::SERVICE_UNAVAILABLE,
-        )
-            .into());
-    }
-    Ok(())
-}
-
-async fn reject_if_data_tx_cache_full(
-    data_size: u64,
-    ingress_state: irys_actors::ChunkIngressState,
-) -> Result<(), ApiError> {
-    if data_size == 0 {
-        return Ok(());
-    }
-    // `cache_watermark_reached` opens a cache MDBX read transaction: keep it off the Actix worker.
-    let cache_watermark_reached =
-        tokio::task::spawn_blocking(move || ingress_state.cache_watermark_reached())
-            .await
-            .unwrap_or(false);
-    check_data_tx_cache_watermark(data_size, cache_watermark_reached)
-}
-
 /// Handles the HTTP POST request for adding a transaction to the mempool.
-/// Returns 503 while the chunk cache is at its size watermark for data
-/// transactions with a non-empty payload, so un-uploadable headers do not
-/// land at the Submit write frontier while `POST /v1/chunk` is rejecting.
+/// Returns 503 while admission is saturated or while the chunk cache is at its
+/// size watermark for data transactions with a non-empty payload, so
+/// un-uploadable headers do not land at the Submit write frontier while
+/// `POST /v1/chunk` is rejecting.
 pub async fn post_tx(
     state: web::Data<ApiState>,
     body: Json<DataTransactionHeader>,
 ) -> Result<HttpResponse, ApiError> {
-    let tx = body.into_inner();
-    reject_if_data_tx_cache_full(tx.data_size, state.chunk_ingress_state.clone()).await?;
-    ingest_transaction(&state, tx.into()).await
+    ingest_transaction(&state, body.into_inner().into()).await
 }
 
 pub async fn get_transaction_api(
@@ -3066,11 +3035,13 @@ mod tests {
 
     #[test]
     fn post_tx_watermark_guard_rejects_non_empty_data_with_503() {
+        use crate::routes::tx_ingress::check_data_tx_cache_watermark;
         use actix_web::ResponseError as _;
+        use irys_actors::HttpChunkEnqueueError;
 
-        assert!(super::check_data_tx_cache_watermark(1024, false).is_ok());
-        assert!(super::check_data_tx_cache_watermark(0, true).is_ok());
-        let err = super::check_data_tx_cache_watermark(1024, true)
+        assert!(check_data_tx_cache_watermark(1024, false).is_ok());
+        assert!(check_data_tx_cache_watermark(0, true).is_ok());
+        let err = check_data_tx_cache_watermark(1024, true)
             .expect_err("non-empty data tx must be rejected at cache watermark");
         assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
