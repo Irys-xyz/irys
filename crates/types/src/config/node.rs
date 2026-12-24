@@ -675,6 +675,28 @@ pub struct StorageSyncConfig {
     /// counted against it and may run alongside a full admitted budget.
     /// Read at module open; a change needs a restart.
     pub recall_io_priority: bool,
+    /// Optional override for automatic rotational/non-rotational block-device
+    /// detection (`Hdd` vs `Nvme`). When `None`, Linux reads
+    /// `/sys/dev/block/<maj>:<min>/queue/rotational` (defaulting to `Nvme` on
+    /// non-Linux hosts). Read at module open; a change needs a restart.
+    pub media_class_override: Option<MediaClass>,
+    /// Minimum monotonic interval (ms) between grouped mining recall waves on
+    /// a shared `Hdd` device. `0` (default) recalls on every VDF step. Setting
+    /// `2000`–`3000` caps HDD recall duty in throughput-first deployments while
+    /// keeping all storage modules on that spindle phase-locked on the same
+    /// VDF steps. Ignored on `Nvme`.
+    pub hdd_recall_min_interval_ms: u64,
+}
+
+/// Physical storage media class for I/O scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaClass {
+    /// Rotational HDD: single-stream sequential quanta (QD 1) and serialized
+    /// 1-SM-at-a-time mining recalls per physical spindle.
+    Hdd,
+    /// Non-rotational SSD/NVMe: parallel per-module disk lane and queue depth.
+    Nvme,
 }
 
 impl Default for StorageSyncConfig {
@@ -692,6 +714,8 @@ impl Default for StorageSyncConfig {
             drop_recall_page_cache: false,
             recall_direct_io: true,
             recall_io_priority: true,
+            media_class_override: None,
+            hdd_recall_min_interval_ms: 0,
             intervals_persist_secs: DEFAULT_INTERVALS_PERSIST_SECS,
             index_wal_backstop_ms: DEFAULT_INDEX_WAL_BACKSTOP_MS,
             tx_path_derive_threads: DEFAULT_TX_PATH_DERIVE_THREADS,
@@ -1729,6 +1753,8 @@ impl NodeConfig {
                 recall_direct_io: false,
                 // Tests rely on the recall holding the disk for other IO.
                 recall_io_priority: true,
+                media_class_override: None,
+                hdd_recall_min_interval_ms: 0,
                 // Tests read `intervals.json` as soon as `sync` returns.
                 intervals_persist_secs: 0,
                 index_wal_backstop_ms: DEFAULT_INDEX_WAL_BACKSTOP_MS,
