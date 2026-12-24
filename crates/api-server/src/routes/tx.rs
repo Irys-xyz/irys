@@ -2911,6 +2911,18 @@ mod tests {
         let from_missing: TxReceipt = serde_json::from_str(&body).expect("decode missing fallback");
         assert_eq!(from_missing.proof, expected.proof);
 
+        // Cross-ledger isolation: a Submit tx's included_height must not alias into term ledgers.
+        for wrong in ["thirty_day", "one_year", "publish"] {
+            let resp = actix_web::test::call_service(
+                &app,
+                actix_web::test::TestRequest::get()
+                    .uri(&receipt_uri(target_tx, wrong))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "wrong={wrong}");
+        }
+
         // Singleton width mismatch: for a 1-leaf tree, the count root binds
         // `(leaf_hash, 1)` but not `width`, so a saved row with matching
         // `leaf_hash` and wrong `width` must still be rejected and fall back
@@ -3114,13 +3126,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::one_year(DataLedger::OneYear, &["one_year", "one-year", "10"], DataLedger::ThirtyDay)]
-    #[case::thirty_day(DataLedger::ThirtyDay, &["thirty_day", "thirty-day", "one_month", "20"], DataLedger::OneYear)]
+    #[case::one_year(DataLedger::OneYear, &["one_year", "one-year", "10"], DataLedger::ThirtyDay, "thirty_day")]
+    #[case::thirty_day(DataLedger::ThirtyDay, &["thirty_day", "thirty-day", "one_month", "20"], DataLedger::OneYear, "one_year")]
     #[actix_web::test]
     async fn term_ledger_live_v2_four_ledger_receipt_verifies(
         #[case] ledger: DataLedger,
         #[case] query_params: &[&str],
         #[case] other_term: DataLedger,
+        #[case] other_term_name: &str,
     ) {
         let (db, _tmp) = open_db();
         let geometry = Geometry::TESTING;
@@ -3203,7 +3216,12 @@ mod tests {
         }
 
         // Querying the same tx under another ledger must return 404.
-        for wrong in ["submit", "publish", &u32::from(other_term).to_string()] {
+        for wrong in [
+            "submit",
+            "publish",
+            other_term_name,
+            &u32::from(other_term).to_string(),
+        ] {
             let resp = actix_web::test::call_service(
                 &app,
                 actix_web::test::TestRequest::get()
@@ -3216,13 +3234,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::one_year(DataLedger::OneYear, "one_year", "10")]
-    #[case::thirty_day(DataLedger::ThirtyDay, "thirty_day", "20")]
+    #[case::one_year(DataLedger::OneYear, "one_year", "10", "thirty_day")]
+    #[case::thirty_day(DataLedger::ThirtyDay, "thirty_day", "20", "one_year")]
     #[actix_web::test]
     async fn term_ledger_migrated_receipt_supports_saved_leaves_and_header_fallback(
         #[case] ledger: DataLedger,
         #[case] name_param: &str,
         #[case] id_param: &str,
+        #[case] other_term_name: &str,
     ) {
         use irys_database::{
             reth_db::transaction::DbTxMut as _,
@@ -3340,14 +3359,171 @@ mod tests {
         let from_headers: TxReceipt = serde_json::from_str(&body).expect("decode fallback receipt");
         assert_eq!(from_headers.proof, from_leaves.proof);
 
-        // 3. Querying Submit for a term-ledger tx must return 404 (content check rejects it).
+        // 3. Cross-ledger isolation: included_height is shared across term ledgers
+        //    and Submit, so querying any other ledger must return 404.
+        for wrong in [other_term_name, "submit", "publish"] {
+            let resp = actix_web::test::call_service(
+                &app,
+                actix_web::test::TestRequest::get()
+                    .uri(&receipt_uri(target_tx, wrong))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "wrong={wrong}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn term_ledger_post_expiry_receipt_and_expires_header_binding() {
+        let (db, _tmp) = open_db();
+        let geometry = Geometry::TESTING;
+        let cs = geometry.chunk_size();
+        let chain_id = ConsensusConfig::testing().chain_id;
+        let ledger = DataLedger::ThirtyDay;
+        let ledger_id = u32::from(ledger);
+
+        let tx = make_ledger_tx(ledger, H256::repeat_byte(0x61), H256::repeat_byte(0xD1), cs);
+        let (tx_root, total_width) = DataTransactionLedger::compute_tx_root_and_width(
+            ledger_id,
+            std::slice::from_ref(&tx),
+            cs,
+        )
+        .expect("tx_root");
+
+        let parent =
+            signed_four_ledger_v2_block(0, H256::zero(), ledger, 0, Vec::new(), H256::zero());
+        let mut inclusion = signed_four_ledger_v2_block(
+            1,
+            parent.block_hash(),
+            ledger,
+            total_width,
+            vec![tx.id],
+            tx_root,
+        );
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == ledger_id)
+            .expect("thirty_day ledger")
+            .expires = Some(42);
+        inclusion.test_sign();
+        let block_hash = inclusion.block_hash();
+
+        store_block(&db, &parent, true);
+        store_block(&db, &inclusion, true);
+        store_tx_at(&db, &tx, 1, false);
+        db.update_eyre(|db_tx| {
+            irys_database::advance_finalized_block(
+                db_tx,
+                &irys_database::FinalizedBlock {
+                    height: 1,
+                    block_hash,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("set finalized height");
+
+        // Empty chunk provider (no storage modules, no cached chunks) simulates post-expiry slot drop.
+        let mut route = receipt_route(
+            one_receipt_permit(),
+            tree_at_height(2),
+            db.clone(),
+            None,
+            None,
+        );
+        route.chunk_provider = Some(empty_chunk_provider(&db));
+        let app = mount_receipt!(route);
+
+        // Plain receipt still succeeds with immutable caching and verifies historical inclusion.
+        let plain_uri = receipt_uri(tx.id, "thirty_day");
         let resp = actix_web::test::call_service(
             &app,
             actix_web::test::TestRequest::get()
-                .uri(&receipt_uri(target_tx, "submit"))
+                .uri(&plain_uri)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(super::FINAL_RECEIPT_CACHE)
+        );
+        let (_, body) = response_text(resp).await;
+        let receipt: TxReceipt = serde_json::from_str(&body).expect("decode post-expiry receipt");
+        assert_eq!(receipt.status, TxReceiptStatus::Final);
+        assert!(receipt.chunk_range.is_none());
+        irys_types::verify_tx_receipt(tx.id, ledger, &receipt.proof, block_hash, &geometry)
+            .expect("post-expiry receipt with expires=Some(42) verifies");
+
+        // `DataTransactionLedger.expires` is attested in `BlockHeaderProof.ledger_detail_hash`;
+        // tampering `expires` must fail verification.
+        for tampered_expires in [Some(43), None] {
+            let mut tampered = inclusion.clone();
+            tampered
+                .data_ledgers
+                .iter_mut()
+                .find(|entry| entry.ledger_id == ledger_id)
+                .expect("thirty_day ledger")
+                .expires = tampered_expires;
+            tampered.test_sign();
+            assert_ne!(tampered.block_hash(), block_hash);
+
+            let tampered_header_proof =
+                BlockHeaderProof::from_header(&tampered, ledger, chain_id).expect("header proof");
+            assert_ne!(
+                tampered_header_proof.ledger_detail_hash,
+                receipt.proof.header_proof.ledger_detail_hash
+            );
+
+            let mut tampered_proof = receipt.proof.clone();
+            tampered_proof.header_proof.ledger_detail_hash =
+                tampered_header_proof.ledger_detail_hash;
+            assert!(matches!(
+                irys_types::verify_tx_receipt(
+                    tx.id,
+                    ledger,
+                    &tampered_proof,
+                    block_hash,
+                    &geometry
+                ),
+                Err(irys_types::TxReceiptError::BlockHashMismatch)
+            ));
+            assert!(matches!(
+                irys_types::verify_tx_receipt(
+                    tx.id,
+                    ledger,
+                    &receipt.proof,
+                    tampered.block_hash(),
+                    &geometry,
+                ),
+                Err(irys_types::TxReceiptError::BlockHashMismatch)
+            ));
+        }
+
+        // Ranged receipt after chunk expiry returns 404 with no immutable cache header or partial proof.
+        let ranged_uri = format!("{plain_uri}&chunk_start=0&chunk_end=1");
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&ranged_uri)
                 .to_request(),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|v| !v.contains("immutable")),
+            "404 range response must not carry immutable Cache-Control"
+        );
+        let (_, body) = response_text(resp).await;
+        assert!(
+            !body.contains("chunkRange"),
+            "unexpected partial proof: {body}"
+        );
     }
 }
