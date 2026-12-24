@@ -247,7 +247,7 @@ fn compact_db_term_fee_word_lengths_and_hash_list_boundaries_round_trip() {
         }
         let tx = data_tx(None, BoundedFee::from(U256::from_be_bytes(be)));
         let bytes = encode_data_tx(&tx);
-        let bound = bind_data_tx(decode_data_tx(&bytes).expect("decode"), tx.id).expect("bind");
+        let bound = bind_data_tx(decode_data_tx(&bytes).expect("decode"), tx.id);
         assert!(
             bound.eq_tx(&tx) && encode_data_tx(&bound) == bytes,
             "len {len}"

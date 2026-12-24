@@ -10,11 +10,6 @@ use irys_types::{
     DataTransactionMetadata, H256,
 };
 
-pub(crate) struct DecodedDataTx {
-    pub(crate) tx: DataTransactionHeader,
-    pub(crate) stored_id: Option<H256>,
-}
-
 pub(crate) fn encode_data_tx(tx: &DataTransactionHeader) -> Vec<u8> {
     let DataTransactionHeader::V1(wrapper) = tx;
     let body = &wrapper.tx;
@@ -35,9 +30,9 @@ pub(crate) fn encode_data_tx(tx: &DataTransactionHeader) -> Vec<u8> {
     pack_with_selector(1, flags, 3, payload)
 }
 
-pub(crate) fn decode_data_tx(bytes: &[u8]) -> RowResult<DecodedDataTx> {
+pub(crate) fn decode_data_tx(bytes: &[u8]) -> RowResult<DataTransactionHeader> {
     let (selector, rest) = read_selector(bytes)?;
-    if selector.version != 1 {
+    if !selector.layout.is_new() || selector.version != 1 {
         return err("bad selector");
     }
     let mut reader = Reader::new(rest);
@@ -50,44 +45,30 @@ pub(crate) fn decode_data_tx(bytes: &[u8]) -> RowResult<DecodedDataTx> {
     let perm_present = flags.take(1) != 0;
     flags.expect_clear()?;
 
-    let layout = selector.layout;
-    let stored_id = if layout.is_new() {
-        None
-    } else {
-        Some(reader.hash()?)
-    };
-    let canonical = layout.is_new();
     let tx = DataTransactionHeaderV1 {
-        id: stored_id.unwrap_or_else(H256::zero),
+        id: H256::zero(),
         anchor: reader.hash()?,
         signer: reader.addr()?,
         data_root: DataRoot(reader.hash()?),
-        data_size: reader.u64_len(data_size_len, canonical)?,
-        prefix_size: reader.u64_len(prefix_size_len, canonical)?,
-        term_fee: reader.fee(layout)?,
-        ledger_id: reader.u32_len(ledger_len, canonical)?,
-        chain_id: reader.u64_len(chain_len, canonical)?,
+        data_size: reader.u64_len(data_size_len, true)?,
+        prefix_size: reader.u64_len(prefix_size_len, true)?,
+        term_fee: reader.fee()?,
+        ledger_id: reader.u32_len(ledger_len, true)?,
+        chain_id: reader.u64_len(chain_len, true)?,
         signature: reader.sig()?,
-        metadata_format: reader.u8_len(metadata_len, canonical)?,
-        perm_fee: reader.opt_fee(perm_present, layout)?,
+        metadata_format: reader.u8_len(metadata_len, true)?,
+        perm_fee: reader.opt_fee(perm_present)?,
     };
     reader.finish()?;
-    Ok(DecodedDataTx {
-        tx: DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+    Ok(DataTransactionHeader::V1(
+        DataTransactionHeaderV1WithMetadata {
             tx,
             metadata: DataTransactionMetadata::new(),
-        }),
-        stored_id,
-    })
+        },
+    ))
 }
 
-pub(crate) fn bind_data_tx(decoded: DecodedDataTx, key: H256) -> RowResult<DataTransactionHeader> {
-    if let Some(stored) = decoded.stored_id
-        && stored != key
-    {
-        return err("id mismatch");
-    }
-    let mut tx = decoded.tx;
+pub(crate) fn bind_data_tx(mut tx: DataTransactionHeader, key: H256) -> DataTransactionHeader {
     tx.id = key;
-    Ok(tx)
+    tx
 }
