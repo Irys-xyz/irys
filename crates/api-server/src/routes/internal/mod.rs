@@ -46,20 +46,28 @@ async fn blocks_stream(
     state: web::Data<ApiState>,
     query: web::Query<StreamQuery>,
 ) -> Result<HttpResponse, ApiError> {
-    let (start, end, mut live) = state
-        .block_stream
-        .subscribe(query.from_seq)
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?;
+    let from_seq = query.from_seq;
     let handle = Arc::clone(&state.block_stream);
+    let subscribe_handle = Arc::clone(&handle);
+    let (start, end, mut live) =
+        tokio::task::spawn_blocking(move || subscribe_handle.subscribe(from_seq))
+            .await
+            .map_err(|e| ApiError::Internal {
+                err: format!("block stream subscribe task failed: {e}"),
+            })?
+            .map_err(|e| ApiError::Internal { err: e.to_string() })?;
     let body = async_stream::try_stream! {
         // Replay the immutable [start, end) snapshot one bounded page at a time. replay_page caps each
         // page by `end` (not events_page's has_more, which tracks a moving tip), so the live tail begins
         // exactly at seq=end.
         let mut cursor = start;
-        while let Some((next, frames)) = handle
-            .replay_page(cursor, end)
-            .map_err(actix_web::error::ErrorInternalServerError)?
-        {
+        while let Some((next, frames)) = {
+            let page_handle = Arc::clone(&handle);
+            tokio::task::spawn_blocking(move || page_handle.replay_page(cursor, end))
+                .await
+                .map_err(actix_web::error::ErrorInternalServerError)?
+                .map_err(actix_web::error::ErrorInternalServerError)?
+        } {
             for frame in &frames {
                 yield sse_bytes(frame)?;
             }
@@ -108,9 +116,14 @@ async fn blocks_events(
     state: web::Data<ApiState>,
     query: web::Query<EventsQuery>,
 ) -> Result<web::Json<EventsPage>, ApiError> {
-    let page = state
-        .block_stream
-        .events_page(query.from_seq, query.limit.unwrap_or(DEFAULT_EVENTS_PAGE))
+    let from_seq = query.from_seq;
+    let limit = query.limit.unwrap_or(DEFAULT_EVENTS_PAGE);
+    let block_stream = Arc::clone(&state.block_stream);
+    let page = tokio::task::spawn_blocking(move || block_stream.events_page(from_seq, limit))
+        .await
+        .map_err(|e| ApiError::Internal {
+            err: format!("block events lookup task failed: {e}"),
+        })?
         .map_err(|e| ApiError::Internal { err: e.to_string() })?;
     Ok(web::Json(page))
 }
@@ -121,18 +134,25 @@ async fn block_by_height(
     path: web::Path<u64>,
 ) -> Result<web::Json<BlockEvent>, ApiError> {
     let height = path.into_inner();
+    let state = state.into_inner();
     // Resolve through the same stabilised snapshot the range path uses (a single-height span), so a
     // reorg landing mid-read cannot return a block that has just been orphaned.
-    snapshot_canonical_range(&state, height, height)?
-        .into_iter()
-        .next()
-        .map(|source| resolve_snapshot_block(&state, source))
-        .transpose()?
-        .map(web::Json)
-        .ok_or(ApiError::ErrNoId {
-            id: height.to_string(),
-            err: "no canonical block at height".to_string(),
-        })
+    let event = tokio::task::spawn_blocking(move || {
+        snapshot_canonical_range(&state, height, height)?
+            .into_iter()
+            .next()
+            .map(|source| resolve_snapshot_block(&state, source))
+            .transpose()
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("internal block lookup task failed: {e}"),
+    })??
+    .ok_or(ApiError::ErrNoId {
+        id: height.to_string(),
+        err: "no canonical block at height".to_string(),
+    })?;
+    Ok(web::Json(event))
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,20 +195,32 @@ async fn blocks_range(
             ),
         });
     }
-    let snapshot = snapshot_canonical_range(&state, query.from_height, query.to_height)?;
-    let events = snapshot
-        .into_iter()
-        .map(|source| resolve_snapshot_block(&state, source))
-        .collect::<Result<Vec<_>, _>>()?;
-    if !events.windows(2).all(|pair| {
-        pair[0].header.height.checked_add(1) == Some(pair[1].header.height)
-            && pair[1].header.previous_block_hash == pair[0].header.block_hash
-    }) {
-        return Err(ApiError::Internal {
-            err: "canonical block range snapshot is not a contiguous parent-linked chain"
-                .to_string(),
-        });
-    }
+    let permit = crate::routes::admit_heavy_read(&state.heavy_read_admission)?;
+    let from_height = query.from_height;
+    let to_height = query.to_height;
+    let state = state.into_inner();
+    let events = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let snapshot = snapshot_canonical_range(&state, from_height, to_height)?;
+        let events = snapshot
+            .into_iter()
+            .map(|source| resolve_snapshot_block(&state, source))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !events.windows(2).all(|pair| {
+            pair[0].header.height.checked_add(1) == Some(pair[1].header.height)
+                && pair[1].header.previous_block_hash == pair[0].header.block_hash
+        }) {
+            return Err(ApiError::Internal {
+                err: "canonical block range snapshot is not a contiguous parent-linked chain"
+                    .to_string(),
+            });
+        }
+        Ok::<Vec<BlockEvent>, ApiError>(events)
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("internal block range task failed: {e}"),
+    })??;
     Ok(web::Json(events))
 }
 
@@ -261,14 +293,16 @@ async fn chunks_range(
     }
     // Unpacking recomputes packing entropy per chunk (CPU-bound, millions of hash rounds at
     // mainnet packing strength), so the read loop runs on the blocking pool, gated by
-    // [`UNPACK_GATE`]. The semaphore is never closed, so acquire cannot fail.
-    let _permit = UNPACK_GATE
+    // [`UNPACK_GATE`]. Move the `'static` permit into the blocking closure so a client
+    // disconnect cannot release it while CPU-bound unpacking is still running.
+    let permit = UNPACK_GATE
         .acquire()
         .await
         .map_err(|e| ApiError::Internal { err: e.to_string() })?;
     let provider = Arc::clone(&state.chunk_provider);
     let ledger_id = query.ledger;
     let chunks = web::block(move || {
+        let _permit = permit;
         provider.get_unpacked_chunks_by_ledger_span(
             ledger,
             LedgerChunkOffset::from(from),

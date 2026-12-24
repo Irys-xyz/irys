@@ -4,7 +4,18 @@ use irys_types::BlockHash;
 use serde::{Deserialize, Serialize};
 
 pub async fn anchor_route(state: web::Data<ApiState>) -> HttpResponse {
-    if let Some(tip) = { state.block_index.read().get_latest_item() } {
+    let block_index = state.block_index.clone();
+    // `BlockIndex::get_latest_item` reads MDBX synchronously: keep it off the Actix worker.
+    let latest =
+        match tokio::task::spawn_blocking(move || block_index.read().get_latest_item()).await {
+            Ok(item) => item,
+            Err(e) => {
+                tracing::error!(error = %e, "Anchor lookup task failed");
+                return HttpResponse::InternalServerError().finish();
+            }
+        };
+
+    if let Some(tip) = latest {
         let resp = AnchorResponse {
             block_hash: tip.block_hash,
         };

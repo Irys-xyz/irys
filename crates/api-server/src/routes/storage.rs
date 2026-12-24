@@ -189,43 +189,62 @@ pub async fn get_intervals(
     query: Query<StorageIntervalsQuery>,
     app_state: Data<ApiState>,
 ) -> Result<Json<StorageIntervalsResponse>, ApiError> {
-    let storage_modules = app_state.chunk_provider.storage_modules_guard.read();
-
-    let storage_module = storage_modules.iter().find(|sm| {
-        sm.partition_assignment()
-            .map(|pa| {
-                pa.ledger_id == Some(params.ledger.into())
-                    && pa.slot_index == Some(params.slot_index)
-            })
-            .unwrap_or(false)
-    });
-
-    if query.start.is_none() && query.end.is_none() {
-        let intervals = storage_module
-            .map(|sm| module_intervals(sm, params.chunk_type))
-            .unwrap_or_default();
-        return Ok(Json(StorageIntervalsResponse::new(&params, intervals)));
-    }
-
+    let is_windowed = query.start.is_some() || query.end.is_some();
     let start = query.start.unwrap_or(0);
     let end = query.end.unwrap_or(u32::MAX);
-    if start > end {
+    if is_windowed && start > end {
         return Err(ApiError::CustomWithStatus(
             format!("interval window start {start} is above end {end}"),
             StatusCode::BAD_REQUEST,
         ));
     }
-    let (intervals, covered_end) = storage_module
-        .map(|sm| {
-            module_intervals_in_window(sm, params.chunk_type, start, end, MAX_INTERVALS_PER_WINDOW)
-        })
-        .unwrap_or((Vec::new(), end));
+
+    let permit = crate::routes::admit_heavy_read(&app_state.heavy_read_admission)?;
+    let storage_modules_guard = app_state.chunk_provider.storage_modules_guard.clone();
+    let ledger = params.ledger;
+    let slot_index = params.slot_index;
+    let chunk_type = params.chunk_type;
+
+    // Resolve the module (which reads `partition_assignment`, whose writer can
+    // hold its lock across disk I/O) and scan intervals on the blocking pool,
+    // releasing the registry guard before touching the module's interval tree.
+    let (intervals, covered_end, assigned) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let storage_module = slot_module(&storage_modules_guard.read(), ledger, slot_index);
+        let assigned = storage_module.is_some();
+        if !is_windowed {
+            let intervals = storage_module
+                .map(|sm| module_intervals(&sm, chunk_type))
+                .unwrap_or_default();
+            (intervals, end, assigned)
+        } else {
+            let (intervals, covered_end) = storage_module
+                .map(|sm| {
+                    module_intervals_in_window(
+                        &sm,
+                        chunk_type,
+                        start,
+                        end,
+                        MAX_INTERVALS_PER_WINDOW,
+                    )
+                })
+                .unwrap_or((Vec::new(), end));
+            (intervals, covered_end, assigned)
+        }
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("storage intervals task failed: {e}"),
+    })?;
+
     let mut response = StorageIntervalsResponse::new(&params, intervals);
-    response.range = Some(ChunkInterval {
-        start,
-        end: covered_end,
-    });
-    response.assigned = Some(storage_module.is_some());
+    if is_windowed {
+        response.range = Some(ChunkInterval {
+            start,
+            end: covered_end,
+        });
+        response.assigned = Some(assigned);
+    }
     Ok(Json(response))
 }
 
@@ -339,40 +358,40 @@ pub async fn post_persisted(
     app_state: Data<ApiState>,
 ) -> Result<Json<PersistedOffsetsResponse>, ApiError> {
     check_persisted_query_size(entries.len())?;
-    let module = slot_module(
-        &app_state.chunk_provider.storage_modules_guard.read(),
-        params.ledger,
-        params.slot_index,
-    );
-    let assigned = module.is_some();
-    let persisted = match module {
-        Some(module) => {
-            let entries = unique_persisted_entries(entries.into_inner());
-            let permit = admit_persisted_query(&app_state.persisted_query_admission)?;
-            // Up to one index point read per entry: keep them off the
-            // actix worker. The blocking task owns the permit, because a
-            // dropped request does not stop it.
-            web::block(move || {
-                let _permit = permit;
-                persisted_offsets(
+    let permit = admit_persisted_query(&app_state.persisted_query_admission)?;
+    let storage_modules_guard = app_state.chunk_provider.storage_modules_guard.clone();
+    let ledger = params.ledger;
+    let slot_index = params.slot_index;
+    let entries = unique_persisted_entries(entries.into_inner());
+    // Resolve the module and run up to one index point read per entry on the
+    // blocking pool (keeping `partition_assignment` and index locks off the
+    // Actix worker). The blocking task owns the permit because a dropped
+    // request does not stop it.
+    let (assigned, persisted) = web::block(move || {
+        let _permit = permit;
+        let module = slot_module(&storage_modules_guard.read(), ledger, slot_index);
+        match module {
+            Some(module) => {
+                let persisted = persisted_offsets(
                     &entries,
                     |offset| module.is_data_chunk_persisted_at(offset),
                     |offset| indexed_commitment_and_tx_offset(&module, offset),
-                )
-            })
-            .await
-            .map_err(|error| {
-                ApiError::CustomWithStatus(
-                    format!("persisted lookup failed: {error}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-            })?
+                );
+                (true, persisted)
+            }
+            None => (false, Vec::new()),
         }
-        None => Vec::new(),
-    };
+    })
+    .await
+    .map_err(|error| {
+        ApiError::CustomWithStatus(
+            format!("persisted lookup failed: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+    })?;
     Ok(Json(PersistedOffsetsResponse {
-        ledger: params.ledger,
-        slot_index: params.slot_index,
+        ledger,
+        slot_index,
         assigned,
         persisted,
     }))
@@ -443,24 +462,35 @@ pub async fn get_partition_intervals(
     app_state: Data<ApiState>,
 ) -> Result<Json<PartitionIntervalsResponse>, ApiError> {
     let partition_hash = parse_partition_hash(&params.partition_hash)?;
+    let permit = crate::routes::admit_heavy_read(&app_state.heavy_read_admission)?;
+    let storage_modules_guard = app_state.chunk_provider.storage_modules_guard.clone();
+    let chunk_type = params.chunk_type;
 
-    // Clone the module Arc out of the registry lock; the interval read below
-    // only takes the module's own intervals read lock
-    let module = {
-        let storage_modules = app_state.chunk_provider.storage_modules_guard.read();
-        find_module_by_partition_hash(&storage_modules, partition_hash)?
-    };
-    let Some(module) = module else {
-        return Err(ApiError::CustomWithStatus(
-            format!("Partition {partition_hash} is not hosted by this node"),
-            StatusCode::NOT_FOUND,
-        ));
-    };
+    let intervals = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        // Clone the module Arc out of the registry lock; the interval read below
+        // only takes the module's own intervals read lock.
+        let module = {
+            let storage_modules = storage_modules_guard.read();
+            find_module_by_partition_hash(&storage_modules, partition_hash)?
+        };
+        let Some(module) = module else {
+            return Err(ApiError::CustomWithStatus(
+                format!("Partition {partition_hash} is not hosted by this node"),
+                StatusCode::NOT_FOUND,
+            ));
+        };
+        Ok::<Vec<ChunkInterval>, ApiError>(module_intervals(&module, chunk_type))
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("partition intervals task failed: {e}"),
+    })??;
 
     Ok(Json(PartitionIntervalsResponse {
         partition_hash,
-        chunk_type: params.chunk_type,
-        intervals: module_intervals(&module, params.chunk_type),
+        chunk_type,
+        intervals,
     }))
 }
 
@@ -468,18 +498,16 @@ pub async fn get_chunk_counts(
     params: Path<ChunkCountsParams>,
     app_state: Data<ApiState>,
 ) -> Result<Json<ChunkCountsResponse>, ApiError> {
-    let storage_modules = app_state.chunk_provider.storage_modules_guard.read();
+    let permit = crate::routes::admit_heavy_read(&app_state.heavy_read_admission)?;
+    let storage_modules_guard = app_state.chunk_provider.storage_modules_guard.clone();
+    let ledger = params.ledger;
+    let slot_index = params.slot_index;
 
-    let storage_module = storage_modules.iter().find(|sm| {
-        sm.partition_assignment()
-            .map(|pa| {
-                pa.ledger_id == Some(params.ledger.into())
-                    && pa.slot_index == Some(params.slot_index)
-            })
-            .unwrap_or(false)
-    });
-
-    let (data_chunks, packed_chunks) = if let Some(sm) = storage_module {
+    let (data_chunks, packed_chunks) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Some(sm) = slot_module(&storage_modules_guard.read(), ledger, slot_index) else {
+            return (0, 0);
+        };
         let data_intervals = sm.get_intervals(ChunkType::Data);
         let packed_intervals = sm.get_intervals(ChunkType::Entropy);
 
@@ -502,9 +530,11 @@ pub async fn get_chunk_counts(
             .sum();
 
         (data_count, packed_count)
-    } else {
-        (0, 0)
-    };
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("chunk counts task failed: {e}"),
+    })?;
 
     Ok(Json(ChunkCountsResponse::new(
         &params,

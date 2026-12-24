@@ -43,13 +43,9 @@ pub async fn get_mining_info(app_state: Data<ApiState>) -> Result<Json<MiningInf
         .last()
         .ok_or(ApiError::EmptyCanonicalChain)?;
 
-    // Get the full block header from the block tree
-    let block_tree = app_state.block_tree.read();
-    let header = block_tree
-        .get_block(&latest_block_entry.block_hash())
-        .ok_or_else(|| ApiError::BlockNotFound {
-            block_hash: format!("{:?}", latest_block_entry.block_hash()),
-        })?;
+    // `BlockTreeEntry` already carries the full tip header from `get_canonical_chain`
+    // (which ran on the blocking pool), so no second `block_tree.read()` is needed.
+    let header = latest_block_entry.header();
 
     Ok(Json(MiningInfo {
         block_height: header.height,

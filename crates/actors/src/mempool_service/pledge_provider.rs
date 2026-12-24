@@ -88,12 +88,15 @@ impl PledgeDataProvider for MempoolPledgeProvider {
             })
             .await;
 
-        let (epoch, commitments) = {
-            let block_tree = self.block_tree_read_guard.read();
+        let block_tree_guard = self.block_tree_read_guard.clone();
+        let (epoch, commitments) = tokio::task::spawn_blocking(move || {
+            let block_tree = block_tree_guard.read();
             let epoch = block_tree.canonical_epoch_snapshot();
             let commitment = block_tree.canonical_commitment_snapshot();
             (epoch, commitment)
-        };
+        })
+        .await
+        .expect("pledge snapshot blocking task must not panic");
 
         // Epoch pledges are already net of executed unpledges. Unpledges in the
         // canonical commitment snapshot are not.

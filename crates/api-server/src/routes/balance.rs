@@ -43,72 +43,84 @@ pub async fn get_balance(
     let address = address.into_inner();
     let BalanceQuery { block } = query.into_inner();
     let block_param = parse_block_parameter(&block)?;
-    let provider = &state.reth_provider.provider;
+    let state = state.into_inner();
 
-    let (balance, block_height) = match block_param {
-        BlockParameter::NumberOrTag(block_number_or_tag) => {
-            let resolved_block_num = match block_number_or_tag {
-                BlockNumberOrTag::Latest => provider.last_block_number().map_err(|e| {
-                    error!("Failed to get latest block number: {}", e);
-                    ApiError::BalanceUnavailable {
-                        reason: "Unable to retrieve latest block".to_string(),
+    // Reth state/provider queries and MDBX header lookups are synchronous:
+    // keep them off the Actix worker thread.
+    let response = tokio::task::spawn_blocking(move || {
+        let provider = &state.reth_provider.provider;
+
+        let (balance, block_height) = match block_param {
+            BlockParameter::NumberOrTag(block_number_or_tag) => {
+                let resolved_block_num = match block_number_or_tag {
+                    BlockNumberOrTag::Latest => provider.last_block_number().map_err(|e| {
+                        error!("Failed to get latest block number: {}", e);
+                        ApiError::BalanceUnavailable {
+                            reason: "Unable to retrieve latest block".to_string(),
+                        }
+                    })?,
+                    BlockNumberOrTag::Pending => provider.best_block_number().map_err(|e| {
+                        error!("Failed to get pending block number: {}", e);
+                        ApiError::BalanceUnavailable {
+                            reason: "Unable to retrieve pending block".to_string(),
+                        }
+                    })?,
+                    BlockNumberOrTag::Earliest => 0,
+                    BlockNumberOrTag::Number(num) => num,
+                    _ => {
+                        return Err(ApiError::NotImplemented {
+                            feature: format!("Block parameter '{}' not supported", block),
+                        });
                     }
-                })?,
-                BlockNumberOrTag::Pending => provider.best_block_number().map_err(|e| {
-                    error!("Failed to get pending block number: {}", e);
+                };
+
+                let state_provider = get_state_at_block(provider, resolved_block_num)?;
+                let balance = query_balance(&state_provider, &address)?;
+
+                (balance, resolved_block_num)
+            }
+            BlockParameter::IrysBlockHash(irys_block_hash) => {
+                let irys_block_header = block_tree_service::get_block_header(
+                    &state.block_tree,
+                    &state.db,
+                    irys_block_hash,
+                    false,
+                )
+                .map_err(|e| {
+                    error!("Error looking up block header: {}", e);
                     ApiError::BalanceUnavailable {
-                        reason: "Unable to retrieve pending block".to_string(),
+                        reason: "Unable to retrieve block header".to_string(),
                     }
-                })?,
-                BlockNumberOrTag::Earliest => 0,
-                BlockNumberOrTag::Number(num) => num,
-                _ => {
-                    return Err(ApiError::NotImplemented {
-                        feature: format!("Block parameter '{}' not supported", block),
-                    });
-                }
-            };
+                })?
+                .ok_or_else(|| {
+                    error!(block.hash = %irys_block_hash, "Irys block not found in block tree or database");
+                    ApiError::BalanceUnavailable {
+                        reason: "Block not found".to_string(),
+                    }
+                })?;
 
-            let state_provider = get_state_at_block(provider, resolved_block_num)?;
-            let balance = query_balance(&state_provider, &address)?;
+                let resolved_block_num = irys_block_header.height;
 
-            (balance, resolved_block_num)
-        }
-        BlockParameter::IrysBlockHash(irys_block_hash) => {
-            let irys_block_header = block_tree_service::get_block_header(
-                &state.block_tree,
-                &state.db,
-                irys_block_hash,
-                false,
-            )
-            .map_err(|e| {
-                error!("Error looking up block header: {}", e);
-                ApiError::BalanceUnavailable {
-                    reason: "Unable to retrieve block header".to_string(),
-                }
-            })?
-            .ok_or_else(|| {
-                error!(block.hash = %irys_block_hash, "Irys block not found in block tree or database");
-                ApiError::BalanceUnavailable {
-                    reason: "Block not found".to_string(),
-                }
-            })?;
+                let state_provider = get_state_at_block(provider, resolved_block_num)?;
+                let balance = query_balance(&state_provider, &address)?;
 
-            let resolved_block_num = irys_block_header.height;
+                (balance, resolved_block_num)
+            }
+        };
 
-            let state_provider = get_state_at_block(provider, resolved_block_num)?;
-            let balance = query_balance(&state_provider, &address)?;
+        Ok::<BalanceResponse, ApiError>(BalanceResponse {
+            address,
+            balance,
+            block_height,
+            block_parameter: block,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("balance lookup task failed: {e}"),
+    })??;
 
-            (balance, resolved_block_num)
-        }
-    };
-
-    Ok(Json(BalanceResponse {
-        address,
-        balance,
-        block_height,
-        block_parameter: block,
-    }))
+    Ok(Json(response))
 }
 
 fn get_state_at_block(

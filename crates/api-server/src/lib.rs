@@ -45,6 +45,17 @@ use crate::routes::anchor;
 pub const API_VERSION: &str = "v1";
 /// Timeout for the embedded actix server's own graceful shutdown before workers are dropped.
 const API_SERVER_SHUTDOWN_TIMEOUT_SECS: u64 = 2;
+/// Per-worker blocking thread pool ceiling for the public API server.
+///
+/// Actix defaults to `max(512 / available_parallelism, 1)` blocking threads per worker
+/// (only 16 on a 32-core host). Setting this to 64 ensures the sum of all gated heavy
+/// blocking routes (chunk reads + receipts + persisted + heavy scans + unpacks = 52)
+/// cannot exhaust a single worker's blocking pool and starve lightweight routes like
+/// `GET /v1/info` or `POST /v1/chunk`.
+const API_SERVER_WORKER_MAX_BLOCKING_THREADS: usize = 64;
+/// Shared concurrency cap for expensive multi-row/full-scan blocking reads
+/// (ledger offset/range walks, storage interval scans, and internal block range scans).
+pub const MAX_IN_FLIGHT_HEAVY_READS: usize = 16;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -56,6 +67,8 @@ pub struct ApiState {
     pub persisted_query_admission: Arc<Semaphore>,
     pub receipt_query_admission: Arc<Semaphore>,
     pub chunk_path_admission: Arc<Semaphore>,
+    pub chunk_read_admission: Arc<Semaphore>,
+    pub heavy_read_admission: Arc<Semaphore>,
     pub mempool_guard: MempoolReadGuard,
     pub chunk_provider: Arc<ChunkProvider>,
     pub peer_list: PeerList,
@@ -309,7 +322,9 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
     .disable_signals()
     .shutdown_timeout(API_SERVER_SHUTDOWN_TIMEOUT_SECS);
 
-    server = server.workers(actix_workers);
+    server = server
+        .workers(actix_workers)
+        .worker_max_blocking_threads(API_SERVER_WORKER_MAX_BLOCKING_THREADS);
 
     server.listen(listener).unwrap().run()
 }

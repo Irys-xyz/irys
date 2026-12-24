@@ -31,10 +31,16 @@ pub async fn block_index_route(
     query: web::Query<BlockIndexQuery>,
 ) -> Result<Json<Vec<BlockIndexItem>>, ApiError> {
     let limit = resolve_limit(query.limit)?;
-    let height = query.height;
+    let height = query.height as u64;
+    let block_index = state.block_index.clone();
 
-    // Clone only the requested range while holding the read lock briefly
-    let requested_blocks = state.block_index.read().get_range(height as u64, limit);
+    // `BlockIndex::get_range` reads MDBX synchronously: keep it off the Actix worker.
+    let requested_blocks =
+        tokio::task::spawn_blocking(move || block_index.read().get_range(height, limit))
+            .await
+            .map_err(|e| ApiError::Internal {
+                err: format!("block index lookup task failed: {e}"),
+            })?;
 
     Ok(Json(requested_blocks))
 }

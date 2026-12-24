@@ -51,10 +51,13 @@ pub struct HashAnalysis {
     duplicate_hashes: Vec<String>,
 }
 
-fn get_canonical_epoch_snapshot(
+async fn get_canonical_epoch_snapshot(
     app_state: &Data<ApiState>,
-) -> std::sync::Arc<irys_domain::EpochSnapshot> {
-    app_state.block_tree.read().canonical_epoch_snapshot()
+) -> Result<std::sync::Arc<irys_domain::EpochSnapshot>, ApiError> {
+    let block_tree = app_state.block_tree.clone();
+    tokio::task::spawn_blocking(move || block_tree.read().canonical_epoch_snapshot())
+        .await
+        .map_err(|e| internal(format!("epoch snapshot lookup task failed: {e}")))
 }
 
 fn analyze_partition_hashes(assignments: &[PartitionAssignment]) -> HashAnalysis {
@@ -147,16 +150,13 @@ fn filter_assignments_by_ledger_type(
     Ok(filtered)
 }
 
-#[expect(clippy::unused_async)]
 async fn get_ledger_summary(
     miner_address: Path<IrysAddress>,
     app_state: Data<ApiState>,
     ledger_type: DataLedger,
 ) -> Result<Json<LedgerSummary>, ApiError> {
-    let partition_assignments = {
-        let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-        epoch_snapshot.get_partition_assignments(*miner_address)
-    };
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state).await?;
+    let partition_assignments = epoch_snapshot.get_partition_assignments(*miner_address);
 
     let assignment_count =
         count_assignments_by_ledger_type(*miner_address, &partition_assignments, ledger_type)?;
@@ -182,23 +182,20 @@ pub async fn get_publish_summary(
     get_ledger_summary(miner_address, app_state, DataLedger::Publish).await
 }
 
-#[expect(clippy::unused_async)]
 async fn get_partition_assignments(
     miner_address: Path<IrysAddress>,
     app_state: Data<ApiState>,
     ledger_type: Option<DataLedger>,
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    let (assignments, epoch_height) = {
-        let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-        let all_assignments = epoch_snapshot.get_partition_assignments(*miner_address);
-        let assignments = match ledger_type {
-            Some(ledger_type) => {
-                filter_assignments_by_ledger_type(*miner_address, all_assignments, ledger_type)?
-            }
-            None => all_assignments,
-        };
-        (assignments, epoch_snapshot.epoch_height)
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state).await?;
+    let all_assignments = epoch_snapshot.get_partition_assignments(*miner_address);
+    let assignments = match ledger_type {
+        Some(ledger_type) => {
+            filter_assignments_by_ledger_type(*miner_address, all_assignments, ledger_type)?
+        }
+        None => all_assignments,
     };
+    let epoch_height = epoch_snapshot.epoch_height;
 
     let assignment_status = determine_assignment_status(&assignments);
     let hash_analysis = analyze_partition_hashes(&assignments);
@@ -247,7 +244,7 @@ pub struct EpochInfoResponse {
 pub async fn get_current_epoch(
     app_state: Data<ApiState>,
 ) -> Result<Json<EpochInfoResponse>, ApiError> {
-    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state).await?;
 
     Ok(Json(EpochInfoResponse {
         current_epoch: epoch_snapshot.epoch_height,
@@ -304,7 +301,7 @@ fn build_epoch_partition_assignments(
 pub async fn get_current_partition_assignments(
     app_state: Data<ApiState>,
 ) -> Result<Json<EpochPartitionAssignmentsResponse>, ApiError> {
-    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state).await?;
     Ok(Json(build_epoch_partition_assignments(&epoch_snapshot)))
 }
 
@@ -362,7 +359,7 @@ fn build_epoch_latest_response(
 pub async fn get_epoch_latest(
     app_state: Data<ApiState>,
 ) -> Result<Json<EpochLatestResponse>, ApiError> {
-    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state).await?;
     Ok(Json(build_epoch_latest_response(
         &epoch_snapshot.ledgers,
         epoch_snapshot.epoch_height,
@@ -456,18 +453,21 @@ pub async fn get_epoch_ledger_summary(
     let ledger = DataLedger::try_from(*ledger_id)
         .map_err(|_| ("unknown ledger id", StatusCode::BAD_REQUEST))?;
 
-    // One lock: the epoch snapshot and the canonical tip header must come
-    // from the same consistent block_tree view. chain_height and
+    // One lock on the blocking pool: the epoch snapshot and the canonical tip header
+    // must come from the same consistent block_tree view. chain_height and
     // total_chunks are read from the same tip header as write_head.
-    let (epoch_snapshot, chain_height, tip_total_chunks) = {
-        let block_tree = app_state.block_tree.read();
+    let block_tree = app_state.block_tree.clone();
+    let (epoch_snapshot, chain_height, tip_total_chunks) = tokio::task::spawn_blocking(move || {
+        let block_tree = block_tree.read();
         let epoch_snapshot = block_tree.canonical_epoch_snapshot();
         let tip = block_tree.get_latest_canonical_entry();
         let header = tip.header();
         let chain_height = header.height;
         let tip_total_chunks = header.ledger_total_chunks(ledger);
         (epoch_snapshot, chain_height, tip_total_chunks)
-    };
+    })
+    .await
+    .map_err(|e| internal(format!("epoch ledger summary lookup task failed: {e}")))?;
 
     let response = build_epoch_ledger_summary_response(
         &epoch_snapshot.ledgers,
@@ -529,7 +529,7 @@ pub async fn get_ledger_slot(
 ) -> Result<Json<LedgerSlotDetailResponse>, ApiError> {
     let ledger = DataLedger::try_from(path.ledger_id)
         .map_err(|_| ("unknown ledger id", StatusCode::BAD_REQUEST))?;
-    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state).await?;
     let response = build_ledger_slot_response(
         &epoch_snapshot.ledgers,
         &epoch_snapshot.partition_assignments,
@@ -634,13 +634,21 @@ pub async fn get_tx_by_ledger_offset(
     path: Path<LedgerOffsetPath>,
 ) -> Result<Json<LedgerOffsetTxResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
-    let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    Ok(Json(resolve_tx_by_ledger_offset(
-        &state,
-        geometry,
-        ledger,
-        path.ledger_offset,
-    )?))
+    let permit = crate::routes::admit_heavy_read(&state.heavy_read_admission)?;
+    let ledger_offset = path.ledger_offset;
+    let state = state.into_inner();
+    let response = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let geometry = state
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .geometry();
+        resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset)
+    })
+    .await
+    .map_err(|e| internal(format!("ledger offset lookup task failed: {e}")))??;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -667,21 +675,30 @@ pub async fn get_tx_by_slot_offset(
     path: Path<SlotOffsetPath>,
 ) -> Result<Json<LedgerOffsetTxResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
-    let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    let ledger_offset =
-        slot_to_ledger_offset(path.slot_index, path.slot_offset, geometry.partition_chunks)
-            .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
-    resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset)
-        .map(Json)
-        .map_err(|err| {
+    let permit = crate::routes::admit_heavy_read(&state.heavy_read_admission)?;
+    let slot_index = path.slot_index;
+    let slot_offset = path.slot_offset;
+    let state = state.into_inner();
+    let response = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let geometry = state
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .geometry();
+        let ledger_offset =
+            slot_to_ledger_offset(slot_index, slot_offset, geometry.partition_chunks)
+                .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
+        resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset).map_err(|err| {
             with_slot_not_found_context(
                 err,
-                format_args!(
-                    "requested slot {}, slot offset {}",
-                    path.slot_index, path.slot_offset
-                ),
+                format_args!("requested slot {slot_index}, slot offset {slot_offset}"),
             )
         })
+    })
+    .await
+    .map_err(|e| internal(format!("slot offset lookup task failed: {e}")))??;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -707,10 +724,22 @@ pub async fn get_txs_by_ledger_offset_range(
     query: Query<LedgerTxRangeQuery>,
 ) -> Result<Json<LedgerOffsetTxsResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
-    let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    Ok(Json(resolve_txs_by_ledger_range(
-        &state, geometry, ledger, query.from, query.to,
-    )?))
+    let permit = crate::routes::admit_heavy_read(&state.heavy_read_admission)?;
+    let from = query.from;
+    let to = query.to;
+    let state = state.into_inner();
+    let response = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let geometry = state
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .geometry();
+        resolve_txs_by_ledger_range(&state, geometry, ledger, from, to)
+    })
+    .await
+    .map_err(|e| internal(format!("ledger range lookup task failed: {e}")))??;
+    Ok(Json(response))
 }
 
 pub async fn get_txs_by_slot_offset_range(
@@ -719,25 +748,31 @@ pub async fn get_txs_by_slot_offset_range(
     query: Query<LedgerTxRangeQuery>,
 ) -> Result<Json<LedgerOffsetTxsResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
-    let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    let (from, to) = slot_range_to_ledger_range(
-        path.slot_index,
-        query.from,
-        query.to,
-        geometry.partition_chunks,
-    )
-    .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
-    resolve_txs_by_ledger_range(&state, geometry, ledger, from, to)
-        .map(Json)
-        .map_err(|err| {
+    let permit = crate::routes::admit_heavy_read(&state.heavy_read_admission)?;
+    let slot_index = path.slot_index;
+    let from = query.from;
+    let to = query.to;
+    let state = state.into_inner();
+    let response = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let geometry = state
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .geometry();
+        let (from_abs, to_abs) =
+            slot_range_to_ledger_range(slot_index, from, to, geometry.partition_chunks)
+                .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
+        resolve_txs_by_ledger_range(&state, geometry, ledger, from_abs, to_abs).map_err(|err| {
             with_slot_not_found_context(
                 err,
-                format_args!(
-                    "requested slot {}, slot offsets [{}, {})",
-                    path.slot_index, query.from, query.to
-                ),
+                format_args!("requested slot {slot_index}, slot offsets [{from}, {to})"),
             )
         })
+    })
+    .await
+    .map_err(|e| internal(format!("slot range lookup task failed: {e}")))??;
+    Ok(Json(response))
 }
 
 fn internal(msg: impl Into<String>) -> ApiError {

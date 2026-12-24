@@ -87,47 +87,56 @@ pub async fn get_price(
     };
 
     // Cascade gating and fee inputs must come from the same snapshot.
-    let tree = state.block_tree.read();
-    if !publish {
-        let epoch_snapshot = tree.canonical_epoch_snapshot();
-        let cascade_active = state
-            .config
-            .consensus
-            .hardforks
-            .cascade_for_epoch(&epoch_snapshot)
-            .is_active();
-        if !cascade_active {
-            return Err((
-                format!(
-                    "{:?} ledger not available: Cascade hardfork not active",
-                    data_ledger
-                ),
-                StatusCode::BAD_REQUEST,
-            )
-                .into());
+    // Acquire `block_tree.read()` on the blocking pool so a writer on the tree
+    // cannot stall the Actix worker thread.
+    let block_tree = state.block_tree.clone();
+    let config = state.config.clone();
+    let (ema, latest_block_timestamp_secs, tip_height) = tokio::task::spawn_blocking(move || {
+        let tree = block_tree.read();
+        if !publish {
+            let epoch_snapshot = tree.canonical_epoch_snapshot();
+            let cascade_active = config
+                .consensus
+                .hardforks
+                .cascade_for_epoch(&epoch_snapshot)
+                .is_active();
+            if !cascade_active {
+                return Err(ApiError::from((
+                    format!(
+                        "{:?} ledger not available: Cascade hardfork not active",
+                        data_ledger
+                    ),
+                    StatusCode::BAD_REQUEST,
+                )));
+            }
+
+            if config.consensus.hardforks.cascade.is_none() {
+                return Err(ApiError::from((
+                    "Cascade hardfork not configured",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )));
+            }
         }
 
-        if state.config.consensus.hardforks.cascade.is_none() {
-            return Err((
-                "Cascade hardfork not configured",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
-                .into());
-        }
-    }
-
-    // Get the latest EMA for pricing calculations from the canonical chain
-    let (canonical, _) = tree.get_canonical_chain();
-    let last_block_entry = canonical
-        .last()
-        .ok_or(("Empty canonical chain", StatusCode::BAD_REQUEST))?;
-    let ema = tree
-        .get_ema_snapshot(&last_block_entry.block_hash())
-        .ok_or(("EMA snapshot not available", StatusCode::BAD_REQUEST))?;
-    // Convert block timestamp from millis to seconds for hardfork params
-    let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
-    let tip_height = last_block_entry.height();
-    drop(tree);
+        // Get the latest EMA for pricing calculations from the canonical chain
+        let (canonical, _) = tree.get_canonical_chain();
+        let last_block_entry = canonical
+            .last()
+            .ok_or_else(|| ApiError::from(("Empty canonical chain", StatusCode::BAD_REQUEST)))?;
+        let ema = tree
+            .get_ema_snapshot(&last_block_entry.block_hash())
+            .ok_or_else(|| {
+                ApiError::from(("EMA snapshot not available", StatusCode::BAD_REQUEST))
+            })?;
+        // Convert block timestamp from millis to seconds for hardfork params
+        let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
+        let tip_height = last_block_entry.height();
+        Ok((ema, latest_block_timestamp_secs, tip_height))
+    })
+    .await
+    .map_err(|e| ApiError::Internal {
+        err: format!("price snapshot task failed: {e}"),
+    })??;
 
     let next_block_height = tip_height + 1;
 

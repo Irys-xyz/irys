@@ -27,9 +27,12 @@ pub async fn compute_transaction_status(
         (Some(metadata), _) if metadata.included_height().is_some() => {
             let included_height = metadata.included_height().unwrap();
 
-            let block_index = block_index_guard.read();
-            // Check if the block has been migrated to index
-            let is_finalized = block_index.get_item(included_height).is_some();
+            // `BlockIndex::get_item` reads MDBX synchronously: keep it off async/Actix workers.
+            let block_index_guard = block_index_guard.clone();
+            let is_finalized = tokio::task::spawn_blocking(move || {
+                block_index_guard.read().get_item(included_height).is_some()
+            })
+            .await?;
 
             if is_finalized {
                 Ok(Some(TransactionStatusResponse::finalized(
