@@ -615,6 +615,55 @@ impl Ledgers {
         }
     }
 
+    /// Returns the slot slice for `ledger`, or `None` if `ledger` is not
+    /// currently active (e.g. a Cascade term ledger before activation).
+    pub fn try_get_slots(&self, ledger: DataLedger) -> Option<&[LedgerSlot]> {
+        match ledger {
+            DataLedger::Publish => Some(self.perm.get_slots().as_slice()),
+            DataLedger::Submit | DataLedger::OneYear | DataLedger::ThirtyDay => self
+                .term
+                .iter()
+                .find(|l| l.ledger_id == ledger as u32)
+                .map(|l| l.get_slots().as_slice()),
+        }
+    }
+
+    /// Returns `true` if `ledger` is active and has at least one slot marked `is_expired`.
+    pub fn has_any_expired_slot(&self, ledger: DataLedger) -> bool {
+        self.try_get_slots(ledger)
+            .is_some_and(|slots| slots.iter().any(|slot| slot.is_expired))
+    }
+
+    /// Returns `true` if any allocated slot of `ledger` overlapping the half-open
+    /// ledger chunk range `[start_chunk, end_chunk)` is marked `is_expired`.
+    ///
+    /// Returns `false` if `ledger` is not currently active, the range is empty,
+    /// `chunks_per_slot == 0`, or the range lies entirely past the allocated slots.
+    pub fn is_chunk_range_expired(
+        &self,
+        ledger: DataLedger,
+        start_chunk: u64,
+        end_chunk: u64,
+        chunks_per_slot: u64,
+    ) -> bool {
+        if end_chunk <= start_chunk || chunks_per_slot == 0 {
+            return false;
+        }
+        let Some(slots) = self.try_get_slots(ledger) else {
+            return false;
+        };
+        let Ok(first) = usize::try_from(start_chunk / chunks_per_slot) else {
+            return false;
+        };
+        if first >= slots.len() {
+            return false;
+        }
+        let last = usize::try_from((end_chunk - 1) / chunks_per_slot)
+            .unwrap_or(usize::MAX)
+            .min(slots.len() - 1);
+        slots[first..=last].iter().any(|slot| slot.is_expired)
+    }
+
     /// Mutable counterpart of [`get_slots`]: the slot `Vec` backing `ledger`.
     fn slots_mut(&mut self, ledger: DataLedger) -> &mut Vec<LedgerSlot> {
         match ledger {

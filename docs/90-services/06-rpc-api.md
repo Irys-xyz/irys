@@ -199,12 +199,18 @@ A packed response includes `packingFormat` and `packingIterations`: the packing
 that produced `bytes`. A client unpacks with these values. A node first checks
 that they match the packing of the partition's assignment.
 
-## Transaction receipt: `GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}`
+## Transaction receipt: `GET /v1/tx/{tx_id}/receipt?ledger=...`
 
-This public route returns a transaction inclusion receipt. `ledger` is
-required. Use `submit` for the first inclusion block. Use `publish` for the
-promotion block. Receipts are available only for the Submit and Publish
-ledgers. Term-ledger receipts are not supported.
+This public route returns a transaction inclusion receipt for any data ledger.
+`ledger` is required and accepts canonical names, hyphenated/display aliases,
+or numeric ledger IDs:
+
+- Publish (promotion block): `publish` or `0`
+- Submit (first inclusion block for Publish uploads): `submit` or `1`
+- OneYear (term ledger): `one_year`, `one-year`, or `10`
+- ThirtyDay (term ledger): `thirty_day`, `thirty-day`, `one_month`, `one-month`, or `20`
+
+Any other `ledger` value returns `400 Bad Request`.
 
 The receipt is verified against a trusted version 2 canonical block hash and
 static chain geometry using its mandatory `BlockHeaderProof` (see
@@ -337,6 +343,14 @@ tree from the transaction headers.
   transaction returns `chunk range is past the end of the transaction`. A range
   whose stored paths are not all on this node returns
   `this node does not store a chunk path for every chunk in the range`.
+- `410`: On a chunk-range request, the requested range overlaps an expired
+  term-ledger slot in the canonical epoch snapshot (`"code": "slot_expired"`,
+  message `requested chunk range overlaps an expired term-ledger slot`). This
+  applies to ranges wholly inside an expired slot as well as ranges of a
+  straddling transaction that cross from an expired slot into a still-live slot.
+  Plain receipts (without `chunk_start`/`chunk_end`) still return `200` after
+  expiry, and ranged requests wholly within a still-live slot of a straddling
+  transaction continue to return `200`.
 - `500`: Receipt construction fails, a required
   transaction header is unavailable, a chunk-path read fails, or another
   internal error occurs. A missing path is not a 500.
