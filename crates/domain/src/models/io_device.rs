@@ -46,17 +46,15 @@ pub fn detect_io_device(
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let dev = std::fs::metadata(path).map(|m| m.dev()).unwrap_or(0);
-        (
-            IoDeviceId::FsDevice(dev),
-            media_override.unwrap_or(MediaClass::Nvme),
-        )
+        let id = std::fs::metadata(path)
+            .map(|m| IoDeviceId::FsDevice(m.dev()))
+            .unwrap_or_else(|_| fallback_fs_device_id(path));
+        (id, media_override.unwrap_or(MediaClass::Nvme))
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
         (
-            IoDeviceId::FsDevice(0),
+            fallback_fs_device_id(path),
             media_override.unwrap_or(MediaClass::Nvme),
         )
     }
@@ -262,5 +260,13 @@ mod tests {
 
         let (_, media_nvme) = detect_io_device(&a, Some(MediaClass::Nvme));
         assert_eq!(media_nvme, MediaClass::Nvme);
+
+        // Distinct non-existent paths must not collapse to the same fallback ID.
+        let missing_a = root.path().join("does_not_exist_a");
+        let missing_b = root.path().join("does_not_exist_b");
+        assert_ne!(
+            fallback_fs_device_id(&missing_a),
+            fallback_fs_device_id(&missing_b)
+        );
     }
 }

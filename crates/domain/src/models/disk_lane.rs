@@ -4321,6 +4321,18 @@ impl HddDevice {
         self.arbiter_cv.notify_all();
     }
 
+    /// Wait until any in-flight or queued recalls on a previous stopped
+    /// coordinator drain before rebinding modules to a fresh `HddDevice`.
+    fn wait_for_active_recalls_to_drain(&self) {
+        let mut state = lock_unpoison(&self.arbiter_mu);
+        while state.active_recall || !state.queue.is_empty() {
+            state = self
+                .arbiter_cv
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     /// Phase-aligned recall wave gating for `hdd_recall_min_interval_ms`.
     /// All SMs sharing this HDD admit or skip the same VDF `global_step`
     /// together (both accepted and rejected decisions are cached), and stale
@@ -4406,6 +4418,21 @@ impl StorageModule {
         if prepared.is_empty() {
             return Ok(None);
         }
+        // Drain any lingering recalls on a prior stopped `HddDevice` before
+        // rebinding so a stop-join-restart sequence cannot overlap recalls
+        // across two arbiters on the same spindle.
+        let mut prior_devices: Vec<Arc<HddDevice>> = Vec::new();
+        for module in &prepared {
+            if let Some(old) = module.disk.hdd_device_cloned()
+                && !prior_devices.iter().any(|d| Arc::ptr_eq(d, &old))
+            {
+                prior_devices.push(old);
+            }
+        }
+        for old in prior_devices {
+            old.wait_for_active_recalls_to_drain();
+        }
+
         let device = HddDevice::new(device_id);
         for module in &prepared {
             module.disk.attach_hdd_device(Arc::clone(&device));
@@ -4540,6 +4567,13 @@ fn hdd_device_lane_pass(
         did_work = true;
     }
 
+    // 2b. Commit any parked module whose durable deadline has elapsed (full
+    // quantum, aged-out partial Entropy, or paced uncovered retry) before
+    // Priority-1 Data so continuous Data ingest cannot starve sibling commits.
+    if commit_due_parked_modules(device, modules, HDD_PARTIAL_ENTROPY_MAX_AGE) {
+        did_work = true;
+    }
+
     // 3. Priority 1: Foreground Data sweeps, Data writes, and due parked Data.
     if let Some(idx) = pick_sm_with_data_work(modules, *data_cursor) {
         *data_cursor = (idx + 1) % modules.len();
@@ -4575,13 +4609,6 @@ fn hdd_device_lane_pass(
             }
         }
         return did_work;
-    }
-
-    // 3b. Commit any parked module whose durable deadline has elapsed (full
-    // quantum, aged-out partial Entropy, or paced uncovered retry) so sibling
-    // producers cannot leave a module's parked bytes non-durable indefinitely.
-    if commit_due_parked_modules(device, modules, HDD_PARTIAL_ENTROPY_MAX_AGE) {
-        return true;
     }
 
     // 4. Priority 2: Data-ledger Entropy packing (active data ledgers first).
@@ -4799,6 +4826,14 @@ fn pick_sm_with_entropy_work(
     None
 }
 
+fn hdd_parked_entropy_age_cap(modules: &[Arc<StorageModule>]) -> Duration {
+    if any_sm_has_entropy_sub_extent(modules) {
+        HDD_PARTIAL_ENTROPY_MAX_AGE
+    } else {
+        Duration::ZERO
+    }
+}
+
 fn wait_until_hdd_lane_event(
     device: &HddDevice,
     modules: &[Arc<StorageModule>],
@@ -4811,6 +4846,7 @@ fn wait_until_hdd_lane_event(
         {
             return device.wake.epoch();
         }
+        let entropy_age_cap = hdd_parked_entropy_age_cap(modules);
         // Filter non-zero durations *before* taking the minimum so a zero
         // `read_grace_remaining` on a retry-delayed module can never mask its
         // positive `write_retry_remaining` deadline.
@@ -4824,7 +4860,7 @@ fn wait_until_hdd_lane_event(
                         .then(|| sm.read_grace_remaining())
                         .flatten(),
                     (!retry_blocked)
-                        .then(|| sm.hdd_parked_commit_remaining(HDD_PARTIAL_ENTROPY_MAX_AGE))
+                        .then(|| sm.hdd_parked_commit_remaining(entropy_age_cap))
                         .flatten(),
                 ]
             })
@@ -4853,6 +4889,7 @@ fn wait_until_hdd_lane_event(
 }
 
 fn hdd_lane_has_ready_work(modules: &[Arc<StorageModule>]) -> bool {
+    let entropy_age_cap = hdd_parked_entropy_age_cap(modules);
     modules.iter().any(|sm| {
         if sm.is_sync_locked() {
             return false;
@@ -4865,7 +4902,7 @@ fn hdd_lane_has_ready_work(modules: &[Arc<StorageModule>]) -> bool {
         }
         sm.has_pending_chunk_type(ChunkType::Data)
             || sm.has_pending_chunk_type(ChunkType::Entropy)
-            || sm.hdd_parked_commit_remaining(Duration::ZERO) == Some(Duration::ZERO)
+            || sm.hdd_parked_commit_remaining(entropy_age_cap) == Some(Duration::ZERO)
             || (sm.disk.sweep_lock_free() && sm.disk.disk_available() && sm.has_ready_disk_span())
             || (sm.disk.sweep_lock_free() && sm.memory_entropy_can_fold())
     })

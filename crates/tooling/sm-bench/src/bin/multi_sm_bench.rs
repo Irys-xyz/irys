@@ -159,6 +159,12 @@ fn main() -> Result<()> {
             args.chunks_per_sm
         );
         eyre::ensure!(args.recall_chunks > 0, "--recall-chunks must be >= 1");
+        eyre::ensure!(
+            args.prepop_chunks as u64 >= args.recall_chunks,
+            "--prepop-chunks ({}) must be >= --recall-chunks ({}) for mixed workload",
+            args.prepop_chunks,
+            args.recall_chunks
+        );
     }
     let modules = open_modules(&args)?;
 
@@ -191,7 +197,14 @@ fn main() -> Result<()> {
                 while !sm.has_pending_room() {
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                let _ = sm.write_entropy_chunk(PartitionChunkOffset(off), pad.clone(), ident);
+                match sm.write_entropy_chunk(PartitionChunkOffset(off), pad.clone(), ident) {
+                    irys_domain::EntropyWrite::Queued => {}
+                    irys_domain::EntropyWrite::Rejected(reason) => {
+                        eyre::bail!(
+                            "prepop entropy rejected at offset {off}: {reason:?} (use a fresh --dir)"
+                        );
+                    }
+                }
             }
             sm.force_sync_pending_chunks()?;
         }

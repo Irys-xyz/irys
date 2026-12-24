@@ -6283,7 +6283,12 @@ impl StorageModule {
 
         let min_interval = self.min_durable_interval();
         if let Some(oldest) = oldest_fresh {
-            if fresh_count.saturating_mul(chunk) >= disk_lane::HDD_QUANTUM_BYTES {
+            let ceiling = self.pending_memory_ceiling_bytes();
+            let quantum_target = disk_lane::HDD_QUANTUM_BYTES.min(ceiling);
+            if fresh_count.saturating_mul(chunk) >= quantum_target
+                || self.config.node_config.storage.durable_headroom_permille == 0
+                || self.pending_write_bytes() >= ceiling
+            {
                 return Some(Duration::ZERO);
             }
             let deadline = if min_interval.is_zero() {
