@@ -668,17 +668,18 @@ pub struct StorageSyncConfig {
     /// the disk lane submits no packed write or entropy read, and non-lane
     /// reads, writes, and durable points wait for the recall to finish.
     ///
-    /// Set false when other IO should take priority: packing, data sync,
-    /// and serving then share the disk with the recall read instead of
-    /// waiting for it. The in-flight service-time budget still bounds the
-    /// lane's submitted writes and entropy reads; recall preads are not
-    /// counted against it and may run alongside a full admitted budget.
-    /// Read at module open; a change needs a restart.
+    /// Set false when other IO should take priority: on `Nvme`, packing, data
+    /// sync, and serving then share the disk with the recall read instead of
+    /// waiting for it. On `Hdd`, the shared device lane still yields to recalls
+    /// at 32 MiB sub-extent boundaries to prevent multi-second platter
+    /// head-thrash stalls; use `hdd_recall_min_interval_ms` to cap HDD recall
+    /// duty. Read at module open; a change needs a restart.
     pub recall_io_priority: bool,
-    /// Optional override for automatic rotational/non-rotational block-device
-    /// detection (`Hdd` vs `Nvme`). When `None`, Linux reads
-    /// `/sys/dev/block/<maj>:<min>/queue/rotational` (defaulting to `Nvme` on
-    /// non-Linux hosts). Read at module open; a change needs a restart.
+    /// Optional node-wide override for automatic rotational/non-rotational
+    /// block-device detection (`Hdd` vs `Nvme`). Mixed HDD + NVMe nodes should
+    /// leave this `None` so Linux reads `/sys/dev/block/<maj>:<min>/queue/rotational`
+    /// per storage module (defaulting to `Nvme` on non-Linux hosts). Read at
+    /// module open; a change needs a restart.
     pub media_class_override: Option<MediaClass>,
     /// Minimum monotonic interval (ms) between grouped mining recall waves on
     /// a shared `Hdd` device. `0` (default) recalls on every VDF step. Setting
@@ -2194,6 +2195,17 @@ mod run_mode_tests {
         assert!(StorageSyncConfig::default().recall_io_priority);
         assert!(NodeConfig::testnet().storage.recall_io_priority);
         assert!(NodeConfig::testing().storage.recall_io_priority);
+        // HDD scheduling config defaults and overrides.
+        assert_eq!(parsed.media_class_override, None);
+        assert_eq!(parsed.hdd_recall_min_interval_ms, 0);
+        let hdd: StorageSyncConfig =
+            toml::from_str("media_class_override = \"hdd\"\nhdd_recall_min_interval_ms = 2000")
+                .unwrap();
+        assert_eq!(hdd.media_class_override, Some(MediaClass::Hdd));
+        assert_eq!(hdd.hdd_recall_min_interval_ms, 2000);
+        let nvme: StorageSyncConfig = toml::from_str("media_class_override = \"nvme\"").unwrap();
+        assert_eq!(nvme.media_class_override, Some(MediaClass::Nvme));
+        assert!(toml::from_str::<StorageSyncConfig>("media_class_override = \"tape\"").is_err());
     }
 
     #[test]

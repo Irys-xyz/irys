@@ -149,6 +149,17 @@ fn entropy_identity(sm: &StorageModule) -> EntropyIdentity {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    eyre::ensure!(args.modules > 0, "--modules must be >= 1");
+    eyre::ensure!(args.chunks_per_sm > 0, "--chunks-per-sm must be >= 1");
+    if matches!(args.workload, Workload::Mixed) {
+        eyre::ensure!(
+            args.prepop_chunks <= args.chunks_per_sm,
+            "--prepop-chunks ({}) must be <= --chunks-per-sm ({})",
+            args.prepop_chunks,
+            args.chunks_per_sm
+        );
+        eyre::ensure!(args.recall_chunks > 0, "--recall-chunks must be >= 1");
+    }
     let modules = open_modules(&args)?;
 
     // Start lanes according to `--mode`.
@@ -196,10 +207,12 @@ fn main() -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let entropy_written = Arc::new(AtomicU64::new(0));
+    let entropy_rejected = Arc::new(AtomicU64::new(0));
     let data_written = Arc::new(AtomicU64::new(0));
     let recall_latencies_us = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
     let recall_ticks = Arc::new(AtomicU64::new(0));
     let recall_missed = Arc::new(AtomicU64::new(0));
+    let recall_errors = Arc::new(AtomicU64::new(0));
 
     let started = Instant::now();
     let deadline = started + Duration::from_secs(args.duration_secs);
@@ -209,6 +222,7 @@ fn main() -> Result<()> {
         for (idx, sm) in modules.iter().enumerate() {
             let stop = Arc::clone(&stop);
             let entropy_written = Arc::clone(&entropy_written);
+            let entropy_rejected = Arc::clone(&entropy_rejected);
             let data_written = Arc::clone(&data_written);
             let max_off = args.chunks_per_sm;
             let workload = args.workload;
@@ -228,9 +242,15 @@ fn main() -> Result<()> {
                         sm.write_chunk(PartitionChunkOffset(off), buf.clone(), ChunkType::Data);
                         data_written.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        let _ =
-                            sm.write_entropy_chunk(PartitionChunkOffset(off), buf.clone(), ident);
-                        entropy_written.fetch_add(1, Ordering::Relaxed);
+                        match sm.write_entropy_chunk(PartitionChunkOffset(off), buf.clone(), ident)
+                        {
+                            irys_domain::EntropyWrite::Queued => {
+                                entropy_written.fetch_add(1, Ordering::Relaxed);
+                            }
+                            irys_domain::EntropyWrite::Rejected(_) => {
+                                entropy_rejected.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                     off += 1;
                 }
@@ -246,6 +266,7 @@ fn main() -> Result<()> {
             let lats = Arc::clone(&recall_latencies_us);
             let ticks = Arc::clone(&recall_ticks);
             let missed = Arc::clone(&recall_missed);
+            let recall_errors = Arc::clone(&recall_errors);
             let recall_modules = modules.clone();
             let interval = Duration::from_millis(args.recall_interval_ms.max(1));
             let prepop = args.prepop_chunks;
@@ -271,9 +292,15 @@ fn main() -> Result<()> {
                         .collect();
                     std::thread::scope(|rs| {
                         for (sm, off) in recall_modules.iter().zip(offsets) {
+                            let recall_errors = Arc::clone(&recall_errors);
                             rs.spawn(move || {
                                 let range = partition_chunk_offset_ii!(off, off + rchunks - 1);
-                                let _ = sm.read_recall_chunks(range);
+                                match sm.read_recall_chunks(range) {
+                                    Ok(batch) if batch.chunks.len() == rchunks as usize => {}
+                                    Ok(_) | Err(_) => {
+                                        recall_errors.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                             });
                         }
                     });
@@ -290,6 +317,17 @@ fn main() -> Result<()> {
         }
         stop.store(true, Ordering::Relaxed);
     });
+
+    let rejected = entropy_rejected.load(Ordering::Relaxed);
+    let r_errs = recall_errors.load(Ordering::Relaxed);
+    eyre::ensure!(
+        rejected == 0,
+        "{rejected} entropy writes were rejected (reuse a fresh --dir)"
+    );
+    eyre::ensure!(
+        r_errs == 0,
+        "{r_errs} recall reads failed or returned short"
+    );
 
     // Force-sync all SMs so every counted chunk is 100% durable on disk + RocksDB.
     for sm in &modules {

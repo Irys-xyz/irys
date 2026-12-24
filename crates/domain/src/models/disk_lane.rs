@@ -61,9 +61,9 @@ pub(super) const WRITE_RUN_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Sequential per-SM write quantum on a shared rotational HDD (`128 MiB`).
 /// Live Exos X22 benchmarks (`2c-128M`) already saturate the platter at
-/// 234.5 MiB/s with 2× less latency than 256 MiB, and `128 MiB < 240 MiB`
-/// (`HDD_SM_ENTROPY_CEILING_BYTES`) so producers can buffer the next quantum
-/// without stalling while the current quantum commits.
+/// 234.5 MiB/s with 2× less latency than 256 MiB, and `2 * 128 MiB = 256 MiB`
+/// fits inside `HDD_SM_ENTROPY_CEILING_BYTES` so producers can buffer a full
+/// next quantum without stalling while the current quantum commits.
 pub(super) const HDD_QUANTUM_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Sub-extent writeback slice (`32 MiB`) cleaned with
@@ -72,20 +72,28 @@ pub(super) const HDD_QUANTUM_BYTES: u64 = 128 * 1024 * 1024;
 /// admission and 720.9 ms max recall completion (0 missed ticks at 2 s).
 pub(super) const HDD_WRITEBACK_EXTENT_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Single sequential `pwrite` extent cap on HDD (`16 MiB`, QD 1).
-pub(super) const HDD_WRITE_RUN_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Single sequential `pwrite` extent cap on HDD (`32 MiB`, QD 1), matching
+/// `HDD_WRITEBACK_EXTENT_BYTES` so each contiguous 32 MiB sub-extent issues
+/// one `pwrite` and one `sync_file_range(WRITE | WAIT_AFTER)`.
+pub(super) const HDD_WRITE_RUN_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Per-SM pending byte ceiling on a shared HDD (`288 MiB`), holding a full
-/// `256 MiB` quantum plus `32–48 MiB` of guaranteed `Data` headroom.
-pub(super) const HDD_SM_PENDING_CEILING_BYTES: u64 = 288 * 1024 * 1024;
+/// Per-SM pending byte ceiling on a shared HDD (`304 MiB`), holding two full
+/// `128 MiB` entropy quanta (`256 MiB`) plus `48 MiB` of guaranteed `Data`
+/// headroom.
+pub(super) const HDD_SM_PENDING_CEILING_BYTES: u64 = 304 * 1024 * 1024;
 
-/// Per-SM pending `Entropy` cap on a shared HDD (`240 MiB`), leaving `48 MiB`
-/// reserved for foreground `Data` writes.
-pub(super) const HDD_SM_ENTROPY_CEILING_BYTES: u64 = 240 * 1024 * 1024;
+/// Per-SM pending `Entropy` cap on a shared HDD (`256 MiB`), leaving `48 MiB`
+/// reserved for foreground `Data` writes while allowing a full `128 MiB` next
+/// quantum to buffer behind a parked `128 MiB` quantum.
+pub(super) const HDD_SM_ENTROPY_CEILING_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Foreground `Data` backlog across an HDD that preempts an active capacity
 /// packing quantum at the next 32 MiB sub-extent boundary.
 pub(super) const HDD_DATA_PREEMPT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum age a partial parked `Entropy` quantum may wait while sibling SMs
+/// continue feeding full sub-extents before taking a durable point.
+const HDD_PARTIAL_ENTROPY_MAX_AGE: Duration = Duration::from_secs(5);
 /// Head movement charged for one more in-flight command.
 const SEEK_US: u64 = 2_600;
 /// Quiet-drive media rate used to weigh in-flight bytes.
@@ -481,7 +489,7 @@ pub(super) struct DiskGate {
     recall_io_priority: bool,
     /// Shared rotational HDD coordinator when this module shares an HDD lane.
     /// `None` on NVMe or standalone unit-test modules.
-    hdd_device: std::sync::OnceLock<Arc<HddDevice>>,
+    hdd_device: Mutex<Option<Arc<HddDevice>>>,
     wake: DiskWake,
     queue: Mutex<SweepQueue>,
     sweep_busy: Mutex<()>,
@@ -872,7 +880,7 @@ impl DiskGate {
             io_exclusive: AtomicUsize::new(0),
             recall_flush_owed: AtomicBool::new(false),
             recall_io_priority,
-            hdd_device: std::sync::OnceLock::new(),
+            hdd_device: Mutex::new(None),
             wake: DiskWake::new(),
             queue: Mutex::new(SweepQueue::default()),
             sweep_busy: Mutex::new(()),
@@ -1094,25 +1102,33 @@ impl DiskGate {
         self.notify_hdd_wake();
     }
 
+    fn hdd_device_cloned(&self) -> Option<Arc<HddDevice>> {
+        lock_unpoison(&self.hdd_device).clone()
+    }
+
     pub(super) fn notify_hdd_wake(&self) {
-        if let Some(dev) = self.hdd_device.get() {
+        if let Some(dev) = self.hdd_device_cloned() {
             dev.wake.notify();
         }
     }
 
     pub(super) fn attach_hdd_device(&self, device: Arc<HddDevice>) {
-        let _ = self.hdd_device.set(device);
+        *lock_unpoison(&self.hdd_device) = Some(device);
+    }
+
+    pub(super) fn detach_hdd_device(&self) {
+        *lock_unpoison(&self.hdd_device) = None;
     }
 
     pub(super) fn hdd_lane_attached(&self) -> bool {
-        self.hdd_device.get().is_some()
+        lock_unpoison(&self.hdd_device).is_some()
     }
 
     pub(super) fn hdd_recall_step_allowed(&self, global_step: u64, min_interval_ms: u64) -> bool {
         if min_interval_ms == 0 {
             return true;
         }
-        match self.hdd_device.get() {
+        match self.hdd_device_cloned() {
             Some(dev) => dev.recall_step_allowed(global_step, min_interval_ms),
             None => true,
         }
@@ -1207,7 +1223,7 @@ impl DiskGate {
     }
 
     pub(super) fn begin_recall(&self) -> RecallHold<'_> {
-        let hdd_guard = self.hdd_device.get().map(HddDevice::begin_recall);
+        let hdd_guard = self.hdd_device_cloned().map(|dev| dev.begin_recall());
         let mut guard = self.lock_wake();
         // Do not count this recall yet. The owed window has to submit, and a
         // recall waiter would make that submit wait for this recall.
@@ -1306,12 +1322,14 @@ impl DiskGate {
     }
 
     fn finish_op(&self, bytes: u64) {
-        let _guard = self.lock_wake();
+        let guard = self.lock_wake();
         let prev = self.disk_ops.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(prev > 0);
         let prev_bytes = self.inflight_bytes.fetch_sub(bytes, Ordering::SeqCst);
         debug_assert!(prev_bytes >= bytes);
         self.wake.notify_locked();
+        drop(guard);
+        self.notify_hdd_wake();
     }
 
     fn begin_exclusive_io(&self) {
@@ -1322,10 +1340,12 @@ impl DiskGate {
     }
 
     fn end_exclusive_io(&self) {
-        let _guard = self.lock_wake();
+        let guard = self.lock_wake();
         let prev = self.io_exclusive.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(prev > 0);
         self.wake.notify_locked();
+        drop(guard);
+        self.notify_hdd_wake();
     }
 
     /// The mutex is taken only after in-flight calls have returned.
@@ -1420,14 +1440,13 @@ impl DiskGate {
     }
 
     fn try_sweep_busy(&self) -> Option<SweepBusy<'_>> {
-        let wake = self.wake.clone();
         let guard = match self.sweep_busy.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => return None,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
         Some(SweepBusy {
-            wake,
+            gate: self,
             guard: Some(guard),
         })
     }
@@ -1436,30 +1455,35 @@ impl DiskGate {
 /// Holds the sweep lock. Releasing it wakes waiters, so a caller that found
 /// the lock taken can sleep on the condvar until this sweep returns.
 struct SweepBusy<'a> {
-    wake: DiskWake,
+    gate: &'a DiskGate,
     guard: Option<MutexGuard<'a, ()>>,
 }
 
 impl Drop for SweepBusy<'_> {
     fn drop(&mut self) {
         self.guard.take();
-        self.wake.notify();
+        self.gate.wake.notify();
+        self.gate.notify_hdd_wake();
     }
 }
 
 impl Drop for WriteHold<'_> {
     fn drop(&mut self) {
-        let _guard = self.gate.lock_wake();
+        let guard = self.gate.lock_wake();
         self.gate.write_holds.fetch_sub(1, Ordering::SeqCst);
         self.gate.wake.notify_locked();
+        drop(guard);
+        self.gate.notify_hdd_wake();
     }
 }
 
 impl Drop for RecallHold<'_> {
     fn drop(&mut self) {
-        let _guard = self.gate.lock_wake();
+        let guard = self.gate.lock_wake();
         self.gate.recall_waiters.fetch_sub(1, Ordering::SeqCst);
         self.gate.wake.notify_locked();
+        drop(guard);
+        self.gate.notify_hdd_wake();
     }
 }
 
@@ -4114,11 +4138,24 @@ pub struct HddDevice {
 struct RecallArbiterState {
     lane_running: bool,
     lane_yielded: bool,
+    stop_requested: bool,
     active_recall: bool,
     next_ticket: u64,
+    /// Exclusive ticket watermark for the current yielded recall wave so
+    /// newly arriving recalls wait for the next 32 MiB write boundary instead
+    /// of starving writes and WAL handoffs indefinitely.
+    wave_limit: Option<u64>,
     queue: std::collections::VecDeque<u64>,
     last_wave_step: Option<u64>,
     last_wave_at: Option<Instant>,
+    /// Bounded cache of `(global_step, admitted)` decisions so every SM on
+    /// this spindle makes the exact same admit/skip decision for a step even
+    /// when `min_interval` expires mid-wave.
+    step_decisions: std::collections::VecDeque<(u64, bool)>,
+    #[cfg(test)]
+    concurrent_recalls: usize,
+    #[cfg(test)]
+    max_concurrent_recalls: usize,
 }
 
 struct HddRecallGuard {
@@ -4129,10 +4166,17 @@ impl Drop for HddRecallGuard {
     fn drop(&mut self) {
         let mut state = lock_unpoison(&self.device.arbiter_mu);
         state.active_recall = false;
-        let empty = state.queue.is_empty();
+        #[cfg(test)]
+        {
+            state.concurrent_recalls = state.concurrent_recalls.saturating_sub(1);
+        }
+        let wave_done = state.queue.is_empty()
+            || state
+                .wave_limit
+                .is_some_and(|lim| state.queue.front().is_none_or(|&t| t >= lim));
         self.device.arbiter_cv.notify_all();
         drop(state);
-        if empty {
+        if wave_done {
             self.device.wake.notify();
         }
     }
@@ -4147,11 +4191,18 @@ impl HddDevice {
             arbiter_mu: Mutex::new(RecallArbiterState {
                 lane_running: false,
                 lane_yielded: false,
+                stop_requested: false,
                 active_recall: false,
                 next_ticket: 0,
+                wave_limit: None,
                 queue: std::collections::VecDeque::new(),
                 last_wave_step: None,
                 last_wave_at: None,
+                step_decisions: std::collections::VecDeque::new(),
+                #[cfg(test)]
+                concurrent_recalls: 0,
+                #[cfg(test)]
+                max_concurrent_recalls: 0,
             }),
             arbiter_cv: Condvar::new(),
         })
@@ -4163,6 +4214,11 @@ impl HddDevice {
 
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let mut state = lock_unpoison(&self.arbiter_mu);
+            state.stop_requested = true;
+            self.arbiter_cv.notify_all();
+        }
         self.wake.notify();
     }
 
@@ -4170,12 +4226,18 @@ impl HddDevice {
         self.stop.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    fn max_concurrent_recalls(&self) -> usize {
+        lock_unpoison(&self.arbiter_mu).max_concurrent_recalls
+    }
+
     /// Dual-mode FIFO recall admission.
     ///
     /// When the HDD device lane is running, wakes the lane and waits until the
-    /// lane yields (with zero SM locks held) and this caller is at the head of
-    /// the FIFO queue. When `!lane_running` (tests or shutdown), self-admits
-    /// immediately while still serializing 1 recall at a time.
+    /// lane yields (with zero SM locks held), this caller is at the head of
+    /// the FIFO queue, and its ticket is inside the current wave watermark.
+    /// When `!lane_running` (tests or shutdown), self-admits immediately while
+    /// still serializing 1 recall at a time.
     fn begin_recall(self: &Arc<Self>) -> HddRecallGuard {
         let mut state = lock_unpoison(&self.arbiter_mu);
         let ticket = state.next_ticket;
@@ -4188,7 +4250,8 @@ impl HddDevice {
         let mut state = lock_unpoison(&self.arbiter_mu);
         while state.active_recall
             || state.queue.front() != Some(&ticket)
-            || (state.lane_running && !state.lane_yielded)
+            || (state.lane_running
+                && (!state.lane_yielded || state.wave_limit.is_some_and(|limit| ticket >= limit)))
         {
             state = self
                 .arbiter_cv
@@ -4197,6 +4260,12 @@ impl HddDevice {
         }
         state.queue.pop_front();
         state.active_recall = true;
+        #[cfg(test)]
+        {
+            state.concurrent_recalls += 1;
+            state.max_concurrent_recalls =
+                state.max_concurrent_recalls.max(state.concurrent_recalls);
+        }
         drop(state);
 
         HddRecallGuard {
@@ -4210,58 +4279,94 @@ impl HddDevice {
         state.active_recall || !state.queue.is_empty()
     }
 
-    /// Pause the HDD device lane (with zero SM locks held) until all queued
-    /// recalls on this spindle drain back-to-back, 1 SM at a time.
+    /// Pause the HDD device lane (with zero SM locks held) until the wave of
+    /// recalls already queued at entry drains back-to-back, 1 SM at a time.
+    ///
+    /// Bounded by a ticket watermark (`wave_limit`) so continuous mining
+    /// arrivals cannot starve writes or WAL handoffs, and exits promptly on
+    /// `request_stop()` once any in-progress recall finishes.
     fn yield_for_recalls(&self) {
         let mut state = lock_unpoison(&self.arbiter_mu);
-        if !state.active_recall && state.queue.is_empty() {
+        if (!state.active_recall && state.queue.is_empty()) || state.stop_requested {
             return;
         }
+        let limit = state.next_ticket;
+        state.wave_limit = Some(limit);
         state.lane_yielded = true;
         self.arbiter_cv.notify_all();
-        while state.active_recall || !state.queue.is_empty() {
+        while state.active_recall
+            || (!state.stop_requested && state.queue.front().is_some_and(|&t| t < limit))
+        {
             state = self
                 .arbiter_cv
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
         state.lane_yielded = false;
+        state.wave_limit = None;
     }
 
     fn on_lane_start(&self) {
         let mut state = lock_unpoison(&self.arbiter_mu);
         state.lane_running = true;
         state.lane_yielded = false;
+        state.wave_limit = None;
     }
 
     fn on_lane_exit(&self) {
         let mut state = lock_unpoison(&self.arbiter_mu);
         state.lane_running = false;
         state.lane_yielded = false;
+        state.wave_limit = None;
         self.arbiter_cv.notify_all();
     }
 
     /// Phase-aligned recall wave gating for `hdd_recall_min_interval_ms`.
     /// All SMs sharing this HDD admit or skip the same VDF `global_step`
-    /// together so they never phase-desync into continuous 1 Hz interruption.
+    /// together (both accepted and rejected decisions are cached), and stale
+    /// slightly-older steps cannot hijack the next wave window.
     fn recall_step_allowed(&self, global_step: u64, min_interval_ms: u64) -> bool {
+        const DECISION_CACHE_CAP: usize = 16;
+        const STALE_STEP_WINDOW: u64 = 32;
+
         if min_interval_ms == 0 {
             return true;
         }
         let min_interval = Duration::from_millis(min_interval_ms);
         let mut state = lock_unpoison(&self.arbiter_mu);
-        if state.last_wave_step == Some(global_step) {
-            return true;
-        }
-        if state
-            .last_wave_at
-            .is_none_or(|last| last.elapsed() >= min_interval)
+        if let Some(&(_, admitted)) = state
+            .step_decisions
+            .iter()
+            .find(|&&(step, _)| step == global_step)
         {
+            return admitted;
+        }
+        let record =
+            |decisions: &mut std::collections::VecDeque<(u64, bool)>, step: u64, admitted: bool| {
+                if decisions.len() >= DECISION_CACHE_CAP {
+                    decisions.pop_front();
+                }
+                decisions.push_back((step, admitted));
+            };
+        // Reject slightly-older out-of-order steps so a lagging SM cannot
+        // consume the next wave window and suppress the current step. Large
+        // backward jumps (e.g. VDF reset on deep reorg) are still allowed.
+        if let Some(prev) = state.last_wave_step
+            && global_step < prev
+            && prev - global_step < STALE_STEP_WINDOW
+        {
+            record(&mut state.step_decisions, global_step, false);
+            return false;
+        }
+        let admitted = state
+            .last_wave_at
+            .is_none_or(|last| last.elapsed() >= min_interval);
+        if admitted {
             state.last_wave_step = Some(global_step);
             state.last_wave_at = Some(Instant::now());
-            return true;
         }
-        false
+        record(&mut state.step_decisions, global_step, admitted);
+        admitted
     }
 }
 
@@ -4286,8 +4391,8 @@ impl StorageModule {
     /// Start one shared HDD device lane for all `modules` backed by `device_id`.
     ///
     /// Returns `Ok(None)` if `modules` is empty or every module already has a
-    /// running lane. On spawn error, clears `lane_started` on all prepared
-    /// modules before returning.
+    /// running lane. On spawn error, detaches the device, clears `lane_started`,
+    /// and wakes any handoff waiters before returning.
     pub fn spawn_hdd_device_lane(
         device_id: crate::io_device::IoDeviceId,
         modules: Vec<Arc<Self>>,
@@ -4314,7 +4419,9 @@ impl StorageModule {
             Ok(handle) => Ok(Some((device, handle))),
             Err(error) => {
                 for module in &prepared {
+                    module.disk.detach_hdd_device();
                     module.disk.clear_lane();
+                    module.disk.wake_lane_handoff();
                 }
                 Err(error)
             }
@@ -4360,6 +4467,59 @@ fn hdd_lane_stop_requested(device: &HddDevice, modules: &[Arc<StorageModule>]) -
     device.stop_requested() || modules.iter().all(|m| m.disk.stop_requested())
 }
 
+fn service_pending_handoffs(device: &HddDevice, modules: &[Arc<StorageModule>]) -> bool {
+    let mut did_work = false;
+    for module in modules {
+        if hdd_lane_stop_requested(device, modules) {
+            return did_work;
+        }
+        if module.disk.lane_request_pending() && !module.is_sync_locked() {
+            module.service_lane_handoff();
+            did_work = true;
+            if device.recalls_pending() {
+                device.yield_for_recalls();
+            }
+        }
+    }
+    did_work
+}
+
+fn commit_due_parked_modules(
+    device: &HddDevice,
+    modules: &[Arc<StorageModule>],
+    max_entropy_age: Duration,
+) -> bool {
+    let mut did_work = false;
+    for module in modules {
+        if hdd_lane_stop_requested(device, modules) {
+            return did_work;
+        }
+        if !module.disk.write_retry_pending()
+            && !module.is_sync_locked()
+            && module.hdd_parked_commit_remaining(max_entropy_age) == Some(Duration::ZERO)
+        {
+            match module.finish_hdd_durable_point() {
+                Ok(true) => {
+                    module.disk.clear_write_retry();
+                    did_work = true;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(
+                        "Couldn't finish HDD durable point for storage_module {}: {error}",
+                        module.id
+                    );
+                    module.disk.arm_write_retry();
+                }
+            }
+            if device.recalls_pending() {
+                device.yield_for_recalls();
+            }
+        }
+    }
+    did_work
+}
+
 fn hdd_device_lane_pass(
     device: &HddDevice,
     modules: &[Arc<StorageModule>],
@@ -4369,27 +4529,18 @@ fn hdd_device_lane_pass(
 ) -> bool {
     let mut did_work = false;
 
-    // 1. Drain any queued mining recalls with zero SM locks held.
+    // 1. Drain any queued mining recall wave with zero SM locks held.
     if device.recalls_pending() {
         device.yield_for_recalls();
         did_work = true;
     }
 
-    // 2. Service external handoffs (force sync / interval persist).
-    for module in modules {
-        if hdd_lane_stop_requested(device, modules) {
-            return did_work;
-        }
-        if module.disk.lane_request_pending() {
-            module.service_lane_handoff();
-            did_work = true;
-            if device.recalls_pending() {
-                device.yield_for_recalls();
-            }
-        }
+    // 2. Service external handoffs (force sync / interval persist / index sync).
+    if service_pending_handoffs(device, modules) {
+        did_work = true;
     }
 
-    // 3. Priority 1: Foreground Data sweeps and Data writes across all SMs.
+    // 3. Priority 1: Foreground Data sweeps, Data writes, and due parked Data.
     if let Some(idx) = pick_sm_with_data_work(modules, *data_cursor) {
         *data_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
@@ -4401,16 +4552,42 @@ fn hdd_device_lane_pass(
         if device.recalls_pending() {
             device.yield_for_recalls();
         }
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Data, false) {
-            did_work = true;
+        if sm.has_pending_chunk_type(ChunkType::Data) {
+            if run_hdd_write_quantum(device, modules, sm, ChunkType::Data, false) {
+                did_work = true;
+            }
+        } else if sm.has_fresh_parked_data()
+            && sm.hdd_parked_commit_remaining(HDD_PARTIAL_ENTROPY_MAX_AGE) == Some(Duration::ZERO)
+        {
+            match sm.finish_hdd_durable_point() {
+                Ok(true) => {
+                    sm.disk.clear_write_retry();
+                    did_work = true;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(
+                        "Couldn't commit parked HDD Data for storage_module {}: {error}",
+                        sm.id
+                    );
+                    sm.disk.arm_write_retry();
+                }
+            }
         }
         return did_work;
+    }
+
+    // 3b. Commit any parked module whose durable deadline has elapsed (full
+    // quantum, aged-out partial Entropy, or paced uncovered retry) so sibling
+    // producers cannot leave a module's parked bytes non-durable indefinitely.
+    if commit_due_parked_modules(device, modules, HDD_PARTIAL_ENTROPY_MAX_AGE) {
+        return true;
     }
 
     // 4. Priority 2: Data-ledger Entropy packing (active data ledgers first).
     // Prefer an SM that has at least one 32 MiB sub-extent ready so a trickle
     // producer on a data-ledger SM does not force tiny flushes while sibling
-    // SMs have full 256 MiB quanta queued.
+    // SMs have full 128 MiB quanta queued.
     if let Some(idx) = pick_sm_with_entropy_work(
         modules,
         *ledger_entropy_cursor,
@@ -4458,37 +4635,19 @@ fn hdd_device_lane_pass(
         return did_work;
     }
 
-    // 6. Flush any remaining parked written_ahead tail (e.g. after a preempted
-    // quantum or idle tail).
-    for module in modules {
-        if module.has_written_ahead() && !module.disk.write_retry_pending() {
-            match module.finish_hdd_durable_point() {
-                Ok(true) => {
-                    module.disk.clear_write_retry();
-                    did_work = true;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::error!(
-                        "Couldn't finish HDD durable point for storage_module {}: {error}",
-                        module.id
-                    );
-                    module.disk.arm_write_retry();
-                }
-            }
-            if device.recalls_pending() {
-                device.yield_for_recalls();
-            }
-        }
+    // 6. Idle tail: flush any remaining fresh parked bytes (while still pacing
+    // uncovered-only entries by `>= 250 ms`).
+    if commit_due_parked_modules(device, modules, Duration::ZERO) {
+        did_work = true;
     }
 
     did_work
 }
 
-/// Write up to `HDD_QUANTUM_BYTES` (256 MiB) of `chunk_type` for `sm` in
-/// `HDD_WRITEBACK_EXTENT_BYTES` (32 MiB) sub-extents, yielding to recalls
-/// between every 32 MiB step with zero SM locks held, then committing one
-/// boundary durable point (`fdatasync` + RocksDB commit).
+/// Write up to `HDD_QUANTUM_BYTES` (128 MiB) of `chunk_type` for `sm` in
+/// `HDD_WRITEBACK_EXTENT_BYTES` (32 MiB) sub-extents, yielding to recalls and
+/// sibling handoffs between every 32 MiB step with zero SM locks held, then
+/// committing a boundary durable point (`fdatasync` + RocksDB commit) when due.
 fn run_hdd_write_quantum(
     device: &HddDevice,
     modules: &[Arc<StorageModule>],
@@ -4506,8 +4665,7 @@ fn run_hdd_write_quantum(
         if device.recalls_pending() {
             device.yield_for_recalls();
         }
-        if sm.disk.lane_request_pending() {
-            sm.service_lane_handoff();
+        if service_pending_handoffs(device, modules) {
             did_work = true;
         }
         if preempt_for_data && aggregate_hdd_data_backlog_bytes(modules) >= HDD_DATA_PREEMPT_BYTES {
@@ -4541,14 +4699,19 @@ fn run_hdd_write_quantum(
         device.yield_for_recalls();
     }
 
-    // Commit at quantum boundary for Data (always) or for Entropy once parked
-    // bytes reach a full quantum (or when no sibling SM has a full sub-extent
-    // ready). This avoids tiny partial-quantum fsync storms when a producer
-    // briefly runs dry mid-quantum.
-    let should_commit = chunk_type == ChunkType::Data
-        || sm.written_ahead_bytes() >= HDD_QUANTUM_BYTES
-        || !any_sm_has_entropy_sub_extent(modules);
-    if should_commit && sm.has_written_ahead() {
+    // Commit at quantum boundary once parked bytes are due (full 128 MiB
+    // quantum, elapsed Data durable interval, or idle Entropy tail when no
+    // sibling SM has a full 32 MiB sub-extent ready). Uncovered-only entries
+    // stay paced so missing placements never spin `fdatasync` + RocksDB.
+    let idle_entropy = chunk_type == ChunkType::Entropy && !any_sm_has_entropy_sub_extent(modules);
+    let max_entropy_age = if idle_entropy {
+        Duration::ZERO
+    } else {
+        HDD_PARTIAL_ENTROPY_MAX_AGE
+    };
+    let should_commit = !sm.is_sync_locked()
+        && sm.hdd_parked_commit_remaining(max_entropy_age) == Some(Duration::ZERO);
+    if should_commit {
         match sm.finish_hdd_durable_point() {
             Ok(true) => {
                 sm.disk.clear_write_retry();
@@ -4568,10 +4731,14 @@ fn run_hdd_write_quantum(
     did_work
 }
 
+/// Actionable queued (not yet parked) `Data` bytes across unlocked, non-retry
+/// modules on this HDD. Excluding `written_ahead` prevents parked Data from
+/// triggering a preemption livelock against Entropy.
 fn aggregate_hdd_data_backlog_bytes(modules: &[Arc<StorageModule>]) -> u64 {
     modules
         .iter()
-        .map(|sm| sm.pending_data_backlog_bytes())
+        .filter(|sm| !sm.disk.write_retry_pending() && !sm.is_sync_locked())
+        .map(|sm| sm.pending_queued_data_bytes())
         .fold(0_u64, u64::saturating_add)
 }
 
@@ -4583,8 +4750,13 @@ fn pick_sm_with_data_work(modules: &[Arc<StorageModule>], start: usize) -> Optio
         if sm.disk.write_retry_pending() || sm.is_sync_locked() {
             continue;
         }
+        let parked_data_due = sm.has_fresh_parked_data()
+            && sm.hdd_parked_commit_remaining(HDD_PARTIAL_ENTROPY_MAX_AGE) == Some(Duration::ZERO);
+        let sweep_ready =
+            sm.disk.sweep_lock_free() && sm.disk.disk_available() && sm.has_ready_disk_span();
         if sm.has_pending_chunk_type(ChunkType::Data)
-            || sm.has_ready_disk_span()
+            || parked_data_due
+            || sweep_ready
             || (sm.disk.sweep_lock_free() && sm.memory_entropy_can_fold())
         {
             return Some(idx);
@@ -4639,14 +4811,24 @@ fn wait_until_hdd_lane_event(
         {
             return device.wake.epoch();
         }
+        // Filter non-zero durations *before* taking the minimum so a zero
+        // `read_grace_remaining` on a retry-delayed module can never mask its
+        // positive `write_retry_remaining` deadline.
         let timeout = modules
             .iter()
-            .filter_map(|sm| {
-                [sm.disk.write_retry_remaining(), sm.read_grace_remaining()]
-                    .into_iter()
-                    .flatten()
-                    .min()
+            .flat_map(|sm| {
+                let retry_blocked = sm.disk.write_retry_pending() || sm.is_sync_locked();
+                [
+                    sm.disk.write_retry_remaining(),
+                    (!retry_blocked)
+                        .then(|| sm.read_grace_remaining())
+                        .flatten(),
+                    (!retry_blocked)
+                        .then(|| sm.hdd_parked_commit_remaining(HDD_PARTIAL_ENTROPY_MAX_AGE))
+                        .flatten(),
+                ]
             })
+            .flatten()
             .filter(|delay| !delay.is_zero())
             .min();
         if timeout.is_none() && hdd_lane_has_ready_work(modules) {
@@ -4672,14 +4854,20 @@ fn wait_until_hdd_lane_event(
 
 fn hdd_lane_has_ready_work(modules: &[Arc<StorageModule>]) -> bool {
     modules.iter().any(|sm| {
-        sm.disk.lane_request_pending()
-            || (!sm.disk.write_retry_pending()
-                && !sm.is_sync_locked()
-                && (sm.has_pending_chunk_type(ChunkType::Data)
-                    || sm.has_pending_chunk_type(ChunkType::Entropy)
-                    || sm.has_written_ahead()
-                    || sm.has_ready_disk_span()
-                    || (sm.disk.sweep_lock_free() && sm.memory_entropy_can_fold())))
+        if sm.is_sync_locked() {
+            return false;
+        }
+        if sm.disk.lane_request_pending() {
+            return true;
+        }
+        if sm.disk.write_retry_pending() {
+            return false;
+        }
+        sm.has_pending_chunk_type(ChunkType::Data)
+            || sm.has_pending_chunk_type(ChunkType::Entropy)
+            || sm.hdd_parked_commit_remaining(Duration::ZERO) == Some(Duration::ZERO)
+            || (sm.disk.sweep_lock_free() && sm.disk.disk_available() && sm.has_ready_disk_span())
+            || (sm.disk.sweep_lock_free() && sm.memory_entropy_can_fold())
     })
 }
 
@@ -6420,11 +6608,58 @@ mod tests {
         Ok(())
     }
 
+    fn hdd_span_fixture(prefix: &str, chunks: u64) -> eyre::Result<(TempDir, StorageModule)> {
+        let tmp_dir = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix(prefix)
+            .with_tracing()
+            .build();
+        let cs = 32;
+        let last = u32::try_from(chunks.saturating_sub(1)).expect("hdd span fixture");
+        let node_config = NodeConfig {
+            consensus: ConsensusOptions::Custom(ConsensusConfig {
+                chunk_size: cs,
+                num_chunks_in_partition: chunks,
+                ..ConsensusConfig::testing()
+            }),
+            storage: StorageSyncConfig {
+                num_writes_before_sync: 1000,
+                entropy_sweep_interval_millis: 60_000,
+                entropy_sweep_max_bytes: cs * chunks,
+                entropy_coalesce_hole_bytes: 0,
+                entropy_read_grace_ms: 0,
+                entropy_read_batch_bytes: cs * chunks,
+                entropy_readahead_bytes: 0,
+                entropy_readahead_cache_bytes: 0,
+                recall_direct_io: false,
+                media_class_override: Some(irys_types::MediaClass::Hdd),
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            },
+            base_directory: tmp_dir.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let config = irys_types::Config::new_with_random_peer_id(node_config);
+        let module = StorageModule::new(
+            &super::super::StorageModuleInfo {
+                id: 0,
+                partition_assignment: Some(irys_types::partition::PartitionAssignment::default()),
+                submodules: vec![(
+                    irys_types::partition_chunk_offset_ii!(0, last),
+                    std::path::PathBuf::from("sub0"),
+                )],
+            },
+            &config,
+        )?;
+        assert_eq!(module.media_class(), irys_types::MediaClass::Hdd);
+        Ok((tmp_dir, module))
+    }
+
     #[test]
     fn hdd_device_lane_shares_one_thread_flushes_and_serializes_recalls() -> eyre::Result<()> {
-        let (_t0, m0) = span_fixture("hdd_shared_0", 8, 8, 0)?;
-        let (_t1, m1) = span_fixture("hdd_shared_1", 8, 8, 0)?;
-        let (_t2, m2) = span_fixture("hdd_shared_2", 8, 8, 0)?;
+        let (_t0, m0) = hdd_span_fixture("hdd_shared_0", 8)?;
+        let (_t1, m1) = hdd_span_fixture("hdd_shared_1", 8)?;
+        let (_t2, m2) = hdd_span_fixture("hdd_shared_2", 8)?;
         let m0 = Arc::new(m0);
         let m1 = Arc::new(m1);
         let m2 = Arc::new(m2);
@@ -6465,7 +6700,7 @@ mod tests {
         );
 
         // Concurrent recalls across all 3 SMs while the lane is running must
-        // serialize cleanly through RecallArbiter without deadlock.
+        // serialize strictly 1-at-a-time through RecallArbiter without deadlock.
         thread::scope(|scope| {
             let h0 = scope.spawn(|| m0.read_recall_chunks(ii(off(0), off(3))));
             let h1 = scope.spawn(|| m1.read_recall_chunks(ii(off(0), off(3))));
@@ -6474,6 +6709,11 @@ mod tests {
             assert_eq!(h1.join().unwrap().unwrap().chunks.len(), 4);
             assert_eq!(h2.join().unwrap().unwrap().chunks.len(), 4);
         });
+        assert_eq!(
+            device.max_concurrent_recalls(),
+            1,
+            "RecallArbiter must serialize recalls to at most 1 concurrent reader"
+        );
 
         device.request_stop();
         handle.join().expect("hdd lane thread exited cleanly");
@@ -6488,8 +6728,8 @@ mod tests {
 
     #[test]
     fn hdd_device_lane_skips_locked_sm_and_wakes_on_release() -> eyre::Result<()> {
-        let (_t0, m0) = span_fixture("hdd_trylock_0", 4, 4, 0)?;
-        let (_t1, m1) = span_fixture("hdd_trylock_1", 4, 4, 0)?;
+        let (_t0, m0) = hdd_span_fixture("hdd_trylock_0", 4)?;
+        let (_t1, m1) = hdd_span_fixture("hdd_trylock_1", 4)?;
         let m0 = Arc::new(m0);
         let m1 = Arc::new(m1);
         let dev_id = crate::io_device::IoDeviceId::BlockDevice {
@@ -6513,7 +6753,7 @@ mod tests {
         );
         assert!(m0.has_pending_writes());
 
-        // Dropping SyncGuard wakes the HDD lane automatically to flush m0.
+        // Dropping SyncGuard releases the mutex *before* waking the HDD lane.
         drop(sync_guard);
         wait_until(
             Duration::from_secs(3),
@@ -6528,17 +6768,71 @@ mod tests {
     }
 
     #[test]
+    fn hdd_device_lane_supports_restart_and_rebind() -> eyre::Result<()> {
+        let (_t0, m0) = hdd_span_fixture("hdd_restart_0", 8)?;
+        let (_t1, m1) = hdd_span_fixture("hdd_restart_1", 8)?;
+        let m0 = Arc::new(m0);
+        let m1 = Arc::new(m1);
+        let dev_id = crate::io_device::IoDeviceId::BlockDevice {
+            major: 8,
+            minor: 96,
+        };
+
+        let (dev1, h1) =
+            StorageModule::spawn_hdd_device_lane(dev_id, vec![Arc::clone(&m0), Arc::clone(&m1)])?
+                .expect("first hdd lane spawned");
+        wait_until(
+            Duration::from_secs(2),
+            ms(2),
+            || m0.disk_lane_running() && m1.disk_lane_running(),
+            "first lane running",
+        );
+        dev1.request_stop();
+        h1.join().expect("first lane exited");
+
+        // Respawn a fresh shared lane on the same Arc<StorageModule>s.
+        let (dev2, h2) =
+            StorageModule::spawn_hdd_device_lane(dev_id, vec![Arc::clone(&m0), Arc::clone(&m1)])?
+                .expect("second hdd lane spawned");
+        m0.write_entropy(0, 0x41);
+        m1.write_entropy(0, 0x42);
+        m0.wake_disk_lane();
+        wait_until(
+            Duration::from_secs(3),
+            ms(5),
+            || !m0.has_pending_writes() && !m1.has_pending_writes(),
+            "restarted HDD lane must wake and drain both SMs",
+        );
+        assert_eq!(m0.read_recall_chunks(ii(off(0), off(0)))?.chunks.len(), 1);
+        assert_eq!(dev2.max_concurrent_recalls(), 1);
+
+        dev2.request_stop();
+        h2.join().expect("second lane exited");
+        Ok(())
+    }
+
+    #[test]
     fn hdd_recall_step_allowed_is_phase_locked_across_modules() {
         let dev = super::HddDevice::new(crate::io_device::IoDeviceId::FsDevice(1));
         assert!(dev.recall_step_allowed(100, 0));
         assert!(dev.recall_step_allowed(101, 0));
 
         // First SM admits step 200; sibling SM on the same step also sees true.
-        assert!(dev.recall_step_allowed(200, 10_000));
-        assert!(dev.recall_step_allowed(200, 10_000));
-        // Next step immediately after is skipped for all SMs on this HDD.
-        assert!(!dev.recall_step_allowed(201, 10_000));
-        assert!(!dev.recall_step_allowed(201, 10_000));
+        assert!(dev.recall_step_allowed(200, 50));
+        assert!(dev.recall_step_allowed(200, 50));
+        // Step 201 is rejected inside the 50 ms window and cached as rejected.
+        assert!(!dev.recall_step_allowed(201, 50));
+        assert!(!dev.recall_step_allowed(201, 50));
+
+        // After the 50 ms window elapses:
+        // - cached step 201 stays rejected (phase-aligned across SMs)
+        // - stale step 199 (< 200) is rejected and must NOT consume the window
+        // - fresh step 202 opens the next wave.
+        thread::sleep(Duration::from_millis(60));
+        assert!(!dev.recall_step_allowed(201, 50));
+        assert!(!dev.recall_step_allowed(199, 50));
+        assert!(dev.recall_step_allowed(202, 50));
+        assert!(dev.recall_step_allowed(202, 50));
     }
 
     #[test]
@@ -6555,8 +6849,8 @@ mod tests {
 
     #[test]
     fn hdd_device_lane_handles_sync_index_registrations_via_handoff() -> eyre::Result<()> {
-        let (_t0, m0) = span_fixture("hdd_sync_idx_0", 4, 4, 0)?;
-        let (_t1, m1) = span_fixture("hdd_sync_idx_1", 4, 4, 0)?;
+        let (_t0, m0) = hdd_span_fixture("hdd_sync_idx_0", 4)?;
+        let (_t1, m1) = hdd_span_fixture("hdd_sync_idx_1", 4)?;
         let m0 = Arc::new(m0);
         let m1 = Arc::new(m1);
         let dev_id = crate::io_device::IoDeviceId::BlockDevice {
@@ -6574,8 +6868,10 @@ mod tests {
             "both SMs must attach to the shared HDD lane",
         );
 
-        // `sync_index_registrations` routes through the shared HDD lane handoff
-        // and completes cleanly without deadlocking.
+        // Both SMs have `MediaClass::Hdd` + attached shared lane, so
+        // `sync_index_registrations` routes through `request_lane_sync_index`.
+        assert_eq!(m0.media_class(), irys_types::MediaClass::Hdd);
+        assert_eq!(m1.media_class(), irys_types::MediaClass::Hdd);
         m0.sync_index_registrations()?;
         m1.sync_index_registrations()?;
 

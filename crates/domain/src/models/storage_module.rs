@@ -2185,10 +2185,10 @@ struct RunMeta {
     oldest: Instant,
 }
 
-/// One `pwrite` of strictly adjacent chunks: same type, same `chunks.dat`,
-/// no hole, and no mix of priorities. A short chunk is its own run.
+/// Guard over `sync_in_progress` that wakes any attached HDD device lane
+/// *after* releasing the mutex so a skipped SM is immediately reconsidered.
 struct SyncGuard<'a> {
-    guard: std::sync::MutexGuard<'a, ()>,
+    guard: Option<std::sync::MutexGuard<'a, ()>>,
     disk: &'a disk_lane::DiskGate,
 }
 
@@ -2196,12 +2196,18 @@ impl<'a> std::ops::Deref for SyncGuard<'a> {
     type Target = std::sync::MutexGuard<'a, ()>;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        self.guard
+            .as_ref()
+            .expect("SyncGuard dereferenced after drop")
     }
 }
 
 impl Drop for SyncGuard<'_> {
     fn drop(&mut self) {
+        // Release the mutex before notifying the HDD lane so the awakened
+        // thread does not observe `try_lock() == WouldBlock` and go back to
+        // sleep.
+        drop(self.guard.take());
         self.disk.notify_hdd_wake();
     }
 }
@@ -2360,7 +2366,12 @@ fn read_recall_run(
 ) -> eyre::Result<()> {
     const _: () = assert!(RECALL_INFLIGHT == 2);
     let pieces = recall_piece_plan_with_split(len, max_chunks, split_for_inflight);
-    for wave in pieces.chunks(RECALL_INFLIGHT) {
+    let wave_width = if split_for_inflight {
+        RECALL_INFLIGHT
+    } else {
+        1
+    };
+    for wave in pieces.chunks(wave_width) {
         let make_item = |&(done, n): &(u64, u64)| {
             let piece = PartitionChunkOffset(start.0 + done as u32);
             let file_offset =
@@ -4255,12 +4266,11 @@ impl StorageModule {
     /// Producers that can outrun the disk (packing) wait for this: the disk
     /// lane drains asynchronously, so `sync_pending_chunks` does not block.
     pub fn has_pending_room(&self) -> bool {
-        if self.media_class == irys_types::MediaClass::Hdd && self.disk.hdd_lane_attached() {
-            let entropy_cap = disk_lane::HDD_SM_ENTROPY_CEILING_BYTES
-                .saturating_mul(self.submodule_count().max(1) as u64);
-            if self.pending_entropy_bytes() >= entropy_cap {
-                return false;
-            }
+        if self.media_class == irys_types::MediaClass::Hdd
+            && self.disk.hdd_lane_attached()
+            && self.pending_entropy_bytes() >= disk_lane::HDD_SM_ENTROPY_CEILING_BYTES
+        {
+            return false;
         }
         self.pending_write_bytes() < self.pending_memory_ceiling_bytes()
     }
@@ -5225,7 +5235,7 @@ impl StorageModule {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         SyncGuard {
-            guard,
+            guard: Some(guard),
             disk: &self.disk,
         }
     }
@@ -6186,7 +6196,7 @@ impl StorageModule {
             && self.disk.hdd_lane_attached()
             && storage.max_pending_write_bytes.is_none()
         {
-            base.max(disk_lane::HDD_SM_PENDING_CEILING_BYTES.saturating_mul(submodules.max(1)))
+            base.max(disk_lane::HDD_SM_PENDING_CEILING_BYTES)
         } else {
             base
         }
@@ -6202,12 +6212,6 @@ impl StorageModule {
         count.saturating_mul(chunk)
     }
 
-    pub(super) fn written_ahead_bytes(&self) -> u64 {
-        let chunk = self.config.consensus.chunk_size;
-        let pending = self.pending_writes.read().unwrap();
-        (pending.written_ahead.len() as u64).saturating_mul(chunk)
-    }
-
     pub(super) fn is_sync_locked(&self) -> bool {
         matches!(
             self.sync_in_progress.try_lock(),
@@ -6220,19 +6224,81 @@ impl StorageModule {
         pending.values().any(|(_, chunk_type)| *chunk_type == kind)
     }
 
-    pub(super) fn pending_data_backlog_bytes(&self) -> u64 {
+    /// Queued (not yet parked) `Data` bytes waiting to be written. Excludes
+    /// `written_ahead` so already-parked Data cannot trigger preemption loops.
+    pub(super) fn pending_queued_data_bytes(&self) -> u64 {
+        self.pending_chunk_type_bytes(ChunkType::Data)
+    }
+
+    /// True when `written_ahead` contains at least one fresh (non-uncovered)
+    /// `Data` chunk waiting for a durable point.
+    pub(super) fn has_fresh_parked_data(&self) -> bool {
+        let pending = self.pending_writes.read().unwrap();
+        pending.written_ahead.iter().any(|(offset, ahead)| {
+            ahead.chunk_type == ChunkType::Data && !pending.skipped_uncovered.contains_key(offset)
+        })
+    }
+
+    /// Time until this module's parked `written_ahead` entries are due for an
+    /// HDD durable point, or `None` if nothing is parked.
+    ///
+    /// - Full quantum (`>= HDD_QUANTUM_BYTES`) of fresh entries: due now.
+    /// - Fresh parked `Data`: batched up to `min_durable_interval_ms` from the
+    ///   oldest parked entry (immediate when `min_durable_interval_ms == 0`).
+    /// - Fresh partial `Entropy`: due after `max_entropy_age` from the oldest
+    ///   parked entry (immediate when `min_durable_interval_ms == 0`).
+    /// - Uncovered-only parked entries: paced by `max(min_durable_interval, 250ms)`
+    ///   so missing placements never spin `fdatasync` + RocksDB in a tight loop.
+    pub(super) fn hdd_parked_commit_remaining(
+        &self,
+        max_entropy_age: Duration,
+    ) -> Option<Duration> {
         let chunk = self.config.consensus.chunk_size;
         let pending = self.pending_writes.read().unwrap();
-        let queued = pending
-            .values()
-            .filter(|(_, chunk_type)| *chunk_type == ChunkType::Data)
-            .count() as u64;
-        let ahead = pending
-            .written_ahead
-            .values()
-            .filter(|ahead| ahead.chunk_type == ChunkType::Data)
-            .count() as u64;
-        queued.saturating_add(ahead).saturating_mul(chunk)
+        if pending.written_ahead.is_empty() {
+            return None;
+        }
+        let mut fresh_count = 0_u64;
+        let mut fresh_data = false;
+        let mut oldest_fresh: Option<Instant> = None;
+        let mut oldest_uncovered: Option<Instant> = None;
+        for (offset, ahead) in &pending.written_ahead {
+            if pending.skipped_uncovered.contains_key(offset) {
+                oldest_uncovered = Some(match oldest_uncovered {
+                    Some(prev) => prev.min(ahead.parked_at),
+                    None => ahead.parked_at,
+                });
+            } else {
+                fresh_count += 1;
+                if ahead.chunk_type == ChunkType::Data {
+                    fresh_data = true;
+                }
+                oldest_fresh = Some(match oldest_fresh {
+                    Some(prev) => prev.min(ahead.parked_at),
+                    None => ahead.parked_at,
+                });
+            }
+        }
+        drop(pending);
+
+        let min_interval = self.min_durable_interval();
+        if let Some(oldest) = oldest_fresh {
+            if fresh_count.saturating_mul(chunk) >= disk_lane::HDD_QUANTUM_BYTES {
+                return Some(Duration::ZERO);
+            }
+            let deadline = if min_interval.is_zero() {
+                Duration::ZERO
+            } else if fresh_data {
+                min_interval
+            } else {
+                min_interval.max(max_entropy_age)
+            };
+            return Some(deadline.saturating_sub(oldest.elapsed()));
+        }
+
+        let oldest = oldest_uncovered?;
+        let retry_pace = min_interval.max(Duration::from_millis(250));
+        Some(retry_pace.saturating_sub(oldest.elapsed()))
     }
 
     fn pending_entropy_bytes(&self) -> u64 {
@@ -6276,26 +6342,24 @@ impl StorageModule {
 
         let write_batch = {
             let pending = self.pending_writes.read().unwrap();
-            let mut candidates: Vec<_> = pending
+            // Sort lightweight keys first and clone only the selected sub-extent
+            // payloads (instead of cloning the full 256 MiB pending queue).
+            let mut keys: Vec<(u64, PartitionChunkOffset)> = pending
                 .iter()
                 .filter(|(_, (_, kind))| *kind == chunk_type)
-                .map(|(offset, state)| {
-                    (
-                        pending.uncovered_retry_seq(offset),
-                        *offset,
-                        state.clone(),
-                        pending.priority_of(offset, state.1),
-                    )
-                })
+                .map(|(offset, _)| (pending.uncovered_retry_seq(offset), *offset))
                 .collect();
-            if candidates.is_empty() {
+            if keys.is_empty() {
                 return Ok(Some(0));
             }
-            candidates.sort_by_key(|(retry_seq, offset, _, _)| (*retry_seq, *offset));
-            candidates.truncate(max_chunks);
-            candidates
-                .into_iter()
-                .map(|(_, offset, state, priority)| (offset, state, priority))
+            keys.sort_unstable();
+            keys.truncate(max_chunks);
+            keys.into_iter()
+                .filter_map(|(_, offset)| {
+                    let state = pending.get(&offset)?;
+                    let priority = pending.priority_of(&offset, state.1);
+                    Some((offset, state.clone(), priority))
+                })
                 .collect::<Vec<_>>()
         };
 
@@ -6882,7 +6946,9 @@ impl StorageModule {
         // covers the flush so an entropy read does not cut in, and it ends
         // before this function returns.
         let _write_hold = self.disk.hold_writes();
-        let max_inflight = if self.disk.lane_running() {
+        let max_inflight = if self.disk.lane_running()
+            && !(self.media_class == irys_types::MediaClass::Hdd && self.disk.hdd_lane_attached())
+        {
             disk_lane::INFLIGHT_WRITES
         } else {
             1

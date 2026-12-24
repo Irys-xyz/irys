@@ -81,20 +81,37 @@ pub(crate) fn sync_file_range_blocking(file: &File, offset: u64, len: u64) -> st
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd as _;
-        let flags = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-        // SAFETY: `file` is a valid open descriptor for the duration of this call.
-        let rc = unsafe {
-            libc::sync_file_range(
-                file.as_raw_fd(),
-                offset as libc::off64_t,
-                len as libc::off64_t,
-                flags,
+        let off = libc::off64_t::try_from(offset).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "sync_file_range offset overflows off64_t",
             )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+        })?;
+        let nbytes = libc::off64_t::try_from(len).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "sync_file_range length overflows off64_t",
+            )
+        })?;
+        if off.checked_add(nbytes).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "sync_file_range offset + length overflows off64_t",
+            ));
         }
-        Ok(())
+        let flags = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        loop {
+            // SAFETY: `file` is a valid open descriptor for the duration of this call.
+            let rc = unsafe { libc::sync_file_range(file.as_raw_fd(), off, nbytes, flags) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -103,13 +120,23 @@ pub(crate) fn sync_file_range_blocking(file: &File, offset: u64, len: u64) -> st
     }
 }
 
+/// Stable non-zero fallback device id derived from the path when `stat` fails,
+/// so unrelated un-stat-able paths do not accidentally collapse onto one shared
+/// HDD lane when `media_class_override = Some(MediaClass::Hdd)`.
+fn fallback_fs_device_id(path: &Path) -> IoDeviceId {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    IoDeviceId::FsDevice(hasher.finish().max(1))
+}
+
 #[cfg(target_os = "linux")]
 fn detect_linux(path: &Path, media_override: Option<MediaClass>) -> (IoDeviceId, MediaClass) {
     use std::os::unix::fs::MetadataExt as _;
 
     let Ok(meta) = std::fs::metadata(path) else {
         return (
-            IoDeviceId::FsDevice(0),
+            fallback_fs_device_id(path),
             media_override.unwrap_or(MediaClass::Nvme),
         );
     };
@@ -117,7 +144,10 @@ fn detect_linux(path: &Path, media_override: Option<MediaClass>) -> (IoDeviceId,
     let major = libc::major(dev);
     let minor = libc::minor(dev);
 
-    // Anonymous / virtual filesystems (tmpfs, overlayfs, fuse) have major == 0.
+    // Anonymous / virtual filesystems (tmpfs, overlayfs, fuse, and Btrfs/ZFS
+    // subvolumes/datasets) report `major == 0`. Without a real block-device
+    // major/minor in `/sys/dev/block`, fall back to `FsDevice(st_dev)` and
+    // `Nvme` unless overridden.
     if major == 0 {
         return (
             IoDeviceId::FsDevice(dev),
@@ -148,7 +178,7 @@ fn detect_linux(path: &Path, media_override: Option<MediaClass>) -> (IoDeviceId,
 
 #[cfg(target_os = "linux")]
 fn resolve_parent_block_device(mut major: u32, mut minor: u32) -> (u32, u32) {
-    for _ in 0..4 {
+    for _ in 0..16 {
         let sys_dir = format!("/sys/dev/block/{major}:{minor}");
         let sys_path = Path::new(&sys_dir);
         if !sys_path.exists() {
