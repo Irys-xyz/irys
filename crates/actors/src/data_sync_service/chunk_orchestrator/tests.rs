@@ -2751,3 +2751,133 @@ async fn term_ledger_orchestrator_handles_block_without_ledger_entry() {
         );
     }
 }
+
+#[test_log::test(tokio::test)]
+async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
+    // Reproduce the Submit write-frontier starvation deadlock:
+    // - Submit SM (`prioritizes_write_frontier() == true`) with 256 migrated
+    //   offsets and a tight hot-work budget (`pending_limit = 4`).
+    // - A 4-chunk tx is indexed far behind the frontier at offsets 10..=13 with
+    //   all 4 chunk bodies sitting in local `irys_cache_data`.
+    // - Offsets 14..=255 are un-uploaded `Entropy` holes, and due `Delayed`
+    //   peer retries sit at the write frontier 252..=255.
+    let mut fx = Fixture::builder(256)
+        .ledger(DataLedger::Submit)
+        .total_chunks(256)
+        .pending_limit(4)
+        .build();
+    let tx = fx.signed_tx(4, 0x77);
+    index_tx_at(&fx.sm, &tx, 10, 13);
+    cache_bodies_at(&fx.db, &tx, &[0, 1, 2, 3]);
+
+    let now = Instant::now();
+    // Seed due Delayed frontier holes that would otherwise compete for wake_delayed slots.
+    for frontier in 252..=255_u32 {
+        fx.orch.chunk_requests.insert(
+            off(frontier),
+            ChunkRequest {
+                excluded: HashSet::new(),
+                request_state: ChunkRequestState::Delayed { retry_at: now },
+                attempt_count: 1,
+                retry_round: 1,
+                ready_since: now,
+                local_cache_miss: true,
+                local_miss_retry_at: None,
+                body_in_ingress: false,
+                expected_placement: None,
+            },
+        );
+    }
+
+    // Tick 1: half of the 4 hot slots (2) drain directly from CachedChunksIndex
+    // ahead of delayed retries and the write frontier, and dispatch immediately
+    // into the storage module's pending write buffer without touching any peer.
+    fx.orch.populate_request_queue_at(now);
+    assert!(fx.orch.dispatch_next());
+    assert!(
+        fx.fetcher.request_log.read().unwrap().is_empty(),
+        "local cache drain must not issue network requests"
+    );
+    let written_tick_1: Vec<u32> = (10..=13_u32)
+        .filter(|&o| fx.sm.is_data_write_pending_at(off(o)))
+        .collect();
+    assert_eq!(
+        written_tick_1.len(),
+        2,
+        "first tick should drain cache_drain_budget (2) cached offsets immediately"
+    );
+
+    // Flush each batch so completed offsets free hot slots; subsequent ticks
+    // must drain the remaining cached offsets even while frontier retries stay
+    // due and undispatched frontier holes hold the other half of the hot budget.
+    fx.sm.force_sync_pending_chunks().expect("sync tick 1");
+    for _ in 0..3 {
+        fx.orch.populate_request_queue_at(now);
+        assert!(fx.orch.dispatch_next());
+        fx.sm.force_sync_pending_chunks().expect("sync next tick");
+        if (10..=13_u32).all(|o| fx.sm.is_data_chunk_durable_at(off(o))) {
+            break;
+        }
+    }
+    for o in 10..=13_u32 {
+        assert!(
+            fx.sm.is_data_chunk_durable_at(off(o)),
+            "cached Submit offset {o} must drain to durable Data without frontier starvation"
+        );
+    }
+
+    // Also verify a previously-Delayed offset whose body later lands in
+    // `irys_cache_data` is woken directly without waiting for its 60s backoff.
+    let late_tx = fx.signed_tx(1, 0x88);
+    index_tx_at(&fx.sm, &late_tx, 50, 50);
+    fx.orch.chunk_requests.insert(
+        off(50),
+        ChunkRequest {
+            excluded: HashSet::new(),
+            request_state: ChunkRequestState::Delayed {
+                retry_at: now + Duration::from_secs(60),
+            },
+            attempt_count: 3,
+            retry_round: 3,
+            ready_since: now,
+            local_cache_miss: true,
+            local_miss_retry_at: None,
+            body_in_ingress: false,
+            expected_placement: None,
+        },
+    );
+    cache_bodies_at(&fx.db, &late_tx, &[0]);
+    fx.orch.populate_request_queue_at(now);
+    assert_eq!(*fx.state(50), ChunkRequestState::Pending);
+    assert!(fx.orch.dispatch_next());
+    assert!(fx.sm.is_data_write_pending_at(off(50)));
+
+    // Also verify saturated peers + an un-uploaded write frontier (max_offset)
+    // cannot head-of-line block locally cached offsets in `ready_offsets`.
+    let mut sat = Fixture::builder(64)
+        .ledger(DataLedger::Submit)
+        .total_chunks(64)
+        .pending_limit(4)
+        .build();
+    let busy_peer = sat.add_peer(42, 9142);
+    // Exhaust all concurrency slots on the only peer.
+    {
+        let mut peers = sat.orch.active_sync_peers.write().unwrap();
+        let pm = peers.get_mut(&busy_peer).unwrap();
+        while pm.stats.available_concurrency() > 0 {
+            pm.stats.record_request_started();
+        }
+    }
+    let cached_tx = sat.signed_tx(2, 0x99);
+    index_tx_at(&sat.sm, &cached_tx, 5, 6);
+    cache_bodies_at(&sat.db, &cached_tx, &[0, 1]);
+    // Frontier offset 63 is un-uploaded Entropy and gets enqueued with `at_front = true`,
+    // yet cached offsets 5..=6 must still sit ahead of it and flush on the first dispatch.
+    sat.orch.populate_request_queue_at(now);
+    assert!(
+        sat.orch.dispatch_next(),
+        "locally cached offsets must not be head-of-line blocked by an un-uploaded frontier when peers are saturated"
+    );
+    assert!(sat.sm.is_data_write_pending_at(off(5)));
+    assert!(sat.sm.is_data_write_pending_at(off(6)));
+}
