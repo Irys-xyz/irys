@@ -1637,21 +1637,32 @@ pub fn create_epoch_snapshot_for_block(
     parent_block_entry: &BlockMetadata,
     consensus_config: &ConsensusConfig,
 ) -> eyre::Result<Arc<EpochSnapshot>> {
+    create_epoch_snapshot_from_parent(
+        block,
+        &parent_block_entry.epoch_snapshot,
+        &parent_block_entry.commitment_snapshot,
+        consensus_config,
+    )
+}
+
+pub fn create_epoch_snapshot_from_parent(
+    block: &IrysBlockHeader,
+    prev_epoch_snapshot: &Arc<EpochSnapshot>,
+    prev_commitment_snapshot: &Arc<CommitmentSnapshot>,
+    consensus_config: &ConsensusConfig,
+) -> eyre::Result<Arc<EpochSnapshot>> {
     let is_epoch_block = block
         .height
         .is_multiple_of(consensus_config.epoch.num_blocks_in_epoch);
 
     if is_epoch_block {
-        let prev_epoch_snapshot = parent_block_entry.epoch_snapshot.clone();
-        let commitments = parent_block_entry
-            .commitment_snapshot
-            .get_epoch_commitments();
-        let mut new_snapshot = (*prev_epoch_snapshot).clone();
+        let commitments = prev_commitment_snapshot.get_epoch_commitments();
+        let mut new_snapshot = (**prev_epoch_snapshot).clone();
         let prev_epoch_block = new_snapshot.epoch_block.clone();
         new_snapshot.perform_epoch_tasks(&Some(prev_epoch_block), block, commitments)?;
         Ok(Arc::new(new_snapshot))
     } else {
-        Ok(parent_block_entry.epoch_snapshot.clone())
+        Ok(prev_epoch_snapshot.clone())
     }
 }
 

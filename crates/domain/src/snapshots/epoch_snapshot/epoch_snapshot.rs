@@ -15,7 +15,7 @@ use irys_types::{
     CommitmentTransaction, ConsensusConfig, IrysAddress,
     hardfork_config::{Activation, Cascade, Delta, ForBlock},
 };
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use tracing::{debug, error, trace, warn};
 
 /// Temporarily track all of the ledger definitions inside the epoch service actor
@@ -210,9 +210,11 @@ impl EpochSnapshot {
             }
 
             // Verify each commitment transaction ID in the ledger has a corresponding commitment
+            let commitment_ids: HashSet<H256> =
+                commitments.iter().map(CommitmentTransaction::id).collect();
             for txid in commitment_ledger.tx_ids.iter() {
                 // If we can't find the commitment transaction for a referenced txid, return an error
-                if !commitments.iter().any(|c| c.id() == *txid) {
+                if !commitment_ids.contains(txid) {
                     return Err(eyre::eyre!(
                         "Missing commitment transaction {} for block {}",
                         txid,
@@ -223,8 +225,9 @@ impl EpochSnapshot {
 
             // Also check the other way around to verify each provided commitment is referenced in
             // the ledger (no extra commitments)
+            let ledger_ids: HashSet<H256> = commitment_ledger.tx_ids.iter().copied().collect();
             for commitment in commitments.iter() {
-                if !commitment_ledger.tx_ids.contains(&commitment.id()) {
+                if !ledger_ids.contains(&commitment.id()) {
                     return Err(eyre::eyre!(
                         "Extra commitment transaction {} not referenced in block {} ledger",
                         commitment.id(),
@@ -718,6 +721,7 @@ impl EpochSnapshot {
         debug!("Processing slot needs for ledger {:?}", &ledger);
         // Get slot needs for the specified ledger
         let slot_needs = self.ledgers.get_slot_needs(ledger);
+        let mut globally_assigned: HashSet<H256> = HashSet::new();
 
         // Iterate over slots that need partitions and assign them
         for (slot_index, num_needed) in slot_needs {
@@ -737,13 +741,16 @@ impl EpochSnapshot {
                 assigned_addresses.insert(pa.miner_address);
             }
 
-            // Create a slot specific view of the capacity partitions
-            let mut slot_capacity_partitions = capacity_partitions.clone();
-
-            // Filter out any mining addresses already in the slot from the slot specific capacity view
-            slot_capacity_partitions.retain(|(_, partition_assignment)| {
-                !assigned_addresses.contains(&partition_assignment.miner_address)
-            });
+            // Create a slot specific view of the capacity partitions, preserving exact order
+            let mut slot_capacity_partitions: Vec<(H256, PartitionAssignment)> =
+                capacity_partitions
+                    .iter()
+                    .filter(|(part_hash, partition_assignment)| {
+                        !globally_assigned.contains(part_hash)
+                            && !assigned_addresses.contains(&partition_assignment.miner_address)
+                    })
+                    .cloned()
+                    .collect();
 
             for _ in 0..num_needed {
                 if slot_capacity_partitions.is_empty() {
@@ -766,8 +773,8 @@ impl EpochSnapshot {
                 slot_capacity_partitions
                     .retain(|(_, part_assign)| part_assign.miner_address != pa.miner_address);
 
-                // Remove the specific assigned partition hash from the global capacity partitions list
-                capacity_partitions.retain(|(part_hash, _)| (*part_hash) != partition_hash);
+                // Record assigned partition hash for batch removal from global capacity partitions
+                globally_assigned.insert(partition_hash);
 
                 // Push the newly assigned partition hash to the appropriate slot
                 // in the ledger
@@ -779,6 +786,10 @@ impl EpochSnapshot {
                 self.ledgers
                     .push_partition_to_slot(ledger, slot_index, partition_hash);
             }
+        }
+
+        if !globally_assigned.is_empty() {
+            capacity_partitions.retain(|(part_hash, _)| !globally_assigned.contains(part_hash));
         }
     }
 
@@ -1065,6 +1076,10 @@ impl EpochSnapshot {
         &mut self,
         commitments: &[CommitmentTransaction],
     ) -> Result<(), EpochSnapshotError> {
+        let mut unassigned_set: HashSet<H256> =
+            self.unassigned_partitions.iter().copied().collect();
+        let mut retired_by_signer: HashMap<IrysAddress, HashSet<H256>> = HashMap::new();
+
         for commitment in commitments {
             let irys_types::CommitmentTypeV2::Unpledge { partition_hash, .. } =
                 &commitment.commitment_type()
@@ -1119,15 +1134,13 @@ impl EpochSnapshot {
                 });
             }
 
-            // Make available for reassignment
-            self.add_to_unassigned_if_absent(ph);
-
-            // Remove pledge entry by targeted partition hash (best-effort)
-            if let Some(entries) = self.commitment_state.pledge_commitments.get_mut(&signer)
-                && let Some(pos) = entries.iter().position(|e| e.partition_hash == Some(ph))
-            {
-                entries.remove(pos);
+            // Make available for reassignment (O(1) dedup preserving insertion order)
+            if unassigned_set.insert(ph) {
+                self.unassigned_partitions.push(ph);
             }
+
+            // Record for batch pledge-entry removal (O(P_signer) instead of O(P_signer^2))
+            retired_by_signer.entry(signer).or_default().insert(ph);
 
             debug!(
                 tx.partition_hash = %ph,
@@ -1135,15 +1148,16 @@ impl EpochSnapshot {
                 "unpledge_retired_to_unassigned"
             );
         }
-        Ok(())
-    }
 
-    /// Adds a partition hash to `unassigned_partitions`.
-    fn add_to_unassigned_if_absent(&mut self, partition_hash: H256) {
-        if self.unassigned_partitions.contains(&partition_hash) {
-            return;
+        for (signer, retired_hashes) in retired_by_signer {
+            if let Some(entries) = self.commitment_state.pledge_commitments.get_mut(&signer) {
+                entries.retain(|e| {
+                    !e.partition_hash
+                        .is_some_and(|ph| retired_hashes.contains(&ph))
+                });
+            }
         }
-        self.unassigned_partitions.push(partition_hash);
+        Ok(())
     }
 
     /// Selects which pending pledges receive the `available` unowned capacity partitions.
@@ -1269,6 +1283,12 @@ impl EpochSnapshot {
         // Packing is fixed here: slot moves and expiry carry this value unchanged.
         let packing = self.active_partition_packing();
 
+        // Build lazy per-signer pledge-id index so lookup is O(1) instead of O(P_signer),
+        // and batch-remove assigned hashes from `unassigned_partitions` once at the end.
+        let mut pledge_idx_by_signer: HashMap<IrysAddress, HashMap<H256, usize>> = HashMap::new();
+        let mut assigned_hashes: HashSet<H256> =
+            HashSet::with_capacity(unassigned_pledges.len().min(unassigned_parts.len()));
+
         // Loop through both lists assigning capacity partitions to pledges
         for pledge in &unassigned_pledges {
             // Get the next available partition hash
@@ -1285,13 +1305,21 @@ impl EpochSnapshot {
                 continue; // No pledges for this signer, skip to next
             };
 
+            let idx_map = pledge_idx_by_signer.entry(pledge.signer).or_insert_with(|| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, entry)| (entry.id, idx))
+                    .collect()
+            });
+
             // Find the specific pledge entry by ID
-            let Some(entry) = entries.iter_mut().find(|entry| entry.id == pledge.id) else {
+            let Some(&entry_idx) = idx_map.get(&pledge.id) else {
                 continue; // Pledge not found, skip to next
             };
 
             // Assign the partition hash to this pledge
-            entry.partition_hash = Some(partition_hash);
+            entries[entry_idx].partition_hash = Some(partition_hash);
 
             // Update partition assignments state to reference the assigned address
             self.partition_assignments.capacity_partitions.insert(
@@ -1310,9 +1338,12 @@ impl EpochSnapshot {
                 &partition_hash, &pledge.signer, &pledge.id
             );
 
-            // Remove the hash from unassigned partitions
+            assigned_hashes.insert(partition_hash);
+        }
+
+        if !assigned_hashes.is_empty() {
             self.unassigned_partitions
-                .retain(|&hash| hash != partition_hash);
+                .retain(|hash| !assigned_hashes.contains(hash));
         }
     }
 
@@ -1907,6 +1938,41 @@ mod tests {
                 .filter(|h| **h == ph)
                 .count();
             assert_eq!(count, 1);
+        }
+        #[test]
+        fn validate_commitments_scales_linearly_at_20k() {
+            let mut config = ConsensusConfig::testing();
+            config.epoch.num_blocks_in_epoch = 10;
+            let mut block_header = IrysBlockHeader::new_mock_header();
+            block_header.height = 10;
+
+            let n = 20_000usize;
+            let mut commitments = Vec::with_capacity(n);
+            let mut tx_ids = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut tx = CommitmentTransaction::new(&config);
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let id = H256::from(bytes);
+                tx.set_id(id);
+                tx_ids.push(id);
+                commitments.push(tx);
+            }
+            block_header.system_ledgers = vec![irys_types::SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment as u32,
+                tx_ids: irys_types::H256List(tx_ids),
+            }];
+
+            let start = std::time::Instant::now();
+            EpochSnapshot::validate_commitments(&block_header, &commitments)
+                .expect("20k commitments should validate cleanly");
+            let elapsed = start.elapsed();
+            eprintln!("validate_commitments(20k, debug): {:?}", elapsed);
+            assert!(
+                elapsed.as_secs() < 2,
+                "validate_commitments(20k) regressed to {:?}",
+                elapsed
+            );
         }
     }
 

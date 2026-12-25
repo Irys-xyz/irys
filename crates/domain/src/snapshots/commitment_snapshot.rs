@@ -6,6 +6,7 @@ use irys_types::CommitmentTypeV1;
 use std::{
     collections::BTreeMap,
     hash::{Hash as _, Hasher as _},
+    sync::Arc,
 };
 use tracing::debug;
 
@@ -24,7 +25,7 @@ pub enum CommitmentSnapshotStatus {
 
 #[derive(Debug, Default, Clone, Hash)]
 pub struct CommitmentSnapshot {
-    pub commitments: BTreeMap<IrysAddress, MinerCommitments>,
+    pub commitments: BTreeMap<IrysAddress, Arc<MinerCommitments>>,
 }
 
 #[derive(Default, Debug, Clone, Hash)]
@@ -265,7 +266,8 @@ impl CommitmentSnapshot {
                 }
 
                 // Store new stake commitment
-                self.commitments.entry(*signer).or_default().stake = Some(commitment_tx.clone());
+                Arc::make_mut(self.commitments.entry(*signer).or_default()).stake =
+                    Some(commitment_tx.clone());
                 CommitmentSnapshotStatus::Accepted
             }
             CommitmentTypeV2::Pledge {
@@ -276,8 +278,9 @@ impl CommitmentSnapshot {
                     return CommitmentSnapshotStatus::Unstaked;
                 }
 
-                // Get or create miner commitments
-                let miner_commitments = self.commitments.entry(*signer).or_default();
+                // Get or create miner commitments (CoW: only clones this signer's entry if shared)
+                let miner_commitments =
+                    Arc::make_mut(self.commitments.entry(*signer).or_default());
 
                 // Disallow pledges while an unstake is in progress
                 if miner_commitments.unstake.is_some() {
@@ -323,7 +326,8 @@ impl CommitmentSnapshot {
                     return CommitmentSnapshotStatus::Unstaked;
                 }
 
-                let miner_commitments = self.commitments.entry(*signer).or_default();
+                let miner_commitments =
+                    Arc::make_mut(self.commitments.entry(*signer).or_default());
                 let Ok(current_pledge_count) =
                     Self::validated_pledge_count(miner_commitments, pledges_in_epoch)
                 else {
@@ -368,7 +372,8 @@ impl CommitmentSnapshot {
                 }
 
                 // Compute effective pledge count (epoch + local - local unpledges)
-                let miner_commitments = self.commitments.entry(*signer).or_default();
+                let miner_commitments =
+                    Arc::make_mut(self.commitments.entry(*signer).or_default());
                 let current_pledge_count =
                     Self::active_pledge_count(miner_commitments, pledges_in_epoch);
                 if current_pledge_count > 0 {
@@ -394,7 +399,8 @@ impl CommitmentSnapshot {
                     return CommitmentSnapshotStatus::Unstaked;
                 }
 
-                let miner_commitments = self.commitments.entry(*signer).or_default();
+                let miner_commitments =
+                    Arc::make_mut(self.commitments.entry(*signer).or_default());
 
                 // Mutual exclusion with Unstake (same epoch-apply failure mode as above).
                 if miner_commitments.unstake.is_some() {
