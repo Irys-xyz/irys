@@ -81,7 +81,6 @@ use nodit::{
 use rayon::prelude::*;
 use reth::chainspec::MIN_TRANSACTION_GAS;
 use reth::revm::primitives::{Address, FixedBytes};
-use reth::rpc::api::EngineApiClient as _;
 use reth::rpc::types::engine::ExecutionPayload;
 use reth_db::Database as _;
 use reth_db::transaction::DbTx as _;
@@ -4068,6 +4067,7 @@ pub enum SubmitPayloadError {
 /// the client's size limit fails locally before any byte is sent; its size is
 /// fixed by the block's payload, so the block is rejected. Every other client
 /// error (connection, IO, timeout, server-side failure) is a local fault.
+#[cfg(test)]
 fn classify_engine_client_error(error: &jsonrpsee_core::client::Error) -> SubmitPayloadError {
     use jsonrpsee_http_client::transport::Error as HttpTransportError;
     if let jsonrpsee_core::client::Error::Transport(source) = error
@@ -4110,10 +4110,23 @@ pub async fn submit_payload_to_reth(
         })?
         .clone();
 
-    // Submit to reth execution layer
-    let engine_api_client = reth_adapter.engine_http_client();
+    // Submit directly to the in-process reth beacon engine handle, matching
+    // block production (`block_producer.rs`). Going through the localhost
+    // jsonrpsee HTTP client previously imposed a 10 MiB request cap that
+    // rejected large valid epoch blocks (e.g. tens of thousands of expiry
+    // refund shadow transactions) even though reth validates them in <1s.
+    let consensus_engine_handle = &reth_adapter.add_ons_handle.beacon_engine_handle;
+    let sidecar_v4 = alloy_rpc_types_engine::ExecutionPayloadSidecar::v4(
+        alloy_rpc_types_engine::CancunPayloadFields::new(
+            block.previous_block_hash.into(),
+            versioned_hashes,
+        ),
+        alloy_rpc_types_engine::PraguePayloadFields::new(RequestsOrHash::Requests(Requests::new(
+            vec![],
+        ))),
+    );
     // Observability for stuck `Syncing`: log a `warn` at the first minute and
-    // again every five minutes thereafter. `Syncing` from `new_payload_v4`
+    // again every five minutes thereafter. `Syncing` from `new_payload`
     // means reth's EL is missing predecessors — distinct from "reth currently
     // validating", which blocks the single call instead of cycling through
     // `Syncing`. No timeout is applied here because we can't cleanly bound
@@ -4123,15 +4136,13 @@ pub async fn submit_payload_to_reth(
     const SYNCING_WARN_REPEAT_EVERY: u32 = 300;
     let mut syncing_iters: u32 = 0;
     loop {
-        let payload_status = engine_api_client
-            .new_payload_v4(
-                payload_v3.clone(),
-                versioned_hashes.clone(),
-                block.previous_block_hash.into(),
-                RequestsOrHash::Requests(Requests::new(vec![])),
-            )
+        let payload_status = consensus_engine_handle
+            .new_payload(ExecutionData {
+                payload: ExecutionPayload::V3(payload_v3.clone()),
+                sidecar: sidecar_v4.clone(),
+            })
             .await
-            .map_err(|e| classify_engine_client_error(&e))?;
+            .map_err(|e| SubmitPayloadError::LocalTransport(e.to_string()))?;
         match payload_status.status {
             alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error } => {
                 return Err(SubmitPayloadError::PayloadRejected(validation_error));

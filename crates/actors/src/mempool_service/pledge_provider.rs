@@ -173,10 +173,10 @@ mod tests {
         let mut commitments = CommitmentSnapshot::default();
         commitments.commitments.insert(
             address,
-            MinerCommitments {
+            Arc::new(MinerCommitments {
                 unpledges,
                 ..MinerCommitments::default()
-            },
+            }),
         );
 
         let mut child = IrysBlockHeader::new_mock_header();
