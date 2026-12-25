@@ -4,24 +4,10 @@ use crate::{
     ConsensusConfig, H256, IrysBlockHeader, U256, UnixTimestamp,
     serialization::unix_timestamp_string_serde,
 };
-use eyre::{Result, ensure};
+use eyre::Result;
+pub use irys_fission_math::PartitionResizeError;
+use irys_fission_math::{Epoch, Legacy, Resize};
 use serde::{Deserialize, Serialize};
-
-/// Why a partition-resize epoch transition is invalid. Consensus errors: an
-/// epoch block hitting one of these is rejected, never a node panic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum PartitionResizeError {
-    /// The rollout assumes existing partitions hold entropy only; activating
-    /// under live ledger data would orphan reserved offsets above the new size.
-    #[error("partition resize requires empty data ledgers at activation")]
-    NonEmptyLedgers,
-    /// Checked arithmetic overflowed. Counts are config-bounded, so reaching
-    /// this means a misconfiguration.
-    #[error("partition resize arithmetic overflow: {0}")]
-    Overflow(&'static str),
-    #[error("chunk size must be nonzero")]
-    ZeroChunkSize,
-}
 
 /// The geometry for children of a particular epoch snapshot. Network/genesis
 /// configuration stays immutable; callers resolve this once from their ancestry.
@@ -91,80 +77,35 @@ impl Fission {
         }
     }
 
-    pub fn validate(&self, config: &ConsensusConfig) -> Result<()> {
-        // Echo and Fission start on different clocks, so this only checks that
-        // Echo is configured. The schedule must still reach Echo's height
-        // before Fission's timestamp.
-        ensure!(
-            config.hardforks.echo.is_some(),
-            "fission requires the echo hardfork to be configured"
-        );
-        ensure!(
-            self.partition_chunks > 0 && self.partition_chunks <= config.num_chunks_in_partition,
-            "partition resize must retain a nonempty prefix of the old partition"
-        );
-        // Conservative chunk count ceiling matching `RelativeChunkOffset(i32)`
-        // and `chunk_index_in_placement`: leaves room for `0..=i32::MAX - 1`
-        // chunk offsets plus a one-past-the-end offset in `i32`.
-        ensure!(
-            self.partition_chunks <= u64::from(i32::MAX as u32),
-            "partition offsets must fit RelativeChunkOffset (i32::MAX)"
-        );
-        ensure!(
-            self.recall_chunks > 0 && self.partition_chunks.is_multiple_of(self.recall_chunks),
-            "resized partition size must be divisible by its nonzero recall size"
-        );
-        ensure!(
-            config
-                .num_chunks_in_recall_range
-                .is_multiple_of(self.recall_chunks),
-            "partition resize recall reduction must be an integer factor"
-        );
-        ensure!(
-            self.recall_chunks <= config.num_chunks_in_recall_range,
-            "partition resize cannot increase the recall size"
-        );
-        ensure!(
-            config.vdf.max_allowed_vdf_fork_steps
-                >= self.partition_chunks.div_ceil(self.recall_chunks),
-            "VDF cache is too small for resized sampling"
-        );
-        ensure!(
-            config.epoch.num_blocks_in_epoch > 0
-                && config.difficulty_adjustment.difficulty_adjustment_interval > 0,
-            "partition resize requires nonzero epoch and difficulty intervals"
-        );
-        ensure!(
-            self.target_ingress_bytes_per_second > 0,
-            "partition resize ingress target must be nonzero"
-        );
-        ensure!(
-            self.entropy_packing_iterations >= config.entropy_packing_iterations,
-            "fission packing iterations ({}) must not be below the legacy count ({})",
-            self.entropy_packing_iterations,
-            config.entropy_packing_iterations
-        );
-        // Config validation does not reject a zero legacy count, so zero stays
-        // invalid even when it is not below that count.
-        ensure!(
-            self.entropy_packing_iterations > 0,
-            "partition resize packing iterations must be nonzero"
-        );
-        self.reserve_chunks(config)?;
-        // `child_cumulative_diff` divides `U256::MAX - diff` by `factor`,
-        // clamps `target` to at least 1, and adds `U256::MAX / target` (and
-        // `next_cumulative_diff` divides `U256::MAX` by `U256::MAX - diff`
-        // directly when `factor == 1`). Requiring `U256::MAX - diff >= 2 * factor`
-        // ensures `target >= 2`, preventing a fixed Fission genesis difficulty
-        // from saturating `cumulative_diff` to `U256::MAX` in a single increment.
-        let factor = config.num_chunks_in_recall_range / self.recall_chunks;
-        let min_gap = U256::from(factor) * U256::from(2);
-        if let Some(diff) = self.activation_difficulty {
-            ensure!(
-                U256::MAX.saturating_sub(diff) >= min_gap,
-                "activation_difficulty must be at least {min_gap} (2 * factor {factor}) below U256::MAX"
-            );
+    fn resize(&self) -> Resize {
+        Resize {
+            partition_chunks: self.partition_chunks,
+            recall_chunks: self.recall_chunks,
+            target_ingress_bytes_per_second: self.target_ingress_bytes_per_second,
+            entropy_packing_iterations: self.entropy_packing_iterations,
+            activation_difficulty: self.activation_difficulty.map(|difficulty| difficulty.0),
         }
+    }
+
+    fn epoch(config: &ConsensusConfig) -> Epoch {
+        Epoch {
+            blocks: config.epoch.num_blocks_in_epoch,
+            block_time: config.difficulty_adjustment.block_time,
+            chunk_size: config.chunk_size,
+        }
+    }
+
+    /// Check resize parameters against the legacy consensus settings.
+    pub fn validate(&self, config: &ConsensusConfig) -> Result<()> {
+        let legacy = Legacy {
+            echo_configured: config.hardforks.echo.is_some(),
+            partition_chunks: config.num_chunks_in_partition,
+            recall_chunks: config.num_chunks_in_recall_range,
+            max_vdf_steps: config.vdf.max_allowed_vdf_fork_steps,
+            adjustment_interval: config.difficulty_adjustment.difficulty_adjustment_interval,
+            entropy_packing_iterations: config.entropy_packing_iterations,
+        };
+        self.resize().validate(&legacy, &Self::epoch(config))?;
         Ok(())
     }
 
@@ -177,17 +118,16 @@ impl Fission {
         height: u64,
         timestamp: UnixTimestamp,
     ) -> bool {
-        height.is_multiple_of(num_blocks_in_epoch) && timestamp >= self.activation_timestamp
+        irys_fission_math::is_activation_block(
+            num_blocks_in_epoch,
+            height,
+            timestamp.as_secs(),
+            self.activation_timestamp.as_secs(),
+        )
     }
 
     pub fn reserve_chunks(&self, config: &ConsensusConfig) -> Result<u64, PartitionResizeError> {
-        let bytes = u128::from(self.target_ingress_bytes_per_second)
-            .checked_mul(u128::from(config.epoch.num_blocks_in_epoch))
-            .and_then(|n| n.checked_mul(u128::from(config.difficulty_adjustment.block_time)))
-            .ok_or(PartitionResizeError::Overflow("ingress reserve"))?;
-        // `Config::validate` rejects `chunk_size == 0` before this can run.
-        u64::try_from(bytes.div_ceil(u128::from(config.chunk_size)))
-            .map_err(|_| PartitionResizeError::Overflow("ingress reserve"))
+        self.resize().reserve_chunks(&Self::epoch(config))
     }
 
     pub fn additional_slots(
@@ -196,11 +136,8 @@ impl Fission {
         allocated_slots: u64,
         config: &ConsensusConfig,
     ) -> Result<u64, PartitionResizeError> {
-        let required = (u128::from(reserved_chunks) + u128::from(self.reserve_chunks(config)?))
-            .div_ceil(u128::from(self.partition_chunks));
-        u64::try_from(required)
-            .map(|required| required.saturating_sub(allocated_slots))
-            .map_err(|_| PartitionResizeError::Overflow("slot requirement"))
+        self.resize()
+            .additional_slots(reserved_chunks, allocated_slots, &Self::epoch(config))
     }
 
     pub fn preserved_id_floor(
@@ -208,24 +145,18 @@ impl Fission {
         count: u64,
         old_partition_chunks: u64,
     ) -> Result<u64, PartitionResizeError> {
-        u64::try_from(
-            (u128::from(count) * u128::from(old_partition_chunks))
-                .div_ceil(u128::from(self.partition_chunks)),
-        )
-        .map_err(|_| PartitionResizeError::Overflow("partition-ID floor"))
+        self.resize()
+            .preserved_id_floor(count, old_partition_chunks)
     }
 
     /// Mining accepts hash >= difficulty, so there are MAX - difficulty + 1
     /// winners; widen that inclusive set, saturating at the entire 256-bit hash
     /// space.
     pub fn scaled_activation_difficulty(&self, difficulty: U256, old_recall_chunks: u64) -> U256 {
-        let factor = U256::from(old_recall_chunks / self.recall_chunks);
-        (U256::MAX - difficulty)
-            .checked_add(U256::from(1))
-            .and_then(|winners| winners.checked_mul(factor))
-            .map_or(U256::zero(), |winners| {
-                U256::MAX - (winners - U256::from(1))
-            })
+        U256(
+            self.resize()
+                .scaled_activation_difficulty(difficulty.0, old_recall_chunks),
+        )
     }
 }
 

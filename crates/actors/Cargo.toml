@@ -6,6 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 irys-data-tree.workspace = true
+irys-ingress-coverage.workspace = true
+irys-fission-math.workspace = true
 irys-types.workspace = true
 irys-utils.workspace = true
 irys-database.workspace = true

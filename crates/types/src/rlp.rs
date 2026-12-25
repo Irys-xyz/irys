@@ -1,88 +1,9 @@
-use bytes::{Buf as _, BufMut as _};
+//! Versioned RLP list helpers.
+pub use irys_rlp_version::{decode_rlp_version, encode_rlp_version_inner};
 
-/// Decodes the top level header, extracts the version, and re-encodes the expected inner header to the returned vec.
-pub fn decode_rlp_version(buf: &mut &[u8]) -> alloy_rlp::Result<(u8, Vec<u8>)> {
-    if buf.is_empty() {
-        return Err(alloy_rlp::Error::InputTooShort);
-    }
-    // decode outer header
-    let alloy_rlp::Header {
-        list,
-        payload_length,
-    } = alloy_rlp::Header::decode(buf)?;
-
-    // validate outer header
-    if !list {
-        return Err(alloy_rlp::Error::UnexpectedString);
-    }
-    // An empty list has no version. Reject it before the version decode, which
-    // would otherwise read bytes that follow the list.
-    if payload_length == 0 || buf.len() < payload_length {
-        return Err(alloy_rlp::Error::InputTooShort);
-    }
-    // decode version from inside the list payload only
-    let mut list_payload = &buf[..payload_length];
-    let version: u8 = alloy_rlp::Decodable::decode(&mut list_payload)?;
-    // A version of 128 or more encodes in two bytes, so use the consumed length.
-    let inner_payload_length = list_payload.len();
-    buf.advance(payload_length - inner_payload_length);
-
-    // encode the inner header
-    // validation will happen in the decode methods for the txs
-    let header = alloy_rlp::Header {
-        list,
-        payload_length: inner_payload_length,
-    };
-
-    let mut tmp = Vec::with_capacity(header.length_with_payload());
-    header.encode(&mut tmp);
-    // TODO: figure out how to remove this copy - we can't overwrite the now-defunct external header as the slice isn't &mut &mut [u8] (unless we're cheeky and use unsafe)
-    // maybe some type that lets us create a modified "view" over the original data?
-
-    // Copy only this value's internal payload. `buf` can also contain the next
-    // RLP value, which must stay outside the reconstructed inner list.
-    tmp.put_slice(&buf[..inner_payload_length]);
-
-    // advance the inner buf by the bytes we're meant to be reading
-    buf.advance(inner_payload_length);
-
-    Ok((version, tmp))
-}
-
-/// Encodes an extra version element into an existing RLP message, re-writing the header to include it. YOU MUST USE decode_rlp_version FOR DECODING
+/// Prefix an encoded list with its version for [`decode_rlp_version`].
 pub fn encode_rlp_version(encoded_inner: Vec<u8>, version: u8, out: &mut dyn bytes::BufMut) {
     encode_rlp_version_inner(&mut &encoded_inner[..], version, out);
-}
-
-/// inner version that uses &mut &[u8]
-/// outer version is for convenience.
-/// Encodes an extra version element into an existing RLP message, re-writing the header to include it. YOU MUST USE decode_rlp_version FOR DECODING
-pub fn encode_rlp_version_inner(
-    encoded_inner: &mut &[u8],
-    version: u8,
-    out: &mut dyn bytes::BufMut,
-) {
-    // decode the inner header and re-write it so we include the version
-    let alloy_rlp::Header {
-        list,
-        payload_length,
-        // decode advances the slice view past the inner header
-    } = alloy_rlp::Header::decode(encoded_inner)
-        // inner header is from trusted encode code
-        .expect("Should be able to decode inner RLP header");
-
-    // A version of 128 or more encodes in two bytes, not one.
-    let payload_length = alloy_rlp::Encodable::length(&version) + payload_length;
-
-    alloy_rlp::Header {
-        list,
-        payload_length,
-    }
-    .encode(out);
-    // encode version, then the remaining inner payload
-    alloy_rlp::Encodable::encode(&version, out);
-    // only encode the remaining buf, minus the inner header
-    out.put_slice(encoded_inner);
 }
 
 #[cfg(test)]

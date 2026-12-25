@@ -1,0 +1,14 @@
+[package]
+name = "fission-resize"
+version = "0.1.0"
+edition = "2024"
+license = "MIT/Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+irys-fission-math = { path = "../../crates/fission-math" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

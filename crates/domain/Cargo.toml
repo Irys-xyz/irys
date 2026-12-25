@@ -12,6 +12,7 @@ test-utils = ["irys-types/test-utils"]
 bench = []
 
 [dependencies]
+irys-drive-verdict.workspace = true
 alloy-core.workspace = true
 atomic-write-file = "0.2"
 derive_more.workspace = true
