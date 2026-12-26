@@ -95,15 +95,17 @@ pub(super) const HDD_DATA_PREEMPT_BYTES: u64 = 32 * 1024 * 1024;
 /// continue feeding full sub-extents before taking a durable point.
 const HDD_PARTIAL_ENTROPY_MAX_AGE: Duration = Duration::from_secs(5);
 
-/// Minimum queued `Data` batch size (`4 MiB`, 16 chunks) for immediate HDD
+/// Minimum queued `Data` batch size (`16 MiB`, 64 chunks) for immediate HDD
 /// dispatch. Smaller young `Data` runs wait up to `HDD_DATA_COALESCE_MAX_GRACE`
 /// so steady `Entropy -> Data` ingress does not fire `persist_write_ahead` WAL
-/// `fdatasync`s on 1–2 chunk runs.
-pub(super) const HDD_DATA_COALESCE_MIN_BYTES: u64 = 4 * 1024 * 1024;
+/// `fdatasync`s every few MiB (live 4-node devnet `iostat` showed `4 MiB`
+/// still spending 24–29% of spindle time in `f_await` barriers). Fits comfortably
+/// inside the `48 MiB` guaranteed per-SM `Data` headroom.
+pub(super) const HDD_DATA_COALESCE_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Maximum coalesce gather window (`250 ms`) for young sub-4 MiB `Data` runs
+/// Maximum coalesce gather window (`500 ms`) for young sub-16 MiB `Data` runs
 /// on a shared HDD lane (clamped to `min_durable_interval_ms`, so `0` in tests).
-const HDD_DATA_COALESCE_MAX_GRACE: Duration = Duration::from_millis(250);
+const HDD_DATA_COALESCE_MAX_GRACE: Duration = Duration::from_millis(500);
 /// Head movement charged for one more in-flight command.
 const SEEK_US: u64 = 2_600;
 /// Quiet-drive media rate used to weigh in-flight bytes.
