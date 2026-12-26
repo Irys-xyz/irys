@@ -19,8 +19,17 @@ fn enqueue_error_status(err: &HttpChunkEnqueueError) -> StatusCode {
     match err {
         HttpChunkEnqueueError::WaitersSaturated
         | HttpChunkEnqueueError::AdmissionTimeout
-        | HttpChunkEnqueueError::CacheFull => StatusCode::SERVICE_UNAVAILABLE,
+        | HttpChunkEnqueueError::CacheFull => StatusCode::TOO_MANY_REQUESTS,
         HttpChunkEnqueueError::ChannelClosed => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn enqueue_error_message(err: &HttpChunkEnqueueError) -> &'static str {
+    match err {
+        HttpChunkEnqueueError::WaitersSaturated
+        | HttpChunkEnqueueError::AdmissionTimeout
+        | HttpChunkEnqueueError::CacheFull => "Too many requests. Please retry later.",
+        HttpChunkEnqueueError::ChannelClosed => "Internal server error",
     }
 }
 
@@ -35,8 +44,8 @@ fn enqueue_error_type(err: &HttpChunkEnqueueError) -> &'static str {
 
 /// Handles the HTTP POST request for adding a chunk to the chunk ingress service.
 /// Returns 200 once the body is admitted onto the ingress channel, not after
-/// merkle validation, MDBX commit, or packing. Returns 503 while admission is
-/// saturated or the chunk cache is at its size watermark.
+/// merkle validation, MDBX commit, or packing. Returns 429 with a generic
+/// retryable message while admission is backpressured.
 #[instrument(level = "info", skip_all)]
 pub async fn post_chunk(
     state: web::Data<ApiState>,
@@ -83,9 +92,10 @@ pub async fn post_chunk(
         Err(err) => {
             let error_type = enqueue_error_type(&err);
             let advisory = !matches!(err, HttpChunkEnqueueError::ChannelClosed);
+            tracing::debug!(error_type, %err, "Rejected HTTP chunk admission");
             record_chunk_error(error_type, advisory);
             let status = enqueue_error_status(&err);
-            Err((err.to_string(), status).into())
+            Err((enqueue_error_message(&err), status).into())
         }
     }
 }
@@ -96,26 +106,29 @@ mod enqueue_status_tests {
     use irys_actors::HttpChunkEnqueueError;
 
     #[test]
-    fn waiters_and_timeout_are_503_channel_is_500() {
-        assert_eq!(
-            enqueue_error_status(&HttpChunkEnqueueError::WaitersSaturated),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            enqueue_error_status(&HttpChunkEnqueueError::AdmissionTimeout),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+    fn backpressure_errors_are_429_and_hide_internal_state() {
+        for err in [
+            HttpChunkEnqueueError::WaitersSaturated,
+            HttpChunkEnqueueError::AdmissionTimeout,
+            HttpChunkEnqueueError::CacheFull,
+        ] {
+            assert_eq!(enqueue_error_status(&err), StatusCode::TOO_MANY_REQUESTS);
+            let msg = enqueue_error_message(&err).to_ascii_lowercase();
+            assert!(!msg.contains("cache"), "must not leak cache state: {msg}");
+            assert!(
+                !msg.contains("watermark"),
+                "must not leak watermark state: {msg}"
+            );
+            assert!(!msg.contains("waiter"), "must not leak waiter state: {msg}");
+        }
         assert_eq!(
             enqueue_error_status(&HttpChunkEnqueueError::ChannelClosed),
             StatusCode::INTERNAL_SERVER_ERROR
         );
-    }
-
-    #[test]
-    fn cache_full_is_503_cache_full() {
-        assert_eq!(
-            enqueue_error_status(&HttpChunkEnqueueError::CacheFull),
-            StatusCode::SERVICE_UNAVAILABLE
+        assert!(
+            !enqueue_error_message(&HttpChunkEnqueueError::ChannelClosed)
+                .to_ascii_lowercase()
+                .contains("channel")
         );
         assert_eq!(
             enqueue_error_type(&HttpChunkEnqueueError::CacheFull),
