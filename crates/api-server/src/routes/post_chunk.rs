@@ -91,6 +91,43 @@ fn enqueue_error_type(err: &HttpChunkEnqueueError) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkContentType {
+    Binary,
+    Json,
+}
+
+fn parse_chunk_content_type(req: &HttpRequest) -> Result<ChunkContentType, (String, StatusCode)> {
+    let Some(header) = req.headers().get(CONTENT_TYPE) else {
+        return Err((
+            "missing Content-Type header (expected application/json or application/octet-stream)"
+                .to_string(),
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    let raw = header.to_str().map_err(|_| {
+        (
+            "invalid Content-Type header".to_string(),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    let essence = raw.split(';').next().map(str::trim).unwrap_or("");
+    if essence.eq_ignore_ascii_case("application/octet-stream") {
+        Ok(ChunkContentType::Binary)
+    } else if essence.eq_ignore_ascii_case("application/json")
+        || essence
+            .rsplit_once('+')
+            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"))
+    {
+        Ok(ChunkContentType::Json)
+    } else {
+        Err((
+            format!("unsupported Content-Type: {essence}"),
+            StatusCode::BAD_REQUEST,
+        ))
+    }
+}
+
 /// Handles the HTTP POST request for adding a chunk to the chunk ingress service.
 /// Accepts either `Content-Type: application/octet-stream` (fixed binary v1 framing,
 /// avoiding Base64/JSON overhead) or `application/json` (`UnpackedChunk`).
@@ -105,21 +142,19 @@ pub async fn post_chunk(
 ) -> Result<HttpResponse, ApiError> {
     let start = Instant::now();
 
-    let is_binary = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("application/octet-stream"));
-    let chunk: UnpackedChunk = if is_binary {
-        decode_binary_chunk(&body).map_err(|msg| (msg, StatusCode::BAD_REQUEST))?
-    } else {
-        serde_json::from_slice(&body).map_err(|err| {
+    let chunk: UnpackedChunk = match parse_chunk_content_type(&req)? {
+        ChunkContentType::Binary => {
+            decode_binary_chunk(&body).map_err(|msg| (msg, StatusCode::BAD_REQUEST))?
+        }
+        ChunkContentType::Json => serde_json::from_slice(&body).map_err(|err| {
             (
                 format!("JSON decode/parse error: {err}"),
                 StatusCode::BAD_REQUEST,
             )
-        })?
+        })?,
     };
+    // Release raw request bytes before waiting on admission or blocking I/O.
+    drop(body);
     let chunk_size = u64::try_from(chunk.bytes.0.len()).unwrap_or(u64::MAX);
     let data_root = chunk.data_root;
     let number = chunk.tx_offset;
@@ -222,15 +257,76 @@ mod enqueue_status_tests {
 
     #[test]
     fn decode_binary_chunk_rejects_malformed_inputs() {
-        assert!(decode_binary_chunk(&[1_u8; 10]).is_err());
+        assert!(decode_binary_chunk(&[]).is_err());
+        assert!(decode_binary_chunk(&[1_u8; BINARY_CHUNK_HEADER_LEN - 1]).is_err());
 
-        let mut bad_version = vec![0_u8; BINARY_CHUNK_HEADER_LEN];
-        bad_version[0] = 2;
-        assert!(decode_binary_chunk(&bad_version).is_err());
+        for bad_ver in [0_u8, 2_u8, 255_u8] {
+            let mut bad_version = vec![0_u8; BINARY_CHUNK_HEADER_LEN];
+            bad_version[0] = bad_ver;
+            assert!(decode_binary_chunk(&bad_version).is_err());
+        }
 
         let mut truncated_path = vec![0_u8; BINARY_CHUNK_HEADER_LEN];
         truncated_path[0] = BINARY_CHUNK_VERSION_V1;
         truncated_path[45..49].copy_from_slice(&10_u32.to_le_bytes());
         assert!(decode_binary_chunk(&truncated_path).is_err());
+
+        let mut max_path = vec![0_u8; BINARY_CHUNK_HEADER_LEN];
+        max_path[0] = BINARY_CHUNK_VERSION_V1;
+        max_path[45..49].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_binary_chunk(&max_path).is_err());
+
+        // Exact header with empty data_path and empty bytes decodes cleanly.
+        let mut exact_header = vec![0_u8; BINARY_CHUNK_HEADER_LEN];
+        exact_header[0] = BINARY_CHUNK_VERSION_V1;
+        let decoded = decode_binary_chunk(&exact_header).expect("empty path & payload valid");
+        assert!(decoded.data_path.0.is_empty());
+        assert!(decoded.bytes.0.is_empty());
+    }
+
+    #[test]
+    fn parse_chunk_content_type_handles_casing_parameters_and_invalid_headers() {
+        use actix_web::test::TestRequest;
+
+        for ok_bin in [
+            "application/octet-stream",
+            "APPLICATION/OCTET-STREAM",
+            "Application/Octet-Stream; charset=binary",
+        ] {
+            let req = TestRequest::post()
+                .insert_header((CONTENT_TYPE, ok_bin))
+                .to_http_request();
+            assert_eq!(parse_chunk_content_type(&req), Ok(ChunkContentType::Binary));
+        }
+
+        for ok_json in [
+            "application/json",
+            "APPLICATION/JSON; charset=utf-8",
+            "application/vnd.irys+json",
+        ] {
+            let req = TestRequest::post()
+                .insert_header((CONTENT_TYPE, ok_json))
+                .to_http_request();
+            assert_eq!(parse_chunk_content_type(&req), Ok(ChunkContentType::Json));
+        }
+
+        for rejected in [
+            "application/octet-stream-v2",
+            "application/octet-streamx",
+            "text/plain",
+            "",
+        ] {
+            let req = TestRequest::post()
+                .insert_header((CONTENT_TYPE, rejected))
+                .to_http_request();
+            let err = parse_chunk_content_type(&req).unwrap_err();
+            assert_eq!(err.1, StatusCode::BAD_REQUEST, "should reject {rejected:?}");
+        }
+
+        let missing = TestRequest::post().to_http_request();
+        assert_eq!(
+            parse_chunk_content_type(&missing).unwrap_err().1,
+            StatusCode::BAD_REQUEST
+        );
     }
 }

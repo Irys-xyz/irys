@@ -108,10 +108,11 @@ fn root_redirect() -> impl HttpServiceFactory {
         .route(web::get().to(|| async { Redirect::to("/v1/info") }))
 }
 
+const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 pub fn routes() -> impl HttpServiceFactory {
     // CORS covers only the public API; the unauthenticated `/internal/*` routes get none.
     web::scope(API_VERSION)
-        .app_data(web::PayloadConfig::new(1024 * 1024))
         .wrap(Cors::permissive())
         .route("/", web::get().to(index::info_route))
         .route("/ready", web::get().to(index::ready_route))
@@ -135,7 +136,11 @@ pub fn routes() -> impl HttpServiceFactory {
             "/commitment-tx",
             web::post().to(commitment::post_commitment_tx),
         )
-        .route("/chunk", web::post().to(post_chunk::post_chunk))
+        .service(
+            web::resource("/chunk")
+                .app_data(web::PayloadConfig::new(MAX_PAYLOAD_BYTES))
+                .route(web::post().to(post_chunk::post_chunk)),
+        )
         .route(
             "/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}",
             web::get().to(get_chunk::get_chunk_by_data_commitment_offset),
@@ -296,10 +301,9 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
         let app = App::new()
             .app_data(state.clone())
             .app_data(proxy_client.clone())
-            .app_data(web::PayloadConfig::new(1024 * 1024))
             .app_data(
                 JsonConfig::default()
-                    .limit(1024 * 1024) // Set JSON payload limit to 1MB
+                    .limit(MAX_PAYLOAD_BYTES) // Set JSON payload limit to 1MB
                     .error_handler(|err, req| {
                         warn!("JSON decode error for req {} - {}", &req.path(), &err);
                         let error_message = format!("JSON decode/parse error: {}", err);
