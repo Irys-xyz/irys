@@ -158,6 +158,8 @@ pub struct ChunkIngressState {
     db: DatabaseProvider,
     chunk_size: u64,
     max_cache_size_bytes: u64,
+    geometry: irys_types::data_tree::Geometry,
+    storage_modules_guard: StorageModulesReadGuard,
     /// Lets a test hold a generation lease, so no background service replaces
     /// the proof that the test stored.
     #[cfg(any(test, feature = "test-utils"))]
@@ -197,6 +199,41 @@ impl ChunkIngressState {
                 false
             }
         }
+    }
+
+    /// `true` when public HTTP admission should reject a chunk due to cache
+    /// pressure.
+    ///
+    /// Unplaced (pre-promotion) chunks need a `CachedChunks` row and are
+    /// rejected once `CachedChunks >= max_cache_size_bytes`. Chunks that
+    /// already have a confirmed local `StorageModule` placement can go straight
+    /// to disk without creating a cache row, so they bypass the cache watermark
+    /// whenever at least one owning local `StorageModule` is unpaused and has
+    /// pending-write headroom.
+    pub fn should_reject_http_chunk_for_cache_watermark(
+        &self,
+        data_root: irys_types::DataRoot,
+        data_size: u64,
+        tx_offset: TxChunkOffset,
+    ) -> bool {
+        if !self.cache_watermark_reached() {
+            return false;
+        }
+        let data_commitment =
+            irys_types::data_tree::data_commitment(&self.geometry, data_root, data_size);
+        let modules = self.storage_modules_guard.read().clone();
+        for sm in &modules {
+            if sm.data_writes_paused() || !sm.has_pending_room() {
+                continue;
+            }
+            if let Ok(Some(offsets)) =
+                sm.partition_offsets_for_commitment_chunk(data_commitment, tx_offset)
+                && !offsets.is_empty()
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -440,6 +477,8 @@ impl ChunkIngressService {
             db: irys_db.clone(),
             chunk_size: config.consensus.chunk_size,
             max_cache_size_bytes: config.node_config.cache.max_cache_size_bytes,
+            geometry: config.data_tree_geometry(),
+            storage_modules_guard: storage_modules_guard.clone(),
             #[cfg(any(test, feature = "test-utils"))]
             ingress_proof_generation_state: ingress_proof_generation_state.clone(),
         };
@@ -1080,6 +1119,10 @@ mod overload_helpers_tests {
             db,
             chunk_size,
             max_cache_size_bytes,
+            geometry: irys_types::data_tree::Geometry::TESTING,
+            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(
+                Vec::new(),
+            ))),
             ingress_proof_generation_state: IngressProofGenerationState::default(),
         }
     }
@@ -1137,6 +1180,100 @@ mod overload_helpers_tests {
             state.cache_watermark_reached(),
             "64 of 64 bytes is at the mark"
         );
+    }
+
+    #[test]
+    fn placed_chunk_bypasses_cache_watermark_when_sm_has_headroom() {
+        use irys_domain::{StorageModule, StorageModuleInfo};
+        use irys_types::{
+            Config, DataLedger, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
+            partition::PartitionAssignment, partition_chunk_offset_ii,
+            partition_packing::PartitionPacking,
+        };
+        use nodit::interval::ii;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-placed-bypass")
+            .build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let sm = Arc::new(
+            StorageModule::new(
+                &StorageModuleInfo {
+                    id: 0,
+                    partition_assignment: Some(PartitionAssignment {
+                        ledger_id: Some(0),
+                        slot_index: Some(0),
+                        miner_address: IrysAddress::from([0xAA; 20]),
+                        partition_hash: H256::random(),
+                        packing: PartitionPacking::legacy(&config.consensus),
+                    }),
+                    submodules: vec![(partition_chunk_offset_ii!(0, 9), "sub0".into())],
+                },
+                &config,
+            )
+            .expect("open test storage module"),
+        );
+        sm.pack_with_zeros();
+
+        let placed_root = DataRoot(H256::from([0x11; 32]));
+        let placed_size = config.consensus.chunk_size;
+        let tx_header = irys_types::DataTransactionHeader::V1(
+            irys_types::DataTransactionHeaderV1WithMetadata {
+                tx: irys_types::DataTransactionHeaderV1 {
+                    data_root: placed_root,
+                    data_size: placed_size,
+                    ..Default::default()
+                },
+                metadata: irys_types::DataTransactionMetadata::new(),
+            },
+        );
+        let tx_path = vec![0_u8; 32];
+        sm.index_transaction_data_in(
+            &tx_header,
+            &tx_path,
+            irys_types::LedgerChunkRange(irys_types::ledger_chunk_offset_ie!(0, 1)),
+            1,
+            DataLedger::Publish,
+            None,
+        )
+        .expect("index confirmed placement");
+
+        // `max_cache_size_bytes = 0` forces `cache_watermark_reached() == true`.
+        let mut state = test_state(
+            &tmp,
+            Arc::new(RwLock::new(PriorityPendingChunks::new(8, 8))),
+            config.consensus.chunk_size,
+            0,
+        );
+        state.geometry = config.data_tree_geometry();
+        state.storage_modules_guard =
+            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![Arc::clone(&sm)])));
+        assert!(state.cache_watermark_reached());
+
+        // Unplaced chunk is still rejected at the cache watermark.
+        let unplaced_root = DataRoot(H256::from([0x22; 32]));
+        assert!(state.should_reject_http_chunk_for_cache_watermark(
+            unplaced_root,
+            placed_size,
+            0_u32.into()
+        ));
+
+        // Confirmed local SM placement with headroom bypasses the cache watermark.
+        assert!(!state.should_reject_http_chunk_for_cache_watermark(
+            placed_root,
+            placed_size,
+            0_u32.into()
+        ));
+
+        // Once the owning SM is paused/busy, HTTP admission rejects again.
+        sm.pause_data_writes();
+        assert!(state.should_reject_http_chunk_for_cache_watermark(
+            placed_root,
+            placed_size,
+            0_u32.into()
+        ));
     }
 
     #[tokio::test]

@@ -54,12 +54,15 @@ pub async fn post_chunk(
     info!(chunk.data_root = ?data_root, chunk.tx_offset = ?number, "Received chunk");
 
     let timeout = Duration::from_millis(state.config.mempool.http_chunk_admission_timeout_millis);
-    // `cache_watermark_reached` opens a cache MDBX read transaction: keep it off the Actix worker.
+    // Cache watermark + confirmed-SM placement check opens MDBX/RocksDB read txns:
+    // keep it off the Actix worker.
     let ingress_state = state.chunk_ingress_state.clone();
-    let cache_watermark_reached =
-        tokio::task::spawn_blocking(move || ingress_state.cache_watermark_reached())
-            .await
-            .unwrap_or(false);
+    let data_size = chunk.data_size;
+    let cache_watermark_reached = tokio::task::spawn_blocking(move || {
+        ingress_state.should_reject_http_chunk_for_cache_watermark(data_root, data_size, number)
+    })
+    .await
+    .unwrap_or(false);
     match enqueue_http_chunk(
         chunk,
         &state.chunk_ingress,
