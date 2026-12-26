@@ -25,7 +25,7 @@ use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1032,6 +1032,157 @@ pub struct RocksSubmoduleStore {
     /// Set on open/commit and cleared in `clear_chunk_intervals_authority_for_test`
     /// so `set_chunk_interval_spans` avoids reading `FeatureFlags` on every batch.
     chunk_intervals_authoritative: Arc<AtomicBool>,
+    /// Seqlock-guarded in-memory mirror of committed `Cf::Metadata` chunk-type
+    /// intervals so `chunk_interval_at`, `chunk_intervals_in_range`,
+    /// `chunk_intervals_cover`, and `set_chunk_interval_spans` do not scan
+    /// accumulated `Cf::Metadata` memtable tombstones via `DBIter::SeekForPrev`.
+    chunk_intervals_cache: Arc<ChunkIntervalCache>,
+}
+
+type ChunkIntervalMap = BTreeMap<u32, (u32, ChunkIntervalType)>;
+
+struct ChunkIntervalCache {
+    seq: AtomicU64,
+    rows: RwLock<Option<Arc<ChunkIntervalMap>>>,
+}
+
+struct ChunkIntervalWriteGuard<'a> {
+    cache: &'a ChunkIntervalCache,
+    done: bool,
+}
+
+impl ChunkIntervalCache {
+    fn new(initial: Option<ChunkIntervalMap>) -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            rows: RwLock::new(initial.map(Arc::new)),
+        }
+    }
+
+    fn snapshot_for_view<'db>(
+        &self,
+        db: &'db DB,
+    ) -> (rocksdb::Snapshot<'db>, Option<Arc<ChunkIntervalMap>>) {
+        let v1 = self.seq.load(Ordering::SeqCst);
+        let snap = db.snapshot();
+        let cached = if v1 & 1 == 0 {
+            self.rows
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            None
+        };
+        let v2 = self.seq.load(Ordering::SeqCst);
+        let cached = if v1 & 1 == 0 && v1 == v2 {
+            cached
+        } else {
+            None
+        };
+        (snap, cached)
+    }
+
+    /// Snapshot for the exclusive writer (caller holds `RocksSubmoduleStore::write`).
+    fn current_locked(&self) -> Option<Arc<ChunkIntervalMap>> {
+        self.rows
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn begin_write(&self) -> ChunkIntervalWriteGuard<'_> {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        ChunkIntervalWriteGuard {
+            cache: self,
+            done: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn invalidate(&self) {
+        let _guard = self.begin_write();
+    }
+}
+
+impl ChunkIntervalWriteGuard<'_> {
+    fn finish_overlay(mut self, overlay: &Overlay) {
+        {
+            let mut guard = self
+                .cache
+                .rows
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                let idx = Cf::Metadata.index();
+                let mut next = if overlay.cleared[idx] || overlay.chunk_intervals_cleared {
+                    ChunkIntervalMap::new()
+                } else {
+                    (**existing).clone()
+                };
+                let mut valid = true;
+                for (key, value) in &overlay.maps[idx] {
+                    if !records::is_chunk_interval_key(key) {
+                        continue;
+                    }
+                    let Ok(start) = records::decode_chunk_interval_key(key) else {
+                        valid = false;
+                        break;
+                    };
+                    match value {
+                        Some(bytes) => match records::decode_chunk_interval_value(bytes) {
+                            Ok(entry) => {
+                                next.insert(start, entry);
+                            }
+                            Err(_) => {
+                                valid = false;
+                                break;
+                            }
+                        },
+                        None => {
+                            next.remove(&start);
+                        }
+                    }
+                }
+                if valid {
+                    *guard = Some(Arc::new(next));
+                } else {
+                    *guard = None;
+                }
+            }
+        }
+        self.done = true;
+        self.cache.seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn finish_clear(mut self) {
+        {
+            let mut guard = self
+                .cache
+                .rows
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(Arc::new(ChunkIntervalMap::new()));
+        }
+        self.done = true;
+        self.cache.seq.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ChunkIntervalWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            {
+                let mut guard = self
+                    .cache
+                    .rows
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = None;
+            }
+            self.cache.seq.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Background work visible around one bench read shape.
@@ -1361,6 +1512,20 @@ impl RocksSubmoduleStore {
         }
         let group = GroupCommit::new();
         let db = Arc::new(db);
+        let initial_chunk_intervals = {
+            let snap = db.snapshot();
+            let reader = RocksRead {
+                db: &db,
+                snap: &snap,
+                overlay: None,
+                chunk_intervals_cache: None,
+            };
+            reader.chunk_intervals().ok().map(|rows| {
+                rows.into_iter()
+                    .map(|row| (row.start.0, (row.end.0, row.chunk_type)))
+                    .collect::<ChunkIntervalMap>()
+            })
+        };
         let submodule = submodule_label(&path);
         Ok(Self {
             lifetime: EngineLifetime::new(Arc::clone(&group)),
@@ -1376,6 +1541,7 @@ impl RocksSubmoduleStore {
             group,
             submodule,
             chunk_intervals_authoritative: Arc::new(AtomicBool::new(chunk_intervals_authoritative)),
+            chunk_intervals_cache: Arc::new(ChunkIntervalCache::new(initial_chunk_intervals)),
             path,
             stats,
         })
@@ -1567,10 +1733,12 @@ impl RocksSubmoduleStore {
         f: impl FnOnce(&mut RocksWrite<'_>) -> eyre::Result<R>,
     ) -> eyre::Result<R> {
         let snap = self.db.snapshot();
+        let cached_intervals = self.chunk_intervals_cache.current_locked();
         let mut batch = RocksWrite {
             db: &self.db,
             snap: &snap,
             overlay: Overlay::default(),
+            chunk_intervals_cache: cached_intervals.as_deref(),
             bindings: HashMap::new(),
             unfilled: Vec::new(),
             origin: None,
@@ -1580,7 +1748,15 @@ impl RocksSubmoduleStore {
             marked_chunk_intervals_authority: false,
         };
         let result = f(&mut batch)?;
+        let cache_guard = if batch.overlay.touches_chunk_intervals() {
+            Some(self.chunk_intervals_cache.begin_write())
+        } else {
+            None
+        };
         let synced = batch.commit(sync, false, &self.submodule, &self.group)?;
+        if let Some(cache_guard) = cache_guard {
+            cache_guard.finish_overlay(&batch.overlay);
+        }
         if batch.marked_chunk_intervals_authority {
             self.chunk_intervals_authoritative
                 .store(true, Ordering::Release);
@@ -2163,11 +2339,12 @@ impl RocksSubmoduleStore {
     }
 
     pub fn view<R>(&self, f: impl FnOnce(&RocksRead<'_>) -> eyre::Result<R>) -> eyre::Result<R> {
-        let snap = self.db.snapshot();
+        let (snap, cached_intervals) = self.chunk_intervals_cache.snapshot_for_view(&self.db);
         let rows = RocksRead {
             db: &self.db,
             snap: &snap,
             overlay: None,
+            chunk_intervals_cache: cached_intervals.as_deref(),
         };
         f(&rows)
     }
@@ -2231,7 +2408,9 @@ impl RocksSubmoduleStore {
             records::CHUNK_INTERVAL_END.as_slice(),
         );
         batch.put_cf(handle, encode_key(MetadataKey::FeatureFlags), encoded_flags);
+        let cache_guard = self.chunk_intervals_cache.begin_write();
         self.write_synced_batch(batch, "clear chunk interval authority for test")?;
+        cache_guard.finish_clear();
         self.chunk_intervals_authoritative
             .store(false, Ordering::Release);
         Ok(())
@@ -2871,7 +3050,15 @@ fn column_options(cache: &rocksdb::Cache, cf: Cf, tuning: &RocksTuning) -> Optio
     opts.set_compaction_readahead_size(2 * 1024 * 1024);
     // Reads stay buffered. The bench drops those pages with fadvise.
     opts.set_use_direct_io_for_flush_and_compaction(tuning.direct_io);
-    opts.set_write_buffer_size(64 * 1024 * 1024);
+    // `Cf::Metadata` only holds small metadata keys plus coalesced chunk-type
+    // intervals that are frequently overwritten/deleted as spans merge; keep
+    // its memtable small so fallback scans never traverse deep tombstone chains.
+    let write_buffer_size = if matches!(cf, Cf::Metadata) {
+        1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    opts.set_write_buffer_size(write_buffer_size);
     opts.set_max_write_buffer_number(2);
     if cf.uses_blobs() {
         // One cache for SST blocks and for any blob file this family still
@@ -4002,6 +4189,15 @@ impl Overlay {
     fn hides_snapshot_key(&self, cf: Cf, key: &[u8]) -> bool {
         self.maps[cf.index()].contains_key(key) || self.hides_db_key(cf, key)
     }
+
+    fn touches_chunk_intervals(&self) -> bool {
+        let index = Cf::Metadata.index();
+        self.cleared[index]
+            || self.chunk_intervals_cleared
+            || self.maps[index]
+                .keys()
+                .any(|key| records::is_chunk_interval_key(key))
+    }
 }
 
 /// Consistent read snapshot of a RocksDB v1 submodule index.
@@ -4009,6 +4205,7 @@ pub struct RocksRead<'a> {
     db: &'a DB,
     snap: &'a rocksdb::Snapshot<'a>,
     overlay: Option<&'a Overlay>,
+    chunk_intervals_cache: Option<&'a ChunkIntervalMap>,
 }
 
 /// Exclusive write batch for a RocksDB v1 submodule index. Reads inside the
@@ -4017,6 +4214,7 @@ pub struct RocksWrite<'a> {
     db: &'a DB,
     snap: &'a rocksdb::Snapshot<'a>,
     overlay: Overlay,
+    chunk_intervals_cache: Option<&'a ChunkIntervalMap>,
     /// Leaf bindings seen in this batch. RocksDB v1 does not store them.
     bindings: HashMap<H256, (TxLeafBinding, DataCommitment)>,
     /// Interval starts in this batch that still need a data-commitment info.
@@ -4036,6 +4234,7 @@ impl<'a> RocksWrite<'a> {
             db: self.db,
             snap: self.snap,
             overlay: Some(&self.overlay),
+            chunk_intervals_cache: self.chunk_intervals_cache,
         }
     }
 
@@ -4835,6 +5034,46 @@ impl RocksRead<'_> {
                 return Ok(rows.into_values().collect());
             }
         }
+        if let Some(cached) = self.chunk_intervals_cache {
+            for &(start, end) in spans {
+                let left_seek = start.saturating_sub(1);
+                let right = end.saturating_add(1);
+                for (&row_start, &(row_end, chunk_type)) in cached.range(..=left_seek).rev() {
+                    if self.overlay.is_some_and(|o| {
+                        o.hides_snapshot_key(Cf::Metadata, &records::chunk_interval_key(row_start))
+                    }) {
+                        continue;
+                    }
+                    if row_end.saturating_add(1) >= start {
+                        rows.insert(
+                            row_start,
+                            ChunkIntervalRow {
+                                start: PartitionChunkOffset(row_start),
+                                end: PartitionChunkOffset(row_end),
+                                chunk_type,
+                            },
+                        );
+                    }
+                    break;
+                }
+                for (&row_start, &(row_end, chunk_type)) in cached.range(start..=right) {
+                    if self.overlay.is_some_and(|o| {
+                        o.hides_snapshot_key(Cf::Metadata, &records::chunk_interval_key(row_start))
+                    }) {
+                        continue;
+                    }
+                    rows.insert(
+                        row_start,
+                        ChunkIntervalRow {
+                            start: PartitionChunkOffset(row_start),
+                            end: PartitionChunkOffset(row_end),
+                            chunk_type,
+                        },
+                    );
+                }
+            }
+            return Ok(rows.into_values().collect());
+        }
         let handle = cf_handle(self.db, Cf::Metadata)?;
         let mut opts = ReadOptions::default();
         opts.set_total_order_seek(true);
@@ -5006,6 +5245,18 @@ impl RocksRead<'_> {
 
     /// Stored chunk-type intervals in ascending start order.
     pub fn chunk_intervals(&self) -> eyre::Result<Vec<ChunkIntervalRow>> {
+        if self.overlay.is_none()
+            && let Some(cached) = self.chunk_intervals_cache
+        {
+            return Ok(cached
+                .iter()
+                .map(|(&start, &(end, chunk_type))| ChunkIntervalRow {
+                    start: PartitionChunkOffset(start),
+                    end: PartitionChunkOffset(end),
+                    chunk_type,
+                })
+                .collect());
+        }
         let mut cursor = self.cursor_bounded(
             Cf::Metadata,
             Some(&records::CHUNK_INTERVAL_START),
@@ -5451,6 +5702,21 @@ impl RocksRead<'_> {
             let cleared = overlay.cleared[index] || overlay.chunk_intervals_cleared;
             let mut db_row = if cleared {
                 None
+            } else if let Some(cached) = self.chunk_intervals_cache {
+                cached
+                    .range(..=offset.0)
+                    .rev()
+                    .find(|&(&row_start, _)| {
+                        !overlay.hides_snapshot_key(
+                            Cf::Metadata,
+                            &records::chunk_interval_key(row_start),
+                        )
+                    })
+                    .map(|(&row_start, &(row_end, chunk_type))| ChunkIntervalRow {
+                        start: PartitionChunkOffset(row_start),
+                        end: PartitionChunkOffset(row_end),
+                        chunk_type,
+                    })
             } else {
                 self.seek_chunk_interval_in_snap(&seek_key, Some(overlay))?
             };
@@ -5478,6 +5744,18 @@ impl RocksRead<'_> {
                 break;
             }
             return Ok(db_row.filter(|row| row.start <= offset && row.end >= offset));
+        }
+
+        if let Some(cached) = self.chunk_intervals_cache {
+            return Ok(cached
+                .range(..=offset.0)
+                .next_back()
+                .filter(|&(&start, &(end, _))| start <= offset.0 && end >= offset.0)
+                .map(|(&start, &(end, chunk_type))| ChunkIntervalRow {
+                    start: PartitionChunkOffset(start),
+                    end: PartitionChunkOffset(end),
+                    chunk_type,
+                }));
         }
 
         Ok(self
@@ -6261,6 +6539,9 @@ mod tests {
         fn put_raw(&self, cf: Cf, key: &[u8], val: &[u8], flush: bool) -> eyre::Result<()> {
             let h = cf_handle(&self.db, cf)?;
             self.db.put_cf(&h, key, val)?;
+            if matches!(cf, Cf::Metadata) {
+                self.chunk_intervals_cache.invalidate();
+            }
             if flush {
                 self.db.flush_cf(&h)?;
             }
@@ -7633,6 +7914,80 @@ mod tests {
                 &["invalid chunk interval key"],
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_intervals_cache_snapshot_isolation_and_coalescing_tombstones() -> eyre::Result<()> {
+        use ChunkIntervalType::{Data, Entropy};
+        let (_dir, path, store) = open_tmp("rocks_ci_cache_perf")?;
+        store.update(|tx| tx.replace_chunk_intervals(&[ci_row(0, 4_000, Entropy)]))?;
+
+        // Write out-of-order odd offsets then even offsets so coalescing creates
+        // thousands of deleted intermediate interval keys in `Cf::Metadata`'s memtable.
+        store.enable_group_commit(1024)?;
+        for i in (1_u32..4_000).step_by(2) {
+            store.update_covered(|tx| tx.set_chunk_interval_spans(&[(off(i), off(i), Data)]))?;
+        }
+        for i in (0_u32..4_000).step_by(2) {
+            store.update_covered(|tx| tx.set_chunk_interval_spans(&[(off(i), off(i), Data)]))?;
+        }
+
+        // Verify coalesced result and fast point + range lookups via the in-memory cache.
+        assert_eq!(
+            store.chunk_intervals()?,
+            vec![ci_row(0, 3_999, Data), ci_row(4_000, 4_000, Entropy)]
+        );
+        store.view(|tx| {
+            for o in [0_u32, 1, 1_999, 3_999] {
+                assert_eq!(tx.chunk_interval_at(off(o))?, Some(ci_row(0, 3_999, Data)));
+                assert!(tx.chunk_intervals_cover(off(o), off(o), Data)?);
+            }
+            assert_eq!(
+                tx.chunk_intervals_in_range(off(100), off(4_000))?,
+                vec![ci_row(0, 3_999, Data), ci_row(4_000, 4_000, Entropy)]
+            );
+            Ok(())
+        })?;
+
+        // Snapshot isolation: a view opened before an update must keep seeing the old
+        // committed interval even after the update commits to RocksDB + cache.
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let (tx_go, rx_go) = std::sync::mpsc::channel();
+        let reader_store = store.clone();
+        let reader = std::thread::spawn(move || -> eyre::Result<()> {
+            reader_store.view(|tx| {
+                assert!(tx.chunk_intervals_cover(off(500), off(500), Data)?);
+                tx_ready.send(()).unwrap();
+                rx_go.recv().unwrap();
+                // Still sees `Data` from the pre-update snapshot!
+                assert!(tx.chunk_intervals_cover(off(500), off(500), Data)?);
+                Ok(())
+            })
+        });
+        rx_ready.recv().unwrap();
+        store.update(|tx| tx.set_chunk_interval_spans(&[(off(500), off(500), Entropy)]))?;
+        tx_go.send(()).unwrap();
+        reader.join().expect("reader thread panicked")?;
+
+        // New views see the post-update interval, and reopen initializes the cache cleanly.
+        store.view(|tx| {
+            assert_eq!(
+                tx.chunk_interval_at(off(500))?,
+                Some(ci_row(500, 500, Entropy))
+            );
+            Ok(())
+        })?;
+        drop(store);
+        let reopened = RocksSubmoduleStore::open(&path)?;
+        reopened.view(|tx| {
+            assert_eq!(
+                tx.chunk_interval_at(off(500))?,
+                Some(ci_row(500, 500, Entropy))
+            );
+            assert!(tx.chunk_intervals_cover(off(501), off(3_999), Data)?);
+            Ok(())
+        })?;
         Ok(())
     }
 
