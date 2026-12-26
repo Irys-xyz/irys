@@ -34,6 +34,7 @@ use irys_types::{
     ChunkDataPath, ChunkPathHash, DataCommitment, DataRoot, DatabaseConfig, H256,
     PartitionChunkOffset, TxPathHash, data_tree::Geometry,
 };
+use nodit::{Interval, NoditMap, interval::ii};
 use reth_db::table::{Decode as _, Encode};
 use rocksdb::{
     BlockBasedIndexType, BlockBasedOptions, DB, DBCompactionStyle, DBCompressionType, Direction,
@@ -1039,7 +1040,7 @@ pub struct RocksSubmoduleStore {
     chunk_intervals_cache: Arc<ChunkIntervalCache>,
 }
 
-type ChunkIntervalMap = BTreeMap<u32, (u32, ChunkIntervalType)>;
+type ChunkIntervalMap = NoditMap<u32, Interval<u32>, ChunkIntervalType>;
 
 struct ChunkIntervalCache {
     seq: AtomicU64,
@@ -1120,6 +1121,10 @@ impl ChunkIntervalWriteGuard<'_> {
                     (**existing).clone()
                 };
                 let mut valid = true;
+                // First remove every deleted or overwritten start key, then
+                // `insert_strict` every new/updated interval so `NoditMap`
+                // enforces disjointness across the committed state.
+                let mut puts: Vec<(u32, u32, ChunkIntervalType)> = Vec::new();
                 for (key, value) in &overlay.maps[idx] {
                     if !records::is_chunk_interval_key(key) {
                         continue;
@@ -1128,18 +1133,24 @@ impl ChunkIntervalWriteGuard<'_> {
                         valid = false;
                         break;
                     };
-                    match value {
-                        Some(bytes) => match records::decode_chunk_interval_value(bytes) {
-                            Ok(entry) => {
-                                next.insert(start, entry);
+                    let _ = next.remove_overlapping(ii(start, start));
+                    if let Some(bytes) = value {
+                        match records::decode_chunk_interval_value(bytes) {
+                            Ok((end, chunk_type)) if start <= end => {
+                                puts.push((start, end, chunk_type));
                             }
-                            Err(_) => {
+                            _ => {
                                 valid = false;
                                 break;
                             }
-                        },
-                        None => {
-                            next.remove(&start);
+                        }
+                    }
+                }
+                if valid {
+                    for (start, end, chunk_type) in puts {
+                        if next.insert_strict(ii(start, end), chunk_type).is_err() {
+                            valid = false;
+                            break;
                         }
                     }
                 }
@@ -1520,10 +1531,18 @@ impl RocksSubmoduleStore {
                 overlay: None,
                 chunk_intervals_cache: None,
             };
-            reader.chunk_intervals().ok().map(|rows| {
-                rows.into_iter()
-                    .map(|row| (row.start.0, (row.end.0, row.chunk_type)))
-                    .collect::<ChunkIntervalMap>()
+            reader.chunk_intervals().ok().and_then(|rows| {
+                let mut map = ChunkIntervalMap::new();
+                for row in rows {
+                    if row.start > row.end
+                        || map
+                            .insert_strict(ii(row.start.0, row.end.0), row.chunk_type)
+                            .is_err()
+                    {
+                        return None;
+                    }
+                }
+                Some(map)
             })
         };
         let submodule = submodule_label(&path);
@@ -5036,27 +5055,9 @@ impl RocksRead<'_> {
         }
         if let Some(cached) = self.chunk_intervals_cache {
             for &(start, end) in spans {
-                let left_seek = start.saturating_sub(1);
-                let right = end.saturating_add(1);
-                for (&row_start, &(row_end, chunk_type)) in cached.range(..=left_seek).rev() {
-                    if self.overlay.is_some_and(|o| {
-                        o.hides_snapshot_key(Cf::Metadata, &records::chunk_interval_key(row_start))
-                    }) {
-                        continue;
-                    }
-                    if row_end.saturating_add(1) >= start {
-                        rows.insert(
-                            row_start,
-                            ChunkIntervalRow {
-                                start: PartitionChunkOffset(row_start),
-                                end: PartitionChunkOffset(row_end),
-                                chunk_type,
-                            },
-                        );
-                    }
-                    break;
-                }
-                for (&row_start, &(row_end, chunk_type)) in cached.range(start..=right) {
+                let touch_window = ii(start.saturating_sub(1), end.saturating_add(1));
+                for (iv, &chunk_type) in cached.overlapping(touch_window) {
+                    let row_start = iv.start();
                     if self.overlay.is_some_and(|o| {
                         o.hides_snapshot_key(Cf::Metadata, &records::chunk_interval_key(row_start))
                     }) {
@@ -5066,7 +5067,7 @@ impl RocksRead<'_> {
                         row_start,
                         ChunkIntervalRow {
                             start: PartitionChunkOffset(row_start),
-                            end: PartitionChunkOffset(row_end),
+                            end: PartitionChunkOffset(iv.end()),
                             chunk_type,
                         },
                     );
@@ -5250,9 +5251,9 @@ impl RocksRead<'_> {
         {
             return Ok(cached
                 .iter()
-                .map(|(&start, &(end, chunk_type))| ChunkIntervalRow {
-                    start: PartitionChunkOffset(start),
-                    end: PartitionChunkOffset(end),
+                .map(|(iv, &chunk_type)| ChunkIntervalRow {
+                    start: PartitionChunkOffset(iv.start()),
+                    end: PartitionChunkOffset(iv.end()),
                     chunk_type,
                 })
                 .collect());
@@ -5704,17 +5705,17 @@ impl RocksRead<'_> {
                 None
             } else if let Some(cached) = self.chunk_intervals_cache {
                 cached
-                    .range(..=offset.0)
-                    .rev()
-                    .find(|&(&row_start, _)| {
+                    .get_key_value_at_point(offset.0)
+                    .ok()
+                    .filter(|(iv, _)| {
                         !overlay.hides_snapshot_key(
                             Cf::Metadata,
-                            &records::chunk_interval_key(row_start),
+                            &records::chunk_interval_key(iv.start()),
                         )
                     })
-                    .map(|(&row_start, &(row_end, chunk_type))| ChunkIntervalRow {
-                        start: PartitionChunkOffset(row_start),
-                        end: PartitionChunkOffset(row_end),
+                    .map(|(iv, &chunk_type)| ChunkIntervalRow {
+                        start: PartitionChunkOffset(iv.start()),
+                        end: PartitionChunkOffset(iv.end()),
                         chunk_type,
                     })
             } else {
@@ -5748,12 +5749,11 @@ impl RocksRead<'_> {
 
         if let Some(cached) = self.chunk_intervals_cache {
             return Ok(cached
-                .range(..=offset.0)
-                .next_back()
-                .filter(|&(&start, &(end, _))| start <= offset.0 && end >= offset.0)
-                .map(|(&start, &(end, chunk_type))| ChunkIntervalRow {
-                    start: PartitionChunkOffset(start),
-                    end: PartitionChunkOffset(end),
+                .get_key_value_at_point(offset.0)
+                .ok()
+                .map(|(iv, &chunk_type)| ChunkIntervalRow {
+                    start: PartitionChunkOffset(iv.start()),
+                    end: PartitionChunkOffset(iv.end()),
                     chunk_type,
                 }));
         }
