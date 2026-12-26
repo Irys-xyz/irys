@@ -604,10 +604,9 @@ pub struct StorageSyncConfig {
     pub tx_path_derive_threads: usize,
     /// Minimum milliseconds between durable points.
     ///
-    /// The default is 250. On HDD storage modules that cap keeps a
-    /// 16–28 MiB/s ingest, at one recall per second, under drive saturation
-    /// (about 7–19 points of drive time) and adds about 100 ms to durable
-    /// p99. `0` syncs on every gap.
+    /// The default is 2000. On HDD storage modules, spacing `fdatasync` +
+    /// presence commits to 2 s cuts spindle sync overhead and lets sequential
+    /// writes coalesce into larger batches. `0` syncs on every gap.
     ///
     /// A durable point is the `chunks.dat` `fdatasync` and the synced presence
     /// commit that follows it. A positive value defers a pair that would land
@@ -731,7 +730,7 @@ pub const DEFAULT_ENTROPY_COALESCE_HOLE_BYTES: u64 = 256 * 1024;
 /// How long a short entropy span waits for a neighbor, including on an idle disk.
 ///
 /// 20 ms collects a burst of concurrent chunk posts and stays well under the
-/// 250 ms durable interval. A lone chunk is late by this much.
+/// 2000 ms durable interval. A lone chunk is late by this much.
 pub const DEFAULT_ENTROPY_READ_GRACE_MS: u64 = 20;
 
 /// Bytes a span must reach before it skips [`DEFAULT_ENTROPY_READ_GRACE_MS`].
@@ -1781,7 +1780,8 @@ impl NodeConfig {
             },
             cache: CacheConfig {
                 cache_clean_lag: 2,
-                max_cache_size_bytes: DEFAULT_MAX_CACHE_SIZE_BYTES,
+                // Keep a modest watermark in test configs rather than inheriting the 64 GiB production default.
+                max_cache_size_bytes: 10 * 1024 * 1024 * 1024,
                 prune_at_capacity_percent: DEFAULT_PRUNE_AT_CAPACITY_PERCENT,
             },
             http: HttpConfig {

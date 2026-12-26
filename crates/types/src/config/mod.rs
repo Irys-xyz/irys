@@ -1865,13 +1865,15 @@ mod tests {
         expected_config.storage.entropy_readahead_cache_bytes =
             node::DEFAULT_ENTROPY_READAHEAD_CACHE_BYTES;
         expected_config.storage.intervals_persist_secs = node::DEFAULT_INTERVALS_PERSIST_SECS;
-        // Omitted `min_durable_interval_ms` takes the production default (250).
+        // Omitted `min_durable_interval_ms` takes the production default (2000).
         // `NodeConfig::testing()` pins 0 and must not be the expectation here.
         expected_config.storage.min_durable_interval_ms = node::DEFAULT_MIN_DURABLE_INTERVAL_MS;
-        // Omitted headroom stays at two fifths of the pending-byte ceiling.
+        // Omitted headroom stays at four fifths of the pending-byte ceiling.
         expected_config.storage.durable_headroom_permille = node::DEFAULT_DURABLE_HEADROOM_PERMILLE;
         // Omitted `recall_direct_io` is the production default (true); `testing()` pins false.
         expected_config.storage.recall_direct_io = StorageSyncConfig::default().recall_direct_io;
+        // Omitted `max_cache_size_bytes` takes the production default (64 GiB); `testing()` pins 10 GiB.
+        expected_config.cache.max_cache_size_bytes = node::DEFAULT_MAX_CACHE_SIZE_BYTES;
         // for debugging purposes
 
         let expected_toml_data = toml::to_string(&expected_config).unwrap();
@@ -3556,6 +3558,7 @@ mod validate_tests {
             nc.mempool.max_control_plane_concurrent_tasks, 0,
             "missing field must take the documented default (0 = legacy single-lane mode)"
         );
+        assert_eq!(nc.mempool.max_concurrent_mempool_tasks, 64);
         assert_eq!(
             nc.mempool.max_concurrent_chunk_ingress_tasks, 128,
             "missing field must take the documented default (128)"

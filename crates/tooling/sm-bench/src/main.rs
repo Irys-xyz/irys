@@ -122,7 +122,7 @@ struct Args {
     /// Create missing recall and write files at this exact size. A multiple of 256 KiB.
     #[arg(long)]
     create_small: Option<u64>,
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = 512)]
     num_writes_before_sync: u64,
     /// Seconds between completion rewrites of `intervals.json`.
     /// Write-ahead `Interrupted` marks stay immediate. `0` rewrites on every sync.
@@ -130,16 +130,14 @@ struct Args {
     intervals_persist_secs: u64,
     /// Minimum milliseconds between durable points. A durable point is the
     /// `chunks.dat` `fdatasync` and the synced presence commit. The default
-    /// matches the node: 250, so a run without this flag measures production.
-    /// On HDD that cap keeps a 16–28 MiB/s ingest under saturation and adds
-    /// about 100 ms to durable p99. `0` runs a point on every gap. Pwrites
-    /// are not delayed. Force, shutdown, drop, headroom loss, and the
-    /// pending-byte ceiling stay immediate. This is the longest a point
-    /// may wait.
+    /// matches the node: 2000, so a run without this flag measures production.
+    /// `0` runs a point on every gap. Pwrites are not delayed. Force,
+    /// shutdown, drop, headroom loss, and the pending-byte ceiling stay
+    /// immediate. This is the longest a point may wait.
     #[arg(long, default_value_t = irys_types::DEFAULT_MIN_DURABLE_INTERVAL_MS)]
     min_durable_interval_ms: u64,
     /// Pending bytes, in parts per thousand of the memory ceiling, above
-    /// which a durable point runs at once. `400` is the default line.
+    /// which a durable point runs at once. `800` is the default line.
     /// Crossing it keeps deferral closed until pending bytes fall to half
     /// the line. `1000` puts the line on the ceiling. `0` runs a point as
     /// soon as any byte is pending.
@@ -500,7 +498,7 @@ fn run() -> eyre::Result<i32> {
         .as_array_mut()
         .expect("io_notes is an array")
         .push(serde_json::Value::from(
-            "min_durable_interval_ms defaults to 250, the node default for HDD storage modules. It spaces the chunks.dat fdatasync and the synced presence commit. 0 is a point on every gap. Pwrites are not delayed. Force, shutdown, drop, headroom loss, and the pending-byte ceiling stay immediate. The interval is the longest wait.",
+            "min_durable_interval_ms defaults to 2000, the node default for HDD storage modules. It spaces the chunks.dat fdatasync and the synced presence commit. 0 is a point on every gap. Pwrites are not delayed. Force, shutdown, drop, headroom loss, and the pending-byte ceiling stay immediate. The interval is the longest wait.",
         ));
     header["io_notes"]
         .as_array_mut()
