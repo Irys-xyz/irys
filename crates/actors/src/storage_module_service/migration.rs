@@ -273,7 +273,7 @@ pub(crate) fn process_ledger_transactions(
     touched: &mut Vec<Arc<StorageModule>>,
 ) -> Result<(), MigrationError> {
     let path_pairs =
-        get_tx_path_pairs(block, ledger, txs, config.consensus.chunk_size).map_err(|e| {
+        get_tx_path_pairs(block, ledger, txs, &config.data_tree_geometry()).map_err(|e| {
             MigrationError::Other(format!("tx path merklization failed for {ledger:?}: {e}"))
         })?;
     let mut prev_chunk_offset = ledger_start_offset(block, ledger, block_index)?;
@@ -381,10 +381,10 @@ fn get_tx_path_pairs<'a>(
     block: &'a IrysBlockHeader,
     ledger: DataLedger,
     txs: &'a [DataTransactionHeader],
-    chunk_size: u64,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> eyre::Result<Vec<((H256, TxRootProof), &'a DataTransactionHeader)>> {
     let (tx_root, proofs) =
-        DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, chunk_size)?;
+        DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, geometry)?;
 
     let block_tx_root = block.data_ledgers[ledger].tx_root;
     if tx_root != block_tx_root {
@@ -665,7 +665,7 @@ mod tests {
         let (tx_root, _) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&tx.header),
-            chunk_size,
+            &config.data_tree_geometry(),
         )?;
 
         let mut block = IrysBlockHeader::new_mock_header();
@@ -838,15 +838,15 @@ mod tests {
     fn migration_proofs_are_bound_to_the_including_ledger() -> eyre::Result<()> {
         let f = fixture(1)?;
         let txs = std::slice::from_ref(&f.tx.header);
-        let chunk_size = f.config.consensus.chunk_size;
+        let geometry = f.config.data_tree_geometry();
         let mut block = (*f.block).clone();
         block.data_ledgers[DataLedger::Publish].tx_root =
             block.data_ledgers[DataLedger::Submit].tx_root;
-        assert!(get_tx_path_pairs(&block, DataLedger::Publish, txs, chunk_size).is_err());
+        assert!(get_tx_path_pairs(&block, DataLedger::Publish, txs, &geometry).is_err());
 
         block.data_ledgers[DataLedger::Publish].tx_root =
-            DataTransactionLedger::compute_tx_root(DataLedger::Publish.get_id(), txs, chunk_size)?;
-        let pairs = get_tx_path_pairs(&block, DataLedger::Publish, txs, chunk_size)?;
+            DataTransactionLedger::compute_tx_root(DataLedger::Publish.get_id(), txs, &geometry)?;
+        let pairs = get_tx_path_pairs(&block, DataLedger::Publish, txs, &geometry)?;
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].1.id, f.tx.header.id);
         Ok(())

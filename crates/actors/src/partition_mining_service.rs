@@ -217,7 +217,7 @@ fn check_startup_placement(
         db.consensus().as_ref(),
         ledger,
         ledger_offset,
-        geometry.chunk_size(),
+        geometry,
         pool.as_deref(),
     )?;
     let check = match placement {
@@ -705,7 +705,6 @@ impl PartitionMiningServiceInner {
             return None;
         };
         let pool = self.tx_path_pool.clone();
-        let chunk_size = self.config.consensus.chunk_size;
         let geometry = self.config.data_tree_geometry();
         let data_path = data_path.to_vec();
         let placement = match self.placement_for_derive(offset) {
@@ -734,7 +733,7 @@ impl PartitionMiningServiceInner {
                 db.consensus().as_ref(),
                 ledger,
                 ledger_offset,
-                chunk_size,
+                &geometry,
                 pool.as_deref(),
             )?;
             irys_database::tx_path_derive::cross_check_derived(
@@ -1726,7 +1725,7 @@ mod tests {
             let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
                 DataLedger::Submit.get_id(),
                 std::slice::from_ref(&tx.header),
-                config.consensus.chunk_size,
+                &config.data_tree_geometry(),
             )
             .unwrap();
             // The identity matches the chain `write_submit_chain` writes:
@@ -2328,7 +2327,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&tx.header),
-            config.consensus.chunk_size,
+            &config.data_tree_geometry(),
         )
         .expect("tx root");
         storage_module
@@ -2439,7 +2438,7 @@ mod tests {
     ) -> (PartitionMiningServiceInner, tokio::runtime::Runtime) {
         let db_dir = tmp.join("consensus");
         std::fs::create_dir_all(&db_dir).expect("consensus dir");
-        let db = write_submit_chain(&db_dir, header, storage.config.consensus.chunk_size);
+        let db = write_submit_chain(&db_dir, header, &storage.config.data_tree_geometry());
         let pool =
             Arc::new(irys_database::tx_path_derive::tx_path_derive_pool(2).expect("tx path pool"));
         let vdf_state = Arc::new(RwLock::new(VdfState::new(
@@ -2588,7 +2587,7 @@ mod tests {
         let (_, paths) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&header),
-            storage.config.consensus.chunk_size,
+            &storage.config.data_tree_geometry(),
         )
         .unwrap();
         let expected = paths[0].proof.clone();
@@ -2818,7 +2817,7 @@ mod tests {
     fn write_submit_chain(
         dir: &std::path::Path,
         header: &irys_types::DataTransactionHeader,
-        chunk_size: u64,
+        geometry: &irys_types::data_tree::Geometry,
     ) -> DatabaseProvider {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::{
@@ -2826,15 +2825,15 @@ mod tests {
         };
         use irys_types::IrysBlockHeader;
 
-        let chunks = header.data_size.div_ceil(chunk_size);
+        let chunks = header.data_size.div_ceil(geometry.chunk_size());
         let mut genesis = IrysBlockHeader::new_mock_header();
         genesis.height = 0;
         genesis.block_hash = H256::repeat_byte(1);
-        set_submit(&mut genesis, &[], 0, chunk_size);
+        set_submit(&mut genesis, &[], 0, geometry);
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = 1;
         block.block_hash = H256::repeat_byte(2);
-        set_submit(&mut block, std::slice::from_ref(header), chunks, chunk_size);
+        set_submit(&mut block, std::slice::from_ref(header), chunks, geometry);
         let db = DatabaseProvider::for_testing(dir, &dir.join("cache")).expect("open test db");
         db.update_eyre(|tx| {
             insert_tx_header(tx, header)?;
@@ -2852,10 +2851,10 @@ mod tests {
         block: &mut irys_types::IrysBlockHeader,
         txs: &[irys_types::DataTransactionHeader],
         total: u64,
-        chunk_size: u64,
+        geometry: &irys_types::data_tree::Geometry,
     ) {
         let (root, _) =
-            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), txs, chunk_size)
+            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), txs, geometry)
                 .unwrap();
         let slot = block
             .data_ledgers

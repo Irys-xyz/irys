@@ -692,7 +692,7 @@ fn write_tx_index(
             group.push(IndexTx {
                 start,
                 end,
-                path_hash: tx_path_hash(binding.tx_entry_hash(), &tx_path),
+                path_hash: tx_path_hash(binding.tx_entry_hash(&Geometry::MAINNET), &tx_path),
                 data_root,
                 start_offset: RelativeChunkOffset(i32::try_from(place.start)?),
                 data_size,

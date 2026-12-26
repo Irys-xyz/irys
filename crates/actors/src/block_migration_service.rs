@@ -1163,7 +1163,7 @@ impl BlockMigrationService {
             if txs.is_empty() {
                 continue;
             }
-            match DataTransactionLedger::tx_root_leaves(dl.ledger_id, txs, chunk_size) {
+            match DataTransactionLedger::tx_root_leaves(dl.ledger_id, txs, &self.data_tree_geometry) {
                 Ok(leaves) => tx_root_leaves.push((dl.ledger_id, leaves)),
                 Err(error) => warn!(
                     block.hash = %header.block_hash,
@@ -2002,7 +2002,8 @@ mod tests {
             .collect();
         let header = make_block_header(0, H256::zero(), 0, txs.iter().map(|tx| tx.id).collect());
         let block_hash = header.block_hash;
-        let tx_root = DataTransactionLedger::compute_tx_root(ledger_id, &txs, svc.chunk_size)?;
+        let tx_root =
+            DataTransactionLedger::compute_tx_root(ledger_id, &txs, &svc.data_tree_geometry)?;
         let body = BlockTransactions {
             data_txs: HashMap::from([(DataLedger::Submit, txs)]),
             ..Default::default()
@@ -3000,7 +3001,7 @@ mod tests {
             let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
                 DataLedger::Submit.get_id(),
                 std::slice::from_ref(&header),
-                config.consensus.chunk_size,
+                &config.data_tree_geometry(),
             )?;
             Ok::<_, eyre::Report>((header, proofs[0].proof.clone()))
         };

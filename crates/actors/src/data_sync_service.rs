@@ -2365,7 +2365,7 @@ mod tests {
         let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
             header.ledger_id,
             std::slice::from_ref(&header),
-            config.consensus.chunk_size,
+            &config.data_tree_geometry(),
         )
         .unwrap();
         sm.index_transaction_data(

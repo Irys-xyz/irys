@@ -149,7 +149,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let (_, proofs) = DataTransactionLedger::merklize_tx_root(
         DataLedger::Submit.get_id(),
         &tx_headers,
-        config.consensus.chunk_size,
+        &config.data_tree_geometry(),
     )?;
 
     // Assume this is the first block in the blockchain

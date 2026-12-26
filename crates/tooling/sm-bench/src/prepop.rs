@@ -119,11 +119,9 @@ fn write_batch(
         header.data_size = data_size;
         let binding = TxLeafBinding::from_header(0, &header);
         let data_commitment = binding.data_commitment(geometry);
-        let tree = TxRootTree::<TxRootDomain>::from_entries(&[
-            binding.tx_root_entry(crate::guard::CHUNK_SIZE)
-        ])?;
+        let tree = TxRootTree::<TxRootDomain>::from_entries(&[binding.tx_root_entry(geometry)])?;
         let tx_path = tree.proof(0)?.into_bytes();
-        let tx_path_hash = tx_path_hash(binding.tx_entry_hash(), &tx_path);
+        let tx_path_hash = tx_path_hash(binding.tx_entry_hash(geometry), &tx_path);
         tx.add_tx_leaf_binding(tx_path_hash, &binding, geometry)?;
         let start_i32 = i32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds i32"))?;
         let start = PartitionChunkOffset::from(
