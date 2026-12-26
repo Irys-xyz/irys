@@ -7,6 +7,7 @@ pub mod drive_verdict;
 pub mod execution_payload_cache;
 pub mod forkchoice_markers;
 mod index_read_metrics;
+pub mod io_device;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use index_read_metrics::index_reads_for_test;
@@ -27,6 +28,7 @@ pub use chain_sync_state::{ChainSyncState, SyncDiagnosticInfo, WaitForQueueSlotE
 pub use chunk_provider::*;
 pub use circular_buffer::*;
 pub use execution_payload_cache::*;
+pub use io_device::*;
 pub use node_info::*;
 pub use peer_chunk_packing::*;
 pub use peer_events::*;

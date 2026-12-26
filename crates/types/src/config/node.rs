@@ -668,13 +668,36 @@ pub struct StorageSyncConfig {
     /// the disk lane submits no packed write or entropy read, and non-lane
     /// reads, writes, and durable points wait for the recall to finish.
     ///
-    /// Set false when other IO should take priority: packing, data sync,
-    /// and serving then share the disk with the recall read instead of
-    /// waiting for it. The in-flight service-time budget still bounds the
-    /// lane's submitted writes and entropy reads; recall preads are not
-    /// counted against it and may run alongside a full admitted budget.
-    /// Read at module open; a change needs a restart.
+    /// Set false when other IO should take priority: on `Nvme`, packing, data
+    /// sync, and serving then share the disk with the recall read instead of
+    /// waiting for it. On `Hdd`, the shared device lane still yields to recalls
+    /// at 32 MiB sub-extent boundaries to prevent multi-second platter
+    /// head-thrash stalls; use `hdd_recall_min_interval_ms` to cap HDD recall
+    /// duty. Read at module open; a change needs a restart.
     pub recall_io_priority: bool,
+    /// Optional node-wide override for automatic rotational/non-rotational
+    /// block-device detection (`Hdd` vs `Nvme`). Mixed HDD + NVMe nodes should
+    /// leave this `None` so Linux reads `/sys/dev/block/<maj>:<min>/queue/rotational`
+    /// per storage module (defaulting to `Nvme` on non-Linux hosts). Read at
+    /// module open; a change needs a restart.
+    pub media_class_override: Option<MediaClass>,
+    /// Minimum monotonic interval (ms) between grouped mining recall waves on
+    /// a shared `Hdd` device. `0` (default) recalls on every VDF step. Setting
+    /// `2000`–`3000` caps HDD recall duty in throughput-first deployments while
+    /// keeping all storage modules on that spindle phase-locked on the same
+    /// VDF steps. Ignored on `Nvme`.
+    pub hdd_recall_min_interval_ms: u64,
+}
+
+/// Physical storage media class for I/O scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaClass {
+    /// Rotational HDD: single-stream sequential quanta (QD 1) and serialized
+    /// 1-SM-at-a-time mining recalls per physical spindle.
+    Hdd,
+    /// Non-rotational SSD/NVMe: parallel per-module disk lane and queue depth.
+    Nvme,
 }
 
 impl Default for StorageSyncConfig {
@@ -692,6 +715,8 @@ impl Default for StorageSyncConfig {
             drop_recall_page_cache: false,
             recall_direct_io: true,
             recall_io_priority: true,
+            media_class_override: None,
+            hdd_recall_min_interval_ms: 0,
             intervals_persist_secs: DEFAULT_INTERVALS_PERSIST_SECS,
             index_wal_backstop_ms: DEFAULT_INDEX_WAL_BACKSTOP_MS,
             tx_path_derive_threads: DEFAULT_TX_PATH_DERIVE_THREADS,
@@ -1729,6 +1754,8 @@ impl NodeConfig {
                 recall_direct_io: false,
                 // Tests rely on the recall holding the disk for other IO.
                 recall_io_priority: true,
+                media_class_override: None,
+                hdd_recall_min_interval_ms: 0,
                 // Tests read `intervals.json` as soon as `sync` returns.
                 intervals_persist_secs: 0,
                 index_wal_backstop_ms: DEFAULT_INDEX_WAL_BACKSTOP_MS,
@@ -2168,6 +2195,17 @@ mod run_mode_tests {
         assert!(StorageSyncConfig::default().recall_io_priority);
         assert!(NodeConfig::testnet().storage.recall_io_priority);
         assert!(NodeConfig::testing().storage.recall_io_priority);
+        // HDD scheduling config defaults and overrides.
+        assert_eq!(parsed.media_class_override, None);
+        assert_eq!(parsed.hdd_recall_min_interval_ms, 0);
+        let hdd: StorageSyncConfig =
+            toml::from_str("media_class_override = \"hdd\"\nhdd_recall_min_interval_ms = 2000")
+                .unwrap();
+        assert_eq!(hdd.media_class_override, Some(MediaClass::Hdd));
+        assert_eq!(hdd.hdd_recall_min_interval_ms, 2000);
+        let nvme: StorageSyncConfig = toml::from_str("media_class_override = \"nvme\"").unwrap();
+        assert_eq!(nvme.media_class_override, Some(MediaClass::Nvme));
+        assert!(toml::from_str::<StorageSyncConfig>("media_class_override = \"tape\"").is_err());
     }
 
     #[test]

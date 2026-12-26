@@ -447,20 +447,59 @@ impl StorageModuleServiceInner {
             let guard = self.storage_modules.read().unwrap();
             guard.clone()
         };
-        let mut handles = Vec::new();
+        let mut single_handles = Vec::new();
+        let mut hdd_groups: std::collections::BTreeMap<
+            irys_domain::IoDeviceId,
+            Vec<Arc<StorageModule>>,
+        > = std::collections::BTreeMap::new();
+
         for module in modules {
-            match module.spawn_disk_lane() {
-                Ok(Some(handle)) => handles.push((module, handle)),
+            if module.media_class() == irys_types::MediaClass::Hdd {
+                hdd_groups
+                    .entry(module.io_device_id())
+                    .or_default()
+                    .push(module);
+            } else {
+                match module.spawn_disk_lane() {
+                    Ok(Some(handle)) => single_handles.push((module, handle)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        error!(
+                            "Couldn't start disk lane for storage_module {}: {error}",
+                            module.id
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut hdd_handles = Vec::new();
+        for (device_id, group) in hdd_groups {
+            let module_ids: Vec<usize> = group.iter().map(|m| m.id).collect();
+            match StorageModule::spawn_hdd_device_lane(device_id, group.clone()) {
+                Ok(Some((device, handle))) => {
+                    tracing::info!(
+                        %device_id,
+                        ?module_ids,
+                        "Started shared HDD device lane"
+                    );
+                    hdd_handles.push((device, group, handle));
+                }
                 Ok(None) => {}
                 Err(error) => {
                     error!(
-                        "Couldn't start disk lane for storage_module {}: {error}",
-                        module.id
+                        %device_id,
+                        ?module_ids,
+                        "Couldn't start shared HDD device lane: {error}"
                     );
                 }
             }
         }
-        DiskLaneSet { handles }
+
+        DiskLaneSet {
+            single_handles,
+            hdd_handles,
+        }
     }
 
     fn start_partition_resize(&mut self) -> eyre::Result<()> {
@@ -1263,17 +1302,33 @@ impl StorageModuleService {
 }
 
 struct DiskLaneSet {
-    handles: Vec<(Arc<StorageModule>, JoinHandle<()>)>,
+    single_handles: Vec<(Arc<StorageModule>, JoinHandle<()>)>,
+    hdd_handles: Vec<(
+        Arc<irys_domain::HddDevice>,
+        Vec<Arc<StorageModule>>,
+        JoinHandle<()>,
+    )>,
 }
 
 impl Drop for DiskLaneSet {
     fn drop(&mut self) {
-        for (module, _) in &self.handles {
+        for (module, _) in &self.single_handles {
             module.stop_disk_lane();
         }
-        for (_, handle) in self.handles.drain(..) {
+        for (device, modules, _) in &self.hdd_handles {
+            device.request_stop();
+            for module in modules {
+                module.stop_disk_lane();
+            }
+        }
+        for (_, handle) in self.single_handles.drain(..) {
             if let Err(payload) = handle.join() {
                 error!("disk lane thread panicked: {payload:?}");
+            }
+        }
+        for (_, _, handle) in self.hdd_handles.drain(..) {
+            if let Err(payload) = handle.join() {
+                error!("HDD device lane thread panicked: {payload:?}");
             }
         }
     }
