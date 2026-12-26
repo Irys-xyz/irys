@@ -7587,8 +7587,16 @@ mod tests {
             Ok(())
         })?;
 
-        // Batched `write_packed_offset_rows` accepts covered offsets and rejects uncovered ones.
+        // Batched `write_packed_offset_rows` accepts covered offsets, rejects uncovered
+        // ones, and scans `Cf::Interval` once per coalesced span (not per chunk).
+        let seek_count = |s: &RocksSubmoduleStore| {
+            s.stats
+                .as_ref()
+                .expect("production open enables RocksDB stats")
+                .get_ticker_count(rocksdb::statistics::Ticker::NumberDbSeek)
+        };
         let proof = stored_proof(1);
+        let seeks_before_packed = seek_count(&store);
         let uncovered = store.update(|tx| {
             let mut rows = Vec::new();
             for o in (0_u32..=9).chain(100..=199) {
@@ -7612,6 +7620,34 @@ mod tests {
             tx.write_packed_offset_rows(rows)
         })?;
         assert_eq!(uncovered, vec![off(50)]);
+        // 3 coalesced spans ([0..9], [50..50], [100..199]) vs 111 proof rows -> far below 111 seeks.
+        assert!(
+            seek_count(&store) - seeks_before_packed <= 10,
+            "write_packed_offset_rows must batch Cf::Interval seeks (got {})",
+            seek_count(&store) - seeks_before_packed
+        );
+
+        // Batched `write_data_path_updates` validates coverage in one scan, preserves
+        // existing CRCs, and rejects uncovered offsets.
+        let proof2 = stored_proof(2);
+        let seeks_before_paths = seek_count(&store);
+        let uncovered_paths = store.update(|tx| {
+            let mut updates = Vec::new();
+            for o in (0_u32..=9).chain(100..=199) {
+                updates.push((off(o), H256::zero(), proof2.clone()));
+            }
+            updates.push((off(50), H256::zero(), proof2.clone()));
+            tx.write_data_path_updates(updates)
+        })?;
+        assert_eq!(uncovered_paths, vec![off(50)]);
+        assert!(
+            seek_count(&store) - seeks_before_paths <= 10,
+            "write_data_path_updates must batch Cf::Interval seeks (got {})",
+            seek_count(&store) - seeks_before_paths
+        );
+        let meta0 = store.meta(0)?.expect("offset 0 meta present");
+        assert_eq!(meta0.crc, Some(0), "existing CRC must be preserved");
+        assert_eq!(meta0.proof.as_deref(), Some(proof2.as_slice()));
 
         // Sparse clear (<= RANGE_TOMBSTONE_KEY_LIMIT = 64 keys) uses point deletes, not DeleteRange.
         store.update(|tx| {
@@ -7643,6 +7679,52 @@ mod tests {
         store.view(|tx| {
             assert!(!tx.has_offset_meta(off(100))?);
             assert!(!tx.has_offset_meta(off(199))?);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn interval_cf_slot_exit_tombstones_stay_clean_and_searchable() -> eyre::Result<()> {
+        let (_dir, _path, store) = open_tmp("rocks_interval_slot_exit")?;
+        // Simulate a filled partition with 2,000 distinct placements, then a keep-entropy
+        // slot exit wiping all of them, followed by fresh placements starting at offset 0.
+        store.update(|tx| {
+            for i in 0_u32..2_000 {
+                let start = i * 2;
+                let mut hash_bytes = [0_u8; 32];
+                hash_bytes[..4].copy_from_slice(&i.to_be_bytes());
+                let path_hash = H256::from_slice(&hash_bytes);
+                let root = H256::from_slice(&hash_bytes);
+                let binding = test_binding(root, path_hash, 2);
+                tx.add_tx_leaf_binding(path_hash, &binding, &Geometry::TESTING)?;
+                tx.add_tx_path_hash_to_offset_range(off(start), off(start + 1), Some(path_hash))?;
+            }
+            Ok(())
+        })?;
+        // Slot exit wipes all 2,000 placements.
+        store.update(|tx| tx.clear_paths_in_inclusive_range(off(0), off(3_999)))?;
+        assert!(store.placed(0)?.is_none());
+        assert!(store.placed(3_999)?.is_none());
+
+        // New slot writes fresh placements starting at 0; verify SeekForPrev sees only new rows.
+        let new_hash = H256::repeat_byte(0xEE);
+        let new_root = H256::repeat_byte(0xDD);
+        let new_binding = test_binding(new_root, new_hash, 10);
+        store.update(|tx| {
+            tx.add_tx_leaf_binding(new_hash, &new_binding, &Geometry::TESTING)?;
+            tx.add_tx_path_hash_to_offset_range(off(0), off(9), Some(new_hash))?;
+            Ok(())
+        })?;
+        store.view(|tx| {
+            let p = tx.placement_at(off(5))?.expect("new placement at 5");
+            assert_eq!(
+                (p.start, p.end, p.data_root),
+                (off(0), off(9), DataRoot(new_root))
+            );
+            assert!(tx.placement_at(off(10))?.is_none());
+            assert!(tx.placement_at(off(2_000))?.is_none());
+            assert_eq!(tx.placements_in_range(off(0), off(3_999))?.len(), 1);
             Ok(())
         })?;
         Ok(())

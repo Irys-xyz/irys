@@ -24257,6 +24257,50 @@ mod tests {
     }
 
     #[test]
+    fn clear_offset_index_in_ranges_batches_fragmented_spans_into_single_wal_sync()
+    -> eyre::Result<()> {
+        let (_tmp, _config, storage) = interval_batch_module("clear_ranges_batch_wal", 0)?;
+        let (sub_interval, submodule) = storage.get_submodule_for_offset(off(0))?;
+        let offsets: Vec<u32> = (sub_interval.start().0..=sub_interval.end().0)
+            .step_by(2)
+            .collect();
+        assert!(
+            offsets.len() >= 4,
+            "test submodule must hold multiple fragmented spans"
+        );
+        let spans: Vec<Interval<PartitionChunkOffset>> =
+            offsets.iter().map(|&o| ii(off(o), off(o))).collect();
+        // Seed a CRC row on each fragmented offset so clearing actually writes to RocksDB.
+        submodule.db.update(|tx| {
+            let rows = offsets
+                .iter()
+                .map(|&o| PackedOffsetRow {
+                    offset: off(o),
+                    crc: Some(o),
+                    proof: None,
+                })
+                .collect();
+            tx.write_packed_offset_rows(rows)?;
+            Ok(())
+        })?;
+
+        let wal_before = submodule.db.wal_sync_count();
+        storage.clear_offset_index_in_ranges(&spans)?;
+        assert_eq!(
+            submodule.db.wal_sync_count(),
+            wal_before + 1,
+            "fragmented spans in one submodule must batch into 1 WAL sync"
+        );
+        submodule.db.view(|tx| {
+            for &o in &offsets {
+                assert!(!tx.has_offset_meta(off(o))?);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn sticky_wal_failure_blocks_pwrite_even_when_write_ahead_fenced() -> eyre::Result<()> {
         let (_tmp, _config, storage) = interval_batch_module("wal_fail_blocks_pwrite", 0)?;
         let offset = off(0);
