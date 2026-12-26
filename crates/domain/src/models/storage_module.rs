@@ -6282,6 +6282,55 @@ impl StorageModule {
         self.pending_chunk_type_bytes(ChunkType::Data)
     }
 
+    /// Time until this module's queued `ChunkType::Data` writes are ready to
+    /// coalesce and issue on a shared HDD lane, or `None` if no `Data` is
+    /// queued.
+    ///
+    /// Prevents tiny 1–2 chunk `Entropy -> Data` overwrites from firing
+    /// `persist_write_ahead` WAL `fdatasync` storms when multiple SMs share a
+    /// spindle: dispatches immediately once queued `Data` reaches `min_bytes`
+    /// (4 MiB / 16 chunks), the pending ceiling, or `min_durable_interval == 0`
+    /// (tests); otherwise waits up to `min(min_durable_interval, max_grace)`
+    /// from the oldest queued `Data` chunk.
+    pub(super) fn hdd_data_write_remaining(
+        &self,
+        min_bytes: u64,
+        max_grace: Duration,
+    ) -> Option<Duration> {
+        let chunk = self.config.consensus.chunk_size;
+        let pending = self.pending_writes.read().unwrap();
+        let mut count = 0_u64;
+        let mut oldest: Option<Instant> = None;
+        for (offset, (_, kind)) in pending.iter() {
+            if *kind != ChunkType::Data {
+                continue;
+            }
+            count += 1;
+            if let Some(&ts) = pending.queued_at.get(offset) {
+                oldest = Some(match oldest {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+        }
+        drop(pending);
+        if count == 0 {
+            return None;
+        }
+        let min_interval = self.min_durable_interval();
+        if min_interval.is_zero()
+            || count.saturating_mul(chunk) >= min_bytes
+            || self.pending_write_bytes() >= self.pending_memory_ceiling_bytes()
+        {
+            return Some(Duration::ZERO);
+        }
+        let grace = min_interval.min(max_grace);
+        match oldest {
+            Some(ts) => Some(grace.saturating_sub(ts.elapsed())),
+            None => Some(Duration::ZERO),
+        }
+    }
+
     /// True when `written_ahead` contains at least one fresh (non-uncovered)
     /// `Data` chunk waiting for a durable point.
     pub(super) fn has_fresh_parked_data(&self) -> bool {
