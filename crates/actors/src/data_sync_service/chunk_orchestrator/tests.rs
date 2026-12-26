@@ -598,7 +598,7 @@ fn index_tx_at(
     let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
         header.ledger_id,
         std::slice::from_ref(&header),
-        sm.config.consensus.chunk_size,
+        &sm.config.data_tree_geometry(),
     )
     .unwrap();
     sm.index_transaction_data(

@@ -114,7 +114,7 @@ impl PrevalidationTestContext {
             DataTransactionLedger::compute_tx_root(
                 ledger.get_id(),
                 std::slice::from_ref(&tx),
-                self.config.consensus_config().chunk_size,
+                &self.config.consensus_config().data_tree_geometry()?,
             )?
         } else {
             H256::zero()
@@ -389,7 +389,7 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
         let tx_root = DataTransactionLedger::compute_tx_root(
             ledger_kind.get_id(),
             &txs,
-            consensus.chunk_size,
+            &consensus.data_tree_geometry()?,
         )?;
         let ledger = &mut header.data_ledgers[ledger_kind];
         ledger.tx_ids = tx_ids.clone();

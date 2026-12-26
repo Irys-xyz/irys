@@ -1091,11 +1091,16 @@ impl DataTransactionLedger {
     /// block-header data. A verifier does not need a transaction-header lookup or a
     /// transaction-signature check. Submit inclusion and Publish promotion use different
     /// tx entries for the same transaction.
-    pub fn tx_entry_hash(ledger_id: u32, tx: &DataTransactionHeader) -> H256 {
+    pub fn tx_entry_hash(
+        ledger_id: u32,
+        tx: &DataTransactionHeader,
+        geometry: &irys_data_tree::Geometry,
+    ) -> H256 {
+        let commitment = crate::data_tree::data_commitment(geometry, tx.data_root, tx.data_size);
         Self::tx_entry_hash_fields(
             ledger_id,
             tx.id,
-            tx.data_root,
+            commitment,
             tx.data_size,
             tx.prefix_size,
             tx.metadata_format,
@@ -1109,7 +1114,7 @@ impl DataTransactionLedger {
     pub fn tx_entry_hash_fields(
         ledger_id: u32,
         tx_id: H256,
-        data_root: crate::DataRoot,
+        data_commitment: crate::DataCommitment,
         data_size: u64,
         prefix_size: u64,
         metadata_format: u8,
@@ -1117,7 +1122,7 @@ impl DataTransactionLedger {
         H256(irys_data_tree::tx_entry_hash_fields(
             ledger_id,
             tx_id.0,
-            data_root.0.0,
+            &data_commitment.into(),
             data_size,
             prefix_size,
             metadata_format,
@@ -1128,27 +1133,28 @@ impl DataTransactionLedger {
     pub fn tx_root_entry(
         ledger_id: u32,
         tx: &DataTransactionHeader,
-        chunk_size: u64,
+        geometry: &irys_data_tree::Geometry,
     ) -> TxRootEntry {
+        let commitment = crate::data_tree::data_commitment(geometry, tx.data_root, tx.data_size);
         TxRootEntry {
             ledger_id,
             tx_id: tx.id.0,
-            data_root: tx.data_root.0.0,
+            data_commitment: commitment.into(),
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
             metadata_format: tx.metadata_format,
-            chunk_size,
+            chunk_size: geometry.chunk_size(),
         }
     }
 
     fn tx_root_entries(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
-        chunk_size: u64,
+        geometry: &irys_data_tree::Geometry,
     ) -> Vec<TxRootEntry> {
         data_txs
             .iter()
-            .map(|tx| Self::tx_root_entry(ledger_id, tx, chunk_size))
+            .map(|tx| Self::tx_root_entry(ledger_id, tx, geometry))
             .collect()
     }
 
@@ -1156,24 +1162,24 @@ impl DataTransactionLedger {
     pub fn tx_root_leaves(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
-        chunk_size: u64,
+        geometry: &irys_data_tree::Geometry,
     ) -> Result<Vec<TxRootLeaf>, TxRootError> {
-        let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
+        let entries = Self::tx_root_entries(ledger_id, data_txs, geometry);
         TxRootLeaf::from_entries::<TxRootDomain>(&entries)
-            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))
+            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, geometry.chunk_size()))
     }
 
     /// Compute a ledger `tx_root` and all transaction paths.
     ///
     /// Leaves use transaction order and positive subtree chunk widths. An empty
-    /// ledger keeps the protocol value `H256::zero()`. Geometry is checked per
-    /// entry, so an empty list accepts `chunk_size` 0.
+    /// ledger keeps the protocol value `H256::zero()`.
     pub fn merklize_tx_root(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
-        chunk_size: u64,
+        geometry: &irys_data_tree::Geometry,
     ) -> Result<(H256, Vec<TxRootProof>), TxRootError> {
-        let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
+        let chunk_size = geometry.chunk_size();
+        let entries = Self::tx_root_entries(ledger_id, data_txs, geometry);
         let tree = TxRootTree::<TxRootDomain>::from_entries(&entries)
             .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))?;
         let mut proofs = Vec::with_capacity(data_txs.len());
@@ -1196,28 +1202,25 @@ impl DataTransactionLedger {
 
     /// Compute a ledger `tx_root` and its total chunk width without transaction paths.
     ///
-    /// Geometry is checked per entry. An empty list accepts `chunk_size` 0 and returns
-    /// `(H256::zero(), 0)`.
+    /// An empty list returns `(H256::zero(), 0)`.
     pub fn compute_tx_root_and_width(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
-        chunk_size: u64,
+        geometry: &irys_data_tree::Geometry,
     ) -> Result<(H256, u64), TxRootError> {
-        let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
+        let entries = Self::tx_root_entries(ledger_id, data_txs, geometry);
         let tree = TxRootTree::<TxRootDomain>::from_entries(&entries)
-            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))?;
+            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, geometry.chunk_size()))?;
         Ok((H256(*tree.root().as_bytes()), tree.total_width()))
     }
 
     /// Compute a ledger `tx_root` without transaction paths.
-    ///
-    /// Geometry is checked per entry. An empty list accepts `chunk_size` 0.
     pub fn compute_tx_root(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
-        chunk_size: u64,
+        geometry: &irys_data_tree::Geometry,
     ) -> Result<H256, TxRootError> {
-        let (root, _) = Self::compute_tx_root_and_width(ledger_id, data_txs, chunk_size)?;
+        let (root, _) = Self::compute_tx_root_and_width(ledger_id, data_txs, geometry)?;
         Ok(root)
     }
 
@@ -2876,17 +2879,21 @@ mod tests {
 
     #[test]
     fn tx_root_merklize_verify_tagged_hash_and_errors() {
+        let geom = irys_data_tree::Geometry::new(CHUNK_SZ, 4).unwrap();
+        let geom_other_seg = irys_data_tree::Geometry::new(CHUNK_SZ, 2).unwrap();
+        let geom_unit = irys_data_tree::Geometry::new(1, 1).unwrap();
         let root_of = |lid, txs: &[DataTransactionHeader]| {
-            Dtl::merklize_tx_root(lid, txs, CHUNK_SZ).unwrap().0
+            Dtl::merklize_tx_root(lid, txs, &geom).unwrap().0
         };
 
-        // Independent tagged-hash check for tx_entry_hash.
+        // Independent tagged-hash check for tx_entry_hash (commits DataCommitment).
         let tx = receipt_tx(1, 0x0102_0304_0506_0708);
         let lid = 0x1122_3344_u32;
+        let commitment = crate::data_tree::data_commitment(&geom, tx.data_root, tx.data_size);
         let mut msg = Vec::with_capacity(85);
         msg.extend_from_slice(&lid.to_be_bytes());
         msg.extend_from_slice(tx.id.as_bytes());
-        msg.extend_from_slice(tx.data_root.0.as_bytes());
+        msg.extend_from_slice(commitment.0.as_bytes());
         msg.extend_from_slice(&tx.data_size.to_be_bytes());
         msg.extend_from_slice(&tx.prefix_size.to_be_bytes());
         msg.push(tx.metadata_format);
@@ -2897,14 +2904,19 @@ mod tests {
         let tag = crate::hash_sha256(irys_data_tree::TreeDomainTag::TxEntry.name().as_bytes());
         let preimage = [tag.as_slice(), &tag, &msg].concat();
         assert_eq!(
-            Dtl::tx_entry_hash(lid, &tx),
+            Dtl::tx_entry_hash(lid, &tx, &geom),
             H256(crate::hash_sha256(&preimage))
+        );
+        // Different segments_per_chunk yields a different tx_entry_hash even with identical chunk_size.
+        assert_ne!(
+            Dtl::tx_entry_hash(lid, &tx, &geom),
+            Dtl::tx_entry_hash(lid, &tx, &geom_other_seg)
         );
 
         // Empty ledger yields H256::zero().
         assert_eq!(root_of(0, &[]), H256::zero());
         assert_eq!(
-            Dtl::compute_tx_root(0, &[], CHUNK_SZ).unwrap(),
+            Dtl::compute_tx_root(0, &[], &geom).unwrap(),
             H256::zero()
         );
 
@@ -2914,12 +2926,12 @@ mod tests {
             t.data_root = DataRoot(H256::from([3; 32]));
             t.data_size = 64;
         }
-        let (tx_root, proofs) = Dtl::merklize_tx_root(0, &ten, CHUNK_SZ).unwrap();
+        let (tx_root, proofs) = Dtl::merklize_tx_root(0, &ten, &geom).unwrap();
         let root = TypedTxRoot::<TxRootDomain>::from_header(tx_root.0);
         let total_width = 160;
         let mut off = 0;
         for (i, proof) in proofs.into_iter().enumerate() {
-            let e = Dtl::tx_root_entry(0, &ten[i], CHUNK_SZ);
+            let e = Dtl::tx_root_entry(0, &ten[i], &geom);
             let p = TxRootPath::from_block(proof.proof);
             let (opened, verified_total) =
                 verify_tx_root_proof_at_offset(&root, i, ten.len(), &p, &e, off).unwrap();
@@ -2929,7 +2941,7 @@ mod tests {
         }
         assert_eq!(off, total_width);
 
-        // Commits to prefix_size, metadata_format, data_root, and ledger_id; matches compute_tx_root.
+        // Commits to prefix_size, metadata_format, data_root, segments_per_chunk, and ledger_id; matches compute_tx_root.
         let (a, b, c) = (receipt_tx(1, 256), receipt_tx(2, 512), receipt_tx(3, 300));
         let base_root = root_of(0, &[a.clone(), b.clone()]);
         for edit in [
@@ -2942,20 +2954,24 @@ mod tests {
             assert_ne!(base_root, root_of(0, &[a.clone(), b2]));
         }
         assert_ne!(
+            base_root,
+            Dtl::compute_tx_root(0, &[a.clone(), b.clone()], &geom_other_seg).unwrap()
+        );
+        assert_ne!(
             root_of(0, std::slice::from_ref(&a)),
             root_of(1, std::slice::from_ref(&a))
         );
         let all = [a, b, c];
         for n in 0..=all.len() {
             assert_eq!(
-                Dtl::compute_tx_root(1, &all[..n], CHUNK_SZ).unwrap(),
+                Dtl::compute_tx_root(1, &all[..n], &geom).unwrap(),
                 root_of(1, &all[..n])
             );
         }
 
         // Zero-size and chunk-range overflow diagnostics.
         assert_eq!(
-            Dtl::merklize_tx_root(0, &[receipt_tx(1, 0)], CHUNK_SZ).unwrap_err(),
+            Dtl::merklize_tx_root(0, &[receipt_tx(1, 0)], &geom).unwrap_err(),
             TxRootError::DataSizeZero
         );
         let ovf = [receipt_tx(1, u64::MAX), receipt_tx(2, 1)];
@@ -2963,8 +2979,8 @@ mod tests {
             start: u64::MAX,
             width: 1,
         };
-        assert_eq!(Dtl::merklize_tx_root(0, &ovf, 1).unwrap_err(), exp);
-        assert_eq!(Dtl::compute_tx_root(0, &ovf, 1).unwrap_err(), exp);
+        assert_eq!(Dtl::merklize_tx_root(0, &ovf, &geom_unit).unwrap_err(), exp);
+        assert_eq!(Dtl::compute_tx_root(0, &ovf, &geom_unit).unwrap_err(), exp);
     }
 
     #[test]

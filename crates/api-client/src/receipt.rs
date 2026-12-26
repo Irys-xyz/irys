@@ -1106,7 +1106,7 @@ mod tests {
         let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             ledger_id,
             std::slice::from_ref(&tx),
-            geometry.chunk_size(),
+            &geometry,
         )
         .unwrap();
         let IrysBlockHeader::V1(mut inner) = IrysBlockHeader::new_mock_header() else {
@@ -1693,7 +1693,7 @@ mod tests {
         let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             ledger_id,
             std::slice::from_ref(&tx),
-            geometry.chunk_size(),
+            &geometry,
         )
         .expect("one-leaf tx root");
 
@@ -2006,7 +2006,7 @@ mod tests {
         let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             u32::from(DataLedger::Submit),
             std::slice::from_ref(&tx),
-            geometry.chunk_size(),
+            &geometry,
         )
         .expect("tx root");
         let IrysBlockHeader::V1(mut inner) = IrysBlockHeader::new_mock_header() else {

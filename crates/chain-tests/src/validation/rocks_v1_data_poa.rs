@@ -231,7 +231,7 @@ fn assert_derived_tx_index(
         node.node_ctx.db.as_ref(),
         ledger,
         ledger_offset,
-        node.node_ctx.config.consensus.chunk_size,
+        &node.node_ctx.config.data_tree_geometry(),
     )
     .wrap_err_with(|| format!("derive {ledger:?} offset {ledger_offset}"))?;
     eyre::ensure!(

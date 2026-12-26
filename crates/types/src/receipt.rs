@@ -372,11 +372,13 @@ pub fn verify_tx_receipt(
         usize::try_from(proof.leaf_index).expect("u32 fits in usize on supported targets");
     let leaf_count =
         usize::try_from(proof.leaf_count).expect("u32 fits in usize on supported targets");
-    // Open the leaf and bind every proof field, block width, and chunk position to `tx_root`.
+    // Open the leaf and bind every proof field, geometry (via DataCommitment),
+    // block width, and chunk position to `tx_root`.
+    let commitment = crate::data_tree::data_commitment(geometry, proof.data_root, proof.data_size);
     let tx_entry = TxRootEntry {
         ledger_id: proof.ledger_id,
         tx_id: proof.tx_id.0,
-        data_root: proof.data_root.0.0,
+        data_commitment: commitment.into(),
         data_size: proof.data_size,
         prefix_size: proof.prefix_size,
         metadata_format: proof.metadata_format,
@@ -567,7 +569,7 @@ mod tests {
             .collect();
         let lid = u32::from(ledger);
         let (tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(lid, &txs, geo.chunk_size()).unwrap();
+            DataTransactionLedger::merklize_tx_root(lid, &txs, &geo).unwrap();
         let dtl = DataTransactionLedger {
             ledger_id: lid,
             tx_root,
@@ -789,11 +791,11 @@ mod tests {
 
         // Root built with half-sized chunks fails RootMismatch under Mainnet.
         let f = Fixture::two();
-        let half = GEO.chunk_size() / 2;
+        let half_geo = Geometry::new(GEO.chunk_size() / 2, GEO.segments_per_chunk()).unwrap();
         let entries: Vec<_> = f
             .txs
             .iter()
-            .map(|t| DataTransactionLedger::tx_root_entry(f.receipt.proof.ledger_id, t, half))
+            .map(|t| DataTransactionLedger::tx_root_entry(f.receipt.proof.ledger_id, t, &half_geo))
             .collect();
         let tree = TxRootTree::<TxRootDomain>::from_entries(&entries).unwrap();
         let (_, mut r) = f.resigned(f.receipt.clone(), |h| {
@@ -801,6 +803,17 @@ mod tests {
         });
         r.proof.tx_path = Base64(tree.proof(0).unwrap().into_bytes());
         assert_root_mismatch(v_proof(&r, r.proof.block_hash));
+
+        // Same chunk_size but different segments_per_chunk fails RootMismatch at Layer 2
+        // because tx_root commits DataCommitment (which binds both chunk_size and segments_per_chunk).
+        let wrong_seg_geo = Geometry::new(GEO.chunk_size(), GEO.segments_per_chunk() / 2).unwrap();
+        assert_root_mismatch(verify_tx_receipt(
+            f.txs[0].id,
+            Submit,
+            &f.receipt.proof,
+            f.receipt.proof.block_hash,
+            &wrong_seg_geo,
+        ));
     }
 
     #[test]
@@ -1721,7 +1734,7 @@ mod tests {
             let target_tx = &txs[target_idx];
             let submit_id = u32::from(Submit);
             let (tx_root, tx_proofs) =
-                DataTransactionLedger::merklize_tx_root(submit_id, &txs, geometry.chunk_size())
+                DataTransactionLedger::merklize_tx_root(submit_id, &txs, &geometry)
                     .unwrap();
             let block_chunks = u64::from(tx0_tree.chunk_count())
                 + u64::from(target_tree.chunk_count())

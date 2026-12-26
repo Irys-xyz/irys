@@ -331,7 +331,7 @@ mod tests {
         let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
-            config.consensus.chunk_size,
+            &config.data_tree_geometry(),
         )
         .expect("tx root");
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(0, 0));

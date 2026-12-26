@@ -1628,7 +1628,7 @@ pub trait BlockProdStrategy {
         } else {
             prev_block_header.last_epoch_hash
         };
-        let chunk_size = self.inner().config.consensus.chunk_size;
+        let data_tree_geometry = self.inner().config.data_tree_geometry();
         let cascade = self
             .inner()
             .config
@@ -1672,8 +1672,11 @@ pub trait BlockProdStrategy {
                     prev_block_header.ledger_total_chunks(ledger)
                 }
             };
-            let (tx_root, block_chunks) =
-                DataTransactionLedger::compute_tx_root_and_width(ledger.get_id(), txs, chunk_size)
+            let (tx_root, block_chunks) = DataTransactionLedger::compute_tx_root_and_width(
+                ledger.get_id(),
+                txs,
+                &data_tree_geometry,
+            )
                     .map_err(|error| {
                         let reason = match error {
                             irys_types::data_tree::TxRootError::ChunkRangeOverflow { .. } => {

@@ -985,7 +985,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
-            config.consensus.chunk_size,
+            &config.data_tree_geometry(),
         )
         .expect("positive test tx size");
         module.index_transaction_data(

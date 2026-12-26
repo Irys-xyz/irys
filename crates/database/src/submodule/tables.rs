@@ -156,27 +156,32 @@ impl TxLeafBinding {
     }
 
     /// Build the tx-entry hash that is associated with the stored path.
-    pub fn tx_entry_hash(&self) -> H256 {
+    pub fn tx_entry_hash(&self, geometry: &irys_types::data_tree::Geometry) -> H256 {
+        let commitment = self.data_commitment(geometry);
         irys_types::DataTransactionLedger::tx_entry_hash_fields(
             self.ledger_id,
             self.tx_id,
-            DataRoot(self.data_root),
+            commitment,
             self.data_size,
             self.prefix_size,
             self.metadata_format,
         )
     }
 
-    /// Build the complete typed tx-root entry under one chunk size.
-    pub fn tx_root_entry(&self, chunk_size: u64) -> irys_types::data_tree::TxRootEntry {
+    /// Build the complete typed tx-root entry under one geometry.
+    pub fn tx_root_entry(
+        &self,
+        geometry: &irys_types::data_tree::Geometry,
+    ) -> irys_types::data_tree::TxRootEntry {
+        let commitment = self.data_commitment(geometry);
         irys_types::data_tree::TxRootEntry {
             ledger_id: self.ledger_id,
             tx_id: self.tx_id.0,
-            data_root: self.data_root.0,
+            data_commitment: commitment.into(),
             data_size: self.data_size,
             prefix_size: self.prefix_size,
             metadata_format: self.metadata_format,
-            chunk_size,
+            chunk_size: geometry.chunk_size(),
         }
     }
 
@@ -190,7 +195,12 @@ impl TxLeafBinding {
     /// This check does not walk the path to a root. The path does not contain
     /// trusted directions. PoA validation gets the directions and the root from the
     /// block data.
-    pub fn check_stored_path(&self, path_hash: H256, tx_path: &[u8]) -> eyre::Result<()> {
+    pub fn check_stored_path(
+        &self,
+        geometry: &irys_types::data_tree::Geometry,
+        path_hash: H256,
+        tx_path: &[u8],
+    ) -> eyre::Result<()> {
         const TX_ROOT_STEP: usize = 32 + size_of::<u64>();
         eyre::ensure!(
             tx_path.len().is_multiple_of(TX_ROOT_STEP)
@@ -198,7 +208,7 @@ impl TxLeafBinding {
             "stored tx_path length is not 40 bytes times 0 to 32 tx_root steps"
         );
         eyre::ensure!(
-            crate::tx_path_derive::tx_path_hash(self.tx_entry_hash(), tx_path) == path_hash,
+            crate::tx_path_derive::tx_path_hash(self.tx_entry_hash(geometry), tx_path) == path_hash,
             "stored tx_path key does not match its binding and bytes"
         );
         Ok(())
@@ -244,15 +254,17 @@ mod tests {
         assert_eq!(decoded, binding);
         assert!(rest.is_empty());
 
+        let geometry = &irys_types::data_tree::Geometry::TESTING;
         let tree =
             irys_types::data_tree::TxRootTree::<irys_types::data_tree::TxRootDomain>::from_entries(
-                &[decoded.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
+                &[decoded.tx_root_entry(geometry)],
             )
             .expect("positive data size");
         let proof = tree.proof(0).expect("one-leaf proof");
-        let path_hash = crate::tx_path_derive::tx_path_hash(decoded.tx_entry_hash(), &proof);
+        let path_hash =
+            crate::tx_path_derive::tx_path_hash(decoded.tx_entry_hash(geometry), &proof);
         decoded
-            .check_stored_path(path_hash, &proof)
+            .check_stored_path(geometry, path_hash, &proof)
             .expect("decoded binding matches its path");
         assert_eq!(4 + 32 + 32 + 8 + 8 + 1, 85);
     }

@@ -2,10 +2,9 @@
 //! The node has chunk paths and no bytes. The holder has only the two end chunks.
 
 use irys_data_tree::{
-    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, TxRoot, TxRootDomain,
-    TxRootEntry, TxRootError, TxRootPath, TxRootTree, TxRootVerifyError, VerifyError,
-    chunk_root_range_proof, data_commitment, segment_range_proof_from_chunk_range_part,
-    verify_tx_root_path,
+    DataCommitment, DataPath, DataTree, Geometry, HASH_SIZE, TxRoot, TxRootDomain, TxRootEntry,
+    TxRootError, TxRootPath, TxRootTree, TxRootVerifyError, VerifyError, chunk_root_range_proof,
+    segment_range_proof_from_chunk_range_part, verify_tx_root_path,
 };
 
 use super::{verify_segment, verify_segment_range};
@@ -62,8 +61,8 @@ fn bodies(geometry: &Geometry) -> [Vec<u8>; 3] {
     [pattern(chunk), pattern(3 * chunk + 3), pattern(4 * chunk)]
 }
 
-fn commitment(geometry: &Geometry, entry: &TxRootEntry) -> DataCommitment {
-    data_commitment(geometry, &DataRoot::from(entry.data_root), entry.data_size)
+fn commitment(_geometry: &Geometry, entry: &TxRootEntry) -> DataCommitment {
+    entry.data_commitment
 }
 
 fn span(geometry: &Geometry, first: u64, count: u64) -> (u32, u32) {
@@ -96,7 +95,7 @@ fn block_producer(geometry: Geometry, bodies: &[Vec<u8>]) -> Produced {
             TxRootEntry {
                 ledger_id: LEDGER,
                 tx_id: tx_id(index),
-                data_root: *tree.data_root().as_bytes(),
+                data_commitment: tree.data_commitment(),
                 data_size: tree.data_size(),
                 prefix_size: 0,
                 metadata_format: 0,

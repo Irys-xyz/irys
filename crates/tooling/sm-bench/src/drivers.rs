@@ -648,16 +648,21 @@ struct BuiltTx {
     range: LedgerChunkRange,
 }
 
-fn build_tx(tag: &[u8], start: u32, chunks: u32, chunk_size: u64) -> BuiltTx {
+fn build_tx(
+    tag: &[u8],
+    start: u32,
+    chunks: u32,
+    geometry: &irys_types::data_tree::Geometry,
+) -> BuiltTx {
     let root = keyed(tag, u64::from(start));
-    let data_size = u64::from(chunks).saturating_mul(chunk_size);
+    let data_size = u64::from(chunks).saturating_mul(geometry.chunk_size());
     let mut header = DataTransactionHeader::default();
     header.data_root = DataRoot(root);
     header.data_size = data_size;
     let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
         header.ledger_id,
         std::slice::from_ref(&header),
-        chunk_size,
+        geometry,
     )
     .expect("the bench transaction has a positive size");
     let tx_path = proofs[0].proof.clone();
@@ -692,7 +697,7 @@ async fn index_tx_async(
     chunks: u32,
 ) -> eyre::Result<H256> {
     let gen_started = std::time::Instant::now();
-    let built = build_tx(tag, start, chunks, io.chunk_size);
+    let built = build_tx(tag, start, chunks, &io.module.config.data_tree_geometry());
     record_gen(io, kind, gen_started.elapsed());
     let root = built.root;
     let module = Arc::clone(&io.module);

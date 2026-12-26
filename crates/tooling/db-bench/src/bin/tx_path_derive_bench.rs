@@ -259,6 +259,7 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                 disk.as_ref(),
                 true,
                 move |rng| {
+                    let geometry = bench_geometry(chunk_size)?;
                     let (ledger, offset) = pick_offset(rng, selected)?;
                     let fresh;
                     let db = match shared {
@@ -269,7 +270,7 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                         }
                     };
                     let derived =
-                        derive_tx_path_at_offset_with(db, ledger, offset, chunk_size, pool)?;
+                        derive_tx_path_at_offset_with(db, ledger, offset, &geometry, pool)?;
                     std::hint::black_box(derived.proof.proof.len());
                     Ok(core_from_derive(&derived))
                 },
@@ -365,6 +366,7 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                     disk.as_ref(),
                     true,
                     move |_rng| {
+                        let geometry = bench_geometry(args.chunk_size)?;
                         let fresh;
                         let db = match shared {
                             Some(db) => db,
@@ -378,7 +380,7 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                             chosen,
                             &block_hash,
                             leaf_index,
-                            args.chunk_size,
+                            &geometry,
                             pool,
                         )?;
                         std::hint::black_box(derived.proof.proof.len());
@@ -1083,14 +1085,26 @@ fn prepared_block(
     block
 }
 
+fn bench_geometry(chunk_size: u64) -> eyre::Result<irys_types::data_tree::Geometry> {
+    use irys_types::data_tree::Geometry;
+    Geometry::new(chunk_size, Geometry::MAINNET.segments_per_chunk())
+        .or_else(|_| Geometry::new(chunk_size, Geometry::TESTING.segments_per_chunk()))
+        .or_else(|_| Geometry::new(chunk_size, 1))
+        .map_err(eyre::Report::new)
+}
+
 fn set_fixture_ledger(
     block: &mut IrysBlockHeader,
     ledger: DataLedger,
     txs: &[DataTransactionHeader],
     total: u64,
 ) {
-    let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, DEFAULT_CHUNK)
-        .expect("fixture txs have positive sizes");
+    let (root, _) = DataTransactionLedger::merklize_tx_root(
+        ledger.get_id(),
+        txs,
+        &irys_types::data_tree::Geometry::MAINNET,
+    )
+    .expect("fixture txs have positive sizes");
     let slot = block
         .data_ledgers
         .iter_mut()
