@@ -1091,6 +1091,28 @@ impl ChunkIntervalCache {
             .clone()
     }
 
+    fn load_from_db(db: &DB) -> Option<ChunkIntervalMap> {
+        let snap = db.snapshot();
+        let reader = RocksRead {
+            db,
+            snap: &snap,
+            overlay: None,
+            chunk_intervals_cache: None,
+        };
+        let rows = reader.chunk_intervals().ok()?;
+        let mut map = ChunkIntervalMap::new();
+        for row in rows {
+            if row.start > row.end
+                || map
+                    .insert_strict(ii(row.start.0, row.end.0), row.chunk_type)
+                    .is_err()
+            {
+                return None;
+            }
+        }
+        Some(map)
+    }
+
     fn begin_write(&self) -> ChunkIntervalWriteGuard<'_> {
         self.seq.fetch_add(1, Ordering::SeqCst);
         ChunkIntervalWriteGuard {
@@ -1106,20 +1128,19 @@ impl ChunkIntervalCache {
 }
 
 impl ChunkIntervalWriteGuard<'_> {
-    fn finish_overlay(mut self, overlay: &Overlay) {
+    fn finish_overlay(mut self, db: &DB, overlay: &Overlay) {
         {
             let mut guard = self
                 .cache
                 .rows
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = guard.as_ref() {
+            if let Some(existing) = guard.as_mut() {
                 let idx = Cf::Metadata.index();
-                let mut next = if overlay.cleared[idx] || overlay.chunk_intervals_cleared {
-                    ChunkIntervalMap::new()
-                } else {
-                    (**existing).clone()
-                };
+                if overlay.cleared[idx] || overlay.chunk_intervals_cleared {
+                    *existing = Arc::new(ChunkIntervalMap::new());
+                }
+                let next = Arc::make_mut(existing);
                 let mut valid = true;
                 // First remove every deleted or overwritten start key, then
                 // `insert_strict` every new/updated interval so `NoditMap`
@@ -1133,7 +1154,12 @@ impl ChunkIntervalWriteGuard<'_> {
                         valid = false;
                         break;
                     };
-                    let _ = next.remove_overlapping(ii(start, start));
+                    if next
+                        .get_key_value_at_point(start)
+                        .is_ok_and(|(iv, _)| iv.start() == start)
+                    {
+                        let _ = next.remove_overlapping(ii(start, start));
+                    }
                     if let Some(bytes) = value {
                         match records::decode_chunk_interval_value(bytes) {
                             Ok((end, chunk_type)) if start <= end => {
@@ -1154,11 +1180,12 @@ impl ChunkIntervalWriteGuard<'_> {
                         }
                     }
                 }
-                if valid {
-                    *guard = Some(Arc::new(next));
-                } else {
+                if !valid {
                     *guard = None;
                 }
+            } else {
+                // Self-heal if a prior failed commit invalidated the cache.
+                *guard = ChunkIntervalCache::load_from_db(db).map(Arc::new);
             }
         }
         self.done = true;
@@ -1523,28 +1550,7 @@ impl RocksSubmoduleStore {
         }
         let group = GroupCommit::new();
         let db = Arc::new(db);
-        let initial_chunk_intervals = {
-            let snap = db.snapshot();
-            let reader = RocksRead {
-                db: &db,
-                snap: &snap,
-                overlay: None,
-                chunk_intervals_cache: None,
-            };
-            reader.chunk_intervals().ok().and_then(|rows| {
-                let mut map = ChunkIntervalMap::new();
-                for row in rows {
-                    if row.start > row.end
-                        || map
-                            .insert_strict(ii(row.start.0, row.end.0), row.chunk_type)
-                            .is_err()
-                    {
-                        return None;
-                    }
-                }
-                Some(map)
-            })
-        };
+        let initial_chunk_intervals = ChunkIntervalCache::load_from_db(&db);
         let submodule = submodule_label(&path);
         Ok(Self {
             lifetime: EngineLifetime::new(Arc::clone(&group)),
@@ -1773,10 +1779,18 @@ impl RocksSubmoduleStore {
             None
         };
         let synced = batch.commit(sync, false, &self.submodule, &self.group)?;
+        let marked_authority = batch.marked_chunk_intervals_authority;
+        let overlay = std::mem::take(&mut batch.overlay);
+        // Drop `batch`, `snap`, and `cached_intervals` before updating the
+        // cache so `Arc::make_mut` mutates in place in O(log N) whenever no
+        // concurrent reader holds a snapshot.
+        drop(batch);
+        drop(snap);
+        drop(cached_intervals);
         if let Some(cache_guard) = cache_guard {
-            cache_guard.finish_overlay(&batch.overlay);
+            cache_guard.finish_overlay(&self.db, &overlay);
         }
-        if batch.marked_chunk_intervals_authority {
+        if marked_authority {
             self.chunk_intervals_authoritative
                 .store(true, Ordering::Release);
         }
@@ -7925,22 +7939,28 @@ mod tests {
 
         // Write out-of-order odd offsets then even offsets so coalescing creates
         // thousands of deleted intermediate interval keys in `Cf::Metadata`'s memtable.
-        store.enable_group_commit(1024)?;
-        for i in (1_u32..4_000).step_by(2) {
-            store.update_covered(|tx| tx.set_chunk_interval_spans(&[(off(i), off(i), Data)]))?;
-        }
-        for i in (0_u32..4_000).step_by(2) {
-            store.update_covered(|tx| tx.set_chunk_interval_spans(&[(off(i), off(i), Data)]))?;
-        }
-
-        // Verify coalesced result and deterministic zero-RocksDB-seek lookups via the
-        // in-memory NoditMap cache (even with thousands of memtable tombstones present).
         let seek_count = |s: &RocksSubmoduleStore| {
             s.stats
                 .as_ref()
                 .expect("production open enables RocksDB stats")
                 .get_ticker_count(rocksdb::statistics::Ticker::NumberDbSeek)
         };
+        store.enable_group_commit(1024)?;
+        let seeks_before_writes = seek_count(&store);
+        for i in (1_u32..4_000).step_by(2) {
+            store.update_covered(|tx| tx.set_chunk_interval_spans(&[(off(i), off(i), Data)]))?;
+        }
+        for i in (0_u32..4_000).step_by(2) {
+            store.update_covered(|tx| tx.set_chunk_interval_spans(&[(off(i), off(i), Data)]))?;
+        }
+        assert_eq!(
+            seek_count(&store),
+            seeks_before_writes,
+            "cached set_chunk_interval_spans writes must perform zero RocksDB seeks"
+        );
+
+        // Verify coalesced result and deterministic zero-RocksDB-seek lookups via the
+        // in-memory NoditMap cache (even with thousands of memtable tombstones present).
         let seeks_before = seek_count(&store);
         assert_eq!(
             store.chunk_intervals()?,
@@ -8006,6 +8026,28 @@ mod tests {
             seek_count(&reopened),
             seeks_after_reopen,
             "reopened store must initialize NoditMap cache and perform zero RocksDB seeks"
+        );
+
+        // Cache invalidation on a failed commit self-heals on the next successful commit.
+        reopened.chunk_intervals_cache.invalidate();
+        assert!(reopened.chunk_intervals_cache.current_locked().is_none());
+        reopened.update(|tx| tx.set_chunk_interval_spans(&[(off(500), off(500), Data)]))?;
+        assert!(
+            reopened.chunk_intervals_cache.current_locked().is_some(),
+            "next successful interval commit must rebuild an invalidated cache"
+        );
+        let seeks_after_heal = seek_count(&reopened);
+        reopened.view(|tx| {
+            assert_eq!(
+                tx.chunk_interval_at(off(500))?,
+                Some(ci_row(0, 3_999, Data))
+            );
+            Ok(())
+        })?;
+        assert_eq!(
+            seek_count(&reopened),
+            seeks_after_heal,
+            "self-healed cache must serve reads with zero RocksDB seeks"
         );
         Ok(())
     }
