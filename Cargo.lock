@@ -5107,6 +5107,7 @@ dependencies = [
  "irys-utils",
  "metrics",
  "modular-bitfield",
+ "nodit",
  "paste",
  "proptest",
  "rand 0.8.5",
