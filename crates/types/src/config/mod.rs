@@ -1845,7 +1845,15 @@ mod tests {
         // `MempoolNodeConfig::default()` which intentionally sets `0` (legacy
         // single-lane mode) so a single-permit operator config remains valid
         // on upgrade.
+        let mempool_defaults = MempoolNodeConfig::default();
+        expected_config.mempool.max_concurrent_mempool_tasks =
+            mempool_defaults.max_concurrent_mempool_tasks;
+        expected_config.mempool.max_concurrent_chunk_ingress_tasks =
+            mempool_defaults.max_concurrent_chunk_ingress_tasks;
         expected_config.mempool.max_control_plane_concurrent_tasks = 0;
+        expected_config.mempool.max_http_chunk_admission =
+            mempool_defaults.max_http_chunk_admission;
+        expected_config.mempool.max_http_chunk_waiters = mempool_defaults.max_http_chunk_waiters;
         // An omitted key takes the production default.
         expected_config.storage.entropy_sweep_interval_millis = 1000;
         expected_config.storage.entropy_sweep_max_bytes = node::DEFAULT_ENTROPY_SWEEP_MAX_BYTES;
@@ -3549,11 +3557,11 @@ mod validate_tests {
             "missing field must take the documented default (0 = legacy single-lane mode)"
         );
         assert_eq!(
-            nc.mempool.max_concurrent_chunk_ingress_tasks, 30,
-            "missing field must take the documented default (30)"
+            nc.mempool.max_concurrent_chunk_ingress_tasks, 128,
+            "missing field must take the documented default (128)"
         );
-        assert_eq!(nc.mempool.max_http_chunk_admission, 256);
-        assert_eq!(nc.mempool.max_http_chunk_waiters, 32);
+        assert_eq!(nc.mempool.max_http_chunk_admission, 512);
+        assert_eq!(nc.mempool.max_http_chunk_waiters, 512);
         assert_eq!(nc.mempool.http_chunk_admission_timeout_millis, 5000);
         assert!(!nc.mempool.http_ingest_waits_for_module_write);
         assert_eq!(nc.mempool.max_pending_ingress_proofs, 4096);
