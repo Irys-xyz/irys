@@ -3557,11 +3557,11 @@ mod validate_tests {
             "missing field must take the documented default (0 = legacy single-lane mode)"
         );
         assert_eq!(
-            nc.mempool.max_concurrent_chunk_ingress_tasks, 30,
-            "missing field must take the documented default (30)"
+            nc.mempool.max_concurrent_chunk_ingress_tasks, 128,
+            "missing field must take the documented default (128)"
         );
-        assert_eq!(nc.mempool.max_http_chunk_admission, 256);
-        assert_eq!(nc.mempool.max_http_chunk_waiters, 32);
+        assert_eq!(nc.mempool.max_http_chunk_admission, 512);
+        assert_eq!(nc.mempool.max_http_chunk_waiters, 512);
         assert_eq!(nc.mempool.http_chunk_admission_timeout_millis, 5000);
         assert!(!nc.mempool.http_ingest_waits_for_module_write);
         assert_eq!(nc.mempool.max_pending_ingress_proofs, 4096);
