@@ -195,7 +195,17 @@ pub struct RocksTuning {
     /// private cache of `block_cache_bytes` and skips the write-buffer manager.
     /// Preset diffs do not count this flag.
     pub share_resources: bool,
+    /// Per-DB RocksDB flush/compaction write rate limit (bytes/s) used when
+    /// process-wide `RocksResourceLimits::rate_limit_bytes_per_sec` is `0`.
+    /// `0` disables the per-DB fallback limiter.
+    pub rate_limit_bytes_per_sec: u64,
 }
+
+/// Default per-SM RocksDB background flush/compaction cap on rotational HDDs
+/// (`10 MiB/s`). With 5 colocated SMs on one spindle, combined background
+/// RocksDB writes stay bounded to `<= 50 MiB/s` so compaction cannot starve
+/// sequential `chunks.dat` quanta or mining recalls.
+pub const HDD_COMPACTION_RATE_LIMIT_BYTES_PER_SEC: u64 = 10 * 1024 * 1024;
 
 impl RocksTuning {
     pub const fn baseline() -> Self {
@@ -218,6 +228,20 @@ impl RocksTuning {
             bloom_all_families: false,
             data_path_bloom: false,
             share_resources: true,
+            rate_limit_bytes_per_sec: 0,
+        }
+    }
+
+    /// Rotational HDD baseline: limits each colocated SM to 1 background
+    /// flush/compaction job and caps background write rate to
+    /// [`HDD_COMPACTION_RATE_LIMIT_BYTES_PER_SEC`] unless overridden by
+    /// `database.rocksdb_rate_limit_bytes_per_sec`.
+    pub const fn hdd_baseline() -> Self {
+        Self {
+            name: "hdd-baseline",
+            background_jobs: 1,
+            rate_limit_bytes_per_sec: HDD_COMPACTION_RATE_LIMIT_BYTES_PER_SEC,
+            ..Self::baseline()
         }
     }
 
@@ -2730,6 +2754,12 @@ fn open_db(
     }
     if let Some(resources) = resources {
         apply_shared_limits(&mut db_opts, resources)?;
+    }
+    let process_rate_configured = resources.is_some_and(|r| r.limits.rate_limit_bytes_per_sec > 0);
+    if !process_rate_configured && tuning.rate_limit_bytes_per_sec > 0 {
+        let rate = i64::try_from(tuning.rate_limit_bytes_per_sec)
+            .wrap_err("tuning rate_limit_bytes_per_sec does not fit in i64")?;
+        db_opts.set_ratelimiter(rate, RATE_LIMIT_REFILL_PERIOD_US, RATE_LIMIT_FAIRNESS);
     }
 
     let families = user_column_families(&cache, tuning, extra_families);

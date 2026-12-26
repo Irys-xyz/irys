@@ -94,6 +94,18 @@ pub(super) const HDD_DATA_PREEMPT_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum age a partial parked `Entropy` quantum may wait while sibling SMs
 /// continue feeding full sub-extents before taking a durable point.
 const HDD_PARTIAL_ENTROPY_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// Minimum queued `Data` batch size (`16 MiB`, 64 chunks) for immediate HDD
+/// dispatch. Smaller young `Data` runs wait up to `HDD_DATA_COALESCE_MAX_GRACE`
+/// so steady `Entropy -> Data` ingress does not fire `persist_write_ahead` WAL
+/// `fdatasync`s every few MiB (live 4-node devnet `iostat` showed `4 MiB`
+/// still spending 24–29% of spindle time in `f_await` barriers). Fits comfortably
+/// inside the `48 MiB` guaranteed per-SM `Data` headroom.
+pub(super) const HDD_DATA_COALESCE_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum coalesce gather window (`500 ms`) for young sub-16 MiB `Data` runs
+/// on a shared HDD lane (clamped to `min_durable_interval_ms`, so `0` in tests).
+const HDD_DATA_COALESCE_MAX_GRACE: Duration = Duration::from_millis(500);
 /// Head movement charged for one more in-flight command.
 const SEEK_US: u64 = 2_600;
 /// Quiet-drive media rate used to weigh in-flight bytes.
@@ -4456,12 +4468,71 @@ impl StorageModule {
     }
 }
 
+struct HddPrepRequest {
+    sm: Arc<StorageModule>,
+    chunk_type: ChunkType,
+    max_bytes: u64,
+    exclude: BTreeSet<PartitionChunkOffset>,
+}
+
+/// Off-spindle CPU worker that sorts, coalesces, and CRC32C-hashes sub-extent
+/// `N+1` while the dedicated spindle thread streams sub-extent `N` to disk.
+struct HddPrepWorker {
+    tx: Option<std::sync::mpsc::SyncSender<HddPrepRequest>>,
+    rx: std::sync::mpsc::Receiver<Option<super::PreparedHddSubExtent>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HddPrepWorker {
+    fn spawn(device_id: crate::io_device::IoDeviceId) -> Option<Self> {
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<HddPrepRequest>(1);
+        let (res_tx, res_rx) =
+            std::sync::mpsc::sync_channel::<Option<super::PreparedHddSubExtent>>(1);
+        let handle = std::thread::Builder::new()
+            .name(format!("hdd-prep-{device_id}"))
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let prepared =
+                        req.sm
+                            .prepare_hdd_sub_extent(req.chunk_type, req.max_bytes, &req.exclude);
+                    if res_tx.send(prepared).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(req_tx),
+            rx: res_rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, req: HddPrepRequest) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.try_send(req).is_ok())
+    }
+
+    fn recv(&self) -> Option<super::PreparedHddSubExtent> {
+        self.rx.recv().ok().flatten()
+    }
+}
+
+impl Drop for HddPrepWorker {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn run_hdd_device_lane(device: &HddDevice, modules: &[Arc<StorageModule>]) {
     for module in modules {
         module.disk.bind_lane_thread();
     }
     device.on_lane_start();
     let _exit = HddLaneExit { device, modules };
+    let prep = HddPrepWorker::spawn(device.device_id());
 
     let mut seen = 0_u64;
     let mut data_cursor = 0_usize;
@@ -4475,6 +4546,7 @@ fn run_hdd_device_lane(device: &HddDevice, modules: &[Arc<StorageModule>]) {
         let did_work = hdd_device_lane_pass(
             device,
             modules,
+            prep.as_ref(),
             &mut data_cursor,
             &mut ledger_entropy_cursor,
             &mut capacity_entropy_cursor,
@@ -4487,6 +4559,7 @@ fn run_hdd_device_lane(device: &HddDevice, modules: &[Arc<StorageModule>]) {
         }
     }
 
+    drop(prep);
     finish_hdd_device_lane(device, modules);
 }
 
@@ -4550,6 +4623,7 @@ fn commit_due_parked_modules(
 fn hdd_device_lane_pass(
     device: &HddDevice,
     modules: &[Arc<StorageModule>],
+    prep: Option<&HddPrepWorker>,
     data_cursor: &mut usize,
     ledger_entropy_cursor: &mut usize,
     capacity_entropy_cursor: &mut usize,
@@ -4586,8 +4660,10 @@ fn hdd_device_lane_pass(
         if device.recalls_pending() {
             device.yield_for_recalls();
         }
-        if sm.has_pending_chunk_type(ChunkType::Data) {
-            if run_hdd_write_quantum(device, modules, sm, ChunkType::Data, false) {
+        if sm.hdd_data_write_remaining(HDD_DATA_COALESCE_MIN_BYTES, HDD_DATA_COALESCE_MAX_GRACE)
+            == Some(Duration::ZERO)
+        {
+            if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Data, false) {
                 did_work = true;
             }
         } else if sm.has_fresh_parked_data()
@@ -4623,7 +4699,7 @@ fn hdd_device_lane_pass(
     ) {
         *ledger_entropy_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Entropy, true) {
+        if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Entropy, true) {
             did_work = true;
         }
         return did_work;
@@ -4638,7 +4714,7 @@ fn hdd_device_lane_pass(
     ) {
         *capacity_entropy_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Entropy, true) {
+        if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Entropy, true) {
             did_work = true;
         }
         return did_work;
@@ -4648,7 +4724,7 @@ fn hdd_device_lane_pass(
     if let Some(idx) = pick_sm_with_entropy_work(modules, *ledger_entropy_cursor, true, 1) {
         *ledger_entropy_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Entropy, true) {
+        if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Entropy, true) {
             did_work = true;
         }
         return did_work;
@@ -4656,7 +4732,7 @@ fn hdd_device_lane_pass(
     if let Some(idx) = pick_sm_with_entropy_work(modules, *capacity_entropy_cursor, false, 1) {
         *capacity_entropy_cursor = (idx + 1) % modules.len();
         let sm = &modules[idx];
-        if run_hdd_write_quantum(device, modules, sm, ChunkType::Entropy, true) {
+        if run_hdd_write_quantum(device, modules, prep, sm, ChunkType::Entropy, true) {
             did_work = true;
         }
         return did_work;
@@ -4672,18 +4748,21 @@ fn hdd_device_lane_pass(
 }
 
 /// Write up to `HDD_QUANTUM_BYTES` (128 MiB) of `chunk_type` for `sm` in
-/// `HDD_WRITEBACK_EXTENT_BYTES` (32 MiB) sub-extents, yielding to recalls and
-/// sibling handoffs between every 32 MiB step with zero SM locks held, then
-/// committing a boundary durable point (`fdatasync` + RocksDB commit) when due.
+/// `HDD_WRITEBACK_EXTENT_BYTES` (32 MiB) sub-extents, overlapping CPU prep +
+/// CRC32C of sub-extent `N+1` on `HddPrepWorker` while the spindle streams `N`,
+/// yielding to recalls and sibling handoffs between every 32 MiB step with zero
+/// SM locks held, then committing one zero-clone boundary durable point.
 fn run_hdd_write_quantum(
     device: &HddDevice,
     modules: &[Arc<StorageModule>],
+    prep: Option<&HddPrepWorker>,
     sm: &Arc<StorageModule>,
     chunk_type: ChunkType,
     preempt_for_data: bool,
 ) -> bool {
     let mut written_total = 0_u64;
     let mut did_work = false;
+    let mut inflight_prep = false;
 
     while written_total < HDD_QUANTUM_BYTES {
         if hdd_lane_stop_requested(device, modules) {
@@ -4699,8 +4778,31 @@ fn run_hdd_write_quantum(
             break;
         }
 
+        let prepared = if inflight_prep {
+            prep.and_then(HddPrepWorker::recv)
+        } else {
+            None
+        };
+
         let step_budget = HDD_WRITEBACK_EXTENT_BYTES.min(HDD_QUANTUM_BYTES - written_total);
-        match sm.write_hdd_sub_extent(chunk_type, step_budget) {
+        let next_budget = HDD_WRITEBACK_EXTENT_BYTES
+            .min(HDD_QUANTUM_BYTES.saturating_sub(written_total + step_budget));
+        let mut submitted_next = false;
+        let result = sm.write_hdd_sub_extent(chunk_type, step_budget, prepared, |exclude| {
+            if next_budget > 0
+                && let Some(worker) = prep
+            {
+                submitted_next = worker.submit(HddPrepRequest {
+                    sm: Arc::clone(sm),
+                    chunk_type,
+                    max_bytes: next_budget,
+                    exclude: exclude.clone(),
+                });
+            }
+        });
+        inflight_prep = submitted_next;
+
+        match result {
             Ok(Some(0)) => break,
             Ok(Some(bytes)) => {
                 sm.disk.clear_write_retry();
@@ -4716,10 +4818,17 @@ fn run_hdd_write_quantum(
                     "Couldn't write HDD sub-extent for storage_module {}: {error}",
                     sm.id
                 );
+                if inflight_prep {
+                    let _ = prep.and_then(HddPrepWorker::recv);
+                }
                 sm.disk.arm_write_retry();
                 return did_work;
             }
         }
+    }
+
+    if inflight_prep {
+        let _ = prep.and_then(HddPrepWorker::recv);
     }
 
     if device.recalls_pending() {
@@ -4777,11 +4886,14 @@ fn pick_sm_with_data_work(modules: &[Arc<StorageModule>], start: usize) -> Optio
         if sm.disk.write_retry_pending() || sm.is_sync_locked() {
             continue;
         }
+        let data_write_due = sm
+            .hdd_data_write_remaining(HDD_DATA_COALESCE_MIN_BYTES, HDD_DATA_COALESCE_MAX_GRACE)
+            == Some(Duration::ZERO);
         let parked_data_due = sm.has_fresh_parked_data()
             && sm.hdd_parked_commit_remaining(HDD_PARTIAL_ENTROPY_MAX_AGE) == Some(Duration::ZERO);
         let sweep_ready =
             sm.disk.sweep_lock_free() && sm.disk.disk_available() && sm.has_ready_disk_span();
-        if sm.has_pending_chunk_type(ChunkType::Data)
+        if data_write_due
             || parked_data_due
             || sweep_ready
             || (sm.disk.sweep_lock_free() && sm.memory_entropy_can_fold())
@@ -4860,6 +4972,14 @@ fn wait_until_hdd_lane_event(
                         .then(|| sm.read_grace_remaining())
                         .flatten(),
                     (!retry_blocked)
+                        .then(|| {
+                            sm.hdd_data_write_remaining(
+                                HDD_DATA_COALESCE_MIN_BYTES,
+                                HDD_DATA_COALESCE_MAX_GRACE,
+                            )
+                        })
+                        .flatten(),
+                    (!retry_blocked)
                         .then(|| sm.hdd_parked_commit_remaining(entropy_age_cap))
                         .flatten(),
                 ]
@@ -4900,7 +5020,8 @@ fn hdd_lane_has_ready_work(modules: &[Arc<StorageModule>]) -> bool {
         if sm.disk.write_retry_pending() {
             return false;
         }
-        sm.has_pending_chunk_type(ChunkType::Data)
+        sm.hdd_data_write_remaining(HDD_DATA_COALESCE_MIN_BYTES, HDD_DATA_COALESCE_MAX_GRACE)
+            == Some(Duration::ZERO)
             || sm.has_pending_chunk_type(ChunkType::Entropy)
             || sm.hdd_parked_commit_remaining(entropy_age_cap) == Some(Duration::ZERO)
             || (sm.disk.sweep_lock_free() && sm.disk.disk_available() && sm.has_ready_disk_span())
@@ -5225,11 +5346,18 @@ mod tests {
         }
         fn park_ahead(&self, o: u32, byte: u8, with_pwrite: bool) {
             let now = Instant::now();
-            self.pending_writes.write().unwrap().written_ahead.insert(
+            let bytes = vec![byte; 32];
+            let crc = super::super::chunk_crc::checksum(&bytes);
+            let mut pending = self.pending_writes.write().unwrap();
+            pending.next_parked_gen = pending.next_parked_gen.wrapping_add(1);
+            let parked_gen = pending.next_parked_gen;
+            pending.written_ahead.insert(
                 off(o),
                 WrittenAhead {
-                    bytes: vec![byte; 32],
+                    bytes,
                     chunk_type: ChunkType::Entropy,
+                    crc,
+                    parked_gen,
                     priority: WritePriority::Packing,
                     queued_at: now,
                     pwrite_at: with_pwrite.then_some(now),
@@ -6911,6 +7039,79 @@ mod tests {
         assert_eq!(m1.media_class(), irys_types::MediaClass::Hdd);
         m0.sync_index_registrations()?;
         m1.sync_index_registrations()?;
+
+        device.request_stop();
+        handle.join().expect("hdd lane joined");
+        Ok(())
+    }
+
+    #[test]
+    fn hdd_device_lane_coalesces_young_small_data_until_grace() -> eyre::Result<()> {
+        let tmp_dir = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("hdd_data_coalesce")
+            .with_tracing()
+            .build();
+        let cs = 32;
+        let node_config = NodeConfig {
+            consensus: ConsensusOptions::Custom(ConsensusConfig {
+                chunk_size: cs,
+                num_chunks_in_partition: 8,
+                ..ConsensusConfig::testing()
+            }),
+            storage: StorageSyncConfig {
+                num_writes_before_sync: 1000,
+                entropy_sweep_interval_millis: 60_000,
+                entropy_sweep_max_bytes: cs * 8,
+                entropy_coalesce_hole_bytes: 0,
+                entropy_read_grace_ms: 0,
+                entropy_read_batch_bytes: cs * 8,
+                entropy_readahead_bytes: 0,
+                entropy_readahead_cache_bytes: 0,
+                recall_direct_io: false,
+                media_class_override: Some(irys_types::MediaClass::Hdd),
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: 120,
+                ..StorageSyncConfig::default()
+            },
+            base_directory: tmp_dir.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let config = irys_types::Config::new_with_random_peer_id(node_config);
+        let m0 = Arc::new(StorageModule::new(
+            &super::super::StorageModuleInfo {
+                id: 0,
+                partition_assignment: Some(irys_types::partition::PartitionAssignment::default()),
+                submodules: vec![(
+                    irys_types::partition_chunk_offset_ii!(0, 7),
+                    std::path::PathBuf::from("sub0"),
+                )],
+            },
+            &config,
+        )?);
+        let dev_id = crate::io_device::IoDeviceId::BlockDevice {
+            major: 8,
+            minor: 112,
+        };
+        let (device, handle) = StorageModule::spawn_hdd_device_lane(dev_id, vec![Arc::clone(&m0)])?
+            .expect("hdd lane spawned");
+
+        // Enqueue a single young Data chunk (< 4 MiB). It must wait for the
+        // 120 ms coalesce grace instead of firing immediately, then flush once
+        // the grace timer expires.
+        m0.write_chunk(off(0), vec![0x42; cs as usize], ChunkType::Data);
+        m0.wake_disk_lane();
+        thread::sleep(ms(30));
+        assert!(
+            m0.has_pending_chunk_type(ChunkType::Data),
+            "young 1-chunk Data run must coalesce during grace instead of immediate WAL flush"
+        );
+
+        wait_until(
+            Duration::from_secs(3),
+            ms(10),
+            || !m0.has_pending_writes(),
+            "coalesced Data chunk must flush automatically after grace expires",
+        );
 
         device.request_stop();
         handle.join().expect("hdd lane joined");
