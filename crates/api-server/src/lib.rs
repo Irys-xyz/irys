@@ -111,6 +111,7 @@ fn root_redirect() -> impl HttpServiceFactory {
 pub fn routes() -> impl HttpServiceFactory {
     // CORS covers only the public API; the unauthenticated `/internal/*` routes get none.
     web::scope(API_VERSION)
+        .app_data(web::PayloadConfig::new(1024 * 1024))
         .wrap(Cors::permissive())
         .route("/", web::get().to(index::info_route))
         .route("/ready", web::get().to(index::ready_route))
