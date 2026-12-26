@@ -3300,7 +3300,7 @@ mod tests {
         let (_, paths) = DataTransactionLedger::merklize_tx_root(
             header.ledger_id,
             std::slice::from_ref(&header),
-            storage.config.consensus.chunk_size,
+            &storage.config.data_tree_geometry(),
         )?;
         storage.index_transaction_data(
             &header,
@@ -3962,7 +3962,7 @@ mod tests {
             let (_, paths) = DataTransactionLedger::merklize_tx_root(
                 header.ledger_id,
                 std::slice::from_ref(header),
-                config.consensus.chunk_size,
+                &config.data_tree_geometry(),
             )?;
             sm.index_transaction_data(
                 header,

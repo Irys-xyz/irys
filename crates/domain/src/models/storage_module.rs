@@ -9572,10 +9572,10 @@ impl StorageModule {
         let storage_range = snapshot.ledger_range().into_range()?;
         let (partition_overlap, start_offset) =
             self.partition_overlap_in(chunk_range, storage_range)?;
-        let data_commitment = data_tx.data_commitment(&self.config.data_tree_geometry());
-        let binding = TxLeafBinding::from_header(ledger.get_id(), data_tx);
-        let tx_path_hash = tx_path_hash(binding.tx_entry_hash(), tx_path);
         let geometry = self.config.data_tree_geometry();
+        let data_commitment = data_tx.data_commitment(&geometry);
+        let binding = TxLeafBinding::from_header(ledger.get_id(), data_tx);
+        let tx_path_hash = tx_path_hash(binding.tx_entry_hash(&geometry), tx_path);
 
         // Rows are computed. The commit has not started. A test can reset
         // and change the assignment in this gap. The wait holds neither
@@ -11720,7 +11720,7 @@ mod tests {
         let binding = test_binding(data_root, tx_id, data_size);
         let tree =
             irys_types::data_tree::TxRootTree::<irys_types::data_tree::TxRootDomain>::from_entries(
-                &[binding.tx_root_entry(Geometry::TESTING.chunk_size())],
+                &[binding.tx_root_entry(&Geometry::TESTING)],
             )
             .expect("positive test data size");
         (binding, tree.proof(0).expect("one-leaf proof").into_bytes())
@@ -11926,10 +11926,11 @@ mod tests {
 
     #[test]
     fn stored_path_key_rechecks_all_claims() {
+        let geo = &Geometry::TESTING;
         let (binding, proof) = stored_binding(H256::repeat_byte(1), H256::repeat_byte(2), 64);
-        let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(geo), &proof);
         binding
-            .check_stored_path(path_hash, &proof)
+            .check_stored_path(geo, path_hash, &proof)
             .expect("the stored path is valid");
 
         for corrupt in [
@@ -11958,21 +11959,21 @@ mod tests {
                 ..binding
             },
         ] {
-            assert!(corrupt.check_stored_path(path_hash, &proof).is_err());
+            assert!(corrupt.check_stored_path(geo, path_hash, &proof).is_err());
         }
 
         // A 1-tx block has a 0-byte tx_root tx_path (0 sibling steps).
-        let empty_key = tx_path_hash(binding.tx_entry_hash(), &[]);
+        let empty_key = tx_path_hash(binding.tx_entry_hash(geo), &[]);
         binding
-            .check_stored_path(empty_key, &[])
+            .check_stored_path(geo, empty_key, &[])
             .expect("0-byte path is valid for a 1-tx block");
 
         let seventeen = [0_u8; 17];
         let over_max = [0_u8; 33 * 40];
         for malformed in [seventeen.as_slice(), over_max.as_slice()] {
-            let key = tx_path_hash(binding.tx_entry_hash(), malformed);
+            let key = tx_path_hash(binding.tx_entry_hash(geo), malformed);
             let error = binding
-                .check_stored_path(key, malformed)
+                .check_stored_path(geo, key, malformed)
                 .expect_err("path length must be 40 bytes times 0 to 32 tx_root steps");
             assert!(
                 error
@@ -12850,7 +12851,7 @@ mod tests {
         let rocks = open_submodule_index(&mod_dir, &index_database())?;
         let root = H256::repeat_byte(2);
         let (binding, tx_path) = stored_binding(root, root, 96);
-        let ph = tx_path_hash(binding.tx_entry_hash(), &tx_path);
+        let ph = tx_path_hash(binding.tx_entry_hash(&Geometry::TESTING), &tx_path);
         rocks.update(|tx| {
             tx.add_tx_leaf_binding(ph, &binding, &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(off(0), off(2), Some(ph))?;
@@ -16331,7 +16332,7 @@ mod tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&header),
-            chunk_size,
+            &storage.config.data_tree_geometry(),
         )?;
         storage.index_transaction_data_in(
             &header,
@@ -17043,7 +17044,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             header.ledger_id,
             std::slice::from_ref(&header),
-            storage.config.consensus.chunk_size,
+            &storage.config.data_tree_geometry(),
         )?;
         let tx_path = proofs[0].proof.clone();
         storage.index_transaction_data(
@@ -17298,7 +17299,7 @@ mod tests {
             let (_, proofs) = DataTransactionLedger::merklize_tx_root(
                 header.ledger_id,
                 std::slice::from_ref(&header),
-                config.consensus.chunk_size,
+                &config.data_tree_geometry(),
             )?;
             storage.index_transaction_data(
                 &header,
@@ -17456,7 +17457,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&tx.header),
-            config.consensus.chunk_size,
+            &config.data_tree_geometry(),
         )?;
         storage.index_transaction_data(
             &tx.header,
@@ -18278,7 +18279,7 @@ mod tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
-            sm.config.consensus.chunk_size,
+            &sm.config.data_tree_geometry(),
         )?;
         sm.index_transaction_data(
             &tx.header,
@@ -18445,7 +18446,7 @@ mod tests {
             let (_, tx_paths) = DataTransactionLedger::merklize_tx_root(
                 tx.header.ledger_id,
                 std::slice::from_ref(&tx.header),
-                config.consensus.chunk_size,
+                &config.data_tree_geometry(),
             )?;
             sm.index_transaction_data(
                 &tx.header,
@@ -20199,7 +20200,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             header.ledger_id,
             std::slice::from_ref(&header),
-            storage.config.consensus.chunk_size,
+            &storage.config.data_tree_geometry(),
         )?;
         storage.index_transaction_data(
             &header,
@@ -22219,7 +22220,7 @@ mod tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&header),
-            storage.config.consensus.chunk_size,
+            &storage.config.data_tree_geometry(),
         )?;
         let tx_path = proofs[0].proof.clone();
         let start = slot as u64 * chunks;
@@ -23128,7 +23129,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             header.ledger_id,
             std::slice::from_ref(&header),
-            storage.config.consensus.chunk_size,
+            &storage.config.data_tree_geometry(),
         )?;
         storage.index_transaction_data(
             &header,
@@ -23323,7 +23324,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             header.ledger_id,
             std::slice::from_ref(&header),
-            storage.config.consensus.chunk_size,
+            &storage.config.data_tree_geometry(),
         )?;
         let last = u32::try_from(pattern.len() - 1)?;
         storage.index_transaction_data(

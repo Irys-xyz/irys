@@ -92,7 +92,7 @@ fn install_placement(
     start_offset: i32,
     data_size: u64,
 ) -> eyre::Result<()> {
-    let hash = binding(data_root, prefix, data_size).tx_entry_hash();
+    let hash = binding(data_root, prefix, data_size).tx_entry_hash(&Geometry::TESTING);
     tx.add_tx_leaf_binding(
         hash,
         &binding(data_root, prefix, data_size),

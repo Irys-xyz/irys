@@ -2886,7 +2886,7 @@ mod assignment_reset_tests {
         let (tx_root, _) = irys_types::DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&tx.header),
-            chunk_size,
+            &config.data_tree_geometry(),
         )?;
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = 0;
