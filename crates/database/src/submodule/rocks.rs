@@ -102,6 +102,21 @@ const RATE_LIMIT_REFILL_PERIOD_US: i64 = 100_000;
 const RATE_LIMIT_FAIRNESS: i32 = 10;
 /// Leveled SST target. Compaction output preallocation uses this as a cap.
 const TARGET_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Per-CF memtable budgets (see `docs/60-indexes/06-storage-module-indexes.md`).
+///
+/// `ChunkMetaByOffset` stores multi-KiB proofs at high ingest rates and gets
+/// 64 MiB with 3 write buffers so flushes do not stall writes under HDD load.
+/// Low-volume / reverse-seek families (`PlacementIntervals`, `Metadata`) and
+/// prefix-bloom families (`DataRootPlacements`, where `0.1 * write_buffer_size`
+/// is reserved in the shared `WriteBufferManager` on first write) use smaller
+/// buffers so tombstones flush promptly and 40-SM nodes do not waste ~256 MiB
+/// on empty prefix blooms.
+const OFFSET_META_WRITE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const OFFSET_META_MAX_WRITE_BUFFERS: i32 = 3;
+const INTERVAL_WRITE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const DATA_ROOTS_WRITE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const METADATA_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+const RETIRED_CF_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 /// Live WAL cap for the rotate presets. Small enough that a bench step
 /// switches logs and then runs on reused files. Each switch flushes every
 /// family that still holds data in the old log.
@@ -2871,8 +2886,21 @@ fn column_options(cache: &rocksdb::Cache, cf: Cf, tuning: &RocksTuning) -> Optio
     opts.set_compaction_readahead_size(2 * 1024 * 1024);
     // Reads stay buffered. The bench drops those pages with fadvise.
     opts.set_use_direct_io_for_flush_and_compaction(tuning.direct_io);
-    opts.set_write_buffer_size(64 * 1024 * 1024);
-    opts.set_max_write_buffer_number(2);
+    // Right-size memtables per column family so reverse-seek families flush
+    // tombstones promptly and `DataRootPlacements`'s 10% memtable prefix bloom
+    // stays ~400 KiB per submodule instead of 6.4 MiB.
+    let (write_buffer_size, max_write_buffers) = match cf {
+        Cf::OffsetMeta => (
+            OFFSET_META_WRITE_BUFFER_BYTES,
+            OFFSET_META_MAX_WRITE_BUFFERS,
+        ),
+        Cf::Interval => (INTERVAL_WRITE_BUFFER_BYTES, 2),
+        Cf::DataRoots => (DATA_ROOTS_WRITE_BUFFER_BYTES, 2),
+        Cf::Metadata => (METADATA_WRITE_BUFFER_BYTES, 2),
+        Cf::Pending | Cf::Content => (RETIRED_CF_WRITE_BUFFER_BYTES, 2),
+    };
+    opts.set_write_buffer_size(write_buffer_size);
+    opts.set_max_write_buffer_number(max_write_buffers);
     if cf.uses_blobs() {
         // One cache for SST blocks and for any blob file this family still
         // has. New inline values do not get a second cache.
@@ -4246,12 +4274,12 @@ impl<'a> RocksWrite<'a> {
         self.fill_info_at(start, info)
     }
 
-    /// Remove inclusive offset keys with one `DeleteRange`.
+    /// Remove inclusive offset keys.
     ///
-    /// The key is a 4-byte big-endian offset, so the byte order matches the
-    /// offset order. An empty span writes nothing. This does not read values.
-    /// Hash-keyed families are not offset spans: a caller that needs a hash
-    /// row reads that value.
+    /// Uses point deletes when at most [`RANGE_TOMBSTONE_KEY_LIMIT`] visible
+    /// keys lie in `[start, end]` (avoiding `FragmentedRangeTombstoneList`
+    /// churn on `Cf::OffsetMeta` iterators), and falls back to one
+    /// `DeleteRange` for denser spans. An empty span writes nothing.
     fn delete_offset_range(
         &mut self,
         cf: Cf,
@@ -4261,10 +4289,17 @@ impl<'a> RocksWrite<'a> {
         if start > end {
             return Ok(());
         }
-        if !self.rows().offset_range_has_key(cf, start, end)? {
-            return Ok(());
+        match self
+            .rows()
+            .collect_sparse_offset_keys(cf, start, end, RANGE_TOMBSTONE_KEY_LIMIT)?
+        {
+            Some(keys) => {
+                for key in keys {
+                    self.delete(cf, &key);
+                }
+            }
+            None => self.remember_deleted_offset_range(cf, start, end),
         }
-        self.remember_deleted_offset_range(cf, start, end);
         Ok(())
     }
 
@@ -4535,33 +4570,39 @@ impl RocksRead<'_> {
         }
     }
 
-    /// `true` when a visible offset key lies in `[start, end]`.
+    /// Collect up to `limit` visible offset keys in `[start, end]`.
     ///
-    /// Key-only scan via `raw_iterator_cf_opt`: avoids copying `Cf::OffsetMeta`
-    /// proof values.
-    fn offset_range_has_key(
+    /// Returns `Ok(Some(keys))` when at most `limit` visible keys exist (empty
+    /// `Vec` when none exist), or `Ok(None)` as soon as a `(limit + 1)`th key
+    /// is observed so the caller can switch to `DeleteRange`. Key-only scan via
+    /// `raw_iterator_cf_opt` avoids copying `Cf::OffsetMeta` proof values.
+    fn collect_sparse_offset_keys(
         &self,
         cf: Cf,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-    ) -> eyre::Result<bool> {
+        limit: usize,
+    ) -> eyre::Result<Option<Vec<Vec<u8>>>> {
         if start > end {
-            return Ok(false);
+            return Ok(Some(Vec::new()));
         }
         let start_key = encode_key(start);
         let end_key = exclusive_end_key(end);
         let index = cf.index();
+        let mut keys = Vec::new();
         if let Some(overlay) = self.overlay {
             let start_bound = std::ops::Bound::Included(start_key.as_slice());
             let end_bound = std::ops::Bound::Excluded(end_key.as_slice());
-            if overlay.maps[index]
-                .range::<[u8], _>((start_bound, end_bound))
-                .any(|(_, value)| value.is_some())
-            {
-                return Ok(true);
+            for (key, value) in overlay.maps[index].range::<[u8], _>((start_bound, end_bound)) {
+                if value.is_some() {
+                    if keys.len() == limit {
+                        return Ok(None);
+                    }
+                    keys.push(key.clone());
+                }
             }
             if overlay.cleared[index] {
-                return Ok(false);
+                return Ok(Some(keys));
             }
         }
         let handle = cf_handle(self.db, cf)?;
@@ -4571,13 +4612,35 @@ impl RocksRead<'_> {
         iter.seek(start_key);
         while let Some(key) = iter.key() {
             if !self.overlay.is_some_and(|o| o.hides_snapshot_key(cf, key)) {
-                iter.status().wrap_err("check offset range")?;
-                return Ok(true);
+                if keys.len() == limit {
+                    iter.status().wrap_err("scan offset range")?;
+                    return Ok(None);
+                }
+                keys.push(key.to_vec());
             }
             iter.next();
         }
-        iter.status().wrap_err("check offset range")?;
-        Ok(false)
+        iter.status().wrap_err("scan offset range")?;
+        Ok(Some(keys))
+    }
+
+    /// Sorted inclusive `(start, end)` placement spans covering any offset in
+    /// `offsets`, resolved with a single `Cf::Interval` iterator.
+    fn placement_coverage_spans(
+        &self,
+        offsets: &[PartitionChunkOffset],
+    ) -> eyre::Result<Vec<(u32, u32)>> {
+        if offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let point_spans: Vec<(PartitionChunkOffset, PartitionChunkOffset)> =
+            offsets.iter().map(|&offset| (offset, offset)).collect();
+        let coalesced = coalesced_u32_spans(&point_spans);
+        let placements = self.placements_touching_spans(&coalesced, true)?;
+        Ok(placements
+            .into_iter()
+            .map(|span| (span.start, span.value.end))
+            .collect())
     }
 
     fn floor_placement(
@@ -5724,14 +5787,21 @@ impl RocksWrite<'_> {
         offset: PartitionChunkOffset,
         data_path: ChunkDataPath,
     ) -> eyre::Result<()> {
-        let key = encode_key(offset);
-
         // A proof committed after its interval was cleared would outlive
         // the placement. Drop it. The batch overlay is visible here.
         if self.rows().interval_covering(offset)?.is_none() {
             warn_uncovered_proof(offset);
             return Ok(());
         }
+        self.put_full_data_path_covered(offset, data_path)
+    }
+
+    fn put_full_data_path_covered(
+        &mut self,
+        offset: PartitionChunkOffset,
+        data_path: ChunkDataPath,
+    ) -> eyre::Result<()> {
+        let key = encode_key(offset);
         // A proof rewrite keeps the checksum already stored for these
         // bytes. The durable-point write replaces both together.
         let old_crc = self
@@ -5781,16 +5851,18 @@ impl RocksWrite<'_> {
         mut updates: Vec<(PartitionChunkOffset, ChunkPathHash, ChunkDataPath)>,
     ) -> eyre::Result<Vec<PartitionChunkOffset>> {
         updates.sort_by_key(|(offset, _, _)| *offset);
+        let offsets: Vec<PartitionChunkOffset> =
+            updates.iter().map(|(offset, _, _)| *offset).collect();
+        let covered_spans = self.rows().placement_coverage_spans(&offsets)?;
         let mut uncovered = Vec::new();
         for (offset, _path_hash, data_path) in updates {
             // The hash is not stored. A proof with no interval is dropped.
-            // `add_full_data_path` would warn again for the same offset.
-            if self.rows().interval_covering(offset)?.is_none() {
+            if span_of(&covered_spans, offset.0).is_none() {
                 warn_uncovered_proof(offset);
                 uncovered.push(offset);
                 continue;
             }
-            self.add_full_data_path(offset, data_path)?;
+            self.put_full_data_path_covered(offset, data_path)?;
         }
         Ok(uncovered)
     }
@@ -5799,9 +5871,15 @@ impl RocksWrite<'_> {
         &mut self,
         rows: Vec<PackedOffsetRow>,
     ) -> eyre::Result<Vec<PartitionChunkOffset>> {
+        let proof_offsets: Vec<PartitionChunkOffset> = rows
+            .iter()
+            .filter(|row| row.proof.is_some())
+            .map(|row| row.offset)
+            .collect();
+        let covered_spans = self.rows().placement_coverage_spans(&proof_offsets)?;
         let mut uncovered = Vec::new();
         for row in rows {
-            if row.proof.is_some() && self.rows().interval_covering(row.offset)?.is_none() {
+            if row.proof.is_some() && span_of(&covered_spans, row.offset.0).is_none() {
                 warn_uncovered_proof(row.offset);
                 uncovered.push(row.offset);
                 continue;
@@ -7486,6 +7564,91 @@ mod tests {
     }
 
     #[test]
+    fn clear_paths_uses_point_deletes_below_range_tombstone_limit_and_batched_writes_validate()
+    -> eyre::Result<()> {
+        let (_dir, _path, store) = open_tmp("rocks_sparse_delete_and_batch_cov")?;
+        let path_hash = H256::repeat_byte(0xCC);
+        let root = H256::repeat_byte(0xBB);
+        let binding = test_binding(root, path_hash, 200);
+        let commitment = binding.data_commitment(&Geometry::TESTING);
+        let info = DataRootInfo {
+            start_offset: irys_types::RelativeChunkOffset(0),
+            data_size: 200 * Geometry::TESTING.chunk_size(),
+            data_root: DataRoot(root),
+        };
+
+        // Cover [0..=9] and [100..=199]; leave [10..=99] uncovered.
+        store.update(|tx| {
+            tx.add_tx_leaf_binding(path_hash, &binding, &Geometry::TESTING)?;
+            tx.add_tx_path_hash_to_offset_range(off(0), off(9), Some(path_hash))?;
+            tx.add_data_root_info_at(off(0), commitment, &info)?;
+            tx.add_tx_path_hash_to_offset_range(off(100), off(199), Some(path_hash))?;
+            tx.add_data_root_info_at(off(100), commitment, &info)?;
+            Ok(())
+        })?;
+
+        // Batched `write_packed_offset_rows` accepts covered offsets and rejects uncovered ones.
+        let proof = stored_proof(1);
+        let uncovered = store.update(|tx| {
+            let mut rows = Vec::new();
+            for o in (0_u32..=9).chain(100..=199) {
+                rows.push(PackedOffsetRow {
+                    offset: off(o),
+                    crc: Some(o),
+                    proof: Some(proof.clone()),
+                });
+            }
+            // Uncovered proof row must be rejected; uncovered CRC-only row is allowed.
+            rows.push(PackedOffsetRow {
+                offset: off(50),
+                crc: Some(50),
+                proof: Some(proof.clone()),
+            });
+            rows.push(PackedOffsetRow {
+                offset: off(51),
+                crc: Some(51),
+                proof: None,
+            });
+            tx.write_packed_offset_rows(rows)
+        })?;
+        assert_eq!(uncovered, vec![off(50)]);
+
+        // Sparse clear (<= RANGE_TOMBSTONE_KEY_LIMIT = 64 keys) uses point deletes, not DeleteRange.
+        store.update(|tx| {
+            tx.clear_paths_in_inclusive_range(off(0), off(9))?;
+            assert!(
+                tx.overlay.deleted_ranges[Cf::OffsetMeta.index()].is_empty(),
+                "sparse clear must emit point deletes instead of DeleteRange"
+            );
+            Ok(())
+        })?;
+        store.view(|tx| {
+            for o in 0_u32..=9 {
+                assert!(!tx.has_offset_meta(off(o))?);
+            }
+            assert!(tx.has_offset_meta(off(100))?);
+            Ok(())
+        })?;
+
+        // Dense clear (> RANGE_TOMBSTONE_KEY_LIMIT keys) switches to DeleteRange.
+        store.update(|tx| {
+            tx.clear_paths_in_inclusive_range(off(100), off(199))?;
+            assert_eq!(
+                tx.overlay.deleted_ranges[Cf::OffsetMeta.index()],
+                vec![(100, 199)],
+                "dense clear must emit DeleteRange"
+            );
+            Ok(())
+        })?;
+        store.view(|tx| {
+            assert!(!tx.has_offset_meta(off(100))?);
+            assert!(!tx.has_offset_meta(off(199))?);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn chunk_intervals_lifecycle_overlay_and_authority_cache() -> eyre::Result<()> {
         use ChunkIntervalType::{Data, Entropy, Interrupted, Uninitialized};
         let (_dir, path, store) = open_tmp("rocks_chunk_intervals")?;
@@ -7810,6 +7973,50 @@ mod tests {
             "ChunkOffsetsByContentHash",
         ] {
             assert!(base_opts.contains(&format!("[CFOptions \"{cf}\"]")));
+        }
+        // Verify per-CF memtable sizing so reverse-seek and prefix-bloom CFs stay bounded.
+        for (cf, want_buf, want_max) in [
+            (
+                "ChunkMetaByOffset",
+                OFFSET_META_WRITE_BUFFER_BYTES.to_string(),
+                OFFSET_META_MAX_WRITE_BUFFERS.to_string(),
+            ),
+            (
+                "PlacementIntervals",
+                INTERVAL_WRITE_BUFFER_BYTES.to_string(),
+                "2".to_owned(),
+            ),
+            (
+                "DataRootPlacements",
+                DATA_ROOTS_WRITE_BUFFER_BYTES.to_string(),
+                "2".to_owned(),
+            ),
+            (
+                "Metadata",
+                METADATA_WRITE_BUFFER_BYTES.to_string(),
+                "2".to_owned(),
+            ),
+            (
+                "PendingBodyMigrations",
+                RETIRED_CF_WRITE_BUFFER_BYTES.to_string(),
+                "2".to_owned(),
+            ),
+            (
+                "ChunkOffsetsByContentHash",
+                RETIRED_CF_WRITE_BUFFER_BYTES.to_string(),
+                "2".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                cf_options_value(&base_opts, cf, "write_buffer_size").as_deref(),
+                Some(want_buf.as_str()),
+                "{cf} write_buffer_size"
+            );
+            assert_eq!(
+                cf_options_value(&base_opts, cf, "max_write_buffer_number").as_deref(),
+                Some(want_max.as_str()),
+                "{cf} max_write_buffer_number"
+            );
         }
         for legacy in [
             "ChunkDataPathByOffset",

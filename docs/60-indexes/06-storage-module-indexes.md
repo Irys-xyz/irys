@@ -383,3 +383,41 @@ Move that `intervals.json` aside. Clear this submodule directory
 (index, intervals.json, chunks.dat) and start the node. The module packs again.
 Do not write `Data` back by hand. A span the node cannot trust is
 `Uninitialized`, and open drops presence rows that are not under `Data`.
+
+## RocksDB Tuning & Fast-Path Operations
+
+Each submodule runs its own RocksDB instance sharing one process-wide block
+cache (`database.rocksdb_block_cache_bytes`, default `1 GiB`), one shared
+`WriteBufferManager` (`database.rocksdb_write_buffer_bytes`, default `512 MiB`),
+and shared flush/compaction thread pools (`database.rocksdb_flush_threads`,
+`database.rocksdb_compaction_threads`).
+
+### Per-Column-Family Memtable Sizing
+
+Defined in `crates/database/src/submodule/rocks.rs` (`column_options`):
+
+| Column Family | `write_buffer_size` | `max_write_buffer_number` | Why |
+| --- | --- | --- | --- |
+| `ChunkMetaByOffset` (`Cf::OffsetMeta`) | `64 MiB` | `3` | High-volume multi-KiB chunk proofs + CRCs. 3 buffers absorb burst ingest while a flush runs on HDD without hitting a hard write stop. |
+| `PlacementIntervals` (`Cf::Interval`) | `4 MiB` | `2` | Low-volume (96 B/tx) and read with `SeekForPrev` (`floor_raw`, `scan_placement_spans`). A 64 MiB buffer lets 100k–500k slot-exit tombstones linger unflushed, making `SeekForPrev` walk `InlineSkipList::FindLessThan` in `O(T log N)`. |
+| `DataRootPlacements` (`Cf::DataRoots`) | `4 MiB` | `2` | Uses `memtable_prefix_bloom_ratio = 0.1`. At `4 MiB`, the bloom arena is `400 KiB`/DB (~16 MiB across 40 submodules) instead of `6.4 MiB`/DB (~256 MiB, half the shared `WriteBufferManager`). |
+| `Metadata` (`Cf::Metadata`) | `1 MiB` | `2` | Tiny metadata rows + coalesced chunk-type intervals. Small buffer bounds fallback scan tombstone depth. |
+| `PendingBodyMigrations`, `ChunkOffsetsByContentHash` | `256 KiB` | `2` | Retired/empty families kept only for on-disk layout compatibility. |
+
+### Range-Tombstone Hygiene
+
+`RocksWrite::delete_offset_range` and `delete_presence_ranges_one` both enforce
+`RANGE_TOMBSTONE_KEY_LIMIT` (`64` keys): spans with `<= 64` visible keys emit
+point deletes instead of `DeleteRange`, preventing `FragmentedRangeTombstoneList`
+accumulation on `ChunkMetaByOffset` iterators (which run on every mining recall).
+
+### Fast-Path Symptom → Config Guide
+
+| Observed Symptom (`rocks/LOG` or metrics) | Likely Cause | Knob to Change | Where |
+| --- | --- | --- | --- |
+| 100% CPU in `DBIter::SeekForPrev` / `InlineSkipList::FindLessThan` | Unflushed tombstones in a reverse-seek CF (`Metadata` or `Interval`) | Lower that CF's `write_buffer_size` or avoid `SeekForPrev` on hot paths | `column_options()` in `crates/database/src/submodule/rocks.rs` |
+| Constant tiny flushes across many submodules (`Flush(GB)` high, small L0 SSTs) | Shared `WriteBufferManager` pinned near 7/8 trigger by per-DB memtable arenas | Raise `database.rocksdb_write_buffer_bytes` (default `512 MiB`) or shrink low-volume CF `write_buffer_size` | `config.toml` `[database]` / `column_options()` |
+| Write stalls (`Stopping writes because we have N immutable memtables`) under heavy ingest | Flush pool saturated while `ChunkMetaByOffset` fills active buffer | Raise `database.rocksdb_flush_threads` (default `2` → `4`) and/or `OFFSET_META_MAX_WRITE_BUFFERS` (`3` → `4`) | `config.toml` `[database]` / `rocks.rs` |
+| Slow startup WAL replay or multi-GiB `*.log` files in `rocks/` | Unflushed low-volume CFs pinning old WAL segments (`max_total_wal_size = 0`) | Set `RocksTuning::max_total_wal_size` (e.g., `WAL_ROTATE_BYTES` = `64 MiB`–`256 MiB`) | `RocksTuning` in `crates/database/src/submodule/rocks.rs` |
+| High L0 read amplification on random `get_offset_meta` / `has_offset_meta` | Overlapping L0 SSTs in `ChunkMetaByOffset` without bloom filters | Enable `RocksTuning::data_path_bloom = true` (uses partitioned filters in shared block cache) | `RocksTuning` in `crates/database/src/submodule/rocks.rs` |
+| Mining recall read latency spikes during compaction | RocksDB compaction saturating HDD IOPS | Cap `RocksTuning::background_jobs` (e.g. `1`) or enable compaction rate limiting | `RocksTuning` / `database.rocksdb_compaction_threads` |
