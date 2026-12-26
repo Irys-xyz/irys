@@ -1000,7 +1000,7 @@ impl InnerCacheTask {
 
             // Pressure fallback: if normal reclamation still leaves the cache
             // at or above `max_cache_size_bytes` (which causes HTTP
-            // `POST /v1/chunk` to return `503 CacheFull`), walk held bodies
+            // `POST /v1/chunk` to return `429 Too Many Requests`), walk held bodies
             // (known placement oldest-first, then unknown placement
             // oldest-first) until enough deletes commit or no candidates
             // remain. Bodies this node stores, proves, or owes remain

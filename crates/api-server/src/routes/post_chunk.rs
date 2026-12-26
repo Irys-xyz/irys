@@ -12,6 +12,7 @@ use actix_web::{
 use irys_actors::{HttpChunkEnqueueError, enqueue_http_chunk};
 use irys_types::UnpackedChunk;
 use irys_utils::ElapsedMs as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, instrument};
 
@@ -63,15 +64,32 @@ pub async fn post_chunk(
     info!(chunk.data_root = ?data_root, chunk.tx_offset = ?number, "Received chunk");
 
     let timeout = Duration::from_millis(state.config.mempool.http_chunk_admission_timeout_millis);
+    // Bound concurrent blocking-pool watermark + placement lookups under
+    // `http_chunk_waiters` so a flood during `CacheFull` cannot saturate the
+    // Actix blocking pool or retain unbounded decoded bodies outside semaphores.
+    let lookup_guard = match Arc::clone(&state.http_chunk_waiters).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(tokio::sync::TryAcquireError::NoPermits) => {
+            let err = HttpChunkEnqueueError::WaitersSaturated;
+            record_chunk_error(enqueue_error_type(&err), true);
+            return Err((enqueue_error_message(&err), enqueue_error_status(&err)).into());
+        }
+        Err(tokio::sync::TryAcquireError::Closed) => {
+            let err = HttpChunkEnqueueError::ChannelClosed;
+            record_chunk_error(enqueue_error_type(&err), false);
+            return Err((enqueue_error_message(&err), enqueue_error_status(&err)).into());
+        }
+    };
     // Cache watermark + confirmed-SM placement check opens MDBX/RocksDB read txns:
-    // keep it off the Actix worker.
+    // keep it off the Actix worker, and fail closed if the blocking task aborts.
     let ingress_state = state.chunk_ingress_state.clone();
     let data_size = chunk.data_size;
     let cache_watermark_reached = tokio::task::spawn_blocking(move || {
         ingress_state.should_reject_http_chunk_for_cache_watermark(data_root, data_size, number)
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or(true);
+    drop(lookup_guard);
     match enqueue_http_chunk(
         chunk,
         &state.chunk_ingress,

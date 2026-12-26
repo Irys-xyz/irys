@@ -204,31 +204,68 @@ impl ChunkIngressState {
     /// `true` when public HTTP admission should reject a chunk due to cache
     /// pressure.
     ///
-    /// Unplaced (pre-promotion) chunks need a `CachedChunks` row and are
-    /// rejected once `CachedChunks >= max_cache_size_bytes`. Chunks that
-    /// already have a confirmed local `StorageModule` placement can go straight
-    /// to disk without creating a cache row, so they bypass the cache watermark
-    /// whenever at least one owning local `StorageModule` is unpaused and has
-    /// pending-write headroom.
+    /// Unplaced chunks — and chunks whose commitment still has a
+    /// `CachedDataRoot` row (which causes `ingest_chunk` to write a new
+    /// `CachedChunks` body) — are rejected once `CachedChunks >=
+    /// max_cache_size_bytes`. Chunks with no `CachedDataRoot` row that already
+    /// have a confirmed local `StorageModule` placement needing data take the
+    /// `ingest_without_cache_row` path straight to disk without creating a
+    /// cache row, so they bypass the cache watermark whenever at least one
+    /// assigned owning `StorageModule` is unpaused and has pending-write
+    /// headroom.
+    ///
+    /// Note: `has_pending_room()` is a point-in-time snapshot; concurrent HTTP
+    /// bursts remain bounded by `http_chunk_admission` and each module's
+    /// `pending_memory_ceiling_bytes`.
     pub fn should_reject_http_chunk_for_cache_watermark(
         &self,
         data_root: irys_types::DataRoot,
         data_size: u64,
         tx_offset: TxChunkOffset,
     ) -> bool {
-        if !self.cache_watermark_reached() {
-            return false;
-        }
         let data_commitment =
             irys_types::data_tree::data_commitment(&self.geometry, data_root, data_size);
+        let (watermark_reached, has_cached_data_root) = match self.db.view_cache_eyre(|tx| {
+            let (_, cached_bytes) = get_cache_size::<CachedChunks, _>(tx.inner(), self.chunk_size)?;
+            let watermark_reached = cached_bytes >= self.max_cache_size_bytes;
+            let has_cached_data_root = if watermark_reached {
+                irys_database::cached_data_root_by_commitment(tx, data_commitment)?.is_some()
+            } else {
+                false
+            };
+            Ok((watermark_reached, has_cached_data_root))
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                warn!(%error, "Failed to read the chunk cache state for HTTP admission");
+                return false;
+            }
+        };
+        if !watermark_reached {
+            return false;
+        }
+        // If a `CachedDataRoot` row exists, `ingest_chunk` writes the body to
+        // `CachedChunks`; rejecting here prevents unbounded cache growth past
+        // `max_cache_size_bytes`.
+        if has_cached_data_root {
+            return true;
+        }
         let modules = self.storage_modules_guard.read().clone();
         for sm in &modules {
-            if sm.data_writes_paused() || !sm.has_pending_room() {
+            let snapshot = sm.assignment_snapshot();
+            let assigned = snapshot
+                .assignment
+                .is_some_and(|a| a.ledger_id.is_some() && a.slot_index.is_some());
+            if !assigned || sm.data_writes_paused() || !sm.has_pending_room() {
                 continue;
             }
             if let Ok(Some(offsets)) =
                 sm.partition_offsets_for_commitment_chunk(data_commitment, tx_offset)
                 && !offsets.is_empty()
+                && sm.assignment_unchanged(&snapshot)
+                && offsets
+                    .iter()
+                    .any(|offset| sm.get_chunk_type(offset) != Some(irys_domain::ChunkType::Data))
             {
                 return false;
             }
@@ -1260,7 +1297,47 @@ mod overload_helpers_tests {
             0_u32.into()
         ));
 
-        // Confirmed local SM placement with headroom bypasses the cache watermark.
+        // Out-of-range tx_offset for the indexed commitment is rejected.
+        assert!(state.should_reject_http_chunk_for_cache_watermark(
+            placed_root,
+            placed_size,
+            1_u32.into()
+        ));
+
+        // Confirmed local SM placement (with no CachedDataRoot and needing data)
+        // bypasses the cache watermark.
+        assert!(!state.should_reject_http_chunk_for_cache_watermark(
+            placed_root,
+            placed_size,
+            0_u32.into()
+        ));
+
+        // Once a CachedDataRoot exists for the commitment, `ingest_chunk` would
+        // write a CachedChunks row, so the cache watermark MUST still reject it.
+        let commitment = irys_types::data_tree::data_commitment(
+            &config.data_tree_geometry(),
+            placed_root,
+            placed_size,
+        );
+        state
+            .db
+            .update_cache_eyre(|tx| {
+                irys_database::cache_data_root(tx, &tx_header, None, &config.data_tree_geometry())?;
+                Ok(())
+            })
+            .expect("insert CachedDataRoot");
+        assert!(state.should_reject_http_chunk_for_cache_watermark(
+            placed_root,
+            placed_size,
+            0_u32.into()
+        ));
+        state
+            .db
+            .update_cache_eyre(|tx| {
+                tx.delete::<irys_database::tables::CachedDataRoots>(commitment, None)?;
+                Ok(())
+            })
+            .expect("delete CachedDataRoot");
         assert!(!state.should_reject_http_chunk_for_cache_watermark(
             placed_root,
             placed_size,

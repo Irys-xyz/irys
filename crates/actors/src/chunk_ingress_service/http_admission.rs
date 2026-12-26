@@ -18,7 +18,7 @@ pub enum HttpChunkEnqueueError {
     CacheFull,
 }
 
-/// `cache_watermark_reached` is `ChunkIngressState::cache_watermark_reached`,
+/// `cache_watermark_reached` is `ChunkIngressState::should_reject_http_chunk_for_cache_watermark`,
 /// read by the caller before admission.
 pub async fn enqueue_http_chunk(
     chunk: UnpackedChunk,
