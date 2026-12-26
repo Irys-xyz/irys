@@ -295,6 +295,7 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
         let app = App::new()
             .app_data(state.clone())
             .app_data(proxy_client.clone())
+            .app_data(web::PayloadConfig::new(1024 * 1024))
             .app_data(
                 JsonConfig::default()
                     .limit(1024 * 1024) // Set JSON payload limit to 1MB
