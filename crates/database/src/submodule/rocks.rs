@@ -4636,7 +4636,7 @@ impl RocksRead<'_> {
         let point_spans: Vec<(PartitionChunkOffset, PartitionChunkOffset)> =
             offsets.iter().map(|&offset| (offset, offset)).collect();
         let coalesced = coalesced_u32_spans(&point_spans);
-        let placements = self.placements_touching_spans(&coalesced, true)?;
+        let placements = self.placements_touching_spans(&coalesced, false)?;
         Ok(placements
             .into_iter()
             .map(|span| (span.start, span.value.end))
@@ -5916,10 +5916,29 @@ impl RocksWrite<'_> {
         if start > end {
             return Ok(());
         }
-        self.assign_placement(start, end, None)?;
+        self.clear_paths_in_inclusive_ranges(&[(start, end)])
+    }
+
+    pub fn clear_paths_in_inclusive_ranges(
+        &mut self,
+        ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
+    ) -> eyre::Result<()> {
+        let coalesced = coalesced_u32_spans(ranges);
+        if coalesced.is_empty() {
+            return Ok(());
+        }
+        let ordered: Vec<(PartitionChunkOffset, PartitionChunkOffset)> = coalesced
+            .iter()
+            .map(|&(s, e)| (PartitionChunkOffset(s), PartitionChunkOffset(e)))
+            .collect();
+        // Punch all placement spans in a single pass over `Cf::Interval` rather
+        // than re-scanning a growing overlay once per fragmented range.
+        self.clear_placement_spans(&ordered)?;
 
         // `delete_offset_range` hides these keys from a later read.
-        self.delete_offset_range(Cf::OffsetMeta, start, end)?;
+        for (start, end) in ordered {
+            self.delete_offset_range(Cf::OffsetMeta, start, end)?;
+        }
         Ok(())
     }
 

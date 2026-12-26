@@ -9405,6 +9405,9 @@ impl StorageModule {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> eyre::Result<()> {
+        if start > end {
+            return Ok(());
+        }
         self.clear_offset_index_in_ranges(&[ii(start, end)])
     }
 
@@ -9418,16 +9421,49 @@ impl StorageModule {
         if spans.is_empty() {
             return Ok(());
         }
+        // Validate complete submodule coverage before committing any batch so
+        // out-of-range offsets fail cleanly just like `get_submodule_for_offset`.
+        for span in spans {
+            let mut cursor = span.start().0;
+            let range_end = span.end().0;
+            while cursor <= range_end {
+                let (sub_interval, _) =
+                    self.get_submodule_for_offset(PartitionChunkOffset(cursor))?;
+                let sub_end = sub_interval.end().0.min(range_end);
+                if sub_end == range_end {
+                    break;
+                }
+                cursor = sub_end + 1;
+            }
+        }
         for (sub_interval, submodule) in self.submodules.iter() {
             let sub_start = sub_interval.start().0;
             let sub_end = sub_interval.end().0;
-            let mut pieces: Vec<(u32, u32)> = Vec::new();
+            let mut clipped: Vec<(u32, u32)> = Vec::new();
             for span in spans {
                 let s = span.start().0.max(sub_start);
                 let e = span.end().0.min(sub_end);
-                if s > e {
-                    continue;
+                if s <= e {
+                    clipped.push((s, e));
                 }
+            }
+            if clipped.is_empty() {
+                continue;
+            }
+            // Coalesce overlapping/touching spans per submodule before splitting.
+            clipped.sort_unstable();
+            let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(clipped.len());
+            for (s, e) in clipped {
+                if let Some(last) = coalesced.last_mut()
+                    && s <= last.1.saturating_add(1)
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    coalesced.push((s, e));
+                }
+            }
+            let mut pieces: Vec<(PartitionChunkOffset, PartitionChunkOffset)> = Vec::new();
+            for (s, e) in coalesced {
                 let mut piece = s;
                 while piece <= e {
                     let piece_end = if e - piece >= DELETE_SUBRANGE_OFFSETS {
@@ -9435,46 +9471,34 @@ impl StorageModule {
                     } else {
                         e
                     };
-                    pieces.push((piece, piece_end));
+                    pieces.push((
+                        PartitionChunkOffset::from(piece),
+                        PartitionChunkOffset::from(piece_end),
+                    ));
                     if piece_end == e {
                         break;
                     }
                     piece = piece_end + 1;
                 }
             }
-            if pieces.is_empty() {
-                continue;
-            }
-            let mut batch: Vec<(u32, u32)> = Vec::new();
+            let mut batch: Vec<(PartitionChunkOffset, PartitionChunkOffset)> = Vec::new();
             let mut batch_offsets = 0_u64;
             for (piece_start, piece_end) in pieces {
-                let len = u64::from(piece_end - piece_start) + 1;
+                let len = u64::from(piece_end.0 - piece_start.0) + 1;
                 if !batch.is_empty() && batch_offsets + len > u64::from(DELETE_SUBRANGE_OFFSETS) {
                     let to_clear = std::mem::take(&mut batch);
-                    submodule.db.update(|tx| {
-                        for (s, e) in &to_clear {
-                            tx.clear_paths_in_inclusive_range(
-                                PartitionChunkOffset::from(*s),
-                                PartitionChunkOffset::from(*e),
-                            )?;
-                        }
-                        Ok(())
-                    })?;
+                    submodule
+                        .db
+                        .update(|tx| tx.clear_paths_in_inclusive_ranges(&to_clear))?;
                     batch_offsets = 0;
                 }
                 batch.push((piece_start, piece_end));
                 batch_offsets += len;
             }
             if !batch.is_empty() {
-                submodule.db.update(|tx| {
-                    for (s, e) in &batch {
-                        tx.clear_paths_in_inclusive_range(
-                            PartitionChunkOffset::from(*s),
-                            PartitionChunkOffset::from(*e),
-                        )?;
-                    }
-                    Ok(())
-                })?;
+                submodule
+                    .db
+                    .update(|tx| tx.clear_paths_in_inclusive_ranges(&batch))?;
             }
         }
         Ok(())
@@ -24297,6 +24321,13 @@ mod tests {
             }
             Ok(())
         })?;
+
+        // Reversed bounds must be a no-op (must not panic in `nodit::ii`).
+        storage.clear_offset_index_in_range(off(5), off(2))?;
+
+        // Out-of-range offsets must return an error rather than silently succeeding.
+        let oob = off(sub_interval.end().0 + 10_000);
+        assert!(storage.clear_offset_index_in_range(oob, oob).is_err());
         Ok(())
     }
 
