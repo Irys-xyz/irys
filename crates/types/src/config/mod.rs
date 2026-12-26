@@ -1845,7 +1845,15 @@ mod tests {
         // `MempoolNodeConfig::default()` which intentionally sets `0` (legacy
         // single-lane mode) so a single-permit operator config remains valid
         // on upgrade.
+        let mempool_defaults = MempoolNodeConfig::default();
+        expected_config.mempool.max_concurrent_mempool_tasks =
+            mempool_defaults.max_concurrent_mempool_tasks;
+        expected_config.mempool.max_concurrent_chunk_ingress_tasks =
+            mempool_defaults.max_concurrent_chunk_ingress_tasks;
         expected_config.mempool.max_control_plane_concurrent_tasks = 0;
+        expected_config.mempool.max_http_chunk_admission =
+            mempool_defaults.max_http_chunk_admission;
+        expected_config.mempool.max_http_chunk_waiters = mempool_defaults.max_http_chunk_waiters;
         // An omitted key takes the production default.
         expected_config.storage.entropy_sweep_interval_millis = 1000;
         expected_config.storage.entropy_sweep_max_bytes = node::DEFAULT_ENTROPY_SWEEP_MAX_BYTES;
