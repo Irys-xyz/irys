@@ -62,7 +62,7 @@ fn bodies(geometry: &Geometry) -> [Vec<u8>; 3] {
 }
 
 fn commitment(_geometry: &Geometry, entry: &TxRootEntry) -> DataCommitment {
-    DataCommitment::from(entry.data_commitment)
+    entry.data_commitment
 }
 
 fn span(geometry: &Geometry, first: u64, count: u64) -> (u32, u32) {
@@ -95,7 +95,7 @@ fn block_producer(geometry: Geometry, bodies: &[Vec<u8>]) -> Produced {
             TxRootEntry {
                 ledger_id: LEDGER,
                 tx_id: tx_id(index),
-                data_commitment: *tree.data_commitment().as_bytes(),
+                data_commitment: tree.data_commitment(),
                 data_size: tree.data_size(),
                 prefix_size: 0,
                 metadata_format: 0,

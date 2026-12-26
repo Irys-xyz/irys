@@ -1122,7 +1122,7 @@ impl DataTransactionLedger {
         H256(irys_data_tree::tx_entry_hash_fields(
             ledger_id,
             tx_id.0,
-            data_commitment.0.0,
+            &data_commitment.into(),
             data_size,
             prefix_size,
             metadata_format,
@@ -1139,7 +1139,7 @@ impl DataTransactionLedger {
         TxRootEntry {
             ledger_id,
             tx_id: tx.id.0,
-            data_commitment: commitment.0.0,
+            data_commitment: commitment.into(),
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
             metadata_format: tx.metadata_format,

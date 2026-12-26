@@ -1548,7 +1548,7 @@ mod differential {
         let entry = |tx: u8, root: u8, data_size, prefix_size, metadata_format| TxRootEntry {
             ledger_id: 0,
             tx_id: [tx; 32],
-            data_commitment: [root; 32],
+            data_commitment: irys_data_tree::DataCommitment::from([root; 32]),
             data_size,
             prefix_size,
             metadata_format,
@@ -1565,7 +1565,7 @@ mod differential {
                 let mut msg = Vec::with_capacity(85);
                 msg.extend_from_slice(&e.ledger_id.to_be_bytes());
                 msg.extend_from_slice(&e.tx_id);
-                msg.extend_from_slice(&e.data_commitment);
+                msg.extend_from_slice(e.data_commitment.as_bytes());
                 msg.extend_from_slice(&e.data_size.to_be_bytes());
                 msg.extend_from_slice(&e.prefix_size.to_be_bytes());
                 msg.push(e.metadata_format);

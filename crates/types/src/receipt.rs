@@ -378,7 +378,7 @@ pub fn verify_tx_receipt(
     let tx_entry = TxRootEntry {
         ledger_id: proof.ledger_id,
         tx_id: proof.tx_id.0,
-        data_commitment: commitment.0.0,
+        data_commitment: commitment.into(),
         data_size: proof.data_size,
         prefix_size: proof.prefix_size,
         metadata_format: proof.metadata_format,
