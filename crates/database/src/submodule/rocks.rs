@@ -7933,13 +7933,21 @@ mod tests {
             store.update_covered(|tx| tx.set_chunk_interval_spans(&[(off(i), off(i), Data)]))?;
         }
 
-        // Verify coalesced result and fast point + range lookups via the in-memory cache.
+        // Verify coalesced result and deterministic zero-RocksDB-seek lookups via the
+        // in-memory NoditMap cache (even with thousands of memtable tombstones present).
+        let seek_count = |s: &RocksSubmoduleStore| {
+            s.stats
+                .as_ref()
+                .expect("production open enables RocksDB stats")
+                .get_ticker_count(rocksdb::statistics::Ticker::NumberDbSeek)
+        };
+        let seeks_before = seek_count(&store);
         assert_eq!(
             store.chunk_intervals()?,
             vec![ci_row(0, 3_999, Data), ci_row(4_000, 4_000, Entropy)]
         );
         store.view(|tx| {
-            for o in [0_u32, 1, 1_999, 3_999] {
+            for o in (0_u32..4_000).step_by(4) {
                 assert_eq!(tx.chunk_interval_at(off(o))?, Some(ci_row(0, 3_999, Data)));
                 assert!(tx.chunk_intervals_cover(off(o), off(o), Data)?);
             }
@@ -7949,6 +7957,11 @@ mod tests {
             );
             Ok(())
         })?;
+        assert_eq!(
+            seek_count(&store),
+            seeks_before,
+            "cached chunk_interval reads must perform zero RocksDB seeks"
+        );
 
         // Snapshot isolation: a view opened before an update must keep seeing the old
         // committed interval even after the update commits to RocksDB + cache.
@@ -7980,6 +7993,7 @@ mod tests {
         })?;
         drop(store);
         let reopened = RocksSubmoduleStore::open(&path)?;
+        let seeks_after_reopen = seek_count(&reopened);
         reopened.view(|tx| {
             assert_eq!(
                 tx.chunk_interval_at(off(500))?,
@@ -7988,6 +8002,11 @@ mod tests {
             assert!(tx.chunk_intervals_cover(off(501), off(3_999), Data)?);
             Ok(())
         })?;
+        assert_eq!(
+            seek_count(&reopened),
+            seeks_after_reopen,
+            "reopened store must initialize NoditMap cache and perform zero RocksDB seeks"
+        );
         Ok(())
     }
 
