@@ -635,7 +635,7 @@ pub struct StorageSyncConfig {
     /// just under the line. An owed recall flush still defers on this line:
     /// that recall is waiting on the flush and must not wait on the fdatasync.
     ///
-    /// The default is 400. `1000` puts the line on the ceiling. `0` runs a
+    /// The default is 800. `1000` puts the line on the ceiling. `0` runs a
     /// point as soon as any byte is pending, except while a recall flush is owed.
     pub durable_headroom_permille: u64,
     /// Accepted so an older config that set this key still loads.
@@ -680,7 +680,7 @@ pub struct StorageSyncConfig {
 impl Default for StorageSyncConfig {
     fn default() -> Self {
         Self {
-            num_writes_before_sync: 100,
+            num_writes_before_sync: 512,
             max_pending_write_bytes: None,
             entropy_sweep_interval_millis: 1000,
             entropy_sweep_max_bytes: DEFAULT_ENTROPY_SWEEP_MAX_BYTES,
@@ -712,11 +712,11 @@ pub const DEFAULT_TX_PATH_DERIVE_THREADS: usize = 16;
 
 /// Default gap between durable points, in milliseconds. See
 /// [`StorageSyncConfig::min_durable_interval_ms`].
-pub const DEFAULT_MIN_DURABLE_INTERVAL_MS: u64 = 250;
+pub const DEFAULT_MIN_DURABLE_INTERVAL_MS: u64 = 2000;
 
 /// Default headroom line, in parts per thousand of the pending-byte ceiling.
 /// See [`StorageSyncConfig::durable_headroom_permille`].
-pub const DEFAULT_DURABLE_HEADROOM_PERMILLE: u64 = 400;
+pub const DEFAULT_DURABLE_HEADROOM_PERMILLE: u64 = 800;
 
 /// Default cap on one entropy pread.
 ///
@@ -1096,8 +1096,8 @@ pub struct CacheConfig {
     pub prune_at_capacity_percent: f64,
 }
 
-/// Default maximum cache size: 10 GiB
-pub const DEFAULT_MAX_CACHE_SIZE_BYTES: u64 = 10_737_418_240;
+/// Default maximum cache size: 64 GiB
+pub const DEFAULT_MAX_CACHE_SIZE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 pub const DEFAULT_PRUNE_AT_CAPACITY_PERCENT: f64 = 80_f64;
 
@@ -1585,8 +1585,8 @@ impl Default for MempoolNodeConfig {
             max_pending_ingress_proofs: 4096,
             max_pending_ingress_proofs_per_signer: 8,
             max_pending_ingress_proofs_per_submit_assigned_signer: 64,
-            max_concurrent_mempool_tasks: 30,
-            max_concurrent_chunk_ingress_tasks: 30,
+            max_concurrent_mempool_tasks: 64,
+            max_concurrent_chunk_ingress_tasks: 128,
             // Backward-compat fallback for missing `max_control_plane_concurrent_tasks`
             // in operator configs that pre-date the field. `0` means "no
             // reserved control-plane lane" (legacy single-lane mode) so an
@@ -1595,8 +1595,8 @@ impl Default for MempoolNodeConfig {
             // override this to a positive value to enable the carve-out.
             max_control_plane_concurrent_tasks: 0,
             chunk_writer_buffer_size: 4096,
-            max_http_chunk_admission: 256,
-            max_http_chunk_waiters: 32,
+            max_http_chunk_admission: 512,
+            max_http_chunk_waiters: 512,
             http_chunk_admission_timeout_millis: 5000,
             http_ingest_waits_for_module_write: false,
         }
@@ -1929,10 +1929,7 @@ impl NodeConfig {
             }],
             mining_key,
             reward_address,
-            storage: StorageSyncConfig {
-                num_writes_before_sync: 1,
-                ..StorageSyncConfig::default()
-            },
+            storage: StorageSyncConfig::default(),
             data_sync: DataSyncServiceConfig::default(),
             trusted_peers: vec![],
             // trusted_peers: vec![PeerAddress {
@@ -2008,12 +2005,12 @@ impl NodeConfig {
                 max_pending_ingress_proofs: 4096,
                 max_pending_ingress_proofs_per_signer: 8,
                 max_pending_ingress_proofs_per_submit_assigned_signer: 64,
-                max_concurrent_mempool_tasks: 30,
-                max_concurrent_chunk_ingress_tasks: 30,
-                max_control_plane_concurrent_tasks: 4,
+                max_concurrent_mempool_tasks: 64,
+                max_concurrent_chunk_ingress_tasks: 128,
+                max_control_plane_concurrent_tasks: 16,
                 chunk_writer_buffer_size: 4096,
-                max_http_chunk_admission: 256,
-                max_http_chunk_waiters: 32,
+                max_http_chunk_admission: 512,
+                max_http_chunk_waiters: 512,
                 http_chunk_admission_timeout_millis: 5000,
                 http_ingest_waits_for_module_write: false,
             },
