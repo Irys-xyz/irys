@@ -5763,9 +5763,7 @@ impl StorageModule {
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::AfterKeepEntropyImage)?;
 
-        for span in &spans {
-            self.clear_offset_index_in_range(span.start(), span.end())?;
-        }
+        self.clear_offset_index_in_ranges(&spans)?;
         // Drop any presence row an earlier failed exit left under a `stale`
         // label. The spans just cleared are not scanned again. A span with
         // no row does not commit, so this does not scan entropy rows.
@@ -9407,40 +9405,77 @@ impl StorageModule {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> eyre::Result<()> {
-        let range_start = *start;
-        let range_end = *end;
-        let mut cursor = range_start;
-        while cursor <= range_end {
-            let (interval, submodule) =
-                self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let submodule_end = interval.end().0;
-            let slice_end = submodule_end.min(range_end);
-            let mut piece = cursor;
-            while piece <= slice_end {
-                let piece_end = if slice_end - piece >= DELETE_SUBRANGE_OFFSETS {
-                    piece + (DELETE_SUBRANGE_OFFSETS - 1)
-                } else {
-                    slice_end
-                };
-                submodule.db.update(|tx| {
-                    // Removing coverage makes heal see a hole and drops the
-                    // interval-owned data-root rows. Deleting the path rows
-                    // makes a later read miss the data path.
-                    tx.clear_paths_in_inclusive_range(
-                        PartitionChunkOffset::from(piece),
-                        PartitionChunkOffset::from(piece_end),
-                    )
-                })?;
-                if piece_end == slice_end {
-                    break;
+        self.clear_offset_index_in_ranges(&[ii(start, end)])
+    }
+
+    /// Clears per-offset tx-path and data-path index entries across all
+    /// inclusive `spans`, batching spans per submodule into grouped commits
+    /// bounded by [`DELETE_SUBRANGE_OFFSETS`] offsets per commit.
+    pub fn clear_offset_index_in_ranges(
+        &self,
+        spans: &[Interval<PartitionChunkOffset>],
+    ) -> eyre::Result<()> {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        for (sub_interval, submodule) in self.submodules.iter() {
+            let sub_start = sub_interval.start().0;
+            let sub_end = sub_interval.end().0;
+            let mut pieces: Vec<(u32, u32)> = Vec::new();
+            for span in spans {
+                let s = span.start().0.max(sub_start);
+                let e = span.end().0.min(sub_end);
+                if s > e {
+                    continue;
                 }
-                piece = piece_end + 1;
+                let mut piece = s;
+                while piece <= e {
+                    let piece_end = if e - piece >= DELETE_SUBRANGE_OFFSETS {
+                        piece + (DELETE_SUBRANGE_OFFSETS - 1)
+                    } else {
+                        e
+                    };
+                    pieces.push((piece, piece_end));
+                    if piece_end == e {
+                        break;
+                    }
+                    piece = piece_end + 1;
+                }
             }
-            // Advance to the next submodule covering the range.
-            if submodule_end >= range_end {
-                break;
+            if pieces.is_empty() {
+                continue;
             }
-            cursor = submodule_end + 1;
+            let mut batch: Vec<(u32, u32)> = Vec::new();
+            let mut batch_offsets = 0_u64;
+            for (piece_start, piece_end) in pieces {
+                let len = u64::from(piece_end - piece_start) + 1;
+                if !batch.is_empty() && batch_offsets + len > u64::from(DELETE_SUBRANGE_OFFSETS) {
+                    let to_clear = std::mem::take(&mut batch);
+                    submodule.db.update(|tx| {
+                        for (s, e) in &to_clear {
+                            tx.clear_paths_in_inclusive_range(
+                                PartitionChunkOffset::from(*s),
+                                PartitionChunkOffset::from(*e),
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                    batch_offsets = 0;
+                }
+                batch.push((piece_start, piece_end));
+                batch_offsets += len;
+            }
+            if !batch.is_empty() {
+                submodule.db.update(|tx| {
+                    for (s, e) in &batch {
+                        tx.clear_paths_in_inclusive_range(
+                            PartitionChunkOffset::from(*s),
+                            PartitionChunkOffset::from(*e),
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -24218,6 +24253,50 @@ mod tests {
             "overwrite of restored durable Data must pay a write-ahead WAL fence"
         );
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Interrupted));
+        Ok(())
+    }
+
+    #[test]
+    fn clear_offset_index_in_ranges_batches_fragmented_spans_into_single_wal_sync()
+    -> eyre::Result<()> {
+        let (_tmp, _config, storage) = interval_batch_module("clear_ranges_batch_wal", 0)?;
+        let (sub_interval, submodule) = storage.get_submodule_for_offset(off(0))?;
+        let offsets: Vec<u32> = (sub_interval.start().0..=sub_interval.end().0)
+            .step_by(2)
+            .collect();
+        assert!(
+            offsets.len() >= 4,
+            "test submodule must hold multiple fragmented spans"
+        );
+        let spans: Vec<Interval<PartitionChunkOffset>> =
+            offsets.iter().map(|&o| ii(off(o), off(o))).collect();
+        // Seed a CRC row on each fragmented offset so clearing actually writes to RocksDB.
+        submodule.db.update(|tx| {
+            let rows = offsets
+                .iter()
+                .map(|&o| PackedOffsetRow {
+                    offset: off(o),
+                    crc: Some(o),
+                    proof: None,
+                })
+                .collect();
+            tx.write_packed_offset_rows(rows)?;
+            Ok(())
+        })?;
+
+        let wal_before = submodule.db.wal_sync_count();
+        storage.clear_offset_index_in_ranges(&spans)?;
+        assert_eq!(
+            submodule.db.wal_sync_count(),
+            wal_before + 1,
+            "fragmented spans in one submodule must batch into 1 WAL sync"
+        );
+        submodule.db.view(|tx| {
+            for &o in &offsets {
+                assert!(!tx.has_offset_meta(off(o))?);
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
