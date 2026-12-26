@@ -177,7 +177,7 @@ impl TxLeafBinding {
         irys_types::data_tree::TxRootEntry {
             ledger_id: self.ledger_id,
             tx_id: self.tx_id.0,
-            data_commitment: commitment.0.0,
+            data_commitment: commitment.into(),
             data_size: self.data_size,
             prefix_size: self.prefix_size,
             metadata_format: self.metadata_format,

@@ -191,7 +191,7 @@ pub struct TxRootEntry {
     /// Data commitment (`data_commitment(geometry, data_root, data_size)`),
     /// binding `data_root`, `data_size`, `chunk_size`, and `segments_per_chunk`.
     /// Included in the entry hash.
-    pub data_commitment: [u8; HASH_SIZE],
+    pub data_commitment: DataCommitment,
     /// Raw transaction data size. Included in the entry hash.
     pub data_size: u64,
     /// Raw prefix size. Included in the entry hash.
@@ -256,7 +256,7 @@ pub fn tx_entry_hash(entry: &TxRootEntry) -> [u8; HASH_SIZE] {
     tx_entry_hash_fields(
         entry.ledger_id,
         entry.tx_id,
-        entry.data_commitment,
+        &entry.data_commitment,
         entry.data_size,
         entry.prefix_size,
         entry.metadata_format,
@@ -267,7 +267,7 @@ pub fn tx_entry_hash(entry: &TxRootEntry) -> [u8; HASH_SIZE] {
 pub fn tx_entry_hash_fields(
     ledger_id: u32,
     tx_id: [u8; HASH_SIZE],
-    data_commitment: [u8; HASH_SIZE],
+    data_commitment: &DataCommitment,
     data_size: u64,
     prefix_size: u64,
     metadata_format: u8,
@@ -277,7 +277,7 @@ pub fn tx_entry_hash_fields(
         &[
             &ledger_id.to_be_bytes(),
             &tx_id,
-            &data_commitment,
+            data_commitment.as_bytes(),
             &data_size.to_be_bytes(),
             &prefix_size.to_be_bytes(),
             &[metadata_format],
@@ -513,7 +513,7 @@ mod tagged_hash_tests {
         let entry = TxRootEntry {
             ledger_id: 1,
             tx_id: [2; HASH_SIZE],
-            data_commitment: [3; HASH_SIZE],
+            data_commitment: DataCommitment::from([3; HASH_SIZE]),
             data_size: 4,
             prefix_size: 5,
             metadata_format: 6,
@@ -522,7 +522,7 @@ mod tagged_hash_tests {
         let mut entry_message = Vec::with_capacity(85);
         entry_message.extend_from_slice(&entry.ledger_id.to_be_bytes());
         entry_message.extend_from_slice(&entry.tx_id);
-        entry_message.extend_from_slice(&entry.data_commitment);
+        entry_message.extend_from_slice(entry.data_commitment.as_bytes());
         entry_message.extend_from_slice(&entry.data_size.to_be_bytes());
         entry_message.extend_from_slice(&entry.prefix_size.to_be_bytes());
         entry_message.push(entry.metadata_format);

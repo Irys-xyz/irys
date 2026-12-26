@@ -1038,7 +1038,7 @@ pub fn cross_check_derived(
         &TxRootEntry {
             ledger_id: derived.ledger.get_id(),
             tx_id: derived.tx_id.0,
-            data_commitment: derived_commitment.0.0,
+            data_commitment: derived_commitment.into(),
             data_size: derived.data_size,
             prefix_size: derived.prefix_size,
             metadata_format: derived.metadata_format,

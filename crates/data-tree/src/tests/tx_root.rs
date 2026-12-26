@@ -468,7 +468,7 @@ fn tx_root_entry(byte: u8, data_size: u64, chunk_size: u64) -> TxRootEntry {
     TxRootEntry {
         ledger_id: 1,
         tx_id: [byte; HASH_SIZE],
-        data_commitment: [byte.wrapping_add(1); HASH_SIZE],
+        data_commitment: crate::DataCommitment::from([byte.wrapping_add(1); HASH_SIZE]),
         data_size,
         prefix_size: 0,
         metadata_format: 1,
