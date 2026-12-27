@@ -119,49 +119,49 @@ regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "charset", "http2", "json", "macos-system-configuration", "rustls-tls", "rustls-tls-native-roots", "stream"] }
-reth-chain-state = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["rayon", "serde", "test-utils"] }
-reth-chainspec = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-cli-util = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["jemalloc"] }
-reth-codecs = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["serde", "test-utils"] }
-reth-consensus = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["std", "test-utils"] }
-reth-db = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-db-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-db-models = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["reth-codec", "serde", "test-utils"] }
-reth-discv4 = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-downloaders = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["file-client", "test-utils"] }
-reth-engine-tree = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-ethereum-engine-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-ethereum-forks = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["serde", "std"] }
-reth-ethereum-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["arbitrary", "reth-codec", "rpc", "serde", "serde-bincode-compat", "test-utils"] }
-reth-evm = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["metrics", "test-utils"] }
-reth-evm-ethereum = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-execution-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["serde-bincode-compat", "std"] }
-reth-metrics = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["common"] }
-reth-network = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["serde", "test-utils"] }
-reth-network-p2p = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-network-peers = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["net", "secp256k1"] }
-reth-network-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["serde", "test-utils"] }
-reth-nippy-jar = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-node-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-payload-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-primitives-traits = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["dashmap", "rayon", "reth-codec", "rpc-compat", "secp256k1", "serde-bincode-compat", "test-utils"] }
-reth-provider = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-prune-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["arbitrary", "reth-codec", "serde", "test-utils"] }
-reth-revm = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["optional-balance-check", "serde", "std", "test-utils", "witness"] }
-reth-stages = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-stages-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-stages-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["reth-codec", "serde", "test-utils"] }
-reth-static-file-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["clap", "std"] }
-reth-storage-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["db-api", "serde"] }
-reth-storage-errors = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["std"] }
-reth-tasks = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["rayon", "test-utils"] }
-reth-tracing = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-transaction-pool = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-trie = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["metrics", "serde", "test-utils"] }
-reth-trie-common = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["eip1186", "rayon", "reth-codec", "serde-bincode-compat", "test-utils"] }
-reth-trie-db = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["metrics", "test-utils"] }
-reth-trie-parallel = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-trie-sparse = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["metrics", "test-utils"] }
+reth-chain-state = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["rayon", "serde", "test-utils"] }
+reth-chainspec = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["test-utils"] }
+reth-cli-util = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["jemalloc"] }
+reth-codecs = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["serde", "test-utils"] }
+reth-consensus = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["std", "test-utils"] }
+reth-db = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["test-utils"] }
+reth-db-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["test-utils"] }
+reth-db-models = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["reth-codec", "serde", "test-utils"] }
+reth-discv4 = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["test-utils"] }
+reth-downloaders = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["file-client", "test-utils"] }
+reth-engine-tree = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["test-utils"] }
+reth-ethereum-engine-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4" }
+reth-ethereum-forks = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["serde", "std"] }
+reth-ethereum-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["arbitrary", "reth-codec", "rpc", "serde", "serde-bincode-compat", "test-utils"] }
+reth-evm = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["metrics", "test-utils"] }
+reth-evm-ethereum = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["test-utils"] }
+reth-execution-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["serde-bincode-compat", "std"] }
+reth-metrics = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["common"] }
+reth-network = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["serde", "test-utils"] }
+reth-network-p2p = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["test-utils"] }
+reth-network-peers = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["net", "secp256k1"] }
+reth-network-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["serde", "test-utils"] }
+reth-nippy-jar = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["test-utils"] }
+reth-node-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["test-utils"] }
+reth-payload-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["test-utils"] }
+reth-primitives-traits = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["dashmap", "rayon", "reth-codec", "rpc-compat", "secp256k1", "serde-bincode-compat", "test-utils"] }
+reth-provider = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["test-utils"] }
+reth-prune-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["arbitrary", "reth-codec", "serde", "test-utils"] }
+reth-revm = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["optional-balance-check", "serde", "std", "test-utils", "witness"] }
+reth-stages = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["test-utils"] }
+reth-stages-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["test-utils"] }
+reth-stages-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["reth-codec", "serde", "test-utils"] }
+reth-static-file-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["clap", "std"] }
+reth-storage-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["db-api", "serde"] }
+reth-storage-errors = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["std"] }
+reth-tasks = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["rayon", "test-utils"] }
+reth-tracing = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4" }
+reth-transaction-pool = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["test-utils"] }
+reth-trie = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["metrics", "serde", "test-utils"] }
+reth-trie-common = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["eip1186", "rayon", "reth-codec", "serde-bincode-compat", "test-utils"] }
+reth-trie-db = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["metrics", "test-utils"] }
+reth-trie-parallel = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", features = ["test-utils"] }
+reth-trie-sparse = { git = "https://github.com/irys-xyz/reth-irys", rev = "582961fbfa09af590e51f183f5fb8f735a8a97d4", default-features = false, features = ["metrics", "test-utils"] }
 revm = { version = "34", default-features = false, features = ["blst", "c-kzg", "memory_limit", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_fee_charge", "optional_no_base_fee", "secp256k1", "serde", "std"] }
 revm-bytecode = { version = "8", default-features = false, features = ["serde", "std"] }
 revm-context = { version = "13", default-features = false, features = ["memory_limit", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_fee_charge", "optional_no_base_fee", "serde", "std"] }

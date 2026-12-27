@@ -32,6 +32,26 @@ impl ShutdownReason {
             | Self::InitialSyncFailed => "lifecycle",
         }
     }
+
+    /// Returns `true` when the node stopped due to a crash, panic, or unexpected
+    /// subsystem exit rather than an operator signal or planned stop.
+    pub fn is_abnormal(&self) -> bool {
+        match self {
+            Self::SigInt
+            | Self::SigTerm
+            | Self::CtrlC
+            | Self::CancellationToken
+            | Self::ServiceCompleted(_) => false,
+            Self::FatalError(_)
+            | Self::ServiceExited
+            | Self::RethTaskManager
+            | Self::RethExit
+            | Self::VdfExited
+            | Self::ShutdownChannelClosed
+            | Self::ApiReadinessFailed
+            | Self::InitialSyncFailed => true,
+        }
+    }
 }
 
 impl std::fmt::Display for ShutdownReason {
@@ -51,5 +71,28 @@ impl std::fmt::Display for ShutdownReason {
             Self::ApiReadinessFailed => write!(f, "API readiness check failed"),
             Self::InitialSyncFailed => write!(f, "initial sync failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_reason_abnormal_classification() {
+        assert!(!ShutdownReason::SigInt.is_abnormal());
+        assert!(!ShutdownReason::SigTerm.is_abnormal());
+        assert!(!ShutdownReason::CtrlC.is_abnormal());
+        assert!(!ShutdownReason::CancellationToken.is_abnormal());
+        assert!(!ShutdownReason::ServiceCompleted("done".into()).is_abnormal());
+
+        assert!(ShutdownReason::FatalError("panic".into()).is_abnormal());
+        assert!(ShutdownReason::ServiceExited.is_abnormal());
+        assert!(ShutdownReason::RethTaskManager.is_abnormal());
+        assert!(ShutdownReason::RethExit.is_abnormal());
+        assert!(ShutdownReason::VdfExited.is_abnormal());
+        assert!(ShutdownReason::ShutdownChannelClosed.is_abnormal());
+        assert!(ShutdownReason::ApiReadinessFailed.is_abnormal());
+        assert!(ShutdownReason::InitialSyncFailed.is_abnormal());
     }
 }

@@ -1,8 +1,16 @@
 use chrono::{SecondsFormat, Utc};
 use irys_types::ShutdownReason;
 use std::panic;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::warn;
+
+static PANIC_OCCURRED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if the custom panic hook has fired in this process.
+pub fn panic_occurred() -> bool {
+    PANIC_OCCURRED.load(Ordering::SeqCst)
+}
 
 #[cfg(feature = "telemetry")]
 use std::backtrace::Backtrace;
@@ -32,6 +40,7 @@ pub fn setup_panic_hook() -> eyre::Result<()> {
 
     let original_hook = panic::take_hook();
     panic::set_hook(Box::new(move |panic_info| {
+        PANIC_OCCURRED.store(true, Ordering::SeqCst);
         // get current timestamp in RFC3339 format with microseconds and Z suffix to match `tracing`
         let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
         let panic_message = panic_info.to_string();

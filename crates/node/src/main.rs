@@ -125,7 +125,19 @@ async fn main() -> eyre::Result<()> {
     // Spawn watchdog thread to force exit if graceful shutdown hangs
     spawn_shutdown_watchdog(shutdown_reason.clone());
 
+    let reason_is_abnormal = shutdown_reason.is_abnormal();
+    let exit_reason = shutdown_reason.to_string();
     handle.stop(shutdown_reason).await;
+
+    let panic_occurred = irys_utils::shutdown::panic_occurred();
+    if reason_is_abnormal || panic_occurred {
+        let reported_reason = if !reason_is_abnormal && panic_occurred {
+            "panic"
+        } else {
+            exit_reason.as_str()
+        };
+        eyre::bail!("irys node exited abnormally: {reported_reason}");
+    }
 
     Ok(())
 }

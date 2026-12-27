@@ -1546,7 +1546,11 @@ impl IrysNode {
                     reason.unwrap_or(ShutdownReason::ShutdownChannelClosed)
                 },
                 _ = tokio::signal::ctrl_c() => {
-                    ShutdownReason::CtrlC
+                    if irys_utils::shutdown::panic_occurred() {
+                        ShutdownReason::FatalError("panic".to_string())
+                    } else {
+                        ShutdownReason::CtrlC
+                    }
                 },
             }
         };
