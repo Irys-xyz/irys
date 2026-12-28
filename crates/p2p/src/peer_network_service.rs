@@ -534,7 +534,10 @@ impl PeerNetworkService {
         let peer_gossip_addr = peer.address.gossip;
         let reth_peer_info = peer.address.execution;
 
-        let is_trusted_peer = self.inner.peer_list().is_trusted_peer(&peer_api_addr);
+        let is_trusted_peer = self
+            .inner
+            .peer_list()
+            .is_trusted_peer(&peer_api_addr, &peer_gossip_addr);
         let (
             gossip_client,
             peer_filter_mode,
@@ -580,10 +583,29 @@ impl PeerNetworkService {
         let task = {
             let mut state = self.inner.state.lock().await;
             let api_address = handshake.api_address;
+            let gossip_address = handshake.gossip_address;
             let force_announce = handshake.force;
 
-            if api_address == state.peer_address.api {
+            if api_address == state.peer_address.api || gossip_address == state.peer_address.gossip
+            {
                 debug!("Ignoring self address");
+                return;
+            }
+
+            if self
+                .inner
+                .peer_list()
+                .has_mismatched_trusted_api(&api_address, &gossip_address)
+                || self
+                    .inner
+                    .peer_list()
+                    .has_mismatched_trusted_gossip(&api_address, &gossip_address)
+            {
+                warn!(
+                    api_address = %api_address,
+                    gossip_address = %gossip_address,
+                    "Ignoring outbound handshake request with mismatched trusted (api, gossip) address pair"
+                );
                 return;
             }
 
@@ -631,13 +653,14 @@ impl PeerNetworkService {
             debug!("Need to announce yourself to peer {:?}", api_address);
             state.currently_running_announcements.insert(api_address);
 
-            let gossip_address = handshake.gossip_address;
-
             HandshakeTask {
                 api_address,
                 gossip_address,
                 inner: self.inner.clone(),
-                is_trusted_peer: self.inner.peer_list().is_trusted_peer(&api_address),
+                is_trusted_peer: self
+                    .inner
+                    .peer_list()
+                    .is_trusted_peer(&api_address, &gossip_address),
                 peer_filter_mode: state.config.node_config.peer_filter_mode,
                 peer_list: self.inner.peer_list(),
                 gossip_client: state.gossip_client.clone(),
@@ -1021,10 +1044,19 @@ impl PeerNetworkService {
                 debug!("Successfully announced yourself to address {}", api_address);
             }
             Err(err) => {
-                warn!(
-                    "Failed to announce yourself to address {}: {:?}",
-                    api_address, err
-                );
+                if is_trusted_peer {
+                    warn!(
+                        api_address = %api_address,
+                        gossip_address = %gossip_address,
+                        error = ?err,
+                        "Failed to handshake with configured trusted peer (check reachability and trusted_peers api/gossip config)"
+                    );
+                } else {
+                    warn!(
+                        "Failed to announce yourself to address {}: {:?}",
+                        api_address, err
+                    );
+                }
             }
         }
     }
@@ -1206,6 +1238,16 @@ impl PeerNetworkService {
                     accepted_peers.peers.truncate(limit);
                 }
                 for peer in accepted_peers.peers {
+                    if peer_list.has_mismatched_trusted_api(&peer.api, &peer.gossip)
+                        || peer_list.has_mismatched_trusted_gossip(&peer.api, &peer.gossip)
+                    {
+                        warn!(
+                            api_address = %peer.api,
+                            gossip_address = %peer.gossip,
+                            "Skipping advertised peer with mismatched trusted (api, gossip) address pair"
+                        );
+                        continue;
+                    }
                     send_message_and_log_error(
                         &sender,
                         PeerNetworkServiceMessage::Handshake(HandshakeMessage {
@@ -1236,9 +1278,12 @@ impl PeerNetworkService {
                 // eviction (cache-removed but not staged, or vice versa).
                 {
                     let mut state = inner.state.lock().await;
-                    if let Some(peer_id) =
-                        evict_peer_on_network_mismatch(&peer_list, api_address, &rejected_response)
-                    {
+                    if let Some(peer_id) = evict_peer_on_network_mismatch(
+                        &peer_list,
+                        api_address,
+                        gossip_address,
+                        &rejected_response,
+                    ) {
                         state.pending_db_removals.insert(peer_id);
                     }
                 }
@@ -1261,6 +1306,7 @@ impl PeerNetworkService {
 fn evict_peer_on_network_mismatch(
     peer_list: &PeerList,
     api_address: SocketAddr,
+    gossip_address: SocketAddr,
     rejected: &RejectedResponse,
 ) -> Option<IrysPeerId> {
     if !matches!(
@@ -1269,10 +1315,11 @@ fn evict_peer_on_network_mismatch(
     ) {
         return None;
     }
-    let removed = peer_list.remove_peer_by_api_address(&api_address)?;
+    let removed =
+        peer_list.remove_peer_by_api_address_if_gossip_matches(&api_address, &gossip_address)?;
     warn!(
-        "Evicted peer {} (mining {}) after its handshake was rejected with NetworkMismatch",
-        api_address, removed.mining_address
+        "Evicted peer {} (gossip {}, mining {}) after its handshake was rejected with NetworkMismatch",
+        api_address, gossip_address, removed.mining_address
     );
     Some(removed.peer_id)
 }
@@ -1554,6 +1601,7 @@ mod tests {
         );
         let peer_id = peer.peer_id;
         let api = peer.address.api;
+        let gossip = peer.address.gossip;
         peer_list.add_or_update_peer(peer, true);
         assert!(peer_list.peer_by_api_address(api).is_some());
 
@@ -1562,12 +1610,12 @@ mod tests {
             message: None,
             retry_after: None,
         };
-        let evicted = evict_peer_on_network_mismatch(&peer_list, api, &rejected);
+        let evicted = evict_peer_on_network_mismatch(&peer_list, api, gossip, &rejected);
 
         assert_eq!(
             evicted,
             Some(peer_id),
-            "a chain/network-mismatch rejection should evict the peer and return its id for staged DB removal"
+            "a chain/network-mismatch rejection from the peer's own gossip address should evict it and return its id for staged DB removal"
         );
         assert!(
             peer_list.peer_by_api_address(api).is_none(),
@@ -1589,6 +1637,7 @@ mod tests {
             None,
         );
         let api = peer.address.api;
+        let gossip = peer.address.gossip;
         peer_list.add_or_update_peer(peer, true);
 
         let rejected = RejectedResponse {
@@ -1596,7 +1645,7 @@ mod tests {
             message: None,
             retry_after: None,
         };
-        let evicted = evict_peer_on_network_mismatch(&peer_list, api, &rejected);
+        let evicted = evict_peer_on_network_mismatch(&peer_list, api, gossip, &rejected);
 
         assert!(
             evicted.is_none(),

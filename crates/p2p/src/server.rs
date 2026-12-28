@@ -295,6 +295,23 @@ where
                 )));
             }
 
+            // Verify miner_address matches the stored one so a peer cannot stamp
+            // another validator's miner_address on malformed gossip to slash its score.
+            if peer.mining_address != miner_address {
+                warn!(
+                    peer_id = %peer_id,
+                    stored_mining_address = %peer.mining_address,
+                    received_mining_address = %miner_address,
+                    peer_ip = %peer_address.ip(),
+                    "Rejecting gossip: miner_address does not match stored peer entry"
+                );
+                return Err(HttpResponse::Ok().json(rejected_v2_json(
+                    RejectionReason::HandshakeRequired(Some(
+                        HandshakeRequirementReason::RequestOriginDoesNotMatchExpected,
+                    )),
+                )));
+            }
+
             Ok(peer)
         } else {
             debug!(
@@ -1261,6 +1278,83 @@ where
             .json(GossipResponse::Accepted(ips))
     }
 
+    /// Validate handshake identity and advertised addresses before accepting a peer.
+    fn validate_handshake_identity(
+        peer_list: &PeerList,
+        config: &irys_types::Config,
+        source_addr: IpAddr,
+        peer_id: IrysPeerId,
+        mining_addr: IrysAddress,
+        peer_address: &PeerAddress,
+        is_staked: bool,
+    ) -> Result<(), RejectionReason> {
+        if source_addr != peer_address.gossip.ip() {
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        if peer_id == config.peer_id() {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                source_addr = %source_addr,
+                "Rejecting handshake: peer claimed local node's peer_id"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        let self_peer_addr = config.node_config.peer_address();
+        let self_api_addr = self_peer_addr.api;
+        if self_api_addr.port() != 0 && peer_address.api == self_api_addr {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                api_addr = %peer_address.api,
+                source_addr = %source_addr,
+                "Rejecting handshake: peer claimed local node's API address"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        let self_gossip_addr = self_peer_addr.gossip;
+        if self_gossip_addr.port() != 0 && peer_address.gossip == self_gossip_addr {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                gossip_addr = %peer_address.gossip,
+                source_addr = %source_addr,
+                "Rejecting handshake: peer claimed local node's gossip address"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        if peer_list.has_mismatched_trusted_api(&peer_address.api, &peer_address.gossip)
+            || peer_list.has_mismatched_trusted_gossip(&peer_address.api, &peer_address.gossip)
+        {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                api_addr = %peer_address.api,
+                gossip_addr = %peer_address.gossip,
+                source_addr = %source_addr,
+                "Rejecting handshake: mismatched trusted (api, gossip) address pair"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        if peer_list.has_mining_address_mismatch(&peer_id, &mining_addr, peer_address, is_staked) {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                source_addr = %source_addr,
+                is_staked,
+                "Rejecting handshake: peer_id already exists with different mining_address"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        Ok(())
+    }
+
     #[expect(
         clippy::unused_async,
         reason = "Actix-web handler signature requires handlers to be async"
@@ -1311,6 +1405,29 @@ where
             return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
         }
 
+        let peer_address = version_request.address;
+        let mining_addr = version_request.mining_address;
+        let peer_id = IrysPeerId::from(mining_addr); // V1 compatibility: V1 peers don't have separate peer_id
+
+        let is_staked = server
+            .data_handler
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .is_staked(mining_addr);
+
+        if let Err(reason) = Self::validate_handshake_identity(
+            &server.peer_list,
+            &server.data_handler.config,
+            source_addr,
+            peer_id,
+            mining_addr,
+            &peer_address,
+            is_staked,
+        ) {
+            return HttpResponse::Ok().json(Resp::Rejected(reason));
+        }
+
         let cap = server
             .data_handler
             .config
@@ -1318,10 +1435,6 @@ where
             .p2p_handshake
             .server_peer_list_cap;
         let peers = handshake_peer_addresses(&server.peer_list, cap);
-
-        let peer_address = version_request.address;
-        let mining_addr = version_request.mining_address;
-        let peer_id = IrysPeerId::from(mining_addr); // V1 compatibility: V1 peers don't have separate peer_id
         let peer_list_entry = PeerListItem {
             peer_id,
             mining_address: mining_addr,
@@ -1338,12 +1451,6 @@ where
             consensus_config_hash: None,
         };
 
-        let is_staked = server
-            .data_handler
-            .block_tree
-            .read()
-            .canonical_epoch_snapshot()
-            .is_staked(mining_addr);
         server
             .peer_list
             .add_or_update_peer(peer_list_entry, is_staked);
@@ -1444,6 +1551,29 @@ where
             version_request.mining_address
         );
 
+        let peer_address = version_request.address;
+        let mining_addr = version_request.mining_address;
+        let peer_id = version_request.peer_id; // NEW: Extract peer_id from V2 request
+
+        let is_staked = server
+            .data_handler
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .is_staked(mining_addr);
+
+        if let Err(reason) = Self::validate_handshake_identity(
+            &server.peer_list,
+            &server.data_handler.config,
+            source_addr,
+            peer_id,
+            mining_addr,
+            &peer_address,
+            is_staked,
+        ) {
+            return HttpResponse::Ok().json(Resp::Rejected(reason));
+        }
+
         let this_node_consensus_config_hash = server.data_handler.consensus_config_hash;
         if version_request.consensus_config_hash != this_node_consensus_config_hash {
             error!(
@@ -1464,10 +1594,6 @@ where
             .server_peer_list_cap;
         let peers = handshake_peer_addresses(&server.peer_list, cap);
 
-        let peer_address = version_request.address;
-        let mining_addr = version_request.mining_address;
-        let peer_id = version_request.peer_id; // NEW: Extract peer_id from V2 request
-
         let peer_list_entry = PeerListItem {
             peer_id,
             mining_address: mining_addr,
@@ -1483,13 +1609,6 @@ where
             software_version: Some(version_request.version.clone()),
             consensus_config_hash: Some(version_request.consensus_config_hash),
         };
-
-        let is_staked = server
-            .data_handler
-            .block_tree
-            .read()
-            .canonical_epoch_snapshot()
-            .is_staked(mining_addr);
 
         // TODO: In future, use peer_id as the key instead of mining_addr
         server
