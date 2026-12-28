@@ -228,7 +228,12 @@ async fn reth_p2p_oversized_tx_announcement_does_not_panic() -> eyre::Result<()>
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let msg = eth68_announcement(&[1, u64::MAX]);
+    // Use multiple small entries alongside u64::MAX so the packer's HashMap
+    // iteration hits the saturating addition path reliably; deterministic
+    // ordered-iterator coverage lives in reth-irys (`test_pack_request_eth68_saturates_oversized_announcement`).
+    let mut sizes = [1_u64; 32];
+    sizes[16] = u64::MAX;
+    let msg = eth68_announcement(&sizes);
     p2p.send(msg).await?;
 
     let mut got_get_pooled_txs = false;
