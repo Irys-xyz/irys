@@ -406,9 +406,7 @@ impl PeerList {
     pub fn all_trusted_peers(&self) -> Vec<(IrysPeerId, PeerListItem)> {
         let guard = self.read();
         PeerListDataInner::sorted_by_score_desc(guard.iter_peers().filter(|(_, peer)| {
-            guard
-                .trusted_peers_api_to_gossip_addresses
-                .contains_key(&peer.address.api)
+            guard.is_trusted_peer_address(&peer.address.api, &peer.address.gossip)
         }))
     }
 
@@ -516,6 +514,18 @@ impl PeerList {
         self.write().remove_peer_by_api_address(api_address)
     }
 
+    /// Remove a peer by `api_address` only if its stored `address.gossip` matches
+    /// `expected_gossip_address`. Prevents a spoofed `(victim_api, attacker_gossip)`
+    /// peer entry from triggering eviction of a legitimate cached peer.
+    pub fn remove_peer_by_api_address_if_gossip_matches(
+        &self,
+        api_address: &SocketAddr,
+        expected_gossip_address: &SocketAddr,
+    ) -> Option<PeerListItem> {
+        self.write()
+            .remove_peer_by_api_address_if_gossip_matches(api_address, expected_gossip_address)
+    }
+
     pub fn is_a_trusted_peer(&self, miner_address: IrysAddress, source_ip: IpAddr) -> bool {
         let binding = self.read();
 
@@ -526,16 +536,9 @@ impl PeerList {
         let Some(peer) = binding.get_peer(peer_id) else {
             return false;
         };
-        let peer_api_ip = peer.address.api.ip();
-        let peer_gossip_ip = peer.address.gossip.ip();
 
-        let ip_matches_cached_ip = source_ip == peer_gossip_ip;
-        let ip_is_in_a_trusted_list = binding
-            .trusted_peers_api_to_gossip_addresses
-            .keys()
-            .any(|api| api.ip() == peer_api_ip);
-
-        ip_matches_cached_ip && ip_is_in_a_trusted_list
+        source_ip == peer.address.gossip.ip()
+            && binding.is_trusted_peer_address(&peer.address.api, &peer.address.gossip)
     }
 
     pub async fn request_payload_from_the_network(
@@ -574,11 +577,57 @@ impl PeerList {
         self.write().peer_whitelist.extend(peer_addresses);
     }
 
-    /// Check if an API address is a trusted peer
-    pub fn is_trusted_peer(&self, api_address: &SocketAddr) -> bool {
+    /// Check if an `(api, gossip)` address pair matches a configured trusted peer
+    pub fn is_trusted_peer(&self, api_address: &SocketAddr, gossip_address: &SocketAddr) -> bool {
         self.read()
-            .trusted_peers_api_to_gossip_addresses
-            .contains_key(api_address)
+            .is_trusted_peer_address(api_address, gossip_address)
+    }
+
+    /// Check if `api_address` belongs to a configured trusted peer, but
+    /// `gossip_address` does not match that trusted peer's configured gossip address.
+    pub fn has_mismatched_trusted_api(
+        &self,
+        api_address: &SocketAddr,
+        gossip_address: &SocketAddr,
+    ) -> bool {
+        self.read()
+            .has_mismatched_trusted_api(api_address, gossip_address)
+    }
+
+    /// Check if `gossip_address` belongs to a configured trusted peer, but
+    /// `api_address` does not match that trusted peer's configured API address.
+    pub fn has_mismatched_trusted_gossip(
+        &self,
+        api_address: &SocketAddr,
+        gossip_address: &SocketAddr,
+    ) -> bool {
+        self.read()
+            .has_mismatched_trusted_gossip(api_address, gossip_address)
+    }
+
+    /// Check if `peer_id` already exists in the peer caches under a different
+    /// `mining_address` that the incoming peer is not allowed to overwrite.
+    ///
+    /// - A verified handshake from the exact same `(api, gossip)` socket as the
+    ///   existing entry is always allowed so a host can rotate its mining key or
+    ///   self-heal a stale persisted `mining_address`.
+    /// - From any different `(api, gossip)` socket:
+    ///   - Persistent entries (`persistent_peers_cache`) can never be overwritten
+    ///     by a different `mining_address`.
+    ///   - Purgatory entries (`unstaked_peer_purgatory`) cannot be overwritten by
+    ///     an unstaked peer with a different `mining_address`, nor can an unstaked
+    ///     trusted peer be overwritten by any different `mining_address`.
+    ///   - An authenticated `is_staked == true` peer may supersede a non-trusted
+    ///     unstaked purgatory entry (preventing unstaked squatting lockouts).
+    pub fn has_mining_address_mismatch(
+        &self,
+        peer_id: &IrysPeerId,
+        mining_address: &IrysAddress,
+        peer_address: &PeerAddress,
+        is_staked: bool,
+    ) -> bool {
+        self.read()
+            .has_mining_address_mismatch(peer_id, mining_address, peer_address, is_staked)
     }
 
     /// Record handshake-observed software version / consensus config hash.
@@ -657,6 +706,11 @@ impl PeerListDataInner {
             between_snapshot_reads: BetweenSnapshotReads::default(),
         };
 
+        let self_peer_id = config.peer_id();
+        let self_peer_addr = config.node_config.peer_address();
+        let self_api_addr = self_peer_addr.api;
+        let self_gossip_addr = self_peer_addr.gossip;
+
         // One row per process: the generated `peer_id` is the identity, and the
         // gossip listen socket is unique per process (two nodes cannot bind it).
         // A V1 leftover (`peer_id == mining_address`) can sit next to a V2 row
@@ -666,6 +720,57 @@ impl PeerListDataInner {
         // and two processes can share a copied mining key.
         let mut by_gossip: HashMap<SocketAddr, PeerListItem> = HashMap::new();
         for mut peer_list_item in peers {
+            if peer_list_item.peer_id == self_peer_id {
+                warn!(
+                    peer_id = %peer_list_item.peer_id,
+                    mining_address = %peer_list_item.mining_address,
+                    gossip_addr = %peer_list_item.address.gossip,
+                    api_addr = %peer_list_item.address.api,
+                    "Pruning poisoned peer list entry matching local peer_id on startup"
+                );
+                peer_list.pending_db_removals.insert(peer_list_item.peer_id);
+                continue;
+            }
+            if self_api_addr.port() != 0 && peer_list_item.address.api == self_api_addr {
+                warn!(
+                    peer_id = %peer_list_item.peer_id,
+                    mining_address = %peer_list_item.mining_address,
+                    gossip_addr = %peer_list_item.address.gossip,
+                    api_addr = %peer_list_item.address.api,
+                    "Pruning poisoned peer list entry matching local API address on startup"
+                );
+                peer_list.pending_db_removals.insert(peer_list_item.peer_id);
+                continue;
+            }
+            if self_gossip_addr.port() != 0 && peer_list_item.address.gossip == self_gossip_addr {
+                warn!(
+                    peer_id = %peer_list_item.peer_id,
+                    mining_address = %peer_list_item.mining_address,
+                    gossip_addr = %peer_list_item.address.gossip,
+                    api_addr = %peer_list_item.address.api,
+                    "Pruning poisoned peer list entry matching local gossip address on startup"
+                );
+                peer_list.pending_db_removals.insert(peer_list_item.peer_id);
+                continue;
+            }
+            if peer_list.has_mismatched_trusted_api(
+                &peer_list_item.address.api,
+                &peer_list_item.address.gossip,
+            ) || peer_list.has_mismatched_trusted_gossip(
+                &peer_list_item.address.api,
+                &peer_list_item.address.gossip,
+            ) {
+                warn!(
+                    peer_id = %peer_list_item.peer_id,
+                    mining_address = %peer_list_item.mining_address,
+                    gossip_addr = %peer_list_item.address.gossip,
+                    api_addr = %peer_list_item.address.api,
+                    "Pruning poisoned peer list entry with mismatched trusted (api, gossip) address pair on startup"
+                );
+                peer_list.pending_db_removals.insert(peer_list_item.peer_id);
+                continue;
+            }
+
             if !config.node_config.p2p_gossip.enable_scoring {
                 peer_list_item.reputation_score.set_to_max();
             }
@@ -704,7 +809,64 @@ impl PeerListDataInner {
                 .insert(peer_id, peer_list_item);
         }
 
+        peer_list.warn_on_startup_trusted_peer_issues();
+
         Ok(peer_list)
+    }
+
+    fn warn_on_startup_trusted_peer_issues(&self) {
+        if self.trusted_peers_api_to_gossip_addresses.is_empty() {
+            return;
+        }
+
+        let self_addr = self.config.node_config.peer_address();
+        let self_api_addr = self_addr.api;
+        let self_gossip_addr = self_addr.gossip;
+
+        for (&configured_api, &configured_gossip) in &self.trusted_peers_api_to_gossip_addresses {
+            if (self_api_addr.port() != 0 && configured_api == self_api_addr)
+                || (self_gossip_addr.port() != 0 && configured_gossip == self_gossip_addr)
+            {
+                continue;
+            }
+
+            let exact_match = self.persistent_peers_cache.values().any(|peer| {
+                peer.address.api == configured_api && peer.address.gossip == configured_gossip
+            });
+            if exact_match {
+                continue;
+            }
+
+            if self.persistent_peers_cache.is_empty() {
+                tracing::info!(
+                    configured_api = %configured_api,
+                    configured_gossip = %configured_gossip,
+                    "Configured trusted peer not yet in empty persisted peer list on startup; will rely on initial handshake"
+                );
+                continue;
+            }
+
+            if let Some(mismatched) = self.persistent_peers_cache.values().find(|peer| {
+                peer.address.gossip == configured_gossip
+                    || peer.address.api.ip() == configured_api.ip()
+                    || peer.address.gossip.ip() == configured_gossip.ip()
+            }) {
+                warn!(
+                    configured_api = %configured_api,
+                    configured_gossip = %configured_gossip,
+                    persisted_api = %mismatched.address.api,
+                    persisted_gossip = %mismatched.address.gossip,
+                    peer_id = %mismatched.peer_id,
+                    "Configured trusted peer has an address mismatch against persisted peer list on startup; exact (api, gossip) match is required"
+                );
+            } else {
+                warn!(
+                    configured_api = %configured_api,
+                    configured_gossip = %configured_gossip,
+                    "Configured trusted peer not found in persisted peer list on startup; will rely on initial handshake"
+                );
+            }
+        }
     }
 
     fn get_peer(&self, peer_id: &IrysPeerId) -> Option<&PeerListItem> {
@@ -790,15 +952,130 @@ impl PeerListDataInner {
         }
     }
 
+    fn is_trusted_peer_address(
+        &self,
+        api_address: &SocketAddr,
+        gossip_address: &SocketAddr,
+    ) -> bool {
+        self.trusted_peers_api_to_gossip_addresses
+            .get(api_address)
+            .is_some_and(|expected_gossip| expected_gossip == gossip_address)
+    }
+
+    fn has_mismatched_trusted_api(
+        &self,
+        api_address: &SocketAddr,
+        gossip_address: &SocketAddr,
+    ) -> bool {
+        self.trusted_peers_api_to_gossip_addresses
+            .get(api_address)
+            .is_some_and(|expected_gossip| expected_gossip != gossip_address)
+    }
+
+    fn has_mismatched_trusted_gossip(
+        &self,
+        api_address: &SocketAddr,
+        gossip_address: &SocketAddr,
+    ) -> bool {
+        self.trusted_peers_api_to_gossip_addresses
+            .iter()
+            .any(|(expected_api, expected_gossip)| {
+                expected_gossip == gossip_address && expected_api != api_address
+            })
+    }
+
+    fn has_mining_address_mismatch(
+        &self,
+        peer_id: &IrysPeerId,
+        mining_address: &IrysAddress,
+        peer_address: &PeerAddress,
+        is_staked: bool,
+    ) -> bool {
+        let same_socket = |existing: &PeerListItem| {
+            existing.address.api == peer_address.api
+                && existing.address.gossip == peer_address.gossip
+        };
+        if let Some(existing) = self.persistent_peers_cache.get(peer_id)
+            && existing.mining_address != *mining_address
+            && !same_socket(existing)
+        {
+            return true;
+        }
+        if let Some(existing) = self.unstaked_peer_purgatory.peek(peer_id)
+            && existing.mining_address != *mining_address
+            && !same_socket(existing)
+            && (!is_staked
+                || self.is_trusted_peer_address(&existing.address.api, &existing.address.gossip))
+        {
+            return true;
+        }
+        false
+    }
+
     pub fn add_or_update_peer(&mut self, mut peer: PeerListItem, is_staked: bool) {
+        // At this point, peer should already have peer_id and mining_address set
+        let peer_id = peer.peer_id;
+        let mining_addr = peer.mining_address;
+
+        if peer_id == self.config.peer_id() {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                gossip_addr = %peer.address.gossip,
+                "Refusing to add or update peer with local node's peer_id"
+            );
+            return;
+        }
+        let self_peer_addr = self.config.node_config.peer_address();
+        let self_api_addr = self_peer_addr.api;
+        if self_api_addr.port() != 0 && peer.address.api == self_api_addr {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                api_addr = %peer.address.api,
+                gossip_addr = %peer.address.gossip,
+                "Refusing to add or update peer with local node's API address"
+            );
+            return;
+        }
+        let self_gossip_addr = self_peer_addr.gossip;
+        if self_gossip_addr.port() != 0 && peer.address.gossip == self_gossip_addr {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                api_addr = %peer.address.api,
+                gossip_addr = %peer.address.gossip,
+                "Refusing to add or update peer with local node's gossip address"
+            );
+            return;
+        }
+        if self.has_mismatched_trusted_api(&peer.address.api, &peer.address.gossip)
+            || self.has_mismatched_trusted_gossip(&peer.address.api, &peer.address.gossip)
+        {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                api_addr = %peer.address.api,
+                gossip_addr = %peer.address.gossip,
+                "Refusing to add or update peer with mismatched trusted (api, gossip) address pair"
+            );
+            return;
+        }
+        if self.has_mining_address_mismatch(&peer_id, &mining_addr, &peer.address, is_staked) {
+            warn!(
+                peer_id = %peer_id,
+                incoming_mining_address = %mining_addr,
+                incoming_gossip = %peer.address.gossip,
+                is_staked,
+                "Refusing to overwrite cached peer entry with mismatched mining address"
+            );
+            return;
+        }
+
         // If scoring is disabled, set all peer scores to max, the same as in the constructor
         if !self.config.node_config.p2p_gossip.enable_scoring {
             peer.reputation_score.set_to_max();
         }
-
-        // At this point, peer should already have peer_id and mining_address set
-        let peer_id = peer.peer_id;
-        let mining_addr = peer.mining_address;
 
         // A first insert is not a score change. Rescan only when a row that
         // was already cached crosses the activity threshold. A regenerated
@@ -1021,6 +1298,27 @@ impl PeerListDataInner {
                 self.emit_peer_event(PeerEvent::PeerRemoved { mining_addr, peer });
             }
         }
+    }
+
+    fn remove_peer_by_api_address_if_gossip_matches(
+        &mut self,
+        api_address: &SocketAddr,
+        expected_gossip_address: &SocketAddr,
+    ) -> Option<PeerListItem> {
+        let peer_id = *self.api_addr_to_peer_id_map.get(api_address)?;
+        let matches_gossip = self
+            .get_peer(&peer_id)
+            .is_some_and(|peer| peer.address.gossip == *expected_gossip_address);
+        if !matches_gossip {
+            warn!(
+                api_addr = %api_address,
+                expected_gossip = %expected_gossip_address,
+                peer_id = %peer_id,
+                "Refusing to evict peer by API address: stored gossip address does not match rejecting endpoint"
+            );
+            return None;
+        }
+        self.remove_peer_by_api_address(api_address)
     }
 
     /// Remove a peer from the persistent cache or purgatory. Lookups this peer
@@ -1406,21 +1704,39 @@ impl PeerListDataInner {
                     mining_addr
                 );
                 if let Some(purgatory_peer) = self.unstaked_peer_purgatory.pop(&peer_id) {
+                    let old_address = purgatory_peer.address;
+                    let old_mining_addr = purgatory_peer.mining_address;
+                    let mining_address_changed = old_mining_addr != mining_addr;
+                    let address_changed = old_address != peer_address;
+
+                    if mining_address_changed && address_changed {
+                        // A staked peer is superseding a non-trusted unstaked squatter
+                        // that held this peer_id in purgatory: unlink the squatter's
+                        // lookup entries (including not_gossiping / demoted_until_stake /
+                        // pending_handshake) and insert the staked peer cleanly.
+                        self.unlink_peer_lookups(peer_id, &purgatory_peer);
+                        self.add_peer_to_cache(
+                            mining_addr,
+                            peer_id,
+                            peer,
+                            peer_address,
+                            gossip_addr,
+                            true,
+                        );
+                        return true;
+                    }
+
                     // Update the peer data with new information
                     let mut updated_peer = purgatory_peer;
-                    let old_address = updated_peer.address;
                     updated_peer.last_seen = peer.last_seen;
                     updated_peer.reputation_score = peer.reputation_score;
                     updated_peer.protocol_version = peer.protocol_version;
                     updated_peer.merge_handshake_meta(&peer);
 
-                    let old_mining_addr = updated_peer.mining_address;
-                    let mining_address_changed = old_mining_addr != mining_addr;
                     if mining_address_changed {
                         updated_peer.mining_address = mining_addr;
                     }
 
-                    let address_changed = old_address != peer_address;
                     if address_changed {
                         updated_peer.address = peer_address;
                     }
@@ -2573,17 +2889,17 @@ mod tests {
         #[case] dropped_is_staked: bool,
     ) {
         let peer_list = default_peer_list();
-        let (old_mining, kept_id, mut kept) = create_test_peer(1);
+        let (kept_mining, kept_id, mut kept) = create_test_peer(1);
         let (dropped_mining, dropped_id, mut dropped) = create_test_peer(2);
-        let new_mining = IrysAddress::from([9_u8; 20]);
         kept.last_seen = 1_000;
         dropped.last_seen = 1_000;
 
         peer_list.add_or_update_peer(kept.clone(), kept_is_staked);
         peer_list.add_or_update_peer(dropped.clone(), dropped_is_staked);
 
+        // Same peer_id + mining_address moving onto another row's gossip socket
+        // evicts the stale duplicate row without migrating onto `kept_id`.
         let mut handshake = kept;
-        handshake.mining_address = new_mining;
         handshake.address.gossip = dropped.address.gossip;
         handshake.last_seen = 2_000;
         peer_list.add_or_update_peer(handshake, kept_is_staked);
@@ -2600,12 +2916,15 @@ mod tests {
             );
         }
 
-        assert!(peer_list.peer_by_mining_address(&old_mining).is_none());
         assert!(peer_list.peer_by_mining_address(&dropped_mining).is_none());
-        assert_eq!(mining_lookup(&peer_list, new_mining), Some(kept_id));
+        assert_eq!(mining_lookup(&peer_list, kept_mining), Some(kept_id));
         assert_eq!(
             peer_list.peer_by_id(&kept_id).map(|p| p.mining_address),
-            Some(new_mining)
+            Some(kept_mining)
+        );
+        assert_eq!(
+            peer_list.peer_by_id(&kept_id).map(|p| p.address.gossip),
+            Some(dropped.address.gossip)
         );
         assert!(peer_list.peer_by_id(&dropped_id).is_none());
 
@@ -2798,5 +3117,397 @@ mod tests {
         assert_eq!(peer_list.peer_count(), 2);
         assert!(peer_list.peer_by_id(&id_a).is_some() && peer_list.peer_by_id(&id_b).is_some());
         assert_eq!(advertised_api_ports(&peer_list), vec![8080, 8081]);
+    }
+
+    #[test]
+    fn trusted_peer_checks_require_exact_api_and_gossip_pair() {
+        let trusted_api: SocketAddr = "157.180.51.67:8080".parse().unwrap();
+        let trusted_gossip: SocketAddr = "157.180.51.67:8081".parse().unwrap();
+        let attacker_gossip: SocketAddr = "117.55.199.66:15433".parse().unwrap();
+
+        let mut node_config = NodeConfig::testing();
+        node_config.trusted_peers = vec![PeerAddress {
+            api: trusted_api,
+            gossip: trusted_gossip,
+            execution: RethPeerInfo::default(),
+        }];
+        let config = Config::new_with_random_peer_id(node_config);
+        let (events, _) = broadcast::channel(100);
+        let peer_list =
+            PeerList::from_peers(vec![], create_mock_sender(), &config, events).unwrap();
+
+        // Legitimate staked trusted peer with exact (api, gossip) match
+        let (trusted_miner, trusted_peer_id, mut trusted_peer) = create_test_peer(10);
+        trusted_peer.address.api = trusted_api;
+        trusted_peer.address.gossip = trusted_gossip;
+        peer_list.add_or_update_peer(trusted_peer, true);
+
+        // Unstaked peer configured in trusted_peers (purgatory) with exact (api, gossip) match
+        // MUST still be included in all_trusted_peers (trusted peers don't depend on stake state).
+        let unstaked_api: SocketAddr = "157.180.51.68:8080".parse().unwrap();
+        let unstaked_gossip: SocketAddr = "157.180.51.68:8081".parse().unwrap();
+        {
+            let mut inner = peer_list.0.write().unwrap();
+            inner
+                .trusted_peers_api_to_gossip_addresses
+                .insert(unstaked_api, unstaked_gossip);
+        }
+        let (unstaked_miner, unstaked_peer_id, mut unstaked_peer) = create_test_peer(11);
+        unstaked_peer.address.api = unstaked_api;
+        unstaked_peer.address.gossip = unstaked_gossip;
+        peer_list.add_or_update_peer(unstaked_peer, false);
+
+        // Simulate poisoned entries already sitting in persistent_peers_cache and unstaked_peer_purgatory
+        // with a trusted API address but attacker's gossip address.
+        let (attacker_miner, attacker_peer_id, mut attacker_peer) = create_test_peer(12);
+        attacker_peer.address.api = trusted_api;
+        attacker_peer.address.gossip = attacker_gossip;
+        let (_attacker2_miner, attacker2_peer_id, mut attacker2_peer) = create_test_peer(13);
+        attacker2_peer.address.api = unstaked_api;
+        attacker2_peer.address.gossip = attacker_gossip;
+        {
+            let mut inner = peer_list.0.write().unwrap();
+            inner
+                .persistent_peers_cache
+                .insert(attacker_peer_id, attacker_peer);
+            inner
+                .miner_addr_to_peer_id_map
+                .insert(attacker_miner, attacker_peer_id);
+            inner
+                .unstaked_peer_purgatory
+                .put(attacker2_peer_id, attacker2_peer);
+        }
+
+        // is_trusted_peer requires exact (api, gossip) pair
+        assert!(peer_list.is_trusted_peer(&trusted_api, &trusted_gossip));
+        assert!(!peer_list.is_trusted_peer(&trusted_api, &attacker_gossip));
+        assert!(peer_list.has_mismatched_trusted_api(&trusted_api, &attacker_gossip));
+        assert!(!peer_list.has_mismatched_trusted_api(&trusted_api, &trusted_gossip));
+
+        // all_trusted_peers includes both staked and unstaked exact-match trusted peers,
+        // and excludes spoofed entries from both persistent cache and purgatory.
+        let all_trusted = peer_list.all_trusted_peers();
+        assert_eq!(all_trusted.len(), 2);
+        assert!(all_trusted.iter().any(|(id, _)| *id == trusted_peer_id));
+        assert!(all_trusted.iter().any(|(id, _)| *id == unstaked_peer_id));
+        assert!(!all_trusted.iter().any(|(id, _)| *id == attacker_peer_id));
+        assert!(!all_trusted.iter().any(|(id, _)| *id == attacker2_peer_id));
+
+        // is_a_trusted_peer accepts real trusted peers (staked & unstaked) from their gossip IP and rejects spoofed peer
+        assert!(peer_list.is_a_trusted_peer(trusted_miner, trusted_gossip.ip()));
+        assert!(peer_list.is_a_trusted_peer(unstaked_miner, unstaked_gossip.ip()));
+        assert!(!peer_list.is_a_trusted_peer(trusted_miner, attacker_gossip.ip()));
+        assert!(!peer_list.is_a_trusted_peer(attacker_miner, attacker_gossip.ip()));
+    }
+
+    #[test]
+    fn add_or_update_peer_rejects_self_peer_id_self_api_and_spoofed_trusted_api() {
+        let trusted_api: SocketAddr = "157.180.51.67:8080".parse().unwrap();
+        let trusted_gossip: SocketAddr = "157.180.51.67:8081".parse().unwrap();
+
+        let mut node_config = NodeConfig::testing();
+        node_config.http.public_port = 8080;
+        node_config.trusted_peers = vec![PeerAddress {
+            api: trusted_api,
+            gossip: trusted_gossip,
+            execution: RethPeerInfo::default(),
+        }];
+        let config = Config::new_with_random_peer_id(node_config);
+        let self_peer_id = config.peer_id();
+        let self_api = config.node_config.peer_address().api;
+
+        let (events, _) = broadcast::channel(100);
+        let peer_list =
+            PeerList::from_peers(vec![], create_mock_sender(), &config, events).unwrap();
+
+        // 1. Self peer_id hijack attempt
+        let (_, _, mut self_id_peer) = create_test_peer(20);
+        self_id_peer.peer_id = self_peer_id;
+        peer_list.add_or_update_peer(self_id_peer, false);
+        assert_eq!(peer_list.peer_count(), 0);
+        assert!(peer_list.get_peer(&self_peer_id).is_none());
+
+        // 2. Self API address hijack attempt
+        let (_, self_api_peer_id, mut self_api_peer) = create_test_peer(21);
+        self_api_peer.address.api = self_api;
+        peer_list.add_or_update_peer(self_api_peer, false);
+        assert_eq!(peer_list.peer_count(), 0);
+        assert!(peer_list.get_peer(&self_api_peer_id).is_none());
+
+        // 3. Spoofed trusted API with mismatched gossip address
+        let (_, spoofed_peer_id, mut spoofed_peer) = create_test_peer(22);
+        spoofed_peer.address.api = trusted_api;
+        spoofed_peer.address.gossip = "117.55.199.66:15433".parse().unwrap();
+        peer_list.add_or_update_peer(spoofed_peer, false);
+        assert_eq!(peer_list.peer_count(), 0);
+        assert!(peer_list.get_peer(&spoofed_peer_id).is_none());
+    }
+
+    #[test]
+    fn persistent_peer_cannot_be_overwritten_by_different_mining_address() {
+        let peer_list = default_peer_list();
+
+        // Legitimate staked peer in persistent_peers_cache
+        let (victim_miner, victim_peer_id, victim_peer) = create_test_peer(30);
+        let victim_address = victim_peer.address;
+        peer_list.add_or_update_peer(victim_peer, true);
+
+        // Attacker first establishes a purgatory entry from its own gossip socket
+        let (attacker_miner, attacker_peer_id, attacker_peer) = create_test_peer(31);
+        let attacker_address = attacker_peer.address;
+        peer_list.add_or_update_peer(attacker_peer, false);
+
+        // Attacker now sends a handshake claiming victim's peer_id with attacker's mining_address
+        let mut hijack_attempt = PeerListItem {
+            peer_id: victim_peer_id,
+            mining_address: attacker_miner,
+            address: attacker_address,
+            reputation_score: PeerScore::new(PeerScore::MAX),
+            is_online: true,
+            last_seen: 9_999_999,
+            protocol_version: ProtocolVersion::V2,
+            ..Default::default()
+        };
+        peer_list.add_or_update_peer(hijack_attempt.clone(), false);
+
+        // Also test when attacker claims to be staked
+        hijack_attempt.last_seen += HANDSHAKE_COOLDOWN + 1;
+        peer_list.add_or_update_peer(hijack_attempt, true);
+
+        // Victim's persistent entry and lookup mappings must remain completely intact
+        let stored_victim = peer_list.get_peer(&victim_peer_id).unwrap();
+        assert_eq!(stored_victim.mining_address, victim_miner);
+        assert_eq!(stored_victim.address, victim_address);
+        assert_eq!(
+            peer_list
+                .peer_by_gossip_address(victim_address.gossip)
+                .unwrap()
+                .peer_id,
+            victim_peer_id
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_api_address(victim_address.api)
+                .unwrap()
+                .peer_id,
+            victim_peer_id
+        );
+        // Attacker's purgatory entry must not have been mutated/migrated to victim_peer_id either
+        assert_eq!(
+            peer_list
+                .peer_by_gossip_address(attacker_address.gossip)
+                .unwrap()
+                .peer_id,
+            attacker_peer_id
+        );
+    }
+
+    #[test]
+    fn startup_prunes_poisoned_mdbx_entries_and_stages_db_deletes() {
+        use irys_database::{DatabaseProviderTestExt as _, insert_peer_list_item};
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let trusted_api: SocketAddr = "157.180.51.67:8080".parse().unwrap();
+        let trusted_gossip: SocketAddr = "157.180.51.67:8081".parse().unwrap();
+
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("peer_list_startup_prune")
+            .build();
+        let db = DatabaseProvider::for_testing(
+            &tmp_dir.path().join("db"),
+            &tmp_dir.path().join("cache"),
+        )
+        .unwrap();
+
+        let mut node_config = NodeConfig::testing();
+        node_config.http.public_port = 8080;
+        node_config.trusted_peers = vec![PeerAddress {
+            api: trusted_api,
+            gossip: trusted_gossip,
+            execution: RethPeerInfo::default(),
+        }];
+        let config = Config::new_with_random_peer_id(node_config);
+        let self_peer_id = config.peer_id();
+        let self_api = config.node_config.peer_address().api;
+
+        // 1. Poisoned self-peer_id row (the exact mainnet node-1 / node-4 attack artifact)
+        let (_, _, mut poisoned_self_id) = create_test_peer(40);
+        poisoned_self_id.peer_id = self_peer_id;
+        poisoned_self_id.address.api = trusted_api;
+        poisoned_self_id.address.gossip = "117.55.199.66:15433".parse().unwrap();
+
+        // 2. Poisoned row with distinct peer_id but spoofed trusted API + wrong gossip
+        let (_, poisoned_trusted_id, mut poisoned_trusted) = create_test_peer(41);
+        poisoned_trusted.address.api = trusted_api;
+        poisoned_trusted.address.gossip = "117.55.199.67:15433".parse().unwrap();
+
+        // 3. Poisoned row claiming local node's API address
+        let (_, poisoned_self_api_id, mut poisoned_self_api) = create_test_peer(42);
+        poisoned_self_api.address.api = self_api;
+
+        // 4. Legitimate trusted peer row
+        let (_, legitimate_trusted_id, mut legitimate_trusted) = create_test_peer(43);
+        legitimate_trusted.address.api = trusted_api;
+        legitimate_trusted.address.gossip = trusted_gossip;
+
+        // 5. Legitimate regular peer row
+        let (_, legitimate_regular_id, legitimate_regular) = create_test_peer(44);
+
+        let write_tx = db.tx_mut().unwrap();
+        insert_peer_list_item(&write_tx, &self_peer_id, &poisoned_self_id).unwrap();
+        insert_peer_list_item(&write_tx, &poisoned_trusted_id, &poisoned_trusted).unwrap();
+        insert_peer_list_item(&write_tx, &poisoned_self_api_id, &poisoned_self_api).unwrap();
+        insert_peer_list_item(&write_tx, &legitimate_trusted_id, &legitimate_trusted).unwrap();
+        insert_peer_list_item(&write_tx, &legitimate_regular_id, &legitimate_regular).unwrap();
+        write_tx.commit().unwrap();
+
+        let peer_events = broadcast::channel::<PeerEvent>(100).0;
+        let peer_list = PeerList::new(&config, &db, create_mock_sender(), peer_events).unwrap();
+
+        // Only the two legitimate peers remain in memory
+        assert_eq!(peer_list.peer_count(), 2);
+        assert!(peer_list.get_peer(&legitimate_trusted_id).is_some());
+        assert!(peer_list.get_peer(&legitimate_regular_id).is_some());
+        assert!(peer_list.get_peer(&self_peer_id).is_none());
+        assert!(peer_list.get_peer(&poisoned_trusted_id).is_none());
+        assert!(peer_list.get_peer(&poisoned_self_api_id).is_none());
+
+        // All three poisoned peer_ids are staged for MDBX deletion on next flush
+        let pending_removals = peer_list.take_pending_db_removals();
+        assert!(pending_removals.contains(&self_peer_id));
+        assert!(pending_removals.contains(&poisoned_trusted_id));
+        assert!(pending_removals.contains(&poisoned_self_api_id));
+        assert!(!pending_removals.contains(&legitimate_trusted_id));
+        assert!(!pending_removals.contains(&legitimate_regular_id));
+    }
+
+    #[test]
+    fn purgatory_peer_id_protected_from_hijack_and_staked_supersedes_squatter() {
+        let trusted_api: SocketAddr = "157.180.51.67:8080".parse().unwrap();
+        let trusted_gossip: SocketAddr = "157.180.51.67:8081".parse().unwrap();
+
+        let mut node_config = NodeConfig::testing();
+        node_config.trusted_peers = vec![PeerAddress {
+            api: trusted_api,
+            gossip: trusted_gossip,
+            execution: RethPeerInfo::default(),
+        }];
+        let config = Config::new_with_random_peer_id(node_config);
+        let (events, _) = broadcast::channel(100);
+        let peer_list =
+            PeerList::from_peers(vec![], create_mock_sender(), &config, events).unwrap();
+
+        // 1. Unstaked trusted peer in purgatory cannot be hijacked by unstaked or staked attacker
+        let (trusted_miner, trusted_peer_id, mut trusted_peer) = create_test_peer(50);
+        trusted_peer.address.api = trusted_api;
+        trusted_peer.address.gossip = trusted_gossip;
+        peer_list.add_or_update_peer(trusted_peer, false);
+
+        let (_atk_miner, _, mut hijack) = create_test_peer(51);
+        hijack.peer_id = trusted_peer_id;
+        peer_list.add_or_update_peer(hijack.clone(), false);
+        peer_list.add_or_update_peer(hijack, true);
+
+        let stored = peer_list.peer_by_id(&trusted_peer_id).unwrap();
+        assert_eq!(stored.mining_address, trusted_miner);
+        assert_eq!(stored.address.api, trusted_api);
+        assert_eq!(stored.address.gossip, trusted_gossip);
+
+        // 2. Non-trusted unstaked squatter in purgatory CANNOT be overwritten by another unstaked peer,
+        //    but CAN be superseded by an authenticated staked peer claiming that peer_id.
+        let (squatter_miner, contested_peer_id, squatter) = create_test_peer(52);
+        let squatter_api = squatter.address.api;
+        peer_list.add_or_update_peer(squatter, false);
+
+        let (_other_unstaked, _, mut other_hijack) = create_test_peer(53);
+        other_hijack.peer_id = contested_peer_id;
+        peer_list.add_or_update_peer(other_hijack, false);
+        assert_eq!(
+            peer_list
+                .peer_by_id(&contested_peer_id)
+                .unwrap()
+                .mining_address,
+            squatter_miner
+        );
+
+        let (real_staked_miner, _, mut real_staked) = create_test_peer(54);
+        real_staked.peer_id = contested_peer_id;
+        let real_staked_api = real_staked.address.api;
+        peer_list.add_or_update_peer(real_staked, true);
+
+        let superseded = peer_list.peer_by_id(&contested_peer_id).unwrap();
+        assert_eq!(superseded.mining_address, real_staked_miner);
+        assert_eq!(superseded.address.api, real_staked_api);
+        assert!(peer_list.peer_by_api_address(squatter_api).is_none());
+        assert!(
+            peer_list
+                .persistable_peers()
+                .contains_key(&contested_peer_id)
+        );
+    }
+
+    #[test]
+    fn same_socket_handshake_heals_stale_mining_address_without_clobbering_other_peer() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let (events, _) = broadcast::channel(100);
+        let peer_list =
+            PeerList::from_peers(vec![], create_mock_sender(), &config, events).unwrap();
+
+        // Seed node-2 with miner_2, and node-4 with a stale/corrupted mining_address == miner_2
+        let (miner_2, peer_id_2, node_2) = create_test_peer(60);
+        let (real_miner_4, peer_id_4, mut stale_node_4) = create_test_peer(61);
+        let addr_4 = stale_node_4.address;
+        stale_node_4.mining_address = miner_2;
+
+        peer_list.add_or_update_peer(node_2, true);
+        {
+            let mut inner = peer_list.0.write().unwrap();
+            inner.persistent_peers_cache.insert(peer_id_4, stale_node_4);
+            inner
+                .gossip_addr_to_peer_id_map
+                .insert(addr_4.gossip.ip(), peer_id_4);
+            inner.api_addr_to_peer_id_map.insert(addr_4.api, peer_id_4);
+        }
+
+        // Off-host attacker claiming peer_id_4 with a different address is still rejected
+        let (attacker_miner, _, mut attacker) = create_test_peer(62);
+        attacker.peer_id = peer_id_4;
+        assert!(peer_list.has_mining_address_mismatch(
+            &peer_id_4,
+            &attacker_miner,
+            &attacker.address,
+            true,
+        ));
+        peer_list.add_or_update_peer(attacker, true);
+        assert_eq!(
+            peer_list.peer_by_id(&peer_id_4).unwrap().mining_address,
+            miner_2
+        );
+
+        // Real node-4 handshaking from the exact same (api, gossip) socket heals its mining_address
+        let (_, _, mut real_node_4) = create_test_peer(61);
+        real_node_4.mining_address = real_miner_4;
+        assert!(!peer_list.has_mining_address_mismatch(
+            &peer_id_4,
+            &real_miner_4,
+            &real_node_4.address,
+            true,
+        ));
+        peer_list.add_or_update_peer(real_node_4, true);
+
+        let healed = peer_list.peer_by_id(&peer_id_4).unwrap();
+        assert_eq!(healed.mining_address, real_miner_4);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&real_miner_4)
+                .unwrap()
+                .peer_id,
+            peer_id_4
+        );
+        // node-2's miner_2 lookup must remain intact
+        assert_eq!(
+            peer_list.peer_by_mining_address(&miner_2).unwrap().peer_id,
+            peer_id_2
+        );
     }
 }
