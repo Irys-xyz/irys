@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798113416181,
+  "lastUpdate": 1798460164985,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -30174,6 +30174,114 @@ window.BENCHMARK_DATA = {
           {
             "name": "apply_reset_seed",
             "value": 0.000094,
+            "range": "± 0.000004",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8b7c6ab30170a84b6051c92cd8e53b421aab4995",
+          "message": "fix: disable release overflow checks for dependencies, bump reth-irys, and return non-zero exit codes on abnormal shutdown (#2023)\n\n* fix: disable release overflow checks for dependencies, bump reth-irys, and return non-zero exit codes on abnormal shutdown\n\n- Set overflow-checks = false in [profile.release.package.\"*\"] so third-party dependencies use standard Rust release arithmetic while workspace crates keep overflow-checks = true.\n- Bump reth-irys to 582961fbfa09af590e51f183f5fb8f735a8a97d4 (saturating_add in tx fetcher request packing and eth_simulateV1 gas sum).\n- Track panic hook invocations and return a non-zero exit code on abnormal ShutdownReason values so process supervisors restart the node.\n- Add end-to-end regression tests for eth_simulateV1 gas sum saturation and eth/68 oversized transaction announcements.\n\n* test: tighten eth_simulateV1 error assertion and remove fixed sleep in P2P test\n\n* test: use 32-entry announcement in eth/68 wire test\n\n* test: assert BlockGasLimitExceeded (-38015) in eth_simulateV1 test",
+          "timestamp": "2026-12-28T11:57:18Z",
+          "tree_id": "936758638d3caa268d2507107e2efdd66749f050",
+          "url": "https://github.com/Irys-xyz/irys/commit/8b7c6ab30170a84b6051c92cd8e53b421aab4995"
+        },
+        "date": 1798460163178,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.009587,
+            "range": "± 0.000077",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.078988,
+            "range": "± 0.008247",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.793413,
+            "range": "± 0.072078",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.253748,
+            "range": "± 0.034939",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.069207,
+            "range": "± 0.001001",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 655.975579,
+            "range": "± 9.521083",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 855.864486,
+            "range": "± 16.813318",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.117357,
+            "range": "± 0.007986",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 930.919798,
+            "range": "± 147.694531",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1182.726027,
+            "range": "± 6.32535",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026809,
+            "range": "± 0.000997",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.510346,
+            "range": "± 0.9506",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.917257,
+            "range": "± 0.866813",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000089,
             "range": "± 0.000004",
             "unit": "ms/iter"
           }
