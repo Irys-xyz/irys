@@ -64,6 +64,11 @@ k256 = { version = "0.13", default-features = false, features = [
     "serde",
 ] }
 reth-tracing.workspace = true
+bytes.workspace = true
+reth-ecies.workspace = true
+reth-eth-wire.workspace = true
+reth-network-peers.workspace = true
+secp256k1.workspace = true
 rstest.workspace = true
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
