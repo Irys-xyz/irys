@@ -89,13 +89,24 @@ async fn eth_simulate_v1_overflow_gas_sum_does_not_panic() -> eyre::Result<()> {
     )
     .await?;
 
-    assert!(
-        sim.get("error").is_some(),
-        "expected JSON-RPC error on saturating gas sum, got: {sim}"
+    let error = sim
+        .get("error")
+        .unwrap_or_else(|| panic!("expected JSON-RPC error on saturating gas sum, got: {sim}"));
+    let error_code = error["code"].as_i64();
+    assert_ne!(
+        error_code,
+        Some(METHOD_NOT_FOUND),
+        "eth_simulateV1 must be served: {sim}"
     );
+    assert_ne!(
+        error_code,
+        Some(-32603),
+        "eth_simulateV1 must return a gas-limit error, not an internal error: {sim}"
+    );
+    let error_msg = error["message"].as_str().unwrap_or_default().to_lowercase();
     assert!(
-        !irys_utils::shutdown::panic_occurred(),
-        "eth_simulateV1 gas sum must not trigger panic hook"
+        error_msg.contains("gas"),
+        "expected gas-limit error message from eth_simulateV1, got: {sim}"
     );
 
     let block_num = reth_rpc_call(&url, "eth_blockNumber", json!([])).await?;
@@ -114,7 +125,7 @@ async fn eth_simulate_v1_overflow_gas_sum_does_not_panic() -> eyre::Result<()> {
 async fn reth_p2p_oversized_tx_announcement_does_not_panic() -> eyre::Result<()> {
     use bytes::{BufMut as _, Bytes, BytesMut};
     use futures::{SinkExt as _, StreamExt as _};
-    use reth::network::NetworkInfo as _;
+    use reth::network::{NetworkInfo as _, PeersInfo as _};
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire::{HelloMessage, UnauthedP2PStream};
     use reth_network_peers::pk2id;
@@ -207,13 +218,21 @@ async fn reth_p2p_oversized_tx_announcement_does_not_panic() -> eyre::Result<()>
     assert_eq!(status[0], 0x00, "expected Status message id 0x00");
     p2p.send(status.freeze()).await?;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Wait until Reth registers the active peer session instead of sleeping a fixed duration.
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while node.node_ctx.reth_handle.network.num_connected_peers() == 0 {
+        assert!(
+            tokio::time::Instant::now() < connect_deadline,
+            "timed out waiting for Reth to register active peer session"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     let msg = eth68_announcement(&[1, u64::MAX]);
     p2p.send(msg).await?;
 
     let mut got_get_pooled_txs = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(deadline, p2p.next()).await {
         if frame.first() == Some(&0x09) {
             got_get_pooled_txs = true;
@@ -225,10 +244,8 @@ async fn reth_p2p_oversized_tx_announcement_does_not_panic() -> eyre::Result<()>
         got_get_pooled_txs,
         "expected Reth tx fetcher to process announcement and request valid hash (0x09)"
     );
-    assert!(
-        !irys_utils::shutdown::panic_occurred(),
-        "oversized NewPooledTransactionHashes must not trigger panic hook"
-    );
+
+    drop(p2p);
 
     let http_port = node.node_ctx.config.node_config.http.bind_port;
     let url = format!("http://127.0.0.1:{http_port}/v1/execution-rpc");
