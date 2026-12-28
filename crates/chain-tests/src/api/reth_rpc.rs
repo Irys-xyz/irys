@@ -89,24 +89,16 @@ async fn eth_simulate_v1_overflow_gas_sum_does_not_panic() -> eyre::Result<()> {
     )
     .await?;
 
+    /// JSON-RPC error code for `EthSimulateError::BlockGasLimitExceeded`.
+    const BLOCK_GAS_LIMIT_EXCEEDED: i64 = -38015;
+
     let error = sim
         .get("error")
         .unwrap_or_else(|| panic!("expected JSON-RPC error on saturating gas sum, got: {sim}"));
-    let error_code = error["code"].as_i64();
-    assert_ne!(
-        error_code,
-        Some(METHOD_NOT_FOUND),
-        "eth_simulateV1 must be served: {sim}"
-    );
-    assert_ne!(
-        error_code,
-        Some(-32603),
-        "eth_simulateV1 must return a gas-limit error, not an internal error: {sim}"
-    );
-    let error_msg = error["message"].as_str().unwrap_or_default().to_lowercase();
-    assert!(
-        error_msg.contains("gas"),
-        "expected gas-limit error message from eth_simulateV1, got: {sim}"
+    assert_eq!(
+        error["code"].as_i64(),
+        Some(BLOCK_GAS_LIMIT_EXCEEDED),
+        "expected BlockGasLimitExceeded (-38015) from eth_simulateV1, got: {sim}"
     );
 
     let block_num = reth_rpc_call(&url, "eth_blockNumber", json!([])).await?;
