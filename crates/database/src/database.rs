@@ -431,14 +431,7 @@ pub fn canonical_submit_height<T: DbTx>(
     txid: &IrysTransactionId,
     max_height: u64,
 ) -> eyre::Result<Option<u64>> {
-    canonical_metadata_height(
-        tx,
-        txid,
-        max_height,
-        |m| m.included_height,
-        DataLedger::Submit,
-        "included_height",
-    )
+    canonical_ledger_height(tx, txid, DataLedger::Submit, max_height)
 }
 
 /// Returns the content-verified Publish (promotion) height of `txid`, if any,
@@ -461,14 +454,7 @@ pub fn canonical_promoted_height<T: DbTx>(
     txid: &IrysTransactionId,
     max_height: u64,
 ) -> eyre::Result<Option<u64>> {
-    canonical_metadata_height(
-        tx,
-        txid,
-        max_height,
-        |m| m.promoted_height,
-        DataLedger::Publish,
-        "promoted_height",
-    )
+    canonical_ledger_height(tx, txid, DataLedger::Publish, max_height)
 }
 
 /// Returns the content-verified inclusion height of `txid` in `ledger`, if any,

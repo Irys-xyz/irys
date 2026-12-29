@@ -35,9 +35,10 @@ use std::sync::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
-/// A final block cannot be reorganised, so its receipts never change.
+/// A final block cannot be reorganised, so its plain inclusion receipt never changes.
 const FINAL_RECEIPT_CACHE: &str = "public, max-age=31536000, immutable";
-/// A reorg can move the transaction to another block.
+/// Pending receipts can be replaced by a reorg, and ranged receipts can later
+/// expire with 410 Gone, so both require revalidation.
 const PENDING_RECEIPT_CACHE: &str = "no-cache";
 
 /// Receipt builds running at once. Each one walks the resident canonical
@@ -352,9 +353,9 @@ pub async fn get_tx_receipt(
     .map_err(|error| ApiError::Internal {
         err: format!("receipt build task failed: {error}"),
     })??;
-    let cache = match receipt.status {
-        TxReceiptStatus::Final => FINAL_RECEIPT_CACHE,
-        TxReceiptStatus::Pending => PENDING_RECEIPT_CACHE,
+    let cache = match (receipt.status, receipt.chunk_range.is_some()) {
+        (TxReceiptStatus::Final, false) => FINAL_RECEIPT_CACHE,
+        (TxReceiptStatus::Pending, _) | (_, true) => PENDING_RECEIPT_CACHE,
     };
     Ok(HttpResponse::Ok()
         .insert_header((CACHE_CONTROL, cache))
@@ -387,7 +388,7 @@ fn build_admitted_receipt(
     // Past-end ranges are rejected before building the inclusion proof. The
     // inclusion proof validates any saved leaves (falling back to headers if
     // corrupt) and yields the verified ledger chunk offset used to check
-    // term-slot expiry before reading chunk paths.
+    // ledger-slot expiry against the same tip snapshot captured with `source`.
     if let Some((range, _)) = chunk_range.as_ref() {
         reject_chunk_range_past_end(source.tx.data_size, &route.geometry, *range)?;
     }
@@ -401,7 +402,7 @@ fn build_admitted_receipt(
         status,
     )?;
     if let Some((range, _path_permit)) = chunk_range {
-        reject_expired_chunk_range(route, ledger, ledger_chunk_offset, range)?;
+        reject_expired_chunk_range(&source.epoch_snapshot, ledger, ledger_chunk_offset, range)?;
         #[cfg(test)]
         if let Some(hold) = route.path_hold.as_ref() {
             hold.wait();
@@ -442,15 +443,11 @@ fn build_admitted_receipt(
 }
 
 fn reject_expired_chunk_range(
-    route: &ReceiptRouteState,
+    epoch_snapshot: &EpochSnapshot,
     ledger: DataLedger,
     ledger_chunk_offset: u64,
     range: ChunkReceiptRange,
 ) -> Result<(), ApiError> {
-    let epoch_snapshot = route.block_tree.read().canonical_epoch_snapshot();
-    if !epoch_snapshot.has_any_expired_slot(ledger) {
-        return Ok(());
-    }
     let abs_start = ledger_chunk_offset
         .checked_add(u64::from(range.start))
         .ok_or_else(|| ApiError::Internal {
@@ -463,7 +460,7 @@ fn reject_expired_chunk_range(
         })?;
     if epoch_snapshot.is_chunk_range_expired(ledger, abs_start, abs_end) {
         return Err(ApiError::Coded {
-            message: "requested chunk range overlaps an expired term-ledger slot".to_owned(),
+            message: "requested chunk range overlaps an expired ledger slot".to_owned(),
             code: crate::error::SLOT_EXPIRED_ERROR_CODE,
             status: StatusCode::GONE,
         });
@@ -706,6 +703,10 @@ struct CanonicalReceiptSource {
     leaf_index: usize,
     leaf_count: usize,
     tree_input: ReceiptTreeInput,
+    /// Canonical tip epoch snapshot captured under the same `block_tree` read
+    /// guard that resolved this source, so a reorg cannot mix one branch's tx
+    /// position with another branch's slot-expiry state.
+    epoch_snapshot: Arc<EpochSnapshot>,
 }
 
 fn admit_semaphore(
@@ -728,7 +729,7 @@ fn load_canonical_receipt_source(
     ledger: DataLedger,
     tx_id: H256,
 ) -> Result<Option<CanonicalReceiptSource>, ApiError> {
-    let (oldest_height, live) = {
+    let (oldest_height, live, epoch_snapshot) = {
         let tree = block_tree.read();
         let mut cursor = tree.tip;
         let mut resident = Vec::new();
@@ -751,22 +752,24 @@ fn load_canonical_receipt_source(
                 .is_some_and(|tx_ids| tx_ids.contains(&tx_id));
             listed.then(|| Arc::clone(sealed))
         });
-        (oldest_height, live)
+        let epoch_snapshot = tree.canonical_epoch_snapshot();
+        (oldest_height, live, epoch_snapshot)
     };
 
     if let Some(sealed) = live {
-        return live_receipt_source(ledger, tx_id, &sealed);
+        return live_receipt_source(ledger, tx_id, &sealed, epoch_snapshot);
     }
     if oldest_height == 0 {
         return Ok(None);
     }
-    migrated_receipt_source(db, ledger, tx_id, oldest_height - 1)
+    migrated_receipt_source(db, ledger, tx_id, oldest_height - 1, epoch_snapshot)
 }
 
 fn live_receipt_source(
     ledger: DataLedger,
     tx_id: H256,
     sealed: &Arc<SealedBlock>,
+    epoch_snapshot: Arc<EpochSnapshot>,
 ) -> Result<Option<CanonicalReceiptSource>, ApiError> {
     let body = sealed.transactions().get_ledger_txs(ledger);
     let Some(leaf_index) = body.iter().position(|candidate| candidate.id == tx_id) else {
@@ -783,6 +786,7 @@ fn live_receipt_source(
         leaf_index,
         leaf_count: body.len(),
         tree_input: ReceiptTreeInput::Headers(body.to_vec()),
+        epoch_snapshot,
     }))
 }
 
@@ -791,6 +795,7 @@ fn migrated_receipt_source(
     ledger: DataLedger,
     tx_id: H256,
     max_height: u64,
+    epoch_snapshot: Arc<EpochSnapshot>,
 ) -> Result<Option<CanonicalReceiptSource>, ApiError> {
     db.view_eyre(|tx| {
         let Some(height) = canonical_ledger_height(tx, &tx_id, ledger, max_height)? else {
@@ -845,6 +850,7 @@ fn migrated_receipt_source(
             leaf_index,
             leaf_count,
             tree_input,
+            epoch_snapshot,
         }))
     })
     .map_err(|error| ApiError::Internal {
@@ -1350,11 +1356,20 @@ mod tests {
     use std::sync::RwLock;
 
     fn make_tx(tx_id: H256, data_root: H256, data_size: u64) -> DataTransactionHeader {
+        make_ledger_tx(DataLedger::Submit, tx_id, data_root, data_size)
+    }
+
+    fn make_ledger_tx(
+        ledger: DataLedger,
+        tx_id: H256,
+        data_root: H256,
+        data_size: u64,
+    ) -> DataTransactionHeader {
         DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
                 data_root: DataRoot(data_root),
-                ledger_id: u32::from(DataLedger::Submit),
+                ledger_id: u32::from(ledger),
                 data_size,
                 ..Default::default()
             },
@@ -2747,44 +2762,11 @@ mod tests {
             chain_id,
         );
 
-        let mut tree =
-            irys_domain::BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
-        let mut data_txs = std::collections::HashMap::new();
-        data_txs.insert(DataLedger::Submit, vec![tx_header]);
-        let sealed = Arc::new(SealedBlock::new_unchecked(
-            Arc::new(inclusion.clone()),
-            BlockTransactions {
-                data_txs,
-                ..Default::default()
-            },
-        ));
-        tree.add_block(
-            &sealed,
-            Arc::new(CommitmentSnapshot::default()),
-            Arc::new(EpochSnapshot::default()),
-            EmaSnapshot::genesis(&inclusion),
-        )
-        .expect("add v2 inclusion block");
-        tree.mark_block_as_validation_scheduled(&inclusion.block_hash)
-            .expect("schedule validation");
-        tree.mark_block_as_valid(&inclusion.block_hash)
-            .expect("mark valid");
-        assert!(
-            tree.mark_tip(&inclusion.block_hash()).expect("mark tip"),
-            "the tip moves to the v2 inclusion block"
-        );
-
-        let guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
+        let guard =
+            live_tree_with_inclusion(&genesis, &inclusion, DataLedger::Submit, vec![tx_header]);
         let route = receipt_route(one_receipt_permit(), guard, db, None, None);
         let app = mount_receipt!(route);
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&receipt_uri(tx_id, "submit"))
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(response).await;
+        let (status, body) = get_receipt_text!(&app, &receipt_uri(tx_id, "submit")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
         assert!(
@@ -2890,17 +2872,7 @@ mod tests {
         .expect("pending receipt verifies");
 
         // Mark block height 1 finalized -> immutable Cache-Control.
-        db.update_eyre(|db_tx| {
-            irys_database::advance_finalized_block(
-                db_tx,
-                &irys_database::FinalizedBlock {
-                    height: 1,
-                    block_hash,
-                },
-            )?;
-            Ok(())
-        })
-        .expect("set finalized height");
+        finalize_block(&db, &inclusion);
 
         // Delete sibling tx headers so only the saved leaves can build the proof.
         db.update_eyre(|db_tx| {
@@ -2934,13 +2906,8 @@ mod tests {
         // Damaged row.
         db.update_eyre(|db_tx| Ok(db_tx.put::<IrysTxRootLeaves>(block_hash, vec![0xff; 9])?))
             .expect("corrupt row");
-        let resp = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get().uri(&uri).to_request(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let (_, body) = response_text(resp).await;
+        let (status, body) = get_receipt_text!(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK);
         let from_damaged: TxReceipt = serde_json::from_str(&body).expect("decode damaged fallback");
         assert_eq!(from_damaged.proof, expected.proof);
 
@@ -2949,13 +2916,8 @@ mod tests {
         wrong[0].leaf_hash[0] ^= 1;
         db.update_eyre(|db_tx| insert_tx_root_leaves(db_tx, block_hash, &[(submit, wrong)]))
             .expect("insert wrong leaf");
-        let resp = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get().uri(&uri).to_request(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let (_, body) = response_text(resp).await;
+        let (status, body) = get_receipt_text!(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK);
         let from_wrong: TxReceipt = serde_json::from_str(&body).expect("decode wrong fallback");
         assert_eq!(from_wrong.proof, expected.proof);
 
@@ -2965,26 +2927,18 @@ mod tests {
             Ok(())
         })
         .expect("delete row");
-        let resp = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get().uri(&uri).to_request(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let (_, body) = response_text(resp).await;
+        let (status, body) = get_receipt_text!(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK);
         let from_missing: TxReceipt = serde_json::from_str(&body).expect("decode missing fallback");
         assert_eq!(from_missing.proof, expected.proof);
 
         // Cross-ledger isolation: a Submit tx's included_height must not alias into term ledgers.
         for wrong in ["thirty_day", "one_year", "publish"] {
-            let resp = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::get()
-                    .uri(&receipt_uri(target_tx, wrong))
-                    .to_request(),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "wrong={wrong}");
+            assert_eq!(
+                receipt_status!(&app, &receipt_uri(target_tx, wrong)),
+                StatusCode::NOT_FOUND,
+                "wrong={wrong}"
+            );
         }
 
         // Singleton width mismatch: for a 1-leaf tree, the count root binds
@@ -3065,15 +3019,8 @@ mod tests {
             None,
         ));
         let singleton_uri = receipt_uri(singleton_tx.id, "submit");
-        let resp = actix_web::test::call_service(
-            &singleton_app,
-            actix_web::test::TestRequest::get()
-                .uri(&singleton_uri)
-                .to_request(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let (_, body) = response_text(resp).await;
+        let (status, body) = get_receipt_text!(&singleton_app, &singleton_uri).await;
+        assert_eq!(status, StatusCode::OK);
         let singleton_receipt: TxReceipt =
             serde_json::from_str(&body).expect("decode singleton fallback receipt");
         irys_types::verify_tx_receipt(
@@ -3086,22 +3033,52 @@ mod tests {
         .expect("singleton fallback receipt verifies");
     }
 
-    fn make_ledger_tx(
+    fn live_tree_with_inclusion(
+        genesis: &IrysBlockHeader,
+        inclusion: &IrysBlockHeader,
         ledger: DataLedger,
-        tx_id: H256,
-        data_root: H256,
-        data_size: u64,
-    ) -> DataTransactionHeader {
-        DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-            tx: DataTransactionHeaderV1 {
-                id: tx_id,
-                data_root: DataRoot(data_root),
-                ledger_id: u32::from(ledger),
-                data_size,
+        txs: Vec<DataTransactionHeader>,
+    ) -> BlockTreeReadGuard {
+        let mut tree = BlockTree::new(genesis, ConsensusConfig::testing());
+        let mut data_txs = std::collections::HashMap::new();
+        data_txs.insert(ledger, txs);
+        let sealed = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(inclusion.clone()),
+            BlockTransactions {
+                data_txs,
                 ..Default::default()
             },
-            metadata: DataTransactionMetadata::new(),
+        ));
+        tree.add_block(
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(EpochSnapshot::default()),
+            EmaSnapshot::genesis(inclusion),
+        )
+        .expect("add inclusion block");
+        tree.mark_block_as_validation_scheduled(&inclusion.block_hash)
+            .expect("schedule validation");
+        tree.mark_block_as_valid(&inclusion.block_hash)
+            .expect("mark valid");
+        assert!(
+            tree.mark_tip(&inclusion.block_hash()).expect("mark tip"),
+            "the tip moves to the inclusion block"
+        );
+        BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
+    }
+
+    fn finalize_block(db: &DatabaseProvider, block: &IrysBlockHeader) {
+        db.update_eyre(|db_tx| {
+            irys_database::advance_finalized_block(
+                db_tx,
+                &irys_database::FinalizedBlock {
+                    height: block.height,
+                    block_hash: block.block_hash(),
+                },
+            )?;
+            Ok(())
         })
+        .expect("set finalized height");
     }
 
     /// Build a signed post-Cascade 4-ledger V2 block header with `ledger` populated.
@@ -3122,26 +3099,51 @@ mod tests {
         inner.poa.chunk = None;
         inner.data_ledgers = DataLedger::ALL
             .into_iter()
-            .map(|dl| {
-                if dl == ledger {
-                    DataTransactionLedger {
-                        ledger_id: u32::from(dl),
-                        tx_root,
-                        tx_ids: H256List(tx_ids.clone()),
-                        total_chunks,
-                        ..Default::default()
-                    }
-                } else {
-                    DataTransactionLedger {
-                        ledger_id: u32::from(dl),
-                        ..Default::default()
-                    }
-                }
+            .map(|dl| DataTransactionLedger {
+                ledger_id: u32::from(dl),
+                ..Default::default()
             })
             .collect();
+        inner.data_ledgers[ledger] = DataTransactionLedger {
+            ledger_id: u32::from(ledger),
+            tx_root,
+            tx_ids: H256List(tx_ids),
+            total_chunks,
+            ..Default::default()
+        };
         let mut header = IrysBlockHeader::V2(inner);
         header.test_sign();
         header
+    }
+
+    /// Build a height-0 parent and height-1 inclusion pair for `ledger` with `txs`.
+    fn signed_four_ledger_v2_pair(
+        ledger: DataLedger,
+        previous_total_chunks: u64,
+        txs: &[DataTransactionHeader],
+    ) -> (IrysBlockHeader, IrysBlockHeader, u64) {
+        let cs = Geometry::TESTING.chunk_size();
+        let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
+        let (tx_root, total_width) =
+            DataTransactionLedger::compute_tx_root_and_width(u32::from(ledger), txs, cs)
+                .expect("tx_root");
+        let parent = signed_four_ledger_v2_block(
+            0,
+            H256::zero(),
+            ledger,
+            previous_total_chunks,
+            Vec::new(),
+            H256::zero(),
+        );
+        let inclusion = signed_four_ledger_v2_block(
+            1,
+            parent.block_hash(),
+            ledger,
+            previous_total_chunks + total_width,
+            tx_ids,
+            tx_root,
+        );
+        (parent, inclusion, total_width)
     }
 
     #[rstest]
@@ -3178,14 +3180,11 @@ mod tests {
             None,
         ));
         for bad in ["unknown", "2", "99", ""] {
-            let resp = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::get()
-                    .uri(&receipt_uri(H256::repeat_byte(0x01), bad))
-                    .to_request(),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "ledger={bad:?}");
+            assert_eq!(
+                receipt_status!(&app, &receipt_uri(H256::repeat_byte(0x01), bad)),
+                StatusCode::BAD_REQUEST,
+                "ledger={bad:?}"
+            );
         }
     }
 
@@ -3211,58 +3210,13 @@ mod tests {
                 2 * cs,
             ),
         ];
-        let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
-        let (tx_root, total_width) =
-            DataTransactionLedger::compute_tx_root_and_width(u32::from(ledger), &txs, cs)
-                .expect("tx_root");
-
-        let genesis =
-            signed_four_ledger_v2_block(0, H256::zero(), ledger, 0, Vec::new(), H256::zero());
-        let inclusion = signed_four_ledger_v2_block(
-            1,
-            genesis.block_hash(),
-            ledger,
-            total_width,
-            tx_ids,
-            tx_root,
-        );
-
-        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
-        let mut data_txs = std::collections::HashMap::new();
-        data_txs.insert(ledger, txs.to_vec());
-        let sealed = Arc::new(SealedBlock::new_unchecked(
-            Arc::new(inclusion.clone()),
-            BlockTransactions {
-                data_txs,
-                ..Default::default()
-            },
-        ));
-        tree.add_block(
-            &sealed,
-            Arc::new(CommitmentSnapshot::default()),
-            Arc::new(EpochSnapshot::default()),
-            EmaSnapshot::genesis(&inclusion),
-        )
-        .expect("add 4-ledger v2 block");
-        tree.mark_block_as_validation_scheduled(&inclusion.block_hash)
-            .expect("schedule validation");
-        tree.mark_block_as_valid(&inclusion.block_hash)
-            .expect("mark valid");
-        assert!(tree.mark_tip(&inclusion.block_hash()).expect("mark tip"));
-
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let (genesis, inclusion, _) = signed_four_ledger_v2_pair(ledger, 0, &txs);
+        let guard = live_tree_with_inclusion(&genesis, &inclusion, ledger, txs.to_vec());
         let app = mount_receipt!(receipt_route(one_receipt_permit(), guard, db, None, None));
 
         let target_tx = txs[1].id;
         for param in query_params {
-            let resp = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::get()
-                    .uri(&receipt_uri(target_tx, param))
-                    .to_request(),
-            )
-            .await;
-            let (status, body) = response_text(resp).await;
+            let (status, body) = get_receipt_text!(&app, &receipt_uri(target_tx, param)).await;
             assert_eq!(status, StatusCode::OK, "param={param}: {body}");
             let receipt: TxReceipt = serde_json::from_str(&body).expect("decode receipt");
             assert_eq!(receipt.proof.header_proof.other_data_ledger_hashes.len(), 3);
@@ -3286,14 +3240,11 @@ mod tests {
             other_term_name,
             &u32::from(other_term).to_string(),
         ] {
-            let resp = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::get()
-                    .uri(&receipt_uri(target_tx, wrong))
-                    .to_request(),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "wrong={wrong}");
+            assert_eq!(
+                receipt_status!(&app, &receipt_uri(target_tx, wrong)),
+                StatusCode::NOT_FOUND,
+                "wrong={wrong}"
+            );
         }
     }
 
@@ -3327,21 +3278,8 @@ mod tests {
             ),
             make_ledger_tx(ledger, H256::repeat_byte(0x53), H256::repeat_byte(0xC3), cs),
         ];
-        let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
-        let (tx_root, total_width) =
-            DataTransactionLedger::compute_tx_root_and_width(ledger_id, &txs, cs).expect("tx_root");
         let leaves = DataTransactionLedger::tx_root_leaves(ledger_id, &txs, cs).expect("leaves");
-
-        let parent =
-            signed_four_ledger_v2_block(0, H256::zero(), ledger, 0, Vec::new(), H256::zero());
-        let inclusion = signed_four_ledger_v2_block(
-            1,
-            parent.block_hash(),
-            ledger,
-            total_width,
-            tx_ids,
-            tx_root,
-        );
+        let (parent, inclusion, _) = signed_four_ledger_v2_pair(ledger, 0, &txs);
         let block_hash = inclusion.block_hash();
 
         store_block(&db, &parent, true);
@@ -3372,14 +3310,7 @@ mod tests {
         })
         .expect("delete sibling headers");
 
-        let resp = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&receipt_uri(target_tx, name_param))
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(resp).await;
+        let (status, body) = get_receipt_text!(&app, &receipt_uri(target_tx, name_param)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let from_leaves: TxReceipt = serde_json::from_str(&body).expect("decode receipt");
         assert_eq!(
@@ -3411,14 +3342,7 @@ mod tests {
         })
         .expect("delete saved leaves");
 
-        let resp = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&receipt_uri(target_tx, id_param))
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(resp).await;
+        let (status, body) = get_receipt_text!(&app, &receipt_uri(target_tx, id_param)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let from_headers: TxReceipt = serde_json::from_str(&body).expect("decode fallback receipt");
         assert_eq!(from_headers.proof, from_leaves.proof);
@@ -3426,69 +3350,35 @@ mod tests {
         // 3. Cross-ledger isolation: included_height is shared across term ledgers
         //    and Submit, so querying any other ledger must return 404.
         for wrong in [other_term_name, "submit", "publish"] {
-            let resp = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::get()
-                    .uri(&receipt_uri(target_tx, wrong))
-                    .to_request(),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "wrong={wrong}");
+            assert_eq!(
+                receipt_status!(&app, &receipt_uri(target_tx, wrong)),
+                StatusCode::NOT_FOUND,
+                "wrong={wrong}"
+            );
         }
     }
 
     #[actix_web::test]
-    async fn term_ledger_post_expiry_receipt_and_expires_header_binding() {
+    async fn term_ledger_missing_paths_and_expires_header_binding() {
         let (db, _tmp) = open_db();
         let geometry = Geometry::TESTING;
         let cs = geometry.chunk_size();
         let chain_id = ConsensusConfig::testing().chain_id;
         let ledger = DataLedger::ThirtyDay;
-        let ledger_id = u32::from(ledger);
 
         let tx = make_ledger_tx(ledger, H256::repeat_byte(0x61), H256::repeat_byte(0xD1), cs);
-        let (tx_root, total_width) = DataTransactionLedger::compute_tx_root_and_width(
-            ledger_id,
-            std::slice::from_ref(&tx),
-            cs,
-        )
-        .expect("tx_root");
-
-        let parent =
-            signed_four_ledger_v2_block(0, H256::zero(), ledger, 0, Vec::new(), H256::zero());
-        let mut inclusion = signed_four_ledger_v2_block(
-            1,
-            parent.block_hash(),
-            ledger,
-            total_width,
-            vec![tx.id],
-            tx_root,
-        );
-        inclusion
-            .data_ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == ledger_id)
-            .expect("thirty_day ledger")
-            .expires = Some(42);
+        let (parent, mut inclusion, _) =
+            signed_four_ledger_v2_pair(ledger, 0, std::slice::from_ref(&tx));
+        inclusion.data_ledgers[ledger].expires = Some(42);
         inclusion.test_sign();
         let block_hash = inclusion.block_hash();
 
         store_block(&db, &parent, true);
         store_block(&db, &inclusion, true);
         store_tx_at(&db, &tx, 1, false);
-        db.update_eyre(|db_tx| {
-            irys_database::advance_finalized_block(
-                db_tx,
-                &irys_database::FinalizedBlock {
-                    height: 1,
-                    block_hash,
-                },
-            )?;
-            Ok(())
-        })
-        .expect("set finalized height");
+        finalize_block(&db, &inclusion);
 
-        // Empty chunk provider (no storage modules, no cached chunks) simulates post-expiry slot drop.
+        // Empty chunk provider (no storage modules, no cached chunks) simulates missing paths.
         let mut route = receipt_route(
             one_receipt_permit(),
             tree_at_height(2),
@@ -3516,22 +3406,17 @@ mod tests {
             Some(super::FINAL_RECEIPT_CACHE)
         );
         let (_, body) = response_text(resp).await;
-        let receipt: TxReceipt = serde_json::from_str(&body).expect("decode post-expiry receipt");
+        let receipt: TxReceipt = serde_json::from_str(&body).expect("decode receipt");
         assert_eq!(receipt.status, TxReceiptStatus::Final);
         assert!(receipt.chunk_range.is_none());
         irys_types::verify_tx_receipt(tx.id, ledger, &receipt.proof, block_hash, &geometry)
-            .expect("post-expiry receipt with expires=Some(42) verifies");
+            .expect("receipt with expires=Some(42) verifies");
 
         // `DataTransactionLedger.expires` is attested in `BlockHeaderProof.ledger_detail_hash`;
         // tampering `expires` must fail verification.
         for tampered_expires in [Some(43), None] {
             let mut tampered = inclusion.clone();
-            tampered
-                .data_ledgers
-                .iter_mut()
-                .find(|entry| entry.ledger_id == ledger_id)
-                .expect("thirty_day ledger")
-                .expires = tampered_expires;
+            tampered.data_ledgers[ledger].expires = tampered_expires;
             tampered.test_sign();
             assert_ne!(tampered.block_hash(), block_hash);
 
@@ -3567,7 +3452,7 @@ mod tests {
             ));
         }
 
-        // Ranged receipt after chunk expiry returns 404 with no immutable cache header or partial proof.
+        // Ranged receipt when paths are missing returns 404 with no immutable cache header or partial proof.
         let ranged_uri = format!("{plain_uri}&chunk_start=0&chunk_end=1");
         let resp = actix_web::test::call_service(
             &app,
@@ -3601,18 +3486,18 @@ mod tests {
         let ledger = DataLedger::ThirtyDay;
         let ledger_id = u32::from(ledger);
 
-        // Build a canonical EpochSnapshot where ThirtyDay slot 0 is expired and slot 1 is live.
-        let mut epoch_snapshot = irys_domain::EpochSnapshot::default();
-        let config = epoch_snapshot.config.clone();
-        epoch_snapshot.ledgers.activate_cascade(&config.consensus);
-        let chunks_per_slot = epoch_snapshot.partition_chunks();
+        // Build canonical EpochSnapshots: one live, one with ThirtyDay slot 0 expired and slot 1 live.
+        let mut live_snapshot = irys_domain::EpochSnapshot::default();
+        let config = live_snapshot.config.clone();
+        live_snapshot.ledgers.activate_cascade(&config.consensus);
+        let chunks_per_slot = live_snapshot.partition_chunks();
         assert!(chunks_per_slot >= 4, "need at least 4 chunks per slot");
-        epoch_snapshot.ledgers[ledger].allocate_slots(2, 0);
+        live_snapshot.ledgers[ledger].allocate_slots(2, 0);
         let cascade = config
             .consensus
             .hardforks
             .cascade_for_block(UnixTimestamp::from_secs(u64::MAX));
-        epoch_snapshot.ledgers.touch_filled_slots(
+        live_snapshot.ledgers.touch_filled_slots(
             ledger,
             0,
             chunks_per_slot,
@@ -3620,6 +3505,7 @@ mod tests {
             0,
             cascade,
         );
+        let mut expired_snapshot = live_snapshot.clone();
         let expiry_height = config
             .consensus
             .hardforks
@@ -3628,19 +3514,22 @@ mod tests {
             .expect("cascade config")
             .thirty_day_epoch_length
             * config.consensus.epoch.num_blocks_in_epoch;
-        epoch_snapshot.ledgers.expire_partitions(
+        expired_snapshot.ledgers.expire_partitions(
             expiry_height,
             cascade,
             |_| chunks_per_slot,
             chunks_per_slot,
         );
-        let slots = epoch_snapshot.ledgers.get_slots(ledger);
+        let slots = expired_snapshot.ledgers.get_slots(ledger);
         assert_eq!(slots.len(), 2);
         assert!(slots[0].is_expired, "slot 0 must be expired");
         assert!(!slots[1].is_expired, "slot 1 must be live");
+        let expired_snapshot = Arc::new(expired_snapshot);
+        let live_snapshot = Arc::new(live_snapshot);
 
-        // Build a 4-chunk ThirtyDay tx placed at ledger offset `chunks_per_slot - 2`:
-        // chunks 0..2 fall in expired slot 0; chunks 2..4 fall in live slot 1.
+        // Build a 4-chunk ThirtyDay tx placed at ledger offset `chunks_per_slot - 2`
+        // using a nonzero `previous_total_chunks` so forgetting `previous_total` would
+        // misclassify live chunks 2..4 into expired slot 0.
         let signer = irys_types::irys::IrysSigner::random_signer(&config.consensus);
         let mut unsigned = signer
             .create_transaction(vec![0xAB_u8; (4 * cs) as usize], H256::zero())
@@ -3650,7 +3539,8 @@ mod tests {
         let chunks = signed_tx.data_chunks().expect("four chunks");
         assert_eq!(chunks.len(), 4);
 
-        let filler_chunks = chunks_per_slot - 2;
+        let previous_total_chunks = 1;
+        let filler_chunks = chunks_per_slot - 3;
         let filler_tx = make_ledger_tx(
             ledger,
             H256::repeat_byte(0x70),
@@ -3658,21 +3548,10 @@ mod tests {
             filler_chunks * cs,
         );
         let txs = [filler_tx, signed_tx.header.clone()];
-        let tx_ids: Vec<H256> = txs.iter().map(|t| t.id).collect();
-        let (tx_root, total_width) =
-            DataTransactionLedger::compute_tx_root_and_width(ledger_id, &txs, cs).expect("tx_root");
-        assert_eq!(total_width, chunks_per_slot + 2);
-
-        let parent =
-            signed_four_ledger_v2_block(0, H256::zero(), ledger, 0, Vec::new(), H256::zero());
-        let inclusion = signed_four_ledger_v2_block(
-            1,
-            parent.block_hash(),
-            ledger,
-            total_width,
-            tx_ids,
-            tx_root,
-        );
+        let (parent, inclusion, total_width) =
+            signed_four_ledger_v2_pair(ledger, previous_total_chunks, &txs);
+        let total_chunks = previous_total_chunks + total_width;
+        assert_eq!(total_chunks, chunks_per_slot + 2);
         let block_hash = inclusion.block_hash();
 
         store_block(&db, &parent, true);
@@ -3680,26 +3559,19 @@ mod tests {
         for tx in &txs {
             store_tx_at(&db, tx, 1, false);
         }
-        db.update_eyre(|db_tx| {
-            irys_database::advance_finalized_block(
-                db_tx,
-                &irys_database::FinalizedBlock {
-                    height: 1,
-                    block_hash,
-                },
-            )?;
-            Ok(())
-        })
-        .expect("set finalized height");
+        finalize_block(&db, &inclusion);
 
-        // Cache only slot 1's chunks (tx chunk indices 2 and 3). Slot 0's chunks are gone.
+        // Cache ALL 4 chunks (including expired slot 0) so we prove the expiry check
+        // returns 410 even when cached chunks exist, and so flipping to the live
+        // snapshot serves slot 0 cleanly.
         db.update_cache_eyre(|write| {
             irys_database::cache_data_root(write, &signed_tx.header, None, &geometry)?;
-            irys_database::cache_chunk(write, &chunks[2], &geometry)?;
-            irys_database::cache_chunk(write, &chunks[3], &geometry)?;
+            for chunk in &chunks {
+                irys_database::cache_chunk(write, chunk, &geometry)?;
+            }
             Ok(())
         })
-        .expect("cache live slot 1 chunks");
+        .expect("cache all 4 chunks");
 
         let tip_header = signed_block(2, H256::zero(), DataLedger::Submit, 0, Vec::new());
         let mut tree = BlockTree::new(&tip_header, config.consensus.clone());
@@ -3707,16 +3579,17 @@ mod tests {
         tree.blocks
             .get_mut(&tip_hash)
             .expect("tip entry")
-            .epoch_snapshot = Arc::new(epoch_snapshot);
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+            .epoch_snapshot = Arc::clone(&expired_snapshot);
+        let tree_lock = Arc::new(RwLock::new(tree));
+        let guard = BlockTreeReadGuard::new(Arc::clone(&tree_lock));
 
-        let mut route = receipt_route(one_receipt_permit(), guard, db.clone(), None, None);
+        let mut route = receipt_route(one_receipt_permit(), guard.clone(), db.clone(), None, None);
         route.chunk_provider = Some(empty_chunk_provider(&db));
         let app = mount_receipt!(route);
 
         let plain_uri = receipt_uri(signed_tx.header.id, "thirty_day");
 
-        // 1. Plain receipt succeeds with immutable caching and verifies historical inclusion.
+        // 1. Plain finalized receipt succeeds with immutable caching and verifies inclusion.
         let resp = actix_web::test::call_service(
             &app,
             actix_web::test::TestRequest::get()
@@ -3742,9 +3615,13 @@ mod tests {
             &geometry,
         )
         .expect("plain receipt verifies");
-        assert_eq!(verified.ledger_chunk_offset(), filler_chunks);
+        assert_eq!(
+            verified.ledger_chunk_offset(),
+            previous_total_chunks + filler_chunks
+        );
 
-        // 2. Ranged receipt wholly inside live slot 1 returns 200 OK with a valid ChunkRangeProof.
+        // 2. Ranged receipt wholly inside live slot 1 returns 200 OK with `no-cache`
+        //    (never `immutable`, so later expiry is not hidden by HTTP caches).
         let live_uri = format!("{plain_uri}&chunk_start=2&chunk_end=4");
         let resp = actix_web::test::call_service(
             &app,
@@ -3753,8 +3630,15 @@ mod tests {
                 .to_request(),
         )
         .await;
-        let (status, body) = response_text(resp).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(super::PENDING_RECEIPT_CACHE),
+            "ranged 200 must carry no-cache"
+        );
+        let (_, body) = response_text(resp).await;
         let live_receipt: TxReceipt = serde_json::from_str(&body).expect("decode live receipt");
         let range_proof = live_receipt
             .chunk_range
@@ -3764,8 +3648,8 @@ mod tests {
             .expect("live slot chunk range proof verifies");
         assert_eq!(opened.roots().len(), 2);
 
-        // 3. Ranged receipt wholly inside expired slot 0 returns 410 Gone with code=slot_expired.
-        // 4. Ranged receipt straddling slot 0 -> slot 1 returns 410 Gone with code=slot_expired.
+        // 3. Ranged receipts overlapping expired slot 0 return 410 Gone with explicit `no-cache`
+        //    and code=slot_expired even though slot 0's chunks are present in cache.
         for (start, end, label) in [(0, 2, "expired slot 0"), (1, 3, "straddling slot 0 -> 1")] {
             let expired_uri = format!("{plain_uri}&chunk_start={start}&chunk_end={end}");
             let resp = actix_web::test::call_service(
@@ -3776,12 +3660,12 @@ mod tests {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::GONE, "{label}");
-            assert!(
+            assert_eq!(
                 resp.headers()
                     .get(CACHE_CONTROL)
-                    .and_then(|v| v.to_str().ok())
-                    .is_none_or(|v| !v.contains("immutable")),
-                "{label}: 410 response must not carry immutable Cache-Control"
+                    .and_then(|v| v.to_str().ok()),
+                Some(super::PENDING_RECEIPT_CACHE),
+                "{label}: 410 response must carry explicit no-cache"
             );
             let (_, body) = response_text(resp).await;
             let parsed: serde_json::Value = serde_json::from_str(&body).expect("error json");
@@ -3791,10 +3675,73 @@ mod tests {
                 "{label}: {body}"
             );
             assert!(
+                parsed
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|m| m.contains("expired ledger slot")),
+                "{label}: {body}"
+            );
+            assert!(
                 !body.contains("chunkRange"),
                 "{label}: unexpected partial proof: {body}"
             );
         }
+
+        // 4. Snapshot consistency: source captures tip A's EpochSnapshot under one lock;
+        //    switching the tree to tip B (unexpired) does not retroactively alter source's
+        //    expiry check, while a new request against tip B serves slot 0 with `no-cache`.
+        let captured =
+            super::load_canonical_receipt_source(&guard, &db, ledger, signed_tx.header.id)
+                .expect("load source")
+                .expect("source exists");
+        tree_lock
+            .write()
+            .expect("write tree")
+            .blocks
+            .get_mut(&tip_hash)
+            .expect("tip entry")
+            .epoch_snapshot = Arc::clone(&live_snapshot);
+        let stale_check = super::reject_expired_chunk_range(
+            &captured.epoch_snapshot,
+            ledger,
+            previous_total_chunks + filler_chunks,
+            super::ChunkReceiptRange { start: 0, end: 2 },
+        );
+        assert!(
+            matches!(
+                stale_check,
+                Err(ApiError::Coded {
+                    status: StatusCode::GONE,
+                    code: crate::error::SLOT_EXPIRED_ERROR_CODE,
+                    ..
+                })
+            ),
+            "captured snapshot from tip A must remain authoritative: {stale_check:?}"
+        );
+        let slot0_uri = format!("{plain_uri}&chunk_start=0&chunk_end=2");
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&slot0_uri)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(super::PENDING_RECEIPT_CACHE),
+            "reorg-restored ranged 200 must carry no-cache"
+        );
+        // Restore expired snapshot for the corrupt-leaves fallback check below.
+        tree_lock
+            .write()
+            .expect("write tree")
+            .blocks
+            .get_mut(&tip_hash)
+            .expect("tip entry")
+            .epoch_snapshot = Arc::clone(&expired_snapshot);
 
         // 5. Corrupted saved leaves in `IrysTxRootLeaves` whose widths still fit
         // `total_chunks` (shifting an unvalidated offset into expired slot 0)
@@ -3806,10 +3753,10 @@ mod tests {
         corrupt_leaves[1].width = 5;
         let corrupt_total = corrupt_leaves[0].width + corrupt_leaves[1].width;
         assert!(
-            corrupt_total <= total_width,
+            corrupt_total <= total_chunks,
             "corrupt widths must still fit total_chunks"
         );
-        let naive_corrupt_offset = (total_width - corrupt_total) + corrupt_leaves[0].width;
+        let naive_corrupt_offset = (total_chunks - corrupt_total) + corrupt_leaves[0].width;
         assert!(
             naive_corrupt_offset + 2 < chunks_per_slot,
             "corrupt widths must shift naive live-range start into expired slot 0"
@@ -3823,14 +3770,7 @@ mod tests {
         })
         .expect("insert corrupt saved leaves");
 
-        let resp = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&live_uri)
-                .to_request(),
-        )
-        .await;
-        let (status, body) = response_text(resp).await;
+        let (status, body) = get_receipt_text!(&app, &live_uri).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let fallback_receipt: TxReceipt =
             serde_json::from_str(&body).expect("decode fallback live receipt");
@@ -3842,5 +3782,72 @@ mod tests {
             irys_types::verify_chunk_range_proof(&verified, fallback_range_proof, 2, 4, &geometry)
                 .expect("fallback live slot chunk range proof verifies");
         assert_eq!(fallback_opened.roots().len(), 2);
+    }
+
+    #[test]
+    fn publish_slot_expiry_respects_configured_epoch_length() {
+        let mut perm_snapshot = EpochSnapshot::default();
+        let chunks_per_slot = perm_snapshot.partition_chunks();
+        let blocks_per_epoch = perm_snapshot.config.consensus.epoch.num_blocks_in_epoch;
+        let cascade = perm_snapshot
+            .config
+            .consensus
+            .hardforks
+            .cascade_for_block(UnixTimestamp::from_secs(0));
+
+        // Permanent Publish (publish_ledger_epoch_length = None) never expires.
+        perm_snapshot.ledgers[DataLedger::Publish].allocate_slots(2, 0);
+        perm_snapshot.ledgers.touch_filled_slots(
+            DataLedger::Publish,
+            0,
+            chunks_per_slot,
+            chunks_per_slot,
+            0,
+            cascade,
+        );
+        perm_snapshot.ledgers.expire_partitions(
+            100 * blocks_per_epoch,
+            cascade,
+            |_| chunks_per_slot,
+            chunks_per_slot,
+        );
+        assert!(!perm_snapshot.is_chunk_range_expired(DataLedger::Publish, 0, 1));
+
+        // Configured Publish expiry (e.g. testnet) marks slot 0 expired and triggers 410.
+        let mut exp_snapshot = EpochSnapshot::default();
+        let mut consensus = exp_snapshot.config.consensus.clone();
+        consensus.epoch.publish_ledger_epoch_length = Some(2);
+        exp_snapshot.ledgers = irys_database::data_ledger::Ledgers::new(&consensus, cascade);
+        exp_snapshot.ledgers[DataLedger::Publish].allocate_slots(2, 0);
+        exp_snapshot.ledgers.touch_filled_slots(
+            DataLedger::Publish,
+            0,
+            chunks_per_slot,
+            chunks_per_slot,
+            0,
+            cascade,
+        );
+        exp_snapshot.ledgers.expire_partitions(
+            2 * blocks_per_epoch,
+            cascade,
+            |_| chunks_per_slot,
+            chunks_per_slot,
+        );
+        assert!(exp_snapshot.is_chunk_range_expired(DataLedger::Publish, 0, 1));
+        let err = super::reject_expired_chunk_range(
+            &exp_snapshot,
+            DataLedger::Publish,
+            0,
+            super::ChunkReceiptRange { start: 0, end: 1 },
+        )
+        .expect_err("configured Publish expiry must return 410");
+        assert!(matches!(
+            err,
+            ApiError::Coded {
+                status: StatusCode::GONE,
+                code: crate::error::SLOT_EXPIRED_ERROR_CODE,
+                ref message,
+            } if message.contains("expired ledger slot")
+        ));
     }
 }

@@ -1513,11 +1513,6 @@ impl EpochSnapshot {
         0
     }
 
-    /// Returns `true` if `ledger` is active and has at least one expired slot in this snapshot.
-    pub fn has_any_expired_slot(&self, ledger: DataLedger) -> bool {
-        self.ledgers.has_any_expired_slot(ledger)
-    }
-
     /// Returns `true` if any slot of `ledger` overlapping the half-open ledger
     /// chunk range `[start_chunk, end_chunk)` is marked `is_expired` in this
     /// snapshot, using `self.partition_chunks()` as the slot width.

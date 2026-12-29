@@ -320,9 +320,11 @@ A transaction receipt proves inclusion only. The chunk-range proof is a
 separate check, described above. To prove data content, fetch the chunks in a
 separate read and check them against `dataRoot` with their data paths.
 
-`Cache-Control` tells a client how long the receipt stays valid. A receipt from a final block
-never changes: `public, max-age=31536000, immutable`. A block that is not final can be replaced by
-a reorg, so its receipt has `no-cache`.
+`Cache-Control` tells a client how long the receipt stays valid. A plain inclusion receipt
+(without `chunk_start`/`chunk_end`) from a final block never changes:
+`public, max-age=31536000, immutable`. A receipt from a block that is not final can be replaced by
+a reorg, a ranged `200` receipt can later become `410` when its ledger slot expires, and a `410`
+`slot_expired` response can be superseded by a reorg, so all three carry `no-cache`.
 
 At migration, a node saves the hashed `tx_root` leaves of the block (`IrysTxRootLeaves`, 40 bytes
 per transaction). A receipt then needs no transaction header except its own. The node compares the
@@ -344,13 +346,18 @@ tree from the transaction headers.
   whose stored paths are not all on this node returns
   `this node does not store a chunk path for every chunk in the range`.
 - `410`: On a chunk-range request, the requested range overlaps an expired
-  term-ledger slot in the canonical epoch snapshot (`"code": "slot_expired"`,
-  message `requested chunk range overlaps an expired term-ledger slot`). This
-  applies to ranges wholly inside an expired slot as well as ranges of a
-  straddling transaction that cross from an expired slot into a still-live slot.
-  Plain receipts (without `chunk_start`/`chunk_end`) still return `200` after
-  expiry, and ranged requests wholly within a still-live slot of a straddling
-  transaction continue to return `200`.
+  ledger slot in the canonical epoch snapshot (`"code": "slot_expired"`,
+  message `requested chunk range overlaps an expired ledger slot`, with
+  `Cache-Control: no-cache`). This covers `Submit`, `OneYear`, `ThirtyDay`, and
+  `Publish` when configured with an epoch length, and applies both to ranges
+  wholly inside an expired slot and to ranges of a straddling transaction that
+  cross from an expired slot into a still-live slot. Plain receipts (without
+  `chunk_start`/`chunk_end`) still return `200` after expiry, and ranged
+  requests wholly within a still-live slot of a straddling transaction remain
+  eligible for normal path lookup (a missing path still yields `404`, and the
+  existing limits and errors still apply). `410` (`Expired` in the Rust client)
+  reports the serving peer's view at request time and does not establish expiry
+  against the client's trusted chain.
 - `500`: Receipt construction fails, a required
   transaction header is unavailable, a chunk-path read fails, or another
   internal error occurs. A missing path is not a 500.

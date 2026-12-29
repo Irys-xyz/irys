@@ -628,12 +628,6 @@ impl Ledgers {
         }
     }
 
-    /// Returns `true` if `ledger` is active and has at least one slot marked `is_expired`.
-    pub fn has_any_expired_slot(&self, ledger: DataLedger) -> bool {
-        self.try_get_slots(ledger)
-            .is_some_and(|slots| slots.iter().any(|slot| slot.is_expired))
-    }
-
     /// Returns `true` if any allocated slot of `ledger` overlapping the half-open
     /// ledger chunk range `[start_chunk, end_chunk)` is marked `is_expired`.
     ///
