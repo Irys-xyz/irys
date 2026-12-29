@@ -186,8 +186,8 @@ impl PeerList {
         Ok(Self(Arc::new(RwLock::new(inner))))
     }
 
-    pub fn add_or_update_peer(&self, peer: PeerListItem, is_staked: bool) {
-        self.write().add_or_update_peer(peer, is_staked);
+    pub fn add_or_update_peer(&self, peer: PeerListItem, is_staked: bool) -> bool {
+        self.write().add_or_update_peer(peer, is_staked)
     }
 
     /// Get a peer by their peer_id (V2)
@@ -977,6 +977,9 @@ impl PeerListDataInner {
         api_address: &SocketAddr,
         gossip_address: &SocketAddr,
     ) -> bool {
+        if self.is_trusted_peer_address(api_address, gossip_address) {
+            return false;
+        }
         self.trusted_peers_api_to_gossip_addresses
             .iter()
             .any(|(expected_api, expected_gossip)| {
@@ -1012,7 +1015,7 @@ impl PeerListDataInner {
         false
     }
 
-    pub fn add_or_update_peer(&mut self, mut peer: PeerListItem, is_staked: bool) {
+    pub fn add_or_update_peer(&mut self, mut peer: PeerListItem, is_staked: bool) -> bool {
         // At this point, peer should already have peer_id and mining_address set
         let peer_id = peer.peer_id;
         let mining_addr = peer.mining_address;
@@ -1024,7 +1027,7 @@ impl PeerListDataInner {
                 gossip_addr = %peer.address.gossip,
                 "Refusing to add or update peer with local node's peer_id"
             );
-            return;
+            return false;
         }
         let self_peer_addr = self.config.node_config.peer_address();
         let self_api_addr = self_peer_addr.api;
@@ -1036,7 +1039,7 @@ impl PeerListDataInner {
                 gossip_addr = %peer.address.gossip,
                 "Refusing to add or update peer with local node's API address"
             );
-            return;
+            return false;
         }
         let self_gossip_addr = self_peer_addr.gossip;
         if self_gossip_addr.port() != 0 && peer.address.gossip == self_gossip_addr {
@@ -1047,7 +1050,7 @@ impl PeerListDataInner {
                 gossip_addr = %peer.address.gossip,
                 "Refusing to add or update peer with local node's gossip address"
             );
-            return;
+            return false;
         }
         if self.has_mismatched_trusted_api(&peer.address.api, &peer.address.gossip)
             || self.has_mismatched_trusted_gossip(&peer.address.api, &peer.address.gossip)
@@ -1059,7 +1062,7 @@ impl PeerListDataInner {
                 gossip_addr = %peer.address.gossip,
                 "Refusing to add or update peer with mismatched trusted (api, gossip) address pair"
             );
-            return;
+            return false;
         }
         if self.has_mining_address_mismatch(&peer_id, &mining_addr, &peer.address, is_staked) {
             warn!(
@@ -1069,7 +1072,7 @@ impl PeerListDataInner {
                 is_staked,
                 "Refusing to overwrite cached peer entry with mismatched mining address"
             );
-            return;
+            return false;
         }
 
         // If scoring is disabled, set all peer scores to max, the same as in the constructor
@@ -1125,6 +1128,8 @@ impl PeerListDataInner {
                 });
             }
         }
+
+        true
     }
 
     pub fn initiate_handshake(
@@ -3508,6 +3513,67 @@ mod tests {
         assert_eq!(
             peer_list.peer_by_mining_address(&miner_2).unwrap().peer_id,
             peer_id_2
+        );
+    }
+
+    #[test]
+    fn shared_trusted_gossip_address_does_not_block_configured_trusted_peer() {
+        let shared_gossip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 50)), 9001);
+        let api_1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 51)), 8080);
+        let api_2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 52)), 8080);
+        let unconfigured_api = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 8080);
+
+        let mut node_config = NodeConfig::testing();
+        node_config.trusted_peers = vec![
+            PeerAddress {
+                api: api_1,
+                gossip: shared_gossip,
+                execution: Default::default(),
+            },
+            PeerAddress {
+                api: api_2,
+                gossip: shared_gossip,
+                execution: Default::default(),
+            },
+        ];
+        let config = Config::new_with_random_peer_id(node_config);
+        let (events, _) = broadcast::channel(100);
+        let peer_list =
+            PeerList::from_peers(vec![], create_mock_sender(), &config, events).unwrap();
+
+        assert!(!peer_list.has_mismatched_trusted_gossip(&api_1, &shared_gossip));
+        assert!(!peer_list.has_mismatched_trusted_gossip(&api_2, &shared_gossip));
+        assert!(peer_list.has_mismatched_trusted_gossip(&unconfigured_api, &shared_gossip));
+
+        let (_, peer_id_1, mut trusted_peer_1) = create_test_peer(70);
+        trusted_peer_1.address.api = api_1;
+        trusted_peer_1.address.gossip = shared_gossip;
+        assert!(peer_list.add_or_update_peer(trusted_peer_1, true));
+        assert!(peer_list.peer_by_id(&peer_id_1).is_some());
+
+        let (_, spoof_id, mut spoof_peer) = create_test_peer(71);
+        spoof_peer.address.api = unconfigured_api;
+        spoof_peer.address.gossip = shared_gossip;
+        assert!(!peer_list.add_or_update_peer(spoof_peer, true));
+        assert!(peer_list.peer_by_id(&spoof_id).is_none());
+    }
+
+    #[test]
+    fn add_or_update_peer_returns_false_on_mining_address_mismatch_refusal() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let (events, _) = broadcast::channel(100);
+        let peer_list =
+            PeerList::from_peers(vec![], create_mock_sender(), &config, events).unwrap();
+
+        let (orig_miner, peer_id, orig_peer) = create_test_peer(72);
+        assert!(peer_list.add_or_update_peer(orig_peer, true));
+
+        let (_, _, mut colliding_peer) = create_test_peer(73);
+        colliding_peer.peer_id = peer_id;
+        assert!(!peer_list.add_or_update_peer(colliding_peer, true));
+        assert_eq!(
+            peer_list.peer_by_id(&peer_id).unwrap().mining_address,
+            orig_miner
         );
     }
 }

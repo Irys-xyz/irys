@@ -1003,9 +1003,14 @@ where
             consensus_config_hash: Some(version_request.consensus_config_hash),
         };
 
-        server
+        if !server
             .peer_list
-            .add_or_update_peer(peer_list_entry, is_staked);
+            .add_or_update_peer(peer_list_entry, is_staked)
+        {
+            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
+                RejectionReason::InvalidCredentials,
+            ));
+        }
 
         let node_name = version_request
             .user_agent
