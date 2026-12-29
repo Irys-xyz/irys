@@ -802,6 +802,83 @@ where
             .json(GossipResponse::Accepted(ips))
     }
 
+    /// Validate handshake identity and advertised addresses before accepting a peer.
+    fn validate_handshake_identity(
+        peer_list: &PeerList,
+        config: &irys_types::Config,
+        source_addr: IpAddr,
+        peer_id: IrysPeerId,
+        mining_addr: IrysAddress,
+        peer_address: &PeerAddress,
+        is_staked: bool,
+    ) -> Result<(), RejectionReason> {
+        if source_addr != peer_address.gossip.ip() {
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        if peer_id == config.peer_id() {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                source_addr = %source_addr,
+                "Rejecting handshake: peer claimed local node's peer_id"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        let self_peer_addr = config.node_config.peer_address();
+        let self_api_addr = self_peer_addr.api;
+        if self_api_addr.port() != 0 && peer_address.api == self_api_addr {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                api_addr = %peer_address.api,
+                source_addr = %source_addr,
+                "Rejecting handshake: peer claimed local node's API address"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        let self_gossip_addr = self_peer_addr.gossip;
+        if self_gossip_addr.port() != 0 && peer_address.gossip == self_gossip_addr {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                gossip_addr = %peer_address.gossip,
+                source_addr = %source_addr,
+                "Rejecting handshake: peer claimed local node's gossip address"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        if peer_list.has_mismatched_trusted_api(&peer_address.api, &peer_address.gossip)
+            || peer_list.has_mismatched_trusted_gossip(&peer_address.api, &peer_address.gossip)
+        {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                api_addr = %peer_address.api,
+                gossip_addr = %peer_address.gossip,
+                source_addr = %source_addr,
+                "Rejecting handshake: mismatched trusted (api, gossip) address pair"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        if peer_list.has_mining_address_mismatch(&peer_id, &mining_addr, peer_address, is_staked) {
+            warn!(
+                peer_id = %peer_id,
+                mining_address = %mining_addr,
+                source_addr = %source_addr,
+                is_staked,
+                "Rejecting handshake: peer_id already exists with different mining_address"
+            );
+            return Err(RejectionReason::InvalidCredentials);
+        }
+
+        Ok(())
+    }
+
     #[expect(
         clippy::unused_async,
         reason = "Actix-web handler signature requires handlers to be async"
@@ -870,6 +947,25 @@ where
             version_request.mining_address
         );
 
+        let is_staked = server
+            .data_handler
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .is_staked(version_request.mining_address);
+
+        if let Err(reason) = Self::validate_handshake_identity(
+            &server.peer_list,
+            &server.data_handler.config,
+            source_addr,
+            version_request.peer_id,
+            version_request.mining_address,
+            &version_request.address,
+            is_staked,
+        ) {
+            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(reason));
+        }
+
         let this_node_consensus_config_hash = server.data_handler.consensus_config_hash;
         if version_request.consensus_config_hash != this_node_consensus_config_hash {
             error!(
@@ -907,15 +1003,14 @@ where
             consensus_config_hash: Some(version_request.consensus_config_hash),
         };
 
-        let is_staked = server
-            .data_handler
-            .block_tree
-            .read()
-            .canonical_epoch_snapshot()
-            .is_staked(version_request.mining_address);
-        server
+        if !server
             .peer_list
-            .add_or_update_peer(peer_list_entry, is_staked);
+            .add_or_update_peer(peer_list_entry, is_staked)
+        {
+            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
+                RejectionReason::InvalidCredentials,
+            ));
+        }
 
         let node_name = version_request
             .user_agent
@@ -2147,5 +2242,272 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn validate_handshake_identity_rejects_spoofing_and_hijack_attempts() {
+        let trusted_api: SocketAddr = "157.180.51.67:8080".parse().unwrap();
+        let trusted_gossip: SocketAddr = "157.180.51.67:8081".parse().unwrap();
+        let attacker_gossip: SocketAddr = "117.55.199.66:15433".parse().unwrap();
+
+        let mut node_config = NodeConfig::testing();
+        node_config.http.public_port = 8080;
+        node_config.trusted_peers = vec![PeerAddress {
+            api: trusted_api,
+            gossip: trusted_gossip,
+            execution: RethPeerInfo::default(),
+        }];
+        let config = Config::new_with_random_peer_id(node_config);
+        let self_peer_id = config.peer_id();
+        let self_api = config.node_config.peer_address().api;
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (events, _) = tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(16);
+        let peer_list =
+            PeerList::from_peers(vec![], PeerNetworkSender::new(tx), &config, events).unwrap();
+
+        // Seed a legitimate staked peer in persistent_peers_cache
+        let existing_miner = IrysAddress::from([0x11; 20]);
+        let existing_peer_id = IrysPeerId::from([0x22; 20]);
+        let existing_address = PeerAddress {
+            gossip: "10.0.0.1:8081".parse().unwrap(),
+            api: "10.0.0.1:8080".parse().unwrap(),
+            execution: RethPeerInfo::default(),
+        };
+        peer_list.add_or_update_peer(
+            PeerListItem {
+                peer_id: existing_peer_id,
+                mining_address: existing_miner,
+                address: existing_address,
+                reputation_score: PeerScore::new(PeerScore::INITIAL),
+                is_online: true,
+                last_seen: 1,
+                protocol_version: ProtocolVersion::V2,
+                ..Default::default()
+            },
+            true,
+        );
+
+        let attacker_miner = IrysAddress::from([0x99; 20]);
+        let attacker_peer_id = IrysPeerId::from([0x88; 20]);
+
+        // 1. Source IP mismatch
+        let err = TestServer::validate_handshake_identity(
+            &peer_list,
+            &config,
+            "10.0.0.99".parse().unwrap(),
+            attacker_peer_id,
+            attacker_miner,
+            &PeerAddress {
+                gossip: attacker_gossip,
+                api: "117.55.199.66:8080".parse().unwrap(),
+                execution: RethPeerInfo::default(),
+            },
+            false,
+        );
+        assert!(matches!(err, Err(RejectionReason::InvalidCredentials)));
+
+        // 2. Self peer_id hijack
+        let err = TestServer::validate_handshake_identity(
+            &peer_list,
+            &config,
+            attacker_gossip.ip(),
+            self_peer_id,
+            attacker_miner,
+            &PeerAddress {
+                gossip: attacker_gossip,
+                api: "117.55.199.66:8080".parse().unwrap(),
+                execution: RethPeerInfo::default(),
+            },
+            false,
+        );
+        assert!(matches!(err, Err(RejectionReason::InvalidCredentials)));
+
+        // 3. Self API address spoof
+        let err = TestServer::validate_handshake_identity(
+            &peer_list,
+            &config,
+            attacker_gossip.ip(),
+            attacker_peer_id,
+            attacker_miner,
+            &PeerAddress {
+                gossip: attacker_gossip,
+                api: self_api,
+                execution: RethPeerInfo::default(),
+            },
+            false,
+        );
+        assert!(matches!(err, Err(RejectionReason::InvalidCredentials)));
+
+        // 4. Trusted API address paired with non-matching gossip address
+        let err = TestServer::validate_handshake_identity(
+            &peer_list,
+            &config,
+            attacker_gossip.ip(),
+            attacker_peer_id,
+            attacker_miner,
+            &PeerAddress {
+                gossip: attacker_gossip,
+                api: trusted_api,
+                execution: RethPeerInfo::default(),
+            },
+            false,
+        );
+        assert!(matches!(err, Err(RejectionReason::InvalidCredentials)));
+
+        // 4b. Trusted gossip address paired with non-matching API address
+        let err = TestServer::validate_handshake_identity(
+            &peer_list,
+            &config,
+            trusted_gossip.ip(),
+            attacker_peer_id,
+            attacker_miner,
+            &PeerAddress {
+                gossip: trusted_gossip,
+                api: "157.180.51.67:9999".parse().unwrap(),
+                execution: RethPeerInfo::default(),
+            },
+            false,
+        );
+        assert!(matches!(err, Err(RejectionReason::InvalidCredentials)));
+
+        // 5. Persistent peer_id collision with different mining_address
+        let err = TestServer::validate_handshake_identity(
+            &peer_list,
+            &config,
+            attacker_gossip.ip(),
+            existing_peer_id,
+            attacker_miner,
+            &PeerAddress {
+                gossip: attacker_gossip,
+                api: "117.55.199.66:8080".parse().unwrap(),
+                execution: RethPeerInfo::default(),
+            },
+            false,
+        );
+        assert!(matches!(err, Err(RejectionReason::InvalidCredentials)));
+
+        // 5b. Unstaked trusted peer in purgatory cannot be hijacked (by unstaked OR staked peer)
+        let purgatory_trusted_peer_id = IrysPeerId::from([0x77; 20]);
+        let purgatory_trusted_miner = IrysAddress::from([0x66; 20]);
+        peer_list.add_or_update_peer(
+            PeerListItem {
+                peer_id: purgatory_trusted_peer_id,
+                mining_address: purgatory_trusted_miner,
+                address: PeerAddress {
+                    gossip: trusted_gossip,
+                    api: trusted_api,
+                    execution: RethPeerInfo::default(),
+                },
+                reputation_score: PeerScore::new(PeerScore::INITIAL),
+                is_online: true,
+                last_seen: 1,
+                protocol_version: ProtocolVersion::V2,
+                ..Default::default()
+            },
+            false,
+        );
+        for staked in [false, true] {
+            let err = TestServer::validate_handshake_identity(
+                &peer_list,
+                &config,
+                attacker_gossip.ip(),
+                purgatory_trusted_peer_id,
+                attacker_miner,
+                &PeerAddress {
+                    gossip: attacker_gossip,
+                    api: "117.55.199.66:8080".parse().unwrap(),
+                    execution: RethPeerInfo::default(),
+                },
+                staked,
+            );
+            assert!(matches!(err, Err(RejectionReason::InvalidCredentials)));
+        }
+
+        // 6. Legitimate trusted peer with exact (api, gossip) match is accepted
+        assert!(
+            TestServer::validate_handshake_identity(
+                &peer_list,
+                &config,
+                trusted_gossip.ip(),
+                purgatory_trusted_peer_id,
+                purgatory_trusted_miner,
+                &PeerAddress {
+                    gossip: trusted_gossip,
+                    api: trusted_api,
+                    execution: RethPeerInfo::default(),
+                },
+                false,
+            )
+            .is_ok()
+        );
+
+        // 7. Legitimate persistent peer re-handshaking with its own mining_address is accepted
+        assert!(
+            TestServer::validate_handshake_identity(
+                &peer_list,
+                &config,
+                existing_address.gossip.ip(),
+                existing_peer_id,
+                existing_miner,
+                &existing_address,
+                true,
+            )
+            .is_ok()
+        );
+
+        // 8. Same (api, gossip) socket updating/healing its mining_address is accepted
+        assert!(
+            TestServer::validate_handshake_identity(
+                &peer_list,
+                &config,
+                existing_address.gossip.ip(),
+                existing_peer_id,
+                IrysAddress::from([0x55; 20]),
+                &existing_address,
+                true,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn check_peer_v2_rejects_mismatched_miner_address() {
+        let (victim_miner, peer_list) = peer_list_with_miner();
+        let attacker_miner = IrysAddress::from([0x99; 20]);
+        let attacker_peer_id = IrysPeerId::from([0x88; 20]);
+        let attacker_gossip: SocketAddr = "117.55.199.66:15433".parse().unwrap();
+
+        peer_list.add_or_update_peer(
+            PeerListItem {
+                peer_id: attacker_peer_id,
+                mining_address: attacker_miner,
+                address: PeerAddress {
+                    gossip: attacker_gossip,
+                    api: "117.55.199.66:8080".parse().unwrap(),
+                    execution: RethPeerInfo::default(),
+                },
+                reputation_score: PeerScore::new(PeerScore::INITIAL),
+                is_online: true,
+                last_seen: 1,
+                protocol_version: ProtocolVersion::V2,
+                ..Default::default()
+            },
+            false,
+        );
+
+        let req = actix_test::TestRequest::default()
+            .peer_addr(attacker_gossip)
+            .to_http_request();
+
+        // Matching (peer_id, miner_address, source_ip) succeeds
+        assert!(
+            TestServer::check_peer_v2(&peer_list, &req, attacker_peer_id, attacker_miner).is_ok()
+        );
+
+        // Attacker stamping victim_miner on its own peer_id must be rejected
+        assert!(
+            TestServer::check_peer_v2(&peer_list, &req, attacker_peer_id, victim_miner).is_err()
+        );
     }
 }

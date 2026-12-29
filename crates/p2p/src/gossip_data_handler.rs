@@ -3513,4 +3513,92 @@ mod tests {
             assert_eq!(body_requests, 0);
         }
     }
+
+    #[tokio::test]
+    async fn should_skip_block_validation_rejects_spoofed_trusted_api_peer() {
+        let trusted_api: SocketAddr = "157.180.51.67:8080".parse().unwrap();
+        let trusted_gossip: SocketAddr = "157.180.51.67:8081".parse().unwrap();
+        let attacker_gossip: SocketAddr = "117.55.199.66:15433".parse().unwrap();
+
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+        node_config.trusted_peers = vec![PeerAddress {
+            api: trusted_api,
+            gossip: trusted_gossip,
+            execution: irys_types::RethPeerInfo::default(),
+        }];
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test db");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let peer_list = PeerList::from_peers(
+            vec![],
+            irys_types::PeerNetworkSender::new(tx),
+            &config,
+            events,
+        )
+        .expect("peer list");
+
+        let sync_state = ChainSyncState::new(true, true);
+        sync_state.set_switch_to_full_validation_at_height(Some(100));
+        let handler = crate::tests::util::data_handler_stub(&config, &peer_list, db, sync_state);
+
+        // Add legitimate trusted peer
+        let trusted_miner = IrysAddress::repeat_byte(0x11);
+        peer_list.add_or_update_peer(
+            PeerListItem {
+                peer_id: IrysPeerId::from([0x21; 20]),
+                mining_address: trusted_miner,
+                address: PeerAddress {
+                    api: trusted_api,
+                    gossip: trusted_gossip,
+                    execution: irys_types::RethPeerInfo::default(),
+                },
+                reputation_score: PeerScore::new(PeerScore::INITIAL),
+                is_online: true,
+                last_seen: 1,
+                protocol_version: irys_types::ProtocolVersion::V2,
+                ..Default::default()
+            },
+            true,
+        );
+
+        // Attempt to insert attacker claiming trusted API with its own gossip address
+        let attacker_miner = IrysAddress::repeat_byte(0x22);
+        peer_list.add_or_update_peer(
+            PeerListItem {
+                peer_id: IrysPeerId::from([0x23; 20]),
+                mining_address: attacker_miner,
+                address: PeerAddress {
+                    api: trusted_api,
+                    gossip: attacker_gossip,
+                    execution: irys_types::RethPeerInfo::default(),
+                },
+                reputation_score: PeerScore::new(PeerScore::INITIAL),
+                is_online: true,
+                last_seen: 1,
+                protocol_version: irys_types::ProtocolVersion::V2,
+                ..Default::default()
+            },
+            false,
+        );
+
+        assert!(
+            handler.should_skip_block_validation(50, trusted_miner, trusted_gossip.ip()),
+            "legitimate trusted peer within trusted sync range should skip validation"
+        );
+        assert!(
+            !handler.should_skip_block_validation(50, trusted_miner, attacker_gossip.ip()),
+            "spoofed source IP must not skip validation"
+        );
+        assert!(
+            !handler.should_skip_block_validation(50, attacker_miner, attacker_gossip.ip()),
+            "attacker with spoofed trusted API must not skip validation"
+        );
+    }
 }
