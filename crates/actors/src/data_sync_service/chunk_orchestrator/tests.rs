@@ -2880,4 +2880,70 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
     );
     assert!(sat.sm.is_data_write_pending_at(off(5)));
     assert!(sat.sm.is_data_write_pending_at(off(6)));
+
+    // Also verify a prefilled saturated hot queue (`free_hot_slots() == 0`,
+    // all 4 slots filled with peer-blocked `Pending` frontier holes) still
+    // discovers and flushes a locally cached commitment even when >64
+    // unrelated commitments precede it in `CachedChunksIndex`.
+    let mut full = Fixture::builder(64)
+        .ledger(DataLedger::Submit)
+        .total_chunks(64)
+        .pending_limit(4)
+        .build();
+    let busy_peer = full.add_peer(43, 9143);
+    {
+        let mut peers = full.orch.active_sync_peers.write().unwrap();
+        let pm = peers.get_mut(&busy_peer).unwrap();
+        while pm.stats.available_concurrency() > 0 {
+            pm.stats.record_request_started();
+        }
+    }
+    // Prefill all 4 hot slots with peer-blocked Pending frontier holes.
+    for frontier in 60..=63_u32 {
+        full.orch.chunk_requests.insert(
+            off(frontier),
+            ChunkRequest {
+                excluded: HashSet::new(),
+                request_state: ChunkRequestState::Pending,
+                attempt_count: 0,
+                retry_round: 0,
+                ready_since: now,
+                local_cache_miss: true,
+                local_miss_retry_at: None,
+                body_in_ingress: false,
+                expected_placement: None,
+            },
+        );
+        full.orch.ready_offsets.push_back(off(frontier));
+    }
+    assert_eq!(full.orch.free_hot_slots(), 0);
+
+    // Seed 70 unrelated cached commitments (> MAX_CACHE_DRAIN_ROOTS_PER_TICK)
+    // plus one placed commitment at offset 8.
+    for seed in 0..70_u8 {
+        let unrelated = full.signed_tx(1, seed.wrapping_add(100));
+        cache_bodies_at(&full.db, &unrelated, &[0]);
+    }
+    let target_tx = full.signed_tx(1, 0xFE);
+    index_tx_at(&full.sm, &target_tx, 8, 8);
+    cache_bodies_at(&full.db, &target_tx, &[0]);
+
+    // Over 3 ticks the drain cursor advances past the first 64-root page,
+    // displaces one peer-blocked frontier hole (preserving hot limit <= 4),
+    // and flushes offset 8 to disk.
+    for _ in 0..3 {
+        full.orch.populate_request_queue_at(now);
+        assert!(
+            full.orch.hot_request_count() <= 4,
+            "displacement must preserve max_pending_chunk_requests"
+        );
+        let _ = full.orch.dispatch_next();
+        if full.sm.is_data_write_pending_at(off(8)) {
+            break;
+        }
+    }
+    assert!(
+        full.sm.is_data_write_pending_at(off(8)),
+        "full peer-blocked hot queue must still discover and flush cached offset 8 across scan pages"
+    );
 }

@@ -43,23 +43,46 @@ fn acquire_tx_ingress_permit(admission: &Arc<Semaphore>) -> Result<OwnedSemaphor
     })
 }
 
+/// Runs `check` on the blocking pool while owning `permit` inside the blocking
+/// task so cancelling the caller future cannot release the permit before the
+/// blocking read finishes.
+async fn run_watermark_check_with_permit(
+    permit: OwnedSemaphorePermit,
+    check: impl FnOnce() -> bool + Send + 'static,
+) -> (Option<OwnedSemaphorePermit>, bool) {
+    match tokio::task::spawn_blocking(move || {
+        let reached = check();
+        (permit, reached)
+    })
+    .await
+    {
+        Ok((permit, reached)) => (Some(permit), reached),
+        Err(_) => (None, false),
+    }
+}
+
 pub(super) async fn ingest_transaction(
     state: &ApiState,
     tx: IrysTransaction,
 ) -> Result<HttpResponse, ApiError> {
-    let permit = acquire_tx_ingress_permit(&state.tx_ingress_admission)?;
+    let mut permit = acquire_tx_ingress_permit(&state.tx_ingress_admission)?;
     if let IrysTransaction::Data(ref data_tx) = tx
         && data_tx.data_size > 0
     {
         // `cache_watermark_reached` opens a cache MDBX read transaction: keep it
-        // off the Actix worker while holding the admission permit so concurrent
-        // requests stay bounded by `MAX_IN_FLIGHT_TX_INGRESS`.
+        // off the Actix worker while holding the admission permit inside the
+        // blocking task so cancellation cannot release the permit early.
         let ingress_state = state.chunk_ingress_state.clone();
-        let cache_watermark_reached =
-            tokio::task::spawn_blocking(move || ingress_state.cache_watermark_reached())
-                .await
-                .unwrap_or(false);
+        let (returned_permit, cache_watermark_reached) =
+            run_watermark_check_with_permit(permit, move || {
+                ingress_state.cache_watermark_reached()
+            })
+            .await;
         check_data_tx_cache_watermark(data_tx.data_size, cache_watermark_reached)?;
+        permit = match returned_permit {
+            Some(p) => p,
+            None => acquire_tx_ingress_permit(&state.tx_ingress_admission)?,
+        };
     }
 
     let is_commitment = matches!(tx, IrysTransaction::Commitment(_));
@@ -435,5 +458,40 @@ mod tests {
         assert!(result.is_ok());
         replier.await.expect("replier");
         assert_eq!(admission.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn watermark_check_holds_permit_across_cancellation() {
+        let admission = Arc::new(Semaphore::new(1));
+        let permit = acquire_tx_ingress_permit(&admission).expect("permit");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let fut = run_watermark_check_with_permit(permit, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            true
+        });
+        let handle = tokio::spawn(fut);
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .expect("join")
+            .expect("blocking check started");
+
+        // Cancel the awaiting task while the blocking watermark read is paused.
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(
+            admission.available_permits(),
+            0,
+            "permit must remain held until the blocking watermark read completes"
+        );
+
+        release_tx.send(()).expect("release blocking check");
+        let _permit = tokio::time::timeout(Duration::from_secs(5), admission.acquire())
+            .await
+            .expect("permit freed once blocking watermark check exits")
+            .expect("semaphore open");
     }
 }

@@ -848,6 +848,7 @@ mod tests {
 
     fn span(ledger: DataLedger, start: u64, chunk_count: u64) -> TxLedgerSpan {
         TxLedgerSpan {
+            tx_id: irys_types::H256::zero(),
             ledger,
             start: LedgerChunkOffset::from(start),
             chunk_count,

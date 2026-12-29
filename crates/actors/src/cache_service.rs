@@ -58,6 +58,7 @@ struct CdrEvictionState {
 /// One transaction's chunk span on a ledger, in ledger offsets.
 #[derive(Clone, Copy)]
 struct TxLedgerSpan {
+    tx_id: H256,
     ledger: DataLedger,
     /// First chunk of this transaction on `ledger`.
     start: LedgerChunkOffset,
@@ -123,6 +124,7 @@ impl BlockLedgerWalk {
                 break;
             };
             let span = (count > 0).then_some(TxLedgerSpan {
+                tx_id: id,
                 ledger,
                 start,
                 chunk_count: count,
@@ -1520,13 +1522,22 @@ impl InnerCacheTask {
         if !has_assigned_module || resolved.spans.is_empty() {
             return Ok(keep);
         }
+        #[derive(Default)]
+        struct TxOffsetDurability {
+            publish_assigned_persisted: bool,
+            publish_unpersisted: bool,
+            submit_unpersisted: bool,
+            other_unpersisted: bool,
+        }
+
         let spans = resolved.spans;
         for tx_offset in candidates {
             let raw = u64::from(**tx_offset);
-            let mut publish_assigned_persisted = false;
-            let mut publish_unpersisted = false;
-            let mut submit_unpersisted = false;
-            let mut other_unpersisted = false;
+            // Track durability per transaction so a durable Publish placement
+            // for one transaction only supersedes *that same transaction's*
+            // Submit staging obligation, never an independent unpromoted
+            // Submit transaction sharing the same DataCommitment.
+            let mut per_tx: BTreeMap<H256, TxOffsetDurability> = BTreeMap::new();
             for span in &spans {
                 if raw >= span.chunk_count {
                     continue;
@@ -1558,10 +1569,11 @@ impl InnerCacheTask {
                     // A refused mapping (width clamped below the chain's) does
                     // not show that this module holds no copy. Keep the body.
                     if sm.get_storage_module_ledger_offsets().is_err() {
+                        let entry = per_tx.entry(span.tx_id).or_default();
                         match span.ledger {
-                            DataLedger::Publish => publish_unpersisted = true,
-                            DataLedger::Submit => submit_unpersisted = true,
-                            _ => other_unpersisted = true,
+                            DataLedger::Publish => entry.publish_unpersisted = true,
+                            DataLedger::Submit => entry.submit_unpersisted = true,
+                            _ => entry.other_unpersisted = true,
                         }
                         continue;
                     }
@@ -1584,35 +1596,40 @@ impl InnerCacheTask {
                     // label is that chunk's bytes, not this one's.
                     let is_unpersisted = (indexed.is_some() && !names_this_chunk)
                         || !sm.is_data_chunk_persisted_at(partition_offset);
+                    let entry = per_tx.entry(span.tx_id).or_default();
                     match span.ledger {
                         DataLedger::Publish => {
                             if is_unpersisted {
-                                publish_unpersisted = true;
+                                entry.publish_unpersisted = true;
                             } else {
-                                publish_assigned_persisted = true;
+                                entry.publish_assigned_persisted = true;
                             }
                         }
                         DataLedger::Submit => {
                             if is_unpersisted {
-                                submit_unpersisted = true;
+                                entry.submit_unpersisted = true;
                             }
                         }
                         _ => {
                             if is_unpersisted {
-                                other_unpersisted = true;
+                                entry.other_unpersisted = true;
                             }
                         }
                     }
                 }
             }
-            // Once a chunk is durably persisted in Publish (and no local
-            // Publish assignment is still unpersisted), Submit staging has
-            // been superseded and must not pin the cached body.
-            let durable_in_publish = publish_assigned_persisted && !publish_unpersisted;
-            if publish_unpersisted
-                || other_unpersisted
-                || (submit_unpersisted && !durable_in_publish)
-            {
+            // Keep the cached body if ANY transaction still has an unpersisted
+            // local obligation (a transaction's Submit staging is superseded
+            // only when that same transaction is durably persisted in Publish
+            // with no unpersisted local Publish placement).
+            let keep_offset = per_tx.values().any(|state| {
+                let durable_in_publish =
+                    state.publish_assigned_persisted && !state.publish_unpersisted;
+                state.publish_unpersisted
+                    || state.other_unpersisted
+                    || (state.submit_unpersisted && !durable_in_publish)
+            });
+            if keep_offset {
                 keep.insert(*tx_offset);
             }
         }
@@ -7123,12 +7140,7 @@ mod tests {
                     bytes: Base64(vec![7_u8; chunk_size as usize]),
                 };
                 database::cache_chunk(cache_tx, &chunk, &Geometry::TESTING)?;
-                // Age the cached chunk so it is eligible for reclamation.
-                let mut cur = cache_tx.cursor_dup_write::<CachedChunksIndex>()?;
-                if let Some((_k, mut entry)) = cur.seek_exact(data_key)? {
-                    entry.meta.updated_at = UnixTimestamp::from_secs(1);
-                    cache_tx.put::<CachedChunksIndex>(data_key, entry)?;
-                }
+                age_cached_chunks(cache_tx, data_key)?;
                 database::store_signer_chunk_root(
                     cache_tx,
                     data_key,
@@ -7193,7 +7205,7 @@ mod tests {
         );
 
         let (task, _) = default_task(
-            db,
+            db.clone(),
             config,
             combined_guard.clone(),
             ReplicaCustody::all_replicated(),
@@ -7249,6 +7261,124 @@ mod tests {
         let tally = task.prune_durably_migrated_chunk_bodies(2)?;
         assert_eq!(tally.deleted_durable, 1);
         assert_eq!(tally.not_durable, 0);
+        // Verify both index entry and cached body are completely absent.
+        db.view_cache_eyre(|rtx| {
+            assert!(
+                database::cached_chunk_by_chunk_offset(rtx, data_key, offset0)?.is_none(),
+                "reclaimed chunk must be absent from CachedChunksIndex and CachedChunks"
+            );
+            assert_eq!(rtx.entries::<CachedChunks>()?, 0);
+            assert_eq!(rtx.entries::<CachedChunksIndex>()?, 0);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Regression: two distinct transactions sharing the same `DataCommitment` —
+    /// Tx A is promoted and durable in `Publish`, while Tx B is migrated in
+    /// `Submit` (unpromoted, still `Entropy`). Tx A's durable `Publish`
+    /// placement must NOT supersede Tx B's independent `Submit` obligation,
+    /// regardless of storage module ordering.
+    #[test]
+    fn durable_publish_for_tx_a_does_not_mask_unpersisted_submit_for_tx_b() -> eyre::Result<()> {
+        for reverse_modules in [false, true] {
+            let config = Config::new_with_random_peer_id(NodeConfig::testing());
+            let chunk_size = config.consensus.chunk_size;
+            let (_tmp, db) = open_test_db()?;
+            let local_address = config.node_config.miner_address();
+
+            let shared_root = DataRoot(H256::random());
+            let tx_a = mock_tx(H256::random(), shared_root, chunk_size, DataLedger::Publish);
+            let tx_b = mock_tx(H256::random(), shared_root, chunk_size, DataLedger::Publish);
+            let data_key = testing_commitment(&tx_a);
+            assert_eq!(data_key, testing_commitment(&tx_b));
+            let offset0 = TxChunkOffset::from(0_u32);
+
+            db.update(|wtx| {
+                db.update_cache_eyre(|cache_tx| {
+                    database::cache_data_root(cache_tx, &tx_a, None, &Geometry::TESTING)?;
+                    database::cache_data_root(cache_tx, &tx_b, None, &Geometry::TESTING)?;
+                    let chunk = UnpackedChunk {
+                        data_root: shared_root,
+                        data_size: chunk_size,
+                        tx_offset: offset0,
+                        data_path: Base64(vec![1_u8; 32]),
+                        bytes: Base64(vec![7_u8; chunk_size as usize]),
+                    };
+                    database::cache_chunk(cache_tx, &chunk, &Geometry::TESTING)?;
+                    age_cached_chunks(cache_tx, data_key)?;
+                    database::store_signer_chunk_root(
+                        cache_tx,
+                        data_key,
+                        local_address,
+                        offset0,
+                        H256::repeat_byte(0xBB),
+                    )?;
+                    insert_tx_header(wtx, &tx_a)?;
+                    insert_tx_header(wtx, &tx_b)?;
+                    // Both migrated in Submit at height 1; only Tx A promoted to Publish at height 2.
+                    set_included(wtx, &tx_a.id, 1)?;
+                    set_included(wtx, &tx_b.id, 1)?;
+                    set_promoted(wtx, &tx_a.id, 2)
+                })
+            })??;
+            install_migrated_submit_block(&db, vec![tx_a.id, tx_b.id])?;
+            let mut publish_block = IrysBlockHeader::new_mock_header();
+            publish_block.height = 2;
+            publish_block.block_hash = H256::random();
+            publish_block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx_a.id]);
+            publish_block.data_ledgers[DataLedger::Publish].total_chunks = 1;
+            publish_block.data_ledgers[DataLedger::Submit].total_chunks = 2;
+            db.update_eyre(|wtx| {
+                database::insert_block_header(wtx, &publish_block)?;
+                wtx.put::<MigratedBlockHashes>(publish_block.height, publish_block.block_hash)?;
+                Ok(())
+            })?;
+
+            // Submit SM: slot 0, both placements unpersisted (Entropy).
+            let submit_dir = TempDirBuilder::new().build();
+            let submit_guard = storage_modules_guard_with_durable_on(
+                submit_dir.path().to_path_buf(),
+                shared_root,
+                chunk_size,
+                &[],
+                DataLedger::Submit,
+            )?;
+            let submit_sm = submit_guard.read()[0].clone();
+
+            // Publish SM: slot 0, Tx A's chunk durably persisted as Data.
+            let publish_dir = TempDirBuilder::new().build();
+            let publish_guard = storage_modules_guard_with_durable_on(
+                publish_dir.path().to_path_buf(),
+                shared_root,
+                chunk_size,
+                &[0],
+                DataLedger::Publish,
+            )?;
+            let publish_sm = publish_guard.read()[0].clone();
+
+            let modules = if reverse_modules {
+                vec![publish_sm, submit_sm]
+            } else {
+                vec![submit_sm, publish_sm]
+            };
+            let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(modules)));
+            let (task, _) =
+                default_task(db.clone(), config, guard, ReplicaCustody::all_replicated());
+            let tally = task.prune_durably_migrated_chunk_bodies(2)?;
+            assert_eq!(
+                tally.deleted_durable, 0,
+                "Tx A's durable Publish must not allow deleting body owed by unpromoted Tx B (reverse={reverse_modules})"
+            );
+            assert_eq!(tally.not_durable, 1);
+            db.view_cache_eyre(|rtx| {
+                assert!(
+                    database::cached_chunk_by_chunk_offset(rtx, data_key, offset0)?.is_some(),
+                    "cached body must remain present for Tx B"
+                );
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 }
