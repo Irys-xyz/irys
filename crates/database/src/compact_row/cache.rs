@@ -2,8 +2,8 @@
 
 use super::error::{RowResult, err};
 use super::io::{
-    FlagBuf, Layout, Reader, pack, take_len, write_cached_at, write_hash, write_hashes,
-    write_opt_u64, write_u64,
+    FlagBuf, Reader, pack, take_len, write_cached_at, write_hash, write_hashes, write_opt_u64,
+    write_u64,
 };
 use crate::db_cache::CachedDataRoot;
 use irys_types::DataRoot;
@@ -38,11 +38,11 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> RowResult<CachedDataRoot> {
         return err("bad selector");
     }
     let row = CachedDataRoot {
-        data_size: reader.u64_len(data_size_len, true)?,
+        data_size: reader.u64_len(data_size_len)?,
         data_root: DataRoot(reader.hash()?),
-        txid_set: reader.hashes(Layout::New)?,
-        block_set: reader.hashes(Layout::New)?,
-        expiry_height: reader.opt_u64(expiry_present, true)?,
+        txid_set: reader.hashes()?,
+        block_set: reader.hashes()?,
+        expiry_height: reader.opt_u64(expiry_present)?,
         cached_at: reader.cached_at(cached_at_len)?,
     };
     reader.finish()?;

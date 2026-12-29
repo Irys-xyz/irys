@@ -2,20 +2,13 @@
 
 use super::error::{RowResult, err};
 use super::io::{
-    FlagBuf, Layout, Reader, pack_with_selector, read_selector, take_len, write_addr, write_hash,
+    FlagBuf, Reader, pack_with_selector, read_selector, take_len, write_addr, write_hash,
     write_hashes, write_price, write_sig, write_u64, write_u128, write_word,
 };
 use super::ledger::{
     decode_data_ledgers, decode_system_ledgers, encode_data_ledgers, encode_system_ledgers,
 };
 use irys_types::{H256, H256List, IrysBlockHeader, IrysBlockHeaderV1, PoaData, VDFLimiterInfo};
-
-#[derive(Debug)]
-pub(crate) struct DecodedBlock {
-    pub(crate) header: IrysBlockHeader,
-    /// `Some` only for a legacy row. The bytes include this hash.
-    pub(crate) stored_hash: Option<H256>,
-}
 
 pub(crate) fn encode_block(header: &IrysBlockHeader) -> Vec<u8> {
     let (version, body) = match header {
@@ -55,50 +48,22 @@ pub(crate) fn encode_block(header: &IrysBlockHeader) -> Vec<u8> {
     pack_with_selector(version, flags, 6, payload)
 }
 
-pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<DecodedBlock> {
-    let (selector, rest) = read_selector(bytes)?;
-    if !selector.layout.is_new() && selector.version != 1 {
-        return err("bad selector");
+pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<IrysBlockHeader> {
+    let (version, rest) = read_selector(bytes)?;
+    let body = decode_body(rest)?;
+    match version {
+        1 => Ok(IrysBlockHeader::V1(body)),
+        2 => Ok(IrysBlockHeader::V2(body)),
+        _ => err("bad selector"),
     }
-    let (body, stored_hash, _) = decode_body(rest, selector.layout, false)?;
-    let header = match selector.version {
-        1 => IrysBlockHeader::V1(body),
-        2 => IrysBlockHeader::V2(body),
-        _ => return err("bad selector"),
-    };
-    Ok(DecodedBlock {
-        header,
-        stored_hash,
-    })
 }
 
-/// Legacy version-1 header. Proof lists stay opaque: only an absent list or a
-/// one-byte empty list counts as no proofs.
-pub(crate) fn legacy_header_has_ingress_proofs(bytes: &[u8]) -> RowResult<bool> {
-    let (selector, rest) = read_selector(bytes)?;
-    if selector.layout.is_new() || selector.version != 1 {
-        return err("bad selector");
-    }
-    let (_, _, has_proofs) = decode_body(rest, Layout::Legacy, true)?;
-    Ok(has_proofs)
-}
-
-pub(crate) fn bind_block(decoded: DecodedBlock, key: H256) -> RowResult<IrysBlockHeader> {
-    if let Some(stored) = decoded.stored_hash
-        && stored != key
-    {
-        return err("id mismatch");
-    }
-    let mut header = decoded.header;
+pub(crate) fn bind_block(mut header: IrysBlockHeader, key: H256) -> IrysBlockHeader {
     header.block_hash = key;
-    Ok(header)
+    header
 }
 
-fn decode_body(
-    bytes: &[u8],
-    layout: Layout,
-    opaque_proofs: bool,
-) -> RowResult<(IrysBlockHeaderV1, Option<H256>, bool)> {
+fn decode_body(bytes: &[u8]) -> RowResult<IrysBlockHeaderV1> {
     let mut reader = Reader::new(bytes);
     let mut flags = reader.flags(6)?;
     let height_len = take_len(&mut flags, 4, 8)?;
@@ -111,66 +76,57 @@ fn decode_body(
     let treasury_len = take_len(&mut flags, 6, 32)?;
     flags.expect_clear()?;
 
-    let stored_hash = if layout.is_new() {
-        None
-    } else {
-        Some(reader.hash()?)
-    };
     let signature = reader.sig()?;
-    let height = reader.u64_len(height_len, layout.is_new())?;
-    let diff = reader.word(diff_len, layout)?;
-    let cumulative_diff = reader.word(cumulative_len, layout)?;
+    let height = reader.u64_len(height_len)?;
+    let diff = reader.word(diff_len)?;
+    let cumulative_diff = reader.word(cumulative_len)?;
     let solution_hash = reader.hash()?;
-    let last_diff_timestamp = reader.timestamp_ms(last_diff_len, layout)?;
+    let last_diff_timestamp = reader.timestamp_ms(last_diff_len)?;
     let previous_solution_hash = reader.hash()?;
     let last_epoch_hash = reader.hash()?;
     let chunk_hash = reader.hash()?;
     let previous_block_hash = reader.hash()?;
-    let previous_cumulative_diff = reader.word(previous_cumulative_len, layout)?;
-    let poa = decode_poa(&mut reader, layout)?;
+    let previous_cumulative_diff = reader.word(previous_cumulative_len)?;
+    let poa = decode_poa(&mut reader)?;
     let reward_address = reader.addr()?;
-    let reward_amount = reader.word(reward_len, layout)?;
+    let reward_amount = reader.word(reward_len)?;
     let miner_address = reader.addr()?;
-    let timestamp = reader.timestamp_ms(timestamp_len, layout)?;
-    let system_ledgers = decode_system_ledgers(&mut reader, layout)?;
-    let (data_ledgers, saw_proofs) = decode_data_ledgers(&mut reader, layout, opaque_proofs)?;
+    let timestamp = reader.timestamp_ms(timestamp_len)?;
+    let system_ledgers = decode_system_ledgers(&mut reader)?;
+    let data_ledgers = decode_data_ledgers(&mut reader)?;
     let evm_block_hash = reader.b256()?;
-    let vdf_limiter_info = decode_vdf(&mut reader, layout)?;
-    let oracle_irys_price = reader.price(layout)?;
-    let ema_irys_price = reader.price(layout)?;
-    let treasury = reader.word(treasury_len, layout)?;
+    let vdf_limiter_info = decode_vdf(&mut reader)?;
+    let oracle_irys_price = reader.price()?;
+    let ema_irys_price = reader.price()?;
+    let treasury = reader.word(treasury_len)?;
     reader.finish()?;
 
-    Ok((
-        IrysBlockHeaderV1 {
-            block_hash: stored_hash.unwrap_or_else(H256::zero),
-            signature,
-            height,
-            diff,
-            cumulative_diff,
-            solution_hash,
-            last_diff_timestamp,
-            previous_solution_hash,
-            last_epoch_hash,
-            chunk_hash,
-            previous_block_hash,
-            previous_cumulative_diff,
-            poa,
-            reward_address,
-            reward_amount,
-            miner_address,
-            timestamp,
-            system_ledgers,
-            data_ledgers,
-            evm_block_hash,
-            vdf_limiter_info,
-            oracle_irys_price,
-            ema_irys_price,
-            treasury,
-        },
-        stored_hash,
-        saw_proofs,
-    ))
+    Ok(IrysBlockHeaderV1 {
+        block_hash: H256::zero(),
+        signature,
+        height,
+        diff,
+        cumulative_diff,
+        solution_hash,
+        last_diff_timestamp,
+        previous_solution_hash,
+        last_epoch_hash,
+        chunk_hash,
+        previous_block_hash,
+        previous_cumulative_diff,
+        poa,
+        reward_address,
+        reward_amount,
+        miner_address,
+        timestamp,
+        system_ledgers,
+        data_ledgers,
+        evm_block_hash,
+        vdf_limiter_info,
+        oracle_irys_price,
+        ema_irys_price,
+        treasury,
+    })
 }
 
 fn encode_poa(poa: &PoaData) -> Vec<u8> {
@@ -197,7 +153,7 @@ fn encode_poa(poa: &PoaData) -> Vec<u8> {
     super::io::pack(flags, 1, payload)
 }
 
-fn decode_poa(reader: &mut Reader<'_>, layout: Layout) -> RowResult<PoaData> {
+fn decode_poa(reader: &mut Reader<'_>) -> RowResult<PoaData> {
     let mut flags = reader.flags(1)?;
     let offset_len = take_len(&mut flags, 3, 4)?;
     let chunk_present = flags.take(1) != 0;
@@ -205,12 +161,11 @@ fn decode_poa(reader: &mut Reader<'_>, layout: Layout) -> RowResult<PoaData> {
     let tx_path_present = flags.take(1) != 0;
     let data_path_present = flags.take(1) != 0;
     flags.expect_clear()?;
-    let canonical = layout.is_new();
     Ok(PoaData {
-        partition_chunk_offset: reader.u32_len(offset_len, canonical)?,
+        partition_chunk_offset: reader.u32_len(offset_len)?,
         partition_hash: reader.hash()?,
         chunk: reader.opt_blob(chunk_present)?,
-        ledger_id: reader.opt_u32(ledger_present, canonical)?,
+        ledger_id: reader.opt_u32(ledger_present)?,
         tx_path: reader.opt_blob(tx_path_present)?,
         data_path: reader.opt_blob(data_path_present)?,
     })
@@ -231,22 +186,21 @@ fn encode_vdf(vdf: &VDFLimiterInfo) -> Vec<u8> {
     super::io::pack(flags, 1, payload)
 }
 
-fn decode_vdf(reader: &mut Reader<'_>, layout: Layout) -> RowResult<VDFLimiterInfo> {
+fn decode_vdf(reader: &mut Reader<'_>) -> RowResult<VDFLimiterInfo> {
     let mut flags = reader.flags(1)?;
     let step_len = take_len(&mut flags, 4, 8)?;
     let difficulty_present = flags.take(1) != 0;
     let next_present = flags.take(1) != 0;
     flags.expect_clear()?;
-    let canonical = layout.is_new();
     Ok(VDFLimiterInfo {
         output: reader.hash()?,
-        global_step_number: reader.u64_len(step_len, canonical)?,
+        global_step_number: reader.u64_len(step_len)?,
         seed: reader.hash()?,
         next_seed: reader.hash()?,
         prev_output: reader.hash()?,
-        last_step_checkpoints: H256List(reader.hashes(layout)?),
-        steps: H256List(reader.hashes(layout)?),
-        vdf_difficulty: reader.opt_u64(difficulty_present, canonical)?,
-        next_vdf_difficulty: reader.opt_u64(next_present, canonical)?,
+        last_step_checkpoints: H256List(reader.hashes()?),
+        steps: H256List(reader.hashes()?),
+        vdf_difficulty: reader.opt_u64(difficulty_present)?,
+        next_vdf_difficulty: reader.opt_u64(next_present)?,
     })
 }

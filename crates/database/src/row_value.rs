@@ -1,7 +1,7 @@
 //! Opaque values for the three keyed header tables.
 //!
-//! `Decompress` does not see the key. `into_value` binds the key. A new row
-//! does not store the id. A legacy row stores it and rejects a mismatch.
+//! `Decompress` does not see the key. `into_value` binds the key. Rows use the
+//! storage-tagged layout and do not store the id.
 
 use crate::compact_row::{
     bind_block, bind_commitment, bind_data_tx, decode_block, decode_commitment, decode_data_tx,
@@ -17,42 +17,47 @@ fn log_decode(table: &str, error: impl std::fmt::Display) -> DatabaseError {
     DatabaseError::Decode
 }
 
-macro_rules! define_keyed_row_codec {
+macro_rules! define_keyed_row {
     (
-        $name:ident, $table:literal, $value_field:ident, $stored_field:ident,
-        $inner:ty, $decode:ident, $bind:ident, $into_value_doc:literal,
-        decoded: $decoded:ident
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            table: $table:literal,
+            mismatch: $mismatch:literal,
+            id_field: $id_field:literal,
+            value_field: $value_field:ident,
+            stored_field: $stored_field:ident,
+            inner: $inner:ty,
+            id: |$id_val:ident| $get_id:expr,
+            encode: $encode:ident,
+            decode: $decode:ident,
+            bind: $bind:ident,
+            for_key_doc: $for_key_doc:literal,
+            into_value_doc: $into_value_doc:literal,
+        }
     ) => {
-        impl $name {
-            #[doc = $into_value_doc]
-            pub fn into_value(self, key: H256) -> Result<$inner, DatabaseError> {
-                $bind(
-                    crate::compact_row::$decoded {
-                        $value_field: self.$value_field,
-                        $stored_field: self.$stored_field,
-                    },
-                    key,
-                )
-                .map_err(|error| log_decode($table, error))
-            }
+        $(#[$meta])*
+        #[derive(Clone, Default)]
+        pub struct $name {
+            $value_field: $inner,
+            $stored_field: Option<H256>,
+            /// Decode fills the id field with a placeholder. The key is not in the row.
+            id_pending: bool,
         }
 
-        impl Decompress for $name {
-            fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-                let decoded = $decode(value).map_err(|error| log_decode($table, error))?;
+        impl $name {
+            #[doc = $for_key_doc]
+            pub fn for_key($value_field: $inner, key: H256) -> Result<Self, DatabaseError> {
+                let $id_val = &$value_field;
+                if $get_id != key {
+                    return Err(log_decode($table, $mismatch));
+                }
                 Ok(Self {
-                    $value_field: decoded.$value_field,
-                    $stored_field: decoded.$stored_field,
-                    id_pending: decoded.$stored_field.is_none(),
+                    $value_field,
+                    $stored_field: None,
+                    id_pending: false,
                 })
             }
-        }
-    };
-    (
-        $name:ident, $table:literal, $value_field:ident, $stored_field:ident,
-        $inner:ty, $decode:ident, $bind:ident, $into_value_doc:literal,
-    ) => {
-        impl $name {
+
             #[doc = $into_value_doc]
             pub fn into_value(self, key: H256) -> Result<$inner, DatabaseError> {
                 if let Some(stored) = self.$stored_field
@@ -74,57 +79,6 @@ macro_rules! define_keyed_row_codec {
                 })
             }
         }
-    };
-}
-
-macro_rules! define_keyed_row {
-    (
-        $(#[$meta:meta])*
-        pub struct $name:ident {
-            table: $table:literal,
-            mismatch: $mismatch:literal,
-            id_field: $id_field:literal,
-            value_field: $value_field:ident,
-            stored_field: $stored_field:ident,
-            inner: $inner:ty,
-            $(decoded: $decoded:ident,)?
-            id: |$id_val:ident| $get_id:expr,
-            encode: $encode:ident,
-            decode: $decode:ident,
-            bind: $bind:ident,
-            for_key_doc: $for_key_doc:literal,
-            into_value_doc: $into_value_doc:literal,
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Default)]
-        pub struct $name {
-            $value_field: $inner,
-            $stored_field: Option<H256>,
-            /// Decode of a new row fills the id field with a placeholder. The key is not in the row.
-            id_pending: bool,
-        }
-
-        impl $name {
-            #[doc = $for_key_doc]
-            pub fn for_key($value_field: $inner, key: H256) -> Result<Self, DatabaseError> {
-                let $id_val = &$value_field;
-                if $get_id != key {
-                    return Err(log_decode($table, $mismatch));
-                }
-                Ok(Self {
-                    $value_field,
-                    $stored_field: None,
-                    id_pending: false,
-                })
-            }
-        }
-
-        define_keyed_row_codec!(
-            $name, $table, $value_field, $stored_field,
-            $inner, $decode, $bind, $into_value_doc,
-            $(decoded: $decoded)?
-        );
 
         impl std::fmt::Debug for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -194,13 +148,12 @@ define_keyed_row! {
         value_field: header,
         stored_field: stored_hash,
         inner: IrysBlockHeader,
-        decoded: DecodedBlock,
         id: |v| v.block_hash,
         encode: encode_block,
         decode: decode_block,
         bind: bind_block,
         for_key_doc: "The header's `block_hash` must be `key`.",
-        into_value_doc: "Bind `key` as `block_hash`. A legacy row must already store that hash.",
+        into_value_doc: "Bind `key` as `block_hash`.",
     }
 }
 
@@ -231,13 +184,12 @@ define_keyed_row! {
         value_field: tx,
         stored_field: stored_id,
         inner: CommitmentTransaction,
-        decoded: DecodedCommitment,
         id: |v| v.id(),
         encode: encode_commitment,
         decode: decode_commitment,
         bind: bind_commitment,
         for_key_doc: "The commitment id must be `key`.",
-        into_value_doc: "Bind `key` as the commitment id. A legacy row must already store that id.",
+        into_value_doc: "Bind `key` as the commitment id.",
     }
 }
 

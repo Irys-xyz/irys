@@ -27,7 +27,6 @@ mod round_trip_tests {
     use super::{IRYS_CACHE_SUBDIR, IRYS_CONSENSUS_SUBDIR, SUBMODULES_FILE};
     use irys_database::db::IrysDatabaseExt as _;
     use irys_database::migration::DatabaseMigrationError;
-    use irys_database::reth_db::cursor::DbCursorRO as _;
     use irys_database::reth_db::mdbx::DatabaseArguments;
     use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
     use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
@@ -265,13 +264,7 @@ mod round_trip_tests {
     }
 
     fn count_table<T: irys_database::reth_db::table::Table>(env: &DatabaseEnv) -> usize {
-        let tx = env.tx().unwrap();
-        let mut cursor = tx.cursor_read::<T>().unwrap();
-        let mut n = 0;
-        while cursor.next().unwrap().is_some() {
-            n += 1;
-        }
-        n
+        env.tx().unwrap().entries::<T>().unwrap()
     }
 
     fn assert_forced_import_refused(archive: PathBuf, chain_id: u64) -> eyre::Report {
@@ -498,7 +491,11 @@ mod round_trip_tests {
         let imported = open_db(&target_dir, false);
         assert_eq!(count_table::<IrysBlockHeaders>(&imported), 1);
         let mut tx = imported.tx().unwrap();
-        assert!(tx.get::<IrysBlockHeaders>(block_hash).unwrap().is_some());
+        assert!(
+            tx.get::<RawTable<IrysBlockHeaders>>(RawKey::new(block_hash))
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             irys_database::database_schema_version(&mut tx).unwrap(),
             Some(u32::from(DatabaseVersion::V4))

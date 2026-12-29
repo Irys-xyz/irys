@@ -152,21 +152,36 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
     let tx = env
         .tx()
         .context("starting RO tx on snapshot consensus DB")?;
-    let mut cursor = tx
-        .cursor_read::<IrysBlockHeaders>()
-        .context("opening IrysBlockHeaders cursor for sanity check")?;
-    let first = cursor
-        .first()
-        .context("walking IrysBlockHeaders for sanity check")?;
-    let Some((hash, row)) = first else {
-        eyre::bail!(
-            "snapshot consensus DB at {} has no block headers — appears empty or corrupt",
-            consensus_dir.display()
-        );
-    };
-    row.into_value(hash)
-        .context("binding the first staged block header")?;
-    drop(cursor);
+    if stored == Some(irys_types::DatabaseVersion::CURRENT) {
+        let mut cursor = tx
+            .cursor_read::<IrysBlockHeaders>()
+            .context("opening IrysBlockHeaders cursor for sanity check")?;
+        let first = cursor
+            .first()
+            .context("walking IrysBlockHeaders for sanity check")?;
+        let Some((hash, row)) = first else {
+            eyre::bail!(
+                "snapshot consensus DB at {} has no block headers — appears empty or corrupt",
+                consensus_dir.display()
+            );
+        };
+        row.into_value(hash)
+            .context("binding the first staged block header")?;
+    } else {
+        // Pre-V5 rows were already validated and key-bound by
+        // `refuse_unbootable_consensus` above; runtime `Decompress` only accepts
+        // V5 storage-tagged rows, so check non-emptiness without decoding.
+        if tx
+            .entries::<IrysBlockHeaders>()
+            .context("counting IrysBlockHeaders for sanity check")?
+            == 0
+        {
+            eyre::bail!(
+                "snapshot consensus DB at {} has no block headers — appears empty or corrupt",
+                consensus_dir.display()
+            );
+        }
+    }
     drop(tx);
     drop(env);
     Ok(())

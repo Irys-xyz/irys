@@ -11,11 +11,6 @@ use irys_types::{
     CommitmentV2WithMetadata, H256,
 };
 
-pub(crate) struct DecodedCommitment {
-    pub(crate) tx: CommitmentTransaction,
-    pub(crate) stored_id: Option<H256>,
-}
-
 pub(crate) fn encode_commitment(tx: &CommitmentTransaction) -> Vec<u8> {
     let (version, anchor, signer, chain_id, fee, value, signature, kind) = match tx {
         CommitmentTransaction::V1(wrapper) => (
@@ -52,8 +47,8 @@ pub(crate) fn encode_commitment(tx: &CommitmentTransaction) -> Vec<u8> {
     pack_with_selector(version, flags, 2, payload)
 }
 
-pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
-    let (selector, rest) = read_selector(bytes)?;
+pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<CommitmentTransaction> {
+    let (version, rest) = read_selector(bytes)?;
     let mut reader = Reader::new(rest);
     let mut flags = reader.flags(2)?;
     let chain_len = take_len(&mut flags, 4, 8)?;
@@ -61,27 +56,21 @@ pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
     let value_len = take_len(&mut flags, 6, 32)?;
     flags.expect_clear()?;
 
-    let stored_id = if selector.layout.is_new() {
-        None
-    } else {
-        Some(reader.hash()?)
-    };
     let anchor = reader.hash()?;
     let signer = reader.addr()?;
-    let kind = match selector.version {
+    let kind = match version {
         1 => Kind::V1(read_kind_v1(&mut reader)?),
         2 => Kind::V2(read_kind_v2(&mut reader)?),
         _ => return err("bad selector"),
     };
-    let canonical = selector.layout.is_new();
-    let id = stored_id.unwrap_or_else(H256::zero);
-    let chain_id = reader.u64_len(chain_len, canonical)?;
-    let fee = reader.u64_len(fee_len, canonical)?;
-    let value = reader.word(value_len, selector.layout)?;
+    let chain_id = reader.u64_len(chain_len)?;
+    let fee = reader.u64_len(fee_len)?;
+    let value = reader.word(value_len)?;
     let signature = reader.sig()?;
     reader.finish()?;
 
-    let tx = match kind {
+    let id = H256::zero();
+    Ok(match kind {
         Kind::V1(commitment_type) => CommitmentTransaction::V1(CommitmentV1WithMetadata {
             tx: CommitmentTransactionV1 {
                 id,
@@ -108,22 +97,12 @@ pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
             },
             metadata: CommitmentTransactionMetadata::new(),
         }),
-    };
-    Ok(DecodedCommitment { tx, stored_id })
+    })
 }
 
-pub(crate) fn bind_commitment(
-    decoded: DecodedCommitment,
-    key: H256,
-) -> RowResult<CommitmentTransaction> {
-    if let Some(stored) = decoded.stored_id
-        && stored != key
-    {
-        return err("id mismatch");
-    }
-    let mut tx = decoded.tx;
+pub(crate) fn bind_commitment(mut tx: CommitmentTransaction, key: H256) -> CommitmentTransaction {
     tx.set_id(key);
-    Ok(tx)
+    tx
 }
 
 enum Kind {
@@ -163,7 +142,7 @@ fn write_kind(buf: &mut Vec<u8>, kind: Kind) {
     }
 }
 
-fn read_kind_v1(reader: &mut Reader<'_>) -> RowResult<CommitmentTypeV1> {
+pub(super) fn read_kind_v1(reader: &mut Reader<'_>) -> RowResult<CommitmentTypeV1> {
     Ok(match reader.u8()? {
         1 => CommitmentTypeV1::Stake,
         2 => CommitmentTypeV1::Pledge {
@@ -178,7 +157,7 @@ fn read_kind_v1(reader: &mut Reader<'_>) -> RowResult<CommitmentTypeV1> {
     })
 }
 
-fn read_kind_v2(reader: &mut Reader<'_>) -> RowResult<CommitmentTypeV2> {
+pub(super) fn read_kind_v2(reader: &mut Reader<'_>) -> RowResult<CommitmentTypeV2> {
     Ok(match reader.u8()? {
         1 => CommitmentTypeV2::Stake,
         2 => CommitmentTypeV2::Pledge {

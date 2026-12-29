@@ -435,7 +435,8 @@ mod v1_to_v2 {
         // Step 2: Iterate over all block headers and fill metadata based on ledgers
         // This mirrors the logic in handle_block_confirmed_message
         // Stream metadata writes directly to DB to avoid OOM on large chains
-        let mut block_cursor = tx.cursor_read::<IrysBlockHeaders>()?;
+        let mut block_cursor =
+            tx.cursor_read::<reth_db_api::tables::RawTable<IrysBlockHeaders>>()?;
         let mut blocks_processed = 0;
         let mut data_tx_metadata_updates = 0;
         let mut commitment_tx_metadata_updates = 0;
@@ -496,8 +497,10 @@ mod v1_to_v2 {
             };
 
         for result in block_cursor.walk(None)? {
-            let (block_hash, compact_header) = result?;
-            let block_header = compact_header.into_value(block_hash)?;
+            let (raw_key, raw_value) = result?;
+            let block_hash = raw_key.key()?;
+            let block_header = decode_migration_block(block_hash, raw_value.raw_value())
+                .map_err(|_| DatabaseError::Decode)?;
             let block_height = block_header.height();
 
             blocks_processed += 1;
@@ -754,44 +757,53 @@ fn reject_stored_row(table: &'static str, key: H256, reason: &'static str) -> ey
     DatabaseMigrationError::StoredRowRejected { table, key, reason }.into()
 }
 
+fn decode_migration_block(
+    hash: H256,
+    bytes: &[u8],
+) -> Result<irys_types::IrysBlockHeader, &'static str> {
+    use crate::compact_row::{bind_block, decode_block, decode_legacy_block};
+
+    if storage_tag_is_new(bytes) {
+        let header = decode_block(bytes).map_err(|error| error.reason)?;
+        Ok(bind_block(header, hash))
+    } else {
+        decode_legacy_block(bytes, hash).map_err(|error| error.reason)
+    }
+}
+
+fn decode_migration_commitment(
+    id: H256,
+    bytes: &[u8],
+) -> Result<irys_types::CommitmentTransaction, &'static str> {
+    use crate::compact_row::{bind_commitment, decode_commitment, decode_legacy_commitment};
+
+    if storage_tag_is_new(bytes) {
+        let tx = decode_commitment(bytes).map_err(|error| error.reason)?;
+        Ok(bind_commitment(tx, id))
+    } else {
+        decode_legacy_commitment(bytes, id).map_err(|error| error.reason)
+    }
+}
+
 fn validate_consensus_rows(consensus: &DatabaseEnv) -> eyre::Result<()> {
     read_without_timeout(consensus, validate_consensus_rows_in_tx)
 }
 
-fn check_tagged_row(
-    table: &'static str,
-    key: H256,
-    bytes: &[u8],
-    decode_and_bind: impl FnOnce(&[u8], H256) -> Result<(), &'static str>,
-) -> eyre::Result<()> {
-    if storage_tag_is_new(bytes) {
-        return Err(reject_stored_row(table, key, "new storage tag"));
-    }
-    decode_and_bind(bytes, key).map_err(|reason| reject_stored_row(table, key, reason))
-}
-
 fn check_block_bytes(hash: H256, bytes: &[u8]) -> eyre::Result<()> {
-    use crate::compact_row::{bind_block, decode_block};
-
-    check_tagged_row("IrysBlockHeaders", hash, bytes, |bytes, hash| {
-        let decoded = decode_block(bytes).map_err(|error| error.reason)?;
-        bind_block(decoded, hash).map_err(|error| error.reason)?;
-        Ok(())
-    })
+    decode_migration_block(hash, bytes)
+        .map(|_| ())
+        .map_err(|reason| reject_stored_row("IrysBlockHeaders", hash, reason))
 }
 
 fn check_commitment_bytes(id: H256, bytes: &[u8]) -> eyre::Result<()> {
-    use crate::compact_row::{bind_commitment, decode_commitment};
-
-    check_tagged_row("IrysCommitments", id, bytes, |bytes, id| {
-        let decoded = decode_commitment(bytes).map_err(|error| error.reason)?;
-        bind_commitment(decoded, id).map_err(|error| error.reason)?;
-        Ok(())
-    })
+    decode_migration_commitment(id, bytes)
+        .map(|_| ())
+        .map_err(|reason| reject_stored_row("IrysCommitments", id, reason))
 }
 
-/// Validates retained legacy `IrysBlockHeaders` (V1) and `IrysCommitments`
-/// (V1/V2) rows before migrating a pre-V5 database to V5.
+/// Validates `IrysBlockHeaders` and `IrysCommitments` rows before migrating a
+/// pre-V5 database to V5. Accepts both legacy V4 rows (to be rewritten) and
+/// already-rewritten storage-tagged rows (from an interrupted prior batch).
 fn validate_consensus_rows_in_tx<TX>(tx: &TX) -> eyre::Result<()>
 where
     TX: reth_db::transaction::DbTx,
@@ -828,7 +840,16 @@ pub fn database_contains_legacy_v1_ingress_proofs(consensus: &DatabaseEnv) -> ey
         for row in cursor.walk(None)? {
             let (key, header) = row?;
             let hash = key.key()?;
-            match legacy_v1_header_scan::has_ingress_proofs(header.raw_value()) {
+            let raw = header.raw_value();
+            if storage_tag_is_new(raw) {
+                // Already rewritten by an earlier V4→V5 batch; validate the
+                // storage-tagged bytes (which cannot carry V1 ingress proofs).
+                if let Err(error) = crate::compact_row::decode_block(raw) {
+                    return Err(reject_stored_row("IrysBlockHeaders", hash, error.reason));
+                }
+                continue;
+            }
+            match legacy_v1_header_scan::has_ingress_proofs(raw) {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(reason) => return Err(reject_stored_row("IrysBlockHeaders", hash, reason)),
@@ -1242,9 +1263,10 @@ fn read_consensus_version_only(consensus: &DatabaseEnv) -> eyre::Result<Option<D
 /// A compatible V0 database runs each migration through V5.
 ///
 /// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
-/// The V4→V5 migration validates retained legacy consensus rows (blocks and commitments),
-/// clears all cache tables and `IngressProofSweepCursor` in the cache env, and stamps both
-/// environments `V5`. A cache already at V5 is kept intact. Consensus still before the cache
+/// The V4→V5 migration validates and rewrites legacy consensus rows (blocks and
+/// commitments) in place into the storage-tagged layout, clears all cache tables
+/// and `IngressProofSweepCursor` in the cache env, and stamps both environments
+/// `V5`. A cache already at V5 is kept intact. Consensus still before the cache
 /// split (`< V4`) cannot be paired with a V5 cache: the old rows live in the consensus env,
 /// and neither a copy nor a skip keeps both layouts. That pair is refused before any write.
 /// A missing cache version stamp after consensus is at CURRENT is acceptable:
@@ -1694,17 +1716,28 @@ mod v3_to_v4 {
 
 /// V4 → V5: consolidated Fission schema migration.
 ///
-/// Clears all cache tables in the cache env (including any legacy
-/// `CachedIngressLeaves` table) and deletes `IngressProofSweepCursor`, then
-/// stamps both the cache env and the consensus env `V5` and syncs both.
-/// A cache already stamped `V5` is kept intact. `clear` drops rows without
-/// decoding them.
+/// Rewrites every legacy-encoded `IrysBlockHeaders` (V1, no proofs) and
+/// `IrysCommitments` (V1/V2) row in place into the storage-tagged layout in
+/// crash-safe, idempotent batches (skipping rows already rewritten before a
+/// crash). Then clears all cache tables in the cache env (including any legacy
+/// `CachedIngressLeaves` table) and deletes `IngressProofSweepCursor`, stamps
+/// both environments `V5`, and syncs both. A cache already stamped `V5` is kept
+/// intact.
 mod v4_to_v5 {
     use super::*;
+    use crate::compact_row::{
+        decode_legacy_block, decode_legacy_commitment, encode_block, encode_commitment,
+    };
     use crate::tables::{
         CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots, IngressProofs,
+        IrysBlockHeaders, IrysCommitments,
     };
+    use reth_db::cursor::DbCursorRO as _;
     use reth_db::mdbx::Error as MdbxError;
+    use reth_db_api::tables::{RawKey, RawTable, RawValue};
+
+    /// Cap on rows scanned per batch during in-place consensus table rewrite.
+    const BATCH_MAX_ROWS: usize = 10_000;
 
     /// Clears all cache tables, drops any legacy `CachedIngressLeaves` table,
     /// deletes `IngressProofSweepCursor`, and stamps the cache `V5` in one
@@ -1729,8 +1762,101 @@ mod v4_to_v5 {
         Ok(())
     }
 
+    /// Rewrite all legacy-encoded rows in `T` to the storage-tagged layout in
+    /// batches of up to `max_rows` scanned rows. Rows that already carry the
+    /// storage tag are skipped without error so a crash mid-migration resumes
+    /// idempotently.
+    pub(super) fn rewrite_table_limited<T>(
+        consensus: &DatabaseEnv,
+        table_name: &'static str,
+        max_rows: usize,
+        rewrite_legacy: impl Fn(H256, &[u8]) -> Result<Vec<u8>, &'static str>,
+    ) -> eyre::Result<usize>
+    where
+        T: reth_db::table::Table<Key = H256> + 'static,
+    {
+        let mut total_rewritten = 0_usize;
+        let mut last_key: Option<RawKey<H256>> = None;
+
+        loop {
+            let (to_write, batch_last_key, scanned) = read_without_timeout(consensus, |tx| {
+                let mut cursor = tx.cursor_read::<RawTable<T>>()?;
+                let mut walker = match last_key.clone() {
+                    Some(k) => cursor.walk(Some(k))?,
+                    None => cursor.walk(None)?,
+                };
+                // Inclusive walk: skip the last key from the previous batch.
+                if last_key.is_some() {
+                    walker.next().transpose()?;
+                }
+                let mut out: Vec<(RawKey<H256>, RawValue<T::Value>)> = Vec::new();
+                let mut batch_last: Option<RawKey<H256>> = None;
+                let mut count = 0_usize;
+
+                while count < max_rows {
+                    let Some(row) = walker.next() else {
+                        break;
+                    };
+                    let (raw_key, raw_val) = row?;
+                    count += 1;
+                    batch_last = Some(raw_key.clone());
+
+                    let bytes = raw_val.raw_value();
+                    if storage_tag_is_new(bytes) {
+                        continue;
+                    }
+                    let key = raw_key.key()?;
+                    let rewritten = rewrite_legacy(key, bytes)
+                        .map_err(|reason| reject_stored_row(table_name, key, reason))?;
+                    out.push((raw_key, RawValue::from_vec(rewritten)));
+                }
+                Ok((out, batch_last, count))
+            })?;
+
+            if scanned == 0 {
+                break;
+            }
+            last_key = batch_last_key;
+            if !to_write.is_empty() {
+                let batch_written = to_write.len();
+                consensus.update_eyre(|tx| {
+                    for (k, v) in to_write {
+                        tx.put::<RawTable<T>>(k, v)?;
+                    }
+                    Ok(())
+                })?;
+                total_rewritten += batch_written;
+            }
+            if scanned < max_rows {
+                break;
+            }
+        }
+
+        debug!(table = table_name, total_rewritten, "rewrote legacy rows");
+        Ok(total_rewritten)
+    }
+
     pub(super) fn migrate(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
         use reth_db::Database as _;
+
+        rewrite_table_limited::<IrysBlockHeaders>(
+            consensus,
+            "IrysBlockHeaders",
+            BATCH_MAX_ROWS,
+            |hash, bytes| {
+                let header = decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
+                Ok(encode_block(&header))
+            },
+        )?;
+        rewrite_table_limited::<IrysCommitments>(
+            consensus,
+            "IrysCommitments",
+            BATCH_MAX_ROWS,
+            |id, bytes| {
+                let tx = decode_legacy_commitment(bytes, id).map_err(|e| e.reason)?;
+                Ok(encode_commitment(&tx))
+            },
+        )?;
 
         let cache_version = cache.view(crate::cache_database_schema_version)??;
         if cache_version != Some(u32::from(DatabaseVersion::V5)) {
@@ -1741,7 +1867,8 @@ mod v4_to_v5 {
             crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
             Ok(())
         })?;
-        // SafeNoSync commits do not fsync. Ensure the V5 stamp is durable.
+        // SafeNoSync commits do not fsync. Ensure all rewritten rows and the V5
+        // stamp are durable.
         crate::db::sync_mdbx_env(consensus)?;
         debug!("V4 → V5 migration complete");
         Ok(())
@@ -2657,11 +2784,36 @@ mod tests {
                 None
             );
         }
+        // After V4->V5, both IrysBlockHeaders and IrysCommitments rows are rewritten
+        // in place to the storage-tagged layout and decode cleanly through the
+        // single-layout runtime decoder.
+        let expected_header = crate::compact_row::decode_legacy_block(&header_before, block_hash)
+            .expect("decode legacy header");
+        let rewritten_header_bytes = raw_value::<IrysBlockHeaders>(&p4.consensus, block_hash)?;
+        assert_ne!(
+            rewritten_header_bytes[0] & 0x80,
+            0,
+            "migrated header row must carry storage tag"
+        );
+        assert_eq!(rewritten_header_bytes, encode_block(&expected_header));
+        let rewritten_commitment_bytes =
+            raw_value::<IrysCommitments>(&p4.consensus, commitment_tx.id())?;
+        assert_ne!(
+            rewritten_commitment_bytes[0] & 0x80,
+            0,
+            "migrated commitment row must carry storage tag"
+        );
         assert_eq!(
-            raw_value::<IrysBlockHeaders>(&p4.consensus, block_hash)?,
-            header_before
+            rewritten_commitment_bytes,
+            encode_commitment(&commitment_tx)
         );
         let rtx = p4.consensus.tx()?;
+        assert_eq!(
+            rtx.get::<IrysBlockHeaders>(block_hash)?
+                .map(|s| s.into_value(block_hash))
+                .transpose()?,
+            Some(expected_header)
+        );
         assert_eq!(
             rtx.get::<IrysCommitments>(commitment_tx.id())?
                 .map(|s| s.into_value(commitment_tx.id()))
@@ -2816,17 +2968,150 @@ mod tests {
     }
 
     #[test]
+    fn v4_to_v5_crash_resume_is_idempotent_across_mixed_rows_and_batches() -> eyre::Result<()> {
+        let current = u32::from(DatabaseVersion::CURRENT);
+        let pair = DbPair::new();
+        pair.stamp(Some(DatabaseVersion::V4), Some(DatabaseVersion::V4));
+
+        // Seed 5 block headers (2 already rewritten as Layout::New, 3 still Layout::Legacy)
+        // and 5 commitments (2 already Layout::New, 3 still Layout::Legacy, mix of V1 & V2).
+        let mut expected_headers = Vec::new();
+        let mut expected_commitments = Vec::new();
+
+        pair.consensus.update_eyre(|tx| {
+            for i in 1_u8..=5 {
+                let hash = H256::repeat_byte(i);
+                let legacy_bytes = v5_header_bytes(hash, DataLedger::Publish, 0);
+                let header = crate::compact_row::decode_legacy_block(&legacy_bytes, hash)
+                    .expect("decode legacy fixture");
+                if i <= 2 {
+                    put_raw::<IrysBlockHeaders>(tx, hash, encode_block(&header))?;
+                } else {
+                    put_raw::<IrysBlockHeaders>(tx, hash, legacy_bytes)?;
+                }
+                expected_headers.push((hash, header));
+
+                let commitment = if i % 2 == 0 {
+                    CommitmentTransaction::V1(CommitmentV1WithMetadata {
+                        tx: CommitmentTransactionV1 {
+                            id: H256::repeat_byte(0x40 + i),
+                            ..Default::default()
+                        },
+                        metadata: CommitmentTransactionMetadata::new(),
+                    })
+                } else {
+                    let mut tx = CommitmentTransaction::new_stake(
+                        &ConsensusConfig::testing(),
+                        H256::repeat_byte(0x80 + i),
+                    );
+                    tx.set_id(H256::repeat_byte(0x80 + i));
+                    tx
+                };
+                let id = commitment.id();
+                if i <= 2 {
+                    put_raw::<IrysCommitments>(tx, id, encode_commitment(&commitment))?;
+                } else {
+                    put_legacy_row::<IrysCommitments>(tx, id, &commitment)?;
+                }
+                expected_commitments.push((id, commitment));
+            }
+            Ok(())
+        })?;
+
+        // Exercise multi-batch pagination directly (batch size 2 across 5 rows = 3 batches)
+        // on a subset before running full ensure_db_version_compatible.
+        let rewritten_headers = v4_to_v5::rewrite_table_limited::<IrysBlockHeaders>(
+            &pair.consensus,
+            "IrysBlockHeaders",
+            2,
+            |hash, bytes| {
+                let header =
+                    crate::compact_row::decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
+                Ok(encode_block(&header))
+            },
+        )?;
+        assert_eq!(rewritten_headers, 3);
+        // Re-running is a no-op (all 5 headers are now Layout::New).
+        let rewritten_headers_again = v4_to_v5::rewrite_table_limited::<IrysBlockHeaders>(
+            &pair.consensus,
+            "IrysBlockHeaders",
+            2,
+            |hash, bytes| {
+                let header =
+                    crate::compact_row::decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
+                Ok(encode_block(&header))
+            },
+        )?;
+        assert_eq!(rewritten_headers_again, 0);
+
+        // Now resume full V4 -> V5 migration (headers all New, commitments still mixed 2 New + 3 Legacy).
+        pair.check()?;
+        assert_eq!(pair.versions(), (Some(current), Some(current)));
+
+        // Every row on disk in both tables must carry the storage tag and decode cleanly.
+        let rtx = pair.consensus.tx()?;
+        for (hash, expected) in &expected_headers {
+            let raw = raw_value::<IrysBlockHeaders>(&pair.consensus, *hash)?;
+            assert_ne!(raw[0] & 0x80, 0, "header {hash:?} missing storage tag");
+            assert_eq!(raw, encode_block(expected));
+            assert_eq!(
+                rtx.get::<IrysBlockHeaders>(*hash)?
+                    .map(|s| s.into_value(*hash))
+                    .transpose()?,
+                Some(expected.clone())
+            );
+        }
+        for (id, expected) in &expected_commitments {
+            let raw = raw_value::<IrysCommitments>(&pair.consensus, *id)?;
+            assert_ne!(raw[0] & 0x80, 0, "commitment {id:?} missing storage tag");
+            assert_eq!(raw, encode_commitment(expected));
+            assert_eq!(
+                rtx.get::<IrysCommitments>(*id)?
+                    .map(|s| s.into_value(*id))
+                    .transpose()?,
+                Some(expected.clone())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_decompress_rejects_untagged_legacy_headers_and_commitments() {
+        let block_hash = H256::repeat_byte(0x33);
+        let legacy_header = v5_header_bytes(block_hash, DataLedger::Publish, 0);
+        assert_eq!(legacy_header[0] & 0x80, 0);
+        assert!(matches!(
+            CompactIrysBlockHeader::decompress(&legacy_header),
+            Err(DatabaseError::Decode)
+        ));
+
+        for commitment in [
+            crate::legacy_row_fixtures::commitment_v1(CommitmentTypeV1::Stake, U256::from(10_u64)),
+            CommitmentTransaction::new_stake(&ConsensusConfig::testing(), H256::repeat_byte(0x44)),
+        ] {
+            let mut legacy_bytes = Vec::new();
+            irys_types::Compact::to_compact(&commitment, &mut legacy_bytes);
+            assert_eq!(legacy_bytes[0] & 0x80, 0);
+            assert!(matches!(
+                crate::tables::CompactCommitment::decompress(&legacy_bytes),
+                Err(DatabaseError::Decode)
+            ));
+        }
+    }
+
+    #[test]
     fn legacy_header_truncation_fails_the_scan_and_the_row_check() {
         for (proofs, expected) in [(0_usize, false), (1, true)] {
-            let header = v5_header_bytes(
-                H256::repeat_byte(proofs as u8 + 1),
-                DataLedger::Publish,
-                proofs,
-            );
+            let hash = H256::repeat_byte(proofs as u8 + 1);
+            let header = v5_header_bytes(hash, DataLedger::Publish, proofs);
             assert!(header.len() > 2);
             for len in 0..header.len() {
                 assert!(
                     legacy_v1_header_scan::has_ingress_proofs(&header[..len]).is_err(),
+                    "{len}"
+                );
+                assert!(
+                    crate::compact_row::decode_legacy_block(&header[..len], hash).is_err(),
                     "{len}"
                 );
                 assert!(
@@ -2838,8 +3123,10 @@ mod tests {
                 legacy_v1_header_scan::has_ingress_proofs(&header).expect("full"),
                 expected
             );
+            // Runtime Decompress always rejects untagged legacy headers.
+            assert!(CompactIrysBlockHeader::decompress(&header).is_err());
             if proofs == 0 {
-                CompactIrysBlockHeader::decompress(&header).expect("full legacy header");
+                crate::compact_row::decode_legacy_block(&header, hash).expect("full legacy header");
             }
         }
     }
@@ -2941,11 +3228,10 @@ mod tests {
         tagged_h.block_hash = H256::repeat_byte(0x11);
         let tagged_h_bytes = encode_block(&tagged_h);
         assert_ne!(tagged_h_bytes[0] & 0x80, 0);
-        bind_block(
+        let _ = bind_block(
             decode_block(&tagged_h_bytes).expect("decode"),
             tagged_h.block_hash,
-        )
-        .expect("bind");
+        );
 
         let legacy_c =
             crate::legacy_row_fixtures::commitment_v1(CommitmentTypeV1::Stake, U256::from(10_u64));

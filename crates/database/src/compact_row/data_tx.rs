@@ -31,8 +31,8 @@ pub(crate) fn encode_data_tx(tx: &DataTransactionHeader) -> Vec<u8> {
 }
 
 pub(crate) fn decode_data_tx(bytes: &[u8]) -> RowResult<DataTransactionHeader> {
-    let (selector, rest) = read_selector(bytes)?;
-    if !selector.layout.is_new() || selector.version != 1 {
+    let (version, rest) = read_selector(bytes)?;
+    if version != 1 {
         return err("bad selector");
     }
     let mut reader = Reader::new(rest);
@@ -50,13 +50,13 @@ pub(crate) fn decode_data_tx(bytes: &[u8]) -> RowResult<DataTransactionHeader> {
         anchor: reader.hash()?,
         signer: reader.addr()?,
         data_root: DataRoot(reader.hash()?),
-        data_size: reader.u64_len(data_size_len, true)?,
-        prefix_size: reader.u64_len(prefix_size_len, true)?,
+        data_size: reader.u64_len(data_size_len)?,
+        prefix_size: reader.u64_len(prefix_size_len)?,
         term_fee: reader.fee()?,
-        ledger_id: reader.u32_len(ledger_len, true)?,
-        chain_id: reader.u64_len(chain_len, true)?,
+        ledger_id: reader.u32_len(ledger_len)?,
+        chain_id: reader.u64_len(chain_len)?,
         signature: reader.sig()?,
-        metadata_format: reader.u8_len(metadata_len, true)?,
+        metadata_format: reader.u8_len(metadata_len)?,
         perm_fee: reader.opt_fee(perm_present)?,
     };
     reader.finish()?;

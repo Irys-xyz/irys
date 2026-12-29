@@ -1,7 +1,7 @@
-//! Checked bytes for both row layouts.
+//! Checked bytes for storage-tagged rows.
 //!
-//! Counts are minimal unsigned varints. A legacy integer may keep leading
-//! zeros. A new integer must not. Fixed-width records check
+//! Counts are minimal unsigned varints. Integers must not keep leading zeros
+//! (except fixed-width proof group fields). Fixed-width records check
 //! `count <= remaining / stride` before allocation.
 
 use super::error::{RowResult, err, fail};
@@ -10,35 +10,16 @@ use irys_types::{
     UnixTimestamp, UnixTimestampMs,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Layout {
-    Legacy,
-    New,
-}
-
-impl Layout {
-    pub(crate) fn is_new(self) -> bool {
-        matches!(self, Self::New)
-    }
-}
-
-pub(crate) struct Selector {
-    pub(crate) version: u8,
-    pub(crate) layout: Layout,
-}
-
-pub(crate) fn read_selector(bytes: &[u8]) -> RowResult<(Selector, &[u8])> {
+pub(crate) fn read_selector(bytes: &[u8]) -> RowResult<(u8, &[u8])> {
     let (&byte, rest) = bytes.split_first().ok_or_else(|| fail("truncated"))?;
+    if byte & 0x80 == 0 {
+        return err("bad selector");
+    }
     let version = byte & 0x7F;
     if version != 1 && version != 2 {
         return err("bad selector");
     }
-    let layout = if byte & 0x80 == 0 {
-        Layout::Legacy
-    } else {
-        Layout::New
-    };
-    Ok((Selector { version, layout }, rest))
+    Ok((version, rest))
 }
 
 pub(crate) fn selector_byte(version: u8) -> u8 {
@@ -126,46 +107,49 @@ impl<'a> Reader<'a> {
         Ok(IrysSignature::new(Signature::new(r, s, parity == 1)))
     }
 
-    pub(crate) fn u64_len(&mut self, len: usize, canonical: bool) -> RowResult<u64> {
-        Ok(u64::from_be_bytes(pad(self.uint_bytes(len, 8, canonical)?)))
+    pub(crate) fn u64_len(&mut self, len: usize) -> RowResult<u64> {
+        Ok(u64::from_be_bytes(pad(self.uint_bytes(len, 8, true)?)))
     }
 
-    pub(crate) fn u32_len(&mut self, len: usize, canonical: bool) -> RowResult<u32> {
-        Ok(u32::from_be_bytes(pad(self.uint_bytes(len, 4, canonical)?)))
+    pub(crate) fn u32_len(&mut self, len: usize) -> RowResult<u32> {
+        Ok(u32::from_be_bytes(pad(self.uint_bytes(len, 4, true)?)))
     }
 
-    pub(crate) fn u8_len(&mut self, len: usize, canonical: bool) -> RowResult<u8> {
-        let bytes = self.uint_bytes(len, 1, canonical)?;
+    pub(crate) fn u32_padded(&mut self, len: usize) -> RowResult<u32> {
+        Ok(u32::from_be_bytes(pad(self.uint_bytes(len, 4, false)?)))
+    }
+
+    pub(crate) fn u8_len(&mut self, len: usize) -> RowResult<u8> {
+        let bytes = self.uint_bytes(len, 1, true)?;
         Ok(bytes.first().copied().unwrap_or(0))
     }
 
-    pub(crate) fn u128_len(&mut self, len: usize, canonical: bool) -> RowResult<u128> {
-        Ok(u128::from_be_bytes(pad(
-            self.uint_bytes(len, 16, canonical)?
-        )))
+    pub(crate) fn u128_len(&mut self, len: usize) -> RowResult<u128> {
+        Ok(u128::from_be_bytes(pad(self.uint_bytes(len, 16, true)?)))
     }
 
-    pub(crate) fn word(&mut self, len: usize, layout: Layout) -> RowResult<U256> {
-        if layout.is_new() {
-            if len > 32 {
-                return err("word length");
-            }
-            Ok(be_u256(self.uint_bytes(len, 32, true)?))
-        } else if len == 32 {
-            Ok(U256::from_be_bytes(self.array()?))
-        } else {
-            err("word length")
+    pub(super) fn u64_len_raw(&mut self, len: usize) -> RowResult<u64> {
+        Ok(u64::from_be_bytes(pad(self.uint_bytes(len, 8, false)?)))
+    }
+
+    pub(super) fn u8_len_raw(&mut self, len: usize) -> RowResult<u8> {
+        let bytes = self.uint_bytes(len, 1, false)?;
+        Ok(bytes.first().copied().unwrap_or(0))
+    }
+
+    pub(super) fn u128_len_raw(&mut self, len: usize) -> RowResult<u128> {
+        Ok(u128::from_be_bytes(pad(self.uint_bytes(len, 16, false)?)))
+    }
+
+    pub(crate) fn word(&mut self, len: usize) -> RowResult<U256> {
+        if len > 32 {
+            return err("word length");
         }
+        Ok(be_u256(self.uint_bytes(len, 32, true)?))
     }
 
-    pub(crate) fn timestamp_ms(
-        &mut self,
-        len: usize,
-        layout: Layout,
-    ) -> RowResult<UnixTimestampMs> {
-        Ok(UnixTimestampMs::from_millis(
-            self.u128_len(len, layout.is_new())?,
-        ))
+    pub(crate) fn timestamp_ms(&mut self, len: usize) -> RowResult<UnixTimestampMs> {
+        Ok(UnixTimestampMs::from_millis(self.u128_len(len)?))
     }
 
     pub(crate) fn cached_at(&mut self, len: usize) -> RowResult<UnixTimestamp> {
@@ -175,38 +159,56 @@ impl<'a> Reader<'a> {
         Ok(UnixTimestamp::from_secs(u64::from_be_bytes(self.array()?)))
     }
 
-    pub(crate) fn price(&mut self, layout: Layout) -> RowResult<IrysTokenPrice> {
-        let amount = if layout.is_new() {
-            let len = usize::from(self.u8()?);
-            if len > 32 {
-                return err("price length");
-            }
-            be_u256(self.uint_bytes(len, 32, true)?)
-        } else {
-            U256::from_be_bytes(self.array()?)
-        };
-        Ok(IrysTokenPrice::new(amount))
+    pub(crate) fn price(&mut self) -> RowResult<IrysTokenPrice> {
+        let len = usize::from(self.u8()?);
+        if len > 32 {
+            return err("price length");
+        }
+        Ok(IrysTokenPrice::new(be_u256(
+            self.uint_bytes(len, 32, true)?,
+        )))
     }
 
-    pub(crate) fn opt_u64(&mut self, present: bool, canonical: bool) -> RowResult<Option<u64>> {
+    pub(crate) fn opt_u64(&mut self, present: bool) -> RowResult<Option<u64>> {
         let Some(len) = self.opt_len(present, 8)? else {
             return Ok(None);
         };
-        Ok(Some(self.u64_len(len, canonical)?))
+        Ok(Some(self.u64_len(len)?))
     }
 
-    pub(crate) fn opt_u32(&mut self, present: bool, canonical: bool) -> RowResult<Option<u32>> {
+    pub(crate) fn opt_u32(&mut self, present: bool) -> RowResult<Option<u32>> {
         let Some(len) = self.opt_len(present, 4)? else {
             return Ok(None);
         };
-        Ok(Some(self.u32_len(len, canonical)?))
+        Ok(Some(self.u32_len(len)?))
     }
 
-    pub(crate) fn opt_u8(&mut self, present: bool, canonical: bool) -> RowResult<Option<u8>> {
+    pub(crate) fn opt_u8(&mut self, present: bool) -> RowResult<Option<u8>> {
         let Some(len) = self.opt_len(present, 1)? else {
             return Ok(None);
         };
-        Ok(Some(self.u8_len(len, canonical)?))
+        Ok(Some(self.u8_len(len)?))
+    }
+
+    pub(super) fn opt_u64_raw(&mut self, present: bool) -> RowResult<Option<u64>> {
+        let Some(len) = self.opt_len(present, 8)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.u64_len_raw(len)?))
+    }
+
+    pub(super) fn opt_u32_raw(&mut self, present: bool) -> RowResult<Option<u32>> {
+        let Some(len) = self.opt_len(present, 4)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.u32_padded(len)?))
+    }
+
+    pub(super) fn opt_u8_raw(&mut self, present: bool) -> RowResult<Option<u8>> {
+        let Some(len) = self.opt_len(present, 1)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.u8_len_raw(len)?))
     }
 
     pub(crate) fn opt_blob(&mut self, present: bool) -> RowResult<Option<Base64>> {
@@ -236,20 +238,13 @@ impl<'a> Reader<'a> {
         Ok(Some(fee))
     }
 
-    pub(crate) fn hashes(&mut self, layout: Layout) -> RowResult<Vec<H256>> {
+    pub(crate) fn hashes(&mut self) -> RowResult<Vec<H256>> {
         let count = self.varint()?;
-        let stride = if layout.is_new() { 32 } else { 33 };
-        if count > self.remaining() / stride {
+        if count > self.remaining() / 32 {
             return err("hash count");
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            if !layout.is_new() {
-                let len = self.varint()?;
-                if len != 32 {
-                    return err("hash length");
-                }
-            }
             out.push(self.hash()?);
         }
         Ok(out)

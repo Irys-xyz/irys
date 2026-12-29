@@ -76,8 +76,8 @@ fn read_proof_body(
     end_len: usize,
 ) -> RowResult<BlockIngressProofV2> {
     let signature = reader.sig()?;
-    let chunk_start = reader.u32_len(start_len, false)?;
-    let chunk_end = reader.u32_len(end_len, false)?;
+    let chunk_start = reader.u32_padded(start_len)?;
+    let chunk_end = reader.u32_padded(end_len)?;
     let ingress_root = IngressRoot(reader.hash()?);
     let anchor = reader.hash()?;
     Ok(BlockIngressProofV2 {

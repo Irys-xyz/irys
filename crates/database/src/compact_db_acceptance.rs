@@ -1,4 +1,4 @@
-//! Acceptance checks for the V5 dual reader.
+//! Acceptance checks for the V5 storage-tagged row codec and V4->V5 migration.
 
 use crate::compact_row::{
     bind_block, bind_data_tx, decode_block, decode_data_tx, encode_block, encode_data_tx,
@@ -107,22 +107,25 @@ fn compact_db_version_constants_key_binding_and_future_stamp() {
 }
 
 #[test]
-fn compact_db_v4_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<()> {
+fn compact_db_v4_legacy_bytes_are_rewritten_and_new_rows_use_the_tag() -> eyre::Result<()> {
     let pair = DbPair::open();
     let mut legacy = IrysBlockHeader::new_mock_header();
     legacy.block_hash = H256::repeat_byte(0x11);
     let mut legacy_bytes = Vec::new();
     Compact::to_compact(&legacy, &mut legacy_bytes);
     assert_eq!(legacy_bytes[0] & 0x80, 0);
-    put_raw::<IrysBlockHeaders>(&pair.consensus, legacy.block_hash, legacy_bytes.clone());
+    put_raw::<IrysBlockHeaders>(&pair.consensus, legacy.block_hash, legacy_bytes);
     pair.stamp(DatabaseVersion::V4, DatabaseVersion::V4);
+
+    let expected_rewritten = encode_block(&legacy);
+    assert_eq!(expected_rewritten[0] & 0x80, 0x80);
 
     let current = Some(u32::from(DatabaseVersion::CURRENT));
     for _ in 0..2 {
         ensure_db_version_compatible(&pair.consensus, &pair.cache)?;
         assert_eq!(
             get_raw::<IrysBlockHeaders>(&pair.consensus, legacy.block_hash),
-            legacy_bytes
+            expected_rewritten
         );
         assert_eq!(pair.stamps(), (current, current));
     }
@@ -137,7 +140,7 @@ fn compact_db_v4_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<
     );
     assert_eq!(
         get_raw::<IrysBlockHeaders>(&pair.consensus, legacy.block_hash),
-        legacy_bytes
+        expected_rewritten
     );
     let read = pair.consensus.view_eyre(|tx| {
         Ok((
@@ -154,7 +157,7 @@ fn compact_db_v4_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<
 }
 
 #[rstest]
-#[case::new_tag(0)]
+#[case::bad_new_selector(0)]
 #[case::id_mismatch(1)]
 #[case::v1_proof_header(2)]
 fn compact_db_v4_invalid_blocks_keep_stamps_and_bytes(#[case] kind: u8) {
@@ -162,8 +165,8 @@ fn compact_db_v4_invalid_blocks_keep_stamps_and_bytes(#[case] kind: u8) {
         0 => {
             let mut h = IrysBlockHeader::new_mock_header();
             h.block_hash = H256::repeat_byte(0x31);
-            let bytes = encode_block(&h);
-            assert_eq!(bytes[0] & 0x80, 0x80);
+            let mut bytes = encode_block(&h);
+            bytes[0] = 0x83; // unknown storage-tagged version
             (
                 h.block_hash,
                 bytes,
@@ -269,8 +272,7 @@ fn compact_db_term_fee_word_lengths_and_hash_list_boundaries_round_trip() {
             ..Default::default()
         });
         let bytes = encode_block(&header);
-        let bound =
-            bind_block(decode_block(&bytes).expect("decode"), header.block_hash).expect("bind");
+        let bound = bind_block(decode_block(&bytes).expect("decode"), header.block_hash);
         assert_eq!((&bound, encode_block(&bound)), (&header, bytes), "{count}");
     }
 }

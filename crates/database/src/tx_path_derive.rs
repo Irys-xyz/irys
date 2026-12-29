@@ -1121,7 +1121,6 @@ mod tests {
     use irys_types::{DatabaseVersion, H256List, IrysBlockHeader};
     use reth_db::mdbx::DatabaseArguments;
     use reth_db::transaction::DbTxMut as _;
-    use reth_db_api::tables::{RawKey, RawTable, RawValue};
 
     const CS: u64 = 32;
 
@@ -1193,17 +1192,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-    }
-
-    fn put_legacy_header<T: reth_db::table::Table<Key: Clone>>(
-        tx: &impl reth_db_api::transaction::DbTxMut,
-        key: T::Key,
-        value: &impl irys_types::Compact,
-    ) -> eyre::Result<()> {
-        let mut bytes = Vec::new();
-        irys_types::Compact::to_compact(value, &mut bytes);
-        tx.put::<RawTable<T>>(RawKey::new(key), RawValue::from_vec(bytes))?;
-        Ok(())
     }
 
     fn data_tree(size: u64) -> (H256, Vec<Vec<u8>>) {
@@ -1735,29 +1723,29 @@ mod tests {
         block.block_hash = hid(99);
         assert!(derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, CS).is_err());
 
-        // Legacy V1 block headers with tagged V5 data tx headers under CURRENT stamp derive the same path serially and in parallel.
-        let (_legacy_dir, legacy_db) = open_db();
+        // V1 block headers with tagged V5 data tx headers under CURRENT stamp derive the same path serially and in parallel.
+        let (_v5_dir, v5_db) = open_db();
         let txs = [tx_at(1, CS), tx_at(2, CS)];
         let blocks = [
             block_with(0, &[], 0, &[], 0),
             block_with(1, &txs, 2, &[], 0),
         ];
-        legacy_db.update_eyre(|tx| {
+        v5_db.update_eyre(|tx| {
             crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
             for h in &txs {
                 crate::insert_tx_header(tx, h)?;
             }
             for b in &blocks {
-                put_legacy_header::<IrysBlockHeaders>(tx, b.block_hash, b)?;
+                insert_block_header(tx, b)?;
                 insert_block_index_items_for_block(tx, b)?;
             }
             Ok(())
         })?;
-        ensure_offline_consensus_headers(&legacy_db)?;
-        let serial = derive_tx_path_at_offset(&legacy_db, DataLedger::Publish, 0, CS)?;
+        ensure_offline_consensus_headers(&v5_db)?;
+        let serial = derive_tx_path_at_offset(&v5_db, DataLedger::Publish, 0, CS)?;
         let pool = tx_path_derive_pool(2)?;
         let parallel =
-            derive_tx_path_at_offset_with(&legacy_db, DataLedger::Publish, 0, CS, Some(&pool))?;
+            derive_tx_path_at_offset_with(&v5_db, DataLedger::Publish, 0, CS, Some(&pool))?;
         assert_eq!(serial.tx_id, txs[0].id);
         assert_eq!(
             (
