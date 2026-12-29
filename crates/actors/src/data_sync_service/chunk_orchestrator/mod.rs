@@ -15,7 +15,7 @@ use crate::{
 };
 use irys_database::{
     DatabaseProvider, cached_chunk_by_chunk_offset, db::DatabaseProviderCacheExt as _,
-    ingress_proofs_by_tx_signer,
+    ingress_proofs_by_tx_signer, tables::CachedChunksIndex,
 };
 use irys_domain::{
     BlockTreeReadGuard, ChunkTimeRecord, ChunkType, StorageModule, WriteDataChunkError,
@@ -26,6 +26,7 @@ use irys_types::{
     hardfork_config::DataLedgerLookup,
 };
 use nodit::interval::ii;
+use reth_db::cursor::{DbCursorRO as _, DbDupCursorRO as _};
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map},
     sync::{
@@ -205,6 +206,11 @@ pub struct ChunkRequest {
     /// A response is checked against this snapshot, while the live placement
     /// is read only to decide whether a reorg moved it.
     pub(super) expected_placement: Option<ExpectedPlacement>,
+    /// Original peer-retry deadline preserved when local-cache draining wakes
+    /// a `Delayed` request ahead of `retry_at`. If the cache probe still misses
+    /// while peers remain exhausted, the request restores this exact deadline
+    /// instead of extending backoff and starving peer retries.
+    pub(crate) deferred_peer_retry_at: Option<Instant>,
 }
 
 impl ChunkRequest {
@@ -232,6 +238,7 @@ impl ChunkRequest {
         self.request_state = ChunkRequestState::Blocked(reason);
         self.excluded.clear();
         self.clear_local_miss();
+        self.deferred_peer_retry_at = None;
     }
 }
 
@@ -267,6 +274,38 @@ const MAX_IN_FLIGHT_LOCAL_SUBMIT_READS: usize = 2;
 /// Minimum gap between entropy-interval scans for an orchestrator without peers.
 const ENTROPY_PEER_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Max distinct `DataCommitment` roots inspected per tick during direct
+/// local-cache draining. Unplaced or already-`Data` roots are skipped in O(1)
+/// via `next_no_dup`, keeping per-tick overhead negligible.
+const MAX_CACHE_DRAIN_ROOTS_PER_TICK: usize = 64;
+
+/// Max `CachedChunksIndex` subkey entries inspected per tick during direct
+/// local-cache draining.
+const MAX_CACHE_DRAIN_ENTRIES_PER_TICK: usize = 256;
+
+/// Cursor over `CachedChunksIndex` for direct local-cache draining.
+///
+/// Walks locally cached commitments independently of the partition's `Entropy`
+/// interval scan so cached bodies drain to disk even when the partition has
+/// tens of thousands of fragmented un-uploaded `Entropy` gaps or continuous
+/// orphaned headers at the write frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheDrainCursor {
+    /// Start from the first key in `CachedChunksIndex`.
+    Start,
+    /// Resume scanning `TxChunkOffset` subkeys of `commitment` starting at the
+    /// first subkey `>= next_tx_offset` (and placement `start_offset >= min`
+    /// when `entry.index == next_tx_offset`, immune to earlier spans finishing).
+    AtOffset {
+        commitment: DataCommitment,
+        next_tx_offset: TxChunkOffset,
+        next_start_offset: Option<i32>,
+    },
+    /// Advance strictly past `commitment` to the next distinct key in
+    /// `CachedChunksIndex`.
+    AfterCommitment(DataCommitment),
+}
+
 /// Orchestrates efficient chunk downloading for a StorageModule's assigned data partition.
 ///
 /// Key responsibilities:
@@ -289,6 +328,10 @@ pub struct ChunkOrchestrator {
     /// `Coverage::Unclaimed` spans so negative peer hints only suppress
     /// network peer fetches, never local cache / local Submit fallback.
     local_scan_cursor: u32,
+    /// Bounded cursor over `CachedChunksIndex` for draining locally cached
+    /// chunk bodies directly to `Entropy` placements in this storage module
+    /// without being starved by un-uploaded frontier gaps or peer-fetch retries.
+    cache_drain_cursor: CacheDrainCursor,
     /// Rotating cursor across `Blocked(MissingDataRootIndex)` offsets so an
     /// unhealed prefix cannot starve ready higher offsets across re-arm probes.
     rearm_probe_cursor: u32,
@@ -400,6 +443,7 @@ impl ChunkOrchestrator {
             ready_offsets: Default::default(),
             scan_cursor: cursor,
             local_scan_cursor: cursor,
+            cache_drain_cursor: CacheDrainCursor::Start,
             rearm_probe_cursor: 0,
             in_flight_submit_reads: Arc::new(AtomicUsize::new(0)),
             next_local_submit_attempt_id: 0,
@@ -637,6 +681,87 @@ impl ChunkOrchestrator {
             !matches!(cr.request_state, ChunkRequestState::Completed)
         });
 
+        let max_chunk_offset = self.get_max_chunk_offset();
+        // `prepare_tick` checks the assignment, then drops that lock to read
+        // coverage. A reset can store None before this queue fill. Stop the
+        // fill; the requests already queued stay until the module is dropped.
+        let Some(pa) = self.storage_module.partition_assignment() else {
+            return;
+        };
+
+        let Some((max_chunk_offset, ledger_head)) = max_chunk_offset else {
+            // Still wake any previously-delayed offsets if any exist.
+            let due: Vec<_> = self
+                .chunk_requests
+                .iter()
+                .filter_map(|(&offset, request)| match request.request_state {
+                    ChunkRequestState::Delayed { retry_at } if retry_at <= now => Some(offset),
+                    _ => None,
+                })
+                .collect();
+            let wake_cap = self.free_hot_slots().div_ceil(2);
+            self.wake_delayed(due, wake_cap, now);
+            tracing::trace!(
+                "No chunk requests needed for ledger:{:?} slot_index:{:?}",
+                pa.ledger_id,
+                pa.slot_index
+            );
+            return;
+        };
+
+        let reverse = self.prioritizes_write_frontier();
+        // Answers describe one slot. After a move to another slot of the same
+        // ledger they say nothing about the new one. Reset before this tick's
+        // scan, even while hints are idle: a move repacks the partition.
+        if self.hint_slot != pa.slot_index {
+            self.assignee_intervals = AssigneeIntervals::new(HINT_FRONTIER_MARGIN);
+            self.hint_slot = pa.slot_index;
+            self.hints_idle = false;
+            self.local_scan_cursor = initial_scan_cursor(reverse);
+            self.cache_drain_cursor = CacheDrainCursor::Start;
+        }
+
+        let max_offset = *max_chunk_offset;
+
+        // Drain locally cached chunk bodies that map to migrated `Entropy`
+        // placements in this storage module BEFORE waking delayed peer retries
+        // or walking the blind `Entropy` scan. This guarantees that cached
+        // bodies in `irys_cache_data` flush to disk even when the partition
+        // has tens of thousands of fragmented un-uploaded `Entropy` gaps or
+        // continuous orphaned headers at the write frontier.
+        // When `free_hot_slots() == 0` because the hot queue is filled with
+        // peer-blocked `Pending` requests (`local_cache_miss == true`), reserve
+        // a bounded displacement budget so locally cached chunks can still be
+        // discovered and displace peer-blocked holes without exceeding
+        // `max_pending_chunk_requests`.
+        // Hot slots are reserved here, while the drained offsets are pushed to
+        // the front of `ready_offsets` *after* `max_offset` below so an
+        // un-uploaded frontier offset cannot head-of-line block local cache
+        // flushes when all peer slots are saturated.
+        let max_requests = self.config.data_sync.max_pending_chunk_requests as usize;
+        let free_slots = self.free_hot_slots();
+        // Term ledgers (`reverse == true`) and any multi-slot Publish config
+        // (`max_requests > 1`) use `div_ceil(2)` so local-cache draining cannot
+        // be starved at 1 free hot slot; a 1-slot Publish budget keeps `/ 2`
+        // to preserve its strict low-to-high scan order.
+        let base_budget = if reverse || max_requests > 1 {
+            free_slots.div_ceil(2)
+        } else {
+            free_slots / 2
+        };
+        let displacement_budget = if free_slots == 0 {
+            self.count_evictable_peer_blocked_pending()
+                .min(max_requests.div_ceil(4).max(1))
+        } else {
+            0
+        };
+        let cache_drain_budget = base_budget.max(displacement_budget);
+        let drained_local = if cache_drain_budget > 0 {
+            self.drain_local_cache_placements(max_offset, now, cache_drain_budget)
+        } else {
+            Vec::new()
+        };
+
         // A delayed offset becomes ready only after its monotonic deadline.
         // Peer exclusions and the cache-miss memo are cleared here, at the
         // beginning of a new attempt cycle, never in the same transition that
@@ -656,33 +781,6 @@ impl ChunkOrchestrator {
         let wake_cap = self.free_hot_slots().div_ceil(2);
         self.wake_delayed(due, wake_cap, now);
 
-        let max_chunk_offset = self.get_max_chunk_offset();
-        // `prepare_tick` checks the assignment, then drops that lock to read
-        // coverage. A reset can store None before this queue fill. Stop the
-        // fill; the requests already queued stay until the module is dropped.
-        let Some(pa) = self.storage_module.partition_assignment() else {
-            return;
-        };
-
-        let Some((max_chunk_offset, ledger_head)) = max_chunk_offset else {
-            tracing::trace!(
-                "No chunk requests needed for ledger:{:?} slot_index:{:?}",
-                pa.ledger_id,
-                pa.slot_index
-            );
-            return;
-        };
-
-        let reverse = self.prioritizes_write_frontier();
-        // Answers describe one slot. After a move to another slot of the same
-        // ledger they say nothing about the new one. Reset before this tick's
-        // scan, even while hints are idle: a move repacks the partition.
-        if self.hint_slot != pa.slot_index {
-            self.assignee_intervals = AssigneeIntervals::new(HINT_FRONTIER_MARGIN);
-            self.hint_slot = pa.slot_index;
-            self.hints_idle = false;
-            self.local_scan_cursor = initial_scan_cursor(reverse);
-        }
         let assignees = self.current_assignees();
         if !self.hints_idle {
             let hint_head = self.hint_head(*max_chunk_offset, ledger_head);
@@ -697,14 +795,15 @@ impl ChunkOrchestrator {
             .any(|peer| !assignees.contains(peer));
         let scan_assignees: &[IrysAddress] = if has_signer { &[] } else { &assignees };
 
-        let max_requests = self.config.data_sync.max_pending_chunk_requests as usize;
-        let max_offset = *max_chunk_offset;
         // Ready and in-flight work share the configured hot-work budget.
         // Delayed and Blocked entries do not consume it, otherwise a sparse
         // prefix could prevent discovery of later Entropy forever.
         let mut requests_to_add = self.free_hot_slots();
         // A full hot budget has nothing new to queue. Do not walk entropy intervals.
         if requests_to_add == 0 {
+            if !drained_local.is_empty() {
+                self.push_front_offsets(&drained_local);
+            }
             return;
         }
 
@@ -722,9 +821,16 @@ impl ChunkOrchestrator {
             && self.enqueue_pending(PartitionChunkOffset::from(max_offset), now, true)
         {
             requests_to_add = requests_to_add.saturating_sub(1);
-            if requests_to_add == 0 {
-                return;
-            }
+        }
+
+        // Place locally cached offsets at the absolute front of `ready_offsets`
+        // (ahead of `max_offset` and any peer-blocked offset) so `dispatch_next`
+        // flushes them to disk even when every peer slot is saturated.
+        if !drained_local.is_empty() {
+            self.push_front_offsets(&drained_local);
+        }
+        if requests_to_add == 0 {
+            return;
         }
 
         // Peer `Coverage::Unclaimed` hints only suppress network peer fetching,
@@ -800,10 +906,486 @@ impl ChunkOrchestrator {
             if let Some(request) = self.chunk_requests.get_mut(&offset) {
                 request.excluded.clear();
                 request.clear_local_miss();
+                request.deferred_peer_retry_at = None;
                 request.set_pending(now);
                 self.ready_offsets.push_back(offset);
             }
         }
+    }
+
+    /// Returns `(start_offset, tx_start, tx_end)` for every placement of
+    /// `commitment` in `self.storage_module` that overlaps `0..=effective_max`
+    /// and still has at least one live `ChunkType::Entropy` interval in that
+    /// overlap.
+    fn entropy_tx_spans_for_commitment(
+        &self,
+        commitment: DataCommitment,
+        effective_max: u32,
+    ) -> Vec<(i32, u32, u32)> {
+        let Ok(infos) = irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
+            self.storage_module.collect_data_root_infos(commitment)
+        }) else {
+            return Vec::new();
+        };
+        if infos.0.is_empty() {
+            return Vec::new();
+        }
+        let chunk_size = self.config.consensus_config().chunk_size.max(1);
+        // Deduplicate cross-submodule DataRootInfo entries before interval checks.
+        let mut raw_spans: Vec<(i32, u64)> = infos
+            .0
+            .into_iter()
+            .map(|info| (info.start_offset.0, info.data_size))
+            .collect();
+        raw_spans.sort_unstable();
+        raw_spans.dedup();
+        let intervals = self.storage_module.label_runs();
+        let mut spans = Vec::new();
+        for (start_offset, data_size) in raw_spans {
+            let chunk_count = data_size.div_ceil(chunk_size);
+            if chunk_count == 0 {
+                continue;
+            }
+            let Ok(last_tx_i64) = i64::try_from(chunk_count - 1) else {
+                continue;
+            };
+            let span_start = i64::from(start_offset);
+            let Some(span_end) = span_start.checked_add(last_tx_i64) else {
+                continue;
+            };
+            let clamped_start = span_start.max(0);
+            let clamped_end = span_end.min(i64::from(effective_max));
+            if clamped_start > clamped_end {
+                continue;
+            }
+            let (Ok(p_start), Ok(p_end)) =
+                (u32::try_from(clamped_start), u32::try_from(clamped_end))
+            else {
+                continue;
+            };
+            let has_entropy = intervals
+                .overlapping(ii(
+                    PartitionChunkOffset::from(p_start),
+                    PartitionChunkOffset::from(p_end),
+                ))
+                .any(|(_, chunk_type)| *chunk_type == ChunkType::Entropy);
+            if !has_entropy {
+                continue;
+            }
+            let (Ok(tx_start), Ok(tx_end)) = (
+                u32::try_from(clamped_start - span_start),
+                u32::try_from(clamped_end - span_start),
+            ) else {
+                continue;
+            };
+            spans.push((start_offset, tx_start, tx_end));
+        }
+        spans.sort_unstable();
+        spans.dedup();
+        spans
+    }
+
+    /// Count `Pending` requests that already missed local cache and are only
+    /// waiting for peer slots. These can be displaced by verified locally cached
+    /// offsets when the hot queue is full.
+    fn count_evictable_peer_blocked_pending(&self) -> usize {
+        self.chunk_requests
+            .values()
+            .filter(|req| {
+                matches!(req.request_state, ChunkRequestState::Pending) && req.local_cache_miss
+            })
+            .count()
+    }
+
+    /// Displace one peer-blocked `Pending` request (`local_cache_miss == true`)
+    /// not in `protected` to free a hot slot for a verified locally cached
+    /// offset, evicting the lowest-priority offset for the ledger's scan
+    /// direction. Returns the evicted offset if a slot was freed.
+    fn displace_one_peer_blocked_pending(
+        &mut self,
+        protected: &HashSet<PartitionChunkOffset>,
+    ) -> Option<PartitionChunkOffset> {
+        let candidates = self.chunk_requests.iter().filter_map(|(&offset, req)| {
+            (matches!(req.request_state, ChunkRequestState::Pending)
+                && req.local_cache_miss
+                && !protected.contains(&offset))
+            .then_some(offset)
+        });
+        let victim = if self.prioritizes_write_frontier() {
+            candidates.min()
+        } else {
+            candidates.max()
+        };
+        if let Some(victim) = victim {
+            self.chunk_requests.remove(&victim);
+        }
+        victim
+    }
+
+    /// Scans `CachedChunksIndex` subkeys of `commitment` starting at
+    /// `(start_tx_offset, start_min_offset)` and collects up to `*budget`
+    /// `Entropy` partition offsets ready to be drained from local cache,
+    /// bounding total `(tx_offset, placement)` probes to
+    /// `MAX_CACHE_DRAIN_ENTRIES_PER_TICK`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threads bounded cache-drain state across one commitment"
+    )]
+    fn drain_commitment_cached_offsets(
+        &mut self,
+        commitment: DataCommitment,
+        start_tx_offset: TxChunkOffset,
+        start_min_offset: Option<i32>,
+        active_spans: &[(i32, u32, u32)],
+        now: Instant,
+        now_tokio: tokio::time::Instant,
+        budget: &mut usize,
+        entries_inspected: &mut usize,
+        seen_drained: &mut HashSet<PartitionChunkOffset>,
+        remove_from_ready: &mut HashSet<PartitionChunkOffset>,
+        drained: &mut Vec<PartitionChunkOffset>,
+    ) {
+        let Some(min_tx_start) = active_spans.iter().map(|&(_, s, _)| s).min() else {
+            self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
+            return;
+        };
+        let Some(max_tx_end) = active_spans.iter().map(|&(_, _, e)| e).max() else {
+            self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
+            return;
+        };
+        let seek_tx = u32::from(start_tx_offset).max(min_tx_start);
+        if seek_tx > max_tx_end {
+            self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
+            return;
+        }
+        let entry_budget = MAX_CACHE_DRAIN_ENTRIES_PER_TICK.saturating_sub(*entries_inspected);
+        if entry_budget == 0 {
+            self.cache_drain_cursor = CacheDrainCursor::AtOffset {
+                commitment,
+                next_tx_offset: TxChunkOffset::from(seek_tx),
+                next_start_offset: if seek_tx == u32::from(start_tx_offset) {
+                    start_min_offset
+                } else {
+                    None
+                },
+            };
+            return;
+        }
+
+        let Ok((tx_offsets, exhausted_root)) = self.db.view_cache_eyre(|tx| {
+            let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
+            let mut tx_offsets = Vec::new();
+            let mut exhausted = false;
+            let mut entry_opt = cursor.seek_by_key_subkey(commitment, seek_tx)?;
+            while let Some(ref entry) = entry_opt {
+                if u32::from(entry.index) > max_tx_end {
+                    exhausted = true;
+                    break;
+                }
+                tx_offsets.push(entry.index);
+                if tx_offsets.len() >= entry_budget {
+                    break;
+                }
+                entry_opt = cursor.next_dup()?.map(|(_, e)| e);
+            }
+            if entry_opt.is_none() {
+                exhausted = true;
+            }
+            Ok((tx_offsets, exhausted))
+        }) else {
+            self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
+            return;
+        };
+
+        for tx_offset in &tx_offsets {
+            let raw_tx = u32::from(*tx_offset);
+            let min_start = if *tx_offset == start_tx_offset {
+                start_min_offset
+            } else {
+                None
+            };
+            for &(start_offset, tx_start, tx_end) in active_spans
+                .iter()
+                .filter(|&&(s, _, _)| min_start.is_none_or(|min| s >= min))
+            {
+                if *entries_inspected >= MAX_CACHE_DRAIN_ENTRIES_PER_TICK {
+                    self.cache_drain_cursor = CacheDrainCursor::AtOffset {
+                        commitment,
+                        next_tx_offset: *tx_offset,
+                        next_start_offset: Some(start_offset),
+                    };
+                    return;
+                }
+                *entries_inspected = entries_inspected.saturating_add(1);
+                if raw_tx < tx_start || raw_tx > tx_end {
+                    continue;
+                }
+                let Ok(p_raw) = u32::try_from(i64::from(start_offset) + i64::from(raw_tx)) else {
+                    continue;
+                };
+                let p_off = PartitionChunkOffset::from(p_raw);
+                if !self.is_entropy(p_off) || seen_drained.contains(&p_off) {
+                    continue;
+                }
+                enum DrainAction {
+                    InsertNew,
+                    WakeDelayed {
+                        deferred_peer_retry_at: Option<Instant>,
+                    },
+                    PromotePending,
+                }
+                let action = match self.chunk_requests.get(&p_off) {
+                    None => Some(DrainAction::InsertNew),
+                    Some(req) => {
+                        let cooling = req
+                            .local_miss_retry_at
+                            .is_some_and(|retry_at| now_tokio < retry_at);
+                        if cooling {
+                            None
+                        } else if let ChunkRequestState::Delayed { retry_at } = req.request_state {
+                            // Preserve `excluded` and `retry_at` when waking
+                            // ahead of `retry_at` so the wake only probes local
+                            // cache and neither hammers peers nor extends peer
+                            // backoff if the cached entry fails.
+                            Some(DrainAction::WakeDelayed {
+                                deferred_peer_retry_at: (retry_at > now).then_some(retry_at),
+                            })
+                        } else if matches!(req.request_state, ChunkRequestState::Pending) {
+                            Some(DrainAction::PromotePending)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let Some(action) = action else {
+                    continue;
+                };
+                if *budget == 0 {
+                    // Resume right at this `(tx_offset, start_offset)` on the next tick.
+                    self.cache_drain_cursor = CacheDrainCursor::AtOffset {
+                        commitment,
+                        next_tx_offset: *tx_offset,
+                        next_start_offset: Some(start_offset),
+                    };
+                    return;
+                }
+                // Inserting a new entry or waking a Delayed entry consumes a hot slot.
+                // If the hot budget is full, displace one peer-blocked Pending request.
+                if matches!(
+                    action,
+                    DrainAction::InsertNew | DrainAction::WakeDelayed { .. }
+                ) && self.free_hot_slots() == 0
+                {
+                    let Some(victim) = self.displace_one_peer_blocked_pending(seen_drained) else {
+                        *budget = 0;
+                        self.cache_drain_cursor = CacheDrainCursor::AtOffset {
+                            commitment,
+                            next_tx_offset: *tx_offset,
+                            next_start_offset: Some(start_offset),
+                        };
+                        return;
+                    };
+                    remove_from_ready.insert(victim);
+                }
+                match action {
+                    DrainAction::InsertNew => {
+                        self.chunk_requests.insert(
+                            p_off,
+                            ChunkRequest {
+                                excluded: HashSet::new(),
+                                request_state: ChunkRequestState::Pending,
+                                attempt_count: 0,
+                                retry_round: 0,
+                                ready_since: now,
+                                local_cache_miss: false,
+                                local_miss_retry_at: None,
+                                body_in_ingress: false,
+                                expected_placement: None,
+                                deferred_peer_retry_at: None,
+                            },
+                        );
+                    }
+                    DrainAction::WakeDelayed {
+                        deferred_peer_retry_at,
+                    } => {
+                        if let Some(req) = self.chunk_requests.get_mut(&p_off) {
+                            if deferred_peer_retry_at.is_none() {
+                                req.excluded.clear();
+                            }
+                            req.deferred_peer_retry_at = deferred_peer_retry_at;
+                            req.clear_local_miss();
+                            req.set_pending(now);
+                        }
+                    }
+                    DrainAction::PromotePending => {
+                        if let Some(req) = self.chunk_requests.get_mut(&p_off) {
+                            req.clear_local_miss();
+                        }
+                        remove_from_ready.insert(p_off);
+                    }
+                }
+                seen_drained.insert(p_off);
+                drained.push(p_off);
+                *budget -= 1;
+            }
+        }
+
+        if exhausted_root {
+            self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
+        } else if let Some(next_tx) = tx_offsets
+            .last()
+            .and_then(|last| u32::from(*last).checked_add(1))
+        {
+            self.cache_drain_cursor = CacheDrainCursor::AtOffset {
+                commitment,
+                next_tx_offset: TxChunkOffset::from(next_tx),
+                next_start_offset: None,
+            };
+        } else {
+            self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
+        }
+    }
+
+    /// Bounded direct local-cache drain: walks `CachedChunksIndex` starting at
+    /// `self.cache_drain_cursor`, reserves hot slots in `chunk_requests` for
+    /// cached chunks that map to migrated `Entropy` placements in this storage
+    /// module, and returns them sorted in scan order so the caller can push
+    /// them to the front of `ready_offsets` ahead of frontier / peer-blocked
+    /// work.
+    fn drain_local_cache_placements(
+        &mut self,
+        max_offset: u32,
+        now: Instant,
+        mut budget: usize,
+    ) -> Vec<PartitionChunkOffset> {
+        let Some(last_valid) = self
+            .storage_module
+            .partition_chunks()
+            .checked_sub(1)
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        else {
+            return Vec::new();
+        };
+        let effective_max = max_offset.min(last_valid);
+        let now_tokio = tokio::time::Instant::now();
+        let mut entries_inspected = 0_usize;
+        let mut seen_drained = HashSet::new();
+        let mut remove_from_ready = HashSet::new();
+        let mut drained = Vec::new();
+
+        // If we stopped mid-root on the previous tick, finish that root first.
+        if let CacheDrainCursor::AtOffset {
+            commitment,
+            next_tx_offset,
+            next_start_offset,
+        } = self.cache_drain_cursor
+        {
+            let active_spans = self.entropy_tx_spans_for_commitment(commitment, effective_max);
+            if active_spans.is_empty() {
+                self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
+            } else {
+                self.drain_commitment_cached_offsets(
+                    commitment,
+                    next_tx_offset,
+                    next_start_offset,
+                    &active_spans,
+                    now,
+                    now_tokio,
+                    &mut budget,
+                    &mut entries_inspected,
+                    &mut seen_drained,
+                    &mut remove_from_ready,
+                    &mut drained,
+                );
+            }
+        }
+
+        if budget > 0
+            && entries_inspected < MAX_CACHE_DRAIN_ENTRIES_PER_TICK
+            && !matches!(self.cache_drain_cursor, CacheDrainCursor::AtOffset { .. })
+        {
+            let start_cursor = self.cache_drain_cursor;
+            let Ok((commitments, reached_end)) = self.db.view_cache_eyre(|tx| {
+                let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
+                let mut current = match start_cursor {
+                    CacheDrainCursor::Start => cursor.first()?,
+                    CacheDrainCursor::AfterCommitment(prev) => match cursor.seek(prev)? {
+                        Some((key, _)) if key == prev => cursor.next_no_dup()?,
+                        other => other,
+                    },
+                    CacheDrainCursor::AtOffset { .. } => unreachable!(),
+                };
+                let mut keys = Vec::with_capacity(MAX_CACHE_DRAIN_ROOTS_PER_TICK);
+                while let Some((key, _)) = current {
+                    keys.push(key);
+                    if keys.len() >= MAX_CACHE_DRAIN_ROOTS_PER_TICK {
+                        break;
+                    }
+                    current = cursor.next_no_dup()?;
+                }
+                let reached_end = current.is_none();
+                Ok((keys, reached_end))
+            }) else {
+                if !remove_from_ready.is_empty() {
+                    self.ready_offsets
+                        .retain(|offset| !remove_from_ready.contains(offset));
+                }
+                if !drained.is_empty() {
+                    self.sort_in_scan_order(&mut drained);
+                }
+                return drained;
+            };
+
+            let mut processed_all = true;
+            for commitment in commitments {
+                if budget == 0 || entries_inspected >= MAX_CACHE_DRAIN_ENTRIES_PER_TICK {
+                    processed_all = false;
+                    break;
+                }
+                let active_spans = self.entropy_tx_spans_for_commitment(commitment, effective_max);
+                if active_spans.is_empty() {
+                    self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
+                    continue;
+                }
+                self.drain_commitment_cached_offsets(
+                    commitment,
+                    TxChunkOffset::from(0),
+                    None,
+                    &active_spans,
+                    now,
+                    now_tokio,
+                    &mut budget,
+                    &mut entries_inspected,
+                    &mut seen_drained,
+                    &mut remove_from_ready,
+                    &mut drained,
+                );
+                if matches!(self.cache_drain_cursor, CacheDrainCursor::AtOffset { .. }) {
+                    processed_all = false;
+                    break;
+                }
+            }
+            if processed_all && reached_end {
+                self.cache_drain_cursor = CacheDrainCursor::Start;
+            }
+        }
+
+        // Remove promoted and displaced offsets from `ready_offsets` so
+        // repeated ticks never accumulate duplicates or stale evicted entries.
+        if !remove_from_ready.is_empty() {
+            self.ready_offsets
+                .retain(|offset| !remove_from_ready.contains(offset));
+        }
+
+        if !drained.is_empty() {
+            debug!(
+                ledger_id = self.ledger_id,
+                drained.count = drained.len(),
+                "data sync drained locally cached offsets ahead of entropy scan"
+            );
+            self.sort_in_scan_order(&mut drained);
+        }
+        drained
     }
 
     fn local_available_offsets(
@@ -1240,6 +1822,7 @@ impl ChunkOrchestrator {
             local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
+            deferred_peer_retry_at: None,
         });
         if at_front {
             self.ready_offsets.push_front(chunk_offset);
@@ -1314,9 +1897,37 @@ impl ChunkOrchestrator {
             }
 
             if all_peers_exhausted {
-                metrics::record_data_sync_peers_exhausted(self.ledger_id);
-                self.delay_request(chunk_offset, Instant::now());
-                continue;
+                let now = Instant::now();
+                if let Some(orig_retry_at) = self
+                    .chunk_requests
+                    .get_mut(&chunk_offset)
+                    .and_then(|req| req.deferred_peer_retry_at.take())
+                {
+                    if orig_retry_at > now {
+                        // Early local-cache wake missed while peer backoff was
+                        // still active: restore the original deadline without
+                        // extending backoff and cool local-cache wakes until
+                        // `orig_retry_at` so a broken cached row does not spin.
+                        if let Some(req) = self.chunk_requests.get_mut(&chunk_offset) {
+                            req.request_state = ChunkRequestState::Delayed {
+                                retry_at: orig_retry_at,
+                            };
+                            let remaining = orig_retry_at.saturating_duration_since(now);
+                            req.local_miss_retry_at = Some(tokio::time::Instant::now() + remaining);
+                        }
+                        self.trim_delayed_requests();
+                        continue;
+                    }
+                    // The original peer-retry deadline has now elapsed: clear
+                    // exclusions and proceed to peer selection.
+                    if let Some(req) = self.chunk_requests.get_mut(&chunk_offset) {
+                        req.excluded.clear();
+                    }
+                } else {
+                    metrics::record_data_sync_peers_exhausted(self.ledger_id);
+                    self.delay_request(chunk_offset, now);
+                    continue;
+                }
             }
 
             let peer_address = self.chunk_requests.get(&chunk_offset).and_then(|req| {
@@ -1845,6 +2456,7 @@ impl ChunkOrchestrator {
                 retry_at: now + LOCAL_MISS_RETRY_DELAY,
             };
             request.excluded.clear();
+            request.deferred_peer_retry_at = None;
         }
         self.trim_delayed_requests();
     }
@@ -1965,6 +2577,11 @@ impl ChunkOrchestrator {
         request.request_state = ChunkRequestState::Delayed {
             retry_at: now + delay,
         };
+        request.deferred_peer_retry_at = None;
+        if request.local_cache_miss && request.local_miss_retry_at.is_none() {
+            request.local_miss_retry_at =
+                Some(tokio::time::Instant::now() + LOCAL_MISS_RETRY_DELAY);
+        }
         metrics::record_data_sync_retry_delay(self.ledger_id, delay);
         self.trim_delayed_requests();
     }
@@ -2267,6 +2884,7 @@ impl ChunkOrchestrator {
         request.request_state = ChunkRequestState::Requested(peer_addr, start_instant);
         request.body_in_ingress = false;
         request.expected_placement = expected_placement;
+        request.deferred_peer_retry_at = None;
 
         let chunk_fetcher = self.chunk_fetcher.clone();
         let tx = self.service_senders.data_sync.clone();

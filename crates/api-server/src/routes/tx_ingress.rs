@@ -4,10 +4,11 @@ use crate::{
 };
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
+use irys_actors::HttpChunkEnqueueError;
 use irys_actors::mempool_service::{MempoolServiceMessage, TxIngressError};
 use irys_types::{IrysTransaction, SendTraced as _, Traced};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{Semaphore, mpsc::UnboundedSender, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc::UnboundedSender, oneshot};
 
 /// Bounds the ingress messages that the mempool has not yet handled. A permit is held until the
 /// mempool replies or drops the message, so a reply timeout or a client disconnect does not free
@@ -18,13 +19,75 @@ pub const MAX_IN_FLIGHT_TX_INGRESS: usize = 256;
 /// to free the client and permit before typical HTTP client timeouts.
 pub const MEMPOOL_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(super) fn check_data_tx_cache_watermark(
+    data_size: u64,
+    cache_watermark_reached: bool,
+) -> Result<(), ApiError> {
+    if data_size > 0 && cache_watermark_reached {
+        return Err((
+            HttpChunkEnqueueError::CacheFull.to_string(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+            .into());
+    }
+    Ok(())
+}
+
+fn acquire_tx_ingress_permit(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    Arc::clone(admission).try_acquire_owned().map_err(|_| {
+        tracing::warn!("API: tx ingress admission limit reached");
+        ApiError::from((
+            "Too many transactions in flight. Please try again later.",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ))
+    })
+}
+
+/// Runs `check` on the blocking pool while owning `permit` inside the blocking
+/// task so cancelling the caller future cannot release the permit before the
+/// blocking read finishes.
+async fn run_watermark_check_with_permit(
+    permit: OwnedSemaphorePermit,
+    check: impl FnOnce() -> bool + Send + 'static,
+) -> Result<(OwnedSemaphorePermit, bool), ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let reached = check();
+        (permit, reached)
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!("API: cache watermark check task failed: {}", err);
+        ApiError::from((
+            "Failed to check chunk cache watermark",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ))
+    })
+}
+
 pub(super) async fn ingest_transaction(
     state: &ApiState,
     tx: IrysTransaction,
 ) -> Result<HttpResponse, ApiError> {
+    let mut permit = acquire_tx_ingress_permit(&state.tx_ingress_admission)?;
+    if let IrysTransaction::Data(ref data_tx) = tx
+        && data_tx.data_size > 0
+    {
+        // `cache_watermark_reached` opens a cache MDBX read transaction: keep it
+        // off the Actix worker while holding the admission permit inside the
+        // blocking task so cancellation cannot release the permit early.
+        let ingress_state = state.chunk_ingress_state.clone();
+        let (returned_permit, cache_watermark_reached) =
+            run_watermark_check_with_permit(permit, move || {
+                ingress_state.cache_watermark_reached()
+            })
+            .await?;
+        check_data_tx_cache_watermark(data_tx.data_size, cache_watermark_reached)?;
+        permit = returned_permit;
+    }
+
     let is_commitment = matches!(tx, IrysTransaction::Commitment(_));
-    let result = ingest_via_mempool(
-        &state.tx_ingress_admission,
+    let result = ingest_via_mempool_with_permit(
+        permit,
         &state.mempool_service,
         MEMPOOL_REPLY_TIMEOUT,
         |reply| match tx {
@@ -178,20 +241,29 @@ fn ingress_error_response(
 /// Returns 503 without queueing when no admission permit is free, or when the mempool
 /// does not reply within `reply_timeout`. The permit is held until the mempool replies or
 /// drops the message, also after a timeout.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "ingest_transaction acquires the permit before the cache watermark check; tests exercise the combined helper directly"
+    )
+)]
 pub(crate) async fn ingest_via_mempool(
     admission: &Arc<Semaphore>,
     mempool: &UnboundedSender<Traced<MempoolServiceMessage>>,
     reply_timeout: Duration,
     build_message: impl FnOnce(oneshot::Sender<Result<(), TxIngressError>>) -> MempoolServiceMessage,
 ) -> Result<Result<(), TxIngressError>, ApiError> {
-    let permit = Arc::clone(admission).try_acquire_owned().map_err(|_| {
-        tracing::warn!("API: tx ingress admission limit reached");
-        ApiError::from((
-            "Too many transactions in flight. Please try again later.",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ))
-    })?;
+    let permit = acquire_tx_ingress_permit(admission)?;
+    ingest_via_mempool_with_permit(permit, mempool, reply_timeout, build_message).await
+}
 
+async fn ingest_via_mempool_with_permit(
+    permit: OwnedSemaphorePermit,
+    mempool: &UnboundedSender<Traced<MempoolServiceMessage>>,
+    reply_timeout: Duration,
+    build_message: impl FnOnce(oneshot::Sender<Result<(), TxIngressError>>) -> MempoolServiceMessage,
+) -> Result<Result<(), TxIngressError>, ApiError> {
     let (reply_tx, reply_rx) = oneshot::channel();
     if let Err(err) = mempool.send_traced(build_message(reply_tx)) {
         tracing::error!("API: {}", err);
@@ -386,5 +458,40 @@ mod tests {
         assert!(result.is_ok());
         replier.await.expect("replier");
         assert_eq!(admission.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn watermark_check_holds_permit_across_cancellation() {
+        let admission = Arc::new(Semaphore::new(1));
+        let permit = acquire_tx_ingress_permit(&admission).expect("permit");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let fut = run_watermark_check_with_permit(permit, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            true
+        });
+        let handle = tokio::spawn(fut);
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .expect("join")
+            .expect("blocking check started");
+
+        // Cancel the awaiting task while the blocking watermark read is paused.
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(
+            admission.available_permits(),
+            0,
+            "permit must remain held until the blocking watermark read completes"
+        );
+
+        release_tx.send(()).expect("release blocking check");
+        let _permit = tokio::time::timeout(Duration::from_secs(5), admission.acquire())
+            .await
+            .expect("permit freed once blocking watermark check exits")
+            .expect("semaphore open");
     }
 }

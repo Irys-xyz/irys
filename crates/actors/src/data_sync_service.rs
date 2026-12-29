@@ -2402,6 +2402,7 @@ mod tests {
                     local_miss_retry_at: None,
                     body_in_ingress: false,
                     expected_placement,
+                    deferred_peer_retry_at: None,
                 },
             );
     }
