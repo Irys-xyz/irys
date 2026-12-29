@@ -833,10 +833,13 @@ impl InnerCacheTask {
             let status = irys_domain::trace_index_read(irys_domain::CACHE_RECLAIM, || {
                 Self::local_chunk_placement_status(&storage_modules, root, &cached_offsets)
             });
-            let ChunkPlacementStatus {
-                placed,
-                unpersisted,
-            } = match status {
+            let (
+                ChunkPlacementStatus {
+                    placed,
+                    mut unpersisted,
+                },
+                submit_superseded_candidates,
+            ) = match status {
                 Ok(status) => status,
                 Err(error) => {
                     tally.unreadable += count;
@@ -851,6 +854,20 @@ impl InnerCacheTask {
             if migration != RootMigration::Migrated {
                 tally.record_unmigrated(migration, count, u64::try_from(placed.len())?);
                 continue;
+            }
+            if !submit_superseded_candidates.is_empty() {
+                // Verify per-transaction durability before letting a durable
+                // Publish placement supersede an unpersisted Submit placement,
+                // so both `HoldOnly` and `Reclaim` keep bodies owed by an
+                // independent unpromoted Submit tx sharing this commitment.
+                let still_owed = self.assigned_unpersisted_offsets_for_supersede(
+                    root,
+                    &submit_superseded_candidates,
+                    &storage_modules,
+                    effective_migration_height,
+                    &mut span_cache,
+                )?;
+                unpersisted.extend(still_owed);
             }
             let durable: BTreeSet<_> = placed.difference(&unpersisted).copied().collect();
             let not_durable = u64::try_from(cached_offsets.difference(&durable).count())?;
@@ -1394,11 +1411,19 @@ impl InnerCacheTask {
         })
     }
 
+    /// Returns `(status, submit_superseded_candidates)`.
+    ///
+    /// Offsets in `submit_superseded_candidates` are unpersisted in a local
+    /// `Submit` module while durably persisted in at least one local `Publish`
+    /// module (with no unpersisted local `Publish` placement). Callers must
+    /// verify them per-transaction via
+    /// [`Self::assigned_unpersisted_offsets_for_supersede`] before treating
+    /// them as durable.
     fn local_chunk_placement_status(
         storage_modules: &[Arc<irys_domain::StorageModule>],
         root: DataCommitment,
         offsets: &BTreeSet<TxChunkOffset>,
-    ) -> eyre::Result<ChunkPlacementStatus> {
+    ) -> eyre::Result<(ChunkPlacementStatus, BTreeSet<TxChunkOffset>)> {
         let mut combined = ChunkPlacementStatus::default();
         let mut publish_placed = BTreeSet::new();
         let mut publish_unpersisted = BTreeSet::new();
@@ -1427,20 +1452,20 @@ impl InnerCacheTask {
                 }
             }
         }
-        // Once a chunk is durably persisted in Publish (placed in at least one
-        // local Publish module with no unpersisted local Publish placement),
-        // Submit staging has been superseded and must not pin the cached body.
         combined
             .unpersisted
             .extend(publish_unpersisted.iter().copied());
+        let mut submit_superseded_candidates = BTreeSet::new();
         for offset in submit_unpersisted {
             let durable_in_publish =
                 publish_placed.contains(&offset) && !publish_unpersisted.contains(&offset);
-            if !durable_in_publish {
+            if durable_in_publish {
+                submit_superseded_candidates.insert(offset);
+            } else {
                 combined.unpersisted.insert(offset);
             }
         }
-        Ok(combined)
+        Ok((combined, submit_superseded_candidates))
     }
 
     /// Offsets whose every local placement is still persisted. An unreadable
@@ -1455,18 +1480,19 @@ impl InnerCacheTask {
         let mut confirmed = Vec::with_capacity(batch.len());
         for (root, offsets) in batch {
             let still = Self::local_chunk_placement_status(storage_modules, *root, offsets)
-                .and_then(|mut status| {
+                .and_then(|(mut status, submit_superseded_candidates)| {
                     status
                         .placed
                         .retain(|offset| !status.unpersisted.contains(offset));
                     // Reopen can drop an unwritten placement's index row. A
                     // persisted sibling must not hide that assigned hole.
-                    let owed = self.assigned_unpersisted_offsets(
+                    let owed = self.assigned_unpersisted_offsets_inner(
                         *root,
                         &status.placed,
                         storage_modules,
                         migration_height,
                         span_cache,
+                        !submit_superseded_candidates.is_empty(),
                     )?;
                     status.placed.retain(|offset| !owed.contains(offset));
                     Ok(status.placed)
@@ -1501,6 +1527,43 @@ impl InnerCacheTask {
         migration_height: u64,
         span_cache: &mut PruneSpanCache,
     ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
+        self.assigned_unpersisted_offsets_inner(
+            data_commitment,
+            candidates,
+            storage_modules,
+            migration_height,
+            span_cache,
+            false,
+        )
+    }
+
+    fn assigned_unpersisted_offsets_for_supersede(
+        &self,
+        data_commitment: DataCommitment,
+        candidates: &BTreeSet<TxChunkOffset>,
+        storage_modules: &[Arc<irys_domain::StorageModule>],
+        migration_height: u64,
+        span_cache: &mut PruneSpanCache,
+    ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
+        self.assigned_unpersisted_offsets_inner(
+            data_commitment,
+            candidates,
+            storage_modules,
+            migration_height,
+            span_cache,
+            true,
+        )
+    }
+
+    fn assigned_unpersisted_offsets_inner(
+        &self,
+        data_commitment: DataCommitment,
+        candidates: &BTreeSet<TxChunkOffset>,
+        storage_modules: &[Arc<irys_domain::StorageModule>],
+        migration_height: u64,
+        span_cache: &mut PruneSpanCache,
+        require_resolved_submit: bool,
+    ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
         #[cfg(test)]
         let _timer = prune_timing::AssignmentTimer::start();
         let mut keep = BTreeSet::new();
@@ -1513,10 +1576,12 @@ impl InnerCacheTask {
         });
         let resolved =
             self.resolve_root_ledger_spans(data_commitment, migration_height, span_cache)?;
-        if resolved.has_unresolved_publish {
-            // Cannot rule out a live or local Publish placement until the
-            // promotion span resolves; keep every candidate offset
-            // conservatively even when no local storage modules are assigned.
+        if resolved.has_unresolved_publish
+            || (require_resolved_submit && resolved.has_unresolved_submit)
+        {
+            // Cannot rule out a live or local Publish placement (or an
+            // unresolved Submit span when deciding whether Publish may
+            // supersede Submit); keep every candidate offset conservatively.
             return Ok(candidates.clone());
         }
         if !has_assigned_module || resolved.spans.is_empty() {
@@ -1714,6 +1779,7 @@ impl InnerCacheTask {
             .collect();
         let mut spans = Vec::new();
         let mut has_unresolved_publish = tree_snapshot.has_gap_above(migrated_tip);
+        let mut has_unresolved_submit = tree_snapshot.has_gap_above(migrated_tip);
         for header in &headers {
             let canonical_promoted = unmigrated_promotions.get(&header.id).copied();
             evaluated_txs.insert(
@@ -1728,14 +1794,19 @@ impl InnerCacheTask {
             {
                 if let Some(span) = self.tx_span_in_block(header.id, ledger, height, span_cache)? {
                     spans.push(span);
-                } else if ledger == DataLedger::Publish && header.data_size > 0 {
-                    has_unresolved_publish = true;
+                } else if header.data_size > 0 {
+                    match ledger {
+                        DataLedger::Publish => has_unresolved_publish = true,
+                        DataLedger::Submit => has_unresolved_submit = true,
+                        _ => {}
+                    }
                 }
             }
         }
         Ok(RootLedgerSpans {
             spans,
             has_unresolved_publish,
+            has_unresolved_submit,
             evaluated_txs,
         })
     }
@@ -2702,6 +2773,7 @@ struct RootLedgerSpans {
     /// has not migrated its header into `IrysDataTxHeaders` yet). Callers must
     /// conservatively retain the root/bodies without synthesizing a slot index.
     has_unresolved_publish: bool,
+    has_unresolved_submit: bool,
     /// Per-tx inclusion/promotion heights evaluated for every txid in
     /// `CachedDataRoot.txid_set` at scan time.
     evaluated_txs: BTreeMap<H256, EvaluatedTxMigration>,
@@ -7193,7 +7265,7 @@ mod tests {
             Arc::clone(&submit_sm),
             Arc::clone(&publish_sm),
         ])));
-        let status = InnerCacheTask::local_chunk_placement_status(
+        let (status, superseded) = InnerCacheTask::local_chunk_placement_status(
             &combined_guard.read(),
             data_key,
             &offsets,
@@ -7201,8 +7273,9 @@ mod tests {
         assert_eq!(status.placed, offsets);
         assert!(
             status.unpersisted.is_empty(),
-            "durable Publish must supersede unpersisted Submit placement"
+            "durable Publish must mark unpersisted Submit as a supersede candidate"
         );
+        assert_eq!(superseded, offsets);
 
         let (task, _) = default_task(
             db.clone(),
@@ -7239,12 +7312,13 @@ mod tests {
             Arc::clone(&publish_sm),
             Arc::clone(&publish_unpersisted_sm),
         ];
-        let status_two_publish =
+        let (status_two_publish, superseded_two_publish) =
             InnerCacheTask::local_chunk_placement_status(&two_publish_modules, data_key, &offsets)?;
         assert_eq!(
             status_two_publish.unpersisted, offsets,
             "an unpersisted local Publish placement must still pin the body"
         );
+        assert!(superseded_two_publish.is_empty());
         let owed_two_publish = task.assigned_unpersisted_offsets(
             data_key,
             &offsets,
@@ -7365,6 +7439,13 @@ mod tests {
             let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(modules)));
             let (task, _) =
                 default_task(db.clone(), config, guard, ReplicaCustody::all_replicated());
+            let hold_tally = task.prune_chunk_bodies(2, PassMode::HoldOnly)?;
+            assert_eq!(
+                hold_tally.hold_only, 0,
+                "HoldOnly must not classify Tx B's unpersisted Submit chunk as durable (reverse={reverse_modules})"
+            );
+            assert_eq!(hold_tally.not_durable, 1);
+
             let tally = task.prune_durably_migrated_chunk_bodies(2)?;
             assert_eq!(
                 tally.deleted_durable, 0,

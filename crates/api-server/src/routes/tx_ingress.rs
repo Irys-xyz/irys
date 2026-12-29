@@ -49,16 +49,19 @@ fn acquire_tx_ingress_permit(admission: &Arc<Semaphore>) -> Result<OwnedSemaphor
 async fn run_watermark_check_with_permit(
     permit: OwnedSemaphorePermit,
     check: impl FnOnce() -> bool + Send + 'static,
-) -> (Option<OwnedSemaphorePermit>, bool) {
-    match tokio::task::spawn_blocking(move || {
+) -> Result<(OwnedSemaphorePermit, bool), ApiError> {
+    tokio::task::spawn_blocking(move || {
         let reached = check();
         (permit, reached)
     })
     .await
-    {
-        Ok((permit, reached)) => (Some(permit), reached),
-        Err(_) => (None, false),
-    }
+    .map_err(|err| {
+        tracing::error!("API: cache watermark check task failed: {}", err);
+        ApiError::from((
+            "Failed to check chunk cache watermark",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ))
+    })
 }
 
 pub(super) async fn ingest_transaction(
@@ -77,12 +80,9 @@ pub(super) async fn ingest_transaction(
             run_watermark_check_with_permit(permit, move || {
                 ingress_state.cache_watermark_reached()
             })
-            .await;
+            .await?;
         check_data_tx_cache_watermark(data_tx.data_size, cache_watermark_reached)?;
-        permit = match returned_permit {
-            Some(p) => p,
-            None => acquire_tx_ingress_permit(&state.tx_ingress_admission)?,
-        };
+        permit = returned_permit;
     }
 
     let is_commitment = matches!(tx, IrysTransaction::Commitment(_));

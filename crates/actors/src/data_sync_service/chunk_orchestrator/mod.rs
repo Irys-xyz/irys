@@ -288,12 +288,12 @@ enum CacheDrainCursor {
     /// Start from the first key in `CachedChunksIndex`.
     Start,
     /// Resume scanning `TxChunkOffset` subkeys of `commitment` starting at the
-    /// first subkey `>= next_tx_offset` (and placement index `next_span_index`
-    /// when `entry.index == next_tx_offset`).
+    /// first subkey `>= next_tx_offset` (and placement `start_offset >= min`
+    /// when `entry.index == next_tx_offset`, immune to earlier spans finishing).
     AtOffset {
         commitment: DataCommitment,
         next_tx_offset: TxChunkOffset,
-        next_span_index: usize,
+        next_start_offset: Option<i32>,
     },
     /// Advance strictly past `commitment` to the next distinct key in
     /// `CachedChunksIndex`.
@@ -735,14 +735,18 @@ impl ChunkOrchestrator {
         // the front of `ready_offsets` *after* `max_offset` below so an
         // un-uploaded frontier offset cannot head-of-line block local cache
         // flushes when all peer slots are saturated.
+        let max_requests = self.config.data_sync.max_pending_chunk_requests as usize;
         let free_slots = self.free_hot_slots();
-        let base_budget = if reverse {
+        // Term ledgers (`reverse == true`) and any multi-slot Publish config
+        // (`max_requests > 1`) use `div_ceil(2)` so local-cache draining cannot
+        // be starved at 1 free hot slot; a 1-slot Publish budget keeps `/ 2`
+        // to preserve its strict low-to-high scan order.
+        let base_budget = if reverse || max_requests > 1 {
             free_slots.div_ceil(2)
         } else {
             free_slots / 2
         };
         let displacement_budget = if free_slots == 0 {
-            let max_requests = self.config.data_sync.max_pending_chunk_requests as usize;
             self.count_evictable_peer_blocked_pending()
                 .min(max_requests.div_ceil(4).max(1))
         } else {
@@ -992,31 +996,31 @@ impl ChunkOrchestrator {
 
     /// Displace one peer-blocked `Pending` request (`local_cache_miss == true`)
     /// not in `protected` to free a hot slot for a verified locally cached
-    /// offset. Returns `true` if a slot was freed.
+    /// offset, evicting the lowest-priority offset for the ledger's scan
+    /// direction. Returns the evicted offset if a slot was freed.
     fn displace_one_peer_blocked_pending(
         &mut self,
         protected: &HashSet<PartitionChunkOffset>,
-    ) -> bool {
-        let victim = self
-            .chunk_requests
-            .iter()
-            .filter_map(|(&offset, req)| {
-                (matches!(req.request_state, ChunkRequestState::Pending)
-                    && req.local_cache_miss
-                    && !protected.contains(&offset))
-                .then_some(offset)
-            })
-            .min();
+    ) -> Option<PartitionChunkOffset> {
+        let candidates = self.chunk_requests.iter().filter_map(|(&offset, req)| {
+            (matches!(req.request_state, ChunkRequestState::Pending)
+                && req.local_cache_miss
+                && !protected.contains(&offset))
+            .then_some(offset)
+        });
+        let victim = if self.prioritizes_write_frontier() {
+            candidates.min()
+        } else {
+            candidates.max()
+        };
         if let Some(victim) = victim {
             self.chunk_requests.remove(&victim);
-            true
-        } else {
-            false
         }
+        victim
     }
 
     /// Scans `CachedChunksIndex` subkeys of `commitment` starting at
-    /// `(start_tx_offset, start_span_index)` and collects up to `*budget`
+    /// `(start_tx_offset, start_min_offset)` and collects up to `*budget`
     /// `Entropy` partition offsets ready to be drained from local cache,
     /// bounding total `(tx_offset, placement)` probes to
     /// `MAX_CACHE_DRAIN_ENTRIES_PER_TICK`.
@@ -1028,13 +1032,14 @@ impl ChunkOrchestrator {
         &mut self,
         commitment: DataCommitment,
         start_tx_offset: TxChunkOffset,
-        start_span_index: usize,
+        start_min_offset: Option<i32>,
         active_spans: &[(i32, u32, u32)],
         now: Instant,
         now_tokio: tokio::time::Instant,
         budget: &mut usize,
         entries_inspected: &mut usize,
         seen_drained: &mut HashSet<PartitionChunkOffset>,
+        remove_from_ready: &mut HashSet<PartitionChunkOffset>,
         drained: &mut Vec<PartitionChunkOffset>,
     ) {
         let Some(min_tx_start) = active_spans.iter().map(|&(_, s, _)| s).min() else {
@@ -1055,10 +1060,10 @@ impl ChunkOrchestrator {
             self.cache_drain_cursor = CacheDrainCursor::AtOffset {
                 commitment,
                 next_tx_offset: TxChunkOffset::from(seek_tx),
-                next_span_index: if seek_tx == u32::from(start_tx_offset) {
-                    start_span_index
+                next_start_offset: if seek_tx == u32::from(start_tx_offset) {
+                    start_min_offset
                 } else {
-                    0
+                    None
                 },
             };
             return;
@@ -1091,19 +1096,20 @@ impl ChunkOrchestrator {
 
         for tx_offset in &tx_offsets {
             let raw_tx = u32::from(*tx_offset);
-            let first_span_idx = if *tx_offset == start_tx_offset {
-                start_span_index
+            let min_start = if *tx_offset == start_tx_offset {
+                start_min_offset
             } else {
-                0
+                None
             };
-            for (span_idx, &(start_offset, tx_start, tx_end)) in
-                active_spans.iter().enumerate().skip(first_span_idx)
+            for &(start_offset, tx_start, tx_end) in active_spans
+                .iter()
+                .filter(|&&(s, _, _)| min_start.is_none_or(|min| s >= min))
             {
                 if *entries_inspected >= MAX_CACHE_DRAIN_ENTRIES_PER_TICK {
                     self.cache_drain_cursor = CacheDrainCursor::AtOffset {
                         commitment,
                         next_tx_offset: *tx_offset,
-                        next_span_index: span_idx,
+                        next_start_offset: Some(start_offset),
                     };
                     return;
                 }
@@ -1120,7 +1126,7 @@ impl ChunkOrchestrator {
                 }
                 enum DrainAction {
                     InsertNew,
-                    WakeDelayed,
+                    WakeDelayed { clear_excluded: bool },
                     PromotePending,
                 }
                 let action = match self.chunk_requests.get(&p_off) {
@@ -1131,8 +1137,13 @@ impl ChunkOrchestrator {
                             .is_some_and(|retry_at| now_tokio < retry_at);
                         if cooling {
                             None
-                        } else if matches!(req.request_state, ChunkRequestState::Delayed { .. }) {
-                            Some(DrainAction::WakeDelayed)
+                        } else if let ChunkRequestState::Delayed { retry_at } = req.request_state {
+                            // Preserve `excluded` when waking ahead of `retry_at` so
+                            // the wake only probes local cache and cannot bypass the
+                            // 60s exponential peer backoff if the cached entry fails.
+                            Some(DrainAction::WakeDelayed {
+                                clear_excluded: retry_at <= now,
+                            })
                         } else if matches!(req.request_state, ChunkRequestState::Pending) {
                             Some(DrainAction::PromotePending)
                         } else {
@@ -1144,27 +1155,31 @@ impl ChunkOrchestrator {
                     continue;
                 };
                 if *budget == 0 {
-                    // Resume right at this `(tx_offset, span_idx)` on the next tick.
+                    // Resume right at this `(tx_offset, start_offset)` on the next tick.
                     self.cache_drain_cursor = CacheDrainCursor::AtOffset {
                         commitment,
                         next_tx_offset: *tx_offset,
-                        next_span_index: span_idx,
+                        next_start_offset: Some(start_offset),
                     };
                     return;
                 }
                 // Inserting a new entry or waking a Delayed entry consumes a hot slot.
                 // If the hot budget is full, displace one peer-blocked Pending request.
-                if matches!(action, DrainAction::InsertNew | DrainAction::WakeDelayed)
-                    && self.free_hot_slots() == 0
-                    && !self.displace_one_peer_blocked_pending(seen_drained)
+                if matches!(
+                    action,
+                    DrainAction::InsertNew | DrainAction::WakeDelayed { .. }
+                ) && self.free_hot_slots() == 0
                 {
-                    *budget = 0;
-                    self.cache_drain_cursor = CacheDrainCursor::AtOffset {
-                        commitment,
-                        next_tx_offset: *tx_offset,
-                        next_span_index: span_idx,
+                    let Some(victim) = self.displace_one_peer_blocked_pending(seen_drained) else {
+                        *budget = 0;
+                        self.cache_drain_cursor = CacheDrainCursor::AtOffset {
+                            commitment,
+                            next_tx_offset: *tx_offset,
+                            next_start_offset: Some(start_offset),
+                        };
+                        return;
                     };
-                    return;
+                    remove_from_ready.insert(victim);
                 }
                 match action {
                     DrainAction::InsertNew => {
@@ -1183,12 +1198,20 @@ impl ChunkOrchestrator {
                             },
                         );
                     }
-                    DrainAction::WakeDelayed | DrainAction::PromotePending => {
+                    DrainAction::WakeDelayed { clear_excluded } => {
                         if let Some(req) = self.chunk_requests.get_mut(&p_off) {
-                            req.excluded.clear();
+                            if clear_excluded {
+                                req.excluded.clear();
+                            }
                             req.clear_local_miss();
                             req.set_pending(now);
                         }
+                    }
+                    DrainAction::PromotePending => {
+                        if let Some(req) = self.chunk_requests.get_mut(&p_off) {
+                            req.clear_local_miss();
+                        }
+                        remove_from_ready.insert(p_off);
                     }
                 }
                 seen_drained.insert(p_off);
@@ -1206,7 +1229,7 @@ impl ChunkOrchestrator {
             self.cache_drain_cursor = CacheDrainCursor::AtOffset {
                 commitment,
                 next_tx_offset: TxChunkOffset::from(next_tx),
-                next_span_index: 0,
+                next_start_offset: None,
             };
         } else {
             self.cache_drain_cursor = CacheDrainCursor::AfterCommitment(commitment);
@@ -1237,13 +1260,14 @@ impl ChunkOrchestrator {
         let now_tokio = tokio::time::Instant::now();
         let mut entries_inspected = 0_usize;
         let mut seen_drained = HashSet::new();
+        let mut remove_from_ready = HashSet::new();
         let mut drained = Vec::new();
 
         // If we stopped mid-root on the previous tick, finish that root first.
         if let CacheDrainCursor::AtOffset {
             commitment,
             next_tx_offset,
-            next_span_index,
+            next_start_offset,
         } = self.cache_drain_cursor
         {
             let active_spans = self.entropy_tx_spans_for_commitment(commitment, effective_max);
@@ -1253,13 +1277,14 @@ impl ChunkOrchestrator {
                 self.drain_commitment_cached_offsets(
                     commitment,
                     next_tx_offset,
-                    next_span_index,
+                    next_start_offset,
                     &active_spans,
                     now,
                     now_tokio,
                     &mut budget,
                     &mut entries_inspected,
                     &mut seen_drained,
+                    &mut remove_from_ready,
                     &mut drained,
                 );
             }
@@ -1291,6 +1316,10 @@ impl ChunkOrchestrator {
                 let reached_end = current.is_none();
                 Ok((keys, reached_end))
             }) else {
+                if !remove_from_ready.is_empty() {
+                    self.ready_offsets
+                        .retain(|offset| !remove_from_ready.contains(offset));
+                }
                 if !drained.is_empty() {
                     self.sort_in_scan_order(&mut drained);
                 }
@@ -1311,13 +1340,14 @@ impl ChunkOrchestrator {
                 self.drain_commitment_cached_offsets(
                     commitment,
                     TxChunkOffset::from(0),
-                    0,
+                    None,
                     &active_spans,
                     now,
                     now_tokio,
                     &mut budget,
                     &mut entries_inspected,
                     &mut seen_drained,
+                    &mut remove_from_ready,
                     &mut drained,
                 );
                 if matches!(self.cache_drain_cursor, CacheDrainCursor::AtOffset { .. }) {
@@ -1328,6 +1358,13 @@ impl ChunkOrchestrator {
             if processed_all && reached_end {
                 self.cache_drain_cursor = CacheDrainCursor::Start;
             }
+        }
+
+        // Remove promoted and displaced offsets from `ready_offsets` so
+        // repeated ticks never accumulate duplicates or stale evicted entries.
+        if !remove_from_ready.is_empty() {
+            self.ready_offsets
+                .retain(|offset| !remove_from_ready.contains(offset));
         }
 
         if !drained.is_empty() {
@@ -2500,6 +2537,10 @@ impl ChunkOrchestrator {
         request.request_state = ChunkRequestState::Delayed {
             retry_at: now + delay,
         };
+        if request.local_cache_miss && request.local_miss_retry_at.is_none() {
+            request.local_miss_retry_at =
+                Some(tokio::time::Instant::now() + LOCAL_MISS_RETRY_DELAY);
+        }
         metrics::record_data_sync_retry_delay(self.ledger_id, delay);
         self.trim_delayed_requests();
     }

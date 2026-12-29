@@ -2946,4 +2946,66 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
         full.sm.is_data_write_pending_at(off(8)),
         "full peer-blocked hot queue must still discover and flush cached offset 8 across scan pages"
     );
+
+    // Verify repeated ticks without dispatch (e.g. under throttling) do not
+    // accumulate duplicate entries in `ready_offsets` on PromotePending.
+    let mut dup = Fixture::builder(32)
+        .ledger(DataLedger::Submit)
+        .total_chunks(32)
+        .pending_limit(4)
+        .build();
+    let dup_tx = dup.signed_tx(2, 0xAB);
+    index_tx_at(&dup.sm, &dup_tx, 4, 5);
+    cache_bodies_at(&dup.db, &dup_tx, &[0, 1]);
+    for _ in 0..5 {
+        dup.orch.populate_request_queue_at(now);
+    }
+    let count_4 = dup
+        .orch
+        .ready_offsets
+        .iter()
+        .filter(|&&o| o == off(4))
+        .count();
+    let count_5 = dup
+        .orch
+        .ready_offsets
+        .iter()
+        .filter(|&&o| o == off(5))
+        .count();
+    assert_eq!(count_4, 1, "ready_offsets must not duplicate offset 4");
+    assert_eq!(count_5, 1, "ready_offsets must not duplicate offset 5");
+
+    // Verify WakeDelayed ahead of `retry_at` preserves `excluded` so a failing
+    // local cache entry does not hammer already-exhausted peers.
+    let mut wake = Fixture::builder(32)
+        .ledger(DataLedger::Submit)
+        .total_chunks(32)
+        .pending_limit(4)
+        .build();
+    let peer = wake.add_peer(44, 9144);
+    let broken_tx = wake.signed_tx(1, 0xCD);
+    index_tx_at(&wake.sm, &broken_tx, 7, 7);
+    cache_bodies_at(&wake.db, &broken_tx, &[0]);
+    wake.orch.chunk_requests.insert(
+        off(7),
+        ChunkRequest {
+            excluded: HashSet::from([peer]),
+            request_state: ChunkRequestState::Delayed {
+                retry_at: now + Duration::from_secs(60),
+            },
+            attempt_count: 3,
+            retry_round: 3,
+            ready_since: now,
+            local_cache_miss: true,
+            local_miss_retry_at: None,
+            body_in_ingress: false,
+            expected_placement: None,
+        },
+    );
+    wake.orch.populate_request_queue_at(now);
+    assert_eq!(*wake.state(7), ChunkRequestState::Pending);
+    assert!(
+        wake.req(7).excluded.contains(&peer),
+        "early WakeDelayed must preserve peer exclusions until retry_at elapses"
+    );
 }
