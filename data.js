@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798460164985,
+  "lastUpdate": 1798548717944,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -30283,6 +30283,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000089,
             "range": "± 0.000004",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "021cb91adf546368d8c8527b91579b589e72e45d",
+          "message": "fix(security): harden trusted-peer checks, handshake validation, and V2 peer verification (#2024)\n\n* fix(security): harden trusted-peer checks, handshake validation, and V2 peer verification\n\n- Enforce exact (api, gossip) pair matching against trusted_peers_api_to_gossip_addresses in all_trusted_peers(), is_a_trusted_peer(), and is_trusted_peer() across both persistent and unstaked trusted peers.\n- Reject V2 handshakes claiming the local node's peer_id, API, or gossip address, pairing a trusted API or gossip address with a non-matching counterpart, or colliding with an existing cached peer_id under a different mining_address from a different (api, gossip) socket (allowing a verified same-socket handshake to self-heal stale mining_address or rotate mining keys without clobbering other peers, and allowing authenticated staked peers to supersede non-trusted unstaked squatters).\n- Filter mismatched trusted (api, gossip) pairs out of outbound handshake requests and advertised peer lists, and require stored gossip address match before evicting a peer on NetworkMismatch.\n- Prune poisoned persisted peer rows on startup (self peer_id/API/gossip or mismatched trusted api/gossip), warn on startup when configured trusted peers are missing or mismatched, and add actionable warnings on trusted-peer handshake failures.\n\n* fix(p2p): allow shared trusted gossip addr and reject refused handshake inserts",
+          "timestamp": "2026-12-29T12:36:04Z",
+          "tree_id": "5a25d1eb0a5a306b12dea4a1c37c4afe51c88420",
+          "url": "https://github.com/Irys-xyz/irys/commit/021cb91adf546368d8c8527b91579b589e72e45d"
+        },
+        "date": 1798548716229,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.011507,
+            "range": "± 0.000978",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.118529,
+            "range": "± 0.006899",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.176507,
+            "range": "± 0.065353",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 8.152896,
+            "range": "± 0.443644",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.074616,
+            "range": "± 0.002316",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 654.631464,
+            "range": "± 3.01756",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 852.616361,
+            "range": "± 2.127824",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090342,
+            "range": "± 0.000789",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 927.338412,
+            "range": "± 95.481627",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1180.34021,
+            "range": "± 88.413062",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026642,
+            "range": "± 0.001169",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.338795,
+            "range": "± 0.700909",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.61146,
+            "range": "± 1.025115",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000094,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
