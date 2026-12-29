@@ -614,8 +614,8 @@ mod v2_to_v3 {
                 metadata: DataTransactionMetadata::new(),
             });
 
-            // This step runs before the V5 stamp. That check refuses a new
-            // storage tag, so the row keeps the previous Compact layout.
+            // Write the historical Compact data-tx bytes for this step; any
+            // data-tx row is refused before the version migrations run.
             let mut bytes = Vec::new();
             irys_types::Compact::to_compact(&new_header, &mut bytes);
             tx.put::<crate::reth_db::tables::RawTable<crate::tables::IrysDataTxHeaders>>(
@@ -1737,7 +1737,17 @@ mod v4_to_v5 {
     use reth_db_api::tables::{RawKey, RawTable, RawValue};
 
     /// Cap on rows scanned per batch during in-place consensus table rewrite.
-    const BATCH_MAX_ROWS: usize = 10_000;
+    pub(super) const BATCH_MAX_ROWS: usize = 10_000;
+    /// Cap on rewritten value bytes buffered per batch. V1 block headers carry
+    /// 256 KiB PoA chunks, so 10 000 rows would buffer ~2.5 GiB; 64 MiB keeps
+    /// the upgrade path inside operator RAM.
+    pub(super) const BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct RewriteStats {
+        pub(super) rewritten: usize,
+        pub(super) batches: usize,
+    }
 
     /// Clears all cache tables, drops any legacy `CachedIngressLeaves` table,
     /// deletes `IngressProofSweepCursor`, and stamps the cache `V5` in one
@@ -1763,55 +1773,72 @@ mod v4_to_v5 {
     }
 
     /// Rewrite all legacy-encoded rows in `T` to the storage-tagged layout in
-    /// batches of up to `max_rows` scanned rows. Rows that already carry the
+    /// batches capped by `max_rows` scanned rows and `max_bytes` buffered
+    /// rewritten bytes (always allowing at least one row per batch so a single
+    /// large row still makes forward progress). Rows that already carry the
     /// storage tag are skipped without error so a crash mid-migration resumes
     /// idempotently.
     pub(super) fn rewrite_table_limited<T>(
         consensus: &DatabaseEnv,
         table_name: &'static str,
         max_rows: usize,
+        max_bytes: usize,
         rewrite_legacy: impl Fn(H256, &[u8]) -> Result<Vec<u8>, &'static str>,
-    ) -> eyre::Result<usize>
+    ) -> eyre::Result<RewriteStats>
     where
         T: reth_db::table::Table<Key = H256> + 'static,
     {
         let mut total_rewritten = 0_usize;
+        let mut batches = 0_usize;
         let mut last_key: Option<RawKey<H256>> = None;
 
         loop {
-            let (to_write, batch_last_key, scanned) = read_without_timeout(consensus, |tx| {
-                let mut cursor = tx.cursor_read::<RawTable<T>>()?;
-                let mut walker = match last_key.clone() {
-                    Some(k) => cursor.walk(Some(k))?,
-                    None => cursor.walk(None)?,
-                };
-                // Inclusive walk: skip the last key from the previous batch.
-                if last_key.is_some() {
-                    walker.next().transpose()?;
-                }
-                let mut out: Vec<(RawKey<H256>, RawValue<T::Value>)> = Vec::new();
-                let mut batch_last: Option<RawKey<H256>> = None;
-                let mut count = 0_usize;
-
-                while count < max_rows {
-                    let Some(row) = walker.next() else {
-                        break;
+            let (to_write, batch_last_key, scanned, exhausted) =
+                read_without_timeout(consensus, |tx| {
+                    let mut cursor = tx.cursor_read::<RawTable<T>>()?;
+                    let mut walker = match last_key.clone() {
+                        Some(k) => cursor.walk(Some(k))?,
+                        None => cursor.walk(None)?,
                     };
-                    let (raw_key, raw_val) = row?;
-                    count += 1;
-                    batch_last = Some(raw_key.clone());
-
-                    let bytes = raw_val.raw_value();
-                    if storage_tag_is_new(bytes) {
-                        continue;
+                    // Inclusive walk: skip the last key from the previous batch.
+                    if last_key.is_some() {
+                        walker.next().transpose()?;
                     }
-                    let key = raw_key.key()?;
-                    let rewritten = rewrite_legacy(key, bytes)
-                        .map_err(|reason| reject_stored_row(table_name, key, reason))?;
-                    out.push((raw_key, RawValue::from_vec(rewritten)));
-                }
-                Ok((out, batch_last, count))
-            })?;
+                    let mut out: Vec<(RawKey<H256>, RawValue<T::Value>)> = Vec::new();
+                    let mut batch_last: Option<RawKey<H256>> = None;
+                    let mut count = 0_usize;
+                    let mut bytes = 0_usize;
+                    let mut exhausted = false;
+
+                    while count < max_rows && (out.is_empty() || bytes < max_bytes) {
+                        let Some(row) = walker.next() else {
+                            exhausted = true;
+                            break;
+                        };
+                        let (raw_key, raw_val) = row?;
+
+                        let raw_bytes = raw_val.raw_value();
+                        if storage_tag_is_new(raw_bytes) {
+                            count += 1;
+                            batch_last = Some(raw_key);
+                            continue;
+                        }
+                        let key = raw_key.key()?;
+                        let rewritten = rewrite_legacy(key, raw_bytes)
+                            .map_err(|reason| reject_stored_row(table_name, key, reason))?;
+                        let row_bytes = rewritten.len();
+                        if !out.is_empty() && bytes.saturating_add(row_bytes) > max_bytes {
+                            // Leave this row for the next batch; `batch_last` still points
+                            // to the previous scanned key, so the next batch resumes here.
+                            break;
+                        }
+                        bytes = bytes.saturating_add(row_bytes);
+                        count += 1;
+                        batch_last = Some(raw_key.clone());
+                        out.push((raw_key, RawValue::from_vec(rewritten)));
+                    }
+                    Ok((out, batch_last, count, exhausted))
+                })?;
 
             if scanned == 0 {
                 break;
@@ -1826,14 +1853,21 @@ mod v4_to_v5 {
                     Ok(())
                 })?;
                 total_rewritten += batch_written;
+                batches += 1;
             }
-            if scanned < max_rows {
+            if exhausted {
                 break;
             }
         }
 
-        debug!(table = table_name, total_rewritten, "rewrote legacy rows");
-        Ok(total_rewritten)
+        debug!(
+            table = table_name,
+            total_rewritten, batches, "rewrote legacy rows"
+        );
+        Ok(RewriteStats {
+            rewritten: total_rewritten,
+            batches,
+        })
     }
 
     pub(super) fn migrate(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
@@ -1843,6 +1877,7 @@ mod v4_to_v5 {
             consensus,
             "IrysBlockHeaders",
             BATCH_MAX_ROWS,
+            BATCH_MAX_BYTES,
             |hash, bytes| {
                 let header = decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
                 Ok(encode_block(&header))
@@ -1852,6 +1887,7 @@ mod v4_to_v5 {
             consensus,
             "IrysCommitments",
             BATCH_MAX_ROWS,
+            BATCH_MAX_BYTES,
             |id, bytes| {
                 let tx = decode_legacy_commitment(bytes, id).map_err(|e| e.reason)?;
                 Ok(encode_commitment(&tx))
@@ -3024,25 +3060,33 @@ mod tests {
             &pair.consensus,
             "IrysBlockHeaders",
             2,
+            v4_to_v5::BATCH_MAX_BYTES,
             |hash, bytes| {
                 let header =
                     crate::compact_row::decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
                 Ok(encode_block(&header))
             },
         )?;
-        assert_eq!(rewritten_headers, 3);
+        assert_eq!(rewritten_headers.rewritten, 3);
         // Re-running is a no-op (all 5 headers are now Layout::New).
         let rewritten_headers_again = v4_to_v5::rewrite_table_limited::<IrysBlockHeaders>(
             &pair.consensus,
             "IrysBlockHeaders",
             2,
+            v4_to_v5::BATCH_MAX_BYTES,
             |hash, bytes| {
                 let header =
                     crate::compact_row::decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
                 Ok(encode_block(&header))
             },
         )?;
-        assert_eq!(rewritten_headers_again, 0);
+        assert_eq!(
+            rewritten_headers_again,
+            v4_to_v5::RewriteStats {
+                rewritten: 0,
+                batches: 0,
+            }
+        );
 
         // Now resume full V4 -> V5 migration (headers all New, commitments still mixed 2 New + 3 Legacy).
         pair.check()?;
@@ -3072,6 +3116,156 @@ mod tests {
                 Some(expected.clone())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v4_to_v5_rewrite_table_limited_splits_batches_on_byte_cap() -> eyre::Result<()> {
+        let legacy_header_with_chunk = |block_hash: H256, fill: u8, chunk_len: usize| -> Vec<u8> {
+            let mut bytes = vec![1];
+            V5IrysBlockHeaderV1 {
+                block_hash,
+                poa: PoaData {
+                    chunk: Some(Base64(vec![fill; chunk_len])),
+                    ..Default::default()
+                },
+                data_ledgers: vec![V5DataTransactionLedger {
+                    ledger_id: DataLedger::Publish as u32,
+                    proofs: Some(V5IngressProofsList(Vec::new())),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .to_compact(&mut bytes);
+            bytes
+        };
+
+        // 1. Byte cap hit well before row cap: 5 legacy headers with 64 KiB PoA
+        //    chunks + 1 already-tagged header in the middle. With max_rows = 10_000
+        //    and max_bytes sized to hold 2 encoded headers, the 5 legacy rows must
+        //    split into 3 batches (2 + 2 + 1) and resume cleanly across them.
+        let pair = DbPair::new();
+        let chunk_len = 64 * 1024;
+        let mut expected = Vec::new();
+        let mut single_encoded_len = 0_usize;
+
+        pair.consensus.update_eyre(|tx| {
+            for i in 1_u8..=6 {
+                let hash = H256::repeat_byte(i);
+                let legacy_bytes = legacy_header_with_chunk(hash, i, chunk_len);
+                let header = crate::compact_row::decode_legacy_block(&legacy_bytes, hash)
+                    .expect("decode legacy fixture");
+                let encoded = encode_block(&header);
+                single_encoded_len = encoded.len();
+                if i == 3 {
+                    // Already rewritten row in the middle must be skipped without
+                    // disturbing batch resume boundaries.
+                    put_raw::<IrysBlockHeaders>(tx, hash, encoded)?;
+                } else {
+                    put_raw::<IrysBlockHeaders>(tx, hash, legacy_bytes)?;
+                }
+                expected.push((hash, header));
+            }
+            Ok(())
+        })?;
+
+        let two_row_byte_cap = single_encoded_len * 2 + 100;
+        let stats = v4_to_v5::rewrite_table_limited::<IrysBlockHeaders>(
+            &pair.consensus,
+            "IrysBlockHeaders",
+            v4_to_v5::BATCH_MAX_ROWS,
+            two_row_byte_cap,
+            |hash, bytes| {
+                let header =
+                    crate::compact_row::decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
+                Ok(encode_block(&header))
+            },
+        )?;
+        assert_eq!(
+            stats,
+            v4_to_v5::RewriteStats {
+                rewritten: 5,
+                batches: 3,
+            }
+        );
+
+        let rtx = pair.consensus.tx()?;
+        for (hash, header) in &expected {
+            let raw = raw_value::<IrysBlockHeaders>(&pair.consensus, *hash)?;
+            assert_ne!(raw[0] & 0x80, 0, "header {hash:?} missing storage tag");
+            assert_eq!(
+                rtx.get::<IrysBlockHeaders>(*hash)?
+                    .map(|s| s.into_value(*hash))
+                    .transpose()?,
+                Some(header.clone())
+            );
+        }
+
+        // Re-running after completion rewrites nothing in zero batches.
+        let rerun = v4_to_v5::rewrite_table_limited::<IrysBlockHeaders>(
+            &pair.consensus,
+            "IrysBlockHeaders",
+            v4_to_v5::BATCH_MAX_ROWS,
+            two_row_byte_cap,
+            |hash, bytes| {
+                let header =
+                    crate::compact_row::decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
+                Ok(encode_block(&header))
+            },
+        )?;
+        assert_eq!(
+            rerun,
+            v4_to_v5::RewriteStats {
+                rewritten: 0,
+                batches: 0,
+            }
+        );
+
+        // 2. Single row larger than max_bytes still makes forward progress (1 row
+        //    per batch) without stalling or skipping rows.
+        let oversized_pair = DbPair::new();
+        let mut oversized_expected = Vec::new();
+        oversized_pair.consensus.update_eyre(|tx| {
+            for i in 1_u8..=3 {
+                let hash = H256::repeat_byte(0x20 + i);
+                let legacy_bytes = legacy_header_with_chunk(hash, i, chunk_len);
+                let header = crate::compact_row::decode_legacy_block(&legacy_bytes, hash)
+                    .expect("decode legacy fixture");
+                put_raw::<IrysBlockHeaders>(tx, hash, legacy_bytes)?;
+                oversized_expected.push((hash, header));
+            }
+            Ok(())
+        })?;
+
+        let oversized_stats = v4_to_v5::rewrite_table_limited::<IrysBlockHeaders>(
+            &oversized_pair.consensus,
+            "IrysBlockHeaders",
+            v4_to_v5::BATCH_MAX_ROWS,
+            1024,
+            |hash, bytes| {
+                let header =
+                    crate::compact_row::decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
+                Ok(encode_block(&header))
+            },
+        )?;
+        assert_eq!(
+            oversized_stats,
+            v4_to_v5::RewriteStats {
+                rewritten: 3,
+                batches: 3,
+            }
+        );
+
+        let rtx = oversized_pair.consensus.tx()?;
+        for (hash, header) in &oversized_expected {
+            assert_eq!(
+                rtx.get::<IrysBlockHeaders>(*hash)?
+                    .map(|s| s.into_value(*hash))
+                    .transpose()?,
+                Some(header.clone())
+            );
+        }
+
         Ok(())
     }
 
