@@ -2456,6 +2456,7 @@ impl ChunkOrchestrator {
                 retry_at: now + LOCAL_MISS_RETRY_DELAY,
             };
             request.excluded.clear();
+            request.deferred_peer_retry_at = None;
         }
         self.trim_delayed_requests();
     }
@@ -2883,6 +2884,7 @@ impl ChunkOrchestrator {
         request.request_state = ChunkRequestState::Requested(peer_addr, start_instant);
         request.body_in_ingress = false;
         request.expected_placement = expected_placement;
+        request.deferred_peer_retry_at = None;
 
         let chunk_fetcher = self.chunk_fetcher.clone();
         let tx = self.service_senders.data_sync.clone();

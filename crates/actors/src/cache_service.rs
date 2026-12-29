@@ -1728,8 +1728,8 @@ impl InnerCacheTask {
                     {
                         continue;
                     }
-                    let Ok(Some(places)) =
-                        sm.partition_offsets_for_commitment_chunk(data_commitment, *tx_offset)
+                    let Some(places) =
+                        sm.partition_offsets_for_commitment_chunk(data_commitment, *tx_offset)?
                     else {
                         continue;
                     };
