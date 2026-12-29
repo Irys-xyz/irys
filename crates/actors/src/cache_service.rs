@@ -1585,7 +1585,14 @@ impl InnerCacheTask {
             return Ok(candidates.clone());
         }
         if !has_assigned_module || resolved.spans.is_empty() {
-            return Ok(keep);
+            return if require_resolved_submit {
+                // Fail closed when verifying Publish-supersedes-Submit: without
+                // resolved spans we cannot prove every local Submit placement
+                // belongs to a Publish-durable transaction.
+                Ok(candidates.clone())
+            } else {
+                Ok(keep)
+            };
         }
         #[derive(Default)]
         struct TxOffsetDurability {
@@ -1603,11 +1610,20 @@ impl InnerCacheTask {
             // Submit staging obligation, never an independent unpromoted
             // Submit transaction sharing the same DataCommitment.
             let mut per_tx: BTreeMap<H256, TxOffsetDurability> = BTreeMap::new();
+            // When `require_resolved_submit` is true, also track which actual
+            // local `(sm.id, partition_offset)` Submit placements each tx covers
+            // so an untracked local Submit placement (absent from
+            // `CachedDataRoots.txid_set`) can never be silently superseded.
+            let mut submit_placement_owners: BTreeMap<(usize, PartitionChunkOffset), Vec<H256>> =
+                BTreeMap::new();
             for span in &spans {
                 if raw >= span.chunk_count {
                     continue;
                 }
                 let Some(ledger_offset) = checked_ledger_offset(span.start, raw) else {
+                    if require_resolved_submit && span.ledger == DataLedger::Submit {
+                        per_tx.entry(span.tx_id).or_default().submit_unpersisted = true;
+                    }
                     continue;
                 };
                 for sm in storage_modules {
@@ -1648,6 +1664,9 @@ impl InnerCacheTask {
                     let Ok(partition_raw) =
                         sm.make_offset_partition_relative_guarded(ledger_offset)
                     else {
+                        if require_resolved_submit && span.ledger == DataLedger::Submit {
+                            per_tx.entry(span.tx_id).or_default().submit_unpersisted = true;
+                        }
                         continue;
                     };
                     let partition_offset = PartitionChunkOffset::from(partition_raw);
@@ -1671,6 +1690,12 @@ impl InnerCacheTask {
                             }
                         }
                         DataLedger::Submit => {
+                            if require_resolved_submit {
+                                submit_placement_owners
+                                    .entry((sm.id, partition_offset))
+                                    .or_default()
+                                    .push(span.tx_id);
+                            }
                             if is_unpersisted {
                                 entry.submit_unpersisted = true;
                             }
@@ -1687,13 +1712,48 @@ impl InnerCacheTask {
             // local obligation (a transaction's Submit staging is superseded
             // only when that same transaction is durably persisted in Publish
             // with no unpersisted local Publish placement).
-            let keep_offset = per_tx.values().any(|state| {
+            let mut keep_offset = per_tx.values().any(|state| {
                 let durable_in_publish =
                     state.publish_assigned_persisted && !state.publish_unpersisted;
                 state.publish_unpersisted
                     || state.other_unpersisted
                     || (state.submit_unpersisted && !durable_in_publish)
             });
+            if !keep_offset && require_resolved_submit {
+                // Verify every actual unpersisted local Submit placement on
+                // disk is accounted for by at least one Publish-durable tx.
+                'verify_submit: for sm in storage_modules {
+                    if sm.partition_assignment().and_then(|a| a.ledger_id)
+                        != Some(u32::from(DataLedger::Submit))
+                    {
+                        continue;
+                    }
+                    let Ok(Some(places)) =
+                        sm.partition_offsets_for_commitment_chunk(data_commitment, *tx_offset)
+                    else {
+                        continue;
+                    };
+                    for p_off in places {
+                        if sm.is_data_chunk_persisted_at(p_off) {
+                            continue;
+                        }
+                        let covered_by_durable_publish = submit_placement_owners
+                            .get(&(sm.id, p_off))
+                            .is_some_and(|owners| {
+                                owners.iter().any(|tx_id| {
+                                    per_tx.get(tx_id).is_some_and(|state| {
+                                        state.publish_assigned_persisted
+                                            && !state.publish_unpersisted
+                                    })
+                                })
+                            });
+                        if !covered_by_durable_publish {
+                            keep_offset = true;
+                            break 'verify_submit;
+                        }
+                    }
+                }
+            }
             if keep_offset {
                 keep.insert(*tx_offset);
             }
@@ -1719,21 +1779,32 @@ impl InnerCacheTask {
             let consensus_tx = self.db.tx()?;
             (CanonicalTreeSnapshot::capture(&tree), consensus_tx)
         };
-        let (txids, headers, migrated_tip) = self.db.view_cache_eyre(|tx| {
-            let migrated_tip = irys_database::block_index_latest_height(&consensus_tx)?;
-            let Some(cached) = tx.get::<CachedDataRoots>(data_commitment)? else {
-                return Ok((Vec::new(), Vec::new(), migrated_tip));
-            };
-            let mut headers = Vec::with_capacity(cached.txid_set.len());
-            for tx_id in &cached.txid_set {
-                #[cfg(test)]
-                prune_timing::record(prune_timing::Read::RootHeader);
-                if let Some(header) = tx_header_by_txid(&consensus_tx, tx_id)? {
-                    headers.push(header);
+        let (txids, headers, missing_header, no_cached_root, migrated_tip) =
+            self.db.view_cache_eyre(|tx| {
+                let migrated_tip = irys_database::block_index_latest_height(&consensus_tx)?;
+                let Some(cached) = tx.get::<CachedDataRoots>(data_commitment)? else {
+                    return Ok((Vec::new(), Vec::new(), false, true, migrated_tip));
+                };
+                let mut headers = Vec::with_capacity(cached.txid_set.len());
+                let mut missing_header = false;
+                for tx_id in &cached.txid_set {
+                    #[cfg(test)]
+                    prune_timing::record(prune_timing::Read::RootHeader);
+                    if let Some(header) = tx_header_by_txid(&consensus_tx, tx_id)? {
+                        headers.push(header);
+                    } else {
+                        missing_header = true;
+                    }
                 }
-            }
-            Ok((cached.txid_set, headers, migrated_tip))
-        })?;
+                let empty = cached.txid_set.is_empty();
+                Ok((
+                    cached.txid_set,
+                    headers,
+                    missing_header,
+                    empty,
+                    migrated_tip,
+                ))
+            })?;
         drop(consensus_tx);
         let migrated_tip_u64 = migrated_tip.unwrap_or(0);
         let unmigrated_promotions = if migration_height > migrated_tip_u64
@@ -1779,7 +1850,8 @@ impl InnerCacheTask {
             .collect();
         let mut spans = Vec::new();
         let mut has_unresolved_publish = tree_snapshot.has_gap_above(migrated_tip);
-        let mut has_unresolved_submit = tree_snapshot.has_gap_above(migrated_tip);
+        let mut has_unresolved_submit =
+            tree_snapshot.has_gap_above(migrated_tip) || missing_header || no_cached_root;
         for header in &headers {
             let canonical_promoted = unmigrated_promotions.get(&header.id).copied();
             evaluated_txs.insert(

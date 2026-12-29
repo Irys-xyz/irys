@@ -403,6 +403,7 @@ impl Fixture {
                 local_miss_retry_at: None,
                 body_in_ingress: false,
                 expected_placement: None,
+                deferred_peer_retry_at: None,
                 request_state,
                 attempt_count: u32::from(!pending),
                 retry_round: u32::from(delayed),
@@ -2785,6 +2786,7 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
                 local_miss_retry_at: None,
                 body_in_ingress: false,
                 expected_placement: None,
+                deferred_peer_retry_at: None,
             },
         );
     }
@@ -2844,6 +2846,7 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
             local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
+            deferred_peer_retry_at: None,
         },
     );
     cache_bodies_at(&fx.db, &late_tx, &[0]);
@@ -2912,6 +2915,7 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
                 local_miss_retry_at: None,
                 body_in_ingress: false,
                 expected_placement: None,
+                deferred_peer_retry_at: None,
             },
         );
         full.orch.ready_offsets.push_back(off(frontier));
@@ -2975,8 +2979,9 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
     assert_eq!(count_4, 1, "ready_offsets must not duplicate offset 4");
     assert_eq!(count_5, 1, "ready_offsets must not duplicate offset 5");
 
-    // Verify WakeDelayed ahead of `retry_at` preserves `excluded` so a failing
-    // local cache entry does not hammer already-exhausted peers.
+    // Verify WakeDelayed ahead of `retry_at` preserves `excluded` AND restores
+    // the exact original `retry_at` without incrementing `retry_round` if local
+    // cache still misses (so peer retries are never starved).
     let mut wake = Fixture::builder(32)
         .ledger(DataLedger::Submit)
         .total_chunks(32)
@@ -2986,12 +2991,13 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
     let broken_tx = wake.signed_tx(1, 0xCD);
     index_tx_at(&wake.sm, &broken_tx, 7, 7);
     cache_bodies_at(&wake.db, &broken_tx, &[0]);
+    let orig_retry_at = now + Duration::from_secs(60);
     wake.orch.chunk_requests.insert(
         off(7),
         ChunkRequest {
             excluded: HashSet::from([peer]),
             request_state: ChunkRequestState::Delayed {
-                retry_at: now + Duration::from_secs(60),
+                retry_at: orig_retry_at,
             },
             attempt_count: 3,
             retry_round: 3,
@@ -3000,6 +3006,7 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
             local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
+            deferred_peer_retry_at: None,
         },
     );
     wake.orch.populate_request_queue_at(now);
@@ -3008,4 +3015,22 @@ async fn submit_local_cache_drain_not_starved_by_orphaned_frontier_holes() {
         wake.req(7).excluded.contains(&peer),
         "early WakeDelayed must preserve peer exclusions until retry_at elapses"
     );
+    assert_eq!(wake.req(7).deferred_peer_retry_at, Some(orig_retry_at));
+    // Simulate a local-cache miss on dispatch: `dispatch_next` must restore the
+    // exact original `retry_at` without extending backoff or hitting the peer.
+    wake.orch
+        .chunk_requests
+        .get_mut(&off(7))
+        .unwrap()
+        .local_cache_miss = true;
+    wake.orch.ready_offsets.retain(|&o| o == off(7));
+    assert!(!wake.orch.dispatch_next());
+    assert_eq!(
+        *wake.state(7),
+        ChunkRequestState::Delayed {
+            retry_at: orig_retry_at
+        }
+    );
+    assert_eq!(wake.req(7).retry_round, 3);
+    assert!(wake.fetcher.request_log.read().unwrap().is_empty());
 }

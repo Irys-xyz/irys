@@ -206,6 +206,11 @@ pub struct ChunkRequest {
     /// A response is checked against this snapshot, while the live placement
     /// is read only to decide whether a reorg moved it.
     pub(super) expected_placement: Option<ExpectedPlacement>,
+    /// Original peer-retry deadline preserved when local-cache draining wakes
+    /// a `Delayed` request ahead of `retry_at`. If the cache probe still misses
+    /// while peers remain exhausted, the request restores this exact deadline
+    /// instead of extending backoff and starving peer retries.
+    pub(crate) deferred_peer_retry_at: Option<Instant>,
 }
 
 impl ChunkRequest {
@@ -233,6 +238,7 @@ impl ChunkRequest {
         self.request_state = ChunkRequestState::Blocked(reason);
         self.excluded.clear();
         self.clear_local_miss();
+        self.deferred_peer_retry_at = None;
     }
 }
 
@@ -723,9 +729,6 @@ impl ChunkOrchestrator {
         // bodies in `irys_cache_data` flush to disk even when the partition
         // has tens of thousands of fragmented un-uploaded `Entropy` gaps or
         // continuous orphaned headers at the write frontier.
-        // Term ledgers (`reverse == true`) use `div_ceil(2)` so local-cache
-        // draining cannot be starved even at 1 free hot slot; Publish uses
-        // `/ 2` so a 1-slot budget preserves its low-to-high scan order.
         // When `free_hot_slots() == 0` because the hot queue is filled with
         // peer-blocked `Pending` requests (`local_cache_miss == true`), reserve
         // a bounded displacement budget so locally cached chunks can still be
@@ -792,7 +795,6 @@ impl ChunkOrchestrator {
             .any(|peer| !assignees.contains(peer));
         let scan_assignees: &[IrysAddress] = if has_signer { &[] } else { &assignees };
 
-        let max_requests = self.config.data_sync.max_pending_chunk_requests as usize;
         // Ready and in-flight work share the configured hot-work budget.
         // Delayed and Blocked entries do not consume it, otherwise a sparse
         // prefix could prevent discovery of later Entropy forever.
@@ -904,6 +906,7 @@ impl ChunkOrchestrator {
             if let Some(request) = self.chunk_requests.get_mut(&offset) {
                 request.excluded.clear();
                 request.clear_local_miss();
+                request.deferred_peer_retry_at = None;
                 request.set_pending(now);
                 self.ready_offsets.push_back(offset);
             }
@@ -1126,7 +1129,9 @@ impl ChunkOrchestrator {
                 }
                 enum DrainAction {
                     InsertNew,
-                    WakeDelayed { clear_excluded: bool },
+                    WakeDelayed {
+                        deferred_peer_retry_at: Option<Instant>,
+                    },
                     PromotePending,
                 }
                 let action = match self.chunk_requests.get(&p_off) {
@@ -1138,11 +1143,12 @@ impl ChunkOrchestrator {
                         if cooling {
                             None
                         } else if let ChunkRequestState::Delayed { retry_at } = req.request_state {
-                            // Preserve `excluded` when waking ahead of `retry_at` so
-                            // the wake only probes local cache and cannot bypass the
-                            // 60s exponential peer backoff if the cached entry fails.
+                            // Preserve `excluded` and `retry_at` when waking
+                            // ahead of `retry_at` so the wake only probes local
+                            // cache and neither hammers peers nor extends peer
+                            // backoff if the cached entry fails.
                             Some(DrainAction::WakeDelayed {
-                                clear_excluded: retry_at <= now,
+                                deferred_peer_retry_at: (retry_at > now).then_some(retry_at),
                             })
                         } else if matches!(req.request_state, ChunkRequestState::Pending) {
                             Some(DrainAction::PromotePending)
@@ -1195,14 +1201,18 @@ impl ChunkOrchestrator {
                                 local_miss_retry_at: None,
                                 body_in_ingress: false,
                                 expected_placement: None,
+                                deferred_peer_retry_at: None,
                             },
                         );
                     }
-                    DrainAction::WakeDelayed { clear_excluded } => {
+                    DrainAction::WakeDelayed {
+                        deferred_peer_retry_at,
+                    } => {
                         if let Some(req) = self.chunk_requests.get_mut(&p_off) {
-                            if clear_excluded {
+                            if deferred_peer_retry_at.is_none() {
                                 req.excluded.clear();
                             }
+                            req.deferred_peer_retry_at = deferred_peer_retry_at;
                             req.clear_local_miss();
                             req.set_pending(now);
                         }
@@ -1812,6 +1822,7 @@ impl ChunkOrchestrator {
             local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
+            deferred_peer_retry_at: None,
         });
         if at_front {
             self.ready_offsets.push_front(chunk_offset);
@@ -1886,9 +1897,37 @@ impl ChunkOrchestrator {
             }
 
             if all_peers_exhausted {
-                metrics::record_data_sync_peers_exhausted(self.ledger_id);
-                self.delay_request(chunk_offset, Instant::now());
-                continue;
+                let now = Instant::now();
+                if let Some(orig_retry_at) = self
+                    .chunk_requests
+                    .get_mut(&chunk_offset)
+                    .and_then(|req| req.deferred_peer_retry_at.take())
+                {
+                    if orig_retry_at > now {
+                        // Early local-cache wake missed while peer backoff was
+                        // still active: restore the original deadline without
+                        // extending backoff and cool local-cache wakes until
+                        // `orig_retry_at` so a broken cached row does not spin.
+                        if let Some(req) = self.chunk_requests.get_mut(&chunk_offset) {
+                            req.request_state = ChunkRequestState::Delayed {
+                                retry_at: orig_retry_at,
+                            };
+                            let remaining = orig_retry_at.saturating_duration_since(now);
+                            req.local_miss_retry_at = Some(tokio::time::Instant::now() + remaining);
+                        }
+                        self.trim_delayed_requests();
+                        continue;
+                    }
+                    // The original peer-retry deadline has now elapsed: clear
+                    // exclusions and proceed to peer selection.
+                    if let Some(req) = self.chunk_requests.get_mut(&chunk_offset) {
+                        req.excluded.clear();
+                    }
+                } else {
+                    metrics::record_data_sync_peers_exhausted(self.ledger_id);
+                    self.delay_request(chunk_offset, now);
+                    continue;
+                }
             }
 
             let peer_address = self.chunk_requests.get(&chunk_offset).and_then(|req| {
@@ -2537,6 +2576,7 @@ impl ChunkOrchestrator {
         request.request_state = ChunkRequestState::Delayed {
             retry_at: now + delay,
         };
+        request.deferred_peer_retry_at = None;
         if request.local_cache_miss && request.local_miss_retry_at.is_none() {
             request.local_miss_retry_at =
                 Some(tokio::time::Instant::now() + LOCAL_MISS_RETRY_DELAY);
