@@ -1,61 +1,13 @@
 //! Grouped ingress proofs.
 //!
-//! A legacy group is a length-prefixed list. Each declared slice must be
-//! consumed. A new group stores one width byte and `count * stride` bytes.
+//! A new group stores one width byte and `count * stride` bytes.
 
 use super::error::{RowResult, err};
-use super::io::{Layout, Reader, take_len, write_sig, write_varint};
+use super::io::{Reader, write_sig, write_varint};
 use irys_types::ingress::{BlockIngressProof, BlockIngressProofV2};
 use irys_types::{IngressProofsList, IngressRoot};
 
-pub(crate) fn decode_proof_list(bytes: &[u8], layout: Layout) -> RowResult<IngressProofsList> {
-    match layout {
-        Layout::Legacy => decode_legacy_list(bytes),
-        Layout::New => decode_new_list(bytes),
-    }
-}
-
-pub(crate) fn encode_proof_list(list: &IngressProofsList) -> Vec<u8> {
-    let mut buf = Vec::new();
-    write_varint(&mut buf, list.0.len());
-    for group in &list.0 {
-        encode_group(&mut buf, group);
-    }
-    buf
-}
-
-fn decode_legacy_list(bytes: &[u8]) -> RowResult<IngressProofsList> {
-    let mut reader = Reader::new(bytes);
-    // Each group carries its length byte and at least the inner proof count.
-    let groups = reader.framed(2, decode_legacy_group)?;
-    reader.finish()?;
-    Ok(IngressProofsList(groups))
-}
-
-fn decode_legacy_group(bytes: &[u8]) -> RowResult<Vec<BlockIngressProof>> {
-    let mut reader = Reader::new(bytes);
-    // Two length bytes plus the shortest proof: version, flags, signature, and
-    // two hashes. A 131-byte payload uses a two-byte length.
-    let proofs = reader.framed(133, decode_legacy_proof)?;
-    reader.finish()?;
-    Ok(proofs)
-}
-
-fn decode_legacy_proof(bytes: &[u8]) -> RowResult<BlockIngressProof> {
-    let mut reader = Reader::new(bytes);
-    if reader.u8()? != 2 {
-        return err("proof version");
-    }
-    let mut flags = reader.flags(1)?;
-    let start_len = take_len(&mut flags, 3, 4)?;
-    let end_len = take_len(&mut flags, 3, 4)?;
-    flags.expect_clear()?;
-    let body = read_proof_body(&mut reader, start_len, end_len)?;
-    reader.finish()?;
-    Ok(BlockIngressProof::V2(body))
-}
-
-fn decode_new_list(bytes: &[u8]) -> RowResult<IngressProofsList> {
+pub(crate) fn decode_proof_list(bytes: &[u8]) -> RowResult<IngressProofsList> {
     let mut reader = Reader::new(bytes);
     let count = reader.varint()?;
     // An empty group is a count byte and a width byte.
@@ -68,6 +20,15 @@ fn decode_new_list(bytes: &[u8]) -> RowResult<IngressProofsList> {
     }
     reader.finish()?;
     Ok(IngressProofsList(groups))
+}
+
+pub(crate) fn encode_proof_list(list: &IngressProofsList) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_varint(&mut buf, list.0.len());
+    for group in &list.0 {
+        encode_group(&mut buf, group);
+    }
+    buf
 }
 
 fn decode_new_group(reader: &mut Reader<'_>) -> RowResult<Vec<BlockIngressProof>> {

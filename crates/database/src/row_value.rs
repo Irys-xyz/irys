@@ -17,6 +17,66 @@ fn log_decode(table: &str, error: impl std::fmt::Display) -> DatabaseError {
     DatabaseError::Decode
 }
 
+macro_rules! define_keyed_row_codec {
+    (
+        $name:ident, $table:literal, $value_field:ident, $stored_field:ident,
+        $inner:ty, $decode:ident, $bind:ident, $into_value_doc:literal,
+        decoded: $decoded:ident
+    ) => {
+        impl $name {
+            #[doc = $into_value_doc]
+            pub fn into_value(self, key: H256) -> Result<$inner, DatabaseError> {
+                $bind(
+                    crate::compact_row::$decoded {
+                        $value_field: self.$value_field,
+                        $stored_field: self.$stored_field,
+                    },
+                    key,
+                )
+                .map_err(|error| log_decode($table, error))
+            }
+        }
+
+        impl Decompress for $name {
+            fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
+                let decoded = $decode(value).map_err(|error| log_decode($table, error))?;
+                Ok(Self {
+                    $value_field: decoded.$value_field,
+                    $stored_field: decoded.$stored_field,
+                    id_pending: decoded.$stored_field.is_none(),
+                })
+            }
+        }
+    };
+    (
+        $name:ident, $table:literal, $value_field:ident, $stored_field:ident,
+        $inner:ty, $decode:ident, $bind:ident, $into_value_doc:literal,
+    ) => {
+        impl $name {
+            #[doc = $into_value_doc]
+            pub fn into_value(self, key: H256) -> Result<$inner, DatabaseError> {
+                if let Some(stored) = self.$stored_field
+                    && stored != key
+                {
+                    return Err(log_decode($table, "id mismatch"));
+                }
+                Ok($bind(self.$value_field, key))
+            }
+        }
+
+        impl Decompress for $name {
+            fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
+                let $value_field = $decode(value).map_err(|error| log_decode($table, error))?;
+                Ok(Self {
+                    $value_field,
+                    $stored_field: None,
+                    id_pending: true,
+                })
+            }
+        }
+    };
+}
+
 macro_rules! define_keyed_row {
     (
         $(#[$meta:meta])*
@@ -27,7 +87,7 @@ macro_rules! define_keyed_row {
             value_field: $value_field:ident,
             stored_field: $stored_field:ident,
             inner: $inner:ty,
-            decoded: $decoded:ident,
+            $(decoded: $decoded:ident,)?
             id: |$id_val:ident| $get_id:expr,
             encode: $encode:ident,
             decode: $decode:ident,
@@ -58,19 +118,13 @@ macro_rules! define_keyed_row {
                     id_pending: false,
                 })
             }
-
-            #[doc = $into_value_doc]
-            pub fn into_value(self, key: H256) -> Result<$inner, DatabaseError> {
-                $bind(
-                    crate::compact_row::$decoded {
-                        $value_field: self.$value_field,
-                        $stored_field: self.$stored_field,
-                    },
-                    key,
-                )
-                .map_err(|error| log_decode($table, error))
-            }
         }
+
+        define_keyed_row_codec!(
+            $name, $table, $value_field, $stored_field,
+            $inner, $decode, $bind, $into_value_doc,
+            $(decoded: $decoded)?
+        );
 
         impl std::fmt::Debug for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -119,17 +173,6 @@ macro_rules! define_keyed_row {
             }
         }
 
-        impl Decompress for $name {
-            fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-                let decoded = $decode(value).map_err(|error| log_decode($table, error))?;
-                Ok(Self {
-                    $value_field: decoded.$value_field,
-                    $stored_field: decoded.$stored_field,
-                    id_pending: decoded.$stored_field.is_none(),
-                })
-            }
-        }
-
         #[cfg(feature = "arbitrary")]
         impl<'a> arbitrary::Arbitrary<'a> for $name {
             fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
@@ -170,13 +213,12 @@ define_keyed_row! {
         value_field: tx,
         stored_field: stored_id,
         inner: DataTransactionHeader,
-        decoded: DecodedDataTx,
         id: |v| v.id,
         encode: encode_data_tx,
         decode: decode_data_tx,
         bind: bind_data_tx,
         for_key_doc: "The transaction id must be `key`.",
-        into_value_doc: "Bind `key` as the transaction id. A legacy row must already store that id.",
+        into_value_doc: "Bind `key` as the transaction id.",
     }
 }
 

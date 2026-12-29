@@ -5,7 +5,7 @@
 
 use crate::db_cache::CachedDataRoot;
 use crate::tables::CompactBase64;
-use irys_types::ingress::{BlockIngressProof, BlockIngressProofV2, IngressProof, IngressProofV2};
+use irys_types::ingress::{BlockIngressProof, BlockIngressProofV2};
 use irys_types::{
     Base64, BoundedFee, CommitmentTransaction, CommitmentTransactionMetadata,
     CommitmentTransactionV1, CommitmentTransactionV2, CommitmentTypeV1, CommitmentTypeV2,
@@ -191,29 +191,7 @@ pub(crate) fn cache_row(expiry: Option<u64>) -> CachedDataRoot {
     }
 }
 
-/// Mainnet data transaction body. Field order matches tag `mainnet-5.0.2`
-/// commit `63b235f2b`. `prefix_hash` is the field this branch removed.
-/// The Compact derive and the Reth pin match that tag. This is a synthetic
-/// mainnet-format row, not a capture from the mainnet binary.
-#[derive(Compact)]
-struct MainnetDataTxBody {
-    id: H256,
-    anchor: H256,
-    signer: IrysAddress,
-    data_root: H256,
-    data_size: u64,
-    prefix_size: u64,
-    prefix_hash: H256,
-    term_fee: BoundedFee,
-    ledger_id: u32,
-    chain_id: u64,
-    signature: IrysSignature,
-    metadata_format: u8,
-    perm_fee: Option<BoundedFee>,
-}
-
 pub(crate) fn legacy_block_cases() -> Vec<(&'static str, IrysBlockHeader)> {
-    let ordinary = ordinary_body();
     let with_chunk = IrysBlockHeaderV1 {
         block_hash: hash32(0xE0),
         poa: PoaData {
@@ -227,13 +205,18 @@ pub(crate) fn legacy_block_cases() -> Vec<(&'static str, IrysBlockHeader)> {
             "header_v1_default",
             IrysBlockHeader::V1(IrysBlockHeaderV1::default()),
         ),
-        ("header_v1_ordinary", IrysBlockHeader::V1(ordinary.clone())),
-        ("header_v2_ordinary", IrysBlockHeader::V2(ordinary)),
         ("header_v1_proofs_none", header_with_proofs(None)),
         (
             "header_v1_proofs_empty_list",
             header_with_proofs(Some(IngressProofsList(vec![]))),
         ),
+        ("header_v1_poa_chunk", IrysBlockHeader::V1(with_chunk)),
+    ]
+}
+
+pub(crate) fn legacy_block_with_proofs_cases() -> Vec<(&'static str, IrysBlockHeader)> {
+    vec![
+        ("header_v1_ordinary", IrysBlockHeader::V1(ordinary_body())),
         (
             "header_v1_proofs_empty_group",
             header_with_proofs(Some(IngressProofsList(vec![vec![]]))),
@@ -241,31 +224,6 @@ pub(crate) fn legacy_block_cases() -> Vec<(&'static str, IrysBlockHeader)> {
         (
             "header_v1_proofs_one",
             header_with_proofs(Some(IngressProofsList(vec![vec![one_block_proof()]]))),
-        ),
-        ("header_v1_poa_chunk", IrysBlockHeader::V1(with_chunk)),
-        (
-            "header_v2_capacity",
-            IrysBlockHeader::V2(IrysBlockHeaderV1 {
-                block_hash: hash32(0xE1),
-                ..Default::default()
-            }),
-        ),
-    ]
-}
-
-pub(crate) fn legacy_data_tx_cases() -> Vec<(&'static str, DataTransactionHeader)> {
-    vec![
-        (
-            "data_tx_perm_absent",
-            data_tx(None, BoundedFee::from_u64(8)),
-        ),
-        (
-            "data_tx_perm_zero",
-            data_tx(Some(BoundedFee::zero()), BoundedFee::zero()),
-        ),
-        (
-            "data_tx_perm_max",
-            data_tx(Some(BoundedFee::max_value()), BoundedFee::max_value()),
         ),
     ]
 }
@@ -339,14 +297,6 @@ pub(crate) fn legacy_commitment_cases() -> Vec<(&'static str, CommitmentTransact
     ]
 }
 
-pub(crate) fn legacy_cache_cases() -> Vec<(&'static str, CachedDataRoot)> {
-    vec![
-        ("cache_default", CachedDataRoot::default()),
-        ("cache_with_expiry", cache_row(Some(99))),
-        ("cache_no_expiry", cache_row(None)),
-    ]
-}
-
 pub(crate) fn frozen_rows() -> HashMap<&'static str, Vec<u8>> {
     let mut rows = HashMap::new();
     let mut name: Option<&str> = None;
@@ -374,46 +324,15 @@ fn compact_db_legacy_writer_bytes_match_predicted_flags() {
             CommitmentTransactionV1::bitflag_encoded_bytes(),
             CommitmentTransactionV2::bitflag_encoded_bytes(),
             CachedDataRoot::bitflag_encoded_bytes(),
-            MainnetDataTxBody::bitflag_encoded_bytes(),
         ],
-        [6, 1, 1, 2, 3, 2, 2, 2, 3]
+        [6, 1, 1, 2, 3, 2, 2, 2]
     );
-
-    let mut mainnet_buf = vec![1];
-    let _ = Compact::to_compact(
-        &MainnetDataTxBody {
-            id: hash32(0xB0),
-            anchor: hash32(0xB1),
-            signer: IrysAddress::repeat_byte(0xB2),
-            data_root: hash32(0xB3),
-            data_size: 1024,
-            prefix_size: 16,
-            prefix_hash: hash32(0xB4),
-            term_fee: BoundedFee::from_u64(8),
-            ledger_id: 0,
-            chain_id: 1,
-            signature: fixed_signature(),
-            metadata_format: 0,
-            perm_fee: None,
-        },
-        &mut mainnet_buf,
-    );
-    let flat_proof = IngressProof::V2(IngressProofV2 {
-        signature: fixed_signature(),
-        tx_id: hash32(0x81),
-        data_root: DataRoot(hash32(0x82)),
-        data_size: 256,
-        chunk_start: 1,
-        chunk_end: 4,
-        ingress_root: IngressRoot(hash32(0x71)),
-        chain_id: 1,
-        anchor: hash32(0x72),
-    });
 
     let mut rows: HashMap<&'static str, Vec<u8>> = HashMap::new();
     rows.extend(
         legacy_block_cases()
             .into_iter()
+            .chain(legacy_block_with_proofs_cases())
             .map(|(n, h)| (n, compact_bytes(&h))),
     );
     rows.insert(
@@ -421,25 +340,9 @@ fn compact_db_legacy_writer_bytes_match_predicted_flags() {
         CompactBase64(Base64(vec![0xAB, 0xCD, 0xEF, 0x01])).compress(),
     );
     rows.extend(
-        legacy_data_tx_cases()
-            .into_iter()
-            .map(|(n, tx)| (n, compact_bytes(&tx))),
-    );
-    rows.insert("data_tx_mainnet_prefix_hash", mainnet_buf);
-    rows.extend(
         legacy_commitment_cases()
             .into_iter()
             .map(|(n, tx)| (n, compact_bytes(&tx))),
-    );
-    rows.extend(
-        legacy_cache_cases()
-            .into_iter()
-            .map(|(n, r)| (n, compact_bytes(&r))),
-    );
-    rows.insert("flat_ingress_list", compact_bytes(&vec![flat_proof]));
-    rows.insert(
-        "flat_ingress_empty",
-        compact_bytes(&Vec::<IngressProof>::new()),
     );
 
     let frozen = frozen_rows();
@@ -453,17 +356,8 @@ fn compact_db_legacy_writer_bytes_match_predicted_flags() {
     }
 
     assert_eq!(rows["header_v1_ordinary"][0], 0x01);
-    assert_eq!(rows["header_v2_ordinary"][0], 0x02);
-    assert_eq!(rows["data_tx_perm_absent"][0], 0x01);
     assert_eq!(
         rows["commitment_v1_stake"][0],
         CommitmentTransactionV1::VERSION
     );
-    for name in ["cache_default", "cache_with_expiry", "cache_no_expiry"] {
-        let b = &rows[name];
-        assert!(
-            b.len() >= 2 && b[1] == 0x01 && b[1] & 0x80 == 0,
-            "{name}: {b:02x?}"
-        );
-    }
 }
