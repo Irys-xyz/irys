@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798548717944,
+  "lastUpdate": 1798560060392,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -30391,6 +30391,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000094,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "704742550ba99f7aabab78d4cb0624553c95acff",
+          "message": "refactor(database): prune dead pre-release legacy branches in compact_row (#2007)",
+          "timestamp": "2026-12-29T15:41:30Z",
+          "tree_id": "d680f452362b07fcf2c1b2db1646fccae2dfd748",
+          "url": "https://github.com/Irys-xyz/irys/commit/704742550ba99f7aabab78d4cb0624553c95acff"
+        },
+        "date": 1798560058135,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.00807,
+            "range": "± 0.000521",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.078792,
+            "range": "± 0.003174",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.94181,
+            "range": "± 0.013992",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 5.383721,
+            "range": "± 0.388501",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065783,
+            "range": "± 0.00082",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 660.233951,
+            "range": "± 7.054257",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 893.930496,
+            "range": "± 44.999069",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090512,
+            "range": "± 0.001643",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 912.710186,
+            "range": "± 12.047307",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1184.084946,
+            "range": "± 6.392757",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026805,
+            "range": "± 0.000767",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.169724,
+            "range": "± 0.629365",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.921071,
+            "range": "± 6.591147",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000094,
+            "range": "± 0.000005",
             "unit": "ms/iter"
           }
         ]
