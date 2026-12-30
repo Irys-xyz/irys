@@ -365,18 +365,19 @@ mod tests {
         write_marked(&recall, 4);
         let (tx_a, rx_a) = mpsc::channel();
         let (tx_b, rx_b) = mpsc::channel();
+        let mut handles = Vec::new();
         for (name, tx) in [("a", tx_a), ("b", tx_b)] {
             let recall = recall.clone();
             let root = root.clone();
             let name = name.to_string();
-            thread::spawn(move || {
+            handles.push(thread::spawn(move || {
                 let dir = root.join(&name);
                 let write = root.join(format!("{name}-write.dat"));
                 write_uniform(&write, 1, 0x11);
                 let opened = open_slice(&dir, &recall, &write, 2, false);
                 let mark = mining_mark(&opened.module, 0);
                 let _ = tx.send(mark);
-            });
+            }));
         }
         let wait = Duration::from_secs(90);
         let mark_a = rx_a
@@ -387,6 +388,10 @@ mod tests {
             .expect("second bench did not open the recall file within 90s");
         assert_eq!(mark_a, 0xA2);
         assert_eq!(mark_b, 0xA2);
+        // Join worker threads so RocksDB instances finish closing before process exit.
+        for handle in handles {
+            handle.join().expect("bench open thread panicked");
+        }
     }
 
     fn open_request<'a>(dir: &'a Path, recall: &'a Path, write: &'a Path) -> OpenRequest<'a> {
