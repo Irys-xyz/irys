@@ -1235,20 +1235,27 @@ fn refuse_unbootable_consensus_and_read_version(
     Ok(stored)
 }
 
-fn read_consensus_version_only(consensus: &DatabaseEnv) -> eyre::Result<Option<DatabaseVersion>> {
-    match read_store_stamp(consensus, crate::database_schema_version)? {
-        StoreStamp::Unstamped | StoreStamp::Present(None) => Ok(None),
+fn reverify_preflighted_consensus_and_read_version(
+    consensus: &DatabaseEnv,
+) -> eyre::Result<Option<DatabaseVersion>> {
+    let stored = match read_store_stamp(consensus, crate::database_schema_version)? {
+        StoreStamp::Unstamped => return Ok(None),
         StoreStamp::Present(Some(raw)) => {
-            Ok(Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
+            Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
                 eyre::eyre!(
                     "Consensus database schema version {} is newer than this binary supports \
                  (version {}). Use the newer binary or restore from backup.",
                     raw,
                     DatabaseVersion::CURRENT
                 )
-            })?))
+            })?)
         }
+        StoreStamp::Present(None) => None,
+    };
+    if stored != Some(DatabaseVersion::CURRENT) && database_contains_data_transactions(consensus)? {
+        return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
     }
+    Ok(stored)
 }
 
 /// Checks the database schema version on startup.
@@ -1291,10 +1298,14 @@ fn ensure_db_version_compatible_inner(
 
     // Consensus refusals run before the cache-newer check. A newer cache stamp
     // must not hide a store this binary cannot read, and nothing is written yet.
-    // When `preflight_existing_store_pair` already validated both stores, read
-    // only the stamp so legacy tables are scanned once rather than twice.
+    // `StorePairPreflight` drops its RO handles before the writable envs are
+    // opened, so even when preflighted we re-run the cheap O(1) gates under the
+    // writable handles (both stamps, cache pairing, and pre-V5 data-tx absence)
+    // while skipping only the full-table legacy row scans already completed.
     let stored_consensus_version = if already_preflighted {
-        read_consensus_version_only(consensus)?
+        let consensus_version = reverify_preflighted_consensus_and_read_version(consensus)?;
+        let _cache_version = refuse_existing_cache_and_read_version(cache, Some(consensus))?;
+        consensus_version
     } else {
         let consensus_version = refuse_unbootable_consensus_and_read_version(consensus)?;
         let _cache_version = refuse_existing_cache_and_read_version(cache, Some(consensus))?;
@@ -1876,38 +1887,47 @@ mod v4_to_v5 {
     pub(super) fn migrate(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
         use reth_db::Database as _;
 
-        {
-            // Temporarily enable MDBX_SAFE_NOSYNC during bulk crash-resumable
-            // rewrite batches so each batch avoids a Durable fsync; Drop
-            // restores Durable before we sync and stamp V5 (and on error).
-            let _nosync = crate::db::SafeNoSyncGuard::new(consensus)?;
-            rewrite_table_limited::<IrysBlockHeaders>(
-                consensus,
-                "IrysBlockHeaders",
-                BATCH_MAX_ROWS,
-                BATCH_MAX_BYTES,
-                |hash, bytes| {
-                    let header = decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
-                    Ok(encode_block(&header))
-                },
-            )?;
-            rewrite_table_limited::<IrysCommitments>(
-                consensus,
-                "IrysCommitments",
-                BATCH_MAX_ROWS,
-                BATCH_MAX_BYTES,
-                |id, bytes| {
-                    let tx = decode_legacy_commitment(bytes, id).map_err(|e| e.reason)?;
-                    Ok(encode_commitment(&tx))
-                },
-            )?;
-        }
+        // Temporarily enable MDBX_SAFE_NOSYNC during bulk crash-resumable
+        // rewrite batches so each batch avoids a Durable fsync; explicitly
+        // restore all added durability bits (including MDBX_NOMETASYNC) before
+        // syncing and stamping V5, with Drop as an error-path fallback.
+        let safe_nosync_guard = crate::db::SafeNoSyncGuard::new(consensus)?;
+        rewrite_table_limited::<IrysBlockHeaders>(
+            consensus,
+            "IrysBlockHeaders",
+            BATCH_MAX_ROWS,
+            BATCH_MAX_BYTES,
+            |hash, bytes| {
+                let header = decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
+                Ok(encode_block(&header))
+            },
+        )?;
+        rewrite_table_limited::<IrysCommitments>(
+            consensus,
+            "IrysCommitments",
+            BATCH_MAX_ROWS,
+            BATCH_MAX_BYTES,
+            |id, bytes| {
+                let tx = decode_legacy_commitment(bytes, id).map_err(|e| e.reason)?;
+                Ok(encode_commitment(&tx))
+            },
+        )?;
+        safe_nosync_guard.restore()?;
 
         // Flush all SafeNoSync rewrite batches to durable storage before
         // clearing the cache or stamping V5.
         crate::db::sync_mdbx_env(consensus)?;
 
         let cache_version = cache.view(crate::cache_database_schema_version)??;
+        if let Some(raw) = cache_version
+            && raw > u32::from(DatabaseVersion::CURRENT)
+        {
+            eyre::bail!(
+                "Cache database schema version {raw} is newer than this binary supports \
+                 (version {}). Use the newer binary or restore from backup.",
+                u32::from(DatabaseVersion::CURRENT)
+            );
+        }
         if cache_version != Some(u32::from(DatabaseVersion::V5)) {
             cache.update_eyre(clear_cache_and_stamp_v5)?;
             crate::db::sync_mdbx_env(cache)?;
@@ -3289,6 +3309,8 @@ mod tests {
 
     #[test]
     fn v4_to_v5_restores_durable_sync_mode_on_success_and_error() -> eyre::Result<()> {
+        use reth_db::mdbx::ffi;
+
         let dir = TempDirBuilder::new().prefix("v4-v5-durable-guard-").build();
         let consensus = crate::irys_consensus_data_db::open_or_create_irys_consensus_data_db(
             dir.path().join("consensus_ok"),
@@ -3298,30 +3320,59 @@ mod tests {
             dir.path().join("cache_ok"),
             irys_types::DbSyncMode::SafeNoSync,
         )?;
-        assert!(
-            !crate::db::env_has_safe_nosync(&consensus),
-            "Durable consensus env must not start with MDBX_SAFE_NOSYNC"
+        let consensus_flags_before = crate::db::env_flags(&consensus);
+        let cache_flags_before = crate::db::env_flags(&cache);
+        assert_eq!(
+            consensus_flags_before & (ffi::MDBX_SAFE_NOSYNC | ffi::MDBX_NOMETASYNC),
+            0,
+            "Durable consensus env must start with neither MDBX_SAFE_NOSYNC nor MDBX_NOMETASYNC (0x{consensus_flags_before:x})"
         );
-        assert!(
-            crate::db::env_has_safe_nosync(&cache),
-            "SafeNoSync cache env must start with MDBX_SAFE_NOSYNC"
+        assert_ne!(
+            cache_flags_before & ffi::MDBX_SAFE_NOSYNC,
+            0,
+            "SafeNoSync cache env must start with MDBX_SAFE_NOSYNC (0x{cache_flags_before:x})"
         );
 
-        // Guard enables MDBX_SAFE_NOSYNC while held and clears it on drop.
+        // Guard enables MDBX_SAFE_NOSYNC while held and restores the complete
+        // flag bitmask (including MDBX_NOMETASYNC) on explicit restore() and Drop.
+        {
+            let guard = crate::db::SafeNoSyncGuard::new(&consensus)?;
+            let held = crate::db::env_flags(&consensus);
+            assert_ne!(held & ffi::MDBX_SAFE_NOSYNC, 0);
+            guard.restore()?;
+        }
+        assert_eq!(crate::db::env_flags(&consensus), consensus_flags_before);
+        assert_eq!(
+            crate::db::env_flags(&consensus) & ffi::MDBX_NOMETASYNC,
+            0,
+            "MDBX_NOMETASYNC must be cleared after SafeNoSyncGuard::restore"
+        );
         {
             let _guard = crate::db::SafeNoSyncGuard::new(&consensus)?;
-            assert!(crate::db::env_has_safe_nosync(&consensus));
+            assert_ne!(crate::db::env_flags(&consensus) & ffi::MDBX_SAFE_NOSYNC, 0);
         }
-        assert!(!crate::db::env_has_safe_nosync(&consensus));
+        assert_eq!(crate::db::env_flags(&consensus), consensus_flags_before);
+        assert_eq!(
+            crate::db::env_flags(&consensus) & ffi::MDBX_NOMETASYNC,
+            0,
+            "MDBX_NOMETASYNC must be cleared after SafeNoSyncGuard::drop"
+        );
 
-        // Guard is a no-op on an env that already has MDBX_SAFE_NOSYNC.
+        // 3. Guard is a no-op on an env that already has MDBX_SAFE_NOSYNC.
+        {
+            let guard = crate::db::SafeNoSyncGuard::new(&cache)?;
+            assert_eq!(crate::db::env_flags(&cache), cache_flags_before);
+            guard.restore()?;
+        }
+        assert_eq!(crate::db::env_flags(&cache), cache_flags_before);
         {
             let _guard = crate::db::SafeNoSyncGuard::new(&cache)?;
-            assert!(crate::db::env_has_safe_nosync(&cache));
+            assert_eq!(crate::db::env_flags(&cache), cache_flags_before);
         }
-        assert!(crate::db::env_has_safe_nosync(&cache));
+        assert_eq!(crate::db::env_flags(&cache), cache_flags_before);
 
-        // 1. Success path: v4_to_v5::migrate rewrites legacy rows and restores Durable.
+        // 1. Success path: v4_to_v5::migrate rewrites legacy rows and restores
+        //    the complete Durable flag bitmask (including MDBX_NOMETASYNC).
         let hash = H256::repeat_byte(0x41);
         consensus.update_eyre(|tx| {
             crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
@@ -3334,9 +3385,15 @@ mod tests {
         })?;
 
         v4_to_v5::migrate(&consensus, &cache)?;
-        assert!(
-            !crate::db::env_has_safe_nosync(&consensus),
-            "Durable consensus env must have MDBX_SAFE_NOSYNC cleared after successful v4_to_v5::migrate"
+        let consensus_flags_after = crate::db::env_flags(&consensus);
+        assert_eq!(
+            consensus_flags_after, consensus_flags_before,
+            "Durable consensus env flags must match exactly after successful v4_to_v5::migrate (before=0x{consensus_flags_before:x}, after=0x{consensus_flags_after:x})"
+        );
+        assert_eq!(
+            consensus_flags_after & ffi::MDBX_NOMETASYNC,
+            0,
+            "Durable consensus env must not retain MDBX_NOMETASYNC after successful v4_to_v5::migrate"
         );
         assert_eq!(
             consensus.view(crate::database_schema_version)??,
@@ -3345,7 +3402,7 @@ mod tests {
         assert!(consensus.tx()?.get::<IrysBlockHeaders>(hash)?.is_some());
 
         // 2. Error path: corrupt legacy header fails inside v4_to_v5::migrate and
-        //    SafeNoSyncGuard::drop still clears MDBX_SAFE_NOSYNC.
+        //    SafeNoSyncGuard::drop still restores the complete Durable bitmask.
         let bad_consensus = crate::irys_consensus_data_db::open_or_create_irys_consensus_data_db(
             dir.path().join("consensus_err"),
             irys_types::DbSyncMode::Durable,
@@ -3354,7 +3411,11 @@ mod tests {
             dir.path().join("cache_err"),
             irys_types::DbSyncMode::SafeNoSync,
         )?;
-        assert!(!crate::db::env_has_safe_nosync(&bad_consensus));
+        let bad_flags_before = crate::db::env_flags(&bad_consensus);
+        assert_eq!(
+            bad_flags_before & (ffi::MDBX_SAFE_NOSYNC | ffi::MDBX_NOMETASYNC),
+            0
+        );
         let bad_hash = H256::repeat_byte(0x42);
         bad_consensus.update_eyre(|tx| {
             crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
@@ -3371,10 +3432,120 @@ mod tests {
             err.downcast_ref::<DatabaseMigrationError>().is_some(),
             "expected StoredRowRejected error, got: {err}"
         );
-        assert!(
-            !crate::db::env_has_safe_nosync(&bad_consensus),
-            "Durable consensus env must have MDBX_SAFE_NOSYNC cleared after failed v4_to_v5::migrate"
+        let bad_flags_after = crate::db::env_flags(&bad_consensus);
+        assert_eq!(
+            bad_flags_after, bad_flags_before,
+            "Durable consensus env flags must match exactly after failed v4_to_v5::migrate (before=0x{bad_flags_before:x}, after=0x{bad_flags_after:x})"
         );
+        assert_eq!(
+            bad_flags_after & ffi::MDBX_NOMETASYNC,
+            0,
+            "Durable consensus env must not retain MDBX_NOMETASYNC after failed v4_to_v5::migrate"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_rechecks_data_tx_and_future_cache_under_writable_handles() -> eyre::Result<()> {
+        let future = u32::from(DatabaseVersion::CURRENT) + 1;
+        let args = || DatabaseArguments::irys_testing().unwrap();
+
+        // 1. Preflight accepts V4/V4, then a raw row is inserted into
+        //    IrysDataTxHeaders before consuming the preflight token.
+        let p_dt = DbPair::new();
+        let h_dt = H256::repeat_byte(0x51);
+        p_dt.stamp(Some(DatabaseVersion::V4), Some(DatabaseVersion::V4));
+        p_dt.consensus.update_eyre(|tx| {
+            put_raw::<IrysBlockHeaders>(tx, h_dt, v5_header_bytes(h_dt, DataLedger::Publish, 0))?;
+            Ok(())
+        })?;
+        seed_all_cache_tables(&p_dt.cache, 1, None)?;
+        let (c_dir, k_dir) = {
+            let DbPair {
+                consensus,
+                cache,
+                c_dir,
+                k_dir,
+            } = p_dt;
+            drop((consensus, cache));
+            (c_dir, k_dir)
+        };
+        let preflight = preflight_existing_store_pair(c_dir.path(), k_dir.path(), args(), args())?;
+        let (consensus, cache) = DbPair::open_paths(c_dir.path(), k_dir.path());
+        let p_dt = DbPair {
+            consensus,
+            cache,
+            c_dir,
+            k_dir,
+        };
+        p_dt.consensus.update_eyre(|tx| {
+            put_raw::<IrysDataTxHeaders>(tx, H256::repeat_byte(0x52), vec![0x01, 0x02, 0x03])?;
+            Ok(())
+        })?;
+        let consensus_before = p_dt.raw_consensus_snapshot();
+        let err = preflight
+            .ensure_db_version_compatible(&p_dt.consensus, &p_dt.cache)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<DatabaseMigrationError>(),
+            Some(&DatabaseMigrationError::DataTransactionsBeforeDataTreeV2)
+        );
+        assert_eq!(p_dt.versions(), (Some(4), Some(4)));
+        assert_eq!(p_dt.raw_consensus_snapshot(), consensus_before);
+        assert_all_cache_counts(&p_dt.cache, 1)?;
+
+        // 2. Preflight accepts V4/V4, then cache stamp is changed to CURRENT + 1 (6)
+        //    before consuming the preflight token. Must refuse without touching
+        //    consensus bytes or clearing/downgrading the cache.
+        let p_fut = DbPair::new();
+        let h_fut = H256::repeat_byte(0x53);
+        p_fut.stamp(Some(DatabaseVersion::V4), Some(DatabaseVersion::V4));
+        p_fut.consensus.update_eyre(|tx| {
+            put_raw::<IrysBlockHeaders>(tx, h_fut, v5_header_bytes(h_fut, DataLedger::Publish, 0))?;
+            Ok(())
+        })?;
+        seed_all_cache_tables(&p_fut.cache, 2, None)?;
+        let (c_dir, k_dir) = {
+            let DbPair {
+                consensus,
+                cache,
+                c_dir,
+                k_dir,
+            } = p_fut;
+            drop((consensus, cache));
+            (c_dir, k_dir)
+        };
+        let preflight = preflight_existing_store_pair(c_dir.path(), k_dir.path(), args(), args())?;
+        let (consensus, cache) = DbPair::open_paths(c_dir.path(), k_dir.path());
+        let p_fut = DbPair {
+            consensus,
+            cache,
+            c_dir,
+            k_dir,
+        };
+        p_fut.stamp_raw(None, Some(future));
+        let consensus_before = p_fut.raw_consensus_snapshot();
+        let err = preflight
+            .ensure_db_version_compatible(&p_fut.consensus, &p_fut.cache)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("newer than this binary supports"),
+            "expected future cache refusal, got: {err}"
+        );
+        assert_eq!(p_fut.versions(), (Some(4), Some(future)));
+        assert_eq!(p_fut.raw_consensus_snapshot(), consensus_before);
+        assert_all_cache_counts(&p_fut.cache, 1)?;
+
+        // 3. Defense-in-depth: v4_to_v5::migrate itself refuses a future cache
+        //    stamp before clearing or downgrading the cache.
+        let err = v4_to_v5::migrate(&p_fut.consensus, &p_fut.cache).unwrap_err();
+        assert!(
+            err.to_string().contains("newer than this binary supports"),
+            "expected future cache refusal in v4_to_v5::migrate, got: {err}"
+        );
+        assert_eq!(p_fut.versions(), (Some(4), Some(future)));
+        assert_all_cache_counts(&p_fut.cache, 1)?;
+
         Ok(())
     }
 

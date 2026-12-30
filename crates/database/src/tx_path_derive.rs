@@ -206,8 +206,8 @@ fn load_bounds_and_header(
     chunk_offset: u64,
 ) -> eyre::Result<(BlockBounds, irys_types::IrysBlockHeader)> {
     db.view_eyre(|tx| {
-        let bounds = locate_block(tx, ledger, chunk_offset)?;
         refuse_non_current_header_rows(tx)?;
+        let bounds = locate_block(tx, ledger, chunk_offset)?;
         let header = block_header_by_hash(tx, &bounds.block_hash, false)?.ok_or(
             DeriveError::MissingBlockHeader {
                 hash: bounds.block_hash,
@@ -615,6 +615,7 @@ pub fn derive_tx_path_synthetic_with(
 /// search. A missing height, or a total that shrinks, is an error.
 pub fn collect_data_spans(db: &DatabaseEnv) -> eyre::Result<Vec<LedgerSpan>> {
     db.view_eyre(|tx| {
+        refuse_non_current_header_rows(tx)?;
         let mut hashes = Vec::new();
         {
             let mut cursor = tx.cursor_read::<MigratedBlockHashes>()?;
@@ -1303,6 +1304,11 @@ mod tests {
         }
 
         let (_dir, db) = open_db();
+        db.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+            Ok(())
+        })
+        .unwrap();
         let empty = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, CS).unwrap_err();
         assert!(consensus_is_behind(&empty) && empty.to_string().contains("block index is empty"));
 
@@ -1884,6 +1890,15 @@ mod tests {
             0,
             "legacy V4 header must be untagged"
         );
+        // Legacy V4 IrysBlockIndexItems row: 1-byte flags (0x01 = 1-byte total_chunks),
+        // total_chunks = 1, 32-byte zero tx_root, 1-byte legacy Publish ledger index (0x00).
+        // This 35-byte row is invalid under V5's fixed 44-byte encoding.
+        let mut legacy_index_row = Vec::with_capacity(35);
+        legacy_index_row.push(0x01);
+        legacy_index_row.push(0x01);
+        legacy_index_row.extend_from_slice(&[0_u8; 32]);
+        legacy_index_row.push(0x00);
+
         v4_db
             .update_eyre(|tx| {
                 crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
@@ -1891,7 +1906,11 @@ mod tests {
                     RawKey::new(block.block_hash),
                     RawValue::from_vec(legacy_bytes),
                 )?;
-                insert_block_index_items_for_block(tx, &block)?;
+                tx.put::<MigratedBlockHashes>(block.height, block.block_hash)?;
+                tx.put::<RawTable<IrysBlockIndexItems>>(
+                    RawKey::new(block.height),
+                    RawValue::from_vec(legacy_index_row),
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -1902,7 +1921,8 @@ mod tests {
             0
         );
 
-        // Sanity check: decoding this legacy V4 row directly via runtime Decompress fails with Decode.
+        // Sanity check: decoding the legacy V4 header directly via runtime
+        // Decompress fails with Decode.
         let decode_err = v4_db
             .view_eyre(|tx| block_header_by_hash(tx, &block.block_hash, false))
             .unwrap_err();
@@ -1911,7 +1931,8 @@ mod tests {
             "expected Decode error on raw legacy V4 header, got: {decode_err}"
         );
 
-        // Offline gates refuse the unmigrated V4 blocks-only store upfront instead of failing later with Decode.
+        // Offline gates refuse the unmigrated V4 blocks-only store upfront instead of failing later with Decode
+        // or returning spans from an unmigrated store.
         let offline_err = ensure_offline_consensus_headers(&v4_db)
             .unwrap_err()
             .to_string();
@@ -1935,6 +1956,44 @@ mod tests {
         assert!(
             derive_err.contains("needs migration"),
             "expected upfront 'needs migration' rather than Decode, got: {derive_err}"
+        );
+
+        let spans_err = collect_data_spans(&v4_db).unwrap_err().to_string();
+        assert!(
+            spans_err.contains("needs migration"),
+            "expected upfront 'needs migration' from collect_data_spans rather than Decode, got: {spans_err}"
+        );
+
+        // Even when IrysBlockIndexItems contains bytes that runtime Decompress cannot decode
+        // (such as a different-layout legacy row), the V5 stamp check runs BEFORE locate_block
+        // and BEFORE collect_data_spans reads IrysBlockIndexItems.
+        v4_db
+            .update_eyre(|tx| {
+                tx.clear::<IrysBlockIndexItems>()?;
+                tx.put::<RawTable<IrysBlockIndexItems>>(
+                    RawKey::new(block.height),
+                    RawValue::from_vec(vec![0xFF]),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            v4_db
+                .view_eyre(|tx| block_index_item_by_height(tx, &block.height))
+                .is_err(),
+            "sanity check: undecodable index row must fail direct decode"
+        );
+        let derive_err = derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            derive_err.contains("needs migration"),
+            "expected upfront 'needs migration' before locate_block, got: {derive_err}"
+        );
+        let spans_err = collect_data_spans(&v4_db).unwrap_err().to_string();
+        assert!(
+            spans_err.contains("needs migration"),
+            "expected upfront 'needs migration' in collect_data_spans, got: {spans_err}"
         );
     }
 

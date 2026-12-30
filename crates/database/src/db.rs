@@ -62,32 +62,47 @@ pub fn sync_mdbx_env(env: &DatabaseEnv) -> eyre::Result<()> {
     Ok(())
 }
 
+fn read_mdbx_env_flags(env: &DatabaseEnv) -> eyre::Result<std::ffi::c_uint> {
+    use reth_db::mdbx::ffi;
+
+    let mut flags: std::ffi::c_uint = 0;
+    let rc = env.with_raw_env_ptr(|ptr| unsafe { ffi::mdbx_env_get_flags(ptr, &mut flags) });
+    if rc != ffi::MDBX_SUCCESS {
+        eyre::bail!("mdbx_env_get_flags failed: rc={rc}");
+    }
+    Ok(flags)
+}
+
 /// RAII guard that temporarily enables `MDBX_SAFE_NOSYNC` on an MDBX
-/// environment during bulk crash-resumable migration batches, and clears it on
-/// drop so a `Durable` environment always returns to `Durable` (including on
-/// error or early return).
+/// environment during bulk crash-resumable migration batches, and clears every
+/// flag bit libmdbx added (including `MDBX_NOMETASYNC`, which libmdbx sets
+/// implicitly alongside `MDBX_SAFE_NOSYNC` but does not clear unless asked).
+///
+/// Call [`Self::restore`] on the success path so restoration failures are
+/// propagated before syncing or stamping. `Drop` serves as an error-path
+/// fallback so a `Durable` environment returns to its original durability flags
+/// on early return or panic.
 ///
 /// If the environment already has `MDBX_SAFE_NOSYNC` or `MDBX_UTTERLY_NOSYNC`
-/// set, the guard is a no-op on both creation and drop.
+/// set, the guard is a no-op on creation, [`Self::restore`], and drop.
 pub(crate) struct SafeNoSyncGuard<'a> {
     env: &'a DatabaseEnv,
-    restored: bool,
+    before_flags: std::ffi::c_uint,
+    added_bits: std::ffi::c_uint,
 }
 
 impl<'a> SafeNoSyncGuard<'a> {
     pub(crate) fn new(env: &'a DatabaseEnv) -> eyre::Result<Self> {
         use reth_db::mdbx::ffi;
 
-        let mut flags: std::ffi::c_uint = 0;
-        let rc = env.with_raw_env_ptr(|ptr| unsafe { ffi::mdbx_env_get_flags(ptr, &mut flags) });
-        if rc != ffi::MDBX_SUCCESS {
-            eyre::bail!("mdbx_env_get_flags failed: rc={rc}");
-        }
-        let already_nosync = (flags & (ffi::MDBX_SAFE_NOSYNC | ffi::MDBX_UTTERLY_NOSYNC)) != 0;
+        let before_flags = read_mdbx_env_flags(env)?;
+        let already_nosync =
+            (before_flags & (ffi::MDBX_SAFE_NOSYNC | ffi::MDBX_UTTERLY_NOSYNC)) != 0;
         if already_nosync {
             return Ok(Self {
                 env,
-                restored: false,
+                before_flags,
+                added_bits: 0,
             });
         }
         let rc = env.with_raw_env_ptr(|ptr| unsafe {
@@ -96,39 +111,95 @@ impl<'a> SafeNoSyncGuard<'a> {
         if rc != ffi::MDBX_SUCCESS {
             eyre::bail!("mdbx_env_set_flags(MDBX_SAFE_NOSYNC, true) failed: rc={rc}");
         }
+        let after_flags = match read_mdbx_env_flags(env) {
+            Ok(flags) => flags,
+            Err(err) => {
+                let fallback_bits = (ffi::MDBX_SAFE_NOSYNC | ffi::MDBX_NOMETASYNC) & !before_flags;
+                if fallback_bits != 0 {
+                    let _ = env.with_raw_env_ptr(|ptr| unsafe {
+                        ffi::mdbx_env_set_flags(ptr, fallback_bits, false)
+                    });
+                }
+                return Err(err);
+            }
+        };
+        let added_bits = after_flags & !before_flags;
         Ok(Self {
             env,
-            restored: true,
+            before_flags,
+            added_bits,
         })
+    }
+
+    /// Explicitly clear every flag bit added by [`Self::new`] and verify the
+    /// environment's complete flag mask matches its original value.
+    pub(crate) fn restore(mut self) -> eyre::Result<()> {
+        use reth_db::mdbx::ffi;
+
+        let bits = std::mem::take(&mut self.added_bits);
+        if bits == 0 {
+            return Ok(());
+        }
+        let rc = self
+            .env
+            .with_raw_env_ptr(|ptr| unsafe { ffi::mdbx_env_set_flags(ptr, bits, false) });
+        if rc != ffi::MDBX_SUCCESS {
+            eyre::bail!("mdbx_env_set_flags(0x{bits:x}, false) failed: rc={rc}");
+        }
+        let current = read_mdbx_env_flags(self.env)?;
+        if (current & bits) != 0 || current != self.before_flags {
+            eyre::bail!(
+                "mdbx env flags not restored: before=0x{:x}, cleared=0x{:x}, current=0x{:x}",
+                self.before_flags,
+                bits,
+                current
+            );
+        }
+        Ok(())
     }
 }
 
 impl Drop for SafeNoSyncGuard<'_> {
     fn drop(&mut self) {
-        if self.restored {
+        let bits = std::mem::take(&mut self.added_bits);
+        if bits != 0 {
             use reth_db::mdbx::ffi;
 
-            let rc = self.env.with_raw_env_ptr(|ptr| unsafe {
-                ffi::mdbx_env_set_flags(ptr, ffi::MDBX_SAFE_NOSYNC, false)
-            });
+            let rc = self
+                .env
+                .with_raw_env_ptr(|ptr| unsafe { ffi::mdbx_env_set_flags(ptr, bits, false) });
             if rc != ffi::MDBX_SUCCESS {
                 tracing::error!(
                     rc,
-                    "mdbx_env_set_flags(MDBX_SAFE_NOSYNC, false) failed on SafeNoSyncGuard drop"
+                    bits = format_args!("0x{bits:x}"),
+                    "mdbx_env_set_flags(added_bits, false) failed on SafeNoSyncGuard drop"
                 );
+                return;
+            }
+            match read_mdbx_env_flags(self.env) {
+                Ok(current) if (current & bits) == 0 && current == self.before_flags => {}
+                Ok(current) => {
+                    tracing::error!(
+                        before = format_args!("0x{:x}", self.before_flags),
+                        cleared = format_args!("0x{bits:x}"),
+                        current = format_args!("0x{current:x}"),
+                        "mdbx env flags not restored on SafeNoSyncGuard drop"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        %err,
+                        "mdbx_env_get_flags failed after SafeNoSyncGuard drop restore"
+                    );
+                }
             }
         }
     }
 }
 
 #[cfg(test)]
-pub(crate) fn env_has_safe_nosync(env: &DatabaseEnv) -> bool {
-    use reth_db::mdbx::ffi;
-
-    let mut flags: std::ffi::c_uint = 0;
-    let rc = env.with_raw_env_ptr(|ptr| unsafe { ffi::mdbx_env_get_flags(ptr, &mut flags) });
-    assert_eq!(rc, ffi::MDBX_SUCCESS, "mdbx_env_get_flags failed: rc={rc}");
-    (flags & ffi::MDBX_SAFE_NOSYNC) != 0
+pub(crate) fn env_flags(env: &DatabaseEnv) -> std::ffi::c_uint {
+    read_mdbx_env_flags(env).expect("mdbx_env_get_flags failed")
 }
 
 /// RAII guard for [`lock_writer_gate`]. Drop to release the gate.
