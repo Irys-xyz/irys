@@ -29,6 +29,7 @@ modular-bitfield.workspace = true
 eyre.workspace = true
 irys-types.workspace = true
 irys-utils.workspace = true
+nodit.workspace = true
 tracing.workspace = true
 metrics.workspace = true
 reth-db.workspace = true
