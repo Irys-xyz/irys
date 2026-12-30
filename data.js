@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798560060392,
+  "lastUpdate": 1798633544531,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -30499,6 +30499,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000094,
             "range": "± 0.000005",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9c900d9ac5dd23e20447a32ecc6b5d072eb49c17",
+          "message": "feat(receipts): support tx receipts for all data ledgers (#2009)\n\n* feat(receipts): support tx receipts for all data ledgers\n\n* test(receipts): cover term-ledger expiry, expires binding, and cross-ledger isolation\n\n* feat(receipts): return 410 slot_expired for ranged receipts overlapping expired term slots\n\n* fix(receipts): validate saved leaves before checking term-slot expiry\n\n* fix(receipts): tighten expiry cache headers, snapshot consistency, and condense tests",
+          "timestamp": "2026-12-30T12:06:41Z",
+          "tree_id": "6e86e25885407995e1843e21f0f56414582a44bb",
+          "url": "https://github.com/Irys-xyz/irys/commit/9c900d9ac5dd23e20447a32ecc6b5d072eb49c17"
+        },
+        "date": 1798633542725,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007902,
+            "range": "± 0.000761",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.080367,
+            "range": "± 0.007985",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.915069,
+            "range": "± 0.012702",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.203564,
+            "range": "± 0.14414",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065673,
+            "range": "± 0.000802",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 656.401522,
+            "range": "± 3.089294",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 883.859946,
+            "range": "± 42.669299",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090403,
+            "range": "± 0.001043",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 908.882944,
+            "range": "± 7.68015",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1186.028395,
+            "range": "± 16.643368",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026896,
+            "range": "± 0.00166",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.642403,
+            "range": "± 1.352198",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 181.728498,
+            "range": "± 0.675181",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000089,
+            "range": "± 0",
             "unit": "ms/iter"
           }
         ]
