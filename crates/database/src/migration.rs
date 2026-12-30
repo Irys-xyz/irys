@@ -672,64 +672,59 @@ mod v2_to_v3 {
 /// or a cache store.
 pub fn is_consensus_db_empty(env: &DatabaseEnv) -> eyre::Result<bool> {
     use reth_db::Database as _;
-    use reth_db::mdbx::Error as MdbxError;
 
-    env.view(|tx| -> eyre::Result<bool> {
-        let main = tx
-            .inner()
-            .open_db(None)
-            .map_err(|err| eyre::eyre!("open main database: {err}"))?;
-        let mut cursor = tx
-            .inner()
-            .cursor(main.dbi())
-            .map_err(|err| eyre::eyre!("main database cursor: {err}"))?;
-        while let Some((key, ())) = cursor
-            .next::<Vec<u8>, ()>()
-            .map_err(|err| eyre::eyre!("main database entry: {err}"))?
-        {
-            let Ok(name) = std::str::from_utf8(&key) else {
-                return Ok(false);
-            };
-            if name.is_empty() || name.contains('\0') {
-                return Ok(false);
-            }
-            let table = match tx.inner().open_db(Some(name)) {
-                Ok(db) => db,
-                Err(MdbxError::NotFound) => return Ok(false),
-                Err(err) => return Err(eyre::eyre!("open table {name}: {err}")),
-            };
-            let stats = tx
-                .inner()
-                .db_stat(table.dbi())
-                .map_err(|err| eyre::eyre!("stat table {name}: {err}"))?;
-            if stats.entries() > 0 {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    })?
+    env.view(|tx| is_consensus_db_empty_in_tx(tx))?
 }
 
-/// Checks for confirmed data transactions without decoding headers whose layout
-/// depends on the database schema version.
-pub(crate) fn database_contains_data_transactions(consensus: &DatabaseEnv) -> eyre::Result<bool> {
-    use crate::tables::IrysDataTxHeaders;
+fn is_consensus_db_empty_in_tx(tx: &<DatabaseEnv as reth_db::Database>::TX) -> eyre::Result<bool> {
+    use reth_db::mdbx::Error as MdbxError;
 
-    read_without_timeout(consensus, |tx| Ok(tx.entries::<IrysDataTxHeaders>()? != 0))
+    let main = tx
+        .inner()
+        .open_db(None)
+        .map_err(|err| eyre::eyre!("open main database: {err}"))?;
+    let mut cursor = tx
+        .inner()
+        .cursor(main.dbi())
+        .map_err(|err| eyre::eyre!("main database cursor: {err}"))?;
+    while let Some((key, ())) = cursor
+        .next::<Vec<u8>, ()>()
+        .map_err(|err| eyre::eyre!("main database entry: {err}"))?
+    {
+        let Ok(name) = std::str::from_utf8(&key) else {
+            return Ok(false);
+        };
+        if name.is_empty() || name.contains('\0') {
+            return Ok(false);
+        }
+        let table = match tx.inner().open_db(Some(name)) {
+            Ok(db) => db,
+            Err(MdbxError::NotFound) => return Ok(false),
+            Err(err) => return Err(eyre::eyre!("open table {name}: {err}")),
+        };
+        let stats = tx
+            .inner()
+            .db_stat(table.dbi())
+            .map_err(|err| eyre::eyre!("stat table {name}: {err}"))?;
+        if stats.entries() > 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A full table scan. The env may still use the default read timeout. This
 /// transaction does not.
 fn read_without_timeout<T>(
     env: &DatabaseEnv,
-    f: impl FnOnce(&<DatabaseEnv as reth_db::Database>::TX) -> eyre::Result<T>,
+    f: impl FnOnce(&mut <DatabaseEnv as reth_db::Database>::TX) -> eyre::Result<T>,
 ) -> eyre::Result<T> {
     use reth_db::Database as _;
     use reth_db::transaction::DbTx as _;
 
     let mut tx = env.tx()?;
     tx.disable_long_read_transaction_safety();
-    let result = f(&tx)?;
+    let result = f(&mut tx)?;
     tx.commit()?;
     Ok(result)
 }
@@ -785,10 +780,6 @@ fn decode_migration_commitment(
     }
 }
 
-fn validate_consensus_rows(consensus: &DatabaseEnv) -> eyre::Result<()> {
-    read_without_timeout(consensus, validate_consensus_rows_in_tx)
-}
-
 fn check_block_bytes(hash: H256, bytes: &[u8]) -> eyre::Result<()> {
     decode_migration_block(hash, bytes)
         .map(|_| ())
@@ -831,32 +822,39 @@ where
 /// this crate use it so a legacy proof is refused before a cache env is created
 /// or a snapshot is purged. The scan stops once the stamp is V5.
 pub fn database_contains_legacy_v1_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Result<bool> {
+    read_without_timeout(consensus, |tx| {
+        database_contains_legacy_v1_ingress_proofs_in_tx(tx)
+    })
+}
+
+fn database_contains_legacy_v1_ingress_proofs_in_tx<TX>(tx: &TX) -> eyre::Result<bool>
+where
+    TX: reth_db::transaction::DbTx,
+{
     use crate::tables::IrysBlockHeaders;
     use reth_db::cursor::DbCursorRO as _;
     use reth_db_api::tables::RawTable;
 
-    read_without_timeout(consensus, |tx| {
-        let mut cursor = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
-        for row in cursor.walk(None)? {
-            let (key, header) = row?;
-            let hash = key.key()?;
-            let raw = header.raw_value();
-            if storage_tag_is_new(raw) {
-                // Already rewritten by an earlier V4→V5 batch; validate the
-                // storage-tagged bytes (which cannot carry V1 ingress proofs).
-                if let Err(error) = crate::compact_row::decode_block(raw) {
-                    return Err(reject_stored_row("IrysBlockHeaders", hash, error.reason));
-                }
-                continue;
+    let mut cursor = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
+    for row in cursor.walk(None)? {
+        let (key, header) = row?;
+        let hash = key.key()?;
+        let raw = header.raw_value();
+        if storage_tag_is_new(raw) {
+            // Already rewritten by an earlier V4→V5 batch; validate the
+            // storage-tagged bytes (which cannot carry V1 ingress proofs).
+            if let Err(error) = crate::compact_row::decode_block(raw) {
+                return Err(reject_stored_row("IrysBlockHeaders", hash, error.reason));
             }
-            match legacy_v1_header_scan::has_ingress_proofs(raw) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                Err(reason) => return Err(reject_stored_row("IrysBlockHeaders", hash, reason)),
-            }
+            continue;
         }
-        Ok(false)
-    })
+        match legacy_v1_header_scan::has_ingress_proofs(raw) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(reason) => return Err(reject_stored_row("IrysBlockHeaders", hash, reason)),
+        }
+    }
+    Ok(false)
 }
 
 /// A schema stamp. A missing metadata table is unstamped only when that store
@@ -874,16 +872,26 @@ where
 {
     use reth_db::Database as _;
 
-    match env.view(read_version) {
-        Ok(Ok(raw)) => Ok(StoreStamp::Present(raw)),
-        Ok(Err(err)) | Err(err) if is_missing_named_table(&err) => {
-            if is_consensus_db_empty(env)? {
+    env.view(|tx| read_store_stamp_in_tx(tx, read_version))?
+}
+
+fn read_store_stamp_in_tx<F>(
+    tx: &mut <DatabaseEnv as reth_db::Database>::TX,
+    read_version: F,
+) -> eyre::Result<StoreStamp>
+where
+    F: FnOnce(&mut <DatabaseEnv as reth_db::Database>::TX) -> Result<Option<u32>, DatabaseError>,
+{
+    match read_version(tx) {
+        Ok(raw) => Ok(StoreStamp::Present(raw)),
+        Err(err) if is_missing_named_table(&err) => {
+            if is_consensus_db_empty_in_tx(tx)? {
                 Ok(StoreStamp::Unstamped)
             } else {
                 Err(err.into())
             }
         }
-        Ok(Err(err)) | Err(err) => Err(err.into()),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -1037,24 +1045,85 @@ fn refuse_existing_cache_and_read_version(
     Ok(stored_cache_version)
 }
 
+/// Exact identity of a consensus MDBX snapshot validated during preflight.
+///
+/// Binds a [`StorePairPreflight`] token to both the physical store on disk
+/// (canonical path and, on Unix, the `mdbx.dat` `(dev, ino)` pair) and the
+/// exact MDBX transaction ID that was scanned. If the caller passes a different
+/// handle or any write transaction committed since preflight, the identity does
+/// not match and full validation runs instead of skipping row scans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConsensusSnapshotIdentity {
+    canonical_path: std::path::PathBuf,
+    #[cfg(unix)]
+    data_file_id: (u64, u64),
+    txnid: u64,
+}
+
+fn mdbx_env_path(env: &DatabaseEnv) -> Option<std::path::PathBuf> {
+    use reth_db::mdbx::ffi;
+
+    env.with_raw_env_ptr(|ptr| {
+        let mut raw_path: *const std::ffi::c_char = std::ptr::null();
+        // SAFETY: `ptr` is valid for the duration of the closure, and `raw_path`
+        // points into libmdbx's env-owned pathname buffer while `env` is open.
+        let rc = unsafe { ffi::mdbx_env_get_path(ptr, &mut raw_path) };
+        if rc != ffi::MDBX_SUCCESS || raw_path.is_null() {
+            return None;
+        }
+        // SAFETY: libmdbx guarantees a NUL-terminated path string on success.
+        let c_str = unsafe { std::ffi::CStr::from_ptr(raw_path) };
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(c_str.to_bytes()))
+        };
+        #[cfg(not(unix))]
+        let path = std::path::PathBuf::from(c_str.to_str().ok()?);
+        Some(std::fs::canonicalize(&path).unwrap_or(path))
+    })
+}
+
+fn consensus_snapshot_identity(env: &DatabaseEnv, txnid: u64) -> Option<ConsensusSnapshotIdentity> {
+    let canonical_path = mdbx_env_path(env)?;
+    #[cfg(unix)]
+    let data_file_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = if canonical_path.is_dir() {
+            std::fs::metadata(canonical_path.join("mdbx.dat")).ok()?
+        } else {
+            std::fs::metadata(&canonical_path).ok()?
+        };
+        (meta.dev(), meta.ino())
+    };
+    Some(ConsensusSnapshotIdentity {
+        canonical_path,
+        #[cfg(unix)]
+        data_file_id,
+        txnid,
+    })
+}
+
 /// Proof that [`preflight_existing_store_pair`] already validated any existing
 /// consensus and cache environments before the writable opens, so
 /// [`Self::ensure_db_version_compatible`] does not repeat the legacy full-table
-/// scans.
+/// scans when the consensus environment is unchanged since preflight.
 #[derive(Debug)]
 pub struct StorePairPreflight {
-    _private: (),
+    validated_consensus: Option<ConsensusSnapshotIdentity>,
 }
 
 impl StorePairPreflight {
     /// Migrate and stamp the consensus + cache pair after preflight without
-    /// repeating the full-table legacy row scans already run during preflight.
+    /// repeating the full-table legacy row scans already run during preflight,
+    /// provided `consensus` still matches the validated store identity and
+    /// MDBX transaction ID.
     pub fn ensure_db_version_compatible(
         self,
         consensus: &DatabaseEnv,
         cache: &DatabaseEnv,
     ) -> eyre::Result<()> {
-        ensure_db_version_compatible_inner(consensus, cache, true)
+        ensure_db_version_compatible_inner(consensus, cache, Some(&self))
     }
 }
 
@@ -1070,8 +1139,11 @@ pub fn preflight_existing_store_pair(
     consensus_args: DatabaseArguments,
     cache_args: DatabaseArguments,
 ) -> eyre::Result<StorePairPreflight> {
-    check_existing_store_pair(consensus_path, cache_path, consensus_args, cache_args, true)?;
-    Ok(StorePairPreflight { _private: () })
+    let validated_consensus =
+        check_existing_store_pair(consensus_path, cache_path, consensus_args, cache_args, true)?;
+    Ok(StorePairPreflight {
+        validated_consensus,
+    })
 }
 
 /// Read stores that already exist and do not repair them.
@@ -1090,6 +1162,7 @@ pub fn check_existing_store_pair_without_recovery(
         cache_args,
         false,
     )
+    .map(|_| ())
 }
 
 fn check_existing_store_pair(
@@ -1098,14 +1171,17 @@ fn check_existing_store_pair(
     consensus_args: DatabaseArguments,
     cache_args: DatabaseArguments,
     recover: bool,
-) -> eyre::Result<()> {
+) -> eyre::Result<Option<ConsensusSnapshotIdentity>> {
     let consensus = classify_existing_store(consensus_path, consensus_args.clone())?;
     // An opened consensus store is refused before the cache path is classified.
     // A cache path that is not a database must not hide a consensus row error,
     // and a recovery write must not run before that refusal.
-    if let ExistingStore::Opened(env) = &consensus {
-        refuse_unbootable_consensus(env)?;
-    }
+    let validated_consensus = if let ExistingStore::Opened(env) = &consensus {
+        let (_stored, txnid) = refuse_unbootable_consensus_and_read_version_with_txnid(env)?;
+        consensus_snapshot_identity(env, txnid)
+    } else {
+        None
+    };
     let cache = classify_existing_store(cache_path, cache_args.clone())?;
     // A recovery write must not run before an opened cache is refused.
     if let ExistingStore::Opened(env) = &cache {
@@ -1118,7 +1194,7 @@ fn check_existing_store_pair(
     let consensus_needs = matches!(consensus, ExistingStore::NeedsRecovery(_));
     let cache_needs = matches!(cache, ExistingStore::NeedsRecovery(_));
     if !consensus_needs && !cache_needs {
-        return Ok(());
+        return Ok(validated_consensus);
     }
     if !recover {
         use eyre::WrapErr as _;
@@ -1197,65 +1273,100 @@ pub fn refuse_unbootable_consensus(consensus: &DatabaseEnv) -> eyre::Result<()> 
 fn refuse_unbootable_consensus_and_read_version(
     consensus: &DatabaseEnv,
 ) -> eyre::Result<Option<DatabaseVersion>> {
-    // A missing `Metadata` table is an interrupted init. Accept it only when
-    // every named table is empty, and do that before any row scan. Those scans
-    // open tables this store never created. A row without the stamp is refused.
-    let stored = match read_store_stamp(consensus, crate::database_schema_version)? {
-        StoreStamp::Unstamped => return Ok(None),
-        StoreStamp::Present(Some(raw)) => {
-            Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
-                eyre::eyre!(
-                    "Consensus database schema version {} is newer than this binary supports \
-                 (version {}). Use the newer binary or restore from backup.",
-                    raw,
-                    DatabaseVersion::CURRENT
-                )
-            })?)
+    refuse_unbootable_consensus_and_read_version_with_txnid(consensus).map(|(stored, _)| stored)
+}
+
+fn refuse_unbootable_consensus_and_read_version_with_txnid(
+    consensus: &DatabaseEnv,
+) -> eyre::Result<(Option<DatabaseVersion>, u64)> {
+    read_without_timeout(consensus, |tx| {
+        let txnid = tx
+            .inner()
+            .id()
+            .map_err(|err| eyre::eyre!("read mdbx txnid: {err}"))?;
+        // A missing `Metadata` table is an interrupted init. Accept it only when
+        // every named table is empty, and do that before any row scan. Those scans
+        // open tables this store never created. A row without the stamp is refused.
+        let stored = match read_store_stamp_in_tx(tx, crate::database_schema_version)? {
+            StoreStamp::Unstamped => return Ok((None, txnid)),
+            StoreStamp::Present(Some(raw)) => {
+                Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
+                    eyre::eyre!(
+                        "Consensus database schema version {} is newer than this binary supports \
+                     (version {}). Use the newer binary or restore from backup.",
+                        raw,
+                        DatabaseVersion::CURRENT
+                    )
+                })?)
+            }
+            StoreStamp::Present(None) => None,
+        };
+        // An already-CURRENT (V5) store opens in O(1) without scanning tables.
+        if stored == Some(DatabaseVersion::CURRENT) {
+            return Ok((stored, txnid));
         }
-        StoreStamp::Present(None) => None,
-    };
-    // An already-CURRENT (V5) store opens in O(1) without scanning tables.
-    if stored == Some(DatabaseVersion::CURRENT) {
-        return Ok(stored);
-    }
-    // Pre-V5 data-tree proofs cannot be verified from the V2 commitment.
-    // Refuse before stamping or clearing either database.
-    if database_contains_data_transactions(consensus)? {
-        return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
-    }
-    // Legacy stamps share the header layout, including V2. Proofs use the V1
-    // Compact shape. Validators never enforced the producer rule that only
-    // Publish ledgers carry proofs, so the scan reads every ledger.
-    if database_contains_legacy_v1_ingress_proofs(consensus)? {
-        return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
-    }
-    // Header and commitment bytes are retained across V4 → V5. Validate them
-    // once before any stamp write.
-    validate_consensus_rows(consensus)?;
-    Ok(stored)
+        // Pre-V5 data-tree proofs cannot be verified from the V2 commitment.
+        // Refuse before stamping or clearing either database.
+        if tx.entries::<crate::tables::IrysDataTxHeaders>()? != 0 {
+            return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
+        }
+        // Legacy stamps share the header layout, including V2. Proofs use the V1
+        // Compact shape. Validators never enforced the producer rule that only
+        // Publish ledgers carry proofs, so the scan reads every ledger.
+        if database_contains_legacy_v1_ingress_proofs_in_tx(tx)? {
+            return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
+        }
+        // Header and commitment bytes are retained across V4 → V5. Validate them
+        // once before any stamp write.
+        validate_consensus_rows_in_tx(tx)?;
+        Ok((stored, txnid))
+    })
 }
 
 fn reverify_preflighted_consensus_and_read_version(
     consensus: &DatabaseEnv,
+    expected: &ConsensusSnapshotIdentity,
 ) -> eyre::Result<Option<DatabaseVersion>> {
-    let stored = match read_store_stamp(consensus, crate::database_schema_version)? {
-        StoreStamp::Unstamped => return Ok(None),
-        StoreStamp::Present(Some(raw)) => {
-            Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
-                eyre::eyre!(
-                    "Consensus database schema version {} is newer than this binary supports \
-                 (version {}). Use the newer binary or restore from backup.",
-                    raw,
-                    DatabaseVersion::CURRENT
-                )
-            })?)
-        }
-        StoreStamp::Present(None) => None,
-    };
-    if stored != Some(DatabaseVersion::CURRENT) && database_contains_data_transactions(consensus)? {
-        return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
+    use reth_db::Database as _;
+
+    // Open one RO snapshot so the txnid check and O(1) gates observe the exact
+    // same MDBX state. If the handle points to a different store or any write
+    // transaction committed since preflight, fall back to full validation.
+    let snapshot_match =
+        consensus.view(|tx| -> eyre::Result<Option<Option<DatabaseVersion>>> {
+            let current_txnid = tx
+                .inner()
+                .id()
+                .map_err(|err| eyre::eyre!("read mdbx txnid: {err}"))?;
+            if consensus_snapshot_identity(consensus, current_txnid).as_ref() != Some(expected) {
+                return Ok(None);
+            }
+            let stored = match read_store_stamp_in_tx(tx, crate::database_schema_version)? {
+            StoreStamp::Unstamped => return Ok(Some(None)),
+            StoreStamp::Present(Some(raw)) => {
+                Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
+                    eyre::eyre!(
+                        "Consensus database schema version {} is newer than this binary supports \
+                     (version {}). Use the newer binary or restore from backup.",
+                        raw,
+                        DatabaseVersion::CURRENT
+                    )
+                })?)
+            }
+            StoreStamp::Present(None) => None,
+        };
+            if stored != Some(DatabaseVersion::CURRENT)
+                && tx.entries::<crate::tables::IrysDataTxHeaders>()? != 0
+            {
+                return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
+            }
+            Ok(Some(stored))
+        })??;
+
+    match snapshot_match {
+        Some(stored) => Ok(stored),
+        None => refuse_unbootable_consensus_and_read_version(consensus),
     }
-    Ok(stored)
 }
 
 /// Checks the database schema version on startup.
@@ -1285,13 +1396,13 @@ pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
 ) -> eyre::Result<()> {
-    ensure_db_version_compatible_inner(consensus, cache, false)
+    ensure_db_version_compatible_inner(consensus, cache, None)
 }
 
 fn ensure_db_version_compatible_inner(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
-    already_preflighted: bool,
+    preflight: Option<&StorePairPreflight>,
 ) -> eyre::Result<()> {
     use crate::db::IrysDatabaseExt as _;
     use reth_db::Database as _;
@@ -1299,18 +1410,14 @@ fn ensure_db_version_compatible_inner(
     // Consensus refusals run before the cache-newer check. A newer cache stamp
     // must not hide a store this binary cannot read, and nothing is written yet.
     // `StorePairPreflight` drops its RO handles before the writable envs are
-    // opened, so even when preflighted we re-run the cheap O(1) gates under the
-    // writable handles (both stamps, cache pairing, and pre-V5 data-tx absence)
-    // while skipping only the full-table legacy row scans already completed.
-    let stored_consensus_version = if already_preflighted {
-        let consensus_version = reverify_preflighted_consensus_and_read_version(consensus)?;
-        let _cache_version = refuse_existing_cache_and_read_version(cache, Some(consensus))?;
-        consensus_version
-    } else {
-        let consensus_version = refuse_unbootable_consensus_and_read_version(consensus)?;
-        let _cache_version = refuse_existing_cache_and_read_version(cache, Some(consensus))?;
-        consensus_version
+    // opened, so only skip the full-table legacy row scans when the opened
+    // consensus handle still matches the exact store identity and MDBX txnid
+    // validated during preflight. Otherwise fall back to full validation.
+    let stored_consensus_version = match preflight.and_then(|p| p.validated_consensus.as_ref()) {
+        Some(expected) => reverify_preflighted_consensus_and_read_version(consensus, expected)?,
+        None => refuse_unbootable_consensus_and_read_version(consensus)?,
     };
+    let _cache_version = refuse_existing_cache_and_read_version(cache, Some(consensus))?;
 
     // No version stamp → brand-new empty DB can be stamped CURRENT directly;
     // non-empty unstamped DB is V0, so stamp V1 and run the migration chain.
@@ -3545,6 +3652,153 @@ mod tests {
         );
         assert_eq!(p_fut.versions(), (Some(4), Some(future)));
         assert_all_cache_counts(&p_fut.cache, 1)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_token_binds_to_store_identity_and_mdbx_txnid() -> eyre::Result<()> {
+        let args = || DatabaseArguments::irys_testing().unwrap();
+        let bad_key = H256::repeat_byte(0x7e);
+
+        // 1. Preflight V4/V4, then a writer reopens consensus RW, inserts a
+        //    truncated 1-byte high-bit 0x81 value into IrysBlockHeaders, commits,
+        //    and drops. Consuming the stale preflight token must detect the txnid
+        //    change, re-run full validation, refuse, and leave V4/V4 + cache intact.
+        let p_mutated = DbPair::new();
+        let good_key = H256::repeat_byte(0x71);
+        p_mutated.stamp(Some(DatabaseVersion::V4), Some(DatabaseVersion::V4));
+        p_mutated.consensus.update_eyre(|tx| {
+            put_raw::<IrysBlockHeaders>(
+                tx,
+                good_key,
+                v5_header_bytes(good_key, DataLedger::Publish, 0),
+            )?;
+            Ok(())
+        })?;
+        seed_all_cache_tables(&p_mutated.cache, 3, None)?;
+        let (c_dir, k_dir) = {
+            let DbPair {
+                consensus,
+                cache,
+                c_dir,
+                k_dir,
+            } = p_mutated;
+            drop((consensus, cache));
+            (c_dir, k_dir)
+        };
+        let preflight = preflight_existing_store_pair(c_dir.path(), k_dir.path(), args(), args())?;
+
+        // Concurrent writer modifies consensus between preflight and startup open.
+        {
+            let writer = crate::open_or_create_db(c_dir.path(), ConsensusTables::ALL, args())?;
+            writer.update_eyre(|tx| {
+                put_raw::<IrysBlockHeaders>(tx, bad_key, vec![0x81])?;
+                Ok(())
+            })?;
+        }
+
+        let (consensus, cache) = DbPair::open_paths(c_dir.path(), k_dir.path());
+        let p_mutated = DbPair {
+            consensus,
+            cache,
+            c_dir,
+            k_dir,
+        };
+        let consensus_before = p_mutated.raw_consensus_snapshot();
+        let err = preflight
+            .ensure_db_version_compatible(&p_mutated.consensus, &p_mutated.cache)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<DatabaseMigrationError>(),
+                Some(DatabaseMigrationError::StoredRowRejected {
+                    table: "IrysBlockHeaders",
+                    key,
+                    ..
+                }) if *key == bad_key
+            ),
+            "expected StoredRowRejected for bad_key, got: {err}"
+        );
+        assert_eq!(p_mutated.versions(), (Some(4), Some(4)));
+        assert_eq!(p_mutated.raw_consensus_snapshot(), consensus_before);
+        assert_all_cache_counts(&p_mutated.cache, 1)?;
+
+        // 2. Passing a preflight token obtained from valid V4/V4 store A to a
+        //    different V4/V4 store B carrying a corrupt 0x81 header must refuse
+        //    cleanly (even when both stores have the exact same MDBX txnid).
+        let store_a = DbPair::new();
+        let key_a = H256::repeat_byte(0x72);
+        store_a.stamp(Some(DatabaseVersion::V4), Some(DatabaseVersion::V4));
+        store_a.consensus.update_eyre(|tx| {
+            put_raw::<IrysBlockHeaders>(tx, key_a, v5_header_bytes(key_a, DataLedger::Publish, 0))?;
+            Ok(())
+        })?;
+        let (a_c_dir, a_k_dir) = {
+            let DbPair {
+                consensus,
+                cache,
+                c_dir,
+                k_dir,
+            } = store_a;
+            drop((consensus, cache));
+            (c_dir, k_dir)
+        };
+        let preflight_a =
+            preflight_existing_store_pair(a_c_dir.path(), a_k_dir.path(), args(), args())?;
+
+        let store_b = DbPair::new();
+        store_b.stamp(Some(DatabaseVersion::V4), Some(DatabaseVersion::V4));
+        store_b.consensus.update_eyre(|tx| {
+            put_raw::<IrysBlockHeaders>(tx, bad_key, vec![0x81])?;
+            Ok(())
+        })?;
+        seed_all_cache_tables(&store_b.cache, 4, None)?;
+        let b_txnid = store_b.tx_ids().0;
+        assert_eq!(
+            preflight_a.validated_consensus.as_ref().map(|id| id.txnid),
+            Some(b_txnid),
+            "test setup expects matching txnids so store identity is what differentiates A and B"
+        );
+        let b_before = store_b.raw_consensus_snapshot();
+        let err = preflight_a
+            .ensure_db_version_compatible(&store_b.consensus, &store_b.cache)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<DatabaseMigrationError>(),
+                Some(DatabaseMigrationError::StoredRowRejected {
+                    table: "IrysBlockHeaders",
+                    key,
+                    ..
+                }) if *key == bad_key
+            ),
+            "expected StoredRowRejected for bad_key on store B, got: {err}"
+        );
+        assert_eq!(store_b.versions(), (Some(4), Some(4)));
+        assert_eq!(store_b.raw_consensus_snapshot(), b_before);
+        assert_all_cache_counts(&store_b.cache, 1)?;
+
+        // 3. Unmodified V4/V4 store matches the recorded snapshot identity after
+        //    reopening RW and migrates cleanly to CURRENT/CURRENT.
+        let preflight_clean =
+            preflight_existing_store_pair(a_c_dir.path(), a_k_dir.path(), args(), args())?;
+        let (consensus_a, cache_a) = DbPair::open_paths(a_c_dir.path(), a_k_dir.path());
+        let current_txnid = consensus_a.view(|tx| tx.inner().id())??;
+        assert_eq!(
+            consensus_snapshot_identity(&consensus_a, current_txnid),
+            preflight_clean.validated_consensus,
+            "unmodified reopened store should match preflight snapshot identity"
+        );
+        preflight_clean.ensure_db_version_compatible(&consensus_a, &cache_a)?;
+        let store_a = DbPair {
+            consensus: consensus_a,
+            cache: cache_a,
+            c_dir: a_c_dir,
+            k_dir: a_k_dir,
+        };
+        let current = u32::from(DatabaseVersion::CURRENT);
+        assert_eq!(store_a.versions(), (Some(current), Some(current)));
 
         Ok(())
     }
