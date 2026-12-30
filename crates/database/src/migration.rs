@@ -1061,58 +1061,53 @@ fn refuse_existing_cache_and_read_version(
 
 /// Exact identity of a consensus MDBX snapshot validated during preflight.
 ///
-/// Binds a [`StorePairPreflight`] token to both the physical store on disk
-/// (canonical path and, on Unix, the `mdbx.dat` `(dev, ino)` pair) and the
-/// exact MDBX transaction ID that was scanned. If the caller passes a different
-/// handle or any write transaction committed since preflight, the identity does
-/// not match and full validation runs instead of skipping row scans.
+/// Binds a [`StorePairPreflight`] token to the open `mdbx.dat` file identity
+/// (`(dev, ino)` obtained via `mdbx_env_get_fd` + `fstat` on Unix) and the
+/// exact MDBX transaction ID that was scanned. Querying the open file
+/// descriptor rather than re-resolving the pathname prevents a concurrent
+/// directory replacement during preflight from binding the scanned store's
+/// transaction ID to the replacement store's inode. If the caller passes a
+/// different handle, if the directory was replaced, or if any write
+/// transaction committed since preflight, the identity does not match and full
+/// validation runs instead of skipping row scans.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConsensusSnapshotIdentity {
-    canonical_path: std::path::PathBuf,
-    #[cfg(unix)]
     data_file_id: (u64, u64),
     txnid: u64,
 }
 
-fn mdbx_env_path(env: &DatabaseEnv) -> Option<std::path::PathBuf> {
+#[cfg(unix)]
+fn mdbx_env_data_file_id(env: &DatabaseEnv) -> Option<(u64, u64)> {
     use reth_db::mdbx::ffi;
+    use std::mem::ManuallyDrop;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::FromRawFd as _;
 
     env.with_raw_env_ptr(|ptr| {
-        let mut raw_path: *const std::ffi::c_char = std::ptr::null();
-        // SAFETY: `ptr` is valid for the duration of the closure, and `raw_path`
-        // points into libmdbx's env-owned pathname buffer while `env` is open.
-        let rc = unsafe { ffi::mdbx_env_get_path(ptr, &mut raw_path) };
-        if rc != ffi::MDBX_SUCCESS || raw_path.is_null() {
+        let mut fd: ffi::mdbx_filehandle_t = -1;
+        // SAFETY: `ptr` is valid for the duration of the closure, and `fd` is a
+        // valid out-pointer for `mdbx_env_get_fd`.
+        let rc = unsafe { ffi::mdbx_env_get_fd(ptr, &mut fd) };
+        if rc != ffi::MDBX_SUCCESS || fd < 0 {
             return None;
         }
-        // SAFETY: libmdbx guarantees a NUL-terminated path string on success.
-        let c_str = unsafe { std::ffi::CStr::from_ptr(raw_path) };
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt as _;
-            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(c_str.to_bytes()))
-        };
-        #[cfg(not(unix))]
-        let path = std::path::PathBuf::from(c_str.to_str().ok()?);
-        Some(std::fs::canonicalize(&path).unwrap_or(path))
+        // SAFETY: `fd` is an open file descriptor owned by libmdbx for the
+        // lifetime of `env`. Wrapping in `ManuallyDrop` borrows it for `fstat`
+        // (`File::metadata`) without ever closing it on drop or unwind.
+        let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        let meta = file.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
     })
 }
 
+#[cfg(not(unix))]
+fn mdbx_env_data_file_id(_env: &DatabaseEnv) -> Option<(u64, u64)> {
+    None
+}
+
 fn consensus_snapshot_identity(env: &DatabaseEnv, txnid: u64) -> Option<ConsensusSnapshotIdentity> {
-    let canonical_path = mdbx_env_path(env)?;
-    #[cfg(unix)]
-    let data_file_id = {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = if canonical_path.is_dir() {
-            std::fs::metadata(canonical_path.join("mdbx.dat")).ok()?
-        } else {
-            std::fs::metadata(&canonical_path).ok()?
-        };
-        (meta.dev(), meta.ino())
-    };
+    let data_file_id = mdbx_env_data_file_id(env)?;
     Some(ConsensusSnapshotIdentity {
-        canonical_path,
-        #[cfg(unix)]
         data_file_id,
         txnid,
     })
@@ -1330,8 +1325,8 @@ fn refuse_unbootable_consensus_and_read_version_with_txnid(
         if database_contains_legacy_v1_ingress_proofs_in_tx(tx)? {
             return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
         }
-        // Header and commitment bytes are retained across V4 → V5. Validate them
-        // once before any stamp write.
+        // Validate commitments and ledger index items once before any stamp
+        // write or V4 → V5 rewrite.
         validate_consensus_rows_in_tx(tx)?;
         Ok((stored, txnid))
     })
@@ -3935,6 +3930,127 @@ mod tests {
         };
         let current = u32::from(DatabaseVersion::CURRENT);
         assert_eq!(store_a.versions(), (Some(current), Some(current)));
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_token_fstat_detects_directory_swap_while_open() -> eyre::Result<()> {
+        let args = || DatabaseArguments::irys_testing().unwrap();
+        let root = TempDirBuilder::new().build();
+        let active_dir = root.path().join("active");
+        let aside_dir = root.path().join("aside");
+        let staged_b_dir = root.path().join("staged_b");
+        let cache_dir = root.path().join("cache");
+
+        let good_key = H256::repeat_byte(0x73);
+        let bad_key = H256::repeat_byte(0x7f);
+        let cursor_bytes = vec![0xde, 0xad, 0xbe, 0xef];
+
+        // Seed valid V4 consensus store A at `active_dir`.
+        {
+            let env_a = open_or_create_db(&active_dir, ConsensusTables::ALL, args())?;
+            env_a.update_eyre(|tx| {
+                crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
+                Ok(())
+            })?;
+            env_a.update_eyre(|tx| {
+                put_raw::<IrysBlockHeaders>(
+                    tx,
+                    good_key,
+                    v5_header_bytes(good_key, DataLedger::Publish, 0),
+                )?;
+                Ok(())
+            })?;
+        }
+
+        // Seed corrupt V4 consensus store B at `staged_b_dir` with the exact same txnid as A.
+        {
+            let env_b = open_or_create_db(&staged_b_dir, ConsensusTables::ALL, args())?;
+            env_b.update_eyre(|tx| {
+                crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
+                Ok(())
+            })?;
+            env_b.update_eyre(|tx| {
+                put_raw::<IrysBlockHeaders>(tx, bad_key, vec![0x81])?;
+                Ok(())
+            })?;
+        }
+
+        // Seed V4 cache with all tables and an IngressProofSweepCursor.
+        {
+            let cache = open_or_create_db(&cache_dir, CacheTables::ALL, args())?;
+            cache.update_eyre(|tx| {
+                crate::set_cache_database_schema_version(tx, DatabaseVersion::V4)?;
+                Ok(())
+            })?;
+            seed_all_cache_tables(&cache, 5, Some(cursor_bytes.clone()))?;
+        }
+
+        // Open A read-only and validate it, then swap `active_dir` to B *while A is still open*
+        // before recording A's snapshot identity. Because `consensus_snapshot_identity` uses
+        // `mdbx_env_get_fd` + `fstat`, it must record A's underlying inode rather than B's.
+        let ro_args = args().with_log_level(None).with_exclusive(Some(false));
+        let env_a_ro = DatabaseEnv::open(&active_dir, DatabaseEnvKind::RO, ro_args)?;
+        let (_stored, a_txnid) =
+            refuse_unbootable_consensus_and_read_version_with_txnid(&env_a_ro)?;
+
+        std::fs::rename(&active_dir, &aside_dir)?;
+        std::fs::rename(&staged_b_dir, &active_dir)?;
+
+        let identity_a = consensus_snapshot_identity(&env_a_ro, a_txnid);
+        assert!(
+            identity_a.is_some(),
+            "open MDBX fd should produce a snapshot identity on Unix"
+        );
+        let preflight_a = StorePairPreflight {
+            validated_consensus: identity_a,
+        };
+        drop(env_a_ro);
+
+        // Now open the replacement store B at `active_dir` RW with the V4 cache.
+        let (consensus_b, cache) = DbPair::open_paths(&active_dir, &cache_dir);
+        let b_txnid = consensus_b.view(|tx| tx.inner().id())??;
+        assert_eq!(
+            preflight_a.validated_consensus.as_ref().map(|id| id.txnid),
+            Some(b_txnid),
+            "test setup expects matching txnids so fstat (dev, ino) is what differentiates A and B"
+        );
+        let b_headers_before = raw_keyed_rows::<IrysBlockHeaders>(&consensus_b);
+
+        let err = preflight_a
+            .ensure_db_version_compatible(&consensus_b, &cache)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<DatabaseMigrationError>(),
+                Some(DatabaseMigrationError::StoredRowRejected {
+                    table: "IrysBlockHeaders",
+                    key,
+                    ..
+                }) if *key == bad_key
+            ),
+            "expected StoredRowRejected for bad_key on swapped-in store B, got: {err}"
+        );
+
+        // Both V4 stamps, B's rows, all cache tables, and the sweep cursor must be preserved.
+        assert_eq!(
+            consensus_b.view(crate::database_schema_version)??,
+            Some(u32::from(DatabaseVersion::V4))
+        );
+        assert_eq!(
+            cache.view(crate::cache_database_schema_version)??,
+            Some(u32::from(DatabaseVersion::V4))
+        );
+        assert_eq!(
+            raw_keyed_rows::<IrysBlockHeaders>(&consensus_b),
+            b_headers_before
+        );
+        assert_all_cache_counts(&cache, 1)?;
+        let saved_cursor =
+            cache.view(|tx| tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor))??;
+        assert_eq!(saved_cursor, Some(cursor_bytes));
 
         Ok(())
     }
