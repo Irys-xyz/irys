@@ -1009,6 +1009,13 @@ impl PartitionMiningServiceInner {
                 );
                 continue;
             }
+            if !self.storage_module.hdd_recall_step_allowed(msg.global_step) {
+                debug!(
+                    "Skipping recall step {} on storage module {} (hdd_recall_min_interval_ms)",
+                    msg.global_step, self.storage_module.id
+                );
+                continue;
+            }
 
             // The tip may have crossed activation E (or reorged) during an
             // earlier recall read in this batch; re-resolve under the live geometry.

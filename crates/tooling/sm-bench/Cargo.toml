@@ -9,6 +9,10 @@ publish = false
 name = "irys-sm-bench"
 path = "src/main.rs"
 
+[[bin]]
+name = "irys-multi-sm-bench"
+path = "src/bin/multi_sm_bench.rs"
+
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 eyre = { workspace = true }

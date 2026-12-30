@@ -4972,19 +4972,20 @@ impl RocksRead<'_> {
         }
     }
 
-    /// `true` when `[start, end]` has a hole or a stored row fails `present`.
+    /// First offset in `[start, end]` with a hole or a stored row failing
+    /// `present`, or `None` when every offset in `[start, end]` satisfies it.
     ///
     /// Streams: a partition holds tens of millions of rows. The exclusive
     /// end keeps a key past the span out of the iterator. A key that is
     /// not 4 bytes and still sorts inside the span fails the scan.
-    fn offset_span_has_hole(
+    fn first_offset_span_hole(
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
         present: impl Fn(&OffsetMeta) -> bool,
-    ) -> eyre::Result<bool> {
+    ) -> eyre::Result<Option<PartitionChunkOffset>> {
         if start > end {
-            return Ok(false);
+            return Ok(None);
         }
         let start_key = encode_key(start);
         let end_key = exclusive_end_key(end);
@@ -4997,11 +4998,15 @@ impl RocksRead<'_> {
             }
             let offset = u64::from(PartitionChunkOffset::decode(&key)?.0);
             if offset != expect || !present(&stored_offset_meta(&bytes)?) {
-                return Ok(true);
+                return Ok(Some(PartitionChunkOffset(expect as u32)));
             }
             expect = expect.saturating_add(1);
         }
-        Ok(expect != last.saturating_add(1))
+        if expect != last.saturating_add(1) {
+            Ok(Some(PartitionChunkOffset(expect as u32)))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Stored chunk-type intervals in ascending start order.
@@ -5200,12 +5205,22 @@ impl RocksRead<'_> {
         Ok(rows)
     }
 
+    /// First offset in `[start, end]` missing a stored chunk checksum, in a
+    /// single forward RocksDB range scan.
+    pub fn first_missing_offset_crc(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<Option<PartitionChunkOffset>> {
+        self.first_offset_span_hole(start, end, |meta| meta.crc.is_some())
+    }
+
     pub fn offset_crc_missing(
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> eyre::Result<bool> {
-        self.offset_span_has_hole(start, end, |meta| meta.crc.is_some())
+        Ok(self.first_missing_offset_crc(start, end)?.is_some())
     }
 
     pub fn offset_row_missing(
@@ -5213,7 +5228,7 @@ impl RocksRead<'_> {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> eyre::Result<bool> {
-        self.offset_span_has_hole(start, end, |_| true)
+        Ok(self.first_offset_span_hole(start, end, |_| true)?.is_some())
     }
 
     pub fn get_path_hashes_by_offset(
@@ -5696,6 +5711,7 @@ impl_batch_read! {
     has_offset_meta(offset: PartitionChunkOffset) -> eyre::Result<bool>;
     offset_meta_presence(sorted_offsets: &[PartitionChunkOffset]) -> eyre::Result<Vec<bool>>;
     offset_metas_in_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<(PartitionChunkOffset, OffsetMeta)>>;
+    first_missing_offset_crc(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Option<PartitionChunkOffset>>;
     offset_crc_missing(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<bool>;
     offset_row_missing(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<bool>;
     get_path_hashes_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<ChunkPathHashes>>;
@@ -8345,6 +8361,42 @@ mod tests {
             assert_eq!(s.subspan_proofs()?, vec![nbr]);
             assert_eq!(s.cf_key_count(Cf::Content)?, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn first_missing_offset_crc_finds_exact_gap_in_single_pass() -> eyre::Result<()> {
+        let (_d, _, s) = open_tmp("rocks_first_missing_crc")?;
+        // Empty range -> first offset is missing.
+        s.view(|rtx| {
+            assert_eq!(rtx.first_missing_offset_crc(off(2), off(5))?, Some(off(2)));
+            assert!(rtx.offset_crc_missing(off(2), off(5))?);
+            Ok(())
+        })?;
+
+        // Populate CRCs at 2, 3, 5 (gap at 4).
+        s.put_crcs(&[2, 3, 5])?;
+        s.view(|rtx| {
+            assert_eq!(rtx.first_missing_offset_crc(off(2), off(5))?, Some(off(4)));
+            assert_eq!(rtx.first_missing_offset_crc(off(2), off(3))?, None);
+            assert!(!rtx.offset_crc_missing(off(2), off(3))?);
+            Ok(())
+        })?;
+
+        // A row at offset 4 with only a proof (no CRC) must still report 4 as missing.
+        s.update(|tx| tx.add_full_data_path(off(4), stored_proof(4)))?;
+        s.view(|rtx| {
+            assert_eq!(rtx.first_missing_offset_crc(off(2), off(5))?, Some(off(4)));
+            Ok(())
+        })?;
+
+        // Filling offset 4 completes [2..=5], leaving 6 missing.
+        s.put_crcs(&[4])?;
+        s.view(|rtx| {
+            assert_eq!(rtx.first_missing_offset_crc(off(2), off(5))?, None);
+            assert_eq!(rtx.first_missing_offset_crc(off(2), off(6))?, Some(off(6)));
+            Ok(())
+        })?;
         Ok(())
     }
 }
