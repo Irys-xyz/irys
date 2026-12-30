@@ -4,6 +4,7 @@ use crate::reth_db::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Metadata keys stored in MDBX `Metadata`/`CacheMetadata` and RocksDB `Cf::Metadata`.
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum MetadataKey {
@@ -26,8 +27,9 @@ pub enum MetadataKey {
     /// Feature bits for a RocksDB v1 index.
     ///
     /// Raw 24 bytes: `compat`, `ro_compat`, and `incompat`, each a
-    /// little-endian u64. Absent is the same as all zeros. This release
-    /// defines no bits. An unknown `incompat` bit refuses open. An unknown
+    /// little-endian u64. Absent is the same as all zeros. Incompat bit 0
+    /// (`ROCKS_V1_INCOMPAT_CHUNK_INTERVALS`) marks `Cf::ChunkIntervals` as
+    /// authoritative. An unknown `incompat` bit refuses open. An unknown
     /// `ro_compat` bit refuses a writable open. An unknown `compat` bit is
     /// ignored.
     FeatureFlags = 6,

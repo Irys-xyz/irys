@@ -323,9 +323,8 @@ fn compact_db_legacy_writer_bytes_match_predicted_flags() {
             DataTransactionHeaderV1::bitflag_encoded_bytes(),
             CommitmentTransactionV1::bitflag_encoded_bytes(),
             CommitmentTransactionV2::bitflag_encoded_bytes(),
-            CachedDataRoot::bitflag_encoded_bytes(),
         ],
-        [6, 1, 1, 2, 3, 2, 2, 2]
+        [6, 1, 1, 2, 3, 2, 2]
     );
 
     let mut rows: HashMap<&'static str, Vec<u8>> = HashMap::new();

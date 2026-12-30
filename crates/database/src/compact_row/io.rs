@@ -27,12 +27,18 @@ pub(crate) struct Selector {
     pub(crate) layout: Layout,
 }
 
+/// Read a leading row selector byte.
+///
+/// Selector namespace:
+/// - `0x00..=0x7F`: legacy public `Compact` discriminant (bit 7 clear).
+/// - `0x81..=0xBF`: storage layout v1 for protocol versions `1..=63` (`0x80 | protocol_version`).
+/// - `0xC0..=0xFF`: reserved for future storage layout revisions.
+///
+/// Splits the high layout bit (`0x80`) from the lower 7-bit version; each codec
+/// enforces its own supported layout and version set.
 pub(crate) fn read_selector(bytes: &[u8]) -> RowResult<(Selector, &[u8])> {
     let (&byte, rest) = bytes.split_first().ok_or_else(|| fail("truncated"))?;
     let version = byte & 0x7F;
-    if version != 1 && version != 2 {
-        return err("bad selector");
-    }
     let layout = if byte & 0x80 == 0 {
         Layout::Legacy
     } else {
@@ -42,6 +48,10 @@ pub(crate) fn read_selector(bytes: &[u8]) -> RowResult<(Selector, &[u8])> {
 }
 
 pub(crate) fn selector_byte(version: u8) -> u8 {
+    assert!(
+        (1..=0x3F).contains(&version),
+        "storage selector version {version} out of range 1..=63"
+    );
     version | 0x80
 }
 
@@ -168,10 +178,7 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    pub(crate) fn cached_at(&mut self, len: usize) -> RowResult<UnixTimestamp> {
-        if len != 8 {
-            return err("timestamp length");
-        }
+    pub(crate) fn cached_at(&mut self) -> RowResult<UnixTimestamp> {
         Ok(UnixTimestamp::from_secs(u64::from_be_bytes(self.array()?)))
     }
 
@@ -203,10 +210,16 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn opt_u8(&mut self, present: bool, canonical: bool) -> RowResult<Option<u8>> {
-        let Some(len) = self.opt_len(present, 1)? else {
+        if !present {
+            return Ok(None);
+        }
+        if canonical {
+            return Ok(Some(self.u8()?));
+        }
+        let Some(len) = self.opt_len(true, 1)? else {
             return Ok(None);
         };
-        Ok(Some(self.u8_len(len, canonical)?))
+        Ok(Some(self.u8_len(len, false)?))
     }
 
     pub(crate) fn opt_blob(&mut self, present: bool) -> RowResult<Option<Base64>> {
@@ -228,12 +241,7 @@ impl<'a> Reader<'a> {
         if !present {
             return Ok(None);
         }
-        let len = self.varint()?;
-        let bytes = self.take(len)?;
-        let mut inner = Reader::new(bytes);
-        let fee = inner.fee()?;
-        inner.finish()?;
-        Ok(Some(fee))
+        Ok(Some(self.fee()?))
     }
 
     pub(crate) fn hashes(&mut self, layout: Layout) -> RowResult<Vec<H256>> {
@@ -344,6 +352,11 @@ impl FlagBuf {
     }
 
     pub(crate) fn append_to(self, out: &mut Vec<u8>, nbytes: usize) {
+        assert!(
+            usize::from(self.shift) <= nbytes * 8,
+            "flag buffer overflow: {} bits written into {nbytes} bytes",
+            self.shift
+        );
         let bytes = self.bits.to_le_bytes();
         out.extend_from_slice(&bytes[..nbytes]);
     }
@@ -480,9 +493,13 @@ pub(crate) fn write_opt_u32(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: Optio
 }
 
 pub(crate) fn write_opt_u8(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: Option<u8>) {
-    write_opt(buf, flags, value, |tmp, value| {
-        write_minimal(tmp, &value.to_be_bytes());
-    });
+    match value {
+        None => flags.push(0, 1),
+        Some(value) => {
+            flags.push(1, 1);
+            buf.push(value);
+        }
+    }
 }
 
 pub(crate) fn write_opt_blob(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: Option<&[u8]>) {
@@ -497,7 +514,13 @@ pub(crate) fn write_opt_blob(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: Opti
 }
 
 pub(crate) fn write_opt_fee(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: Option<&BoundedFee>) {
-    write_opt(buf, flags, value, write_fee);
+    match value {
+        None => flags.push(0, 1),
+        Some(fee) => {
+            flags.push(1, 1);
+            write_fee(buf, fee);
+        }
+    }
 }
 
 pub(crate) fn write_hashes(buf: &mut Vec<u8>, hashes: &[H256]) {
@@ -507,9 +530,8 @@ pub(crate) fn write_hashes(buf: &mut Vec<u8>, hashes: &[H256]) {
     }
 }
 
-pub(crate) fn write_cached_at(buf: &mut Vec<u8>, flags: &mut FlagBuf, value: UnixTimestamp) {
+pub(crate) fn write_cached_at(buf: &mut Vec<u8>, value: UnixTimestamp) {
     buf.extend_from_slice(&value.as_secs().to_be_bytes());
-    flags.push(8, 4);
 }
 
 fn write_opt<T>(

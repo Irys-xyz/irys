@@ -1,4 +1,4 @@
-use crate::tables::{CompactRowCheck, require_min_compact_row_len};
+use crate::tables::CompactRowCheck;
 use irys_types::{
     Base64, ChunkKey, ChunkPathHash, Compact, DataCommitment, DataRoot, H256, IrysAddress,
     TxChunkOffset, UnixTimestamp,
@@ -30,7 +30,7 @@ mod cached_chunk_tests {
     }
 }
 
-#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
+#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedDataRoot {
     /// Total data size in bytes for this commitment.
@@ -237,10 +237,52 @@ impl Compact for CachedIngressChunkRoot {
 
 impl CompactRowCheck for CachedIngressChunkRoot {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        require_min_compact_row_len(
-            buf,
-            CACHED_INGRESS_LEAF_OFFSET_BYTES + CACHED_INGRESS_DATA_HASH_BYTES,
-        )
+        let expected = CACHED_INGRESS_LEAF_OFFSET_BYTES + CACHED_INGRESS_DATA_HASH_BYTES;
+        if buf.len() != expected {
+            return Err(format!(
+                "row length mismatch: expected exact {expected} bytes, got {}",
+                buf.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Compress for CachedChunk {
+    type Compressed = Vec<u8>;
+
+    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+        let _ = Compact::to_compact(self, buf);
+    }
+}
+
+impl Decompress for CachedChunk {
+    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
+        let decode = || -> crate::compact_row::error::RowResult<Self> {
+            let mut r = crate::compact_row::io::Reader::new(value);
+            let mut flags = r.flags(1)?;
+            let has_chunk = flags.take(1) != 0;
+            flags.expect_clear()?;
+            let data_commitment = DataCommitment(r.hash()?);
+            let tx_offset = TxChunkOffset::from_be_bytes(r.array()?);
+            let chunk = r.opt_blob(has_chunk)?;
+            let data_path = Base64(r.take(r.remaining())?.to_vec());
+            Ok(Self {
+                data_commitment,
+                tx_offset,
+                chunk,
+                data_path,
+            })
+        };
+        decode().map_err(|reason| {
+            tracing::error!(
+                table_value_type = "CachedChunk",
+                buffer_len = value.len(),
+                %reason,
+                "malformed table row"
+            );
+            DatabaseError::Decode
+        })
     }
 }
 
@@ -280,12 +322,47 @@ impl Compact for CachedChunkIndexEntry {
     }
 }
 
-impl CompactRowCheck for CachedChunkIndexEntry {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        require_min_compact_row_len(
-            buf,
-            KEY_BYTES + CachedChunkIndexMetadata::bitflag_encoded_bytes(),
-        )
+impl Compress for CachedChunkIndexEntry {
+    type Compressed = Vec<u8>;
+
+    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+        let _ = Compact::to_compact(self, buf);
+    }
+}
+
+impl Decompress for CachedChunkIndexEntry {
+    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
+        let decode = || -> crate::compact_row::error::RowResult<Self> {
+            let mut r = crate::compact_row::io::Reader::new(value);
+            let index = TxChunkOffset::from_be_bytes(r.array()?);
+            let mut flags = r.flags(1)?;
+            let updated_at_len = flags.take(4);
+            flags.expect_clear()?;
+            if updated_at_len != 8 {
+                return crate::compact_row::error::err("updated_at length");
+            }
+            let chunk_key = ChunkKey(r.hash()?);
+            let chunk_path_hash = r.hash()?;
+            let updated_at = r.cached_at()?;
+            r.finish()?;
+            Ok(Self {
+                index,
+                meta: CachedChunkIndexMetadata {
+                    chunk_key,
+                    chunk_path_hash,
+                    updated_at,
+                },
+            })
+        };
+        decode().map_err(|reason| {
+            tracing::error!(
+                table_value_type = "CachedChunkIndexEntry",
+                buffer_len = value.len(),
+                %reason,
+                "malformed table row"
+            );
+            DatabaseError::Decode
+        })
     }
 }
 

@@ -231,13 +231,12 @@ define_keyed_row! {
         value_field: tx,
         stored_field: stored_id,
         inner: CommitmentTransaction,
-        decoded: DecodedCommitment,
         id: |v| v.id(),
         encode: encode_commitment,
         decode: decode_commitment,
         bind: bind_commitment,
         for_key_doc: "The commitment id must be `key`.",
-        into_value_doc: "Bind `key` as the commitment id. A legacy row must already store that id.",
+        into_value_doc: "Bind `key` as the commitment id.",
     }
 }
 

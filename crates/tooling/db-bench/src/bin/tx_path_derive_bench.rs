@@ -1915,16 +1915,12 @@ mod tests {
     fn load_tx_ids_refuses_populated_v4_in_the_read_transaction() {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::reth_db::mdbx::DatabaseArguments;
-        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
-        use irys_database::reth_db::transaction::DbTxMut as _;
         use irys_database::tables::ConsensusTables;
-        use irys_database::tables::IrysDataTxHeaders;
         use irys_database::{
             IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::Compact;
-        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion, H256};
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
 
         let populated = TempDirBuilder::new().build();
         let populated_db = open_or_create_db(
@@ -1942,8 +1938,8 @@ mod tests {
             })
             .expect("seed populated V4");
         let err = super::load_tx_ids(&populated_db)
-            .expect_err("a V4 store with a data transaction must be refused in this read");
-        assert!(err.to_string().contains("data transaction"), "{err}");
+            .expect_err("a V4 store must be refused upfront in this read");
+        assert!(err.to_string().contains("needs migration"), "{err}");
 
         let current = TempDirBuilder::new().build();
         let current_db = open_or_create_db(
@@ -1955,13 +1951,7 @@ mod tests {
         current_db
             .update_eyre(|tx| {
                 set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                // Legacy Compact row bytes remain readable under CURRENT.
-                let mut bytes = Vec::new();
-                Compact::to_compact(&header, &mut bytes);
-                tx.put::<RawTable<IrysDataTxHeaders>>(
-                    RawKey::new(header.id),
-                    RawValue::from_vec(bytes),
-                )?;
+                insert_tx_header(tx, &header)?;
                 Ok(())
             })
             .expect("seed CURRENT");
@@ -1983,9 +1973,12 @@ mod tests {
                 Ok(())
             })
             .expect("stamp empty V4");
-        assert_eq!(
-            super::load_tx_ids(&empty_db).expect("empty V4 has no header bytes"),
-            Vec::<H256>::new()
+        let empty_err = super::load_tx_ids(&empty_db).expect_err(
+            "an unmigrated V4 store must be refused even when IrysDataTxHeaders is empty",
+        );
+        assert!(
+            empty_err.to_string().contains("needs migration"),
+            "{empty_err}"
         );
     }
 
