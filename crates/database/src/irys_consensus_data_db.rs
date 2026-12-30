@@ -59,11 +59,11 @@ pub fn open_or_create_irys_consensus_data_db_with_args(
 ///
 /// A missing `mdbx.dat` is a new store. A read-only open that needs MDBX
 /// recovery, or an empty env whose first init was interrupted before any named
-/// table existed, is left for the writable open. A V5 or V6 stamp with any data
-/// transaction header is refused: those bytes are not rewritten. An older
-/// stamp is also refused when a raw header still carries a version-1 ingress
-/// proof, before the caller creates the cache env. The same checks run again
-/// under the writer lock.
+/// table existed, is left for the writable open. A pre-V5 stamp with any data
+/// transaction header is refused: those bytes are not migrated. A pre-V5 stamp
+/// is also refused when a raw header still carries a version-1 ingress proof,
+/// before the caller creates the cache env. The same checks run again under
+/// the writer lock.
 fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
     use crate::migration::{is_consensus_db_empty, is_missing_named_table, is_wanna_recovery};
 
@@ -102,7 +102,7 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
         Err(err) => return Err(err.into()),
     };
     drop(tx);
-    // Same gates as startup, including a V7 row check. A later stamp is refused.
+    // Same gates as startup, including pre-V5 row validation. A later stamp is refused.
     crate::migration::refuse_unbootable_consensus(&env)?;
     Ok(())
 }

@@ -1737,10 +1737,13 @@ mod v4_to_v5 {
     use reth_db_api::tables::{RawKey, RawTable, RawValue};
 
     /// Cap on rows scanned per batch during in-place consensus table rewrite.
-    pub(super) const BATCH_MAX_ROWS: usize = 10_000;
+    /// `BATCH_MAX_BYTES` is the real memory/batch bound; 100 000 lets small
+    /// ~1.66 KiB headers fill the 64 MiB budget (~38k rows/commit) while still
+    /// bounding scan-only passes over already-rewritten rows.
+    pub(super) const BATCH_MAX_ROWS: usize = 100_000;
     /// Cap on rewritten value bytes buffered per batch. V1 block headers carry
-    /// 256 KiB PoA chunks, so 10 000 rows would buffer ~2.5 GiB; 64 MiB keeps
-    /// the upgrade path inside operator RAM.
+    /// 256 KiB PoA chunks, so capping at 64 MiB keeps the upgrade path inside
+    /// operator RAM regardless of `BATCH_MAX_ROWS`.
     pub(super) const BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1873,26 +1876,36 @@ mod v4_to_v5 {
     pub(super) fn migrate(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
         use reth_db::Database as _;
 
-        rewrite_table_limited::<IrysBlockHeaders>(
-            consensus,
-            "IrysBlockHeaders",
-            BATCH_MAX_ROWS,
-            BATCH_MAX_BYTES,
-            |hash, bytes| {
-                let header = decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
-                Ok(encode_block(&header))
-            },
-        )?;
-        rewrite_table_limited::<IrysCommitments>(
-            consensus,
-            "IrysCommitments",
-            BATCH_MAX_ROWS,
-            BATCH_MAX_BYTES,
-            |id, bytes| {
-                let tx = decode_legacy_commitment(bytes, id).map_err(|e| e.reason)?;
-                Ok(encode_commitment(&tx))
-            },
-        )?;
+        {
+            // Temporarily enable MDBX_SAFE_NOSYNC during bulk crash-resumable
+            // rewrite batches so each batch avoids a Durable fsync; Drop
+            // restores Durable before we sync and stamp V5 (and on error).
+            let _nosync = crate::db::SafeNoSyncGuard::new(consensus)?;
+            rewrite_table_limited::<IrysBlockHeaders>(
+                consensus,
+                "IrysBlockHeaders",
+                BATCH_MAX_ROWS,
+                BATCH_MAX_BYTES,
+                |hash, bytes| {
+                    let header = decode_legacy_block(bytes, hash).map_err(|e| e.reason)?;
+                    Ok(encode_block(&header))
+                },
+            )?;
+            rewrite_table_limited::<IrysCommitments>(
+                consensus,
+                "IrysCommitments",
+                BATCH_MAX_ROWS,
+                BATCH_MAX_BYTES,
+                |id, bytes| {
+                    let tx = decode_legacy_commitment(bytes, id).map_err(|e| e.reason)?;
+                    Ok(encode_commitment(&tx))
+                },
+            )?;
+        }
+
+        // Flush all SafeNoSync rewrite batches to durable storage before
+        // clearing the cache or stamping V5.
+        crate::db::sync_mdbx_env(consensus)?;
 
         let cache_version = cache.view(crate::cache_database_schema_version)??;
         if cache_version != Some(u32::from(DatabaseVersion::V5)) {
@@ -1903,8 +1916,7 @@ mod v4_to_v5 {
             crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
             Ok(())
         })?;
-        // SafeNoSync commits do not fsync. Ensure all rewritten rows and the V5
-        // stamp are durable.
+        // SafeNoSync envs do not fsync on commit. Ensure the V5 stamp is durable.
         crate::db::sync_mdbx_env(consensus)?;
         debug!("V4 → V5 migration complete");
         Ok(())
@@ -2982,7 +2994,7 @@ mod tests {
                     .to_string()
                     .contains("ingress proofs")
             );
-            // Same version with 0-proof header passes offline check, and V4 migrates cleanly.
+            // Same version with 0-proof legacy header is refused offline until migrated to V5.
             let clean = DbPair::new();
             clean.stamp(Some(version), Some(version));
             let h = H256::repeat_byte(9);
@@ -2993,10 +3005,16 @@ mod tests {
                     v5_header_bytes(h, DataLedger::Publish, 0),
                 )?)
             })?;
-            crate::tx_path_derive::ensure_offline_consensus_headers(&clean.consensus)?;
+            assert!(
+                crate::tx_path_derive::ensure_offline_consensus_headers(&clean.consensus)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("needs migration")
+            );
             if version == DatabaseVersion::V4 {
                 ensure_db_version_compatible(&clean.consensus, &clean.cache)?;
                 assert_eq!(clean.versions(), (Some(current), Some(current)));
+                crate::tx_path_derive::ensure_offline_consensus_headers(&clean.consensus)?;
                 assert!(clean.consensus.tx()?.get::<IrysBlockHeaders>(h)?.is_some());
             }
         }
@@ -3141,7 +3159,7 @@ mod tests {
         };
 
         // 1. Byte cap hit well before row cap: 5 legacy headers with 64 KiB PoA
-        //    chunks + 1 already-tagged header in the middle. With max_rows = 10_000
+        //    chunks + 1 already-tagged header in the middle. With BATCH_MAX_ROWS
         //    and max_bytes sized to hold 2 encoded headers, the 5 legacy rows must
         //    split into 3 batches (2 + 2 + 1) and resume cleanly across them.
         let pair = DbPair::new();
@@ -3266,6 +3284,97 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn v4_to_v5_restores_durable_sync_mode_on_success_and_error() -> eyre::Result<()> {
+        let dir = TempDirBuilder::new().prefix("v4-v5-durable-guard-").build();
+        let consensus = crate::irys_consensus_data_db::open_or_create_irys_consensus_data_db(
+            dir.path().join("consensus_ok"),
+            irys_types::DbSyncMode::Durable,
+        )?;
+        let cache = crate::irys_consensus_data_db::open_or_create_irys_cache_data_db(
+            dir.path().join("cache_ok"),
+            irys_types::DbSyncMode::SafeNoSync,
+        )?;
+        assert!(
+            !crate::db::env_has_safe_nosync(&consensus),
+            "Durable consensus env must not start with MDBX_SAFE_NOSYNC"
+        );
+        assert!(
+            crate::db::env_has_safe_nosync(&cache),
+            "SafeNoSync cache env must start with MDBX_SAFE_NOSYNC"
+        );
+
+        // Guard enables MDBX_SAFE_NOSYNC while held and clears it on drop.
+        {
+            let _guard = crate::db::SafeNoSyncGuard::new(&consensus)?;
+            assert!(crate::db::env_has_safe_nosync(&consensus));
+        }
+        assert!(!crate::db::env_has_safe_nosync(&consensus));
+
+        // Guard is a no-op on an env that already has MDBX_SAFE_NOSYNC.
+        {
+            let _guard = crate::db::SafeNoSyncGuard::new(&cache)?;
+            assert!(crate::db::env_has_safe_nosync(&cache));
+        }
+        assert!(crate::db::env_has_safe_nosync(&cache));
+
+        // 1. Success path: v4_to_v5::migrate rewrites legacy rows and restores Durable.
+        let hash = H256::repeat_byte(0x41);
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
+            put_raw::<IrysBlockHeaders>(tx, hash, v5_header_bytes(hash, DataLedger::Publish, 0))?;
+            Ok(())
+        })?;
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V4)?;
+            Ok(())
+        })?;
+
+        v4_to_v5::migrate(&consensus, &cache)?;
+        assert!(
+            !crate::db::env_has_safe_nosync(&consensus),
+            "Durable consensus env must have MDBX_SAFE_NOSYNC cleared after successful v4_to_v5::migrate"
+        );
+        assert_eq!(
+            consensus.view(crate::database_schema_version)??,
+            Some(u32::from(DatabaseVersion::V5))
+        );
+        assert!(consensus.tx()?.get::<IrysBlockHeaders>(hash)?.is_some());
+
+        // 2. Error path: corrupt legacy header fails inside v4_to_v5::migrate and
+        //    SafeNoSyncGuard::drop still clears MDBX_SAFE_NOSYNC.
+        let bad_consensus = crate::irys_consensus_data_db::open_or_create_irys_consensus_data_db(
+            dir.path().join("consensus_err"),
+            irys_types::DbSyncMode::Durable,
+        )?;
+        let bad_cache = crate::irys_consensus_data_db::open_or_create_irys_cache_data_db(
+            dir.path().join("cache_err"),
+            irys_types::DbSyncMode::SafeNoSync,
+        )?;
+        assert!(!crate::db::env_has_safe_nosync(&bad_consensus));
+        let bad_hash = H256::repeat_byte(0x42);
+        bad_consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
+            put_raw::<IrysBlockHeaders>(tx, bad_hash, vec![0x01, 0xFF])?;
+            Ok(())
+        })?;
+        bad_cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V4)?;
+            Ok(())
+        })?;
+
+        let err = v4_to_v5::migrate(&bad_consensus, &bad_cache).unwrap_err();
+        assert!(
+            err.downcast_ref::<DatabaseMigrationError>().is_some(),
+            "expected StoredRowRejected error, got: {err}"
+        );
+        assert!(
+            !crate::db::env_has_safe_nosync(&bad_consensus),
+            "Durable consensus env must have MDBX_SAFE_NOSYNC cleared after failed v4_to_v5::migrate"
+        );
         Ok(())
     }
 
