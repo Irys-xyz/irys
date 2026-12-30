@@ -2098,18 +2098,17 @@ mod tests {
     }
 
     #[test]
-    fn migrate_consensus_refuses_v4_legacy_proofs_before_opening_the_cache() {
+    fn migrate_consensus_refuses_v4_corrupt_commitment_before_opening_the_cache() {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::reth_db::mdbx::DatabaseArguments;
         use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
         use irys_database::reth_db::transaction::DbTxMut as _;
-        use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
+        use irys_database::tables::{ConsensusTables, IrysCommitments};
         use irys_database::{
             IrysDatabaseArgs as _, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::Compact;
-        use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
+        use irys_types::{DatabaseVersion, H256};
 
         let root = TempDirBuilder::new().build();
         let consensus_dir = root.path().join("node.copy");
@@ -2119,36 +2118,33 @@ mod tests {
             DatabaseArguments::irys_testing().expect("testing args"),
         )
         .expect("open consensus");
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.block_hash = H256::zero();
+        let bad_key = H256::repeat_byte(0x22);
         db.update_eyre(|tx| {
-            // The proof scan accepts only a version byte of 1. A new tag stops the scan.
-            let mut bytes = Vec::new();
-            Compact::to_compact(&block, &mut bytes);
-            tx.put::<RawTable<IrysBlockHeaders>>(
-                RawKey::new(block.block_hash),
-                RawValue::from_vec(bytes),
-            )?;
-            tx.put::<RawTable<IrysBlockHeaders>>(
-                RawKey::new(H256::repeat_byte(0x22)),
-                RawValue::from_vec(
-                    include_bytes!("../../../../database/fixtures/v5_publish_v1_proof_header.bin")
-                        .to_vec(),
-                ),
+            tx.put::<RawTable<IrysCommitments>>(
+                RawKey::new(bad_key),
+                RawValue::from_vec(vec![0x81]),
             )?;
             set_database_schema_version(tx, DatabaseVersion::V4)?;
             Ok(())
         })
-        .expect("seed V4 header with a later legacy proof");
+        .expect("seed V4 store with a corrupt commitment");
         drop(db);
         let cache_file = consensus_dir.join("cache.copy");
         std::fs::write(&cache_file, b"not-a-db").expect("cache sentinel");
 
-        let err = super::migrate_consensus(&consensus_dir)
-            .expect_err("a V4 store with a legacy proof must be refused before the cache open");
-        assert_eq!(
-            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
-            Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+        let err = super::migrate_consensus(&consensus_dir).expect_err(
+            "a V4 store with a corrupt commitment must be refused before the cache open",
+        );
+        assert!(
+            matches!(
+                err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+                Some(irys_database::migration::DatabaseMigrationError::StoredRowRejected {
+                    table: "IrysCommitments",
+                    key,
+                    ..
+                }) if *key == bad_key
+            ),
+            "expected StoredRowRejected for IrysCommitments, got: {err}"
         );
         assert_eq!(std::fs::read(&cache_file).expect("sentinel"), b"not-a-db");
     }

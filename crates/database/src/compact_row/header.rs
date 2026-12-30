@@ -84,25 +84,6 @@ pub(crate) fn legacy_header_has_ingress_proofs(bytes: &[u8]) -> RowResult<bool> 
     Ok(has_proofs)
 }
 
-/// Same as [`legacy_header_has_ingress_proofs`], also verifying the stored
-/// `block_hash` matches `key` when the header does not carry legacy V1 proofs.
-pub(crate) fn legacy_header_has_ingress_proofs_for_key(bytes: &[u8], key: H256) -> RowResult<bool> {
-    let (selector, rest) = read_selector(bytes)?;
-    if selector.layout.is_new() || selector.version != 1 {
-        return err("bad selector");
-    }
-    let (_, stored_hash, has_proofs) = decode_body(rest, Layout::Legacy, true)?;
-    if has_proofs {
-        return Ok(true);
-    }
-    if let Some(stored) = stored_hash
-        && stored != key
-    {
-        return err("id mismatch");
-    }
-    Ok(false)
-}
-
 pub(crate) fn bind_block(decoded: DecodedBlock, key: H256) -> RowResult<IrysBlockHeader> {
     if let Some(stored) = decoded.stored_hash
         && stored != key

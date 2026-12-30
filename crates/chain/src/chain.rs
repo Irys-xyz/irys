@@ -3340,9 +3340,7 @@ mod tests {
             IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{
-            Compact, ConsensusConfig, DataTransactionHeader, DatabaseVersion, H256, IrysBlockHeader,
-        };
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion, H256};
         use std::path::Path;
 
         fn temp_config() -> (irys_testing_utils::utils::tempfile::TempDir, NodeConfig) {
@@ -3553,39 +3551,32 @@ mod tests {
         }
 
         #[test]
-        fn v4_legacy_proof_refusal() {
-            // V4 with clean H256::zero block + later legacy proof refuses without creating cache dir.
+        fn v4_corrupt_commitment_refusal() {
+            // V4 with corrupt commitment refuses without creating cache dir.
             let (_d1, cfg) = temp_config();
-            let mut block = IrysBlockHeader::new_mock_header();
-            block.block_hash = H256::zero();
+            let bad_key = H256::repeat_byte(0x22);
             open_db(&cfg.irys_consensus_data_dir(), false)
                 .update_eyre(|tx| {
-                    // The proof scan accepts only a version byte of 1. A new tag stops the scan.
-                    let mut bytes = Vec::new();
-                    Compact::to_compact(&block, &mut bytes);
-                    tx.put::<RawTable<IrysBlockHeaders>>(
-                        RawKey::new(block.block_hash),
-                        RawValue::from_vec(bytes),
-                    )?;
-                    tx.put::<RawTable<IrysBlockHeaders>>(
-                        RawKey::new(H256::repeat_byte(0x22)),
-                        RawValue::from_vec(
-                            include_bytes!(
-                                "../../database/fixtures/v5_publish_v1_proof_header.bin"
-                            )
-                            .to_vec(),
-                        ),
+                    tx.put::<RawTable<irys_database::tables::IrysCommitments>>(
+                        RawKey::new(bad_key),
+                        RawValue::from_vec(vec![0x81]),
                     )?;
                     set_database_schema_version(tx, DatabaseVersion::V4)?;
                     Ok(())
                 })
                 .unwrap();
             assert!(!cfg.irys_cache_data_dir().exists());
-            assert_eq!(
-                init_irys_db(&cfg)
-                    .unwrap_err()
-                    .downcast_ref::<DatabaseMigrationError>(),
-                Some(&DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+            let err = init_irys_db(&cfg).unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<DatabaseMigrationError>(),
+                    Some(DatabaseMigrationError::StoredRowRejected {
+                        table: "IrysCommitments",
+                        key,
+                        ..
+                    }) if *key == bad_key
+                ),
+                "expected StoredRowRejected for IrysCommitments, got: {err}"
             );
             assert!(!cfg.irys_cache_data_dir().exists());
         }

@@ -33,8 +33,6 @@ mod legacy_cache_tables {
 pub enum DatabaseMigrationError {
     /// A pre-V5 database contains data committed with version 1 data trees.
     DataTransactionsBeforeDataTreeV2,
-    /// A legacy database contains block headers with version 1 ingress proofs.
-    BlockHeadersWithIngressProofV1,
     /// A row in `table` is not a layout this stamp can keep. The stamp was not changed.
     StoredRowRejected {
         table: &'static str,
@@ -51,12 +49,6 @@ impl std::fmt::Display for DatabaseMigrationError {
                 "The chain database contains data transactions committed with version 1 data \
                  trees. This node cannot migrate them to version 2 data trees; sync from genesis \
                  on a version 2 chain using an empty data directory."
-            ),
-            Self::BlockHeadersWithIngressProofV1 => write!(
-                formatter,
-                "The chain database contains block headers with version 1 ingress proofs. This \
-                 node cannot migrate them to version 2 ingress proofs; sync from genesis on a \
-                 version 2 chain using an empty data directory."
             ),
             Self::StoredRowRejected { table, key, reason } => write!(
                 formatter,
@@ -779,10 +771,10 @@ fn check_commitment_bytes(id: H256, bytes: &[u8]) -> eyre::Result<()> {
 /// a pre-V5 database to V5. Accepts both legacy V4 rows (to be rewritten) and
 /// already-rewritten V5 rows (from an interrupted prior batch).
 ///
-/// `IrysBlockHeaders` rows are NOT rewritten during V4 → V5 (runtime
-/// `Decompress` retains mixed-format decoding for legacy V1 block headers);
-/// they are checked for disallowed legacy V1 ingress proofs by
-/// [`database_contains_legacy_v1_ingress_proofs_in_tx`].
+/// `IrysBlockHeaders` rows are NOT rewritten or scanned during V4 → V5
+/// (runtime `Decompress` retains mixed-format decoding for legacy V1 block
+/// headers, and the O(1) `IrysDataTxHeaders` emptiness check already refuses
+/// any pre-V5 store with data transactions).
 fn validate_consensus_rows_in_tx<TX>(tx: &TX) -> eyre::Result<()>
 where
     TX: reth_db::transaction::DbTx,
@@ -838,37 +830,6 @@ where
         }
     }
     Ok(())
-}
-
-/// Same raw scan boot runs before it decodes a block header. Callers outside
-/// this crate use it so a legacy proof is refused before a cache env is created
-/// or a snapshot is purged. The scan stops once the stamp is V5.
-pub fn database_contains_legacy_v1_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Result<bool> {
-    read_without_timeout(consensus, |tx| {
-        database_contains_legacy_v1_ingress_proofs_in_tx(tx)
-    })
-}
-
-fn database_contains_legacy_v1_ingress_proofs_in_tx<TX>(tx: &TX) -> eyre::Result<bool>
-where
-    TX: reth_db::transaction::DbTx,
-{
-    use crate::tables::IrysBlockHeaders;
-    use reth_db::cursor::DbCursorRO as _;
-    use reth_db_api::tables::RawTable;
-
-    let mut cursor = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
-    for row in cursor.walk(None)? {
-        let (key, header) = row?;
-        let hash = key.key()?;
-        let raw = header.raw_value();
-        match crate::compact_row::legacy_header_has_ingress_proofs_for_key(raw, hash) {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(error) => return Err(reject_stored_row("IrysBlockHeaders", hash, error.reason)),
-        }
-    }
-    Ok(false)
 }
 
 /// A schema stamp. A missing metadata table is unstamped only when that store
@@ -1315,15 +1276,11 @@ fn refuse_unbootable_consensus_and_read_version_with_txnid(
             return Ok((stored, txnid));
         }
         // Pre-V5 data-tree proofs cannot be verified from the V2 commitment.
-        // Refuse before stamping or clearing either database.
+        // Refuse before stamping or clearing either database. Because a pre-V5
+        // store with zero data transactions cannot carry valid V1 ingress
+        // proofs, this O(1) check avoids scanning `IrysBlockHeaders` at boot.
         if tx.entries::<crate::tables::IrysDataTxHeaders>()? != 0 {
             return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
-        }
-        // Legacy stamps share the header layout, including V2. Proofs use the V1
-        // Compact shape. Validators never enforced the producer rule that only
-        // Publish ledgers carry proofs, so the scan reads every ledger.
-        if database_contains_legacy_v1_ingress_proofs_in_tx(tx)? {
-            return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
         }
         // Validate commitments and ledger index items once before any stamp
         // write or V4 → V5 rewrite.
@@ -2235,7 +2192,6 @@ mod tests {
     use reth_db_api::tables::{RawDupSort, RawKey, RawTable, RawValue};
     use reth_db_api::transaction::{DbTx as _, DbTxMut};
     use reth_db_api::{Database as _, DatabaseError};
-    use rstest::rstest;
     use std::collections::BTreeMap;
 
     #[derive(Clone, Debug, Compact)]
@@ -3213,88 +3169,6 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::v4_publish(DatabaseVersion::V4, DataLedger::Publish, true)]
-    #[case::v4_submit(DatabaseVersion::V4, DataLedger::Submit, true)]
-    #[case::v3_publish(DatabaseVersion::V3, DataLedger::Publish, true)]
-    #[case::v2_submit(DatabaseVersion::V2, DataLedger::Submit, false)]
-    fn legacy_v1_ingress_proofs_are_rejected_without_writes(
-        #[case] version: DatabaseVersion,
-        #[case] ledger: DataLedger,
-        #[case] check_offline: bool,
-    ) -> eyre::Result<()> {
-        let current = u32::from(DatabaseVersion::CURRENT);
-        let pair = DbPair::new();
-        pair.stamp(Some(version), Some(version));
-        let block_hash = H256::repeat_byte(version as u8);
-        let header_before = v5_header_bytes(block_hash, ledger, 1);
-        pair.consensus.update_eyre(|tx| {
-            Ok(put_raw::<IrysBlockHeaders>(
-                tx,
-                block_hash,
-                header_before.clone(),
-            )?)
-        })?;
-        seed_all_cache_tables(&pair.cache, 2, None)?;
-        assert_eq!(pair.consensus.tx()?.entries::<IrysDataTxHeaders>()?, 0);
-
-        let tx_before = pair.tx_ids();
-        let err = ensure_db_version_compatible(&pair.consensus, &pair.cache).unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<DatabaseMigrationError>(),
-            Some(&DatabaseMigrationError::BlockHeadersWithIngressProofV1)
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("version 1 ingress proofs")
-                && msg.contains("sync from genesis")
-                && msg.contains("empty data directory")
-        );
-        assert_eq!(
-            pair.versions(),
-            (Some(version as u32), Some(version as u32))
-        );
-        assert_eq!(pair.tx_ids(), tx_before);
-        assert_all_cache_counts(&pair.cache, 1)?;
-        assert_eq!(
-            raw_value::<IrysBlockHeaders>(&pair.consensus, block_hash)?,
-            header_before
-        );
-
-        if check_offline {
-            assert!(
-                crate::tx_path_derive::ensure_offline_consensus_headers(&pair.consensus)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("ingress proofs")
-            );
-            // Same version with 0-proof legacy header is refused offline until migrated to V5.
-            let clean = DbPair::new();
-            clean.stamp(Some(version), Some(version));
-            let h = H256::repeat_byte(9);
-            clean.consensus.update_eyre(|tx| {
-                Ok(put_raw::<IrysBlockHeaders>(
-                    tx,
-                    h,
-                    v5_header_bytes(h, DataLedger::Publish, 0),
-                )?)
-            })?;
-            assert!(
-                crate::tx_path_derive::ensure_offline_consensus_headers(&clean.consensus)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("needs migration")
-            );
-            if version == DatabaseVersion::V4 {
-                ensure_db_version_compatible(&clean.consensus, &clean.cache)?;
-                assert_eq!(clean.versions(), (Some(current), Some(current)));
-                crate::tx_path_derive::ensure_offline_consensus_headers(&clean.consensus)?;
-                assert!(clean.consensus.tx()?.get::<IrysBlockHeaders>(h)?.is_some());
-            }
-        }
-        Ok(())
-    }
-
     #[test]
     fn v4_to_v5_crash_resume_is_idempotent_across_mixed_rows_and_batches() -> eyre::Result<()> {
         let current = u32::from(DatabaseVersion::CURRENT);
@@ -3793,7 +3667,7 @@ mod tests {
         let bad_key = H256::repeat_byte(0x7e);
 
         // 1. Preflight V4/V4, then a writer reopens consensus RW, inserts a
-        //    truncated 1-byte high-bit 0x81 value into IrysBlockHeaders, commits,
+        //    truncated 1-byte high-bit 0x81 value into IrysCommitments, commits,
         //    and drops. Consuming the stale preflight token must detect the txnid
         //    change, re-run full validation, refuse, and leave V4/V4 + cache intact.
         let p_mutated = DbPair::new();
@@ -3824,7 +3698,7 @@ mod tests {
         {
             let writer = crate::open_or_create_db(c_dir.path(), ConsensusTables::ALL, args())?;
             writer.update_eyre(|tx| {
-                put_raw::<IrysBlockHeaders>(tx, bad_key, vec![0x81])?;
+                put_raw::<IrysCommitments>(tx, bad_key, vec![0x81])?;
                 Ok(())
             })?;
         }
@@ -3844,7 +3718,7 @@ mod tests {
             matches!(
                 err.downcast_ref::<DatabaseMigrationError>(),
                 Some(DatabaseMigrationError::StoredRowRejected {
-                    table: "IrysBlockHeaders",
+                    table: "IrysCommitments",
                     key,
                     ..
                 }) if *key == bad_key
@@ -3856,7 +3730,7 @@ mod tests {
         assert_all_cache_counts(&p_mutated.cache, 1)?;
 
         // 2. Passing a preflight token obtained from valid V4/V4 store A to a
-        //    different V4/V4 store B carrying a corrupt 0x81 header must refuse
+        //    different V4/V4 store B carrying a corrupt 0x81 commitment must refuse
         //    cleanly (even when both stores have the exact same MDBX txnid).
         let store_a = DbPair::new();
         let key_a = H256::repeat_byte(0x72);
@@ -3881,7 +3755,7 @@ mod tests {
         let store_b = DbPair::new();
         store_b.stamp(Some(DatabaseVersion::V4), Some(DatabaseVersion::V4));
         store_b.consensus.update_eyre(|tx| {
-            put_raw::<IrysBlockHeaders>(tx, bad_key, vec![0x81])?;
+            put_raw::<IrysCommitments>(tx, bad_key, vec![0x81])?;
             Ok(())
         })?;
         seed_all_cache_tables(&store_b.cache, 4, None)?;
@@ -3899,7 +3773,7 @@ mod tests {
             matches!(
                 err.downcast_ref::<DatabaseMigrationError>(),
                 Some(DatabaseMigrationError::StoredRowRejected {
-                    table: "IrysBlockHeaders",
+                    table: "IrysCommitments",
                     key,
                     ..
                 }) if *key == bad_key
@@ -3973,7 +3847,7 @@ mod tests {
                 Ok(())
             })?;
             env_b.update_eyre(|tx| {
-                put_raw::<IrysBlockHeaders>(tx, bad_key, vec![0x81])?;
+                put_raw::<IrysCommitments>(tx, bad_key, vec![0x81])?;
                 Ok(())
             })?;
         }
@@ -4017,7 +3891,7 @@ mod tests {
             Some(b_txnid),
             "test setup expects matching txnids so fstat (dev, ino) is what differentiates A and B"
         );
-        let b_headers_before = raw_keyed_rows::<IrysBlockHeaders>(&consensus_b);
+        let b_commitments_before = raw_keyed_rows::<IrysCommitments>(&consensus_b);
 
         let err = preflight_a
             .ensure_db_version_compatible(&consensus_b, &cache)
@@ -4026,7 +3900,7 @@ mod tests {
             matches!(
                 err.downcast_ref::<DatabaseMigrationError>(),
                 Some(DatabaseMigrationError::StoredRowRejected {
-                    table: "IrysBlockHeaders",
+                    table: "IrysCommitments",
                     key,
                     ..
                 }) if *key == bad_key
@@ -4044,8 +3918,8 @@ mod tests {
             Some(u32::from(DatabaseVersion::V4))
         );
         assert_eq!(
-            raw_keyed_rows::<IrysBlockHeaders>(&consensus_b),
-            b_headers_before
+            raw_keyed_rows::<IrysCommitments>(&consensus_b),
+            b_commitments_before
         );
         assert_all_cache_counts(&cache, 1)?;
         let saved_cursor =
@@ -4117,32 +3991,7 @@ mod tests {
         let v1_proof_header = include_bytes!("../fixtures/v5_publish_v1_proof_header.bin").to_vec();
         let (bad_key, wrong_key) = (H256::repeat_byte(0x22), H256::repeat_byte(0x99));
 
-        // 1. V4: valid first header + corrupted signature parity byte (103) names bad_key & reason.
-        let good_v4_key = H256::repeat_byte(0x01);
-        let good_v4 = v5_header_bytes(good_v4_key, DataLedger::Publish, 0);
-        let mut bad_v4 = good_v4.clone();
-        assert!(bad_v4.len() > 103);
-        bad_v4[103] = 2;
-        assert!(
-            legacy_v1_header_scan::has_ingress_proofs(&bad_v4)
-                .unwrap_err()
-                .to_string()
-                .contains("signature parity")
-        );
-        assert_bad_row_refused_without_changes(
-            DatabaseVersion::V4,
-            DatabaseVersion::V4,
-            |tx| {
-                put_raw::<IrysBlockHeaders>(tx, good_v4_key, good_v4)?;
-                put_raw::<IrysBlockHeaders>(tx, bad_key, bad_v4)?;
-                Ok(())
-            },
-            "IrysBlockHeaders",
-            bad_key,
-            "signature parity",
-        )?;
-
-        // 2. V4: data-transaction refusal stays ahead of a header the reader rejects.
+        // 1. V4: data-transaction refusal stays ahead of a header the reader rejects.
         let p_dt = DbPair::new();
         p_dt.stamp(Some(DatabaseVersion::V4), Some(DatabaseVersion::V4));
         p_dt.consensus.update_eyre(|tx| {
@@ -4157,7 +4006,7 @@ mod tests {
         );
         assert_eq!(p_dt.versions(), (Some(4), Some(4)));
 
-        // 4. V4: commitment stored under wrong key refuses before clearing cache.
+        // 2. V4: commitment stored under wrong key refuses before clearing cache.
         let commitment =
             crate::legacy_row_fixtures::commitment_v1(CommitmentTypeV1::Stake, U256::from(10_u64));
         assert_ne!(commitment.id(), wrong_key);
