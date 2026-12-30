@@ -431,14 +431,7 @@ pub fn canonical_submit_height<T: DbTx>(
     txid: &IrysTransactionId,
     max_height: u64,
 ) -> eyre::Result<Option<u64>> {
-    canonical_metadata_height(
-        tx,
-        txid,
-        max_height,
-        |m| m.included_height,
-        DataLedger::Submit,
-        "included_height",
-    )
+    canonical_ledger_height(tx, txid, DataLedger::Submit, max_height)
 }
 
 /// Returns the content-verified Publish (promotion) height of `txid`, if any,
@@ -461,14 +454,42 @@ pub fn canonical_promoted_height<T: DbTx>(
     txid: &IrysTransactionId,
     max_height: u64,
 ) -> eyre::Result<Option<u64>> {
-    canonical_metadata_height(
-        tx,
-        txid,
-        max_height,
-        |m| m.promoted_height,
-        DataLedger::Publish,
-        "promoted_height",
-    )
+    canonical_ledger_height(tx, txid, DataLedger::Publish, max_height)
+}
+
+/// Returns the content-verified inclusion height of `txid` in `ledger`, if any,
+/// capped at `max_height`.
+///
+/// `Publish` checks `promoted_height`; term ledgers (`Submit`, `OneYear`,
+/// `ThirtyDay`) check `included_height`. In every case, `MigratedBlockHashes`
+/// must confirm a canonical block at that height and that block must actually
+/// carry `txid` in `ledger`.
+pub fn canonical_ledger_height<T: DbTx>(
+    tx: &T,
+    txid: &IrysTransactionId,
+    ledger: DataLedger,
+    max_height: u64,
+) -> eyre::Result<Option<u64>> {
+    match ledger {
+        DataLedger::Publish => canonical_metadata_height(
+            tx,
+            txid,
+            max_height,
+            |m| m.promoted_height,
+            DataLedger::Publish,
+            "promoted_height",
+        ),
+        DataLedger::Submit | DataLedger::OneYear | DataLedger::ThirtyDay => {
+            canonical_metadata_height(
+                tx,
+                txid,
+                max_height,
+                |m| m.included_height,
+                ledger,
+                "included_height",
+            )
+        }
+    }
 }
 
 /// Returns the content-verified commitment inclusion height of `txid`, if any,

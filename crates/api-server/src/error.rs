@@ -6,6 +6,7 @@ use actix_web::http::StatusCode;
 
 pub const CACHE_CHUNK_LIMIT_ERROR_CODE: &str = "cache_chunk_limit";
 pub const PLACEMENT_SEARCH_STOPPED_ERROR_CODE: &str = "placement_search_stopped";
+pub const SLOT_EXPIRED_ERROR_CODE: &str = "slot_expired";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -90,7 +91,13 @@ impl ResponseError for ApiError {
         };
 
         let body = serde_json::to_string(&error_response).unwrap();
-        let res = HttpResponse::new(self.status_code());
+        let mut res = HttpResponse::new(self.status_code());
+        if self.error_code() == Some(SLOT_EXPIRED_ERROR_CODE) {
+            res.headers_mut().insert(
+                actix_web::http::header::CACHE_CONTROL,
+                actix_web::http::header::HeaderValue::from_static("no-cache"),
+            );
+        }
         res.set_body(BoxBody::new(body))
     }
 }

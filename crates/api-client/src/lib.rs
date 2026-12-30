@@ -73,11 +73,12 @@ pub(crate) fn extend_url(base: &Url, segments: &[&str]) -> Result<Url> {
     Ok(url)
 }
 
-pub(crate) fn receipt_ledger_name(ledger: irys_types::DataLedger) -> Result<&'static str> {
+pub(crate) fn receipt_ledger_name(ledger: irys_types::DataLedger) -> &'static str {
     match ledger {
-        irys_types::DataLedger::Submit => Ok("submit"),
-        irys_types::DataLedger::Publish => Ok("publish"),
-        _ => eyre::bail!("transaction receipts support only Submit and Publish"),
+        irys_types::DataLedger::Publish => "publish",
+        irys_types::DataLedger::Submit => "submit",
+        irys_types::DataLedger::OneYear => "one_year",
+        irys_types::DataLedger::ThirtyDay => "thirty_day",
     }
 }
 

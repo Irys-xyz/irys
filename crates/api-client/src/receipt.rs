@@ -249,6 +249,9 @@ pub enum ReceiptClientError {
     ChunkVerify(eyre::Report),
     /// The node stopped before the range was complete. Try another node or a shorter range.
     Incomplete(eyre::Report),
+    /// The requested chunk range overlaps an expired ledger slot according to
+    /// the serving peer's view at request time.
+    Expired(eyre::Report),
 }
 
 impl fmt::Display for ReceiptClientError {
@@ -276,6 +279,10 @@ impl fmt::Display for ReceiptClientError {
                 formatter,
                 "chunk range is incomplete, try another node or a shorter range: {error}"
             ),
+            Self::Expired(error) => write!(
+                formatter,
+                "chunk range overlaps an expired ledger slot: {error}"
+            ),
         }
     }
 }
@@ -286,7 +293,9 @@ impl std::error::Error for ReceiptClientError {
             Self::Fetch(error) | Self::MissingTrustedData(error) => Some(error.as_ref()),
             Self::Verify(error) => Some(error),
             Self::InvalidByteRange(error) => Some(error),
-            Self::ChunkVerify(error) | Self::Incomplete(error) => Some(error.as_ref()),
+            Self::ChunkVerify(error) | Self::Incomplete(error) | Self::Expired(error) => {
+                Some(error.as_ref())
+            }
             Self::NotFound | Self::BlockNotCanonical { .. } => None,
         }
     }
@@ -324,8 +333,6 @@ impl IrysApiClient {
         tx_id: H256,
         ledger: DataLedger,
     ) -> Result<(VerifiedReceipt, TrustedConsensus), ReceiptClientError> {
-        let _ = crate::receipt_ledger_name(ledger).map_err(ReceiptClientError::Fetch)?;
-
         let receipt = self
             .get_tx_receipt(server, tx_id, ledger)
             .await
@@ -467,31 +474,28 @@ struct CodedError {
     code: Option<String>,
 }
 
-/// Incomplete only for the two route error codes under their expected statuses.
-/// The same code under another status, or inside a 200 body, stays a fetch error.
+/// Incomplete only for the two route error codes under their expected statuses,
+/// and Expired only for `410 Gone` with `slot_expired`.
+/// Any code under another status, or inside a 200 body, stays a fetch error.
 fn classify_ranged_http(status: crate::StatusCode, body: &[u8]) -> ReceiptClientError {
     let preview = std::str::from_utf8(body).unwrap_or("peer response is not valid utf-8");
     let report = eyre!("HTTP {status}: {}", crate::error_body_preview(preview));
-    let expected_code = match status {
-        crate::StatusCode::SERVICE_UNAVAILABLE => {
-            Some(irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE)
+    let code = serde_json::from_slice::<CodedError>(body)
+        .ok()
+        .and_then(|err| err.code);
+    match (status, code.as_deref()) {
+        (
+            crate::StatusCode::SERVICE_UNAVAILABLE,
+            Some(irys_api_server::error::PLACEMENT_SEARCH_STOPPED_ERROR_CODE),
+        )
+        | (
+            crate::StatusCode::BAD_REQUEST,
+            Some(irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE),
+        ) => ReceiptClientError::Incomplete(report),
+        (crate::StatusCode::GONE, Some(irys_api_server::error::SLOT_EXPIRED_ERROR_CODE)) => {
+            ReceiptClientError::Expired(report)
         }
-        crate::StatusCode::BAD_REQUEST => {
-            Some(irys_api_server::error::CACHE_CHUNK_LIMIT_ERROR_CODE)
-        }
-        _ => None,
-    };
-    let incomplete = expected_code.is_some_and(|want| {
-        serde_json::from_slice::<CodedError>(body)
-            .ok()
-            .and_then(|err| err.code)
-            .as_deref()
-            == Some(want)
-    });
-    if incomplete {
-        ReceiptClientError::Incomplete(report)
-    } else {
-        ReceiptClientError::Fetch(report)
+        _ => ReceiptClientError::Fetch(report),
     }
 }
 
@@ -536,7 +540,7 @@ async fn get_chunk_range_receipt(
     chunk_start: u32,
     chunk_end: u32,
 ) -> Result<TxReceipt, ReceiptClientError> {
-    let ledger_name = crate::receipt_ledger_name(ledger).map_err(ReceiptClientError::Fetch)?;
+    let ledger_name = crate::receipt_ledger_name(ledger);
     let base = crate::peer_base_url(server).map_err(ReceiptClientError::Fetch)?;
     let mut url = crate::extend_url(&base, &["tx", &tx_id.to_string(), "receipt"])
         .map_err(ReceiptClientError::Fetch)?;
@@ -1992,19 +1996,24 @@ mod tests {
     }
 
     fn upload_bytes(bytes: Vec<u8>) -> (Uploaded, ScriptedTrust) {
+        upload_bytes_for_ledger(bytes, DataLedger::Submit)
+    }
+
+    fn upload_bytes_for_ledger(bytes: Vec<u8>, ledger: DataLedger) -> (Uploaded, ScriptedTrust) {
         assert!(!bytes.is_empty(), "an empty upload has no tree");
         let geometry = Geometry::TESTING;
         let tree = irys_data_tree::DataTree::from_bytes(geometry, &bytes).expect("tree");
         let data_root = irys_types::DataRoot(H256(*tree.data_root().as_bytes()));
         let mut tx = irys_types::DataTransactionHeader::default();
         tx.id = H256::repeat_byte(0x21);
+        tx.ledger_id = u32::from(ledger);
         tx.data_root = data_root;
         tx.data_size = tree.data_size();
         tx.prefix_size = 0;
         tx.metadata_format = 0;
         let config = ConsensusConfig::testing();
         let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-            u32::from(DataLedger::Submit),
+            u32::from(ledger),
             std::slice::from_ref(&tx),
             geometry.chunk_size(),
         )
@@ -2014,25 +2023,32 @@ mod tests {
         };
         inner.height = 8;
         inner.poa.chunk = None;
-        inner.data_ledgers = vec![irys_types::DataTransactionLedger {
-            ledger_id: u32::from(DataLedger::Submit),
+        inner.data_ledgers = DataLedger::ALL
+            .into_iter()
+            .map(|dl| irys_types::DataTransactionLedger {
+                ledger_id: u32::from(dl),
+                ..Default::default()
+            })
+            .collect();
+        inner.data_ledgers[ledger] = irys_types::DataTransactionLedger {
+            ledger_id: u32::from(ledger),
             tx_root,
             tx_ids: irys_types::H256List(vec![tx.id]),
             total_chunks: u64::from(tree.chunk_count()),
             ..Default::default()
-        }];
+        };
         let mut header = IrysBlockHeader::V2(inner);
         irys_types::irys::IrysSigner::random_signer(&config)
             .sign_block_header(&mut header)
             .expect("sign block header");
         let block_hash = header.block_hash();
         let header_proof =
-            irys_types::BlockHeaderProof::from_header(&header, DataLedger::Submit, config.chain_id)
+            irys_types::BlockHeaderProof::from_header(&header, ledger, config.chain_id)
                 .expect("v2 block header proof");
         let receipt = irys_types::TxReceipt {
             proof: irys_types::TxInclusionProof {
                 block_hash,
-                ledger_id: u32::from(DataLedger::Submit),
+                ledger_id: u32::from(ledger),
                 tx_id: tx.id,
                 leaf_index: 0,
                 leaf_count: 1,
@@ -2109,6 +2125,8 @@ mod tests {
         MissingChunk {
             index: u32,
         },
+        /// The ranged receipt endpoint returns 410 Gone with code=slot_expired.
+        SlotExpired,
     }
 
     fn coded_error_body(message: &str, code: &str) -> Vec<u8> {
@@ -2207,6 +2225,15 @@ mod tests {
         match fault {
             RangeFault::PlacementStopped => return placement_stop_response(),
             RangeFault::CacheLimit => return cache_limit_response(),
+            RangeFault::SlotExpired => {
+                return (
+                    410,
+                    coded_error_body(
+                        "requested chunk range overlaps an expired ledger slot",
+                        irys_api_server::error::SLOT_EXPIRED_ERROR_CODE,
+                    ),
+                );
+            }
             RangeFault::OtherUnavailable => return (503, b"Canonical chain is empty".to_vec()),
             RangeFault::MissingProof => return (404, Vec::new()),
             RangeFault::StopSecondWindow | RangeFault::CacheSecondWindow
@@ -2593,6 +2620,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn chunk_range_server_slot_expired_stops_before_chunk_get() {
+        let (upload, trust) = upload(80);
+        let tx_id = upload.receipt.proof.tx_id;
+        let server = serve_chunks(upload, RangeFault::SlotExpired);
+        let got = fetch_at(&server, &trust, tx_id, 0, 32).await;
+        let paths = server.shutdown();
+        assert!(
+            matches!(got, Err(ReceiptClientError::Expired(_))),
+            "{got:?}"
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains("/chunk/")),
+            "expired range must not issue chunk-body GETs: {paths:?}"
+        );
+    }
+
     #[test]
     fn classify_ranged_http_rejects_mismatched_status_or_field() {
         // Break: accepting either error code under the wrong status, inside a 200 body, or in another JSON field.
@@ -2600,57 +2644,54 @@ mod tests {
         use irys_api_server::error::{
             CACHE_CHUNK_LIMIT_ERROR_CODE as CACHE_CODE,
             PLACEMENT_SEARCH_STOPPED_ERROR_CODE as PLACEMENT_CODE,
+            SLOT_EXPIRED_ERROR_CODE as EXPIRED_CODE,
         };
-        let cases = [
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                coded_error_body("stopped", PLACEMENT_CODE),
-                "500",
-            ),
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                coded_error_body("limit", CACHE_CODE),
-                "500",
-            ),
-            (
-                StatusCode::OK,
-                coded_error_body("ok", PLACEMENT_CODE),
-                "200",
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                coded_error_body("stopped", PLACEMENT_CODE),
-                "400",
-            ),
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                coded_error_body("limit", CACHE_CODE),
-                "503",
-            ),
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                serde_json::to_vec(&serde_json::json!({
-                    "error": PLACEMENT_CODE,
-                    "detail": PLACEMENT_CODE,
-                }))
-                .expect("error json"),
-                "503",
-            ),
+        let expired_body = coded_error_body("expired", EXPIRED_CODE);
+        match classify_ranged_http(StatusCode::GONE, &expired_body) {
+            ReceiptClientError::Expired(error) => {
+                let text = error.to_string();
+                assert!(text.contains("410"), "{text}");
+                assert!(text.contains(EXPIRED_CODE), "{text}");
+            }
+            other => panic!("expected an expired error, got {other:?}"),
+        }
+        let wrong_status_cases = [
+            (StatusCode::INTERNAL_SERVER_ERROR, PLACEMENT_CODE),
+            (StatusCode::INTERNAL_SERVER_ERROR, CACHE_CODE),
+            (StatusCode::INTERNAL_SERVER_ERROR, EXPIRED_CODE),
+            (StatusCode::OK, PLACEMENT_CODE),
+            (StatusCode::OK, EXPIRED_CODE),
+            (StatusCode::BAD_REQUEST, PLACEMENT_CODE),
+            (StatusCode::SERVICE_UNAVAILABLE, CACHE_CODE),
+            (StatusCode::GONE, PLACEMENT_CODE),
         ];
-        for (status, body, expected_status) in cases {
+        let mut cases: Vec<(StatusCode, Vec<u8>, &str)> = wrong_status_cases
+            .into_iter()
+            .map(|(status, code)| (status, coded_error_body("err", code), code))
+            .collect();
+        cases.push((
+            StatusCode::GONE,
+            serde_json::to_vec(&serde_json::json!({ "error": EXPIRED_CODE })).expect("error json"),
+            EXPIRED_CODE,
+        ));
+        cases.push((
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::to_vec(&serde_json::json!({
+                "error": PLACEMENT_CODE,
+                "detail": PLACEMENT_CODE,
+            }))
+            .expect("error json"),
+            PLACEMENT_CODE,
+        ));
+        for (status, body, expected_code) in cases {
+            let expected_status = status.as_u16().to_string();
             match classify_ranged_http(status, &body) {
-                ReceiptClientError::Incomplete(error) => {
-                    panic!("status {expected_status} was classified incomplete: {error}")
-                }
                 ReceiptClientError::Fetch(error) => {
                     let text = error.to_string();
-                    assert!(text.contains(expected_status), "{text}");
-                    assert!(
-                        text.contains(PLACEMENT_CODE) || text.contains(CACHE_CODE),
-                        "{text}"
-                    );
+                    assert!(text.contains(&expected_status), "{text}");
+                    assert!(text.contains(expected_code), "{text}");
                 }
-                other => panic!("expected a fetch error, got {other:?}"),
+                other => panic!("status {expected_status} expected Fetch, got {other:?}"),
             }
         }
     }
@@ -2826,18 +2867,15 @@ mod tests {
     }
 
     #[rstest]
-    // Break: reading the trusted config before the receipt or before ledger validation.
-    #[case::not_found(404, b"no such tx".as_slice(), DataLedger::Submit, false, None)]
-    #[case::server_error(500, b"db down".as_slice(), DataLedger::Submit, true, None)]
-    #[case::bad_json(200, b"{".as_slice(), DataLedger::Submit, true, None)]
-    #[case::unsupported_ledger(200, b"{}".as_slice(), DataLedger::OneYear, true, Some("Submit and Publish"))]
+    // Break: reading the trusted config before the receipt.
+    #[case::not_found(404, b"no such tx".as_slice(), false)]
+    #[case::server_error(500, b"db down".as_slice(), true)]
+    #[case::bad_json(200, b"{".as_slice(), true)]
     #[tokio::test]
     async fn range_untrusted_error_does_not_read_trust(
         #[case] status: u16,
         #[case] body: &[u8],
-        #[case] ledger: DataLedger,
         #[case] expect_fetch: bool,
-        #[case] expected_substr: Option<&str>,
     ) {
         let server = serve_one(status, body.to_vec());
         let got = IrysApiClient::default()
@@ -2845,27 +2883,67 @@ mod tests {
                 server.addr(),
                 &MockTrust::MustNotBeCalled,
                 H256::zero(),
-                ledger,
+                DataLedger::Submit,
                 0,
                 1,
             )
             .await;
-        let paths = server.shutdown();
-        if ledger == DataLedger::OneYear {
-            assert!(
-                paths.is_empty(),
-                "an unsupported ledger is rejected before a request: {paths:?}"
-            );
-        }
+        server.shutdown();
         match (expect_fetch, got) {
             (false, Err(ReceiptClientError::NotFound)) => {}
-            (true, Err(ReceiptClientError::Fetch(error))) => {
-                if let Some(substr) = expected_substr {
-                    assert!(error.to_string().contains(substr), "{error}");
-                }
-            }
+            (true, Err(ReceiptClientError::Fetch(_))) => {}
             (_, other) => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::one_year(DataLedger::OneYear, "one_year", 10)]
+    #[case::thirty_day(DataLedger::ThirtyDay, "thirty_day", 20)]
+    #[tokio::test]
+    async fn term_ledger_receipt_and_chunk_range_verify(
+        #[case] ledger: DataLedger,
+        #[case] ledger_param: &str,
+        #[case] ledger_id: u32,
+    ) {
+        let bytes: Vec<u8> = (0_u8..80).collect();
+        let (upload, trust) = upload_bytes_for_ledger(bytes.clone(), ledger);
+        let tx_id = upload.receipt.proof.tx_id;
+        let block_hash = upload.receipt.proof.block_hash;
+        let server = serve_chunks(upload, RangeFault::None);
+
+        let verified_receipt = IrysApiClient::default()
+            .fetch_verified_tx_receipt(server.addr(), &trust, tx_id, ledger)
+            .await
+            .expect("term ledger receipt verifies");
+        assert_eq!(verified_receipt.block_hash(), block_hash);
+        assert_eq!(verified_receipt.ledger_id(), ledger_id);
+        assert_eq!(verified_receipt.tx_id(), tx_id);
+        assert_eq!(verified_receipt.status(), TxReceiptStatus::Final);
+
+        let verified_range = IrysApiClient::default()
+            .fetch_verified_chunk_range(server.addr(), &trust, tx_id, ledger, 17, 50)
+            .await
+            .expect("term ledger chunk range verifies");
+        assert_eq!(verified_range.bytes(), &bytes[17..67]);
+        assert_eq!(verified_range.receipt().ledger_id(), ledger_id);
+        assert_eq!(verified_range.receipt().status(), TxReceiptStatus::Final);
+
+        let paths = server.shutdown();
+        let expected_receipt_query = format!("/v1/tx/{tx_id}/receipt?ledger={ledger_param}");
+        assert!(
+            paths.iter().any(|p| p == &expected_receipt_query),
+            "expected {expected_receipt_query} in {paths:?}"
+        );
+        let expected_ranged_prefix = format!("{expected_receipt_query}&chunk_start=");
+        assert!(
+            paths.iter().any(|p| p.starts_with(&expected_ranged_prefix)),
+            "expected {expected_ranged_prefix} in {paths:?}"
+        );
+        let expected_chunk_prefix = format!("/v1/chunk/data-commitment/{ledger_id}/");
+        assert!(
+            paths.iter().any(|p| p.starts_with(&expected_chunk_prefix)),
+            "expected {expected_chunk_prefix} in {paths:?}"
+        );
     }
 
     fn two_window_len() -> usize {
