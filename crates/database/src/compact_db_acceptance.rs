@@ -13,7 +13,7 @@ use crate::reth_db::transaction::{DbTx as _, DbTxMut as _};
 use crate::reth_db::{Database as _, DatabaseEnv};
 use crate::tables::{
     CacheMetadata, CacheTables, CachedDataRoots, CompactIrysBlockHeader, ConsensusTables,
-    IrysBlockHeaders, Metadata,
+    IrysBlockHeaders, IrysCommitments, Metadata,
 };
 use crate::{IrysDatabaseArgs as _, insert_block_header, open_or_create_db};
 use irys_testing_utils::utils::TempDirBuilder;
@@ -154,60 +154,31 @@ fn compact_db_v4_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<
 }
 
 #[rstest]
-#[case::new_tag(0)]
-#[case::id_mismatch(1)]
-#[case::v1_proof_header(2)]
-fn compact_db_v4_invalid_blocks_keep_stamps_and_bytes(#[case] kind: u8) {
-    let (key, bytes, expected) = match kind {
-        0 => {
-            let mut h = IrysBlockHeader::new_mock_header();
-            h.block_hash = H256::repeat_byte(0x31);
-            let bytes = encode_block(&h);
-            assert_eq!(bytes[0] & 0x80, 0x80);
-            (
-                h.block_hash,
-                bytes,
-                DatabaseMigrationError::StoredRowRejected {
-                    table: "IrysBlockHeaders",
-                    key: h.block_hash,
-                    reason: "bad selector",
-                },
-            )
-        }
-        1 => {
-            let key = H256::repeat_byte(0x41);
-            (
-                key,
-                frozen_rows()["header_v1_default"].clone(),
-                DatabaseMigrationError::StoredRowRejected {
-                    table: "IrysBlockHeaders",
-                    key,
-                    reason: "id mismatch",
-                },
-            )
-        }
-        _ => {
-            let fixture = include_bytes!("../fixtures/v5_publish_v1_proof_header.bin");
-            let key = H256::repeat_byte(0x51);
-            (
-                key,
-                fixture.to_vec(),
-                DatabaseMigrationError::BlockHeadersWithIngressProofV1,
-            )
-        }
+#[case::truncated_tagged(0x31, vec![0x81], "truncated")]
+#[case::id_mismatch(0x41, frozen_rows()["commitment_v1_stake"].clone(), "id mismatch")]
+fn compact_db_v4_invalid_commitments_keep_stamps_and_bytes(
+    #[case] key_byte: u8,
+    #[case] bytes: Vec<u8>,
+    #[case] reason: &'static str,
+) {
+    let key = H256::repeat_byte(key_byte);
+    let expected = DatabaseMigrationError::StoredRowRejected {
+        table: "IrysCommitments",
+        key,
+        reason,
     };
 
     let pair = DbPair::open();
-    put_raw::<IrysBlockHeaders>(&pair.consensus, key, bytes.clone());
+    put_raw::<IrysCommitments>(&pair.consensus, key, bytes.clone());
     pair.stamp(DatabaseVersion::V4, DatabaseVersion::V4);
 
     let err = ensure_db_version_compatible(&pair.consensus, &pair.cache)
-        .expect_err("invalid V4 block must be refused");
+        .expect_err("invalid V4 commitment must be refused");
     assert_eq!(
         err.downcast_ref::<DatabaseMigrationError>(),
         Some(&expected)
     );
-    assert_eq!(get_raw::<IrysBlockHeaders>(&pair.consensus, key), bytes);
+    assert_eq!(get_raw::<IrysCommitments>(&pair.consensus, key), bytes);
     let v4 = Some(u32::from(DatabaseVersion::V4));
     assert_eq!(pair.stamps(), (v4, v4));
 }

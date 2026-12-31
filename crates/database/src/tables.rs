@@ -10,7 +10,7 @@ use irys_types::{
 };
 use irys_types::{
     ChunkKey, CommitmentTransactionMetadata, DataCommitment, DataTransactionMetadata, H256,
-    TxChunkOffset, decode_address,
+    decode_address,
 };
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
@@ -79,35 +79,6 @@ pub fn require_min_compact_row_len(buf: &[u8], min_len: usize) -> Result<(), Str
     Ok(())
 }
 
-/// Implements `CompactRowCheck` for derived-`Compact` types: the encoding starts with a
-/// bit-flag header of `bitflag_encoded_bytes()` bytes that `from_compact` reads unconditionally.
-macro_rules! impl_compact_row_check_for_flag_header {
-    ($($name:ty),+) => {
-        $(
-            impl CompactRowCheck for $name {
-                fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-                    require_min_compact_row_len(buf, <$name>::bitflag_encoded_bytes())
-                }
-            }
-        )+
-    };
-}
-
-/// Implements `CompactRowCheck` with an explicit minimum row length, for types whose flag
-/// header is empty (`bitflag_encoded_bytes() == 0`) but whose `from_compact` still reads fixed
-/// fields unconditionally. The length must never exceed a well-formed encoding of any value.
-macro_rules! impl_compact_row_check_for_min_len {
-    ($($name:ty => $min_len:expr),+ $(,)?) => {
-        $(
-            impl CompactRowCheck for $name {
-                fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-                    require_min_compact_row_len(buf, $min_len)
-                }
-            }
-        )+
-    };
-}
-
 /// Implements `Compress`/`Decompress` through `Compact`. `decompress` first runs
 /// `CompactRowCheck`, so each type must implement that trait.
 #[macro_export]
@@ -147,22 +118,108 @@ pub use crate::row_value::{CompactCommitment, CompactIrysBlockHeader, CompactTxH
 
 add_wrapper_struct!((PeerListItemInner, CompactPeerListItem));
 add_wrapper_struct!((Base64, CompactBase64));
-add_wrapper_struct!((LedgerIndexItem, CompactLedgerIndexItem));
 add_wrapper_struct!((CommitmentTransactionMetadata, CompactCommitmentTxMetadata));
 add_wrapper_struct!((DataTransactionMetadata, CompactDataTxMetadata));
 add_wrapper_struct!((CachedIngressProof, CompactCachedIngressProof));
 
-impl_compression_for_compact!(
-    CompactPeerListItem,
-    CachedChunkIndexEntry,
-    CachedChunk,
-    CachedIngressChunkRoot,
-    CompactBase64,
-    CompactCachedIngressProof,
-    CompactLedgerIndexItem,
-    CompactCommitmentTxMetadata,
-    CompactDataTxMetadata
-);
+/// Fixed on-disk byte length of [`CompactLedgerIndexItem`]:
+/// `[4B ledger_id BE] || [8B total_chunks BE] || [32B tx_root]`.
+pub const LEDGER_INDEX_ITEM_ENCODED_LEN: usize = 4 + 8 + 32;
+
+/// Fixed-prefix wrapper for [`LedgerIndexItem`] stored in `IrysBlockIndexItems`.
+///
+/// MDBX `DupSort` compares the leading bytes of each value against the `DataLedger`
+/// subkey (`4B ledger_id BE`). Placing `ledger_id` first in big-endian makes
+/// `seek_by_key_subkey(height, ledger)` O(1), orders ledgers canonically by
+/// protocol ID, and avoids `#[derive(Compact)]`'s enum-declaration-index fragility.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct CompactLedgerIndexItem(pub LedgerIndexItem);
+
+impl From<LedgerIndexItem> for CompactLedgerIndexItem {
+    fn from(value: LedgerIndexItem) -> Self {
+        Self(value)
+    }
+}
+
+impl From<CompactLedgerIndexItem> for LedgerIndexItem {
+    fn from(value: CompactLedgerIndexItem) -> Self {
+        value.0
+    }
+}
+
+impl std::ops::Deref for CompactLedgerIndexItem {
+    type Target = LedgerIndexItem;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Compress for CompactLedgerIndexItem {
+    type Compressed = Vec<u8>;
+
+    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+        buf.put_slice(&self.0.ledger.encode());
+        buf.put_slice(&self.0.total_chunks.to_be_bytes());
+        buf.put_slice(self.0.tx_root.as_bytes());
+    }
+}
+
+pub(crate) fn decode_table_row<T, E: fmt::Display>(
+    table_value_type: &'static str,
+    value: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, E>,
+) -> Result<T, DatabaseError> {
+    decode(value).map_err(|reason| {
+        tracing::error!(
+            table_value_type,
+            buffer_len = value.len(),
+            %reason,
+            "malformed table row"
+        );
+        DatabaseError::Decode
+    })
+}
+
+macro_rules! impl_checked_compact_compression {
+    ($ty:ty, |$value:ident| $body:expr) => {
+        impl reth_db::table::Compress for $ty {
+            type Compressed = Vec<u8>;
+
+            fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+                let _ = reth_codecs::Compact::to_compact(self, buf);
+            }
+        }
+
+        impl reth_db::table::Decompress for $ty {
+            fn decompress(value: &[u8]) -> Result<Self, reth_db::DatabaseError> {
+                crate::tables::decode_table_row(stringify!($ty), value, |$value| $body)
+            }
+        }
+    };
+}
+pub(crate) use impl_checked_compact_compression;
+
+impl Decompress for CompactLedgerIndexItem {
+    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
+        decode_table_row("CompactLedgerIndexItem", value, |value| {
+            let mut r = crate::compact_row::io::Reader::new(value);
+            let ledger = DataLedger::decode(&r.array::<4>()?)
+                .map_err(|_| crate::compact_row::error::fail("bad ledger id"))?;
+            let total_chunks = u64::from_be_bytes(r.array()?);
+            let tx_root = r.hash()?;
+            r.finish()?;
+            Ok::<_, crate::compact_row::error::RowError>(Self(LedgerIndexItem {
+                total_chunks,
+                tx_root,
+                ledger,
+            }))
+        })
+    }
+}
+
+impl_compression_for_compact!(CompactPeerListItem, CachedIngressChunkRoot, CompactBase64);
 
 /// Selector byte plus the flag bytes the header codec reads before any field.
 #[cfg(test)]
@@ -170,49 +227,62 @@ fn block_header_min_compact_len() -> usize {
     1 + irys_types::IrysBlockHeaderV1::bitflag_encoded_bytes()
 }
 
-/// Byte offset of `IngressProof`'s variant byte: after the 24-byte dupsort subkey
+/// Byte offset of `IngressProof`'s version byte: after the 24-byte dupsort subkey
 /// (`CachedIngressProof` has no flag header).
+#[cfg(test)]
 const CACHED_INGRESS_PROOF_VARIANT_OFFSET: usize = 24;
-/// The derived `Compact` for `IngressProof` stores the variant's declaration index
-/// (not its `repr(u8)` discriminant) in its first byte. `V2` is declared first.
-const INGRESS_PROOF_V2_COMPACT_VARIANT: u8 = 0;
+/// `IngressProof`'s manual `Compact` impl writes `self.version()` (`2` for `V2`).
+const INGRESS_PROOF_V2_COMPACT_VARIANT: u8 = 2;
 
-impl CompactRowCheck for CompactCachedIngressProof {
-    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        let proof_start = Self::bitflag_encoded_bytes() + CACHED_INGRESS_PROOF_VARIANT_OFFSET;
-        let Some(&variant) = buf.get(proof_start) else {
-            return Err(format!(
-                "row too short: no ingress proof variant byte at offset {proof_start}, got {} bytes",
-                buf.len()
-            ));
-        };
-        if variant != INGRESS_PROOF_V2_COMPACT_VARIANT {
-            return Err(format!("unsupported ingress proof variant {variant}"));
-        }
-        require_min_compact_row_len(
-            buf,
-            proof_start + 1 + IngressProofV2::bitflag_encoded_bytes(),
-        )
+impl_checked_compact_compression!(CompactCachedIngressProof, |value| {
+    let mut r = crate::compact_row::io::Reader::new(value);
+    let address = r.addr()?;
+    let prefix_chunk_start = u32::from_be_bytes(r.array()?);
+    if r.u8()? != INGRESS_PROOF_V2_COMPACT_VARIANT {
+        return crate::compact_row::error::err("unsupported ingress proof variant");
     }
-}
+    let proof = IngressProofV2::decode_compact_checked(r.take(r.remaining())?)
+        .map_err(crate::compact_row::error::fail)?;
+    if prefix_chunk_start != proof.chunk_start {
+        return crate::compact_row::error::err(
+            "ingress proof prefix chunk_start disagrees with body",
+        );
+    }
+    Ok(Self(CachedIngressProof {
+        address,
+        proof: irys_types::IngressProof::V2(proof),
+    }))
+});
 
-impl_compact_row_check_for_flag_header!(CachedDataRoot);
+impl_checked_compact_compression!(CompactCommitmentTxMetadata, |value| {
+    let mut r = crate::compact_row::io::Reader::new(value);
+    let mut flags = r.flags(1)?;
+    let has_included = flags.take(1) != 0;
+    flags.expect_clear()?;
+    let included_height = r.opt_u64(has_included, true)?;
+    r.finish()?;
+    Ok::<_, crate::compact_row::error::RowError>(Self(CommitmentTransactionMetadata {
+        included_height,
+    }))
+});
+
+impl_checked_compact_compression!(CompactDataTxMetadata, |value| {
+    let mut r = crate::compact_row::io::Reader::new(value);
+    let mut flags = r.flags(1)?;
+    let has_included = flags.take(1) != 0;
+    let has_promoted = flags.take(1) != 0;
+    flags.expect_clear()?;
+    let included_height = r.opt_u64(has_included, true)?;
+    let promoted_height = r.opt_u64(has_promoted, true)?;
+    r.finish()?;
+    Ok::<_, crate::compact_row::error::RowError>(Self(DataTransactionMetadata {
+        included_height,
+        promoted_height,
+    }))
+});
 
 // `Base64` is a raw byte string, so every buffer (including an empty one) is a valid row.
 impl CompactRowCheck for CompactBase64 {}
-
-// The wrapper derive emits no flag header of its own, so each minimum is the wrapped type's
-// flag header plus the fields `from_compact` reads unconditionally.
-/// `DataLedger` is encoded as a varint, which is at least 1 byte.
-const DATA_LEDGER_MIN_ENCODED_LEN: usize = 1;
-impl_compact_row_check_for_min_len!(
-    // flag header, `tx_root`, and the `DataLedger` variant (varint, at least 1 byte)
-    CompactLedgerIndexItem => LedgerIndexItem::bitflag_encoded_bytes() + size_of::<H256>() + DATA_LEDGER_MIN_ENCODED_LEN,
-    CompactCommitmentTxMetadata => CommitmentTransactionMetadata::bitflag_encoded_bytes(),
-    CompactDataTxMetadata => DataTransactionMetadata::bitflag_encoded_bytes(),
-    // flag header, `data_commitment` and `tx_offset` (fixed 4 bytes, read unconditionally)
-    CachedChunk => CachedChunk::bitflag_encoded_bytes() + size_of::<DataCommitment>() + size_of::<TxChunkOffset>(),
-);
 
 /// `PeerListItemInner::from_compact` decodes a row that ends right after the 4-byte
 /// score/response-time prefix with default fields, but reads the Reth peer id (a `B512`) after
@@ -593,11 +663,15 @@ mod compact_row_check_tests {
     #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 27, Some(24)))]
     #[case::cached_ingress_chunk_root(row_case(CachedIngressChunkRoot { tx_offset: 7.into(), signer_chunk_root: H256::repeat_byte(1) }, 36, None))]
     #[case::cached_chunk_index_entry(row_case(CachedChunkIndexEntry::default(), 5, None))]
-    #[case::cached_data_root(row_case(CachedDataRoot::default(), 2, None))]
+    #[case::cached_data_root(row_case(CachedDataRoot::default(), 2, Some(0)))]
     #[case::cached_chunk(row_case(CachedChunk::default(), 37, None))]
     #[case::peer_list_item(row_case(CompactPeerListItem::default(), 4, None))]
     #[case::base64(row_case(CompactBase64::default(), 0, None))]
-    #[case::ledger_index_item(row_case(CompactLedgerIndexItem::default(), 34, None))]
+    #[case::ledger_index_item(row_case(
+        CompactLedgerIndexItem::default(),
+        LEDGER_INDEX_ITEM_ENCODED_LEN,
+        Some(3)
+    ))]
     #[case::commitment_metadata(row_case(CompactCommitmentTxMetadata::default(), 1, None))]
     #[case::data_metadata(row_case(CompactDataTxMetadata::default(), 1, None))]
     #[case::h256(row_case(H256::repeat_byte(1), 32, None))]
@@ -659,8 +733,119 @@ mod compact_row_check_tests {
         assert_round_trip(CompactBase64::default());
         assert_round_trip(CompactLedgerIndexItem::default());
         assert_round_trip(CompactCommitmentTxMetadata::default());
+        assert_round_trip(CompactCommitmentTxMetadata(CommitmentTransactionMetadata {
+            included_height: Some(42),
+        }));
         assert_round_trip(CompactDataTxMetadata::default());
+        assert_round_trip(CompactDataTxMetadata(DataTransactionMetadata {
+            included_height: Some(10),
+            promoted_height: Some(25),
+        }));
+        assert_round_trip(CachedChunk {
+            data_commitment: DataCommitment(H256::repeat_byte(3)),
+            tx_offset: 9.into(),
+            chunk: Some(Base64(vec![1, 2, 3, 4])),
+            data_path: Base64(vec![5, 6, 7]),
+        });
         assert_round_trip(H256::repeat_byte(1));
+    }
+
+    fn assert_decode_err<T: Decompress>(buf: &[u8], ctx: &str) {
+        assert!(
+            matches!(T::decompress(buf), Err(DatabaseError::Decode)),
+            "{ctx}"
+        );
+    }
+
+    fn assert_rejects_truncations_and_trailing<T: Decompress>(valid: &[u8], name: &str) {
+        for len in 0..valid.len() {
+            assert_decode_err::<T>(&valid[..len], &format!("{name} truncated to {len}"));
+        }
+        let mut extra = valid.to_vec();
+        extra.push(0);
+        assert_decode_err::<T>(&extra, &format!("{name} trailing byte"));
+    }
+
+    #[test]
+    fn f7_f8_d2_panic_free_decoders_and_prefix_validation() {
+        use reth_db::table::Decode as _;
+
+        // F7: CommitmentTransactionMetadata / DataTransactionMetadata with present bits but missing varints.
+        assert_decode_err::<CompactCommitmentTxMetadata>(&[0x01], "commitment meta [0x01]");
+        assert_rejects_truncations_and_trailing::<CompactCommitmentTxMetadata>(
+            &CompactCommitmentTxMetadata::default().compress(),
+            "CompactCommitmentTxMetadata",
+        );
+        for flag in [0x01_u8, 0x02, 0x03] {
+            assert_decode_err::<CompactDataTxMetadata>(
+                &[flag],
+                &format!("data meta [0x{flag:02x}]"),
+            );
+        }
+
+        // F7: CachedChunk default 37-byte encoding with byte 0 changed to 1 (missing optional body varint).
+        let mut bad_chunk = CachedChunk::default().compress();
+        assert_eq!(bad_chunk.len(), 37);
+        bad_chunk[0] = 1;
+        assert_decode_err::<CachedChunk>(&bad_chunk, "CachedChunk missing body varint");
+        // Oversized optional body length varint is rejected without panicking.
+        bad_chunk.extend_from_slice(&[0x80, 0x80, 0x01]);
+        assert_decode_err::<CachedChunk>(&bad_chunk, "CachedChunk oversized body varint");
+        // Every prefix truncation of a populated CachedChunk is panic-free.
+        let populated_chunk = CachedChunk {
+            data_commitment: DataCommitment(H256::repeat_byte(0xAA)),
+            tx_offset: 3.into(),
+            chunk: Some(Base64(vec![10, 20, 30, 40])),
+            data_path: Base64(vec![50, 60]),
+        }
+        .compress();
+        for len in 0..populated_chunk.len() {
+            let _ = CachedChunk::decompress(&populated_chunk[..len]);
+        }
+
+        // F7: CachedChunksIndex 5 zero bytes and every truncation / trailing byte.
+        assert_decode_err::<CachedChunkIndexEntry>(
+            &[0_u8; 5],
+            "CachedChunkIndexEntry 5 zero bytes",
+        );
+        assert_rejects_truncations_and_trailing::<CachedChunkIndexEntry>(
+            &CachedChunkIndexEntry::default().compress(),
+            "CachedChunkIndexEntry",
+        );
+
+        // F7: IngressProofs truncations + trailing byte + standalone IngressProofV2.
+        let valid_proof = CompactCachedIngressProof::default().compress();
+        assert_eq!(valid_proof.len(), 220);
+        assert_rejects_truncations_and_trailing::<CompactCachedIngressProof>(
+            &valid_proof,
+            "CompactCachedIngressProof",
+        );
+        let valid_v2 = IngressProofV2::default().compress();
+        assert_decode_err::<IngressProofV2>(&valid_v2[..3], "IngressProofV2 truncated");
+
+        // F8: Mismatched prefix chunk_start (byte 23 changed 0 -> 1) vs body chunk_start (0).
+        let mut mismatched = valid_proof;
+        assert_eq!(mismatched[23], 0);
+        mismatched[23] = 1;
+        assert_decode_err::<CompactCachedIngressProof>(
+            &mismatched,
+            "mismatched prefix chunk_start",
+        );
+
+        // F7: PeerListItems non-20-byte keys return Decode error instead of panicking.
+        for len in [19, 21] {
+            assert!(
+                matches!(
+                    IrysPeerId::decode(&vec![0_u8; len]),
+                    Err(DatabaseError::Decode)
+                ),
+                "IrysPeerId len {len} must fail"
+            );
+        }
+
+        // D2: H256 and CachedIngressChunkRoot reject trailing bytes.
+        assert_decode_err::<H256>(&[0_u8; 33], "H256 trailing byte");
+        assert_decode_err::<CachedIngressChunkRoot>(&[0_u8; 37], "CachedIngressChunkRoot trailing");
     }
 
     /// Rows holding the minimum amount of data (all fields at their smallest encoding) decode.
@@ -673,10 +858,7 @@ mod compact_row_check_tests {
         );
         assert!(CompactBase64::decompress(&[]).unwrap().0.0.is_empty());
         let ledger_row = CompactLedgerIndexItem::default().compress();
-        assert_eq!(
-            ledger_row.len(),
-            LedgerIndexItem::bitflag_encoded_bytes() + size_of::<H256>() + 1
-        );
+        assert_eq!(ledger_row.len(), LEDGER_INDEX_ITEM_ENCODED_LEN);
     }
 
     /// A version 2 row shorter than the fixed fields is a decode error.
@@ -793,10 +975,17 @@ mod compact_golden_vectors {
         assert_eq!(format!("{decoded:?}"), format!("{value:?}"));
 
         // Also verify Compress / Decompress wrapper consistency
+        assert_row_golden(value, expected_hex);
+    }
+
+    fn assert_row_golden<T>(value: &T, expected_hex: &str)
+    where
+        T: Compress<Compressed = Vec<u8>> + Decompress + Clone + fmt::Debug,
+    {
         let compressed = value.clone().compress();
-        assert_eq!(compressed, buf);
+        assert_eq!(hex::encode(&compressed), expected_hex);
         let decompressed = T::decompress(&compressed).expect("golden vector must decompress");
-        assert_eq!(decompressed.clone().compress(), buf);
+        assert_eq!(decompressed.clone().compress(), compressed);
         assert_eq!(format!("{decompressed:?}"), format!("{value:?}"));
     }
 
@@ -952,14 +1141,14 @@ mod compact_golden_vectors {
             tx_root: H256::repeat_byte(0x40),
             ledger: DataLedger::Publish,
         });
-        assert_compact_golden(
+        assert_row_golden(
             &ledger_item,
-            "020400404040404040404040404040404040404040404040404040404040404040404000",
+            "0000000000000000000004004040404040404040404040404040404040404040404040404040404040404040",
         );
     }
 
-    /// `DataLedger::OneYear` has enum index 2 vs protocol ID 10, pinning
-    /// `reth_codecs`'s declaration-order discriminant encoding.
+    /// `DataLedger::OneYear` encodes its protocol ID (`10 = 0x0000000a`) as the
+    /// 4-byte BE DupSort prefix, independent of enum declaration order.
     #[test]
     fn pinned_compact_golden_ledger_index_item_one_year() {
         let ledger_item = CompactLedgerIndexItem(LedgerIndexItem {
@@ -967,9 +1156,9 @@ mod compact_golden_vectors {
             tx_root: H256::repeat_byte(0x41),
             ledger: DataLedger::OneYear,
         });
-        assert_compact_golden(
+        assert_row_golden(
             &ledger_item,
-            "020800414141414141414141414141414141414141414141414141414141414141414102",
+            "0000000a00000000000008004141414141414141414141414141414141414141414141414141414141414141",
         );
     }
 
@@ -1000,7 +1189,7 @@ mod compact_golden_vectors {
             key,
             CompactTxHeader::for_key,
             CompactTxHeader::into_value,
-            "811310011616161616161616161616161616161616161616161616161616161616161616171717171717171717171717171717171717171718181818181818181818181818181818181818181818181818181818181818180800008002303904f665850590ca7fbeb19d0ba1b2494bad8c5282a5c28429706e78f5452857fc0c84d1b6c5e0ee942b497d8733f262050e1385b6f6bb189bb0958d1698eb9c10e725000302d431",
+            "811310011616161616161616161616161616161616161616161616161616161616161616171717171717171717171717171717171717171718181818181818181818181818181818181818181818181818181818181818180800008002303904f665850590ca7fbeb19d0ba1b2494bad8c5282a5c28429706e78f5452857fc0c84d1b6c5e0ee942b497d8733f262050e1385b6f6bb189bb0958d1698eb9c10e7250002d431",
         );
     }
 

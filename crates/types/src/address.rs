@@ -322,7 +322,7 @@ impl Encode for IrysAddress {
 #[cfg(feature = "db")]
 impl Decode for IrysAddress {
     fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
-        Ok(Self::from_slice(value))
+        Self::try_from(value).map_err(|_| DatabaseError::Decode)
     }
 }
 

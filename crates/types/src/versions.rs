@@ -85,10 +85,10 @@ pub enum DatabaseVersion {
     ///   storage-tagged compact rows; retained legacy rows remain readable.
     ///
     /// Startup rejects a pre-V5 database that contains confirmed data
-    /// transactions (V1 data trees cannot be migrated to V2 commitments) or
-    /// block headers with V1 ingress proofs. For a compatible pre-V5 database,
-    /// `V4 → V5` validates retained legacy consensus rows, clears all cache
-    /// tables and `IngressProofSweepCursor`, and stamps both environments `V5`.
+    /// transactions (V1 data trees cannot be migrated to V2 commitments). For
+    /// a compatible pre-V5 database, `V4 → V5` validates and rewrites
+    /// `IrysCommitments` and `IrysBlockIndexItems`, clears all cache tables and
+    /// `IngressProofSweepCursor`, and stamps both environments `V5`.
     V5 = 5,
 }
 

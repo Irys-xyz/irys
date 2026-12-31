@@ -13612,9 +13612,6 @@ mod tests {
                 )?;
                 assert_index_consistent(&sm)?;
             }
-            for (_, sub) in sm.submodules.iter() {
-                assert_eq!(sub.db.retired_pending_body_migration_count()?, 0);
-            }
         }
 
         // 2. Missing/empty intervals refuses an indexed module on reopen.
@@ -16558,8 +16555,7 @@ mod tests {
 
     /// Indexing a tx via `index_transaction_data_in` across multiple submodules
     /// records placements and `DataRootInfo` rows with the unclipped negative
-    /// `start_offset` and writes zero rows to the retired `PendingBodyMigrations`
-    /// column family.
+    /// `start_offset`.
     #[test]
     fn index_transaction_data_in_writes_zero_pending_body_migrations() -> eyre::Result<()> {
         let tmp_dir = TempDirBuilder::new()
@@ -16622,11 +16618,6 @@ mod tests {
             assert_eq!(placement.start, off(start));
             assert_eq!(placement.end, PartitionChunkOffset::from(expected_end));
             assert_eq!(placement.tx_start_offset, RelativeChunkOffset(-5));
-            assert_eq!(
-                submodule.db.retired_pending_body_migration_count()?,
-                0,
-                "index_transaction_data_in must write zero PendingBodyMigrations rows"
-            );
         }
         assert_index_consistent(&storage_module)?;
         Ok(())

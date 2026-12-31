@@ -74,6 +74,7 @@ pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<DecodedBlock> {
 
 /// Legacy version-1 header. Proof lists stay opaque: only an absent list or a
 /// one-byte empty list counts as no proofs.
+#[cfg(test)]
 pub(crate) fn legacy_header_has_ingress_proofs(bytes: &[u8]) -> RowResult<bool> {
     let (selector, rest) = read_selector(bytes)?;
     if selector.layout.is_new() || selector.version != 1 {

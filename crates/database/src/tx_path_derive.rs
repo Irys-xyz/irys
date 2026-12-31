@@ -32,7 +32,7 @@ use crate::{
 /// Whether a schema stamp is one this binary may read tx headers from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxHeaderSchema {
-    /// `true` only for V7 and V8. The stamp still does not prove the header bytes.
+    /// `true` only for V5 (`DatabaseVersion::CURRENT`). The stamp still does not prove the header bytes.
     pub readable: bool,
     /// Why the stamp is accepted or refused.
     pub message: String,
@@ -112,10 +112,10 @@ pub struct LedgerSpan {
 
 /// Classify a consensus schema stamp without reading a tx header.
 ///
-/// The stamp is not a layout proof. V3 and V4 can hold data transactions from
-/// the old data tree or ingress proofs this binary rejects. V5 is the current
-/// stamp. A read-only tool refuses the older populated inputs. It does not
-/// migrate.
+/// The stamp is not a layout proof. V3 and V4 use legacy untagged consensus
+/// rows and can hold data transactions from the old data tree this binary
+/// rejects. V5 is the current stamp. A read-only tool refuses any non-V5
+/// store. It does not migrate.
 pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
     match version {
         Some(5) => TxHeaderSchema {
@@ -125,7 +125,7 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
         Some(version @ (3..=4)) => TxHeaderSchema {
             readable: false,
             message: format!(
-                "schema V{version} is not the current tx-header layout. A populated pre-V5 store has data transactions this binary does not read. A V3 or V4 store can hold ingress proofs this binary rejects. A read-only open does not migrate."
+                "schema V{version} is not the current layout. A V3 or V4 store uses legacy untagged consensus rows (and may hold data transactions this binary rejects). A read-only open does not migrate."
             ),
         },
         Some(version) if version > 5 => TxHeaderSchema {
@@ -149,38 +149,15 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
     }
 }
 
-/// Refuse a consensus database this binary cannot read tx headers from.
+/// Refuse a consensus database this binary cannot read offline.
 ///
-/// V3 and V4 with no data transactions and no legacy V1 ingress proofs have no
-/// incompatible header bytes, so they pass. A V5 stamp is accepted directly.
+/// Delegates to [`crate::migration::require_read_only_consensus_schema`], so
+/// only [`irys_types::DatabaseVersion::CURRENT`] (V5) passes. Pre-V5 stores
+/// (including blocks-only V3 and V4 stores whose untagged rows runtime
+/// `Decompress` no longer decodes), unstamped stores, and newer stamps are
+/// refused upfront.
 pub fn ensure_offline_consensus_headers(db: &DatabaseEnv) -> eyre::Result<()> {
-    use reth_db::Database as _;
-
-    let version = db
-        .view(crate::database_schema_version)
-        .map_err(|err| eyre!("schema txn failed: {err}"))?
-        .map_err(|err| eyre!("read consensus schema stamp: {err}"))?;
-    if let Some(found @ 3..=4) = version {
-        if crate::migration::database_contains_data_transactions(db)? {
-            eyre::bail!(
-                "schema V{found} contains data transactions. This binary does not read those header bytes. A read-only tool does not migrate."
-            );
-        }
-        if crate::migration::database_contains_legacy_v1_ingress_proofs(db)? {
-            eyre::bail!(
-                "schema V{found} contains ingress proofs this binary rejects. A read-only tool does not migrate."
-            );
-        }
-        return Ok(());
-    }
-    if version == Some(u32::from(irys_types::DatabaseVersion::CURRENT)) {
-        return Ok(());
-    }
-    let schema = tx_header_schema(version);
-    if !schema.readable {
-        eyre::bail!("{}", schema.message);
-    }
-    Ok(())
+    crate::migration::require_read_only_consensus_schema(db)
 }
 
 /// Rebuild the tx path for the tx that owns `chunk_offset` in `ledger`.
@@ -229,8 +206,8 @@ fn load_bounds_and_header(
     chunk_offset: u64,
 ) -> eyre::Result<(BlockBounds, irys_types::IrysBlockHeader)> {
     db.view_eyre(|tx| {
-        let bounds = locate_block(tx, ledger, chunk_offset)?;
         refuse_non_current_header_rows(tx)?;
+        let bounds = locate_block(tx, ledger, chunk_offset)?;
         let header = block_header_by_hash(tx, &bounds.block_hash, false)?.ok_or(
             DeriveError::MissingBlockHeader {
                 hash: bounds.block_hash,
@@ -500,40 +477,21 @@ fn ledger_tx_ids(header: &irys_types::IrysBlockHeader, ledger: DataLedger) -> Ve
 
 /// O(1) schema-stamp check for a read transaction.
 ///
-/// An unknown stamp is refused before the table is counted. Data with no
-/// stamp is refused. V7 and V8 are read. An older known stamp is read only
-/// when the data-transaction table is empty.
+/// Accepts only [`irys_types::DatabaseVersion::CURRENT`] (V5). Any missing,
+/// older, or newer schema stamp is refused before reading consensus rows.
 pub fn refuse_non_current_header_rows<TX: DbTx>(tx: &TX) -> eyre::Result<()> {
-    use crate::metadata::MetadataKey;
-    use crate::tables::{IrysDataTxHeaders, Metadata};
-
-    let Some(bytes) = tx.get::<Metadata>(MetadataKey::DBSchemaVersion)? else {
-        if tx.entries::<IrysDataTxHeaders>()? == 0 {
-            return Ok(());
-        }
-        eyre::bail!(
-            "unstamped consensus database contains data transactions. A read-only tool does not migrate."
-        );
-    };
-    let arr: [u8; 4] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| eyre!("Db schema version metadata does not have exactly 4 bytes"))?;
-    let stamp = u32::from_le_bytes(arr);
-    if irys_types::DatabaseVersion::from_u32(stamp).is_none() {
-        eyre::bail!(
-            "schema {stamp} is newer than V{}. This binary refuses it. A read-only tool does not migrate.",
-            u32::from(irys_types::DatabaseVersion::CURRENT)
-        );
-    }
-    if stamp == u32::from(irys_types::DatabaseVersion::CURRENT)
-        || tx.entries::<IrysDataTxHeaders>()? == 0
-    {
-        Ok(())
-    } else {
-        eyre::bail!(
-            "schema V{stamp} contains data transactions. This binary does not read those header bytes. A read-only tool does not migrate."
-        );
+    let current = u32::from(irys_types::DatabaseVersion::CURRENT);
+    match crate::database::read_schema_version::<crate::tables::Metadata, _>(tx, "Db")? {
+        Some(stamp) if stamp == current => Ok(()),
+        Some(stamp) if irys_types::DatabaseVersion::from_u32(stamp).is_none() => eyre::bail!(
+            "Consensus database schema version {stamp} is newer than this binary supports (version {current}). Use the newer binary or restore from backup."
+        ),
+        Some(stamp) => eyre::bail!(
+            "Consensus database schema version {stamp} needs migration. Open the database read-write before this command."
+        ),
+        None => eyre::bail!(
+            "Consensus database has no schema stamp. Open the database read-write before this command."
+        ),
     }
 }
 
@@ -645,6 +603,7 @@ pub fn derive_tx_path_synthetic_with(
 /// search. A missing height, or a total that shrinks, is an error.
 pub fn collect_data_spans(db: &DatabaseEnv) -> eyre::Result<Vec<LedgerSpan>> {
     db.view_eyre(|tx| {
+        refuse_non_current_header_rows(tx)?;
         let mut hashes = Vec::new();
         {
             let mut cursor = tx.cursor_read::<MigratedBlockHashes>()?;
@@ -771,8 +730,8 @@ fn locate_block<T: DbTx>(
     chunk_offset: u64,
 ) -> eyre::Result<BlockBounds> {
     let anchor = block_index_latest_height(tx)?.ok_or(DeriveError::IndexEmpty)?;
-    let anchor_item = block_index_item_by_height(tx, &anchor)?;
-    let anchor_max = ledger_total(&anchor_item.ledgers, ledger)
+    let anchor_max = crate::block_index_ledger_item_by_height(tx, anchor, ledger)?
+        .map(|item| item.total_chunks)
         .ok_or_else(|| eyre!("ledger {ledger} is inactive at anchor height {anchor}"))?;
     if chunk_offset >= anchor_max {
         return Err(DeriveError::PastFrontier {
@@ -788,8 +747,8 @@ fn locate_block<T: DbTx>(
     let mut hi = anchor;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let item = block_index_item_by_height(tx, &mid)?;
-        let total = ledger_total(&item.ledgers, ledger).unwrap_or(0);
+        let total = crate::block_index_ledger_item_by_height(tx, mid, ledger)?
+            .map_or(0, |item| item.total_chunks);
         if chunk_offset < total {
             hi = mid;
         } else {
@@ -803,8 +762,8 @@ fn locate_block<T: DbTx>(
     let start = if lo == 0 {
         0
     } else {
-        let previous = block_index_item_by_height(tx, &(lo - 1))?;
-        ledger_total(&previous.ledgers, ledger).unwrap_or(0)
+        crate::block_index_ledger_item_by_height(tx, lo - 1, ledger)?
+            .map_or(0, |item| item.total_chunks)
     };
     Ok(BlockBounds {
         height: lo,
@@ -1121,7 +1080,6 @@ mod tests {
     use irys_types::{DatabaseVersion, H256List, IrysBlockHeader};
     use reth_db::mdbx::DatabaseArguments;
     use reth_db::transaction::DbTxMut as _;
-    use reth_db_api::tables::{RawKey, RawTable, RawValue};
 
     const CS: u64 = 32;
 
@@ -1193,17 +1151,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-    }
-
-    fn put_legacy_header<T: reth_db::table::Table<Key: Clone>>(
-        tx: &impl reth_db_api::transaction::DbTxMut,
-        key: T::Key,
-        value: &impl irys_types::Compact,
-    ) -> eyre::Result<()> {
-        let mut bytes = Vec::new();
-        irys_types::Compact::to_compact(value, &mut bytes);
-        tx.put::<RawTable<T>>(RawKey::new(key), RawValue::from_vec(bytes))?;
-        Ok(())
     }
 
     fn data_tree(size: u64) -> (H256, Vec<Vec<u8>>) {
@@ -1345,6 +1292,11 @@ mod tests {
         }
 
         let (_dir, db) = open_db();
+        db.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+            Ok(())
+        })
+        .unwrap();
         let empty = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, CS).unwrap_err();
         assert!(consensus_is_behind(&empty) && empty.to_string().contains("block index is empty"));
 
@@ -1735,29 +1687,19 @@ mod tests {
         block.block_hash = hid(99);
         assert!(derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, CS).is_err());
 
-        // Legacy V1 block headers with tagged V5 data tx headers under CURRENT stamp derive the same path serially and in parallel.
-        let (_legacy_dir, legacy_db) = open_db();
+        // V5 block and data tx headers under CURRENT stamp derive the same path serially and in parallel.
+        let (_v5_dir, v5_db) = open_db();
         let txs = [tx_at(1, CS), tx_at(2, CS)];
         let blocks = [
             block_with(0, &[], 0, &[], 0),
             block_with(1, &txs, 2, &[], 0),
         ];
-        legacy_db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-            for h in &txs {
-                crate::insert_tx_header(tx, h)?;
-            }
-            for b in &blocks {
-                put_legacy_header::<IrysBlockHeaders>(tx, b.block_hash, b)?;
-                insert_block_index_items_for_block(tx, b)?;
-            }
-            Ok(())
-        })?;
-        ensure_offline_consensus_headers(&legacy_db)?;
-        let serial = derive_tx_path_at_offset(&legacy_db, DataLedger::Publish, 0, CS)?;
+        write_chain(&v5_db, &txs, &blocks);
+        ensure_offline_consensus_headers(&v5_db)?;
+        let serial = derive_tx_path_at_offset(&v5_db, DataLedger::Publish, 0, CS)?;
         let pool = tx_path_derive_pool(2)?;
         let parallel =
-            derive_tx_path_at_offset_with(&legacy_db, DataLedger::Publish, 0, CS, Some(&pool))?;
+            derive_tx_path_at_offset_with(&v5_db, DataLedger::Publish, 0, CS, Some(&pool))?;
         assert_eq!(serial.tx_id, txs[0].id);
         assert_eq!(
             (
@@ -1816,35 +1758,45 @@ mod tests {
             ensure_offline_consensus_headers(&db)
         };
         for (v, with_tx, expected_err) in [
-            (DatabaseVersion::V3, false, None),
-            (DatabaseVersion::V4, false, None),
-            (DatabaseVersion::CURRENT, true, None),
+            (DatabaseVersion::V2, false, Some("needs migration")),
+            (DatabaseVersion::V3, false, Some("needs migration")),
+            (DatabaseVersion::V4, false, Some("needs migration")),
             (DatabaseVersion::V3, true, Some("data transactions")),
             (DatabaseVersion::V4, true, Some("data transactions")),
-            (DatabaseVersion::V2, false, Some("metadata_format")),
+            (DatabaseVersion::CURRENT, false, None),
+            (DatabaseVersion::CURRENT, true, None),
         ] {
             match expected_err {
                 None => check_offline(v, with_tx).unwrap(),
-                Some(needle) => assert!(
-                    check_offline(v, with_tx)
-                        .unwrap_err()
-                        .to_string()
-                        .contains(needle)
-                ),
+                Some(needle) => {
+                    let msg = check_offline(v, with_tx).unwrap_err().to_string();
+                    assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+                }
             }
         }
 
-        // Unstamped database with data transactions is refused.
+        fn assert_err_contains<T: std::fmt::Debug>(res: eyre::Result<T>, needle: &str) {
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        }
+
+        // Unstamped database (empty or with data transactions) is refused.
         let (_dir, unstamped) = open_db();
+        assert_err_contains(
+            ensure_offline_consensus_headers(&unstamped),
+            "no schema stamp",
+        );
+        assert_err_contains(
+            unstamped.view_eyre(refuse_non_current_header_rows),
+            "no schema stamp",
+        );
         let u_tx = tx_at(1, CS);
         unstamped
             .update_eyre(|tx| insert_tx_header(tx, &u_tx))
             .unwrap();
-        assert!(
-            fetch_tx_headers(&unstamped, &[u_tx.id], None)
-                .unwrap_err()
-                .to_string()
-                .contains("unstamped")
+        assert_err_contains(
+            fetch_tx_headers(&unstamped, &[u_tx.id], None),
+            "no schema stamp",
         );
 
         // Typed header reads refuse populated V4 in the same transaction.
@@ -1861,17 +1813,10 @@ mod tests {
         v4_db
             .update_eyre(|tx| Ok(crate::set_database_schema_version(tx, DatabaseVersion::V4)?))
             .unwrap();
-        assert!(
-            fetch_tx_headers(&v4_db, &[h.id], None)
-                .unwrap_err()
-                .to_string()
-                .contains("data transaction")
-        );
-        assert!(
-            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS)
-                .unwrap_err()
-                .to_string()
-                .contains("data transaction")
+        assert_err_contains(fetch_tx_headers(&v4_db, &[h.id], None), "needs migration");
+        assert_err_contains(
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
+            "needs migration",
         );
 
         // Future schema stamp refused even on an empty table (both via fetch and directly).
@@ -1883,18 +1828,116 @@ mod tests {
                     .put::<Metadata>(MetadataKey::DBSchemaVersion, future.to_le_bytes().to_vec())?)
             })
             .unwrap();
-        assert!(
-            fetch_tx_headers(&fut_db, &[], None)
-                .unwrap_err()
-                .to_string()
-                .contains("newer")
+        assert_err_contains(fetch_tx_headers(&fut_db, &[], None), "newer");
+        assert_err_contains(fut_db.view_eyre(refuse_non_current_header_rows), "newer");
+    }
+
+    #[test]
+    fn offline_gates_refuse_unmigrated_v4_blocks_only_store_upfront() {
+        use reth_codecs::Compact as _;
+        use reth_db::tables::{RawKey, RawTable, RawValue};
+
+        fn assert_needs_migration<T: std::fmt::Debug>(label: &str, res: eyre::Result<T>) {
+            let err = res.unwrap_err().to_string();
+            assert!(
+                err.contains("needs migration"),
+                "{label}: expected 'needs migration', got: {err}"
+            );
+        }
+
+        let (_dir, v4_db) = open_db();
+        let block = block_with(0, &[], 1, &[], 0);
+        // Write a raw untagged legacy V4 block header (leading 0x01, no V5 storage tag)
+        // with zero rows in IrysDataTxHeaders.
+        let mut legacy_bytes = Vec::new();
+        block.to_compact(&mut legacy_bytes);
+        assert_eq!(
+            legacy_bytes[0] & 0x80,
+            0,
+            "legacy V4 header must be untagged"
         );
+        // Legacy V4 IrysBlockIndexItems row: 1-byte flags (0x01 = 1-byte total_chunks),
+        // total_chunks = 1, 32-byte zero tx_root, 1-byte legacy Publish ledger index (0x00).
+        // This 35-byte row is invalid under V5's fixed 44-byte encoding.
+        let legacy_index_row = [&[0x01, 0x01][..], &[0_u8; 32], &[0x00]].concat();
+
+        v4_db
+            .update_eyre(|tx| {
+                crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(block.block_hash),
+                    RawValue::from_vec(legacy_bytes),
+                )?;
+                tx.put::<MigratedBlockHashes>(block.height, block.block_hash)?;
+                tx.put::<RawTable<IrysBlockIndexItems>>(
+                    RawKey::new(block.height),
+                    RawValue::from_vec(legacy_index_row),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            v4_db
+                .view_eyre(|tx| Ok(tx.entries::<crate::tables::IrysDataTxHeaders>()?))
+                .unwrap(),
+            0
+        );
+
+        // Sanity check: legacy V4 IrysBlockIndexItems (35B) fails V5 runtime
+        // Decompress (which requires fixed 44B rows).
+        let decode_err = v4_db
+            .view_eyre(|tx| block_index_item_by_height(tx, &block.height))
+            .unwrap_err();
         assert!(
-            fut_db
-                .view_eyre(refuse_non_current_header_rows)
-                .unwrap_err()
-                .to_string()
-                .contains("newer")
+            decode_err.to_string().contains("Decode") || decode_err.to_string().contains("decode"),
+            "expected Decode error on raw legacy V4 index row, got: {decode_err}"
+        );
+
+        // Offline gates refuse the unmigrated V4 blocks-only store upfront instead of failing later with Decode
+        // or returning spans from an unmigrated store.
+        assert_needs_migration(
+            "ensure_offline_consensus_headers",
+            ensure_offline_consensus_headers(&v4_db),
+        );
+        assert_needs_migration(
+            "refuse_non_current_header_rows",
+            v4_db.view_eyre(refuse_non_current_header_rows),
+        );
+        assert_needs_migration(
+            "derive_tx_path_at_offset (legacy 35B index row)",
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
+        );
+        assert_needs_migration(
+            "collect_data_spans (legacy 35B index row)",
+            collect_data_spans(&v4_db),
+        );
+
+        // Even when IrysBlockIndexItems contains bytes that runtime Decompress cannot decode
+        // (such as a different-layout legacy row), the V5 stamp check runs BEFORE locate_block
+        // and BEFORE collect_data_spans reads IrysBlockIndexItems.
+        v4_db
+            .update_eyre(|tx| {
+                tx.clear::<IrysBlockIndexItems>()?;
+                tx.put::<RawTable<IrysBlockIndexItems>>(
+                    RawKey::new(block.height),
+                    RawValue::from_vec(vec![0xFF]),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            v4_db
+                .view_eyre(|tx| block_index_item_by_height(tx, &block.height))
+                .is_err(),
+            "sanity check: undecodable index row must fail direct decode"
+        );
+        assert_needs_migration(
+            "derive_tx_path_at_offset (undecodable 1B index row)",
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
+        );
+        assert_needs_migration(
+            "collect_data_spans (undecodable 1B index row)",
+            collect_data_spans(&v4_db),
         );
     }
 

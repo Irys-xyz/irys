@@ -8,8 +8,10 @@ use std::cmp::Ordering;
 /// Schema file for a RocksDB v1 index.
 ///
 /// The layout stores placements, inline data proofs, chunk checksums in the
-/// offset row, and `ChunkOffsetsByContentHash`. Any other `rocks/SCHEMA` text
-/// is refused.
+/// offset row, and chunk-type intervals in `ChunkIntervals`. The legacy
+/// `PendingBodyMigrations` and `ChunkOffsetsByContentHash` families are retired
+/// (omitted on fresh stores and dropped on writable upgrade). Any other
+/// `rocks/SCHEMA` text is refused.
 ///
 /// The metadata row held the same text while placements were keyed by the
 /// data root. The row is now [`SUBMODULE_SCHEMA_ROCKS_ROW`]. The file text

@@ -113,15 +113,11 @@ pub fn decode_offset_meta(bytes: &[u8]) -> eyre::Result<OffsetMeta> {
     })
 }
 
-/// Stored chunk-type interval label in the RocksDB `Metadata` family.
+/// Stored chunk-type interval label in the dedicated RocksDB `ChunkIntervals` family.
 ///
-/// Key layout: `b'I' (1 byte) | start offset (u32 BE)` = 5 bytes, disjoint from
-/// 4-byte little-endian `MetadataKey` keys.
+/// Key layout: `start offset (u32 BE)` = 4 bytes.
 /// Value layout: `end offset (u32 BE) | chunk_type (u8)` = 5 bytes.
-pub(super) const CHUNK_INTERVAL_PREFIX: u8 = b'I';
-pub(super) const CHUNK_INTERVAL_START: [u8; 1] = *b"I";
-pub(super) const CHUNK_INTERVAL_END: [u8; 1] = *b"J";
-pub(super) const CHUNK_INTERVAL_KEY_LEN: usize = 5;
+pub(super) const CHUNK_INTERVAL_KEY_LEN: usize = 4;
 pub(super) const CHUNK_INTERVAL_VAL_LEN: usize = 5;
 
 #[repr(u8)]
@@ -153,26 +149,15 @@ pub struct ChunkIntervalRow {
     pub chunk_type: ChunkIntervalType,
 }
 
-pub(super) fn has_chunk_interval_prefix(key: &[u8]) -> bool {
-    key.first() == Some(&CHUNK_INTERVAL_PREFIX)
-}
-
-pub(super) fn is_chunk_interval_key(key: &[u8]) -> bool {
-    key.len() == CHUNK_INTERVAL_KEY_LEN && has_chunk_interval_prefix(key)
-}
-
 pub(super) fn chunk_interval_key(start: u32) -> [u8; CHUNK_INTERVAL_KEY_LEN] {
-    let mut key = [0_u8; CHUNK_INTERVAL_KEY_LEN];
-    key[0] = CHUNK_INTERVAL_PREFIX;
-    key[1..5].copy_from_slice(&start.to_be_bytes());
-    key
+    start.to_be_bytes()
 }
 
 pub(super) fn decode_chunk_interval_key(bytes: &[u8]) -> eyre::Result<u32> {
-    if !is_chunk_interval_key(bytes) {
-        eyre::bail!("invalid chunk interval key of {} bytes", bytes.len());
-    }
-    Ok(u32::from_be_bytes(bytes[1..5].try_into().expect("4")))
+    let arr: [u8; CHUNK_INTERVAL_KEY_LEN] = bytes
+        .try_into()
+        .map_err(|_| eyre::eyre!("invalid chunk interval key of {} bytes", bytes.len()))?;
+    Ok(u32::from_be_bytes(arr))
 }
 
 pub(super) fn encode_chunk_interval_value(
@@ -195,6 +180,52 @@ pub(super) fn decode_chunk_interval_value(bytes: &[u8]) -> eyre::Result<(u32, Ch
     let end = u32::from_be_bytes(bytes[0..4].try_into().expect("4"));
     let chunk_type = ChunkIntervalType::from_byte(bytes[4])?;
     Ok((end, chunk_type))
+}
+
+/// Decode a `ChunkIntervals` key/value pair and reject inverted ranges (`start > end`).
+pub(super) fn decode_chunk_interval_row(
+    key: &[u8],
+    value: &[u8],
+) -> eyre::Result<ChunkIntervalRow> {
+    let start = decode_chunk_interval_key(key)?;
+    let (end, chunk_type) = decode_chunk_interval_value(value)?;
+    if start > end {
+        eyre::bail!("inverted chunk interval [{start}, {end}]");
+    }
+    Ok(ChunkIntervalRow {
+        start: PartitionChunkOffset(start),
+        end: PartitionChunkOffset(end),
+        chunk_type,
+    })
+}
+
+/// Enforce strictly increasing, disjoint chunk intervals on an ordered scan.
+pub(super) fn check_chunk_interval_order(
+    prev_end: &mut Option<u32>,
+    row: ChunkIntervalRow,
+) -> eyre::Result<()> {
+    if let Some(prev) = *prev_end
+        && row.start.0 <= prev
+    {
+        eyre::bail!(
+            "overlapping or out-of-order chunk interval [{}, {}] after end {prev}",
+            row.start.0,
+            row.end.0
+        );
+    }
+    *prev_end = Some(row.end.0);
+    Ok(())
+}
+
+/// Decode a `ChunkIntervals` row and enforce strictly increasing, disjoint order.
+pub(super) fn decode_ordered_chunk_interval(
+    prev_end: &mut Option<u32>,
+    key: &[u8],
+    value: &[u8],
+) -> eyre::Result<ChunkIntervalRow> {
+    let row = decode_chunk_interval_row(key, value)?;
+    check_chunk_interval_order(prev_end, row)?;
+    Ok(row)
 }
 
 /// Validate that `rows` contains no inverted, duplicate-start, or overlapping

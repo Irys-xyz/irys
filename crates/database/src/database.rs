@@ -1532,8 +1532,7 @@ pub fn delete_ingress_proof_if_unchanged(
     {
         // Compare inner CachedIngressProof (derives PartialEq); the wrapper does not.
         Some(current) if current.0 == expected.0 => {
-            tx.delete::<IngressProofs>(tx_id, Some(current))?;
-            Ok(true)
+            Ok(tx.delete::<IngressProofs>(tx_id, Some(current))?)
         }
         _ => Ok(false),
     }
@@ -1765,6 +1764,34 @@ pub fn store_external_ingress_proof_checked(
     )
 }
 
+fn replace_block_index_rows<T: DbTxMut>(
+    tx: &T,
+    height: BlockHeight,
+    block_hash: H256,
+    ledgers: &[LedgerIndexItem],
+) -> eyre::Result<()> {
+    // Validate ledger uniqueness before mutating any rows for this height
+    // so an error preserves any existing height rows untouched.
+    let mut seen_ledgers = BTreeSet::new();
+    for ledger_item in ledgers {
+        if !seen_ledgers.insert(ledger_item.ledger) {
+            eyre::bail!(
+                "duplicate ledger {:?} in block index item at height {height}",
+                ledger_item.ledger
+            );
+        }
+    }
+
+    // Delete any existing dups for this height to make the insert idempotent
+    tx.delete::<IrysBlockIndexItems>(height, None)?;
+
+    tx.put::<MigratedBlockHashes>(height, block_hash)?;
+    for ledger_item in ledgers {
+        tx.put::<IrysBlockIndexItems>(height, CompactLedgerIndexItem(ledger_item.clone()))?;
+    }
+    Ok(())
+}
+
 /// Stores block index data in the database for a given block.
 ///
 /// Decomposes the block header into individual LedgerIndexItems for efficient storage
@@ -1774,34 +1801,33 @@ pub fn insert_block_index_items_for_block<T: DbTxMut>(
     tx: &T,
     block: &IrysBlockHeader,
 ) -> eyre::Result<()> {
-    // Loop though each ledger in the blocks data_ledger list  and
-    // create a CompactLedgerIndexItem for it at that height
-    // Build a CompactIrysBlockIndexItem wrapper for each LedgerIndexItem
-    // Post all of them to the DB with a single write TX
+    // Validate ledger IDs before mutating any rows for this height.
+    let items = block
+        .data_ledgers
+        .iter()
+        .map(|data_ledger| {
+            Ok(LedgerIndexItem {
+                total_chunks: data_ledger.total_chunks,
+                tx_root: data_ledger.tx_root,
+                ledger: DataLedger::try_from(data_ledger.ledger_id)?,
+            })
+        })
+        .collect::<eyre::Result<Vec<_>>>()?;
+    replace_block_index_rows(tx, block.height, block.block_hash, &items)
+}
 
-    // Delete any existing dups for this height to make the insert idempotent
-    let _ = tx.delete::<IrysBlockIndexItems>(block.height, None);
-
-    for data_ledger in block.data_ledgers.iter() {
-        // Create a LedgerIndexItem for each data ledger in the block
-        let ledger_enum = DataLedger::try_from(data_ledger.ledger_id)?;
-        let ledger_index_item = LedgerIndexItem {
-            total_chunks: data_ledger.total_chunks,
-            tx_root: data_ledger.tx_root,
-            ledger: ledger_enum,
-        };
-
-        // Convert it to a compact type for db persistence
-        let compact_ledger_index_item = CompactLedgerIndexItem(ledger_index_item);
-
-        // Use the db write tx to persist the entry at the specified block_height
-        tx.put::<IrysBlockIndexItems>(block.height, compact_ledger_index_item)?;
-    }
-
-    // Update the block hash index as well
-    tx.put::<MigratedBlockHashes>(block.height, block.block_hash)?;
-
-    Ok(())
+/// Retrieves a single [`LedgerIndexItem`] for `(height, ledger)` via an O(1)
+/// MDBX `DupSort` subkey seek.
+pub fn block_index_ledger_item_by_height<T: DbTx>(
+    tx: &T,
+    height: BlockHeight,
+    ledger: DataLedger,
+) -> eyre::Result<Option<LedgerIndexItem>> {
+    let mut cursor = tx.cursor_dup_read::<IrysBlockIndexItems>()?;
+    Ok(cursor
+        .seek_by_key_subkey(height, ledger)?
+        .filter(|item| item.ledger == ledger)
+        .map(|item| item.0))
 }
 
 /// Reconstructs a BlockIndexItem from the db for a given block height.
@@ -1877,14 +1903,7 @@ pub fn insert_block_index_item<T: DbTxMut>(
     height: BlockHeight,
     item: &BlockIndexItem,
 ) -> eyre::Result<()> {
-    // Delete any existing dups for this height to make the insert idempotent
-    let _ = tx.delete::<IrysBlockIndexItems>(height, None);
-
-    tx.put::<MigratedBlockHashes>(height, item.block_hash)?;
-    for ledger_item in &item.ledgers {
-        tx.put::<IrysBlockIndexItems>(height, CompactLedgerIndexItem(ledger_item.clone()))?;
-    }
-    Ok(())
+    replace_block_index_rows(tx, height, item.block_hash, &item.ledgers)
 }
 
 /// Returns the latest (highest) block height in the block index, or `None` if empty.
@@ -1950,7 +1969,7 @@ fn put_schema_version<Tab: Table<Key = MetadataKey, Value = Vec<u8>>, T: DbTxMut
     )
 }
 
-fn read_schema_version<Tab: Table<Key = MetadataKey, Value = Vec<u8>>, T: DbTx>(
+pub(crate) fn read_schema_version<Tab: Table<Key = MetadataKey, Value = Vec<u8>>, T: DbTx>(
     tx: &T,
     label: &str,
 ) -> Result<Option<u32>, DatabaseError> {
@@ -2259,6 +2278,89 @@ mod tests {
             tree.data_root().into(),
             Base64(tree.chunk_proof(0).expect("chunk proof").into_bytes()),
         )
+    }
+
+    #[test]
+    fn block_index_writers_reject_duplicate_ledgers_and_preserve_existing_rows() -> eyre::Result<()>
+    {
+        let (_dir, db) = open_consensus_db();
+        let height: BlockHeight = 42;
+        let ledger_item = |ledger, total_chunks, root_byte| LedgerIndexItem {
+            total_chunks,
+            tx_root: H256::repeat_byte(root_byte),
+            ledger,
+        };
+        let original = BlockIndexItem {
+            block_hash: H256::repeat_byte(0xAA),
+            num_ledgers: 2,
+            ledgers: vec![
+                ledger_item(DataLedger::Publish, 10, 0x11),
+                ledger_item(DataLedger::Submit, 20, 0x22),
+            ],
+        };
+
+        let tx = db.tx_mut()?;
+        insert_block_index_item(&tx, height, &original)?;
+        tx.commit()?;
+
+        let assert_rejected_and_preserved =
+            |label: &str,
+             attempt: &dyn Fn(&<DatabaseEnv as reth_db::Database>::TXMut) -> eyre::Result<()>|
+             -> eyre::Result<()> {
+                let tx = db.tx_mut()?;
+                let err = attempt(&tx).expect_err(label);
+                assert!(
+                    err.to_string().contains("duplicate ledger"),
+                    "{label}: unexpected error: {err:#}"
+                );
+                // Existing rows must be untouched even inside the same transaction before commit.
+                assert_eq!(block_index_item_by_height(&tx, &height)?, original);
+                tx.commit()?;
+                assert_eq!(
+                    db.view(|rtx| block_index_item_by_height(rtx, &height))??,
+                    original
+                );
+                Ok(())
+            };
+
+        // Attempt to overwrite via insert_block_index_items_for_block with duplicate Publish entries.
+        let mut dup_block = IrysBlockHeader::new_mock_header();
+        dup_block.height = height;
+        dup_block.block_hash = H256::repeat_byte(0xBB);
+        dup_block.data_ledgers = vec![
+            DataTransactionLedger {
+                ledger_id: DataLedger::Publish.into(),
+                tx_root: H256::repeat_byte(0x33),
+                total_chunks: 1,
+                ..Default::default()
+            },
+            DataTransactionLedger {
+                ledger_id: DataLedger::Publish.into(),
+                tx_root: H256::repeat_byte(0x44),
+                total_chunks: 2,
+                ..Default::default()
+            },
+        ];
+        assert_rejected_and_preserved(
+            "duplicate Publish ledger in block header must be rejected",
+            &|tx| insert_block_index_items_for_block(tx, &dup_block),
+        )?;
+
+        // Attempt to overwrite via insert_block_index_item with duplicate Publish entries.
+        let dup_item = BlockIndexItem {
+            block_hash: H256::repeat_byte(0xCC),
+            num_ledgers: 2,
+            ledgers: vec![
+                ledger_item(DataLedger::Publish, 1, 0x55),
+                ledger_item(DataLedger::Publish, 2, 0x66),
+            ],
+        };
+        assert_rejected_and_preserved(
+            "duplicate Publish ledger in BlockIndexItem must be rejected",
+            &|tx| insert_block_index_item(tx, height, &dup_item),
+        )?;
+
+        Ok(())
     }
 
     #[test]

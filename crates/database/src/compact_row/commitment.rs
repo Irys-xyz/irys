@@ -2,7 +2,7 @@
 
 use super::error::{RowResult, err};
 use super::io::{
-    FlagBuf, Reader, pack_with_selector, read_selector, take_len, write_addr, write_hash,
+    FlagBuf, Layout, Reader, pack_with_selector, read_selector, take_len, write_addr, write_hash,
     write_sig, write_u64, write_word,
 };
 use irys_types::{
@@ -10,11 +10,6 @@ use irys_types::{
     CommitmentTransactionV2, CommitmentTypeV1, CommitmentTypeV2, CommitmentV1WithMetadata,
     CommitmentV2WithMetadata, H256,
 };
-
-pub(crate) struct DecodedCommitment {
-    pub(crate) tx: CommitmentTransaction,
-    pub(crate) stored_id: Option<H256>,
-}
 
 pub(crate) fn encode_commitment(tx: &CommitmentTransaction) -> Vec<u8> {
     let (version, anchor, signer, chain_id, fee, value, signature, kind) = match tx {
@@ -52,8 +47,14 @@ pub(crate) fn encode_commitment(tx: &CommitmentTransaction) -> Vec<u8> {
     pack_with_selector(version, flags, 2, payload)
 }
 
-pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
+pub(super) fn decode_commitment_with_layout(
+    bytes: &[u8],
+    expected_layout: Layout,
+) -> RowResult<(CommitmentTransaction, Option<H256>)> {
     let (selector, rest) = read_selector(bytes)?;
+    if selector.layout != expected_layout {
+        return err("bad selector");
+    }
     let mut reader = Reader::new(rest);
     let mut flags = reader.flags(2)?;
     let chain_len = take_len(&mut flags, 4, 8)?;
@@ -61,11 +62,8 @@ pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
     let value_len = take_len(&mut flags, 6, 32)?;
     flags.expect_clear()?;
 
-    let stored_id = if selector.layout.is_new() {
-        None
-    } else {
-        Some(reader.hash()?)
-    };
+    let is_new = expected_layout.is_new();
+    let stored_id = (!is_new).then(|| reader.hash()).transpose()?;
     let anchor = reader.hash()?;
     let signer = reader.addr()?;
     let kind = match selector.version {
@@ -73,11 +71,10 @@ pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
         2 => Kind::V2(read_kind_v2(&mut reader)?),
         _ => return err("bad selector"),
     };
-    let canonical = selector.layout.is_new();
     let id = stored_id.unwrap_or_else(H256::zero);
-    let chain_id = reader.u64_len(chain_len, canonical)?;
-    let fee = reader.u64_len(fee_len, canonical)?;
-    let value = reader.word(value_len, selector.layout)?;
+    let chain_id = reader.u64_len(chain_len, is_new)?;
+    let fee = reader.u64_len(fee_len, is_new)?;
+    let value = reader.word(value_len, expected_layout)?;
     let signature = reader.sig()?;
     reader.finish()?;
 
@@ -109,21 +106,16 @@ pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
             metadata: CommitmentTransactionMetadata::new(),
         }),
     };
-    Ok(DecodedCommitment { tx, stored_id })
+    Ok((tx, stored_id))
 }
 
-pub(crate) fn bind_commitment(
-    decoded: DecodedCommitment,
-    key: H256,
-) -> RowResult<CommitmentTransaction> {
-    if let Some(stored) = decoded.stored_id
-        && stored != key
-    {
-        return err("id mismatch");
-    }
-    let mut tx = decoded.tx;
+pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<CommitmentTransaction> {
+    decode_commitment_with_layout(bytes, Layout::New).map(|(tx, _)| tx)
+}
+
+pub(crate) fn bind_commitment(mut tx: CommitmentTransaction, key: H256) -> CommitmentTransaction {
     tx.set_id(key);
-    Ok(tx)
+    tx
 }
 
 enum Kind {

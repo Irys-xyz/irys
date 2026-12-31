@@ -3,9 +3,9 @@
 use super::error::{RowError, RowResult};
 use super::proof::{decode_proof_list, encode_proof_list};
 use super::{
-    DecodedBlock, DecodedCommitment, bind_block, bind_commitment, bind_data_tx, decode_block,
-    decode_cache, decode_commitment, decode_data_tx, encode_block, encode_cache, encode_commitment,
-    encode_data_tx, legacy_header_has_ingress_proofs,
+    DecodedBlock, bind_block, bind_commitment, bind_data_tx, decode_block, decode_cache,
+    decode_commitment, decode_data_tx, decode_legacy_commitment, encode_block, encode_cache,
+    encode_commitment, encode_data_tx, legacy_header_has_ingress_proofs,
 };
 use crate::legacy_row_fixtures::{
     cache_row, data_tx, frozen_rows, hash32, header_with_proofs, legacy_block_cases,
@@ -98,6 +98,34 @@ macro_rules! impl_keyed_row {
             $($extra)*
         }
     };
+    (
+        $ty:ty, $wrap:ty,
+        selector: |$s_sel:ident| $sel:expr,
+        id: |$s_id:ident| $id:expr,
+        set_id: |$s_set:ident, $k_set:ident| $set_id:expr,
+        eq: |$a:ident, $b:ident| $eq:expr,
+        encode: $enc:ident, decode: $decfn:ident, bind: $bind:ident,
+        extra: { $($extra:tt)* }
+    ) => {
+        impl KeyedRow for $ty {
+            type Decoded = Self;
+            type Wrapper = $wrap;
+            fn selector(&self) -> u8 { let $s_sel = self; $sel }
+            fn id(&self) -> H256 { let $s_id = self; $id }
+            fn with_id(&self, $k_set: H256) -> Self { let mut $s_set = self.clone(); $set_id; $s_set }
+            fn eq_row(&self, other: &Self) -> bool { let ($a, $b) = (self, other); $eq }
+            fn encode(&self) -> Vec<u8> { $enc(self) }
+            fn decode(bytes: &[u8]) -> RowResult<Self::Decoded> { $decfn(bytes) }
+            fn stored_key(_d: &Self::Decoded) -> Option<H256> { None }
+            fn decoded_val(d: &Self::Decoded) -> &Self { d }
+            fn bind(d: Self::Decoded, key: H256) -> RowResult<Self> { Ok($bind(d, key)) }
+            fn wrap_for_key(self, key: H256) -> Result<Self::Wrapper, DatabaseError> { <$wrap>::for_key(self, key) }
+            fn unwrap_with_key(w: Self::Wrapper, key: H256) -> Result<Self, DatabaseError> { w.into_value(key) }
+            fn to_legacy_bytes(&self) -> Vec<u8> { to_compact_bytes(self) }
+            fn supports_legacy(&self) -> bool { false }
+            $($extra)*
+        }
+    };
 }
 
 impl_keyed_row!(
@@ -137,66 +165,33 @@ impl_keyed_row!(
     }
 );
 
-impl KeyedRow for DataTransactionHeader {
-    type Decoded = Self;
-    type Wrapper = CompactTxHeader;
-    fn selector(&self) -> u8 {
-        0x81
+impl_keyed_row!(
+    DataTransactionHeader, CompactTxHeader,
+    selector: |_s| 0x81,
+    id: |s| s.id,
+    set_id: |s, k| s.id = k,
+    eq: |a, b| a.eq_tx(b),
+    encode: encode_data_tx, decode: decode_data_tx, bind: bind_data_tx,
+    extra: {
+        fn assert_default_metadata(&self) {
+            assert_eq!(self.metadata(), &DataTransactionMetadata::new());
+        }
     }
-    fn id(&self) -> H256 {
-        self.id
-    }
-    fn with_id(&self, id: H256) -> Self {
-        let mut copy = self.clone();
-        copy.id = id;
-        copy
-    }
-    fn eq_row(&self, other: &Self) -> bool {
-        self.eq_tx(other)
-    }
-    fn encode(&self) -> Vec<u8> {
-        encode_data_tx(self)
-    }
-    fn decode(bytes: &[u8]) -> RowResult<Self::Decoded> {
-        decode_data_tx(bytes)
-    }
-    fn stored_key(_d: &Self::Decoded) -> Option<H256> {
-        None
-    }
-    fn decoded_val(d: &Self::Decoded) -> &Self {
-        d
-    }
-    fn bind(d: Self::Decoded, key: H256) -> RowResult<Self> {
-        Ok(bind_data_tx(d, key))
-    }
-    fn wrap_for_key(self, key: H256) -> Result<Self::Wrapper, DatabaseError> {
-        CompactTxHeader::for_key(self, key)
-    }
-    fn unwrap_with_key(w: Self::Wrapper, key: H256) -> Result<Self, DatabaseError> {
-        w.into_value(key)
-    }
-    fn to_legacy_bytes(&self) -> Vec<u8> {
-        to_compact_bytes(self)
-    }
-    fn supports_legacy(&self) -> bool {
-        false
-    }
-    fn assert_default_metadata(&self) {
-        assert_eq!(self.metadata(), &DataTransactionMetadata::new());
-    }
-}
+);
 
 impl_keyed_row!(
-    CommitmentTransaction, DecodedCommitment, CompactCommitment,
+    CommitmentTransaction, CompactCommitment,
     selector: |s| match s { Self::V1(_) => 0x81, Self::V2(_) => 0x82 },
     id: |s| s.id(),
     set_id: |s, k| s.set_id(k),
     eq: |a, b| a == b,
     encode: encode_commitment, decode: decode_commitment, bind: bind_commitment,
-    stored: stored_id, val: tx,
     extra: {
         fn assert_default_metadata(&self) {
-            let meta = match self { Self::V1(w) => w.metadata, Self::V2(w) => w.metadata };
+            let meta = match self {
+                Self::V1(w) => w.metadata,
+                Self::V2(w) => w.metadata,
+            };
             assert_eq!(meta, CommitmentTransactionMetadata::new());
         }
     }
@@ -270,7 +265,14 @@ fn compact_db_legacy_rows_decode_to_frozen_objects() {
         assert_eq!(legacy_header_has_ingress_proofs(bytes), Ok(true), "{name}");
     }
     for (name, expected) in legacy_commitment_cases() {
-        assert_legacy_keyed_row(&rows, name, expected, false);
+        let bytes = row(&rows, name);
+        assert_eq!(
+            decode_commitment(bytes).expect_err(name).reason,
+            "bad selector",
+            "{name}"
+        );
+        let decoded = decode_legacy_commitment(bytes, expected.id()).expect(name);
+        assert_eq!(decoded, expected, "{name}");
     }
     // Legacy V2 header, legacy data tx, and legacy cache rows are rejected.
     let legacy_v2 = to_compact_bytes(&IrysBlockHeader::V2(IrysBlockHeaderV1::default()));
@@ -283,9 +285,10 @@ fn compact_db_legacy_rows_decode_to_frozen_objects() {
         decode_data_tx(&legacy_tx).expect_err("data tx").reason,
         "bad selector"
     );
-    let legacy_cache = to_compact_bytes(&cache_row(Some(99)));
+    let mut bad_cache = encode_cache(&cache_row(Some(99)));
+    bad_cache[0] = 0x01;
     assert_eq!(
-        decode_cache(&legacy_cache).expect_err("cache").reason,
+        decode_cache(&bad_cache).expect_err("cache").reason,
         "bad selector"
     );
 }
@@ -311,8 +314,7 @@ fn compact_db_new_rows_round_trip_and_are_shorter() {
     }
     let cache = cache_row(Some(99));
     let cache_bytes = encode_cache(&cache);
-    assert_eq!(cache_bytes[1] & 0x80, 0x80);
-    assert!(cache_bytes.len() < to_compact_bytes(&cache).len());
+    assert_eq!(cache_bytes[0], 0x81);
     let decoded = decode_cache(&cache_bytes).expect("decode");
     assert_eq!(
         (decoded.clone(), encode_cache(&decoded)),
@@ -423,10 +425,16 @@ fn legacy_rows_reject_signature_parity_above_one() {
     let mut pattern = [0_u8; 64];
     (pattern[0], pattern[32]) = (0x11, 0x22);
 
+    let commitment_ids: HashMap<&'static str, H256> = legacy_commitment_cases()
+        .into_iter()
+        .map(|(n, tx)| (n, tx.id()))
+        .collect();
     let legacy_err = |name: &str, bytes: &[u8]| -> Option<&'static str> {
         match name {
             "header_v1_ordinary" => legacy_header_has_ingress_proofs(bytes).err(),
-            "commitment_v1_stake" | "commitment_v2_stake" => decode_commitment(bytes).err(),
+            "commitment_v1_stake" | "commitment_v2_stake" => {
+                decode_legacy_commitment(bytes, commitment_ids[name]).err()
+            }
             other => panic!("unknown row {other}"),
         }
         .map(|e| e.reason)
@@ -583,7 +591,7 @@ mod prop_tests {
 
     fn verify_cache_roundtrip(row: &CachedDataRoot) {
         let bytes = encode_cache(row);
-        assert!(bytes.len() >= 2 && bytes[1] & 0x80 == 0x80);
+        assert!(bytes.len() >= 2 && bytes[0] == 0x81);
         let decoded = decode_cache(&bytes).expect("decode_cache");
         assert_eq!((&decoded, encode_cache(&decoded)), (row, bytes.clone()));
 
@@ -594,10 +602,10 @@ mod prop_tests {
             *row
         );
 
-        let legacy = to_compact_bytes(row);
-        assert_eq!(legacy[1] & 0x80, 0);
-        assert!(decode_cache(&legacy).is_err());
-        assert!(CachedDataRoot::decompress(&legacy).is_err());
+        let mut bad_selector = bytes;
+        bad_selector[0] = 0x01;
+        assert!(decode_cache(&bad_selector).is_err());
+        assert!(CachedDataRoot::decompress(&bad_selector).is_err());
     }
 
     fn assert_keyed_bytes_consistent<R: KeyedRow>(bytes: &[u8]) {
@@ -1105,9 +1113,7 @@ mod prop_tests {
             }
         }
         for row in [cache_row(Some(99)), cache_row(None)] {
-            for b in [encode_cache(&row), to_compact_bytes(&row)] {
-                sweep(&b, assert_cache_bytes_consistent);
-            }
+            sweep(&encode_cache(&row), assert_cache_bytes_consistent);
         }
     }
 
@@ -1153,8 +1159,8 @@ mod prop_tests {
 
     #[test]
     fn adversarial_count_fields_and_varint_127_128_boundaries() {
-        // 1. Cache row: valid V8 prefix (tag=1, zero widths) + 32-byte data_root -> txid_set count.
-        let cache_prefix = [&[0x00_u8, 0x80][..], &[0x11_u8; 32]].concat();
+        // 1. Cache row: valid selector 0x81 + 1 zero flag byte + 32-byte data_root -> txid_set count.
+        let cache_prefix = [&[0x81_u8, 0x00][..], &[0x11_u8; 32]].concat();
         assert_adversarial_varints(
             "cache",
             2,
@@ -1296,9 +1302,7 @@ mod prop_tests {
             for b in [encode_commitment(&commitment), to_compact_bytes(&commitment)] {
                 assert_keyed_bytes_consistent::<CommitmentTransaction>(&apply_mutations(&b, &mutations));
             }
-            for b in [encode_cache(&cache), to_compact_bytes(&cache)] {
-                assert_cache_bytes_consistent(&apply_mutations(&b, &mutations));
-            }
+            assert_cache_bytes_consistent(&apply_mutations(&encode_cache(&cache), &mutations));
         }
     }
 
@@ -1379,9 +1383,14 @@ mod prop_tests {
             trailing in prop::collection::vec(any::<u8>(), 1..=32),
         ) {
             check_truncation_and_trailing(&encode_data_tx(&data_tx), &trailing, decode_data_tx)?;
-            for b in [encode_commitment(&commitment), to_compact_bytes(&commitment)] {
-                check_truncation_and_trailing(&b, &trailing, decode_commitment)?;
-            }
+            check_truncation_and_trailing(
+                &encode_commitment(&commitment),
+                &trailing,
+                decode_commitment,
+            )?;
+            check_truncation_and_trailing(&to_compact_bytes(&commitment), &trailing, |b| {
+                super::decode_legacy_commitment(b, commitment.id())
+            })?;
             check_truncation_and_trailing(&encode_cache(&cache), &trailing, decode_cache)?;
             check_truncation_and_trailing(&encode_proof_list(&proofs), &trailing, decode_proof_list)?;
         }

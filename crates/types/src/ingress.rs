@@ -16,7 +16,7 @@ use reth_db_api::table::{Compress, Decompress};
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 
-#[derive(Debug, Clone, PartialEq, Eq, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
 pub enum IngressProof {
@@ -26,6 +26,29 @@ pub enum IngressProof {
 impl_integer_tagged!(IngressProof, tag = "version", {
     2 => V2(IngressProofV2),
 });
+// The derived impl stores the variant index. The stored byte must be the version,
+// so that a stored proof keeps its meaning when a version is added or removed.
+impl Compact for IngressProof {
+    fn to_compact<B>(&self, buf: &mut B) -> usize
+    where
+        B: BufMut + AsMut<[u8]>,
+    {
+        match self {
+            Self::V2(inner) => compact_with_discriminant(self.version(), inner, buf),
+        }
+    }
+
+    fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
+        let (version, rest) = split_discriminant(buf);
+        match version {
+            2 => {
+                let (inner, rest) = IngressProofV2::from_compact(rest, len.saturating_sub(1));
+                (Self::V2(inner), rest)
+            }
+            other => panic!("{:?}", VersioningError::UnsupportedVersion(other)),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
@@ -333,6 +356,81 @@ impl Versioned for BlockIngressProofV2 {
     const VERSION: u8 = 2;
 }
 
+impl IngressProofV2 {
+    /// Checked, panic-free decoder for `#[derive(Compact)]`'s exact wire format.
+    ///
+    /// Rejects truncated buffers, non-zero reserved flag bits, oversized or
+    /// non-minimal integer lengths, non-canonical signature parity (`> 1`),
+    /// and trailing bytes.
+    pub fn decode_compact_checked(buf: &[u8]) -> Result<Self, &'static str> {
+        fn take<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], &'static str> {
+            let (head, tail) = rest.split_at_checked(len).ok_or("truncated")?;
+            *rest = tail;
+            Ok(head)
+        }
+
+        fn read_be_bytes<const N: usize>(
+            rest: &mut &[u8],
+            len: usize,
+        ) -> Result<[u8; N], &'static str> {
+            if len > N {
+                return Err("integer length");
+            }
+            let bytes = take(rest, len)?;
+            if bytes.first() == Some(&0) {
+                return Err("non-minimal integer");
+            }
+            let mut padded = [0_u8; N];
+            padded[N - len..].copy_from_slice(bytes);
+            Ok(padded)
+        }
+
+        let mut rest = buf;
+        let flag_bytes = take(&mut rest, 2)?;
+        let flags = u16::from_le_bytes([flag_bytes[0], flag_bytes[1]]);
+        let data_size_len = usize::from(flags & 0x0F);
+        let chunk_start_len = usize::from((flags >> 4) & 0x07);
+        let chunk_end_len = usize::from((flags >> 7) & 0x07);
+        let chain_id_len = usize::from((flags >> 10) & 0x0F);
+        if (flags >> 14) != 0 {
+            return Err("reserved flag bits");
+        }
+
+        let sig_bytes = take(&mut rest, 65)?;
+        let parity = sig_bytes[64];
+        if parity > 1 {
+            return Err("signature parity");
+        }
+        let r = alloy_primitives::ruint::aliases::U256::from_le_slice(&sig_bytes[0..32]);
+        let s = alloy_primitives::ruint::aliases::U256::from_le_slice(&sig_bytes[32..64]);
+        let signature = IrysSignature::new(crate::Signature::new(r, s, parity == 1));
+
+        let tx_id = H256::from_slice(take(&mut rest, 32)?);
+        let data_root = DataRoot(H256::from_slice(take(&mut rest, 32)?));
+        let data_size = u64::from_be_bytes(read_be_bytes(&mut rest, data_size_len)?);
+        let chunk_start = u32::from_be_bytes(read_be_bytes(&mut rest, chunk_start_len)?);
+        let chunk_end = u32::from_be_bytes(read_be_bytes(&mut rest, chunk_end_len)?);
+        let ingress_root = IngressRoot(H256::from_slice(take(&mut rest, 32)?));
+        let chain_id = u64::from_be_bytes(read_be_bytes(&mut rest, chain_id_len)?);
+        let anchor = H256::from_slice(take(&mut rest, 32)?);
+        if !rest.is_empty() {
+            return Err("trailing bytes");
+        }
+
+        Ok(Self {
+            signature,
+            tx_id,
+            data_root,
+            data_size,
+            chunk_start,
+            chunk_end,
+            ingress_root,
+            chain_id,
+            anchor,
+        })
+    }
+}
+
 #[cfg(feature = "db")]
 impl Compress for IngressProofV2 {
     type Compressed = Vec<u8>;
@@ -343,8 +441,7 @@ impl Compress for IngressProofV2 {
 #[cfg(feature = "db")]
 impl Decompress for IngressProofV2 {
     fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-        let (obj, _) = Compact::from_compact(value, value.len());
-        Ok(obj)
+        Self::decode_compact_checked(value).map_err(|_| DatabaseError::Decode)
     }
 }
 
