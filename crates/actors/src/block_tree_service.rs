@@ -17,7 +17,7 @@ use irys_domain::StorageModulesReadGuard;
 use irys_domain::{
     BlockState, BlockTree, BlockTreeReadGuard, ChainState, EpochSnapshot, ReorgSplit, ReorgTips,
     block_index_guard::BlockIndexReadGuard, chain_sync_state::ChainSyncState,
-    create_commitment_snapshot_for_block, create_epoch_snapshot_for_block,
+    create_commitment_snapshot_for_block, create_epoch_snapshot_from_parent,
     forkchoice_markers::ForkChoiceMarkers,
 };
 use irys_types::{
@@ -563,48 +563,55 @@ impl BlockTreeServiceInner {
     ) -> eyre::Result<(), PreValidationError> {
         let block_header = block.header();
         let block_hash = &block_header.block_hash;
-        let mut cache = self.cache.write().map_err(|_| {
-            error!("block tree cache write lock poisoned in on_block_prevalidated");
-            PreValidationError::CachePoisoned {
-                at: "on_block_prevalidated",
-            }
-        })?;
 
-        // Early return if block already exists
-        if let Some(existing) = cache.get_block(block_hash) {
-            debug!(
-                "on_block_prevalidated: {} at height: {} already in block_tree",
-                existing.block_hash, existing.height
-            );
-            return Ok(());
-        }
-
-        // The parent must be in the cache because pre-validation only fires
-        // after the parent has been observed. Reorg-driven cache prunes can
-        // still race this lookup; previously this panicked. Now surface as a
-        // typed error so the caller (validation service) can re-queue or drop.
-        let parent_block_entry = cache
-            .blocks
-            .get(&block_header.previous_block_hash)
-            .ok_or_else(|| PreValidationError::ParentNotInCache {
-                parent_hash: block_header.previous_block_hash,
-                expected_height: block_header.height.saturating_sub(1),
+        // Read parent snapshots under a brief read lock, then compute the new
+        // epoch, commitment, and EMA snapshots OUTSIDE the block-tree write lock
+        // so epoch transitions and heavy commitment blocks never stall readers
+        // (mining, RPC, P2P, validation).
+        let (prev_epoch_snapshot, prev_commitment_snapshot, prev_ema_snapshot, prev_block_header) = {
+            let cache = self.cache.read().map_err(|_| {
+                error!("block tree cache read lock poisoned in on_block_prevalidated");
+                PreValidationError::CachePoisoned {
+                    at: "on_block_prevalidated",
+                }
             })?;
 
-        // Get the parent block's commitment snapshot
-        let prev_commitment_snapshot = parent_block_entry.commitment_snapshot.clone();
+            if let Some(existing) = cache.get_block(block_hash) {
+                debug!(
+                    "on_block_prevalidated: {} at height: {} already in block_tree",
+                    existing.block_hash, existing.height
+                );
+                return Ok(());
+            }
 
-        // Create epoch snapshot for this block
-        let arc_epoch_snapshot = create_epoch_snapshot_for_block(
+            let parent_block_entry = cache
+                .blocks
+                .get(&block_header.previous_block_hash)
+                .ok_or_else(|| PreValidationError::ParentNotInCache {
+                    parent_hash: block_header.previous_block_hash,
+                    expected_height: block_header.height.saturating_sub(1),
+                })?;
+
+            (
+                parent_block_entry.epoch_snapshot.clone(),
+                parent_block_entry.commitment_snapshot.clone(),
+                parent_block_entry.ema_snapshot.clone(),
+                parent_block_entry.block.header().clone(),
+            )
+        };
+
+        // Create epoch snapshot for this block (unlocked)
+        let arc_epoch_snapshot = create_epoch_snapshot_from_parent(
             block_header,
-            parent_block_entry,
+            &prev_epoch_snapshot,
+            &prev_commitment_snapshot,
             &self.config.consensus,
         )
         .map_err(|x| PreValidationError::InvalidEpochSnapshot {
             error: x.to_string(),
         })?;
 
-        // Create commitment snapshot for this block
+        // Create commitment snapshot for this block (unlocked)
         let commitment_snapshot = create_commitment_snapshot_for_block(
             block_header,
             block
@@ -615,15 +622,35 @@ impl BlockTreeServiceInner {
             &self.config.consensus,
         );
 
-        // Create ema snapshot for this block
-        let ema_snapshot = parent_block_entry
-            .ema_snapshot
-            .next_snapshot(
-                block_header,
-                parent_block_entry.block.header(),
-                &self.config.consensus,
-            )
+        // Create ema snapshot for this block (unlocked)
+        let ema_snapshot = prev_ema_snapshot
+            .next_snapshot(block_header, &prev_block_header, &self.config.consensus)
             .map_err(|e| PreValidationError::EmaSnapshotError(e.to_string()))?;
+
+        // Re-acquire write lock only for O(1) insertion.
+        let mut cache = self.cache.write().map_err(|_| {
+            error!("block tree cache write lock poisoned in on_block_prevalidated");
+            PreValidationError::CachePoisoned {
+                at: "on_block_prevalidated",
+            }
+        })?;
+
+        // Early return if block was inserted concurrently while unlocked
+        if let Some(existing) = cache.get_block(block_hash) {
+            debug!(
+                "on_block_prevalidated: {} at height: {} already in block_tree",
+                existing.block_hash, existing.height
+            );
+            return Ok(());
+        }
+
+        // Re-verify parent is still in cache (reorg-driven prune could have evicted it)
+        if !cache.blocks.contains_key(&block_header.previous_block_hash) {
+            return Err(PreValidationError::ParentNotInCache {
+                parent_hash: block_header.previous_block_hash,
+                expected_height: block_header.height.saturating_sub(1),
+            });
+        }
 
         cache
             .add_block(

@@ -497,10 +497,10 @@ impl BlockDiscoveryServiceInner {
         })?;
 
         info!(
-            "Pre-validating block {:?} {}\ncommitments:\n{:#?}\ntransactions:\n{:?}",
+            "Pre-validating block {:?} {} (commitments: {}, transactions: {:?})",
             new_block_header.block_hash,
             new_block_header.height,
-            new_block_header.commitment_tx_ids(),
+            new_block_header.commitment_tx_ids().len(),
             binding
         );
 

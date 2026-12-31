@@ -1045,14 +1045,13 @@ pub(crate) fn resolve_promotion_heights_on_branch(
         parent_block_hash,
         walk_min_height,
         |header| {
-            remaining.retain(|txid| {
-                if block_includes_ledger_tx(header, DataLedger::Publish, txid) {
-                    promoted.insert(*txid, header.height);
-                    false
-                } else {
-                    true
+            if let Some(publish_ids) = header.get_data_ledger_tx_ids_ordered(DataLedger::Publish) {
+                for txid in publish_ids {
+                    if remaining.remove(txid) {
+                        promoted.insert(*txid, header.height);
+                    }
                 }
-            });
+            }
             Ok(if remaining.is_empty() {
                 ControlFlow::Break(())
             } else {

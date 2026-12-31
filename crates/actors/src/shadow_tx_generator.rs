@@ -259,9 +259,32 @@ fn validate_and_prepare_publish_rewards(
     // scheduled (promoted transactions must not receive refunds). The canonical
     // validator check lives in `block_validation.rs` (NC-0042 §4c); this guard
     // protects non-validation callers and tests.
-    for tx in &input.publish_ledger.txs {
-        for (refund_tx_id, _, _) in &input.ledger_expiry_balance_delta.user_perm_fee_refunds {
-            if tx.id == *refund_tx_id {
+    if !input.publish_ledger.txs.is_empty()
+        && !input
+            .ledger_expiry_balance_delta
+            .user_perm_fee_refunds
+            .is_empty()
+    {
+        let publish_ids: std::collections::HashSet<_> =
+            input.publish_ledger.txs.iter().map(|tx| tx.id).collect();
+        let has_overlap = input
+            .ledger_expiry_balance_delta
+            .user_perm_fee_refunds
+            .iter()
+            .any(|(refund_tx_id, _, _)| publish_ids.contains(refund_tx_id));
+        if has_overlap {
+            let refund_ids: std::collections::HashSet<_> = input
+                .ledger_expiry_balance_delta
+                .user_perm_fee_refunds
+                .iter()
+                .map(|(refund_tx_id, _, _)| *refund_tx_id)
+                .collect();
+            if let Some(tx) = input
+                .publish_ledger
+                .txs
+                .iter()
+                .find(|tx| refund_ids.contains(&tx.id))
+            {
                 return Err(ShadowTxGenError::SnapshotInvariant(format!(
                     "Transaction {} is in publish ledger but also has a perm_fee refund scheduled. \
                     Promoted transactions should not receive refunds.",
