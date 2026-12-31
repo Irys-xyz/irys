@@ -4809,6 +4809,8 @@ dependencies = [
  "irys-database",
  "irys-domain",
  "irys-efficient-sampling",
+ "irys-fission-math",
+ "irys-ingress-coverage",
  "irys-packing",
  "irys-price-oracle",
  "irys-reth",
@@ -5177,6 +5179,7 @@ dependencies = [
  "eyre",
  "irys-database",
  "irys-domain",
+ "irys-drive-verdict",
  "irys-packing",
  "irys-reth-node-bridge",
  "irys-testing-utils",
@@ -5210,6 +5213,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "irys-drive-verdict"
+version = "0.1.0"
+dependencies = [
+ "workspace-hack",
+]
+
+[[package]]
 name = "irys-efficient-sampling"
 version = "0.1.0"
 dependencies = [
@@ -5221,6 +5231,25 @@ dependencies = [
  "sha2",
  "test-log",
  "tracing",
+ "workspace-hack",
+]
+
+[[package]]
+name = "irys-fission-math"
+version = "0.1.0"
+dependencies = [
+ "ruint",
+ "thiserror 1.0.69",
+ "workspace-hack",
+]
+
+[[package]]
+name = "irys-ingress-coverage"
+version = "0.1.0"
+dependencies = [
+ "irys-data-tree",
+ "ruint",
+ "thiserror 1.0.69",
  "workspace-hack",
 ]
 
@@ -5505,6 +5534,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "irys-rlp-version"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "workspace-hack",
+]
+
+[[package]]
 name = "irys-sm-bench"
 version = "0.1.0"
 dependencies = [
@@ -5597,6 +5635,8 @@ dependencies = [
  "futures",
  "hex",
  "irys-data-tree",
+ "irys-fission-math",
+ "irys-rlp-version",
  "irys-testing-utils",
  "irys-types",
  "k256",

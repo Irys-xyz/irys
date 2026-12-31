@@ -1573,7 +1573,7 @@ pub struct PackingParams {
 }
 
 /// Current `packing_params.toml` format version.
-pub const PACKING_PARAMS_VERSION: u32 = 2;
+pub use irys_drive_verdict::PACKING_PARAMS_VERSION;
 
 impl PackingParams {
     /// Why this file is not this node's to manage: a newer file version,
@@ -1586,24 +1586,38 @@ impl PackingParams {
         genesis_hash: Option<H256>,
         miner: IrysAddress,
     ) -> Option<String> {
-        if self.version.is_some_and(|v| v > PACKING_PARAMS_VERSION) {
-            return Some(format!(
+        let expected = irys_drive_verdict::Identity {
+            chain_id: Some(chain_id),
+            genesis_hash,
+            miner,
+        };
+        irys_drive_verdict::refuse_foreign_drives(
+            [Some((self.version, self.identity()))],
+            &expected,
+        )
+        .err()
+        .map(|(_, why)| self.describe_conflict(why))
+    }
+
+    pub(super) fn identity(&self) -> irys_drive_verdict::Identity<H256, IrysAddress> {
+        irys_drive_verdict::Identity {
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
+            miner: self.packing_address,
+        }
+    }
+
+    pub(super) fn describe_conflict(&self, why: irys_drive_verdict::Foreign) -> String {
+        use irys_drive_verdict::Foreign;
+        match why {
+            Foreign::Version => format!(
                 "newer file version {:?} (this node supports {PACKING_PARAMS_VERSION})",
                 self.version
-            ));
+            ),
+            Foreign::Chain => format!("other chain id {:?}", self.chain_id),
+            Foreign::Genesis => format!("other genesis hash {:?}", self.genesis_hash),
+            Foreign::Miner => format!("other packing address {}", self.packing_address),
         }
-        if self.chain_id.is_some_and(|c| c != chain_id) {
-            return Some(format!("other chain id {:?}", self.chain_id));
-        }
-        if let Some(genesis_hash) = genesis_hash
-            && self.genesis_hash.is_some_and(|g| g != genesis_hash)
-        {
-            return Some(format!("other genesis hash {:?}", self.genesis_hash));
-        }
-        if self.packing_address != miner {
-            return Some(format!("other packing address {}", self.packing_address));
-        }
-        None
     }
 
     /// True when the file declares version 2 or newer.

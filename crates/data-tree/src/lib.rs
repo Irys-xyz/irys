@@ -23,7 +23,8 @@ pub mod tx_root;
 pub mod types;
 pub mod verify;
 
-mod range;
+#[doc(hidden)]
+pub mod range;
 
 pub use builder::{DataRootBuilder, DataTree, DataTreeBuilder};
 pub use chunk::{chunk_root, segment_in_chunk_siblings};

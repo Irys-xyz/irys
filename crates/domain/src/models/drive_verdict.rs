@@ -55,80 +55,12 @@ pub struct VerdictInputs<'a> {
     pub identity: &'a ChainIdentity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DriveVerdict {
-    Ours,
-    Empty,
-    Released,
-    Wait(WaitReason),
-}
-
-/// Why a drive is left idle and untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WaitReason {
-    /// Another drive holds the same assigned partition and was chosen to
-    /// keep it (see [`first_holders`]).
-    DuplicateHolder(H256),
-    /// The drive's file records an assignment installed after the epoch it
-    /// is judged on (for example a reorg that orphaned the epoch the drive
-    /// applied). Only a later epoch can make it leave its slot or change
-    /// its packing.
-    RecordedNewerThanEpoch(H256),
-    /// The file records no trusted assigned height. An out-of-sync epoch
-    /// cannot make it leave a slot or change its packing, and an unassigned
-    /// release cannot be proven. An in-sync assigned epoch stamps one.
-    NoTrustedHeight(H256),
-    /// The drive is unassigned and its file is v1 or has an incomplete v2
-    /// chain identity.
-    NotProvablyReleased(H256),
-}
-
-impl std::fmt::Display for WaitReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::DuplicateHolder(hash) => {
-                write!(f, "recorded partition {hash} has another holder")
-            }
-            Self::RecordedNewerThanEpoch(hash) => {
-                write!(
-                    f,
-                    "recorded partition {hash} is newer than the epoch; it cannot leave its slot or change its packing"
-                )
-            }
-            Self::NoTrustedHeight(hash) => {
-                write!(
-                    f,
-                    "recorded partition {hash} has no trusted assigned height; it cannot leave its slot or change its packing out of sync or prove release"
-                )
-            }
-            Self::NotProvablyReleased(hash) => {
-                write!(
-                    f,
-                    "recorded partition {hash} is unassigned but not provably released on this chain"
-                )
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DriveAction {
-    /// Open (or keep) with no assignment; file untouched.
-    Idle,
-    /// The file records this assignment exactly. Keep the bytes.
-    Keep(PartitionAssignment),
-    /// The file records this partition as capacity. Add its ledger slot.
-    GainLedger(PartitionAssignment),
-    /// The file records this partition on another ledger slot. Keep entropy.
-    LeaveSlot(PartitionAssignment),
-    /// Wipe and install this assignment. `replaces` says the file records a partition.
-    Reset {
-        assignment: PartitionAssignment,
-        replaces: bool,
-    },
-    /// Released and receiving nothing: wipe, file becomes v2 with no partition.
-    Release,
-}
+/// Drive state relative to this miner's epoch assignments.
+pub type DriveVerdict = irys_drive_verdict::DriveVerdict<H256>;
+/// Reason a recorded partition must be left untouched.
+pub type WaitReason = irys_drive_verdict::WaitReason<H256>;
+/// Drive transition carrying the complete epoch assignment.
+pub type DriveAction = irys_drive_verdict::DriveAction<PartitionAssignment>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveDecision {
@@ -144,59 +76,6 @@ pub struct DriveDecision {
     pub stamp_v2: bool,
 }
 
-impl DriveVerdict {
-    /// Lower-case name for logs.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Ours => "ours",
-            Self::Empty => "empty",
-            Self::Released => "released",
-            Self::Wait(_) => "wait",
-        }
-    }
-
-    /// Why a drive waits; empty otherwise.
-    pub fn reason(&self) -> String {
-        match self {
-            Self::Wait(why) => why.to_string(),
-            Self::Ours | Self::Empty | Self::Released => String::new(),
-        }
-    }
-}
-
-impl DriveAction {
-    /// Lower-case name for logs.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Keep(_) => "keep",
-            Self::GainLedger(_) => "gain-ledger",
-            Self::LeaveSlot(_) => "leave-slot",
-            Self::Reset { .. } => "reset",
-            Self::Release => "release",
-        }
-    }
-
-    /// The assignment this move leaves in memory, if any.
-    pub fn assignment(&self) -> Option<PartitionAssignment> {
-        match self {
-            Self::Keep(assignment)
-            | Self::GainLedger(assignment)
-            | Self::LeaveSlot(assignment)
-            | Self::Reset { assignment, .. } => Some(*assignment),
-            Self::Idle | Self::Release => None,
-        }
-    }
-
-    /// Whether this move destroys bytes or relabels data from a ledger slot.
-    pub fn is_destructive(&self) -> bool {
-        matches!(
-            self,
-            Self::LeaveSlot(_) | Self::Release | Self::Reset { replaces: true, .. }
-        )
-    }
-}
-
 /// An error naming the first drive whose recorded file is foreign (newer
 /// version, other chain id, other genesis hash, or other packing address).
 /// The node does not start with such a drive, and no drive is skipped. Open
@@ -207,20 +86,26 @@ pub fn refuse_foreign_drives(
     drives: &[(PathBuf, DriveFile)],
     identity: &ChainIdentity,
 ) -> eyre::Result<()> {
-    for (path, file) in drives {
-        if let DriveFile::Recorded(p) = file
-            && let Some(why) = p.foreign_reason(
-                identity.chain_id,
-                Some(identity.genesis_hash),
-                identity.miner,
-            )
-        {
-            eyre::bail!(
-                "drive {} is not this node's: {why} (packing params at {})",
-                path.display(),
-                path.join(PACKING_PARAMS_FILE_NAME).display()
-            );
-        }
+    let expected = irys_drive_verdict::Identity {
+        chain_id: Some(identity.chain_id),
+        genesis_hash: Some(identity.genesis_hash),
+        miner: identity.miner,
+    };
+    let records = drives.iter().map(|(_, file)| match file {
+        DriveFile::Recorded(p) => Some((p.version, p.identity())),
+        DriveFile::Missing => None,
+    });
+    if let Err((index, reason)) = irys_drive_verdict::refuse_foreign_drives(records, &expected) {
+        let (path, file) = &drives[index];
+        let DriveFile::Recorded(params) = file else {
+            eyre::bail!("missing drive {} reported as foreign", path.display());
+        };
+        eyre::bail!(
+            "drive {} is not this node's: {} (packing params at {})",
+            path.display(),
+            params.describe_conflict(reason),
+            path.join(PACKING_PARAMS_FILE_NAME).display()
+        );
     }
     Ok(())
 }
@@ -239,72 +124,6 @@ fn placement_key(a: &PartitionAssignment) -> (u32, H256) {
     (rank, a.partition_hash)
 }
 
-/// The drive chosen to keep each assigned hash when several hold it.
-///
-/// A drive whose recorded packing matches the assignment is preferred over
-/// one whose packing does not. Choosing the mismatch resets that drive and
-/// parks the drive that has the right bytes. A match is preferred so those
-/// bytes are not repacked for nothing. Among matches, a drive that can take
-/// the assignment now is preferred over one that must wait before it leaves
-/// its slot: otherwise the first drive in config order would wait and leave
-/// the partition unserved. Among those, one whose
-/// recorded slot already matches is preferred: another holder would have to
-/// leave its slot first. Config order only breaks ties, and it is the only
-/// rank when no packing matches.
-fn first_holders(inputs: &VerdictInputs<'_>) -> HashMap<H256, usize> {
-    let by_hash: HashMap<H256, PartitionAssignment> = inputs
-        .assignments
-        .iter()
-        .map(|a| (a.partition_hash, *a))
-        .collect();
-    let mut exact = HashMap::new();
-    let mut eligible = HashMap::new();
-    let mut matching = HashMap::new();
-    let mut first = HashMap::new();
-    for (i, (_, f)) in inputs.drives.iter().enumerate() {
-        if let DriveFile::Recorded(p) = f
-            && let Some(h) = p.partition_hash
-            && let Some(new) = by_hash.get(&h)
-        {
-            first.entry(h).or_insert(i);
-            if p.recorded_packing() != Some(new.packing) {
-                continue;
-            }
-            matching.entry(h).or_insert(i);
-            if !(p.leaves_ledger_for(new) && slot_exit_must_wait(inputs, p)) {
-                eligible.entry(h).or_insert(i);
-                if (p.ledger, p.slot) == (new.ledger_id, new.slot_index) {
-                    exact.entry(h).or_insert(i);
-                }
-            }
-        }
-    }
-    first.extend(matching);
-    first.extend(eligible);
-    first.extend(exact);
-    first
-}
-
-/// The file records an assignment installed after the epoch judged here.
-///
-/// A drive that records `new`'s partition on another ledger slot, or with
-/// another packing, waits for a later epoch when this is true. Leaving a
-/// ledger slot or changing packing waits. A drive that records capacity and
-/// is given a ledger slot by an older epoch takes it: a reorg made that
-/// epoch canonical again, the slot is this drive's on that chain, and
-/// gaining a slot destroys nothing (data is written over entropy only where
-/// data goes). Leaving would relabel and repack the slot's data, so it is
-/// held back. Foreign genesis files are refused before verdicts are computed.
-fn recorded_newer(inputs: &VerdictInputs<'_>, p: &PackingParams) -> bool {
-    p.trusted_assigned_height()
-        .is_some_and(|h| h > inputs.epoch_height)
-}
-
-/// Whether leaving the recorded ledger slot must wait for a later epoch.
-fn slot_exit_must_wait(inputs: &VerdictInputs<'_>, p: &PackingParams) -> bool {
-    recorded_newer(inputs, p) || (!inputs.in_sync && p.trusted_assigned_height().is_none())
-}
-
 /// Every drive's decision, in id order, and the assignments no drive holds
 /// or receives, in placement order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,157 +136,72 @@ pub struct Verdict {
 /// drive, in id order. Pure: no I/O, clocks or global state. Foreign drives
 /// are refused before this runs (see [`refuse_foreign_drives`]).
 pub fn decide(inputs: &VerdictInputs<'_>) -> Verdict {
-    let holders = first_holders(inputs);
-    let by_hash: HashMap<H256, PartitionAssignment> = inputs
+    use irys_drive_verdict::{Change, Epoch, Record};
+
+    // Canonical assignments are unique by partition hash. Preserve the last
+    // lookup value even if an input snapshot contains a repeated hash.
+    let by_hash: HashMap<_, _> = inputs
         .assignments
         .iter()
         .map(|a| (a.partition_hash, *a))
         .collect();
-
-    let mut decisions: Vec<DriveDecision> = inputs
-        .drives
+    let mut assignments: Vec<_> = by_hash.into_values().collect();
+    assignments.sort_unstable_by_key(placement_key);
+    let indices: HashMap<_, _> = assignments
         .iter()
         .enumerate()
-        .map(|(id, (path, file))| {
-            let c = match file {
-                DriveFile::Missing => Classified::new(DriveVerdict::Empty, DriveAction::Idle),
-                DriveFile::Recorded(p) => classify(inputs, id, p, &holders, &by_hash),
+        .map(|(i, a)| (a.partition_hash, i))
+        .collect();
+    let drives: Vec<_> = inputs
+        .drives
+        .iter()
+        .map(|(_, f)| {
+            let DriveFile::Recorded(p) = f else {
+                return None;
             };
-            DriveDecision {
-                id,
-                path: path.clone(),
-                verdict: c.verdict,
-                action: c.action,
-                stamp_v2: c.stamp_v2,
-            }
+            let hash = p.partition_hash?;
+            let target = indices.get(&hash).map(|&i| {
+                let new = &assignments[i];
+                let change = if p.recorded_packing() != Some(new.packing) {
+                    Change::Repack
+                } else if p.records(new) {
+                    Change::Exact
+                } else if p.leaves_ledger_for(new) {
+                    Change::Leave
+                } else {
+                    Change::Gain
+                };
+                (i, change)
+            });
+            Some(Record {
+                hash,
+                complete_v2: p.is_v2() && p.chain_id.is_some() && p.genesis_hash.is_some(),
+                trusted_height: p.trusted_assigned_height(),
+                target,
+            })
         })
         .collect();
-
-    // Assignments no drive holds, in placement order: empty drives first,
-    // then released ones, receive them. What is left is unplaced.
-    let mut queue: Vec<_> = inputs
-        .assignments
-        .iter()
-        .filter(|a| !holders.contains_key(&a.partition_hash))
-        .copied()
+    let epoch = Epoch {
+        height: inputs.epoch_height,
+        in_sync: inputs.in_sync,
+    };
+    let (decisions, unplaced) = irys_drive_verdict::decide(&drives, &assignments, epoch);
+    let decisions = decisions
+        .into_iter()
+        .enumerate()
+        .map(|(id, d)| DriveDecision {
+            id,
+            // clone: decisions own paths independently of the borrowed disk snapshot.
+            path: inputs.drives[id].0.clone(),
+            verdict: d.verdict,
+            action: d.action,
+            stamp_v2: d.stamp_v2,
+        })
         .collect();
-    queue.sort_by_key(placement_key);
-    let mut queue = queue.into_iter();
-    for want in [DriveVerdict::Empty, DriveVerdict::Released] {
-        for d in decisions.iter_mut().filter(|d| d.verdict == want) {
-            if let Some(a) = queue.next() {
-                let replaces = matches!(
-                    inputs.drives[d.id].1,
-                    DriveFile::Recorded(params) if params.partition_hash.is_some()
-                );
-                d.action = DriveAction::Reset {
-                    assignment: a,
-                    replaces,
-                };
-                d.stamp_v2 = inputs.in_sync;
-            }
-        }
-    }
     Verdict {
         decisions,
-        unplaced: queue.collect(),
+        unplaced,
     }
-}
-
-/// One drive's verdict, action and stamp flags.
-struct Classified {
-    verdict: DriveVerdict,
-    action: DriveAction,
-    stamp_v2: bool,
-}
-
-impl Classified {
-    fn new(verdict: DriveVerdict, action: DriveAction) -> Self {
-        Self {
-            verdict,
-            action,
-            stamp_v2: false,
-        }
-    }
-
-    fn wait(reason: WaitReason) -> Self {
-        Self::new(DriveVerdict::Wait(reason), DriveAction::Idle)
-    }
-}
-
-fn classify(
-    inputs: &VerdictInputs<'_>,
-    id: usize,
-    p: &PackingParams,
-    holders: &HashMap<H256, usize>,
-    by_hash: &HashMap<H256, PartitionAssignment>,
-) -> Classified {
-    let Some(hash) = p.partition_hash else {
-        return Classified::new(DriveVerdict::Empty, DriveAction::Idle);
-    };
-    let recorded_newer = recorded_newer(inputs, p);
-    if let Some(&new) = by_hash.get(&hash) {
-        if holders.get(&hash) != Some(&id) {
-            return Classified::wait(WaitReason::DuplicateHolder(hash));
-        }
-        // The bytes were packed for another packing. Taking the assignment
-        // wipes them, so the same waits as a slot exit apply, whatever the
-        // ledger and slot.
-        if p.recorded_packing() != Some(new.packing) {
-            if recorded_newer {
-                return Classified::wait(WaitReason::RecordedNewerThanEpoch(hash));
-            }
-            if !inputs.in_sync && p.trusted_assigned_height().is_none() {
-                return Classified::wait(WaitReason::NoTrustedHeight(hash));
-            }
-            return Classified {
-                verdict: DriveVerdict::Ours,
-                action: DriveAction::Reset {
-                    assignment: new,
-                    replaces: true,
-                },
-                stamp_v2: inputs.in_sync,
-            };
-        }
-        if p.leaves_ledger_for(&new) && recorded_newer {
-            return Classified::wait(WaitReason::RecordedNewerThanEpoch(hash));
-        }
-        if p.leaves_ledger_for(&new) && !inputs.in_sync && p.trusted_assigned_height().is_none() {
-            return Classified::wait(WaitReason::NoTrustedHeight(hash));
-        }
-        // A v1 file or a v2 file with incomplete trusted identity is stamped
-        // only at an in-sync epoch: at startup or while catching up the epoch
-        // may not be the network's. Another genesis was refused at startup.
-        let needs_stamp = !p.is_v2()
-            || p.chain_id.is_none()
-            || p.genesis_hash.is_none()
-            || p.trusted_assigned_height().is_none();
-        return Classified {
-            verdict: DriveVerdict::Ours,
-            action: if p.records(&new) {
-                DriveAction::Keep(new)
-            } else if p.leaves_ledger_for(&new) {
-                DriveAction::LeaveSlot(new)
-            } else {
-                DriveAction::GainLedger(new)
-            },
-            stamp_v2: inputs.in_sync && needs_stamp,
-        };
-    }
-    // Not assigned to this miner.
-    // A different recorded identity was refused before this function. A v2
-    // file is trusted here only when it records a complete chain identity.
-    let same_chain = p.is_v2() && p.chain_id.is_some() && p.genesis_hash.is_some();
-    if !same_chain {
-        return Classified::wait(WaitReason::NotProvablyReleased(hash));
-    }
-    if p.trusted_assigned_height().is_none() {
-        return Classified::wait(WaitReason::NoTrustedHeight(hash));
-    }
-    if recorded_newer {
-        return Classified::wait(WaitReason::RecordedNewerThanEpoch(hash));
-    }
-    Classified::new(DriveVerdict::Released, DriveAction::Release)
 }
 
 /// Reads each configured drive's `packing_params.toml`, in configured order
@@ -1021,6 +755,17 @@ mod tests {
         assert!(matches!(d[1].verdict, DriveVerdict::Wait(_)));
         assert_eq!(d[1].action, DriveAction::Idle);
         assert!(u.is_empty());
+    }
+
+    #[test]
+    fn repeated_epoch_hash_is_placed_only_once() {
+        let drives = [drive(0, DriveFile::Missing), drive(1, DriveFile::Missing)];
+        let old = pa(1, None, None);
+        let current = pa(1, Some(DataLedger::Publish), Some(0));
+        let (decisions, unplaced) = run(&drives, &[old, current], true);
+        assert_eq!(decisions[0].action.assignment(), Some(current));
+        assert_eq!(decisions[1].action, DriveAction::Idle);
+        assert!(unplaced.is_empty());
     }
 
     #[test]

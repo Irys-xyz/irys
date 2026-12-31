@@ -38,18 +38,18 @@ impl ChunkRange {
 
 /// A validated non-empty range of global segment indexes.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SegmentRange {
-    pub(crate) first: u64,
-    pub(crate) end: u64,
+pub struct SegmentRange {
+    pub first: u64,
+    pub end: u64,
 }
 
 impl SegmentRange {
-    pub(crate) fn first_chunk(self, geometry: &Geometry) -> u32 {
+    pub fn first_chunk(self, geometry: &Geometry) -> u32 {
         let chunk = self.first / u64::from(geometry.segments_per_chunk());
         u32::try_from(chunk).expect("a legal global segment index has a u32 chunk index")
     }
 
-    pub(crate) fn last_chunk(self, geometry: &Geometry) -> u32 {
+    pub fn last_chunk(self, geometry: &Geometry) -> u32 {
         let chunk = (self.end - 1) / u64::from(geometry.segments_per_chunk());
         u32::try_from(chunk).expect("a legal global segment index has a u32 chunk index")
     }
@@ -65,7 +65,7 @@ impl SegmentRange {
     }
 
     /// Local half-open segment interval for one covered chunk.
-    pub(crate) fn in_chunk(self, geometry: &Geometry, chunk_index: u32) -> (u32, u32) {
+    pub fn in_chunk(self, geometry: &Geometry, chunk_index: u32) -> (u32, u32) {
         let per_chunk = u64::from(geometry.segments_per_chunk());
         let chunk_start = u64::from(chunk_index)
             .checked_mul(per_chunk)
@@ -82,7 +82,7 @@ impl SegmentRange {
     }
 }
 
-pub(crate) fn validate_segment_range(
+pub fn validate_segment_range(
     geometry: &Geometry,
     data_size: u64,
     first_segment: u64,
@@ -109,11 +109,7 @@ pub(crate) fn validate_segment_range(
 }
 
 /// Exact byte length of a validated range.
-pub(crate) fn segment_range_byte_len(
-    geometry: &Geometry,
-    data_size: u64,
-    range: SegmentRange,
-) -> u64 {
+pub fn segment_range_byte_len(geometry: &Geometry, data_size: u64, range: SegmentRange) -> u64 {
     let segment_size = geometry.segment_size();
     let start = range
         .first
@@ -128,7 +124,7 @@ pub(crate) fn segment_range_byte_len(
 
 /// Boundary siblings for `[start, end)` in a pair-and-carry tree of `width`
 /// leaves. The count is in level order, left boundary before right boundary.
-pub(crate) fn boundary_hash_count(mut start: u32, mut end: u32, mut width: u32) -> usize {
+pub fn boundary_hash_count(mut start: u32, mut end: u32, mut width: u32) -> usize {
     debug_assert!(start < end && end <= width);
     let mut count = 0_usize;
     while width > 1 {
@@ -143,6 +139,25 @@ pub(crate) fn boundary_hash_count(mut start: u32, mut end: u32, mut width: u32) 
         width = width.div_ceil(2);
     }
     count
+}
+
+pub fn range_proof_hash_count(
+    geometry: &Geometry,
+    chunk_count: u32,
+    range: SegmentRange,
+) -> Option<usize> {
+    let mut count = 1_usize; // size witness
+    for chunk_index in range.first_chunk(geometry)..=range.last_chunk(geometry) {
+        let (start, end) = range.in_chunk(geometry, chunk_index);
+        count = count.checked_add(boundary_hash_count(
+            start,
+            end,
+            geometry.segments_per_chunk(),
+        ))?;
+    }
+    let first_chunk = range.first_chunk(geometry);
+    let chunk_end = range.last_chunk(geometry).checked_add(1)?;
+    count.checked_add(boundary_hash_count(first_chunk, chunk_end, chunk_count))
 }
 
 /// Exact byte length of a chunk-range part (spec §5). `None` above `usize::MAX`.

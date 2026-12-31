@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["ext/"]
+exclude = ["ext/", "formal"]
 members = [
   "crates/actors",
   "crates/c",
@@ -10,6 +10,10 @@ members = [
   "crates/packing",
   "crates/database",
   "crates/data-tree",
+  "crates/ingress-coverage",
+  "crates/fission-math",
+  "crates/drive-verdict",
+  "crates/rlp-version",
   "crates/efficient-sampling",
   "crates/workspace-hack",
   "xtask",
@@ -47,6 +51,10 @@ default-members = [
   "crates/packing",
   "crates/database",
   "crates/data-tree",
+  "crates/ingress-coverage",
+  "crates/fission-math",
+  "crates/drive-verdict",
+  "crates/rlp-version",
   "crates/efficient-sampling",
   "xtask",
   "crates/price-oracle",
@@ -83,6 +91,10 @@ authors = []
 workspace-hack = { path = "./crates/workspace-hack" }
 irys-database = { path = "./crates/database" }
 irys-data-tree = { path = "./crates/data-tree" }
+irys-ingress-coverage = { path = "./crates/ingress-coverage" }
+irys-fission-math = { path = "./crates/fission-math" }
+irys-drive-verdict = { path = "./crates/drive-verdict" }
+irys-rlp-version = { path = "./crates/rlp-version" }
 irys-domain = { path = "./crates/domain" }
 irys-actors = { path = "./crates/actors" }
 irys-api-server = { path = "./crates/api-server" }

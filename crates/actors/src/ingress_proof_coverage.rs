@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +10,14 @@ use irys_database::{
     tables::{CachedChunksIndex, CachedIngressChunkRoots},
 };
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModulesReadGuard};
+pub use irys_ingress_coverage::{CoverageRequirement, SlotRange};
+use irys_ingress_coverage::{
+    CoverageRuleError as CoreCoverageRuleError, ProofMeta, TxSpec,
+    check_group_order as core_check_group_order, check_no_idle_proofs as core_check_no_idle_proofs,
+    coverage_rewards_u256_limbs, coverage_segments as core_coverage_segments,
+    credit_tx as core_credit_tx, required_coverage as core_required_coverage,
+    split_into_groups as core_split_into_groups,
+};
 use irys_types::data_tree::Geometry;
 use irys_types::{
     Config, DataCommitment, DataLedger, DataRoot, H256, IngressProof, IrysAddress,
@@ -18,59 +25,14 @@ use irys_types::{
 };
 use nodit::interval::ii;
 use reth_db::cursor::DbDupCursorRO as _;
-use thiserror::Error;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlotRange {
-    pub slot_index: u64,
-    pub chunk_start: u32,
-    pub chunk_end: u32,
-}
 
 pub fn touched_slot_ranges(
     submit_start_offset: u64,
     chunk_count: u32,
     partition_chunks: u64,
 ) -> Vec<SlotRange> {
-    if chunk_count == 0 || partition_chunks == 0 {
-        return Vec::new();
-    }
-
-    let mut ranges = Vec::new();
-    let mut slot_index = submit_start_offset / partition_chunks;
-    let mut chunks_remaining = u64::from(chunk_count);
-    let mut chunk_start = 0_u32;
-    let mut chunks_in_slot =
-        (partition_chunks - submit_start_offset % partition_chunks).min(chunks_remaining);
-
-    loop {
-        let chunk_end = chunk_start + u32::try_from(chunks_in_slot).unwrap_or(chunk_count);
-        if chunk_start < chunk_end {
-            ranges.push(SlotRange {
-                slot_index,
-                chunk_start,
-                chunk_end,
-            });
-        }
-        chunks_remaining -= chunks_in_slot;
-        if chunks_remaining == 0 {
-            break;
-        }
-        let Some(next_slot_index) = slot_index.checked_add(1) else {
-            return Vec::new();
-        };
-        slot_index = next_slot_index;
-        chunk_start = chunk_end;
-        chunks_in_slot = partition_chunks.min(chunks_remaining);
-    }
-
-    ranges
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoverageRequirement {
-    pub required_count: usize,
-    pub required_assignee_counts: Vec<usize>,
+    irys_ingress_coverage::touched_slot_ranges(submit_start_offset, chunk_count, partition_chunks)
+        .collect()
 }
 
 pub fn required_coverage(
@@ -78,17 +40,8 @@ pub fn required_coverage(
     configured_assignees: usize,
     slot_assignees: &[BTreeSet<IrysAddress>],
 ) -> CoverageRequirement {
-    CoverageRequirement {
-        required_count: required_total,
-        required_assignee_counts: slot_assignees
-            .iter()
-            .map(|assignees| {
-                configured_assignees
-                    .min(assignees.len())
-                    .min(required_total)
-            })
-            .collect(),
-    }
+    let counts = slot_assignees.iter().map(BTreeSet::len).collect::<Vec<_>>();
+    core_required_coverage(required_total, configured_assignees, &counts)
 }
 
 pub(crate) fn assigned_slot_ranges_to_prove(
@@ -640,72 +593,21 @@ pub struct IngressProofGroup<'a> {
     pub proofs: Cow<'a, [IngressProof]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum CoverageRuleError {
-    #[error("chunk size must be nonzero")]
-    InvalidChunkSize,
-    #[error("transaction {tx_id:?} has more chunks than ingress proof ranges can encode")]
-    ChunkCountTooLarge { tx_id: H256 },
-    #[error("proof {proof_index} is for another data commitment")]
-    ProofForAnotherCommitment { proof_index: usize },
-    #[error("proof {proof_index} names another transaction")]
-    ProofForAnotherTransaction { proof_index: usize },
-    #[error("transaction {tx_id:?} has invalid data size {data_size}")]
-    InvalidDataSize { tx_id: H256, data_size: u64 },
-    #[error("proof {proof_index} has an invalid chunk range")]
-    InvalidProofRange { proof_index: usize },
-    #[error("transaction {tx_id:?}'s data commitment has no proof group")]
-    MissingGroup { tx_id: H256 },
-    #[error("{count} extra proofs or proof groups follow the last transaction's group")]
-    ProofsAfterLastGroup { count: usize },
-    #[error("proof group {group_index} has {actual} proofs, above the limit {limit}")]
-    GroupTooLarge {
-        group_index: usize,
-        actual: usize,
-        limit: usize,
-    },
-    #[error("proof {proof_index} in group {group_index} is not canonically sorted")]
-    ProofsNotSorted {
-        group_index: usize,
-        proof_index: usize,
-    },
-    #[error("proofs {first_proof_index} and {second_proof_index} overlap for one signer")]
-    OverlappingProofsForSigner {
-        first_proof_index: usize,
-        second_proof_index: usize,
-    },
-    #[error(
-        "proof group {group_index} has {count} proofs from signer {signer:?}, above the limit {limit}"
-    )]
-    TooManyProofsForSigner {
-        group_index: usize,
-        signer: IrysAddress,
-        count: usize,
-        limit: usize,
-    },
-    #[error("expected {expected} proof signers but found {actual}")]
-    SignerCountMismatch { expected: usize, actual: usize },
-    #[error("expected {expected} slot-assignee entries but found {actual}")]
-    SlotAssigneeCountMismatch { expected: usize, actual: usize },
-    #[error("slot {slot_index} has {found} eligible assignee proofs but requires {required}")]
-    AssigneeRuleNotMet {
-        slot_index: u64,
-        found: usize,
-        required: usize,
-    },
-    #[error("chunk {chunk_index} has {found} covering proofs but requires {required}")]
-    ChunkUnderCovered {
-        chunk_index: u32,
-        found: usize,
-        required: usize,
-    },
-    #[error("proof {proof_index} in group {group_index} receives no credit")]
-    IdleProof {
-        group_index: usize,
-        proof_index: usize,
-    },
-    #[error("credited byte arithmetic overflowed")]
-    CreditOverflow,
+/// Coverage failures with the node's transaction and signer types.
+pub type CoverageRuleError = CoreCoverageRuleError<H256, IrysAddress>;
+
+fn proof_metas(proofs: impl AsRef<[IngressProof]>) -> Vec<ProofMeta<H256>> {
+    proofs
+        .as_ref()
+        .iter()
+        .map(|proof| ProofMeta {
+            tx_id: proof.tx_id,
+            data_root: proof.data_root.0,
+            data_size: proof.data_size,
+            chunk_start: proof.chunk_start,
+            chunk_end: proof.chunk_end,
+        })
+        .collect()
 }
 
 pub fn split_into_groups<'a>(
@@ -714,66 +616,30 @@ pub fn split_into_groups<'a>(
     geometry: &Geometry,
     max_proofs_per_tx: usize,
 ) -> Result<Vec<IngressProofGroup<'a>>, CoverageRuleError> {
-    let mut proof_cursor = 0_usize;
-    let mut groups = Vec::with_capacity(txs.len());
-    for (group_index, &(tx_id, data_root, data_size)) in txs.iter().enumerate() {
-        let chunk_count = geometry
-            .chunk_count(data_size)
-            .map_err(|_| CoverageRuleError::InvalidDataSize { tx_id, data_size })?;
-        let Some(first_proof) = proofs.get(proof_cursor) else {
-            return Err(CoverageRuleError::MissingGroup { tx_id });
-        };
-        if first_proof.tx_id != tx_id {
-            return Err(CoverageRuleError::ProofForAnotherTransaction {
-                proof_index: proof_cursor,
-            });
-        }
-        if first_proof.data_root != data_root || first_proof.data_size != data_size {
-            return Err(CoverageRuleError::ProofForAnotherCommitment {
-                proof_index: proof_cursor,
-            });
-        }
-
-        let group_start = proof_cursor;
-        while let Some(proof) = proofs.get(proof_cursor) {
-            if proof.tx_id != tx_id {
-                break;
-            }
-            if proof.data_root != data_root || proof.data_size != data_size {
-                return Err(CoverageRuleError::ProofForAnotherCommitment {
-                    proof_index: proof_cursor,
-                });
-            }
-            if proof.chunk_start >= proof.chunk_end || proof.chunk_end > chunk_count {
-                return Err(CoverageRuleError::InvalidProofRange {
-                    proof_index: proof_cursor,
-                });
-            }
-            proof_cursor += 1;
-        }
-        let actual = proof_cursor - group_start;
-        if actual > max_proofs_per_tx {
-            return Err(CoverageRuleError::GroupTooLarge {
-                group_index,
-                actual,
-                limit: max_proofs_per_tx,
-            });
-        }
-        groups.push(IngressProofGroup {
+    let metas = proof_metas(proofs);
+    let specs = txs
+        .iter()
+        .map(|&(tx_id, data_root, data_size)| TxSpec {
             tx_id,
-            tx_index: group_index,
-            data_root,
+            data_root: data_root.0,
             data_size,
-            proofs: Cow::Borrowed(&proofs[group_start..proof_cursor]),
-        });
-    }
-
-    if proof_cursor != proofs.len() {
-        return Err(CoverageRuleError::ProofsAfterLastGroup {
-            count: proofs.len() - proof_cursor,
-        });
-    }
-    Ok(groups)
+        })
+        .collect::<Vec<_>>();
+    let spans =
+        core_split_into_groups::<_, IrysAddress>(&metas, &specs, geometry, max_proofs_per_tx)?;
+    Ok(spans
+        .into_iter()
+        .map(|span| {
+            let (tx_id, data_root, data_size) = txs[span.tx_index];
+            IngressProofGroup {
+                tx_id,
+                tx_index: span.tx_index,
+                data_root,
+                data_size,
+                proofs: Cow::Borrowed(&proofs[span.start..span.end]),
+            }
+        })
+        .collect())
 }
 
 pub fn check_group_order(
@@ -782,53 +648,8 @@ pub fn check_group_order(
     signers: &[IrysAddress],
     max_proofs_per_signer: usize,
 ) -> Result<(), CoverageRuleError> {
-    if signers.len() != group.proofs.len() {
-        return Err(CoverageRuleError::SignerCountMismatch {
-            expected: group.proofs.len(),
-            actual: signers.len(),
-        });
-    }
-
-    for proof_index in 1..group.proofs.len() {
-        let previous = (&group.proofs[proof_index - 1], signers[proof_index - 1]);
-        let current = (&group.proofs[proof_index], signers[proof_index]);
-        if (current.0.chunk_start, current.1) <= (previous.0.chunk_start, previous.1) {
-            return Err(CoverageRuleError::ProofsNotSorted {
-                group_index,
-                proof_index,
-            });
-        }
-    }
-
-    let mut ranges_by_signer = BTreeMap::<IrysAddress, Vec<(u32, u32, usize)>>::new();
-    for (proof_index, (proof, signer)) in group.proofs.iter().zip(signers).enumerate() {
-        ranges_by_signer.entry(*signer).or_default().push((
-            proof.chunk_start,
-            proof.chunk_end,
-            proof_index,
-        ));
-    }
-    for (signer, ranges) in &mut ranges_by_signer {
-        if ranges.len() > max_proofs_per_signer {
-            return Err(CoverageRuleError::TooManyProofsForSigner {
-                group_index,
-                signer: *signer,
-                count: ranges.len(),
-                limit: max_proofs_per_signer,
-            });
-        }
-        ranges.sort_unstable();
-        for adjacent in ranges.windows(2) {
-            if adjacent[1].0 < adjacent[0].1 {
-                return Err(CoverageRuleError::OverlappingProofsForSigner {
-                    first_proof_index: adjacent[0].2,
-                    second_proof_index: adjacent[1].2,
-                });
-            }
-        }
-    }
-
-    Ok(())
+    let metas = proof_metas(&group.proofs);
+    core_check_group_order(group_index, &metas, signers, max_proofs_per_signer)
 }
 
 pub fn ingress_proof_credit_order_key(signer: IrysAddress, tx_id: H256) -> [u8; 32] {
@@ -843,34 +664,8 @@ pub(crate) fn coverage_segments(
     group: &IngressProofGroup<'_>,
     slot_ranges: &[SlotRange],
 ) -> Vec<(u32, u32)> {
-    if chunk_count == 0 {
-        return Vec::new();
-    }
-
-    let mut boundaries = Vec::with_capacity(2 + group.proofs.len() * 2 + slot_ranges.len() * 2);
-    boundaries.extend([0, chunk_count]);
-    for proof in group.proofs.iter() {
-        if proof.chunk_start <= chunk_count {
-            boundaries.push(proof.chunk_start);
-        }
-        if proof.chunk_end <= chunk_count {
-            boundaries.push(proof.chunk_end);
-        }
-    }
-    for slot_range in slot_ranges {
-        if slot_range.chunk_start <= chunk_count {
-            boundaries.push(slot_range.chunk_start);
-        }
-        if slot_range.chunk_end <= chunk_count {
-            boundaries.push(slot_range.chunk_end);
-        }
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
-    boundaries
-        .windows(2)
-        .filter_map(|bounds| (bounds[0] < bounds[1]).then_some((bounds[0], bounds[1])))
-        .collect()
+    let metas = proof_metas(&group.proofs);
+    core_coverage_segments(chunk_count, &metas, slot_ranges).collect()
 }
 
 pub fn credit_tx(
@@ -883,152 +678,34 @@ pub fn credit_tx(
     slot_assignees: &[BTreeSet<IrysAddress>],
     requirement: &CoverageRequirement,
 ) -> Result<Vec<u64>, CoverageRuleError> {
-    if chunk_size == 0 {
-        return Err(CoverageRuleError::InvalidChunkSize);
-    }
-    if signers.len() != group.proofs.len() {
-        return Err(CoverageRuleError::SignerCountMismatch {
-            expected: group.proofs.len(),
-            actual: signers.len(),
-        });
-    }
-    if requirement.required_assignee_counts.len() != slot_ranges.len() {
-        return Err(CoverageRuleError::SlotAssigneeCountMismatch {
-            expected: slot_ranges.len(),
-            actual: requirement.required_assignee_counts.len(),
-        });
-    }
-    if slot_assignees.len() != slot_ranges.len() {
-        return Err(CoverageRuleError::SlotAssigneeCountMismatch {
-            expected: slot_ranges.len(),
-            actual: slot_assignees.len(),
-        });
-    }
-
-    let chunk_count = u32::try_from(data_size.div_ceil(chunk_size))
-        .map_err(|_| CoverageRuleError::ChunkCountTooLarge { tx_id })?;
+    let metas = proof_metas(&group.proofs);
     let credit_keys = signers
         .iter()
         .map(|&signer| ingress_proof_credit_order_key(signer, tx_id))
         .collect::<Vec<_>>();
-    let mut credit_order = (0..group.proofs.len()).collect::<Vec<_>>();
-    credit_order.sort_unstable_by_key(|&proof_index| {
-        let proof = &group.proofs[proof_index];
-        (
-            Reverse(proof.chunk_end - proof.chunk_start),
-            credit_keys[proof_index],
-            proof_index,
-        )
-    });
-    let mut eligible_by_slot = Vec::with_capacity(slot_ranges.len());
-    for (slot_offset, (slot_range, assignees)) in slot_ranges.iter().zip(slot_assignees).enumerate()
-    {
-        let eligible = credit_order
-            .iter()
-            .copied()
-            .filter(|&proof_index| {
-                let proof = &group.proofs[proof_index];
-                assignees.contains(&signers[proof_index])
-                    && proof.chunk_start <= slot_range.chunk_start
-                    && proof.chunk_end >= slot_range.chunk_end
-            })
-            .collect::<Vec<_>>();
-        let required = requirement.required_assignee_counts[slot_offset];
-        if eligible.len() < required {
-            return Err(CoverageRuleError::AssigneeRuleNotMet {
-                slot_index: slot_range.slot_index,
-                found: eligible.len(),
-                required,
-            });
-        }
-        eligible_by_slot.push(eligible);
-    }
-
-    let mut credited_bytes = vec![0_u64; group.proofs.len()];
-    let mut next_slot_offset = 0_usize;
-    for (chunk_start, chunk_end) in coverage_segments(chunk_count, group, slot_ranges) {
-        let covering_count = group
-            .proofs
-            .iter()
-            .filter(|proof| proof.chunk_start <= chunk_start && proof.chunk_end >= chunk_end)
-            .count();
-        if covering_count < requirement.required_count {
-            return Err(CoverageRuleError::ChunkUnderCovered {
-                chunk_index: chunk_start,
-                found: covering_count,
-                required: requirement.required_count,
-            });
-        }
-
-        while slot_ranges
-            .get(next_slot_offset)
-            .is_some_and(|slot_range| slot_range.chunk_end <= chunk_start)
-        {
-            next_slot_offset += 1;
-        }
-        let slot_offset = slot_ranges.get(next_slot_offset).and_then(|slot_range| {
-            (slot_range.chunk_start <= chunk_start && slot_range.chunk_end >= chunk_end)
-                .then_some(next_slot_offset)
-        });
-        let mut selected = Vec::with_capacity(requirement.required_count);
-        let mut is_selected = vec![false; group.proofs.len()];
-        if let Some(slot_offset) = slot_offset {
-            for &proof_index in eligible_by_slot[slot_offset]
-                .iter()
-                .take(requirement.required_assignee_counts[slot_offset])
-            {
-                selected.push(proof_index);
-                is_selected[proof_index] = true;
-            }
-        }
-
-        for &proof_index in &credit_order {
-            let proof = &group.proofs[proof_index];
-            if selected.len() == requirement.required_count {
-                break;
-            }
-            if !is_selected[proof_index]
-                && proof.chunk_start <= chunk_start
-                && proof.chunk_end >= chunk_end
-            {
-                selected.push(proof_index);
-                is_selected[proof_index] = true;
-            }
-        }
-
-        let start_byte = u64::from(chunk_start)
-            .checked_mul(chunk_size)
-            .ok_or(CoverageRuleError::CreditOverflow)?;
-        let end_byte = u64::from(chunk_end)
-            .checked_mul(chunk_size)
-            .ok_or(CoverageRuleError::CreditOverflow)?
-            .min(data_size);
-        let segment_bytes = end_byte
-            .checked_sub(start_byte)
-            .ok_or(CoverageRuleError::CreditOverflow)?;
-        for proof_index in selected {
-            credited_bytes[proof_index] = credited_bytes[proof_index]
-                .checked_add(segment_bytes)
-                .ok_or(CoverageRuleError::CreditOverflow)?;
-        }
-    }
-
-    Ok(credited_bytes)
+    let assignee_vecs = slot_assignees
+        .iter()
+        .map(|set| set.iter().copied().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let assignee_slices = assignee_vecs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    core_credit_tx(
+        tx_id,
+        data_size,
+        chunk_size,
+        &metas,
+        signers,
+        &credit_keys,
+        slot_ranges,
+        &assignee_slices,
+        requirement,
+    )
 }
 
 pub fn check_no_idle_proofs(
     group_index: usize,
     credited_bytes: &[u64],
 ) -> Result<(), CoverageRuleError> {
-    for (proof_index, &credited) in credited_bytes.iter().enumerate() {
-        if credited == 0 {
-            return Err(CoverageRuleError::IdleProof {
-                group_index,
-                proof_index,
-            });
-        }
-    }
-    Ok(())
+    core_check_no_idle_proofs(group_index, credited_bytes)
 }
 
 pub fn coverage_rewards(
@@ -1037,57 +714,8 @@ pub fn coverage_rewards(
     data_size: u64,
     pool: U256,
 ) -> eyre::Result<Vec<U256>> {
-    let expected_bytes = u128::try_from(required_count)?
-        .checked_mul(u128::from(data_size))
-        .ok_or_else(|| eyre::eyre!("required credited byte total overflow"))?;
-    eyre::ensure!(
-        expected_bytes > 0,
-        "required credited byte total must be nonzero"
-    );
-    let actual_bytes = credited_bytes.iter().try_fold(0_u128, |sum, &bytes| {
-        sum.checked_add(u128::from(bytes))
-            .ok_or_else(|| eyre::eyre!("credited byte total overflow"))
-    })?;
-    eyre::ensure!(
-        actual_bytes == expected_bytes,
-        "credited bytes total {actual_bytes} does not equal required total {expected_bytes}"
-    );
-
-    let denominator = U256::from(expected_bytes);
-    let mut rewards = Vec::with_capacity(credited_bytes.len());
-    let mut allocated = U256::from(0);
-    for &bytes in credited_bytes {
-        let reward = pool
-            .checked_mul(U256::from(bytes))
-            .ok_or_else(|| eyre::eyre!("ingress reward multiplication overflow"))?
-            / denominator;
-        allocated = allocated
-            .checked_add(reward)
-            .ok_or_else(|| eyre::eyre!("ingress reward sum overflow"))?;
-        rewards.push(reward);
-    }
-
-    let remainder = pool
-        .checked_sub(allocated)
-        .ok_or_else(|| eyre::eyre!("ingress reward allocation exceeds the pool"))?;
-    // The remainder is less than one base unit per credited proof. It goes to the
-    // first credited proof in list order (chunk_start, signer) on purpose: a fixed
-    // rule that producer and validators derive the same way.
-    let first_credited = credited_bytes
-        .iter()
-        .position(|&bytes| bytes > 0)
-        .ok_or_else(|| eyre::eyre!("at least one proof must receive credit"))?;
-    rewards[first_credited] = rewards[first_credited]
-        .checked_add(remainder)
-        .ok_or_else(|| eyre::eyre!("ingress reward remainder overflow"))?;
-    let total = rewards
-        .iter()
-        .try_fold(U256::from(0), |sum, reward| -> eyre::Result<U256> {
-            sum.checked_add(*reward)
-                .ok_or_else(|| eyre::eyre!("total ingress reward overflow"))
-        })?;
-    eyre::ensure!(total == pool, "ingress rewards do not sum to the pool");
-    Ok(rewards)
+    let rewards = coverage_rewards_u256_limbs(credited_bytes, required_count, data_size, pool.0)?;
+    Ok(rewards.into_iter().map(U256).collect())
 }
 
 #[cfg(test)]

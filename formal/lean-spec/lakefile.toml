@@ -1,0 +1,16 @@
+name = "irys"
+version = "0.1.0"
+defaultTargets = ["Spec", "DiskLane", "IngressSweep", "Packing"]
+moreLeanArgs = ["-DwarningAsError=true"]
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_lib]]
+name = "DiskLane"
+
+[[lean_lib]]
+name = "IngressSweep"
+
+[[lean_lib]]
+name = "Packing"

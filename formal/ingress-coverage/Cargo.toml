@@ -1,0 +1,16 @@
+[package]
+name = "ingress-coverage"
+version = "0.1.0"
+edition = "2024"
+license = "MIT/Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+irys-data-tree = { path = "../../crates/data-tree", default-features = false }
+irys-ingress-coverage = { path = "../../crates/ingress-coverage" }
+ruint = { version = "1.12.3", features = ["alloc"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

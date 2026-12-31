@@ -1,0 +1,19 @@
+[package]
+name = "irys-rlp-version"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+alloy-rlp.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+workspace-hack.workspace = true
+
+[lints]
+workspace = true

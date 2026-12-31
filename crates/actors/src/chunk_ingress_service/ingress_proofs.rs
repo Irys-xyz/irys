@@ -11,6 +11,7 @@ use irys_database::{cached_data_root_by_commitment, ingress_proofs_by_tx_signer}
 use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, StorageModule, StorageModulesReadGuard,
 };
+pub(crate) use irys_fission_math::next_block_can_include_anchor;
 use irys_types::irys::IrysSigner;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
@@ -1008,9 +1009,10 @@ pub(crate) fn select_migrated_anchor(
 /// A transaction confirmed at the tip migrates `block_migration_depth` blocks
 /// later. The proof must stay inside the anchor window until then.
 pub(crate) fn min_signing_anchor_height(tip_height: u64, config: &Config) -> u64 {
-    crate::tx_selector::helpers::min_ingress_proof_anchor_height(
-        tip_height.saturating_add(u64::from(config.consensus.block_migration_depth)),
-        config,
+    irys_fission_math::min_signing_anchor_height(
+        tip_height,
+        u64::from(config.consensus.block_migration_depth),
+        u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth),
     )
 }
 
@@ -1915,16 +1917,6 @@ pub fn gossip_ingress_proof(
             warn!(proof.data_root = ?ingress_proof.data_root, "Generated ingress proof anchor invalid (not gossiped): {e}");
         }
     }
-}
-
-/// The block after `live_tip` includes `anchor_height` when
-/// `live_tip + 1 <= anchor_height + expiry_depth`.
-pub(crate) fn next_block_can_include_anchor(
-    live_tip: u64,
-    anchor_height: u64,
-    expiry_depth: u64,
-) -> bool {
-    live_tip.saturating_add(1) <= anchor_height.saturating_add(expiry_depth)
 }
 
 /// Loads the exact gap-free compact leaf sequence for a confirmed commitment.
