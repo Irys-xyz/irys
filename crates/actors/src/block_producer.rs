@@ -1677,15 +1677,15 @@ pub trait BlockProdStrategy {
                 txs,
                 &data_tree_geometry,
             )
-                    .map_err(|error| {
-                        let reason = match error {
-                            irys_types::data_tree::TxRootError::ChunkRangeOverflow { .. } => {
-                                "ledger_chunk_total_overflow"
-                            }
-                            _ => "invalid_tx_entry",
-                        };
-                        BlockProductionError::recoverable(reason)(error)
-                    })?;
+            .map_err(|error| {
+                let reason = match error {
+                    irys_types::data_tree::TxRootError::ChunkRangeOverflow { .. } => {
+                        "ledger_chunk_total_overflow"
+                    }
+                    _ => "invalid_tx_entry",
+                };
+                BlockProductionError::recoverable(reason)(error)
+            })?;
             let total_chunks = parent_total_chunks
                 .checked_add(block_chunks)
                 .ok_or_else(|| {

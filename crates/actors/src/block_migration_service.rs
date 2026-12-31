@@ -1163,7 +1163,8 @@ impl BlockMigrationService {
             if txs.is_empty() {
                 continue;
             }
-            match DataTransactionLedger::tx_root_leaves(dl.ledger_id, txs, &self.data_tree_geometry) {
+            match DataTransactionLedger::tx_root_leaves(dl.ledger_id, txs, &self.data_tree_geometry)
+            {
                 Ok(leaves) => tx_root_leaves.push((dl.ledger_id, leaves)),
                 Err(error) => warn!(
                     block.hash = %header.block_hash,

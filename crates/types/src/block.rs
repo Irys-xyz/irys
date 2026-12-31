@@ -1084,8 +1084,9 @@ pub struct DataTransactionLedger {
 impl DataTransactionLedger {
     /// Return the hash of one transaction entry in a ledger `tx_root`.
     ///
-    /// The tagged-hash message is `be32(ledger_id) || tx.id || data_root ||
-    /// be64(data_size) || be64(prefix_size) || metadata_format`.
+    /// The tagged-hash message is `be32(ledger_id) || tx.id ||
+    /// data_commitment(geometry, data_root, data_size) || be64(data_size) ||
+    /// be64(prefix_size) || metadata_format`.
     ///
     /// This tx entry lets a receipt identify the transaction and its inclusion ledger from
     /// block-header data. A verifier does not need a transaction-header lookup or a
@@ -2882,9 +2883,8 @@ mod tests {
         let geom = irys_data_tree::Geometry::new(CHUNK_SZ, 4).unwrap();
         let geom_other_seg = irys_data_tree::Geometry::new(CHUNK_SZ, 2).unwrap();
         let geom_unit = irys_data_tree::Geometry::new(1, 1).unwrap();
-        let root_of = |lid, txs: &[DataTransactionHeader]| {
-            Dtl::merklize_tx_root(lid, txs, &geom).unwrap().0
-        };
+        let root_of =
+            |lid, txs: &[DataTransactionHeader]| Dtl::merklize_tx_root(lid, txs, &geom).unwrap().0;
 
         // Independent tagged-hash check for tx_entry_hash (commits DataCommitment).
         let tx = receipt_tx(1, 0x0102_0304_0506_0708);
@@ -2915,10 +2915,7 @@ mod tests {
 
         // Empty ledger yields H256::zero().
         assert_eq!(root_of(0, &[]), H256::zero());
-        assert_eq!(
-            Dtl::compute_tx_root(0, &[], &geom).unwrap(),
-            H256::zero()
-        );
+        assert_eq!(Dtl::compute_tx_root(0, &[], &geom).unwrap(), H256::zero());
 
         // Path verification across 10 transactions.
         let mut ten = vec![DataTransactionHeader::default(); 10];

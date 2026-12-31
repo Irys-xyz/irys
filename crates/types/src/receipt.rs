@@ -568,8 +568,7 @@ mod tests {
             })
             .collect();
         let lid = u32::from(ledger);
-        let (tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(lid, &txs, &geo).unwrap();
+        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(lid, &txs, geo).unwrap();
         let dtl = DataTransactionLedger {
             ledger_id: lid,
             tx_root,
@@ -1734,8 +1733,7 @@ mod tests {
             let target_tx = &txs[target_idx];
             let submit_id = u32::from(Submit);
             let (tx_root, tx_proofs) =
-                DataTransactionLedger::merklize_tx_root(submit_id, &txs, &geometry)
-                    .unwrap();
+                DataTransactionLedger::merklize_tx_root(submit_id, &txs, &geometry).unwrap();
             let block_chunks = u64::from(tx0_tree.chunk_count())
                 + u64::from(target_tree.chunk_count())
                 + u64::from(other_tree.chunk_count());

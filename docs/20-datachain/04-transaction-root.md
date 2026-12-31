@@ -28,15 +28,17 @@ For transaction `tx` in `ledger_id`, define:
 entry = tagged_hash("irys/l1/tx-root/v1/tx-entry",
   be32(ledger_id)
   || tx.id[32]
-  || data_root[32]
+  || data_commitment[32]
   || be64(data_size)
   || be64(prefix_size)
   || u8(metadata_format))
 ```
 
+where `data_commitment = data_commitment(geometry, data_root, data_size)`.
 The message is 85 bytes. The tagged hash uses the BIP-340 construction from
 the data-tree spec. The ledger ID makes Submit and Publish entries different.
-The chunk size is trusted consensus geometry. It is not part of this message.
+The consensus geometry (`chunk_size` and `segments_per_chunk`) comes from
+trusted configuration and is bound into `data_commitment`.
 
 ## Prefix commitment decision
 

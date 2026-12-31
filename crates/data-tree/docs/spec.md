@@ -139,7 +139,7 @@ This table is the L1 data-tree name registry. The block header tags are in `docs
 | `irys/l1/ingress-root/v1/node` | `left ‖ right` (64 B) | every internal ingress-tree node |
 | `irys/l1/ingress-root/v1` | `range_root ‖ D ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B) | final ingress root: range tree, commitment, signer and half-open range `[chunk_start, chunk_end)` (start inclusive, end exclusive) |
 | `irys/l1/ingress-proof/v2/signature` | `be64(chain_id) ‖ tx_id[32] ‖ D[32] ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root[32] ‖ anchor[32]` (144 B) | signing digest of one ingress proof (§12.9). Not a tree node |
-| `irys/l1/tx-root/v1/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger transaction entry |
+| `irys/l1/tx-root/v1/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ D[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger transaction entry |
 | `irys/l1/tx-root/v1/leaf` | `value ‖ be64(width)` (40 B) | node `tx_root` Merkle sum leaf (§13) |
 | `irys/l1/tx-root/v1/node` | `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (80 B) | node `tx_root` Merkle sum node (§13) |
 | `irys/l1/tx-root/v1/count` | `inner_root ‖ be32(N)` (36 B when `N > 0`) | node `tx_root` count root (§13) |
@@ -162,8 +162,9 @@ ingress_proof_signing_digest(G, chain_id, tx_id, data_root, data_size,
     be64(chain_id) ‖ tx_id ‖ D ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root ‖ anchor)
     where D = data_commitment(G, data_root, data_size)
 tx_entry(...) = tagged_hash("irys/l1/tx-root/v1/tx-entry",
-    be32(ledger_id) ‖ tx.id ‖ data_root ‖ be64(data_size)
+    be32(ledger_id) ‖ tx.id ‖ D ‖ be64(data_size)
       ‖ be64(prefix_size) ‖ u8(metadata_format))
+    where D = data_commitment(G, data_root, data_size)
 ```
 
 Every message has fixed-width fields followed by at most one variable-length field, so it has one reading. The data-commitment message is 50 bytes. `Geometry::new` requires `chunk_size` to fit in `u64` and `segments_per_chunk` to be at most 256, so neither field truncates. The commitment binds its geometry. It does not authenticate geometry chosen by a consumer; the consumer gets geometry from a trusted source such as consensus configuration (§6).

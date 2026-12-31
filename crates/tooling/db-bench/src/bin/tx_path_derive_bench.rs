@@ -44,6 +44,7 @@ Rebuild one ledger tx path from consensus tables. Mining does not call this bina
 --prefetch LIST           Tx-header read threads per derive (rayon pool), e.g. 1,4,16,32. Default 1 (serial).
                           T>1 cold numbers are contention, not isolated cold reads.
 --chunk-size N            Ledger chunk size in bytes. Default 262144.
+--segments-per-chunk N    Data-tree segments per chunk (power of 2, 1..=256). Default 64.
 --ledgers LIST            publish,submit,one_year,thirty_day. Aliases: 0,1,10,20,one_month.
 --synthetic LIST          Tree widths. Default 10,100,1000,10000.
 --cold-only | --warm-only Default is both. Passing both flags is an error.
@@ -72,6 +73,8 @@ derive-real and derive-synthetic call the production derive.
 ";
 
 const DEFAULT_CHUNK: u64 = 262_144;
+const DEFAULT_SEGMENTS_PER_CHUNK: u32 =
+    irys_types::data_tree::Geometry::MAINNET.segments_per_chunk();
 const DEFAULT_SAMPLES: usize = 1000;
 const BUCKETS: [&str; 6] = ["1", "2-10", "11-100", "101-1000", "1001-10000", ">10000"];
 
@@ -88,6 +91,7 @@ struct Args {
     samples: usize,
     threads: usize,
     chunk_size: u64,
+    segments_per_chunk: u32,
     ledgers: Vec<DataLedger>,
     synthetic: Vec<usize>,
     /// Tx-header read threads per derive. 1 reads serially.
@@ -106,6 +110,7 @@ impl Default for Args {
             samples: DEFAULT_SAMPLES,
             threads: 1,
             chunk_size: DEFAULT_CHUNK,
+            segments_per_chunk: DEFAULT_SEGMENTS_PER_CHUNK,
             ledgers: vec![
                 DataLedger::Publish,
                 DataLedger::Submit,
@@ -179,10 +184,11 @@ fn run(args: &Args) -> eyre::Result<i32> {
         return Ok(2);
     }
     println!(
-        "samples={} threads={} chunk_size={} cold={} warm={}",
+        "samples={} threads={} chunk_size={} segments_per_chunk={} cold={} warm={}",
         args.samples,
         args.threads,
         args.chunk_size,
+        args.segments_per_chunk,
         u8::from(args.cold),
         u8::from(args.warm)
     );
@@ -250,6 +256,7 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
         let phase = |cold: bool, shared: Option<&DatabaseEnv>| {
             let selected = &selected;
             let chunk_size = args.chunk_size;
+            let segments_per_chunk = args.segments_per_chunk;
             measure(
                 &label,
                 cold,
@@ -259,7 +266,7 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                 disk.as_ref(),
                 true,
                 move |rng| {
-                    let geometry = bench_geometry(chunk_size)?;
+                    let geometry = bench_geometry(chunk_size, segments_per_chunk)?;
                     let (ledger, offset) = pick_offset(rng, selected)?;
                     let fresh;
                     let db = match shared {
@@ -366,7 +373,7 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                     disk.as_ref(),
                     true,
                     move |_rng| {
-                        let geometry = bench_geometry(args.chunk_size)?;
+                        let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
                         let fresh;
                         let db = match shared {
                             Some(db) => db,
@@ -1085,12 +1092,11 @@ fn prepared_block(
     block
 }
 
-fn bench_geometry(chunk_size: u64) -> eyre::Result<irys_types::data_tree::Geometry> {
-    use irys_types::data_tree::Geometry;
-    Geometry::new(chunk_size, Geometry::MAINNET.segments_per_chunk())
-        .or_else(|_| Geometry::new(chunk_size, Geometry::TESTING.segments_per_chunk()))
-        .or_else(|_| Geometry::new(chunk_size, 1))
-        .map_err(eyre::Report::new)
+fn bench_geometry(
+    chunk_size: u64,
+    segments_per_chunk: u32,
+) -> eyre::Result<irys_types::data_tree::Geometry> {
+    irys_types::data_tree::Geometry::new(chunk_size, segments_per_chunk).map_err(eyre::Report::new)
 }
 
 fn set_fixture_ledger(
@@ -1375,6 +1381,10 @@ fn apply_flag(
             mark_once(seen, "--chunk-size")?;
             args.chunk_size = parse_int(next_value(raw, index_at, flag)?, flag)?;
         }
+        "--segments-per-chunk" => {
+            mark_once(seen, "--segments-per-chunk")?;
+            args.segments_per_chunk = parse_int(next_value(raw, index_at, flag)?, flag)?;
+        }
         "--ledgers" => {
             mark_once(seen, "--ledgers")?;
             args.ledgers = parse_ledgers(next_value(raw, index_at, flag)?)?;
@@ -1492,6 +1502,7 @@ fn validate(args: &Args) -> eyre::Result<()> {
     if args.chunk_size == 0 {
         eyre::bail!("--chunk-size must be >= 1");
     }
+    bench_geometry(args.chunk_size, args.segments_per_chunk)?;
     Ok(())
 }
 
@@ -1648,6 +1659,8 @@ mod tests {
             vec!["--db", "/tmp/db", "--threads", "0"],
             vec!["--db", "/tmp/db", "--samples", "0"],
             vec!["--db", "/tmp/db", "--chunk-size", "0"],
+            vec!["--db", "/tmp/db", "--segments-per-chunk", "0"],
+            vec!["--db", "/tmp/db", "--segments-per-chunk", "3"],
             vec!["--db", "/tmp/a", "--db", "/tmp/b"],
             vec!["--not-a-flag"],
         ];

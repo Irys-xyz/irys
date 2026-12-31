@@ -569,12 +569,8 @@ pub fn derive_tx_path_synthetic_with(
     let headers = fetch_tx_headers(db, tx_ids, pool)?;
     let built = {
         let cpu_at = Instant::now();
-        let (tx_root, proof, block_chunks) = build_tx_root_proof(
-            DataLedger::Publish.get_id(),
-            &headers,
-            leaf_index,
-            geometry,
-        )?;
+        let (tx_root, proof, block_chunks) =
+            build_tx_root_proof(DataLedger::Publish.get_id(), &headers, leaf_index, geometry)?;
         cpu_nanos = fit_nanos(cpu_at.elapsed())?;
         let chosen = &headers[leaf_index];
         // The synthetic block's ledger starts at zero, so a later leaf's ledger
@@ -1269,9 +1265,15 @@ mod tests {
                 idx
             );
             assert_eq!(
-                derive_tx_path_at_offset_cached(&honest, &mut cache, DataLedger::Publish, off, &GEO)
-                    .unwrap()
-                    .tx_index,
+                derive_tx_path_at_offset_cached(
+                    &honest,
+                    &mut cache,
+                    DataLedger::Publish,
+                    off,
+                    &GEO
+                )
+                .unwrap()
+                .tx_index,
                 idx
             );
         }
@@ -1490,9 +1492,13 @@ mod tests {
             let mut accepted = Vec::new();
             for offset in start..bounds.end {
                 let (tx_index, tx_start) = assign_tx_index(&headers, &bounds, offset, CS).unwrap();
-                let (tx_root, proof, block_total) =
-                    build_tx_root_proof(DataLedger::Publish.get_id(), &headers, tx_index, &geometry)
-                        .unwrap();
+                let (tx_root, proof, block_total) = build_tx_root_proof(
+                    DataLedger::Publish.get_id(),
+                    &headers,
+                    tx_index,
+                    &geometry,
+                )
+                .unwrap();
                 assert_eq!(
                     (block_total, tx_root),
                     (chunk_total, merkle_root),

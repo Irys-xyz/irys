@@ -3162,11 +3162,13 @@ mod tests {
         previous_total_chunks: u64,
         txs: &[DataTransactionHeader],
     ) -> (IrysBlockHeader, IrysBlockHeader, u64) {
-        let cs = Geometry::TESTING.chunk_size();
         let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
-        let (tx_root, total_width) =
-            DataTransactionLedger::compute_tx_root_and_width(u32::from(ledger), txs, cs)
-                .expect("tx_root");
+        let (tx_root, total_width) = DataTransactionLedger::compute_tx_root_and_width(
+            u32::from(ledger),
+            txs,
+            &Geometry::TESTING,
+        )
+        .expect("tx_root");
         let parent = signed_four_ledger_v2_block(
             0,
             H256::zero(),
@@ -3318,7 +3320,8 @@ mod tests {
             ),
             make_ledger_tx(ledger, H256::repeat_byte(0x53), H256::repeat_byte(0xC3), cs),
         ];
-        let leaves = DataTransactionLedger::tx_root_leaves(ledger_id, &txs, cs).expect("leaves");
+        let leaves =
+            DataTransactionLedger::tx_root_leaves(ledger_id, &txs, &geometry).expect("leaves");
         let (parent, inclusion, _) = signed_four_ledger_v2_pair(ledger, 0, &txs);
         let block_hash = inclusion.block_hash();
 
@@ -3787,8 +3790,8 @@ mod tests {
         // `total_chunks` (shifting an unvalidated offset into expired slot 0)
         // must be rejected before checking expiry, falling back to tx headers
         // and still serving the live slot 1 range with 200 OK.
-        let mut corrupt_leaves =
-            DataTransactionLedger::tx_root_leaves(ledger_id, &txs, cs).expect("saved leaves");
+        let mut corrupt_leaves = DataTransactionLedger::tx_root_leaves(ledger_id, &txs, &geometry)
+            .expect("saved leaves");
         corrupt_leaves[0].width = 1;
         corrupt_leaves[1].width = 5;
         let corrupt_total = corrupt_leaves[0].width + corrupt_leaves[1].width;

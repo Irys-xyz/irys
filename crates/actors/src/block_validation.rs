@@ -11182,7 +11182,17 @@ mod tests {
                 ),
                 (
                     "last leaf end != total width",
-                    validate_poa_tx_path(root, &paths[2].proof, 2, 3, 2, 4, lid, &headers[2], &geom),
+                    validate_poa_tx_path(
+                        root,
+                        &paths[2].proof,
+                        2,
+                        3,
+                        2,
+                        4,
+                        lid,
+                        &headers[2],
+                        &geom,
+                    ),
                 ),
             ] {
                 let err = res.expect_err(label);

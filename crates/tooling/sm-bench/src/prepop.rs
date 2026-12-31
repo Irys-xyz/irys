@@ -21,7 +21,7 @@ use irys_types::{
 };
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const TX_CHUNKS: u64 = 32;
 const BATCH: u64 = 1024;
 const PREFIX: &[u8] = b"irys-sm-bench-prepop-v2";
