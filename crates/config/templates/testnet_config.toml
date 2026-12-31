@@ -45,22 +45,21 @@ bind_port = 30303
 
 [storage]
 # Does not set the fdatasync gap. That gap is min_durable_interval_ms.
-# 1 releases every short packed run at once. A busy disk does not wait
-# to join a neighbor. The code default is 100.
-num_writes_before_sync = 1
+# The code default is 512.
+num_writes_before_sync = 512
 # Seconds between completion rewrites of intervals.json. Write-ahead
 # Interrupted marks are still immediate. 0 rewrites on every sync.
 intervals_persist_secs = 30
 # HDD storage modules; 0 syncs on every gap.
-min_durable_interval_ms = 250
+min_durable_interval_ms = 2000
 # Pending bytes, in parts per thousand of the memory ceiling, above which
 # a durable point runs at once.
 # Crossing the line closes deferral until pending bytes fall to half of it.
 # The interval above is the longest wait while the disk lane can run.
 # A mining recall holds the lane until its pread returns.
-# 400 is about 26 MiB when the ceiling is 64 MiB. 1000 is the ceiling.
+# 800 is 80% of the pending-byte ceiling. 1000 is the ceiling.
 # 0 runs a point as soon as any byte is pending, except while a recall flush is owed.
-durable_headroom_permille = 400
+durable_headroom_permille = 800
 # Milliseconds a RocksDB index may leave a non-durable write unsynced.
 # The next synced write on that database, this backstop, or clean shutdown
 # makes it durable. 0 syncs on the backstop thread as soon as it wakes.
@@ -105,7 +104,7 @@ gpu_packing_batch_size = "auto"
 
 [cache]
 cache_clean_lag = 2
-max_cache_size_bytes = 10737418240  # 10 GB
+max_cache_size_bytes = 68719476736  # 64 GB
 
 
 [[oracles]]
