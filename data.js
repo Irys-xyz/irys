@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798633544531,
+  "lastUpdate": 1798737310777,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -30606,6 +30606,114 @@ window.BENCHMARK_DATA = {
           {
             "name": "apply_reset_seed",
             "value": 0.000089,
+            "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "602a5621274beea56c580864de23349f254d9dac",
+          "message": "refactor(database)!: harden V5 codecs, RocksDB ChunkIntervals, and fast V4->V5 migration (#2026)\n\n* refactor(database)!: harden V5 codecs, RocksDB ChunkIntervals, and fast V4->V5 migration\n\nRebase pre-freeze V5 database codec and RocksDB ChunkIntervals hardening directly onto master.\n\n- Keep mixed-format Layout::Legacy decoding in compact_row/ only for IrysBlockHeaders (avoiding a 2M-row startup rewrite).\n- Migrate IrysCommitments (V1/V2 -> storage-tagged V5) and IrysBlockIndexItems (34..=42B derived Compact -> fixed 44B DupSort) in crash-safe bounded batches under SafeNoSyncGuard, then clear cache and stamp V5.\n- Drop runtime Layout::Legacy from IrysCommitments (moving legacy V1/V2 commitment + index decoders to compact_row/legacy.rs).\n- Bind StorePairPreflight to canonical path, Unix (st_dev, st_ino), and MDBX txnid with writable-lock re-verification.\n- Harden all pre-freeze V5 codecs, manual version-byte IngressProof Compact, IrysTxRootLeaves 0x01 format byte + duplicate rejection, panic-free table decoders, and dedicated RocksDB Cf::ChunkIntervals.\n\n* fix(database): fstat open MDBX fd in preflight\n\n* perf(database): skip V1 ingress-proof header scan when no data txs exist\n\n* refactor(database): drop retired RocksDB column families on RW open\n\n* refactor(database): simplify and condense V5 migration, codecs, and RocksDB helpers",
+          "timestamp": "2026-12-31T16:55:54Z",
+          "tree_id": "9a56884604f5fcabfed7efd7fb5ffd31d79cef50",
+          "url": "https://github.com/Irys-xyz/irys/commit/602a5621274beea56c580864de23349f254d9dac"
+        },
+        "date": 1798737309096,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.00793,
+            "range": "± 0.000529",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.086459,
+            "range": "± 0.006157",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.800736,
+            "range": "± 0.063695",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 5.334257,
+            "range": "± 0.22773",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065671,
+            "range": "± 0.00069",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 658.300706,
+            "range": "± 8.758612",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 911.908263,
+            "range": "± 50.921694",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090416,
+            "range": "± 0.000529",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 915.456975,
+            "range": "± 7.227979",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1182.289723,
+            "range": "± 6.572394",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.028332,
+            "range": "± 0.000666",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.528659,
+            "range": "± 0.195019",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 177.315675,
+            "range": "± 0.337902",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000088,
             "range": "± 0",
             "unit": "ms/iter"
           }
