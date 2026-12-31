@@ -113,9 +113,9 @@ pub struct LedgerSpan {
 /// Classify a consensus schema stamp without reading a tx header.
 ///
 /// The stamp is not a layout proof. V3 and V4 use legacy untagged consensus
-/// rows and can hold data transactions from the old data tree or ingress proofs
-/// this binary rejects. V5 is the current stamp. A read-only tool refuses any
-/// non-V5 store. It does not migrate.
+/// rows and can hold data transactions from the old data tree this binary
+/// rejects. V5 is the current stamp. A read-only tool refuses any non-V5
+/// store. It does not migrate.
 pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
     match version {
         Some(5) => TxHeaderSchema {
@@ -125,7 +125,7 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
         Some(version @ (3..=4)) => TxHeaderSchema {
             readable: false,
             message: format!(
-                "schema V{version} is not the current layout. A V3 or V4 store uses legacy untagged consensus rows (and may hold data transactions or ingress proofs this binary rejects). A read-only open does not migrate."
+                "schema V{version} is not the current layout. A V3 or V4 store uses legacy untagged consensus rows (and may hold data transactions this binary rejects). A read-only open does not migrate."
             ),
         },
         Some(version) if version > 5 => TxHeaderSchema {

@@ -182,9 +182,8 @@ pub struct RocksTuning {
     /// `0` leaves the hook off. The call runs off the write lock, one at a time.
     pub small_file_compact_threshold: usize,
     /// `true`: 10-bit bloom on every family. `false`: only families whose
-    /// point or prefix lookups can miss. `DataRootPlacements` and
-    /// `ChunkOffsetsByContentHash` always use a 32-byte prefix bloom. A
-    /// whole-key bloom cannot answer those seeks.
+    /// point or prefix lookups can miss. `DataRootPlacements` always uses a
+    /// 32-byte prefix bloom. A whole-key bloom cannot answer those seeks.
     /// Does not change `partition_filters`.
     pub bloom_all_families: bool,
     /// Bloom on `ChunkMetaByOffset`. A proof write reads the stored row first,
@@ -635,7 +634,13 @@ fn raise_default_env_threads(env: &rocksdb::Env, flush: i32, compaction: i32) {
     }
 }
 
-const CF_COUNT: usize = 7;
+const CF_COUNT: usize = 5;
+
+/// Column families retired from RocksDB v1 (`5.0.2` directories may still
+/// carry them on disk). Fresh directories never create them, read-only opens
+/// leave them untouched, and writable opens drop them permanently via
+/// `DB::drop_cf`.
+const RETIRED_CF_NAMES: [&str; 2] = ["PendingBodyMigrations", "ChunkOffsetsByContentHash"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cf {
@@ -643,18 +648,9 @@ enum Cf {
     /// and checksum.
     OffsetMeta,
     DataRoots,
-    /// Retired pending body migration queue (`PendingBodyMigrations`).
-    /// `DataSyncService` is the sole `Entropy -> Data` owner, so nothing
-    /// writes or reads this family. Opened lazily only when already present
-    /// on disk (e.g. `5.0.2` directories); writable open clears any stale rows.
-    Pending,
     Interval,
     /// Pure `MetadataKey` key-value pairs (4-byte little-endian keys).
     Metadata,
-    /// Retired content-hash index: content_hash (32 bytes) ‖ partition
-    /// offset (u32 big-endian), empty value. Opened lazily only when already
-    /// present on disk (e.g. `5.0.2` directories).
-    Content,
     /// Chunk-type interval rows (`start_u32_be` -> `end_u32_be ‖ chunk_type`).
     /// Additive RocksDB v1 family created on fresh directories and on first
     /// writable open of pre-upgrade `5.0.2` directories.
@@ -663,17 +659,6 @@ enum Cf {
 
 impl Cf {
     const ALL: [Self; CF_COUNT] = [
-        Self::OffsetMeta,
-        Self::DataRoots,
-        Self::Pending,
-        Self::Interval,
-        Self::Metadata,
-        Self::Content,
-        Self::ChunkIntervals,
-    ];
-
-    /// Live column families created for fresh RocksDB v1 directories.
-    const LIVE: [Self; 5] = [
         Self::OffsetMeta,
         Self::DataRoots,
         Self::Interval,
@@ -691,24 +676,13 @@ impl Cf {
         Self::Metadata,
     ];
 
-    /// Retired column families that are no longer created on fresh directories
-    /// and are opened lazily only when `DB::list_cf` reports they already exist
-    /// on disk (e.g. `5.0.2` directories).
-    const RETIRED: [Self; 2] = [Self::Pending, Self::Content];
-
-    const fn is_retired(self) -> bool {
-        matches!(self, Self::Pending | Self::Content)
-    }
-
     fn index(self) -> usize {
         match self {
             Self::OffsetMeta => 0,
             Self::DataRoots => 1,
-            Self::Pending => 2,
-            Self::Interval => 3,
-            Self::Metadata => 4,
-            Self::Content => 5,
-            Self::ChunkIntervals => 6,
+            Self::Interval => 2,
+            Self::Metadata => 3,
+            Self::ChunkIntervals => 4,
         }
     }
 
@@ -717,10 +691,8 @@ impl Cf {
         match self {
             Self::Interval => "PlacementIntervals",
             Self::DataRoots => "DataRootPlacements",
-            Self::Pending => "PendingBodyMigrations",
             Self::OffsetMeta => CHUNK_META_BY_OFFSET_CF,
             Self::Metadata => "Metadata",
-            Self::Content => "ChunkOffsetsByContentHash",
             Self::ChunkIntervals => "ChunkIntervals",
         }
     }
@@ -733,9 +705,9 @@ impl Cf {
     }
 
     /// A bloom can reject a miss. `bloom_all_families` forces one elsewhere.
-    /// Data-commitment and content reads always use a 32-byte prefix bloom.
+    /// Data-commitment reads always use a 32-byte prefix bloom.
     fn uses_bloom(self, tuning: &RocksTuning) -> bool {
-        matches!(self, Self::DataRoots | Self::Content)
+        matches!(self, Self::DataRoots)
             || tuning.bloom_all_families
             || (tuning.data_path_bloom && matches!(self, Self::OffsetMeta))
     }
@@ -1371,7 +1343,7 @@ impl RocksSubmoduleStore {
         // and does not write it. A missing row is not stamped on that open.
         refuse_unwritable_recovery(&path)?;
         let create_if_missing = !path.join("CURRENT").is_file();
-        let (db, stats) = open_db(
+        let (mut db, stats) = open_db(
             &path,
             &tuning,
             collect_stats,
@@ -1386,7 +1358,7 @@ impl RocksSubmoduleStore {
         let chunk_intervals_authoritative = read_feature_flags(&db)?
             .is_some_and(|flags| (flags.incompat & ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) != 0);
         ensure_schema_row(&db, &path)?;
-        clear_retired_families(&db, &path)?;
+        drop_retired_families(&mut db, &path)?;
         let marker = path.join(SCHEMA_FILE);
         if !marker.exists() {
             write_schema_marker_file(&path, SUBMODULE_SCHEMA_ROCKS_V1)?;
@@ -1769,9 +1741,7 @@ impl RocksSubmoduleStore {
     pub fn flush_and_compact(&self) -> eyre::Result<()> {
         let _guard = self.lock_write();
         for cf in families() {
-            let Some(handle) = cf_handle_if_present(&self.db, cf)? else {
-                continue;
-            };
+            let handle = cf_handle(&self.db, cf)?;
             self.db.flush_cf(handle).wrap_err("flush column family")?;
             self.db
                 .compact_range_cf(handle, None::<&[u8]>, None::<&[u8]>);
@@ -1821,9 +1791,7 @@ impl RocksSubmoduleStore {
             Ok(())
         };
         for cf in families() {
-            if let Some(handle) = cf_handle_if_present(&self.db, cf)? {
-                add_cf(handle)?;
-            }
+            add_cf(cf_handle(&self.db, cf)?)?;
         }
         if let Some(handle) = self.db.cf_handle("default") {
             add_cf(handle)?;
@@ -2020,9 +1988,7 @@ impl RocksSubmoduleStore {
     fn flush_memtables(&self) -> eyre::Result<()> {
         let _guard = self.lock_write();
         for cf in families() {
-            let Some(handle) = cf_handle_if_present(&self.db, cf)? else {
-                continue;
-            };
+            let handle = cf_handle(&self.db, cf)?;
             self.db.flush_cf(handle).wrap_err("flush column family")?;
         }
         Ok(())
@@ -2067,9 +2033,7 @@ impl RocksSubmoduleStore {
     #[cfg(test)]
     fn disable_auto_compaction(&self) -> eyre::Result<()> {
         for cf in families() {
-            let Some(handle) = cf_handle_if_present(&self.db, cf)? else {
-                continue;
-            };
+            let handle = cf_handle(&self.db, cf)?;
             self.db
                 .set_options_cf(handle, &[("disable_auto_compactions", "true")])
                 .wrap_err("disable auto compaction")?;
@@ -2081,9 +2045,8 @@ impl RocksSubmoduleStore {
     ///
     /// An interval that is not awaiting info has a data-commitment row with the
     /// same end, tx start, and data size, and that row names the interval.
-    /// A data-path key lies inside an interval. The retired pending-body and
-    /// content-hash families are empty. An interval that still awaits its
-    /// info is a finding: a finished write fills it.
+    /// A data-path key lies inside an interval. An interval that still awaits
+    /// its info is a finding: a finished write fills it.
     pub fn audit_index(&self) -> eyre::Result<Vec<String>> {
         let snap = self.db.snapshot();
         let mut intervals = std::collections::BTreeMap::<u32, records::PlacementRecord>::new();
@@ -2196,27 +2159,13 @@ impl RocksSubmoduleStore {
                 }
             }
         }
-        if cf_has_key(&self.db, &snap, Cf::Pending)? {
-            findings.push("retired pending-body-migration family holds a row".to_string());
-        }
-        if cf_has_key(&self.db, &snap, Cf::Content)? {
-            findings.push("retired content-hash family holds a row".to_string());
-        }
         Ok(findings)
     }
 
-    /// Visible keys in the retired `PendingBodyMigrations` family.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn retired_pending_body_migration_count(&self) -> eyre::Result<usize> {
-        self.cf_key_count(Cf::Pending)
-    }
-
     /// Visible keys. Does not read values. A range tombstone hides its span.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     fn cf_key_count(&self, cf: Cf) -> eyre::Result<usize> {
-        let Some(handle) = cf_handle_if_present(&self.db, cf)? else {
-            return Ok(0);
-        };
+        let handle = cf_handle(&self.db, cf)?;
         let snap = self.db.snapshot();
         let mut iter = snap.raw_iterator_cf_opt(handle, full_scan_options());
         iter.seek_to_first();
@@ -2787,7 +2736,7 @@ fn open_db(
     resources: Option<&RocksResources>,
     create_if_missing: bool,
     create_missing_cfs: bool,
-    present_retired: &[Cf],
+    present_retired: &[&'static str],
     extra_families: &[String],
 ) -> eyre::Result<(DB, Option<Arc<Options>>)> {
     let cache = open_cache(tuning, resources);
@@ -2858,16 +2807,23 @@ fn open_cache(tuning: &RocksTuning, resources: Option<&RocksResources>) -> rocks
 fn user_column_families(
     cache: &rocksdb::Cache,
     tuning: &RocksTuning,
-    present_retired: &[Cf],
+    present_retired: &[&'static str],
     extra_families: &[String],
 ) -> Vec<rocksdb::ColumnFamilyDescriptor> {
-    let mut families: Vec<_> = Cf::LIVE
+    let mut families: Vec<_> = Cf::ALL
         .into_iter()
-        .chain(present_retired.iter().copied())
         .map(|cf| {
             rocksdb::ColumnFamilyDescriptor::new(cf.name(), column_options(cache, cf, tuning))
         })
         .collect();
+    // Retired families still present on a pre-upgrade `5.0.2` directory are
+    // opened with minimal default options only so `drop_retired_families` can
+    // permanently drop them via `DB::drop_cf`.
+    for &name in present_retired {
+        let mut opts = Options::default();
+        opts.set_disable_auto_compactions(true);
+        families.push(rocksdb::ColumnFamilyDescriptor::new(name, opts));
+    }
     // The binding opens "default" with a private 32 MiB cache when this list
     // omits it. That cache would scale with the database count. Give it this
     // open's cache and write buffer instead. The family stays empty.
@@ -2922,7 +2878,7 @@ fn column_options(cache: &rocksdb::Cache, cf: Cf, tuning: &RocksTuning) -> Optio
     // and cannot answer it, so `whole_key_filtering` is off. A full scan
     // sets `total_order_seek`. A prefix seek sets `prefix_same_as_start`,
     // which is what consults this bloom.
-    if matches!(cf, Cf::DataRoots | Cf::Content) {
+    if matches!(cf, Cf::DataRoots) {
         table.set_whole_key_filtering(false);
     }
     if tuning.partition_filters {
@@ -2945,13 +2901,9 @@ fn column_options(cache: &rocksdb::Cache, cf: Cf, tuning: &RocksTuning) -> Optio
     };
     let mut opts = Options::default();
     opts.set_block_based_table_factory(&table);
-    if matches!(cf, Cf::DataRoots | Cf::Content) {
+    if matches!(cf, Cf::DataRoots) {
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(32));
         opts.set_memtable_whole_key_filtering(false);
-    }
-    // Keep one prefix memtable bloom per database. Each one reserves memory
-    // up front; the content family is retired, while data-commitment seeks are live.
-    if matches!(cf, Cf::DataRoots) {
         opts.set_memtable_prefix_bloom_ratio(0.1);
     }
     opts.set_compression_type(compression);
@@ -3161,7 +3113,7 @@ fn write_schema_marker_file(dir: &Path, text: &str) -> eyre::Result<()> {
 /// (`PendingBodyMigrations`, `ChunkOffsetsByContentHash`) are opened lazily
 /// only when already present on disk. Families that are not in this binary are
 /// returned in `unknown` so open can pass them to RocksDB.
-fn existing_families(path: &Path) -> eyre::Result<(Vec<Cf>, Vec<String>, bool)> {
+fn existing_families(path: &Path) -> eyre::Result<(Vec<&'static str>, Vec<String>, bool)> {
     if !path.join("CURRENT").is_file() {
         return Ok((Vec::new(), Vec::new(), false));
     }
@@ -3181,9 +3133,9 @@ fn existing_families(path: &Path) -> eyre::Result<(Vec<Cf>, Vec<String>, bool)> 
         );
     }
     let create_missing_cfs = !names.iter().any(|found| found == Cf::ChunkIntervals.name());
-    let present_retired: Vec<Cf> = Cf::RETIRED
+    let present_retired: Vec<&'static str> = RETIRED_CF_NAMES
         .into_iter()
-        .filter(|cf| names.iter().any(|found| found == cf.name()))
+        .filter(|&retired| names.iter().any(|found| found == retired))
         .collect();
     let mut unknown = Vec::new();
     for name in names {
@@ -3191,6 +3143,9 @@ fn existing_families(path: &Path) -> eyre::Result<(Vec<Cf>, Vec<String>, bool)> 
             continue;
         }
         if families().any(|cf| cf.name() == name) {
+            continue;
+        }
+        if RETIRED_CF_NAMES.contains(&name.as_str()) {
             continue;
         }
         unknown.push(name);
@@ -3551,12 +3506,11 @@ fn upgrade_data_root_keyed_row(db: &DB, path: &Path) -> eyre::Result<()> {
 /// (`Cf::OffsetMeta`).
 ///
 /// Checksum-only offset rows (packed entropy) and retired bookkeeping families
-/// (`Cf::Pending`, `Cf::Content`) do not count as live data.
+/// (`PendingBodyMigrations`, `ChunkOffsetsByContentHash`) do not count as live
+/// data.
 fn rocks_has_data_rows(db: &DB) -> eyre::Result<bool> {
     for cf in [Cf::Interval, Cf::DataRoots] {
-        let Some(handle) = cf_handle_if_present(db, cf)? else {
-            continue;
-        };
+        let handle = cf_handle(db, cf)?;
         let mut iter = db.raw_iterator_cf_opt(handle, full_scan_options());
         iter.seek_to_first();
         if iter.valid() {
@@ -3599,42 +3553,29 @@ fn write_schema_row(db: &DB, path: &Path) -> eyre::Result<()> {
     }
 }
 
-/// Clear any stale pre-upgrade rows left in retired column families
-/// (`PendingBodyMigrations`, `ChunkOffsetsByContentHash`) on a writable open.
+/// Permanently drop any retired column families (`PendingBodyMigrations`,
+/// `ChunkOffsetsByContentHash`) from the RocksDB MANIFEST and disk on a
+/// writable open.
 ///
-/// No-op when all retired families are absent or already empty so steady-state
-/// opens do zero writes. Read-only opens never call this.
-fn clear_retired_families(db: &DB, path: &Path) -> eyre::Result<()> {
-    let mut batch = WriteBatch::new();
-    let mut cleared = Vec::new();
-    for cf in Cf::RETIRED {
-        let Some(handle) = cf_handle_if_present(db, cf)? else {
+/// No-op when all retired families are absent so steady-state opens do zero
+/// work. Read-only opens never call this.
+fn drop_retired_families(db: &mut DB, path: &Path) -> eyre::Result<()> {
+    let mut dropped = Vec::new();
+    for name in RETIRED_CF_NAMES {
+        if db.cf_handle(name).is_none() {
             continue;
-        };
-        let mut iter = db.raw_iterator_cf_opt(handle, full_scan_options());
-        iter.seek_to_last();
-        let last = iter.key().map(ToOwned::to_owned);
-        iter.status()
-            .wrap_err_with(|| format!("scan retired {} column family", cf.name()))?;
-        let Some(mut last_key) = last else {
-            continue;
-        };
-        // Bytewise comparator sorts `last_key || 0x00` strictly after `last_key`,
-        // so `[b"", end)` covers every existing key regardless of key width.
-        last_key.push(0);
-        batch.delete_range_cf(handle, Vec::<u8>::new(), last_key);
-        cleared.push(cf.name());
+        }
+        db.drop_cf(name)
+            .wrap_err_with(|| format!("drop retired {name} column family"))?;
+        dropped.push(name);
     }
-    if cleared.is_empty() {
-        return Ok(());
+    if !dropped.is_empty() {
+        tracing::info!(
+            path = %path.display(),
+            families = %dropped.join(","),
+            "dropped retired column families"
+        );
     }
-    db.write_opt(batch, &write_opts(true, false))
-        .wrap_err("clear retired column families")?;
-    tracing::info!(
-        path = %path.display(),
-        families = %cleared.join(","),
-        "cleared stale pre-upgrade rows from retired column families"
-    );
     Ok(())
 }
 
@@ -3773,16 +3714,6 @@ fn cf_handle(db: &DB, cf: Cf) -> eyre::Result<&rocksdb::ColumnFamily> {
         .ok_or_else(|| eyre::eyre!("missing column family {}", cf.name()))
 }
 
-fn cf_handle_if_present(db: &DB, cf: Cf) -> eyre::Result<Option<&rocksdb::ColumnFamily>> {
-    if let Some(handle) = db.cf_handle(cf.name()) {
-        Ok(Some(handle))
-    } else if cf.is_retired() {
-        Ok(None)
-    } else {
-        Err(eyre::eyre!("missing column family {}", cf.name()))
-    }
-}
-
 fn encode_key<K: Encode>(key: K) -> Vec<u8> {
     key.encode().as_ref().to_vec()
 }
@@ -3820,18 +3751,17 @@ fn offset_key_ends_span(key: &[u8], end: PartitionChunkOffset) -> eyre::Result<b
 
 /// Exclusive end of every key in `cf`.
 ///
-/// Offset families use a 4-byte big-endian key. Data-commitment and content keys
-/// are 36 bytes. The extra `0` sorts after the all-`0xFF` key of that width,
+/// Offset families use a 4-byte big-endian key. Data-commitment keys are
+/// 36 bytes. The extra `0` sorts after the all-`0xFF` key of that width,
 /// so the half-open range covers the last key. `clear` does not range-delete
 /// `Metadata`.
 fn full_cf_end(cf: Cf) -> Vec<u8> {
     match cf {
-        Cf::OffsetMeta | Cf::Pending | Cf::Interval | Cf::ChunkIntervals => {
+        Cf::OffsetMeta | Cf::Interval | Cf::ChunkIntervals => {
             exclusive_end_key(PartitionChunkOffset(u32::MAX))
         }
-        Cf::DataRoots | Cf::Content | Cf::Metadata => {
-            // Data-commitment keys and content-hash keys are 36 bytes. A 32-byte
-            // end sorts before them.
+        Cf::DataRoots | Cf::Metadata => {
+            // Data-commitment keys are 36 bytes. A 32-byte end sorts before them.
             let mut key = vec![0xFF; 36];
             key.push(0);
             key
@@ -3854,11 +3784,8 @@ fn stored_offset_meta(bytes: &[u8]) -> eyre::Result<OffsetMeta> {
 }
 
 /// `true` when the family has a key. Does not read the value.
-/// Returns `false` for absent retired families.
 fn cf_has_key(db: &DB, snap: &rocksdb::Snapshot<'_>, cf: Cf) -> eyre::Result<bool> {
-    let Some(handle) = cf_handle_if_present(db, cf)? else {
-        return Ok(false);
-    };
+    let handle = cf_handle(db, cf)?;
     let mut iter = snap.raw_iterator_cf_opt(handle, full_scan_options());
     iter.seek_to_first();
     let present = iter.key().is_some();
@@ -4478,9 +4405,7 @@ impl<'a> RocksWrite<'a> {
     ) -> eyre::Result<bool> {
         let mut batch = WriteBatch::new();
         for cf in families() {
-            let Some(handle) = cf_handle_if_present(self.db, cf)? else {
-                continue;
-            };
+            let handle = cf_handle(self.db, cf)?;
             // One range tombstone covers the family. A point delete per key
             // would read every value, including blobs, into this batch.
             // Dropping the family is not one batch: a crash can leave it missing.
@@ -6387,7 +6312,6 @@ mod tests {
         fn assert_clean(&self) -> eyre::Result<()> {
             let f = self.audit_index()?;
             assert!(f.is_empty(), "{f:?}");
-            assert_eq!(self.cf_key_count(Cf::Content)?, 0);
             Ok(())
         }
         fn assert_empty_data(&self) -> eyre::Result<()> {
@@ -6853,7 +6777,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_families_audit_and_content_cf_stays_empty() -> eyre::Result<()> {
+    fn retired_families_are_dropped_on_writable_open() -> eyre::Result<()> {
         let (_dir, path, store) = open_tmp("rocks_retired")?;
         store.place(0, 20, H256::repeat_byte(9), 0, 1, 0, &[])?;
         store.update(|tx| {
@@ -6868,13 +6792,11 @@ mod tests {
         assert_eq!(store.proof(4)?, Some(stored_proof(2)));
         store.update(|tx| tx.clear_paths_in_inclusive_range(off(9), off(9)))?;
         store.drop_presence_in_ranges(&[(off(4), off(4))])?;
-        assert_eq!(store.cf_key_count(Cf::Content)?, 0);
         store.update(|tx| {
             tx.add_full_data_path(off(4), stored_proof(1))?;
             tx.add_full_data_path(off(9), vec![7_u8; 32])
         })?;
         store.clear()?;
-        assert_eq!(store.cf_key_count(Cf::Content)?, 0);
 
         store.place(0, 7, H256::repeat_byte(4), 0, 1, 0, &[1])?;
         assert!(store.audit_index()?.is_empty());
@@ -6888,30 +6810,49 @@ mod tests {
             let fams: Vec<_> = Cf::ALL
                 .into_iter()
                 .map(|cf| rocksdb::ColumnFamilyDescriptor::new(cf.name(), reopen_opts(cf.name())))
+                .chain(
+                    RETIRED_CF_NAMES
+                        .into_iter()
+                        .map(|name| rocksdb::ColumnFamilyDescriptor::new(name, reopen_opts(name))),
+                )
                 .chain(std::iter::once(rocksdb::ColumnFamilyDescriptor::new(
                     rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
                     Options::default(),
                 )))
                 .collect();
             let db = DB::open_cf_descriptors(&db_opts, &path, fams)?;
+            db.put_cf(
+                db.cf_handle("ChunkOffsetsByContentHash").unwrap(),
+                [1_u8; 36],
+                [],
+            )?;
+            db.put_cf(
+                db.cf_handle("PendingBodyMigrations").unwrap(),
+                encode_key(off(1)),
+                [0_u8; 88],
+            )?;
             drop(db);
         }
         let store = open(&path)?;
-        store.put_raw(Cf::Content, &[1_u8; 36], &[], false)?;
-        store.put_raw(Cf::Pending, &encode_key(off(1)), &[0_u8; 88], false)?;
-        let f = store.audit_index()?;
-        assert!(f.iter().any(|l| l.contains("retired content-hash family")));
-        assert!(
-            f.iter()
-                .any(|l| l.contains("retired pending-body-migration family"))
-        );
+        assert!(store.audit_index()?.is_empty());
+        drop(store);
+
+        let listed = DB::list_cf(&Options::default(), &path)?;
+        for retired in RETIRED_CF_NAMES {
+            assert!(
+                !listed.iter().any(|n| n == retired),
+                "expected {retired} to be dropped, found {listed:?}"
+            );
+        }
+        let reopened = open(&path)?;
+        assert!(reopened.audit_index()?.is_empty());
         Ok(())
     }
 
     /// W4-F: Stale rows in retired `PendingBodyMigrations` are preserved by
-    /// read-only opens and durably cleared by writable opens without harming live data.
+    /// read-only opens and permanently dropped by writable opens without harming live data.
     #[test]
-    fn retired_pending_family_read_only_preserves_and_writable_open_clears() -> eyre::Result<()> {
+    fn retired_pending_family_read_only_preserves_and_writable_open_drops() -> eyre::Result<()> {
         let (_dir, path, store) = open_tmp("rocks_pending_upgrade")?;
         let stale = [
             encode_key(off(0)),
@@ -6927,17 +6868,20 @@ mod tests {
             let mut db_opts = Options::default();
             db_opts.create_if_missing(false);
             db_opts.create_missing_column_families(true);
-            let fams: Vec<_> = Cf::LIVE
+            let fams: Vec<_> = Cf::ALL
                 .into_iter()
-                .chain(std::iter::once(Cf::Pending))
                 .map(|cf| rocksdb::ColumnFamilyDescriptor::new(cf.name(), reopen_opts(cf.name())))
+                .chain(std::iter::once(rocksdb::ColumnFamilyDescriptor::new(
+                    "PendingBodyMigrations",
+                    reopen_opts("PendingBodyMigrations"),
+                )))
                 .chain(std::iter::once(rocksdb::ColumnFamilyDescriptor::new(
                     rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
                     Options::default(),
                 )))
                 .collect();
             let db = DB::open_cf_descriptors(&db_opts, &path, fams)?;
-            let handle = cf_handle(&db, Cf::Pending)?;
+            let handle = db.cf_handle("PendingBodyMigrations").unwrap();
             for (i, k) in stale.iter().enumerate() {
                 db.put_cf(handle, k, [i as u8; 88])?;
             }
@@ -6946,7 +6890,10 @@ mod tests {
 
         let ro_pending = |p: &Path| -> eyre::Result<Vec<Vec<u8>>> {
             let ro = open_db_read_only(p)?;
-            let mut it = ro.raw_iterator_cf_opt(&cf_handle(&ro, Cf::Pending)?, full_scan_options());
+            let Some(handle) = ro.cf_handle("PendingBodyMigrations") else {
+                return Ok(Vec::new());
+            };
+            let mut it = ro.raw_iterator_cf_opt(handle, full_scan_options());
             it.seek_to_first();
             let mut keys = Vec::new();
             while let Some(k) = it.key() {
@@ -6965,12 +6912,18 @@ mod tests {
 
         {
             let store = RocksSubmoduleStore::open(&path)?;
-            assert_eq!(store.cf_key_count(Cf::Pending)?, 0);
             store.assert_clean()?;
             assert!(store.placed(1)?.is_some());
             assert_eq!(store.proof(1)?, Some(stored_proof(1)));
         }
+        let listed = DB::list_cf(&Options::default(), &path)?;
+        assert!(
+            !listed.iter().any(|n| n == "PendingBodyMigrations"),
+            "PendingBodyMigrations should be dropped, found {listed:?}"
+        );
         assert!(ro_pending(&path)?.is_empty());
+        let reopened = RocksSubmoduleStore::open(&path)?;
+        reopened.assert_clean()?;
         Ok(())
     }
 
@@ -7428,7 +7381,6 @@ mod tests {
             assert!(store.meta(o)?.is_none());
         }
         assert!(store.proof(kept)?.is_some());
-        assert_eq!(store.cf_key_count(Cf::Content)?, 0);
         Ok(())
     }
 
@@ -8397,9 +8349,7 @@ mod tests {
         s.flush_memtables()?;
         assert_eq!(s.ingest_stats()?.flushes, flushed);
         for cf in families() {
-            if let Some(handle) = cf_handle_if_present(&s.db, cf)? {
-                s.db.compact_range_cf(handle, None::<&[u8]>, None::<&[u8]>);
-            }
+            s.db.compact_range_cf(cf_handle(&s.db, cf)?, None::<&[u8]>, None::<&[u8]>);
         }
         assert_eq!(s.ingest_stats()?.flushes, flushed);
         s.put_offset(2, 8)?;
@@ -8536,10 +8486,6 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(
-                (c.cf_key_count(Cf::Content)?, o.cf_key_count(Cf::Content)?),
-                (0, 0)
-            );
         }
 
         // 2. Small disjoint spans share 1 WAL commit; wide disjoint spans split across commits.
@@ -8598,7 +8544,6 @@ mod tests {
             } else {
                 assert!(s.proof(0)?.is_none());
             }
-            assert_eq!(s.cf_key_count(Cf::Content)?, 0);
 
             let full = (off(0), off(end));
             if retain {
@@ -8610,7 +8555,6 @@ mod tests {
                 assert!(s.proof(lim)?.is_none());
             }
             assert_eq!(s.subspan_proofs()?, vec![nbr]);
-            assert_eq!(s.cf_key_count(Cf::Content)?, 0);
         }
         Ok(())
     }
@@ -8860,18 +8804,22 @@ mod tests {
             )?;
             if with_pending {
                 db.put_cf(
-                    cf_handle(&db, Cf::Pending)?,
+                    db.cf_handle("PendingBodyMigrations").unwrap(),
                     0_u32.to_be_bytes(),
                     [0_u8; 56],
                 )?;
             }
             if with_content {
-                db.put_cf(cf_handle(&db, Cf::Content)?, [9_u8; 36], [])?;
+                db.put_cf(
+                    db.cf_handle("ChunkOffsetsByContentHash").unwrap(),
+                    [9_u8; 36],
+                    [],
+                )?;
             }
             drop(db);
             write_schema_marker_file(&p, SUBMODULE_SCHEMA_ROCKS_V1)?;
 
-            // Read-only inspection succeeds and does not mutate retired families.
+            // Read-only inspection succeeds and does not mutate or drop retired families.
             assert_eq!(
                 RocksSubmoduleStore::read_only_chunk_labels(&p)?,
                 ReadOnlyChunkLabels::LegacyNotMigrated
@@ -8879,11 +8827,21 @@ mod tests {
             {
                 let ro = open_db_read_only(&p)?;
                 let snap = ro.snapshot();
-                assert_eq!(cf_has_key(&ro, &snap, Cf::Pending)?, with_pending);
-                assert_eq!(cf_has_key(&ro, &snap, Cf::Content)?, with_content);
+                let raw_cf_has_key = |name: &str| -> eyre::Result<bool> {
+                    let handle = ro
+                        .cf_handle(name)
+                        .ok_or_else(|| eyre::eyre!("missing {name}"))?;
+                    let mut iter = snap.raw_iterator_cf_opt(handle, full_scan_options());
+                    iter.seek_to_first();
+                    let present = iter.key().is_some();
+                    iter.status()?;
+                    Ok(present)
+                };
+                assert_eq!(raw_cf_has_key("PendingBodyMigrations")?, with_pending);
+                assert_eq!(raw_cf_has_key("ChunkOffsetsByContentHash")?, with_content);
             }
 
-            // Writable open upgrades schema row, clears both retired families, and keeps entropy.
+            // Writable open upgrades schema row, permanently drops both retired families, and keeps entropy.
             let store = open(&p)?;
             assert_eq!(
                 store
@@ -8891,10 +8849,22 @@ mod tests {
                     .as_deref(),
                 Some(SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes())
             );
-            assert_eq!(store.retired_pending_body_migration_count()?, 0);
-            assert_eq!(store.cf_key_count(Cf::Content)?, 0);
             assert_eq!(store.meta(0)?.and_then(|m| m.crc), Some(0x1122_3344));
             assert!(store.audit_index()?.is_empty());
+            drop(store);
+
+            let listed = DB::list_cf(&Options::default(), &p)?;
+            for retired in RETIRED_CF_NAMES {
+                assert!(
+                    !listed.iter().any(|n| n == retired),
+                    "{label}: expected {retired} to be dropped, found {listed:?}"
+                );
+            }
+
+            // Reopening the upgraded directory works cleanly with zero audit findings.
+            let reopened = open(&p)?;
+            assert_eq!(reopened.meta(0)?.and_then(|m| m.crc), Some(0x1122_3344));
+            assert!(reopened.audit_index()?.is_empty());
         }
         Ok(())
     }

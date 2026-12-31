@@ -1347,17 +1347,17 @@ fn reverify_preflighted_consensus_and_read_version(
 /// A compatible V0 database runs each migration through V5.
 ///
 /// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
-/// The V4→V5 migration validates and rewrites legacy consensus rows (blocks and
-/// commitments) in place into the storage-tagged layout, clears all cache tables
-/// and `IngressProofSweepCursor` in the cache env, and stamps both environments
-/// `V5`. A cache already at V5 is kept intact. Consensus still before the cache
+/// The V4→V5 migration validates and rewrites legacy `IrysCommitments` (into the
+/// storage-tagged layout) and `IrysBlockIndexItems` (into the fixed 44-byte layout)
+/// in place, clears all cache tables and `IngressProofSweepCursor` in the cache env,
+/// and stamps both environments `V5` (retained legacy `IrysBlockHeaders` remain
+/// readable on demand). A cache already at V5 is kept intact. Consensus still before the cache
 /// split (`< V4`) cannot be paired with a V5 cache: the old rows live in the consensus env,
 /// and neither a copy nor a skip keeps both layouts. That pair is refused before any write.
 /// A missing cache version stamp after consensus is at CURRENT is acceptable:
 /// the operator may have intentionally deleted the cache database.
-/// A pre-V5 database with any confirmed data transaction or any block header carrying V1
-/// ingress proofs is rejected before either environment is changed. Every ledger is scanned
-/// because validators never enforced the producer rule that only Publish ledgers carry proofs.
+/// A pre-V5 database with any confirmed data transaction is rejected before either
+/// environment is changed.
 pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
@@ -1819,14 +1819,13 @@ mod v4_to_v5 {
     use reth_db::mdbx::Error as MdbxError;
     use reth_db_api::tables::{RawKey, RawTable, RawValue};
 
-    /// Cap on rows scanned per batch during in-place consensus table rewrite.
-    /// `BATCH_MAX_BYTES` is the real memory/batch bound; 100 000 lets small
-    /// ~1.66 KiB headers fill the 64 MiB budget (~38k rows/commit) while still
-    /// bounding scan-only passes over already-rewritten rows.
+    /// Cap on rows scanned per batch during in-place consensus table rewrites
+    /// (`IrysCommitments` and `IrysBlockIndexItems`). Bounds scan-only passes
+    /// over already-rewritten rows while letting small rows fill the byte budget.
     pub(super) const BATCH_MAX_ROWS: usize = 100_000;
     /// Cap on rewritten value bytes buffered per batch. Keeping buffered
     /// rewritten payloads within 64 MiB bounds upgrade memory usage regardless
-    /// of `BATCH_MAX_ROWS` (even when headers carry large proof payloads).
+    /// of `BATCH_MAX_ROWS`.
     pub(super) const BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

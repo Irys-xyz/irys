@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 /// The layout stores placements, inline data proofs, chunk checksums in the
 /// offset row, and chunk-type intervals in `ChunkIntervals`. The legacy
 /// `PendingBodyMigrations` and `ChunkOffsetsByContentHash` families are retired
-/// (omitted on fresh stores and cleared on writable upgrade). Any other
+/// (omitted on fresh stores and dropped on writable upgrade). Any other
 /// `rocks/SCHEMA` text is refused.
 ///
 /// The metadata row held the same text while placements were keyed by the
