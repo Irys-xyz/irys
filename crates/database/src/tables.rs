@@ -166,26 +166,56 @@ impl Compress for CompactLedgerIndexItem {
     }
 }
 
+pub(crate) fn decode_table_row<T, E: fmt::Display>(
+    table_value_type: &'static str,
+    value: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, E>,
+) -> Result<T, DatabaseError> {
+    decode(value).map_err(|reason| {
+        tracing::error!(
+            table_value_type,
+            buffer_len = value.len(),
+            %reason,
+            "malformed table row"
+        );
+        DatabaseError::Decode
+    })
+}
+
+macro_rules! impl_checked_compact_compression {
+    ($ty:ty, |$value:ident| $body:expr) => {
+        impl reth_db::table::Compress for $ty {
+            type Compressed = Vec<u8>;
+
+            fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+                let _ = reth_codecs::Compact::to_compact(self, buf);
+            }
+        }
+
+        impl reth_db::table::Decompress for $ty {
+            fn decompress(value: &[u8]) -> Result<Self, reth_db::DatabaseError> {
+                crate::tables::decode_table_row(stringify!($ty), value, |$value| $body)
+            }
+        }
+    };
+}
+pub(crate) use impl_checked_compact_compression;
+
 impl Decompress for CompactLedgerIndexItem {
     fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-        if value.len() != LEDGER_INDEX_ITEM_ENCODED_LEN {
-            tracing::error!(
-                table_value_type = "CompactLedgerIndexItem",
-                buffer_len = value.len(),
-                expected = LEDGER_INDEX_ITEM_ENCODED_LEN,
-                "malformed table row"
-            );
-            return Err(DatabaseError::Decode);
-        }
-        let ledger = DataLedger::decode(&value[0..4])?;
-        let total_chunks =
-            u64::from_be_bytes(value[4..12].try_into().map_err(|_| DatabaseError::Decode)?);
-        let tx_root = H256::from_slice(&value[12..44]);
-        Ok(Self(LedgerIndexItem {
-            total_chunks,
-            tx_root,
-            ledger,
-        }))
+        decode_table_row("CompactLedgerIndexItem", value, |value| {
+            let mut r = crate::compact_row::io::Reader::new(value);
+            let ledger = DataLedger::decode(&r.array::<4>()?)
+                .map_err(|_| crate::compact_row::error::fail("bad ledger id"))?;
+            let total_chunks = u64::from_be_bytes(r.array()?);
+            let tx_root = r.hash()?;
+            r.finish()?;
+            Ok::<_, crate::compact_row::error::RowError>(Self(LedgerIndexItem {
+                total_chunks,
+                tx_root,
+                ledger,
+            }))
+        })
     }
 }
 
@@ -199,120 +229,57 @@ fn block_header_min_compact_len() -> usize {
 
 /// Byte offset of `IngressProof`'s version byte: after the 24-byte dupsort subkey
 /// (`CachedIngressProof` has no flag header).
+#[cfg(test)]
 const CACHED_INGRESS_PROOF_VARIANT_OFFSET: usize = 24;
 /// `IngressProof`'s manual `Compact` impl writes `self.version()` (`2` for `V2`).
 const INGRESS_PROOF_V2_COMPACT_VARIANT: u8 = 2;
 
-impl Compress for CompactCachedIngressProof {
-    type Compressed = Vec<u8>;
-
-    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-        let _ = Compact::to_compact(self, buf);
+impl_checked_compact_compression!(CompactCachedIngressProof, |value| {
+    let mut r = crate::compact_row::io::Reader::new(value);
+    let address = r.addr()?;
+    let prefix_chunk_start = u32::from_be_bytes(r.array()?);
+    if r.u8()? != INGRESS_PROOF_V2_COMPACT_VARIANT {
+        return crate::compact_row::error::err("unsupported ingress proof variant");
     }
-}
-
-impl Decompress for CompactCachedIngressProof {
-    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-        let decode = || -> Result<Self, &'static str> {
-            let (prefix, rest) = value
-                .split_at_checked(CACHED_INGRESS_PROOF_VARIANT_OFFSET)
-                .ok_or("truncated ingress proof prefix")?;
-            let address = IrysAddress::from_slice(&prefix[..20]);
-            let prefix_chunk_start =
-                u32::from_be_bytes(prefix[20..24].try_into().map_err(|_| "prefix width")?);
-            let (&variant, body) = rest
-                .split_first()
-                .ok_or("missing ingress proof variant byte")?;
-            if variant != INGRESS_PROOF_V2_COMPACT_VARIANT {
-                return Err("unsupported ingress proof variant");
-            }
-            let proof = IngressProofV2::decode_compact_checked(body)?;
-            if prefix_chunk_start != proof.chunk_start {
-                return Err("ingress proof prefix chunk_start disagrees with body");
-            }
-            Ok(Self(CachedIngressProof {
-                address,
-                proof: irys_types::IngressProof::V2(proof),
-            }))
-        };
-        decode().map_err(|reason| {
-            tracing::error!(
-                table_value_type = "CompactCachedIngressProof",
-                buffer_len = value.len(),
-                %reason,
-                "malformed table row"
-            );
-            DatabaseError::Decode
-        })
+    let proof = IngressProofV2::decode_compact_checked(r.take(r.remaining())?)
+        .map_err(crate::compact_row::error::fail)?;
+    if prefix_chunk_start != proof.chunk_start {
+        return crate::compact_row::error::err(
+            "ingress proof prefix chunk_start disagrees with body",
+        );
     }
-}
+    Ok(Self(CachedIngressProof {
+        address,
+        proof: irys_types::IngressProof::V2(proof),
+    }))
+});
 
-impl Compress for CompactCommitmentTxMetadata {
-    type Compressed = Vec<u8>;
+impl_checked_compact_compression!(CompactCommitmentTxMetadata, |value| {
+    let mut r = crate::compact_row::io::Reader::new(value);
+    let mut flags = r.flags(1)?;
+    let has_included = flags.take(1) != 0;
+    flags.expect_clear()?;
+    let included_height = r.opt_u64(has_included, true)?;
+    r.finish()?;
+    Ok::<_, crate::compact_row::error::RowError>(Self(CommitmentTransactionMetadata {
+        included_height,
+    }))
+});
 
-    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-        let _ = Compact::to_compact(self, buf);
-    }
-}
-
-impl Decompress for CompactCommitmentTxMetadata {
-    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-        let decode = || -> crate::compact_row::error::RowResult<Self> {
-            let mut r = crate::compact_row::io::Reader::new(value);
-            let mut flags = r.flags(1)?;
-            let has_included = flags.take(1) != 0;
-            flags.expect_clear()?;
-            let included_height = r.opt_u64(has_included, true)?;
-            r.finish()?;
-            Ok(Self(CommitmentTransactionMetadata { included_height }))
-        };
-        decode().map_err(|reason| {
-            tracing::error!(
-                table_value_type = "CompactCommitmentTxMetadata",
-                buffer_len = value.len(),
-                %reason,
-                "malformed table row"
-            );
-            DatabaseError::Decode
-        })
-    }
-}
-
-impl Compress for CompactDataTxMetadata {
-    type Compressed = Vec<u8>;
-
-    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-        let _ = Compact::to_compact(self, buf);
-    }
-}
-
-impl Decompress for CompactDataTxMetadata {
-    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-        let decode = || -> crate::compact_row::error::RowResult<Self> {
-            let mut r = crate::compact_row::io::Reader::new(value);
-            let mut flags = r.flags(1)?;
-            let has_included = flags.take(1) != 0;
-            let has_promoted = flags.take(1) != 0;
-            flags.expect_clear()?;
-            let included_height = r.opt_u64(has_included, true)?;
-            let promoted_height = r.opt_u64(has_promoted, true)?;
-            r.finish()?;
-            Ok(Self(DataTransactionMetadata {
-                included_height,
-                promoted_height,
-            }))
-        };
-        decode().map_err(|reason| {
-            tracing::error!(
-                table_value_type = "CompactDataTxMetadata",
-                buffer_len = value.len(),
-                %reason,
-                "malformed table row"
-            );
-            DatabaseError::Decode
-        })
-    }
-}
+impl_checked_compact_compression!(CompactDataTxMetadata, |value| {
+    let mut r = crate::compact_row::io::Reader::new(value);
+    let mut flags = r.flags(1)?;
+    let has_included = flags.take(1) != 0;
+    let has_promoted = flags.take(1) != 0;
+    flags.expect_clear()?;
+    let included_height = r.opt_u64(has_included, true)?;
+    let promoted_height = r.opt_u64(has_promoted, true)?;
+    r.finish()?;
+    Ok::<_, crate::compact_row::error::RowError>(Self(DataTransactionMetadata {
+        included_height,
+        promoted_height,
+    }))
+});
 
 // `Base64` is a raw byte string, so every buffer (including an empty one) is a valid row.
 impl CompactRowCheck for CompactBase64 {}
@@ -783,49 +750,47 @@ mod compact_row_check_tests {
         assert_round_trip(H256::repeat_byte(1));
     }
 
+    fn assert_decode_err<T: Decompress>(buf: &[u8], ctx: &str) {
+        assert!(
+            matches!(T::decompress(buf), Err(DatabaseError::Decode)),
+            "{ctx}"
+        );
+    }
+
+    fn assert_rejects_truncations_and_trailing<T: Decompress>(valid: &[u8], name: &str) {
+        for len in 0..valid.len() {
+            assert_decode_err::<T>(&valid[..len], &format!("{name} truncated to {len}"));
+        }
+        let mut extra = valid.to_vec();
+        extra.push(0);
+        assert_decode_err::<T>(&extra, &format!("{name} trailing byte"));
+    }
+
     #[test]
     fn f7_f8_d2_panic_free_decoders_and_prefix_validation() {
         use reth_db::table::Decode as _;
 
-        // F7: CommitmentTransactionMetadata / DataTransactionMetadata with [0x01] (present bit, missing varint).
-        assert!(matches!(
-            CompactCommitmentTxMetadata::decompress(&[0x01]),
-            Err(DatabaseError::Decode)
-        ));
-        assert!(matches!(
-            CompactDataTxMetadata::decompress(&[0x01]),
-            Err(DatabaseError::Decode)
-        ));
-        assert!(matches!(
-            CompactDataTxMetadata::decompress(&[0x02]),
-            Err(DatabaseError::Decode)
-        ));
-        assert!(matches!(
-            CompactDataTxMetadata::decompress(&[0x03]),
-            Err(DatabaseError::Decode)
-        ));
-        // Trailing byte rejected.
-        let mut meta_extra = CompactCommitmentTxMetadata::default().compress();
-        meta_extra.push(0);
-        assert!(matches!(
-            CompactCommitmentTxMetadata::decompress(&meta_extra),
-            Err(DatabaseError::Decode)
-        ));
+        // F7: CommitmentTransactionMetadata / DataTransactionMetadata with present bits but missing varints.
+        assert_decode_err::<CompactCommitmentTxMetadata>(&[0x01], "commitment meta [0x01]");
+        assert_rejects_truncations_and_trailing::<CompactCommitmentTxMetadata>(
+            &CompactCommitmentTxMetadata::default().compress(),
+            "CompactCommitmentTxMetadata",
+        );
+        for flag in [0x01_u8, 0x02, 0x03] {
+            assert_decode_err::<CompactDataTxMetadata>(
+                &[flag],
+                &format!("data meta [0x{flag:02x}]"),
+            );
+        }
 
         // F7: CachedChunk default 37-byte encoding with byte 0 changed to 1 (missing optional body varint).
         let mut bad_chunk = CachedChunk::default().compress();
         assert_eq!(bad_chunk.len(), 37);
         bad_chunk[0] = 1;
-        assert!(matches!(
-            CachedChunk::decompress(&bad_chunk),
-            Err(DatabaseError::Decode)
-        ));
+        assert_decode_err::<CachedChunk>(&bad_chunk, "CachedChunk missing body varint");
         // Oversized optional body length varint is rejected without panicking.
         bad_chunk.extend_from_slice(&[0x80, 0x80, 0x01]);
-        assert!(matches!(
-            CachedChunk::decompress(&bad_chunk),
-            Err(DatabaseError::Decode)
-        ));
+        assert_decode_err::<CachedChunk>(&bad_chunk, "CachedChunk oversized body varint");
         // Every prefix truncation of a populated CachedChunk is panic-free.
         let populated_chunk = CachedChunk {
             data_commitment: DataCommitment(H256::repeat_byte(0xAA)),
@@ -839,83 +804,48 @@ mod compact_row_check_tests {
         }
 
         // F7: CachedChunksIndex 5 zero bytes and every truncation / trailing byte.
-        assert!(matches!(
-            CachedChunkIndexEntry::decompress(&[0_u8; 5]),
-            Err(DatabaseError::Decode)
-        ));
-        let valid_idx = CachedChunkIndexEntry::default().compress();
-        for len in 0..valid_idx.len() {
-            assert!(
-                matches!(
-                    CachedChunkIndexEntry::decompress(&valid_idx[..len]),
-                    Err(DatabaseError::Decode)
-                ),
-                "truncation to {len} must fail"
-            );
-        }
-        let mut idx_extra = valid_idx;
-        idx_extra.push(0);
-        assert!(matches!(
-            CachedChunkIndexEntry::decompress(&idx_extra),
-            Err(DatabaseError::Decode)
-        ));
+        assert_decode_err::<CachedChunkIndexEntry>(
+            &[0_u8; 5],
+            "CachedChunkIndexEntry 5 zero bytes",
+        );
+        assert_rejects_truncations_and_trailing::<CachedChunkIndexEntry>(
+            &CachedChunkIndexEntry::default().compress(),
+            "CachedChunkIndexEntry",
+        );
 
-        // F7: IngressProofs 28-byte prefix (and all truncations) + standalone IngressProofV2.
+        // F7: IngressProofs truncations + trailing byte + standalone IngressProofV2.
         let valid_proof = CompactCachedIngressProof::default().compress();
         assert_eq!(valid_proof.len(), 220);
-        assert!(matches!(
-            CompactCachedIngressProof::decompress(&valid_proof[..28]),
-            Err(DatabaseError::Decode)
-        ));
-        for len in 0..valid_proof.len() {
-            assert!(
-                matches!(
-                    CompactCachedIngressProof::decompress(&valid_proof[..len]),
-                    Err(DatabaseError::Decode)
-                ),
-                "ingress proof truncation to {len} must fail"
-            );
-        }
-        let mut proof_extra = valid_proof.clone();
-        proof_extra.push(0);
-        assert!(matches!(
-            CompactCachedIngressProof::decompress(&proof_extra),
-            Err(DatabaseError::Decode)
-        ));
+        assert_rejects_truncations_and_trailing::<CompactCachedIngressProof>(
+            &valid_proof,
+            "CompactCachedIngressProof",
+        );
         let valid_v2 = IngressProofV2::default().compress();
-        assert!(matches!(
-            IngressProofV2::decompress(&valid_v2[..3]),
-            Err(DatabaseError::Decode)
-        ));
+        assert_decode_err::<IngressProofV2>(&valid_v2[..3], "IngressProofV2 truncated");
 
         // F8: Mismatched prefix chunk_start (byte 23 changed 0 -> 1) vs body chunk_start (0).
         let mut mismatched = valid_proof;
         assert_eq!(mismatched[23], 0);
         mismatched[23] = 1;
-        assert!(matches!(
-            CompactCachedIngressProof::decompress(&mismatched),
-            Err(DatabaseError::Decode)
-        ));
+        assert_decode_err::<CompactCachedIngressProof>(
+            &mismatched,
+            "mismatched prefix chunk_start",
+        );
 
-        // F7: PeerListItems 19-byte key returns Decode error instead of panicking.
-        assert!(matches!(
-            IrysPeerId::decode(&[0_u8; 19]),
-            Err(DatabaseError::Decode)
-        ));
-        assert!(matches!(
-            IrysPeerId::decode(&[0_u8; 21]),
-            Err(DatabaseError::Decode)
-        ));
+        // F7: PeerListItems non-20-byte keys return Decode error instead of panicking.
+        for len in [19, 21] {
+            assert!(
+                matches!(
+                    IrysPeerId::decode(&vec![0_u8; len]),
+                    Err(DatabaseError::Decode)
+                ),
+                "IrysPeerId len {len} must fail"
+            );
+        }
 
         // D2: H256 and CachedIngressChunkRoot reject trailing bytes.
-        assert!(matches!(
-            H256::decompress(&[0_u8; 33]),
-            Err(DatabaseError::Decode)
-        ));
-        assert!(matches!(
-            CachedIngressChunkRoot::decompress(&[0_u8; 37]),
-            Err(DatabaseError::Decode)
-        ));
+        assert_decode_err::<H256>(&[0_u8; 33], "H256 trailing byte");
+        assert_decode_err::<CachedIngressChunkRoot>(&[0_u8; 37], "CachedIngressChunkRoot trailing");
     }
 
     /// Rows holding the minimum amount of data (all fields at their smallest encoding) decode.
@@ -1045,11 +975,7 @@ mod compact_golden_vectors {
         assert_eq!(format!("{decoded:?}"), format!("{value:?}"));
 
         // Also verify Compress / Decompress wrapper consistency
-        let compressed = value.clone().compress();
-        assert_eq!(compressed, buf);
-        let decompressed = T::decompress(&compressed).expect("golden vector must decompress");
-        assert_eq!(decompressed.clone().compress(), buf);
-        assert_eq!(format!("{decompressed:?}"), format!("{value:?}"));
+        assert_row_golden(value, expected_hex);
     }
 
     fn assert_row_golden<T>(value: &T, expected_hex: &str)

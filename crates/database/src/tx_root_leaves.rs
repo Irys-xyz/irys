@@ -93,8 +93,9 @@ fn decode_ledger(row: &[u8], ledger_id: u32) -> eyre::Result<Option<Vec<TxRootLe
         let len = count
             .checked_mul(LEAF_LEN)
             .ok_or_eyre("tx_root leaf count overflows")?;
-        ensure!(after_header.len() >= len, "tx_root leaf row is truncated");
-        let (leaves, tail) = after_header.split_at(len);
+        let (leaves, tail) = after_header
+            .split_at_checked(len)
+            .ok_or_eyre("tx_root leaf row is truncated")?;
         if id == ledger_id {
             found = Some(
                 leaves
@@ -143,17 +144,28 @@ mod tests {
         for len in 0..row.len() {
             assert!(decode_ledger(&row[..len], 0).is_err(), "length {len}");
         }
-        assert!(decode_ledger(&[0xff; 9], 0).is_err());
 
-        // Unsupported format version byte is rejected.
         let mut bad_version = row.clone();
         bad_version[0] = 0x02;
-        assert!(decode_ledger(&bad_version, 0).is_err());
-
-        // Trailing garbage after a matching ledger segment is still rejected.
         let mut trailing = row;
         trailing.push(0x00);
-        assert!(decode_ledger(&trailing, 0).is_err());
+
+        let seg = encode(&[(0, leaves(1, 1))]).unwrap();
+        let mut with_empty_tail = seg.clone();
+        with_empty_tail.extend_from_slice(&1_u32.to_be_bytes());
+        with_empty_tail.extend_from_slice(&0_u32.to_be_bytes());
+        let mut with_dup = seg.clone();
+        with_dup.extend_from_slice(&seg[1..]);
+
+        for (label, malformed) in [
+            ("all-0xff", vec![0xff; 9]),
+            ("unsupported version", bad_version),
+            ("trailing garbage", trailing),
+            ("empty tail segment", with_empty_tail),
+            ("duplicate ledger_id", with_dup),
+        ] {
+            assert!(decode_ledger(&malformed, 0).is_err(), "{label}");
+        }
     }
 
     #[test]
@@ -161,17 +173,5 @@ mod tests {
         assert!(encode(&[]).is_err());
         assert!(encode(&[(0, vec![])]).is_err());
         assert!(encode(&[(0, leaves(1, 1)), (0, leaves(2, 1))]).is_err());
-
-        // Manually crafted row with a matching segment followed by an empty segment.
-        let mut with_empty_tail = encode(&[(0, leaves(1, 1))]).unwrap();
-        with_empty_tail.extend_from_slice(&1_u32.to_be_bytes());
-        with_empty_tail.extend_from_slice(&0_u32.to_be_bytes());
-        assert!(decode_ledger(&with_empty_tail, 0).is_err());
-
-        // Manually crafted row with duplicate ledger_id after a matching segment.
-        let seg = encode(&[(0, leaves(1, 1))]).unwrap();
-        let mut with_dup = seg.clone();
-        with_dup.extend_from_slice(&seg[1..]);
-        assert!(decode_ledger(&with_dup, 0).is_err());
     }
 }

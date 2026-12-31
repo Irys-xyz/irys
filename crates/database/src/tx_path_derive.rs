@@ -480,31 +480,19 @@ fn ledger_tx_ids(header: &irys_types::IrysBlockHeader, ledger: DataLedger) -> Ve
 /// Accepts only [`irys_types::DatabaseVersion::CURRENT`] (V5). Any missing,
 /// older, or newer schema stamp is refused before reading consensus rows.
 pub fn refuse_non_current_header_rows<TX: DbTx>(tx: &TX) -> eyre::Result<()> {
-    use crate::metadata::MetadataKey;
-    use crate::tables::Metadata;
-
     let current = u32::from(irys_types::DatabaseVersion::CURRENT);
-    let Some(bytes) = tx.get::<Metadata>(MetadataKey::DBSchemaVersion)? else {
-        eyre::bail!(
-            "Consensus database has no schema stamp. Open the database read-write before this command."
-        );
-    };
-    let arr: [u8; 4] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| eyre!("Db schema version metadata does not have exactly 4 bytes"))?;
-    let stamp = u32::from_le_bytes(arr);
-    if stamp == current {
-        return Ok(());
-    }
-    if irys_types::DatabaseVersion::from_u32(stamp).is_none() {
-        eyre::bail!(
+    match crate::database::read_schema_version::<crate::tables::Metadata, _>(tx, "Db")? {
+        Some(stamp) if stamp == current => Ok(()),
+        Some(stamp) if irys_types::DatabaseVersion::from_u32(stamp).is_none() => eyre::bail!(
             "Consensus database schema version {stamp} is newer than this binary supports (version {current}). Use the newer binary or restore from backup."
-        );
+        ),
+        Some(stamp) => eyre::bail!(
+            "Consensus database schema version {stamp} needs migration. Open the database read-write before this command."
+        ),
+        None => eyre::bail!(
+            "Consensus database has no schema stamp. Open the database read-write before this command."
+        ),
     }
-    eyre::bail!(
-        "Consensus database schema version {stamp} needs migration. Open the database read-write before this command."
-    );
 }
 
 /// Tx headers for `ids`, in order. With a pool the ids are cut into one
@@ -1699,24 +1687,14 @@ mod tests {
         block.block_hash = hid(99);
         assert!(derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, CS).is_err());
 
-        // V1 block headers with tagged V5 data tx headers under CURRENT stamp derive the same path serially and in parallel.
+        // V5 block and data tx headers under CURRENT stamp derive the same path serially and in parallel.
         let (_v5_dir, v5_db) = open_db();
         let txs = [tx_at(1, CS), tx_at(2, CS)];
         let blocks = [
             block_with(0, &[], 0, &[], 0),
             block_with(1, &txs, 2, &[], 0),
         ];
-        v5_db.update_eyre(|tx| {
-            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-            for h in &txs {
-                crate::insert_tx_header(tx, h)?;
-            }
-            for b in &blocks {
-                insert_block_header(tx, b)?;
-                insert_block_index_items_for_block(tx, b)?;
-            }
-            Ok(())
-        })?;
+        write_chain(&v5_db, &txs, &blocks);
         ensure_offline_consensus_headers(&v5_db)?;
         let serial = derive_tx_path_at_offset(&v5_db, DataLedger::Publish, 0, CS)?;
         let pool = tx_path_derive_pool(2)?;
@@ -1797,30 +1775,28 @@ mod tests {
             }
         }
 
+        fn assert_err_contains<T: std::fmt::Debug>(res: eyre::Result<T>, needle: &str) {
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        }
+
         // Unstamped database (empty or with data transactions) is refused.
         let (_dir, unstamped) = open_db();
-        assert!(
-            ensure_offline_consensus_headers(&unstamped)
-                .unwrap_err()
-                .to_string()
-                .contains("no schema stamp")
+        assert_err_contains(
+            ensure_offline_consensus_headers(&unstamped),
+            "no schema stamp",
         );
-        assert!(
-            unstamped
-                .view_eyre(refuse_non_current_header_rows)
-                .unwrap_err()
-                .to_string()
-                .contains("no schema stamp")
+        assert_err_contains(
+            unstamped.view_eyre(refuse_non_current_header_rows),
+            "no schema stamp",
         );
         let u_tx = tx_at(1, CS);
         unstamped
             .update_eyre(|tx| insert_tx_header(tx, &u_tx))
             .unwrap();
-        assert!(
-            fetch_tx_headers(&unstamped, &[u_tx.id], None)
-                .unwrap_err()
-                .to_string()
-                .contains("no schema stamp")
+        assert_err_contains(
+            fetch_tx_headers(&unstamped, &[u_tx.id], None),
+            "no schema stamp",
         );
 
         // Typed header reads refuse populated V4 in the same transaction.
@@ -1837,17 +1813,10 @@ mod tests {
         v4_db
             .update_eyre(|tx| Ok(crate::set_database_schema_version(tx, DatabaseVersion::V4)?))
             .unwrap();
-        assert!(
-            fetch_tx_headers(&v4_db, &[h.id], None)
-                .unwrap_err()
-                .to_string()
-                .contains("needs migration")
-        );
-        assert!(
-            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS)
-                .unwrap_err()
-                .to_string()
-                .contains("needs migration")
+        assert_err_contains(fetch_tx_headers(&v4_db, &[h.id], None), "needs migration");
+        assert_err_contains(
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
+            "needs migration",
         );
 
         // Future schema stamp refused even on an empty table (both via fetch and directly).
@@ -1859,25 +1828,22 @@ mod tests {
                     .put::<Metadata>(MetadataKey::DBSchemaVersion, future.to_le_bytes().to_vec())?)
             })
             .unwrap();
-        assert!(
-            fetch_tx_headers(&fut_db, &[], None)
-                .unwrap_err()
-                .to_string()
-                .contains("newer")
-        );
-        assert!(
-            fut_db
-                .view_eyre(refuse_non_current_header_rows)
-                .unwrap_err()
-                .to_string()
-                .contains("newer")
-        );
+        assert_err_contains(fetch_tx_headers(&fut_db, &[], None), "newer");
+        assert_err_contains(fut_db.view_eyre(refuse_non_current_header_rows), "newer");
     }
 
     #[test]
     fn offline_gates_refuse_unmigrated_v4_blocks_only_store_upfront() {
         use reth_codecs::Compact as _;
         use reth_db::tables::{RawKey, RawTable, RawValue};
+
+        fn assert_needs_migration<T: std::fmt::Debug>(label: &str, res: eyre::Result<T>) {
+            let err = res.unwrap_err().to_string();
+            assert!(
+                err.contains("needs migration"),
+                "{label}: expected 'needs migration', got: {err}"
+            );
+        }
 
         let (_dir, v4_db) = open_db();
         let block = block_with(0, &[], 1, &[], 0);
@@ -1893,11 +1859,7 @@ mod tests {
         // Legacy V4 IrysBlockIndexItems row: 1-byte flags (0x01 = 1-byte total_chunks),
         // total_chunks = 1, 32-byte zero tx_root, 1-byte legacy Publish ledger index (0x00).
         // This 35-byte row is invalid under V5's fixed 44-byte encoding.
-        let mut legacy_index_row = Vec::with_capacity(35);
-        legacy_index_row.push(0x01);
-        legacy_index_row.push(0x01);
-        legacy_index_row.extend_from_slice(&[0_u8; 32]);
-        legacy_index_row.push(0x00);
+        let legacy_index_row = [&[0x01, 0x01][..], &[0_u8; 32], &[0x00]].concat();
 
         v4_db
             .update_eyre(|tx| {
@@ -1933,35 +1895,21 @@ mod tests {
 
         // Offline gates refuse the unmigrated V4 blocks-only store upfront instead of failing later with Decode
         // or returning spans from an unmigrated store.
-        let offline_err = ensure_offline_consensus_headers(&v4_db)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            offline_err.contains("needs migration"),
-            "expected 'needs migration', got: {offline_err}"
+        assert_needs_migration(
+            "ensure_offline_consensus_headers",
+            ensure_offline_consensus_headers(&v4_db),
         );
-
-        let tx_gate_err = v4_db
-            .view_eyre(refuse_non_current_header_rows)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            tx_gate_err.contains("needs migration"),
-            "expected 'needs migration', got: {tx_gate_err}"
+        assert_needs_migration(
+            "refuse_non_current_header_rows",
+            v4_db.view_eyre(refuse_non_current_header_rows),
         );
-
-        let derive_err = derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            derive_err.contains("needs migration"),
-            "expected upfront 'needs migration' rather than Decode, got: {derive_err}"
+        assert_needs_migration(
+            "derive_tx_path_at_offset (legacy 35B index row)",
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
         );
-
-        let spans_err = collect_data_spans(&v4_db).unwrap_err().to_string();
-        assert!(
-            spans_err.contains("needs migration"),
-            "expected upfront 'needs migration' from collect_data_spans rather than Decode, got: {spans_err}"
+        assert_needs_migration(
+            "collect_data_spans (legacy 35B index row)",
+            collect_data_spans(&v4_db),
         );
 
         // Even when IrysBlockIndexItems contains bytes that runtime Decompress cannot decode
@@ -1983,17 +1931,13 @@ mod tests {
                 .is_err(),
             "sanity check: undecodable index row must fail direct decode"
         );
-        let derive_err = derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            derive_err.contains("needs migration"),
-            "expected upfront 'needs migration' before locate_block, got: {derive_err}"
+        assert_needs_migration(
+            "derive_tx_path_at_offset (undecodable 1B index row)",
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
         );
-        let spans_err = collect_data_spans(&v4_db).unwrap_err().to_string();
-        assert!(
-            spans_err.contains("needs migration"),
-            "expected upfront 'needs migration' in collect_data_spans, got: {spans_err}"
+        assert_needs_migration(
+            "collect_data_spans (undecodable 1B index row)",
+            collect_data_spans(&v4_db),
         );
     }
 

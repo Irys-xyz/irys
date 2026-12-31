@@ -131,9 +131,7 @@ impl<'a> SafeNoSyncGuard<'a> {
         })
     }
 
-    /// Explicitly clear every flag bit added by [`Self::new`] and verify the
-    /// environment's complete flag mask matches its original value.
-    pub(crate) fn restore(mut self) -> eyre::Result<()> {
+    fn restore_inner(&mut self) -> eyre::Result<()> {
         use reth_db::mdbx::ffi;
 
         let bits = std::mem::take(&mut self.added_bits);
@@ -147,7 +145,7 @@ impl<'a> SafeNoSyncGuard<'a> {
             eyre::bail!("mdbx_env_set_flags(0x{bits:x}, false) failed: rc={rc}");
         }
         let current = read_mdbx_env_flags(self.env)?;
-        if (current & bits) != 0 || current != self.before_flags {
+        if current != self.before_flags {
             eyre::bail!(
                 "mdbx env flags not restored: before=0x{:x}, cleared=0x{:x}, current=0x{:x}",
                 self.before_flags,
@@ -157,42 +155,18 @@ impl<'a> SafeNoSyncGuard<'a> {
         }
         Ok(())
     }
+
+    /// Explicitly clear every flag bit added by [`Self::new`] and verify the
+    /// environment's complete flag mask matches its original value.
+    pub(crate) fn restore(mut self) -> eyre::Result<()> {
+        self.restore_inner()
+    }
 }
 
 impl Drop for SafeNoSyncGuard<'_> {
     fn drop(&mut self) {
-        let bits = std::mem::take(&mut self.added_bits);
-        if bits != 0 {
-            use reth_db::mdbx::ffi;
-
-            let rc = self
-                .env
-                .with_raw_env_ptr(|ptr| unsafe { ffi::mdbx_env_set_flags(ptr, bits, false) });
-            if rc != ffi::MDBX_SUCCESS {
-                tracing::error!(
-                    rc,
-                    bits = format_args!("0x{bits:x}"),
-                    "mdbx_env_set_flags(added_bits, false) failed on SafeNoSyncGuard drop"
-                );
-                return;
-            }
-            match read_mdbx_env_flags(self.env) {
-                Ok(current) if (current & bits) == 0 && current == self.before_flags => {}
-                Ok(current) => {
-                    tracing::error!(
-                        before = format_args!("0x{:x}", self.before_flags),
-                        cleared = format_args!("0x{bits:x}"),
-                        current = format_args!("0x{current:x}"),
-                        "mdbx env flags not restored on SafeNoSyncGuard drop"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        %err,
-                        "mdbx_env_get_flags failed after SafeNoSyncGuard drop restore"
-                    );
-                }
-            }
+        if let Err(err) = self.restore_inner() {
+            tracing::error!(%err, "SafeNoSyncGuard failed to restore mdbx env flags on drop");
         }
     }
 }

@@ -248,43 +248,22 @@ impl CompactRowCheck for CachedIngressChunkRoot {
     }
 }
 
-impl Compress for CachedChunk {
-    type Compressed = Vec<u8>;
-
-    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-        let _ = Compact::to_compact(self, buf);
-    }
-}
-
-impl Decompress for CachedChunk {
-    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-        let decode = || -> crate::compact_row::error::RowResult<Self> {
-            let mut r = crate::compact_row::io::Reader::new(value);
-            let mut flags = r.flags(1)?;
-            let has_chunk = flags.take(1) != 0;
-            flags.expect_clear()?;
-            let data_commitment = DataCommitment(r.hash()?);
-            let tx_offset = TxChunkOffset::from_be_bytes(r.array()?);
-            let chunk = r.opt_blob(has_chunk)?;
-            let data_path = Base64(r.take(r.remaining())?.to_vec());
-            Ok(Self {
-                data_commitment,
-                tx_offset,
-                chunk,
-                data_path,
-            })
-        };
-        decode().map_err(|reason| {
-            tracing::error!(
-                table_value_type = "CachedChunk",
-                buffer_len = value.len(),
-                %reason,
-                "malformed table row"
-            );
-            DatabaseError::Decode
-        })
-    }
-}
+crate::tables::impl_checked_compact_compression!(CachedChunk, |value| {
+    let mut r = crate::compact_row::io::Reader::new(value);
+    let mut flags = r.flags(1)?;
+    let has_chunk = flags.take(1) != 0;
+    flags.expect_clear()?;
+    let data_commitment = DataCommitment(r.hash()?);
+    let tx_offset = TxChunkOffset::from_be_bytes(r.array()?);
+    let chunk = r.opt_blob(has_chunk)?;
+    let data_path = Base64(r.take(r.remaining())?.to_vec());
+    Ok::<_, crate::compact_row::error::RowError>(Self {
+        data_commitment,
+        tx_offset,
+        chunk,
+        data_path,
+    })
+});
 
 impl From<CachedChunkIndexEntry> for CachedChunkIndexMetadata {
     fn from(value: CachedChunkIndexEntry) -> Self {
@@ -322,49 +301,28 @@ impl Compact for CachedChunkIndexEntry {
     }
 }
 
-impl Compress for CachedChunkIndexEntry {
-    type Compressed = Vec<u8>;
-
-    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-        let _ = Compact::to_compact(self, buf);
+crate::tables::impl_checked_compact_compression!(CachedChunkIndexEntry, |value| {
+    let mut r = crate::compact_row::io::Reader::new(value);
+    let index = TxChunkOffset::from_be_bytes(r.array()?);
+    let mut flags = r.flags(1)?;
+    let updated_at_len = flags.take(4);
+    flags.expect_clear()?;
+    if updated_at_len != 8 {
+        return crate::compact_row::error::err("updated_at length");
     }
-}
-
-impl Decompress for CachedChunkIndexEntry {
-    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
-        let decode = || -> crate::compact_row::error::RowResult<Self> {
-            let mut r = crate::compact_row::io::Reader::new(value);
-            let index = TxChunkOffset::from_be_bytes(r.array()?);
-            let mut flags = r.flags(1)?;
-            let updated_at_len = flags.take(4);
-            flags.expect_clear()?;
-            if updated_at_len != 8 {
-                return crate::compact_row::error::err("updated_at length");
-            }
-            let chunk_key = ChunkKey(r.hash()?);
-            let chunk_path_hash = r.hash()?;
-            let updated_at = r.cached_at()?;
-            r.finish()?;
-            Ok(Self {
-                index,
-                meta: CachedChunkIndexMetadata {
-                    chunk_key,
-                    chunk_path_hash,
-                    updated_at,
-                },
-            })
-        };
-        decode().map_err(|reason| {
-            tracing::error!(
-                table_value_type = "CachedChunkIndexEntry",
-                buffer_len = value.len(),
-                %reason,
-                "malformed table row"
-            );
-            DatabaseError::Decode
-        })
-    }
-}
+    let chunk_key = ChunkKey(r.hash()?);
+    let chunk_path_hash = r.hash()?;
+    let updated_at = r.cached_at()?;
+    r.finish()?;
+    Ok::<_, crate::compact_row::error::RowError>(Self {
+        index,
+        meta: CachedChunkIndexMetadata {
+            chunk_key,
+            chunk_path_hash,
+            updated_at,
+        },
+    })
+});
 
 /// converts a size (in bytes) to the number of chunks, rounding up (size 0 -> illegal state, size 1 -> 1, size 262144 -> 1, 262145 -> 2 )
 pub fn data_size_to_chunk_count(data_size: u64, chunk_size: u64) -> eyre::Result<u32> {

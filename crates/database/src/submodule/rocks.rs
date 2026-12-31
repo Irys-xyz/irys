@@ -1330,13 +1330,13 @@ impl RocksSubmoduleStore {
         let resources = shared_resources_for(tuning, resources)?;
         // An existing database (CURRENT is present) must already contain
         // every required RocksDB v1 family. `ChunkIntervals` is additive and
-        // created on first writable open if absent. Retired families (Pending,
-        // Content) are opened lazily only when already present on disk.
-        let (present_retired, unknown, create_missing_cfs) = existing_families(&path)?;
-        log_unknown_families(&path, &unknown);
+        // created on first writable open if absent. Retired families
+        // (`RETIRED_CF_NAMES`) are opened lazily only when already present on disk.
+        let existing = existing_families(&path)?;
+        log_unknown_families(&path, &existing.unknown);
         // Recovery flushes a non-empty memtable with the options of this
         // open. Default options drop a prefix extractor. Refuse before open.
-        refuse_unknown_prefix_extractor(&path, &unknown)?;
+        refuse_unknown_prefix_extractor(&path, &existing.unknown)?;
         // That flush retires the WAL before the feature flags and the schema
         // row are checked, so a refusal keeps the new SST and manifest.
         // Read both through a read-only open: it applies the log in memory
@@ -1350,13 +1350,9 @@ impl RocksSubmoduleStore {
             preload_tables,
             resources.as_deref(),
             create_if_missing,
-            create_if_missing || create_missing_cfs,
-            &present_retired,
-            &unknown,
+            &existing,
         )?;
-        ensure_feature_flags(&db, &path, true)?;
-        let chunk_intervals_authoritative = read_feature_flags(&db)?
-            .is_some_and(|flags| (flags.incompat & ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) != 0);
+        let chunk_intervals_authoritative = ensure_feature_flags(&db, &path, true)?;
         ensure_schema_row(&db, &path)?;
         drop_retired_families(&mut db, &path)?;
         let marker = path.join(SCHEMA_FILE);
@@ -2137,17 +2133,10 @@ impl RocksSubmoduleStore {
                     {
                         let (key, value) = item.wrap_err("scan chunk intervals")?;
                         any_row = true;
-                        match records::decode_chunk_interval_row(&key, &value) {
-                            Ok(row) => {
-                                if let Err(err) =
-                                    records::check_chunk_interval_order(&mut prev_end, row)
-                                {
-                                    findings.push(err.to_string());
-                                }
-                            }
-                            Err(err) => {
-                                findings.push(format!("invalid chunk interval: {err}"));
-                            }
+                        if let Err(err) =
+                            records::decode_ordered_chunk_interval(&mut prev_end, &key, &value)
+                        {
+                            findings.push(format!("invalid chunk interval: {err}"));
                         }
                     }
                     if !authoritative && any_row {
@@ -2415,25 +2404,17 @@ impl RocksSubmoduleStore {
         if let Some(flags) = flags.as_ref() {
             refuse_unknown_feature_bits(path, flags, false)?;
         }
-        let authoritative = check_chunk_intervals_authority_invariant(&db, path, flags.as_ref())?;
-        if !authoritative {
+        let Some(handle) = check_chunk_intervals_authority_invariant(&db, path, flags.as_ref())?
+        else {
             return Ok(ReadOnlyChunkLabels::LegacyNotMigrated);
-        }
-        let handle = db.cf_handle(Cf::ChunkIntervals.name()).ok_or_else(|| {
-            eyre::eyre!(
-                "submodule index {} is missing column family {}",
-                path.display(),
-                Cf::ChunkIntervals.name()
-            )
-        })?;
-        let mut iter = db.raw_iterator_cf_opt(&handle, full_scan_options());
+        };
+        let mut iter = db.raw_iterator_cf_opt(handle, full_scan_options());
         iter.seek_to_first();
         let mut has_labels = false;
         let mut prev_end: Option<u32> = None;
         while let Some(key) = iter.key() {
             let value = iter.value().unwrap_or(&[]);
-            let row = records::decode_chunk_interval_row(key, value)?;
-            records::check_chunk_interval_order(&mut prev_end, row)?;
+            let row = records::decode_ordered_chunk_interval(&mut prev_end, key, value)?;
             if row.chunk_type != ChunkIntervalType::Uninitialized {
                 has_labels = true;
             }
@@ -2727,7 +2708,6 @@ fn open_db_read_only(path: &Path) -> eyre::Result<DB> {
         .wrap_err("open rocksdb submodule index read-only")
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal RocksDB open helper")]
 fn open_db(
     path: &Path,
     tuning: &RocksTuning,
@@ -2735,9 +2715,7 @@ fn open_db(
     preload_tables: bool,
     resources: Option<&RocksResources>,
     create_if_missing: bool,
-    create_missing_cfs: bool,
-    present_retired: &[&'static str],
-    extra_families: &[String],
+    existing: &ExistingFamilies,
 ) -> eyre::Result<(DB, Option<Arc<Options>>)> {
     let cache = open_cache(tuning, resources);
     let mut db_opts = Options::default();
@@ -2746,7 +2724,7 @@ fn open_db(
     // directory. Every required existing family was already verified by
     // `existing_families`.
     db_opts.create_if_missing(create_if_missing);
-    db_opts.create_missing_column_families(create_missing_cfs);
+    db_opts.create_missing_column_families(create_if_missing || existing.create_missing_cfs);
     // Per-database cap on the process pools. RocksDB only raises a pool.
     db_opts.set_max_background_jobs(tuning.background_jobs);
     db_opts.set_bytes_per_sync(1024 * 1024);
@@ -2773,7 +2751,7 @@ fn open_db(
         apply_shared_limits(&mut db_opts, resources)?;
     }
 
-    let families = user_column_families(&cache, tuning, present_retired, extra_families);
+    let families = user_column_families(&cache, tuning, existing);
     let db = DB::open_cf_descriptors(&db_opts, path, families)
         .wrap_err("open rocksdb submodule index")?;
     let stats = collect_stats.then(|| Arc::new(db_opts));
@@ -2807,8 +2785,7 @@ fn open_cache(tuning: &RocksTuning, resources: Option<&RocksResources>) -> rocks
 fn user_column_families(
     cache: &rocksdb::Cache,
     tuning: &RocksTuning,
-    present_retired: &[&'static str],
-    extra_families: &[String],
+    existing: &ExistingFamilies,
 ) -> Vec<rocksdb::ColumnFamilyDescriptor> {
     let mut families: Vec<_> = Cf::ALL
         .into_iter()
@@ -2816,14 +2793,6 @@ fn user_column_families(
             rocksdb::ColumnFamilyDescriptor::new(cf.name(), column_options(cache, cf, tuning))
         })
         .collect();
-    // Retired families still present on a pre-upgrade `5.0.2` directory are
-    // opened with minimal default options only so `drop_retired_families` can
-    // permanently drop them via `DB::drop_cf`.
-    for &name in present_retired {
-        let mut opts = Options::default();
-        opts.set_disable_auto_compactions(true);
-        families.push(rocksdb::ColumnFamilyDescriptor::new(name, opts));
-    }
     // The binding opens "default" with a private 32 MiB cache when this list
     // omits it. That cache would scale with the database count. Give it this
     // open's cache and write buffer instead. The family stays empty.
@@ -2831,10 +2800,19 @@ fn user_column_families(
         rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
         column_options(cache, Cf::Metadata, tuning),
     ));
-    // A family written by a newer binary. No reader or writer in this
-    // process uses the handle. Auto compaction stays off so this open does
-    // not rewrite that family's SSTs with default table options.
-    for name in extra_families {
+    // Passive families opened with minimal default options and auto-compaction
+    // disabled:
+    // - Retired families still present on a pre-upgrade `5.0.2` directory,
+    //   opened only so `drop_retired_families` can permanently drop them.
+    // - Unknown families written by a newer binary: no reader or writer in this
+    //   process uses the handle, and keeping auto-compaction off avoids
+    //   rewriting their SSTs with default table options.
+    for name in existing
+        .present_retired
+        .iter()
+        .copied()
+        .chain(existing.unknown.iter().map(String::as_str))
+    {
         let mut opts = Options::default();
         opts.set_disable_auto_compactions(true);
         families.push(rocksdb::ColumnFamilyDescriptor::new(name, opts));
@@ -3107,24 +3085,30 @@ fn write_schema_marker_file(dir: &Path, text: &str) -> eyre::Result<()> {
 /// Families on an existing database: returns `(present_retired, unknown, create_missing_cfs)`.
 ///
 /// `CURRENT` means the directory is not new. Every required RocksDB v1 family
+#[derive(Default)]
+struct ExistingFamilies {
+    present_retired: Vec<&'static str>,
+    unknown: Vec<String>,
+    create_missing_cfs: bool,
+}
+
 /// (`Cf::REQUIRED_EXISTING`) must already be there; creating a missing one
 /// would hide lost rows. `Cf::ChunkIntervals` is additive and created on first
 /// writable open if absent (`create_missing_cfs = true`). Retired families
 /// (`PendingBodyMigrations`, `ChunkOffsetsByContentHash`) are opened lazily
 /// only when already present on disk. Families that are not in this binary are
 /// returned in `unknown` so open can pass them to RocksDB.
-fn existing_families(path: &Path) -> eyre::Result<(Vec<&'static str>, Vec<String>, bool)> {
+fn existing_families(path: &Path) -> eyre::Result<ExistingFamilies> {
     if !path.join("CURRENT").is_file() {
-        return Ok((Vec::new(), Vec::new(), false));
+        return Ok(ExistingFamilies::default());
     }
     let names = DB::list_cf(&Options::default(), path).wrap_err("list column families")?;
-    let mut missing = Vec::new();
-    for cf in Cf::REQUIRED_EXISTING {
-        let name = cf.name();
-        if !names.iter().any(|found| found == name) {
-            missing.push(name);
-        }
-    }
+    let has_cf = |target: &str| names.iter().any(|found| found == target);
+    let missing: Vec<_> = Cf::REQUIRED_EXISTING
+        .into_iter()
+        .map(Cf::name)
+        .filter(|&name| !has_cf(name))
+        .collect();
     if !missing.is_empty() {
         eyre::bail!(
             "submodule index {} is missing column family {}. This open does not create it empty. Restore the directory or reset the storage module.",
@@ -3132,25 +3116,24 @@ fn existing_families(path: &Path) -> eyre::Result<(Vec<&'static str>, Vec<String
             missing.join(", ")
         );
     }
-    let create_missing_cfs = !names.iter().any(|found| found == Cf::ChunkIntervals.name());
-    let present_retired: Vec<&'static str> = RETIRED_CF_NAMES
+    let create_missing_cfs = !has_cf(Cf::ChunkIntervals.name());
+    let present_retired = RETIRED_CF_NAMES
         .into_iter()
-        .filter(|&retired| names.iter().any(|found| found == retired))
+        .filter(|&retired| has_cf(retired))
         .collect();
-    let mut unknown = Vec::new();
-    for name in names {
-        if name == rocksdb::DEFAULT_COLUMN_FAMILY_NAME {
-            continue;
-        }
-        if families().any(|cf| cf.name() == name) {
-            continue;
-        }
-        if RETIRED_CF_NAMES.contains(&name.as_str()) {
-            continue;
-        }
-        unknown.push(name);
-    }
-    Ok((present_retired, unknown, create_missing_cfs))
+    let unknown = names
+        .into_iter()
+        .filter(|name| {
+            name != rocksdb::DEFAULT_COLUMN_FAMILY_NAME
+                && !families().any(|cf| cf.name() == name)
+                && !RETIRED_CF_NAMES.contains(&name.as_str())
+        })
+        .collect();
+    Ok(ExistingFamilies {
+        present_retired,
+        unknown,
+        create_missing_cfs,
+    })
 }
 
 /// A prefix extractor on an unknown family is not recoverable here.
@@ -3330,47 +3313,64 @@ fn refuse_unknown_feature_bits(
     Ok(())
 }
 
+fn db_cf_has_key(
+    db: &DB,
+    handle: &rocksdb::ColumnFamily,
+    action: &'static str,
+) -> eyre::Result<bool> {
+    let mut iter = db.raw_iterator_cf_opt(handle, full_scan_options());
+    iter.seek_to_first();
+    let present = iter.key().is_some();
+    iter.status().wrap_err(action)?;
+    Ok(present)
+}
+
+fn refuse_missing_schema_with_live_data(db: &DB, path: &Path) -> eyre::Result<()> {
+    if rocks_has_data_rows(db)? {
+        eyre::bail!(
+            "submodule index {} is missing DBSchemaVersion metadata but contains live data rows; refusing to stamp current schema over unknown provenance. Reset this storage module.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Enforce consistency between `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` and the
 /// `ChunkIntervals` column family on an existing database.
 ///
 /// - When the authority bit is set, `ChunkIntervals` MUST already exist on disk
 ///   (even if empty) so we never silently recreate it empty or treat a missing
-///   authoritative family as unlabelled.
+///   authoritative family as unlabelled. Returns `Ok(Some(handle))`.
 /// - When the authority bit is unset, `ChunkIntervals` may be absent or empty,
-///   but MUST NOT hold rows.
-fn check_chunk_intervals_authority_invariant(
-    db: &DB,
+///   but MUST NOT hold rows. Returns `Ok(None)`.
+fn check_chunk_intervals_authority_invariant<'a>(
+    db: &'a DB,
     path: &Path,
     flags: Option<&FeatureBits>,
-) -> eyre::Result<bool> {
+) -> eyre::Result<Option<&'a rocksdb::ColumnFamily>> {
     let authoritative =
         flags.is_some_and(|f| (f.incompat & ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) != 0);
     let ci_handle = db.cf_handle(Cf::ChunkIntervals.name());
     if authoritative {
-        if ci_handle.is_none() {
+        let Some(handle) = ci_handle else {
             eyre::bail!(
                 "submodule index {} has chunk-interval authority bit set (ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) but is missing column family {}. Refusing to open or recreate it empty.",
                 path.display(),
                 Cf::ChunkIntervals.name()
             );
-        }
-        return Ok(true);
+        };
+        return Ok(Some(handle));
     }
-    if let Some(handle) = ci_handle {
-        let mut iter = db.raw_iterator_cf_opt(&handle, full_scan_options());
-        iter.seek_to_first();
-        let has_rows = iter.key().is_some();
-        iter.status()
-            .wrap_err("scan ChunkIntervals for authority invariant")?;
-        if has_rows {
-            eyre::bail!(
-                "submodule index {} has populated column family {} while chunk-interval authority bit (ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) is unset. Refusing to open.",
-                path.display(),
-                Cf::ChunkIntervals.name()
-            );
-        }
+    if let Some(handle) = ci_handle
+        && db_cf_has_key(db, handle, "scan ChunkIntervals for authority invariant")?
+    {
+        eyre::bail!(
+            "submodule index {} has populated column family {} while chunk-interval authority bit (ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) is unset. Refusing to open.",
+            path.display(),
+            Cf::ChunkIntervals.name()
+        );
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Refuse flags or a schema row this binary must not rewrite, before `DB::open`.
@@ -3396,12 +3396,7 @@ fn refuse_unwritable_recovery(path: &Path) -> eyre::Result<()> {
         Some(row) if row == SUBMODULE_SCHEMA_ROCKS_V1.as_bytes() && rocks_has_data_rows(&db)? => {
             eyre::bail!("{}", super::tables::data_root_keyed_index(path));
         }
-        None if rocks_has_data_rows(&db)? => {
-            eyre::bail!(
-                "submodule index {} is missing DBSchemaVersion metadata but contains live data rows; refusing to stamp current schema over unknown provenance. Reset this storage module.",
-                path.display()
-            );
-        }
+        None => refuse_missing_schema_with_live_data(&db, path)?,
         _ => {}
     }
     Ok(())
@@ -3455,17 +3450,24 @@ fn refuse_present_schema_row(db: &DB) -> eyre::Result<()> {
 
 /// Stamp 24 zero bytes when the row is absent on a writable open.
 ///
-/// A present row is checked and left as stored.
-fn ensure_feature_flags(db: &DB, path: &Path, writable: bool) -> eyre::Result<()> {
+/// A present row is checked and left as stored. Returns whether
+/// `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` is set.
+fn ensure_feature_flags(db: &DB, path: &Path, writable: bool) -> eyre::Result<bool> {
     match read_feature_flags(db)? {
-        Some(flags) => refuse_unknown_feature_bits(path, &flags, writable),
-        None if writable => put_metadata_synced(
-            db,
-            MetadataKey::FeatureFlags,
-            &[0_u8; FEATURE_FLAGS_LEN],
-            "write feature flags",
-        ),
-        None => Ok(()),
+        Some(flags) => {
+            refuse_unknown_feature_bits(path, &flags, writable)?;
+            Ok((flags.incompat & ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) != 0)
+        }
+        None if writable => {
+            put_metadata_synced(
+                db,
+                MetadataKey::FeatureFlags,
+                &[0_u8; FEATURE_FLAGS_LEN],
+                "write feature flags",
+            )?;
+            Ok(false)
+        }
+        None => Ok(false),
     }
 }
 
@@ -3511,15 +3513,12 @@ fn upgrade_data_root_keyed_row(db: &DB, path: &Path) -> eyre::Result<()> {
 fn rocks_has_data_rows(db: &DB) -> eyre::Result<bool> {
     for cf in [Cf::Interval, Cf::DataRoots] {
         let handle = cf_handle(db, cf)?;
-        let mut iter = db.raw_iterator_cf_opt(handle, full_scan_options());
-        iter.seek_to_first();
-        if iter.valid() {
+        if db_cf_has_key(db, handle, "scan for data rows")? {
             return Ok(true);
         }
-        iter.status().wrap_err("scan for data rows")?;
     }
     let handle = cf_handle(db, Cf::OffsetMeta)?;
-    for item in db.iterator_cf_opt(&handle, full_scan_options(), IteratorMode::Start) {
+    for item in db.iterator_cf_opt(handle, full_scan_options(), IteratorMode::Start) {
         let (_key, value) = item.wrap_err("scan offset rows for data proofs")?;
         if stored_offset_meta(&value)?.proof.is_some() {
             return Ok(true);
@@ -3537,12 +3536,7 @@ fn write_schema_row(db: &DB, path: &Path) -> eyre::Result<()> {
             unrecognised_rocks_layout(&String::from_utf8_lossy(&found))
         ),
         None => {
-            if rocks_has_data_rows(db)? {
-                eyre::bail!(
-                    "submodule index {} is missing DBSchemaVersion metadata but contains live data rows; refusing to stamp current schema over unknown provenance. Reset this storage module.",
-                    path.display()
-                );
-            }
+            refuse_missing_schema_with_live_data(db, path)?;
             put_metadata_synced(
                 db,
                 MetadataKey::DBSchemaVersion,
@@ -4908,47 +4902,42 @@ impl RocksRead<'_> {
                     rows.insert(row.start.0, row);
                 }
             }
-            if cleared {
-                let ordered: Vec<ChunkIntervalRow> = rows.into_values().collect();
-                let mut prev_end = None;
-                for row in &ordered {
-                    records::check_chunk_interval_order(&mut prev_end, *row)?;
-                }
-                return Ok(ordered);
-            }
         }
-        let handle = cf_handle(self.db, Cf::ChunkIntervals)?;
-        let mut opts = ReadOptions::default();
-        opts.set_total_order_seek(true);
-        let mut iter = self.snap.raw_iterator_cf_opt(handle, opts);
-        for &(start, end) in spans {
-            let seek_key = records::chunk_interval_key(start.saturating_sub(1));
-            let right = end.saturating_add(1);
-            iter.seek_for_prev(seek_key);
-            if iter.key().is_none() {
-                iter.status().wrap_err("scan chunk intervals")?;
-                iter.seek_to_first();
-            }
-            while let Some(key) = iter.key() {
-                let row_start = records::decode_chunk_interval_key(key)?;
-                if row_start > right {
-                    break;
+        if !cleared {
+            let handle = cf_handle(self.db, Cf::ChunkIntervals)?;
+            let mut opts = ReadOptions::default();
+            opts.set_total_order_seek(true);
+            let mut iter = self.snap.raw_iterator_cf_opt(handle, opts);
+            for &(start, end) in spans {
+                let seek_key = records::chunk_interval_key(start.saturating_sub(1));
+                let right = end.saturating_add(1);
+                iter.seek_for_prev(seek_key);
+                if iter.key().is_none() {
+                    iter.status().wrap_err("scan chunk intervals")?;
+                    iter.seek_to_first();
                 }
-                if !self
-                    .overlay
-                    .is_some_and(|o| o.hides_snapshot_key(Cf::ChunkIntervals, key))
-                {
-                    let row = records::decode_chunk_interval_row(key, iter.value().unwrap_or(&[]))?;
-                    if row.end.0.saturating_add(1) >= start {
-                        rows.insert(row.start.0, row);
+                while let Some(key) = iter.key() {
+                    let row_start = records::decode_chunk_interval_key(key)?;
+                    if row_start > right {
+                        break;
                     }
+                    if !self
+                        .overlay
+                        .is_some_and(|o| o.hides_snapshot_key(Cf::ChunkIntervals, key))
+                    {
+                        let row =
+                            records::decode_chunk_interval_row(key, iter.value().unwrap_or(&[]))?;
+                        if row.end.0.saturating_add(1) >= start {
+                            rows.insert(row.start.0, row);
+                        }
+                    }
+                    if row_start >= right {
+                        break;
+                    }
+                    iter.next();
                 }
-                if row_start >= right {
-                    break;
-                }
-                iter.next();
+                iter.status().wrap_err("scan chunk intervals")?;
             }
-            iter.status().wrap_err("scan chunk intervals")?;
         }
         let ordered: Vec<ChunkIntervalRow> = rows.into_values().collect();
         let mut prev_end = None;
@@ -5076,9 +5065,11 @@ impl RocksRead<'_> {
         let mut rows = Vec::new();
         let mut prev_end: Option<u32> = None;
         while let Some((key, value)) = cursor.next_kv()? {
-            let row = records::decode_chunk_interval_row(&key, &value)?;
-            records::check_chunk_interval_order(&mut prev_end, row)?;
-            rows.push(row);
+            rows.push(records::decode_ordered_chunk_interval(
+                &mut prev_end,
+                &key,
+                &value,
+            )?);
         }
         Ok(rows)
     }
@@ -6128,6 +6119,70 @@ mod tests {
         })
     }
 
+    const REQUIRED_RAW_CFS: &[&str] = &[
+        "default",
+        "PlacementIntervals",
+        "DataRootPlacements",
+        "Metadata",
+        CHUNK_META_BY_OFFSET_CF,
+    ];
+
+    const LEGACY_502_CFS: &[&str] = &[
+        "default",
+        "PlacementIntervals",
+        "DataRootPlacements",
+        "PendingBodyMigrations",
+        "Metadata",
+        "ChunkOffsetsByContentHash",
+        CHUNK_META_BY_OFFSET_CF,
+    ];
+
+    /// Create a raw RocksDB directory with `cfs`, run `seed`, and write the v1 `SCHEMA` marker.
+    fn create_raw_rocks_dir(
+        name: &str,
+        cfs: &[&str],
+        seed: impl FnOnce(&DB) -> eyre::Result<()>,
+    ) -> eyre::Result<(tempfile::TempDir, PathBuf)> {
+        let d = temp_dir(name);
+        let p = d.path().join("index");
+        let mut db_opts = Options::default();
+        db_opts.create_if_missing(true);
+        db_opts.create_missing_column_families(true);
+        let fams = cfs
+            .iter()
+            .map(|&n| rocksdb::ColumnFamilyDescriptor::new(n, reopen_opts(n)));
+        let db = DB::open_cf_descriptors(&db_opts, &p, fams)?;
+        seed(&db)?;
+        drop(db);
+        write_schema_marker_file(&p, SUBMODULE_SCHEMA_ROCKS_V1)?;
+        Ok((d, p))
+    }
+
+    /// Reopen an existing RocksDB directory, creating any missing `extra_cfs` (e.g. retired CFs).
+    fn open_existing_with_extra_cfs(path: &Path, extra_cfs: &[&'static str]) -> eyre::Result<DB> {
+        let mut db_opts = Options::default();
+        db_opts.create_if_missing(false);
+        db_opts.create_missing_column_families(true);
+        let fams = Cf::ALL
+            .into_iter()
+            .map(Cf::name)
+            .chain(extra_cfs.iter().copied())
+            .chain(std::iter::once(rocksdb::DEFAULT_COLUMN_FAMILY_NAME))
+            .map(|n| rocksdb::ColumnFamilyDescriptor::new(n, reopen_opts(n)));
+        DB::open_cf_descriptors(&db_opts, path, fams).wrap_err("open with extra cfs")
+    }
+
+    fn assert_cfs_dropped(path: &Path, names: &[&str]) -> eyre::Result<()> {
+        let listed = DB::list_cf(&Options::default(), path)?;
+        for &name in names {
+            assert!(
+                !listed.iter().any(|n| n == name),
+                "expected {name} to be dropped, found {listed:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// Writable reopen has to keep each known prefix extractor.
     fn reopen_opts(name: &str) -> Options {
         let mut opts = Options::default();
@@ -6804,23 +6859,7 @@ mod tests {
 
         // Simulate a legacy 5.0.2 directory that still carries the retired CFs.
         {
-            let mut db_opts = Options::default();
-            db_opts.create_if_missing(false);
-            db_opts.create_missing_column_families(true);
-            let fams: Vec<_> = Cf::ALL
-                .into_iter()
-                .map(|cf| rocksdb::ColumnFamilyDescriptor::new(cf.name(), reopen_opts(cf.name())))
-                .chain(
-                    RETIRED_CF_NAMES
-                        .into_iter()
-                        .map(|name| rocksdb::ColumnFamilyDescriptor::new(name, reopen_opts(name))),
-                )
-                .chain(std::iter::once(rocksdb::ColumnFamilyDescriptor::new(
-                    rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
-                    Options::default(),
-                )))
-                .collect();
-            let db = DB::open_cf_descriptors(&db_opts, &path, fams)?;
+            let db = open_existing_with_extra_cfs(&path, &RETIRED_CF_NAMES)?;
             db.put_cf(
                 db.cf_handle("ChunkOffsetsByContentHash").unwrap(),
                 [1_u8; 36],
@@ -6831,19 +6870,12 @@ mod tests {
                 encode_key(off(1)),
                 [0_u8; 88],
             )?;
-            drop(db);
         }
         let store = open(&path)?;
         assert!(store.audit_index()?.is_empty());
         drop(store);
 
-        let listed = DB::list_cf(&Options::default(), &path)?;
-        for retired in RETIRED_CF_NAMES {
-            assert!(
-                !listed.iter().any(|n| n == retired),
-                "expected {retired} to be dropped, found {listed:?}"
-            );
-        }
+        assert_cfs_dropped(&path, &RETIRED_CF_NAMES)?;
         let reopened = open(&path)?;
         assert!(reopened.audit_index()?.is_empty());
         Ok(())
@@ -6865,22 +6897,7 @@ mod tests {
 
         // Simulate a legacy 5.0.2 directory that has `PendingBodyMigrations` on disk.
         {
-            let mut db_opts = Options::default();
-            db_opts.create_if_missing(false);
-            db_opts.create_missing_column_families(true);
-            let fams: Vec<_> = Cf::ALL
-                .into_iter()
-                .map(|cf| rocksdb::ColumnFamilyDescriptor::new(cf.name(), reopen_opts(cf.name())))
-                .chain(std::iter::once(rocksdb::ColumnFamilyDescriptor::new(
-                    "PendingBodyMigrations",
-                    reopen_opts("PendingBodyMigrations"),
-                )))
-                .chain(std::iter::once(rocksdb::ColumnFamilyDescriptor::new(
-                    rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
-                    Options::default(),
-                )))
-                .collect();
-            let db = DB::open_cf_descriptors(&db_opts, &path, fams)?;
+            let db = open_existing_with_extra_cfs(&path, &["PendingBodyMigrations"])?;
             let handle = db.cf_handle("PendingBodyMigrations").unwrap();
             for (i, k) in stale.iter().enumerate() {
                 db.put_cf(handle, k, [i as u8; 88])?;
@@ -6916,11 +6933,7 @@ mod tests {
             assert!(store.placed(1)?.is_some());
             assert_eq!(store.proof(1)?, Some(stored_proof(1)));
         }
-        let listed = DB::list_cf(&Options::default(), &path)?;
-        assert!(
-            !listed.iter().any(|n| n == "PendingBodyMigrations"),
-            "PendingBodyMigrations should be dropped, found {listed:?}"
-        );
+        assert_cfs_dropped(&path, &["PendingBodyMigrations"])?;
         assert!(ro_pending(&path)?.is_empty());
         let reopened = RocksSubmoduleStore::open(&path)?;
         reopened.assert_clean()?;
@@ -7756,33 +7769,15 @@ mod tests {
 
         // Existing 5.0.2 directory without `ChunkIntervals` CF upgrades seamlessly on RW open.
         {
-            let d = temp_dir("rocks_legacy_502_no_ci_cf");
-            let p = d.path().join("index");
-            let mut db_opts = Options::default();
-            db_opts.create_if_missing(true);
-            db_opts.create_missing_column_families(true);
-            let legacy_cfs = [
-                "default",
-                "PlacementIntervals",
-                "DataRootPlacements",
-                "PendingBodyMigrations",
-                "Metadata",
-                "ChunkOffsetsByContentHash",
-                CHUNK_META_BY_OFFSET_CF,
-            ];
-            let fams: Vec<_> = legacy_cfs
-                .iter()
-                .map(|&n| rocksdb::ColumnFamilyDescriptor::new(n, reopen_opts(n)))
-                .collect();
-            let db = DB::open_cf_descriptors(&db_opts, &p, fams)?;
-            let meta = cf_handle(&db, Cf::Metadata)?;
-            db.put_cf(
-                meta,
-                encode_key(MetadataKey::DBSchemaVersion),
-                SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes(),
-            )?;
-            drop(db);
-            write_schema_marker_file(&p, SUBMODULE_SCHEMA_ROCKS_V1)?;
+            let (_d, p) =
+                create_raw_rocks_dir("rocks_legacy_502_no_ci_cf", LEGACY_502_CFS, |db| {
+                    db.put_cf(
+                        cf_handle(db, Cf::Metadata)?,
+                        encode_key(MetadataKey::DBSchemaVersion),
+                        SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes(),
+                    )?;
+                    Ok(())
+                })?;
 
             assert_eq!(
                 RocksSubmoduleStore::read_only_chunk_labels(&p)?,
@@ -7799,49 +7794,46 @@ mod tests {
         }
 
         // read_only_chunk_labels validates SCHEMA, DBSchemaVersion, and unknown incompat bits.
-        {
-            let (_d, p, s) = open_tmp("rocks_ro_labels_incompat")?;
+        let unknown_incompat = encode_feature_flags(&FeatureBits {
+            compat: 0,
+            ro_compat: 0,
+            incompat: ROCKS_V1_INCOMPAT_CHUNK_INTERVALS | (1 << 5),
+        });
+        for (name, needle, meta_edit, schema_file) in [
+            (
+                "rocks_ro_labels_incompat",
+                "incompatible feature bits",
+                Some((MetadataKey::FeatureFlags, unknown_incompat.as_slice())),
+                None,
+            ),
+            (
+                "rocks_ro_labels_bad_schema_row",
+                "future-rocks-layout-v99",
+                Some((
+                    MetadataKey::DBSchemaVersion,
+                    b"future-rocks-layout-v99".as_slice(),
+                )),
+                None,
+            ),
+            (
+                "rocks_ro_labels_bad_schema_file",
+                "rocks-v99",
+                None,
+                Some("rocks-v99\n"),
+            ),
+        ] {
+            let (_d, p, s) = open_tmp(name)?;
             s.update(|tx| tx.replace_chunk_intervals(&[ci_row(0, 3, Data)]))?;
-            let unknown_incompat = encode_feature_flags(&FeatureBits {
-                compat: 0,
-                ro_compat: 0,
-                incompat: ROCKS_V1_INCOMPAT_CHUNK_INTERVALS | (1 << 5),
-            });
-            s.put_raw(
-                Cf::Metadata,
-                &encode_key(MetadataKey::FeatureFlags),
-                &unknown_incompat,
-                true,
-            )?;
+            if let Some((key, val)) = meta_edit {
+                s.put_raw(Cf::Metadata, &encode_key(key), val, true)?;
+            }
             drop(s);
+            if let Some(text) = schema_file {
+                fs::write(p.join(SCHEMA_FILE), text)?;
+            }
             assert_err(
                 &RocksSubmoduleStore::read_only_chunk_labels(&p).unwrap_err(),
-                &["incompatible feature bits"],
-            );
-        }
-        {
-            let (_d, p, s) = open_tmp("rocks_ro_labels_bad_schema_row")?;
-            s.update(|tx| tx.replace_chunk_intervals(&[ci_row(0, 3, Data)]))?;
-            s.put_raw(
-                Cf::Metadata,
-                &encode_key(MetadataKey::DBSchemaVersion),
-                b"future-rocks-layout-v99",
-                true,
-            )?;
-            drop(s);
-            assert_err(
-                &RocksSubmoduleStore::read_only_chunk_labels(&p).unwrap_err(),
-                &["future-rocks-layout-v99"],
-            );
-        }
-        {
-            let (_d, p, s) = open_tmp("rocks_ro_labels_bad_schema_file")?;
-            s.update(|tx| tx.replace_chunk_intervals(&[ci_row(0, 3, Data)]))?;
-            drop(s);
-            fs::write(p.join(SCHEMA_FILE), "rocks-v99\n")?;
-            assert_err(
-                &RocksSubmoduleStore::read_only_chunk_labels(&p).unwrap_err(),
-                &["rocks-v99"],
+                &[needle],
             );
         }
         Ok(())
@@ -8566,53 +8558,36 @@ mod tests {
                              set_bit: bool,
                              seed_row: bool|
          -> eyre::Result<(tempfile::TempDir, PathBuf)> {
-            let d = temp_dir(name);
-            let p = d.path().join("index");
-            let mut db_opts = Options::default();
-            db_opts.create_if_missing(true);
-            db_opts.create_missing_column_families(true);
-            let mut cfs = vec![
-                "default",
-                "PlacementIntervals",
-                "DataRootPlacements",
-                "Metadata",
-                CHUNK_META_BY_OFFSET_CF,
-            ];
+            let mut cfs = REQUIRED_RAW_CFS.to_vec();
             if with_ci_cf {
                 cfs.push("ChunkIntervals");
             }
-            let fams: Vec<_> = cfs
-                .iter()
-                .map(|&n| rocksdb::ColumnFamilyDescriptor::new(n, reopen_opts(n)))
-                .collect();
-            let db = DB::open_cf_descriptors(&db_opts, &p, fams)?;
-            let meta = cf_handle(&db, Cf::Metadata)?;
-            db.put_cf(
-                meta,
-                encode_key(MetadataKey::DBSchemaVersion),
-                SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes(),
-            )?;
-            let flags = encode_feature_flags(&FeatureBits {
-                compat: 0,
-                ro_compat: 0,
-                incompat: if set_bit {
-                    ROCKS_V1_INCOMPAT_CHUNK_INTERVALS
-                } else {
-                    0
-                },
-            });
-            db.put_cf(meta, encode_key(MetadataKey::FeatureFlags), flags)?;
-            if seed_row {
-                let ci = cf_handle(&db, Cf::ChunkIntervals)?;
+            create_raw_rocks_dir(name, &cfs, |db| {
+                let meta = cf_handle(db, Cf::Metadata)?;
                 db.put_cf(
-                    ci,
-                    records::chunk_interval_key(0),
-                    records::encode_chunk_interval_value(3, ChunkIntervalType::Entropy),
+                    meta,
+                    encode_key(MetadataKey::DBSchemaVersion),
+                    SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes(),
                 )?;
-            }
-            drop(db);
-            write_schema_marker_file(&p, SUBMODULE_SCHEMA_ROCKS_V1)?;
-            Ok((d, p))
+                let flags = encode_feature_flags(&FeatureBits {
+                    compat: 0,
+                    ro_compat: 0,
+                    incompat: if set_bit {
+                        ROCKS_V1_INCOMPAT_CHUNK_INTERVALS
+                    } else {
+                        0
+                    },
+                });
+                db.put_cf(meta, encode_key(MetadataKey::FeatureFlags), flags)?;
+                if seed_row {
+                    db.put_cf(
+                        cf_handle(db, Cf::ChunkIntervals)?,
+                        records::chunk_interval_key(0),
+                        records::encode_chunk_interval_value(3, ChunkIntervalType::Entropy),
+                    )?;
+                }
+                Ok(())
+            })
         };
 
         // 1. Bit set + CF absent -> refused by both RO and RW.
@@ -8677,86 +8652,52 @@ mod tests {
 
     #[test]
     fn f4_missing_schema_row_refuses_live_data_allows_entropy_only() -> eyre::Result<()> {
-        let setup = |name: &str,
-                     seed: fn(&DB) -> eyre::Result<()>|
-         -> eyre::Result<(tempfile::TempDir, PathBuf)> {
-            let d = temp_dir(name);
-            let p = d.path().join("index");
-            let mut db_opts = Options::default();
-            db_opts.create_if_missing(true);
-            db_opts.create_missing_column_families(true);
-            let cfs = [
-                "default",
-                "PlacementIntervals",
-                "DataRootPlacements",
-                "Metadata",
-                CHUNK_META_BY_OFFSET_CF,
-            ];
-            let fams: Vec<_> = cfs
-                .iter()
-                .map(|&n| rocksdb::ColumnFamilyDescriptor::new(n, reopen_opts(n)))
-                .collect();
-            let db = DB::open_cf_descriptors(&db_opts, &p, fams)?;
-            seed(&db)?;
-            drop(db);
-            write_schema_marker_file(&p, SUBMODULE_SCHEMA_ROCKS_V1)?;
-            Ok((d, p))
-        };
-
-        // Missing DBSchemaVersion + legacy 64-byte placement row -> refused.
-        {
-            let (_d, p) = setup("f4_missing_schema_placement", |db| {
-                let h = cf_handle(db, Cf::Interval)?;
-                db.put_cf(h, 0_u32.to_be_bytes(), [0_u8; 64])?;
+        // Missing DBSchemaVersion + live data rows (placement, point, or proof) -> refused.
+        let refused_cases: [(&str, fn(&DB) -> eyre::Result<()>); 3] = [
+            ("f4_missing_schema_placement", |db| {
+                db.put_cf(
+                    cf_handle(db, Cf::Interval)?,
+                    0_u32.to_be_bytes(),
+                    [0_u8; 64],
+                )?;
                 Ok(())
-            })?;
-            assert_err(&open(&p).unwrap_err(), &["DBSchemaVersion", "live data"]);
-        }
-
-        // Missing DBSchemaVersion + legacy 16-byte point row -> refused.
-        {
-            let (_d, p) = setup("f4_missing_schema_point", |db| {
-                let h = cf_handle(db, Cf::DataRoots)?;
-                db.put_cf(h, [1_u8; 36], [0_u8; 16])?;
+            }),
+            ("f4_missing_schema_point", |db| {
+                db.put_cf(cf_handle(db, Cf::DataRoots)?, [1_u8; 36], [0_u8; 16])?;
                 Ok(())
-            })?;
-            assert_err(&open(&p).unwrap_err(), &["DBSchemaVersion", "live data"]);
-        }
-
-        // Missing DBSchemaVersion + proof-bearing offset row -> refused.
-        {
-            let (_d, p) = setup("f4_missing_schema_proof", |db| {
-                let h = cf_handle(db, Cf::OffsetMeta)?;
+            }),
+            ("f4_missing_schema_proof", |db| {
                 let val = records::encode_offset_meta(&OffsetMeta {
                     crc: Some(0x1234),
                     proof: Some(vec![7_u8; 32]),
                 })?;
-                db.put_cf(h, 0_u32.to_be_bytes(), val)?;
+                db.put_cf(cf_handle(db, Cf::OffsetMeta)?, 0_u32.to_be_bytes(), val)?;
                 Ok(())
-            })?;
+            }),
+        ];
+        for (name, seed) in refused_cases {
+            let (_d, p) = create_raw_rocks_dir(name, REQUIRED_RAW_CFS, seed)?;
             assert_err(&open(&p).unwrap_err(), &["DBSchemaVersion", "live data"]);
         }
 
         // Missing DBSchemaVersion + checksum-only entropy offset -> allowed and stamped current.
-        {
-            let (_d, p) = setup("f4_missing_schema_entropy_only", |db| {
-                let h = cf_handle(db, Cf::OffsetMeta)?;
+        let (_d, p) =
+            create_raw_rocks_dir("f4_missing_schema_entropy_only", REQUIRED_RAW_CFS, |db| {
                 let val = records::encode_offset_meta(&OffsetMeta {
                     crc: Some(0xdead_beef),
                     proof: None,
                 })?;
-                db.put_cf(h, 0_u32.to_be_bytes(), val)?;
+                db.put_cf(cf_handle(db, Cf::OffsetMeta)?, 0_u32.to_be_bytes(), val)?;
                 Ok(())
             })?;
-            let s = open(&p)?;
-            assert_eq!(
-                s.read_raw_metadata(MetadataKey::DBSchemaVersion)?
-                    .as_deref(),
-                Some(SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes())
-            );
-            assert_eq!(s.meta(0)?.and_then(|m| m.crc), Some(0xdead_beef));
-            assert!(s.audit_index()?.is_empty());
-        }
+        let s = open(&p)?;
+        assert_eq!(
+            s.read_raw_metadata(MetadataKey::DBSchemaVersion)?
+                .as_deref(),
+            Some(SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes())
+        );
+        assert_eq!(s.meta(0)?.and_then(|m| m.crc), Some(0xdead_beef));
+        assert!(s.audit_index()?.is_empty());
 
         Ok(())
     }
@@ -8768,56 +8709,39 @@ mod tests {
             ("content_only", false, true),
             ("both", true, true),
         ] {
-            let d = temp_dir(&format!("f5_legacy_502_{label}"));
-            let p = d.path().join("index");
-            let mut db_opts = Options::default();
-            db_opts.create_if_missing(true);
-            db_opts.create_missing_column_families(true);
-            let legacy_cfs = [
-                "default",
-                "PlacementIntervals",
-                "DataRootPlacements",
-                "PendingBodyMigrations",
-                "Metadata",
-                "ChunkOffsetsByContentHash",
-                CHUNK_META_BY_OFFSET_CF,
-            ];
-            let fams: Vec<_> = legacy_cfs
-                .iter()
-                .map(|&n| rocksdb::ColumnFamilyDescriptor::new(n, reopen_opts(n)))
-                .collect();
-            let db = DB::open_cf_descriptors(&db_opts, &p, fams)?;
-            // Write the actual legacy 5.0.2 DBSchemaVersion row.
-            db.put_cf(
-                cf_handle(&db, Cf::Metadata)?,
-                encode_key(MetadataKey::DBSchemaVersion),
-                SUBMODULE_SCHEMA_ROCKS_V1.as_bytes(),
-            )?;
-            // Checksum-only entropy offset row (must be preserved).
-            db.put_cf(
-                cf_handle(&db, Cf::OffsetMeta)?,
-                0_u32.to_be_bytes(),
-                records::encode_offset_meta(&OffsetMeta {
-                    crc: Some(0x1122_3344),
-                    proof: None,
-                })?,
-            )?;
-            if with_pending {
-                db.put_cf(
-                    db.cf_handle("PendingBodyMigrations").unwrap(),
-                    0_u32.to_be_bytes(),
-                    [0_u8; 56],
-                )?;
-            }
-            if with_content {
-                db.put_cf(
-                    db.cf_handle("ChunkOffsetsByContentHash").unwrap(),
-                    [9_u8; 36],
-                    [],
-                )?;
-            }
-            drop(db);
-            write_schema_marker_file(&p, SUBMODULE_SCHEMA_ROCKS_V1)?;
+            let (_d, p) =
+                create_raw_rocks_dir(&format!("f5_legacy_502_{label}"), LEGACY_502_CFS, |db| {
+                    // Write the actual legacy 5.0.2 DBSchemaVersion row.
+                    db.put_cf(
+                        cf_handle(db, Cf::Metadata)?,
+                        encode_key(MetadataKey::DBSchemaVersion),
+                        SUBMODULE_SCHEMA_ROCKS_V1.as_bytes(),
+                    )?;
+                    // Checksum-only entropy offset row (must be preserved).
+                    db.put_cf(
+                        cf_handle(db, Cf::OffsetMeta)?,
+                        0_u32.to_be_bytes(),
+                        records::encode_offset_meta(&OffsetMeta {
+                            crc: Some(0x1122_3344),
+                            proof: None,
+                        })?,
+                    )?;
+                    if with_pending {
+                        db.put_cf(
+                            db.cf_handle("PendingBodyMigrations").unwrap(),
+                            0_u32.to_be_bytes(),
+                            [0_u8; 56],
+                        )?;
+                    }
+                    if with_content {
+                        db.put_cf(
+                            db.cf_handle("ChunkOffsetsByContentHash").unwrap(),
+                            [9_u8; 36],
+                            [],
+                        )?;
+                    }
+                    Ok(())
+                })?;
 
             // Read-only inspection succeeds and does not mutate or drop retired families.
             assert_eq!(
@@ -8826,19 +8750,15 @@ mod tests {
             );
             {
                 let ro = open_db_read_only(&p)?;
-                let snap = ro.snapshot();
-                let raw_cf_has_key = |name: &str| -> eyre::Result<bool> {
+                for (name, expected) in [
+                    ("PendingBodyMigrations", with_pending),
+                    ("ChunkOffsetsByContentHash", with_content),
+                ] {
                     let handle = ro
                         .cf_handle(name)
                         .ok_or_else(|| eyre::eyre!("missing {name}"))?;
-                    let mut iter = snap.raw_iterator_cf_opt(handle, full_scan_options());
-                    iter.seek_to_first();
-                    let present = iter.key().is_some();
-                    iter.status()?;
-                    Ok(present)
-                };
-                assert_eq!(raw_cf_has_key("PendingBodyMigrations")?, with_pending);
-                assert_eq!(raw_cf_has_key("ChunkOffsetsByContentHash")?, with_content);
+                    assert_eq!(db_cf_has_key(&ro, handle, "check retired cf")?, expected);
+                }
             }
 
             // Writable open upgrades schema row, permanently drops both retired families, and keeps entropy.
@@ -8853,13 +8773,7 @@ mod tests {
             assert!(store.audit_index()?.is_empty());
             drop(store);
 
-            let listed = DB::list_cf(&Options::default(), &p)?;
-            for retired in RETIRED_CF_NAMES {
-                assert!(
-                    !listed.iter().any(|n| n == retired),
-                    "{label}: expected {retired} to be dropped, found {listed:?}"
-                );
-            }
+            assert_cfs_dropped(&p, &RETIRED_CF_NAMES)?;
 
             // Reopening the upgraded directory works cleanly with zero audit findings.
             let reopened = open(&p)?;
@@ -8871,53 +8785,62 @@ mod tests {
 
     #[test]
     fn f9_chunk_interval_geometry_rejects_inverted_and_overlapping_rows() -> eyre::Result<()> {
-        // Inverted [9, 8]
-        {
-            let (_d, p, s) = open_tmp("f9_inverted_interval")?;
-            s.update(|tx| tx.replace_chunk_intervals(&[]))?;
-            s.put_raw(
-                Cf::ChunkIntervals,
-                &records::chunk_interval_key(9),
-                &records::encode_chunk_interval_value(8, ChunkIntervalType::Entropy),
-                true,
-            )?;
-            assert_err(&s.chunk_intervals().unwrap_err(), &["inverted"]);
-            assert_err(
-                &s.view(|tx| tx.chunk_interval_at(off(9))).unwrap_err(),
-                &["inverted"],
-            );
-            let findings = s.audit_index()?;
-            assert!(
-                findings.iter().any(|f| f.contains("inverted")),
-                "expected inverted finding, got {findings:?}"
-            );
-            drop(s);
-            assert_err(
-                &RocksSubmoduleStore::read_only_chunk_labels(&p).unwrap_err(),
-                &["inverted"],
-            );
-        }
+        let cases: [(
+            &str,
+            &[ChunkIntervalRow],
+            u32,
+            u32,
+            ChunkIntervalType,
+            Option<u32>,
+            &str,
+        ); 2] = [
+            // Inverted [9, 8]
+            (
+                "f9_inverted_interval",
+                &[],
+                9,
+                8,
+                ChunkIntervalType::Entropy,
+                Some(9),
+                "inverted",
+            ),
+            // Overlapping [2, 6] and [5, 9]
+            (
+                "f9_overlapping_intervals",
+                &[ci_row(2, 6, ChunkIntervalType::Entropy)],
+                5,
+                9,
+                ChunkIntervalType::Data,
+                None,
+                "overlapping",
+            ),
+        ];
 
-        // Overlapping [2, 6] and [5, 9]
-        {
-            let (_d, p, s) = open_tmp("f9_overlapping_intervals")?;
-            s.update(|tx| tx.replace_chunk_intervals(&[ci_row(2, 6, ChunkIntervalType::Entropy)]))?;
+        for (name, initial, raw_start, raw_end, kind, seek_off, needle) in cases {
+            let (_d, p, s) = open_tmp(name)?;
+            s.update(|tx| tx.replace_chunk_intervals(initial))?;
             s.put_raw(
                 Cf::ChunkIntervals,
-                &records::chunk_interval_key(5),
-                &records::encode_chunk_interval_value(9, ChunkIntervalType::Data),
+                &records::chunk_interval_key(raw_start),
+                &records::encode_chunk_interval_value(raw_end, kind),
                 true,
             )?;
-            assert_err(&s.chunk_intervals().unwrap_err(), &["overlapping"]);
+            assert_err(&s.chunk_intervals().unwrap_err(), &[needle]);
+            if let Some(target) = seek_off {
+                assert_err(
+                    &s.view(|tx| tx.chunk_interval_at(off(target))).unwrap_err(),
+                    &[needle],
+                );
+            }
             let findings = s.audit_index()?;
             assert!(
-                findings.iter().any(|f| f.contains("overlapping")),
-                "expected overlapping finding, got {findings:?}"
+                findings.iter().any(|f| f.contains(needle)),
+                "expected {needle} finding, got {findings:?}"
             );
             drop(s);
             assert_err(
                 &RocksSubmoduleStore::read_only_chunk_labels(&p).unwrap_err(),
-                &["overlapping"],
+                &[needle],
             );
         }
 

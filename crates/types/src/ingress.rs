@@ -369,30 +369,20 @@ impl IngressProofV2 {
             Ok(head)
         }
 
-        fn read_be_u64(rest: &mut &[u8], len: usize) -> Result<u64, &'static str> {
-            if len > 8 {
-                return Err("u64 length");
+        fn read_be_bytes<const N: usize>(
+            rest: &mut &[u8],
+            len: usize,
+        ) -> Result<[u8; N], &'static str> {
+            if len > N {
+                return Err("integer length");
             }
             let bytes = take(rest, len)?;
             if bytes.first() == Some(&0) {
                 return Err("non-minimal integer");
             }
-            let mut padded = [0_u8; 8];
-            padded[8 - len..].copy_from_slice(bytes);
-            Ok(u64::from_be_bytes(padded))
-        }
-
-        fn read_be_u32(rest: &mut &[u8], len: usize) -> Result<u32, &'static str> {
-            if len > 4 {
-                return Err("u32 length");
-            }
-            let bytes = take(rest, len)?;
-            if bytes.first() == Some(&0) {
-                return Err("non-minimal integer");
-            }
-            let mut padded = [0_u8; 4];
-            padded[4 - len..].copy_from_slice(bytes);
-            Ok(u32::from_be_bytes(padded))
+            let mut padded = [0_u8; N];
+            padded[N - len..].copy_from_slice(bytes);
+            Ok(padded)
         }
 
         let mut rest = buf;
@@ -417,11 +407,11 @@ impl IngressProofV2 {
 
         let tx_id = H256::from_slice(take(&mut rest, 32)?);
         let data_root = DataRoot(H256::from_slice(take(&mut rest, 32)?));
-        let data_size = read_be_u64(&mut rest, data_size_len)?;
-        let chunk_start = read_be_u32(&mut rest, chunk_start_len)?;
-        let chunk_end = read_be_u32(&mut rest, chunk_end_len)?;
+        let data_size = u64::from_be_bytes(read_be_bytes(&mut rest, data_size_len)?);
+        let chunk_start = u32::from_be_bytes(read_be_bytes(&mut rest, chunk_start_len)?);
+        let chunk_end = u32::from_be_bytes(read_be_bytes(&mut rest, chunk_end_len)?);
         let ingress_root = IngressRoot(H256::from_slice(take(&mut rest, 32)?));
-        let chain_id = read_be_u64(&mut rest, chain_id_len)?;
+        let chain_id = u64::from_be_bytes(read_be_bytes(&mut rest, chain_id_len)?);
         let anchor = H256::from_slice(take(&mut rest, 32)?);
         if !rest.is_empty() {
             return Err("trailing bytes");

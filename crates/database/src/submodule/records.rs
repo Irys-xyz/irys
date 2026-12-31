@@ -217,6 +217,17 @@ pub(super) fn check_chunk_interval_order(
     Ok(())
 }
 
+/// Decode a `ChunkIntervals` row and enforce strictly increasing, disjoint order.
+pub(super) fn decode_ordered_chunk_interval(
+    prev_end: &mut Option<u32>,
+    key: &[u8],
+    value: &[u8],
+) -> eyre::Result<ChunkIntervalRow> {
+    let row = decode_chunk_interval_row(key, value)?;
+    check_chunk_interval_order(prev_end, row)?;
+    Ok(row)
+}
+
 /// Validate that `rows` contains no inverted, duplicate-start, or overlapping
 /// intervals, then sort and coalesce adjacent equal-type runs.
 pub(super) fn validate_and_coalesce_chunk_intervals(

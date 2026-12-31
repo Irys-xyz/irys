@@ -154,34 +154,18 @@ fn compact_db_v4_legacy_bytes_stay_and_a_new_row_uses_the_tag() -> eyre::Result<
 }
 
 #[rstest]
-#[case::truncated_tagged(0)]
-#[case::id_mismatch(1)]
-fn compact_db_v4_invalid_commitments_keep_stamps_and_bytes(#[case] kind: u8) {
-    let (key, bytes, expected) = match kind {
-        0 => {
-            let key = H256::repeat_byte(0x31);
-            (
-                key,
-                vec![0x81],
-                DatabaseMigrationError::StoredRowRejected {
-                    table: "IrysCommitments",
-                    key,
-                    reason: "truncated",
-                },
-            )
-        }
-        _ => {
-            let key = H256::repeat_byte(0x41);
-            (
-                key,
-                frozen_rows()["commitment_v1_stake"].clone(),
-                DatabaseMigrationError::StoredRowRejected {
-                    table: "IrysCommitments",
-                    key,
-                    reason: "id mismatch",
-                },
-            )
-        }
+#[case::truncated_tagged(0x31, vec![0x81], "truncated")]
+#[case::id_mismatch(0x41, frozen_rows()["commitment_v1_stake"].clone(), "id mismatch")]
+fn compact_db_v4_invalid_commitments_keep_stamps_and_bytes(
+    #[case] key_byte: u8,
+    #[case] bytes: Vec<u8>,
+    #[case] reason: &'static str,
+) {
+    let key = H256::repeat_byte(key_byte);
+    let expected = DatabaseMigrationError::StoredRowRejected {
+        table: "IrysCommitments",
+        key,
+        reason,
     };
 
     let pair = DbPair::open();
