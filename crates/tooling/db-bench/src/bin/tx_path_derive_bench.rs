@@ -145,7 +145,8 @@ fn entry() -> eyre::Result<i32> {
         return Ok(0);
     };
     if let Some(dir) = &args.prepare {
-        prepare_fixture(dir)?;
+        let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
+        prepare_fixture(dir, &geometry)?;
         return Ok(0);
     }
     run(&args)
@@ -1004,7 +1005,7 @@ fn require_copy_dir(path: &Path, kind: &str) -> eyre::Result<()> {
     Ok(())
 }
 
-fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
+fn prepare_fixture(dir: &Path, geometry: &irys_types::data_tree::Geometry) -> eyre::Result<()> {
     require_copy_dir(dir, "fixture directory")?;
     let consensus = dir.join("consensus");
     if consensus.join("mdbx.dat").is_file() {
@@ -1012,16 +1013,17 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     }
     fs::create_dir_all(&consensus)?;
     let mut next_id = 1_000_u64;
-    let publish_10 = make_txs(&mut next_id, 10);
-    let publish_100 = make_txs(&mut next_id, 100);
-    let publish_1000 = make_txs(&mut next_id, 1000);
-    let submit_10 = make_txs(&mut next_id, 10);
+    let chunk_size = geometry.chunk_size();
+    let publish_10 = make_txs(&mut next_id, 10, chunk_size);
+    let publish_100 = make_txs(&mut next_id, 100, chunk_size);
+    let publish_1000 = make_txs(&mut next_id, 1000, chunk_size);
+    let submit_10 = make_txs(&mut next_id, 10, chunk_size);
     let blocks = [
-        prepared_block(0, &[], 0, &[], 0),
-        prepared_block(1, &publish_10, 10, &[], 0),
-        prepared_block(2, &publish_100, 110, &[], 0),
-        prepared_block(3, &publish_1000, 1110, &[], 0),
-        prepared_block(4, &[], 1110, &submit_10, 10),
+        prepared_block(0, &[], 0, &[], 0, geometry),
+        prepared_block(1, &publish_10, 10, &[], 0, geometry),
+        prepared_block(2, &publish_100, 110, &[], 0, geometry),
+        prepared_block(3, &publish_1000, 1110, &[], 0, geometry),
+        prepared_block(4, &[], 1110, &submit_10, 10, geometry),
     ];
     let db = open_or_create_db(
         &consensus,
@@ -1054,10 +1056,10 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
-fn make_txs(next_id: &mut u64, count: usize) -> Vec<DataTransactionHeader> {
+fn make_txs(next_id: &mut u64, count: usize, chunk_size: u64) -> Vec<DataTransactionHeader> {
     let mut headers = Vec::with_capacity(count);
     for _ in 0..count {
-        headers.push(fixture_tx(*next_id, DEFAULT_CHUNK));
+        headers.push(fixture_tx(*next_id, chunk_size));
         *next_id += 1;
     }
     headers
@@ -1083,12 +1085,25 @@ fn prepared_block(
     publish_total: u64,
     submit: &[DataTransactionHeader],
     submit_total: u64,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> IrysBlockHeader {
     let mut block = IrysBlockHeader::new_mock_header();
     block.height = height;
     block.block_hash = hid(height.saturating_add(1));
-    set_fixture_ledger(&mut block, DataLedger::Publish, publish, publish_total);
-    set_fixture_ledger(&mut block, DataLedger::Submit, submit, submit_total);
+    set_fixture_ledger(
+        &mut block,
+        DataLedger::Publish,
+        publish,
+        publish_total,
+        geometry,
+    );
+    set_fixture_ledger(
+        &mut block,
+        DataLedger::Submit,
+        submit,
+        submit_total,
+        geometry,
+    );
     block
 }
 
@@ -1104,13 +1119,10 @@ fn set_fixture_ledger(
     ledger: DataLedger,
     txs: &[DataTransactionHeader],
     total: u64,
+    geometry: &irys_types::data_tree::Geometry,
 ) {
-    let (root, _) = DataTransactionLedger::merklize_tx_root(
-        ledger.get_id(),
-        txs,
-        &irys_types::data_tree::Geometry::MAINNET,
-    )
-    .expect("fixture txs have positive sizes");
+    let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, geometry)
+        .expect("fixture txs have positive sizes");
     let slot = block
         .data_ledgers
         .iter_mut()
@@ -1590,7 +1602,8 @@ mod tests {
         let tmp = temp();
         let (real, link) = live_link(tmp.path());
         let path = link.join("fixture.copy");
-        let err = super::prepare_fixture(&path).unwrap_err();
+        let err =
+            super::prepare_fixture(&path, &irys_types::data_tree::Geometry::MAINNET).unwrap_err();
         assert!(
             !real.join("fixture.copy").exists(),
             "prepare created a directory through the symlink"
@@ -1605,11 +1618,44 @@ mod tests {
     fn prepare_fixture_refuses_a_name_without_copy() {
         let tmp = temp();
         let path = tmp.path().join("fixture");
-        let err = super::prepare_fixture(&path).unwrap_err();
+        let err =
+            super::prepare_fixture(&path, &irys_types::data_tree::Geometry::MAINNET).unwrap_err();
         assert!(!path.exists());
         assert!(!path.join("consensus").exists());
         let text = format!("{err:#}");
         assert!(text.contains("copy"), "{text}");
+    }
+
+    #[test]
+    fn prepare_fixture_and_derive_match_with_custom_geometry() {
+        let tmp = temp();
+        let fixture_dir = tmp.path().join("custom.copy");
+        let custom_geometry =
+            super::bench_geometry(super::DEFAULT_CHUNK, 32).expect("custom geometry");
+        super::prepare_fixture(&fixture_dir, &custom_geometry).expect("prepare custom fixture");
+
+        let db = super::open_consensus_ro(&fixture_dir.join("consensus")).expect("open ro");
+        let derived = irys_database::tx_path_derive::derive_tx_path_at_offset_with(
+            &db,
+            irys_types::DataLedger::Publish,
+            0,
+            &custom_geometry,
+            None,
+        )
+        .expect("derive with matching custom geometry must succeed");
+        assert_eq!(derived.tx_count, 10);
+
+        let mismatch = irys_database::tx_path_derive::derive_tx_path_at_offset_with(
+            &db,
+            irys_types::DataLedger::Publish,
+            0,
+            &irys_types::data_tree::Geometry::MAINNET,
+            None,
+        );
+        assert!(
+            mismatch.is_err(),
+            "deriving a custom-geometry fixture with MAINNET geometry must fail root check"
+        );
     }
 
     fn args(parts: &[&str]) -> super::Args {

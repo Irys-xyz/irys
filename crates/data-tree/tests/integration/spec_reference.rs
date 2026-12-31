@@ -1607,6 +1607,110 @@ mod differential {
         }
     }
 
+    #[test]
+    fn reference_matches_tx_root_full_data_commitment_chain() {
+        let dom = &reference::TEST_NOTED_DOMAIN;
+        let txs = [
+            (0_u32, [0x11_u8; 32], 64_u64, 0_u64, 1_u8),
+            (0_u32, [0x33_u8; 32], 33_u64, 16_u64, 2_u8),
+            (0_u32, [0x55_u8; 32], 1_u64, 7_u64, 1_u8),
+        ];
+
+        let mut roots_by_geometry = Vec::new();
+        for (cs, spc) in [
+            (TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK),
+            (TESTING_CHUNK_SIZE, 2),
+        ] {
+            let pair = Pair::new(cs, spc);
+            let g = &pair.g;
+
+            let mut crate_entries = Vec::with_capacity(txs.len());
+            let mut ref_leaves = Vec::with_capacity(txs.len());
+            for (idx, &(ledger_id, tx_id, data_size, prefix_size, metadata_format)) in
+                txs.iter().enumerate()
+            {
+                let start_offset = u64::try_from(idx).unwrap() * 17;
+                let data = pattern_bytes(MOD251, start_offset, to_usize(data_size));
+
+                // Reference derivation: raw bytes -> chunk_roots -> data_root -> data_commitment -> tx-entry.
+                let cc = g.chunk_count(data_size);
+                let chunk_roots: Vec<Hash> = (0..cc)
+                    .map(|c| {
+                        let start = to_usize(u64::from(c) * g.chunk_size);
+                        let len = to_usize(g.chunk_len(data_size, c));
+                        reference::chunk_root(g, &data[start..start + len])
+                    })
+                    .collect();
+                let chunk_leaves = reference::chunk_leaves(&chunk_roots);
+                let ref_data_root = reference::data_root(&chunk_leaves);
+                let ref_commitment = reference::data_commitment(g, &ref_data_root, data_size);
+
+                let mut msg = Vec::with_capacity(85);
+                msg.extend_from_slice(&ledger_id.to_be_bytes());
+                msg.extend_from_slice(&tx_id);
+                msg.extend_from_slice(&ref_commitment);
+                msg.extend_from_slice(&data_size.to_be_bytes());
+                msg.extend_from_slice(&prefix_size.to_be_bytes());
+                msg.push(metadata_format);
+                assert_eq!(msg.len(), 85);
+                ref_leaves.push((
+                    reference::tagged_hash("irys/l1/tx-root/v1/tx-entry", &msg),
+                    data_size.div_ceil(g.chunk_size),
+                ));
+
+                // Crate derivation: DataTree -> data_root -> data_commitment(geometry, data_root, data_size).
+                let data_tree = DataTree::from_bytes(pair.cg, &data).expect("crate data tree");
+                let derived_commitment =
+                    irys_data_tree::data_commitment(&pair.cg, &data_tree.data_root(), data_size);
+                assert_eq!(derived_commitment, data_tree.data_commitment());
+                assert_eq!(derived_commitment.as_bytes(), &ref_commitment);
+
+                crate_entries.push(TxRootEntry {
+                    ledger_id,
+                    tx_id,
+                    data_commitment: derived_commitment,
+                    data_size,
+                    prefix_size,
+                    metadata_format,
+                    chunk_size: pair.cg.chunk_size(),
+                });
+            }
+
+            let tree = TxRootTree::<TxRootDomain>::from_entries(&crate_entries).expect("tx_root");
+            let ref_root = reference::noted_root(dom, &ref_leaves);
+            assert_eq!(tree.root().as_bytes(), &ref_root, "cs={cs} spc={spc}");
+            roots_by_geometry.push(ref_root);
+
+            let mut start = 0_u64;
+            for (i, (val, width)) in ref_leaves.iter().enumerate() {
+                let proof = tree.proof(i).expect("proof");
+                assert_eq!(
+                    proof.as_bytes(),
+                    reference::noted_proof(dom, &ref_leaves, i).as_slice(),
+                    "cs={cs} spc={spc} leaf {i}"
+                );
+                let end = start + width;
+                assert_eq!(
+                    reference::validate_noted(
+                        dom,
+                        &ref_root,
+                        i,
+                        ref_leaves.len(),
+                        proof.as_bytes(),
+                        val,
+                        *width,
+                    ),
+                    Ok((start, end, tree.total_width()))
+                );
+                start = end;
+            }
+            assert_eq!(tree.total_width(), start);
+        }
+
+        // Changing segments_per_chunk with identical raw bytes must produce a distinct tx_root.
+        assert_ne!(roots_by_geometry[0], roots_by_geometry[1]);
+    }
+
     enum GeometryPlan {
         AllSmall,
         DenseThenBoundary,
