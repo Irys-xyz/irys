@@ -125,6 +125,7 @@ fn timing_task(
         storage_modules_guard: StorageModulesReadGuard::new(Arc::new(RwLock::new(storage_modules))),
         replica_custody: ReplicaCustody::all_replicated(),
         prune_recheck_pause: Arc::new(PruneRecheckPause::new()),
+        prune_pre_commit_pause: Arc::new(PruneRecheckPause::new()),
     }
 }
 

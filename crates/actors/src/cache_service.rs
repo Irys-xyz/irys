@@ -262,10 +262,7 @@ pub enum CacheServiceAction {
     PruneTxidsFromCachedDataRoots(HashMap<DataCommitment, Vec<H256>>),
 }
 
-/// One pause between the durability snapshot and the delete re-check.
-///
-/// A test marks an offset `Uninitialized` in that gap. The re-check must
-/// then keep the cached body.
+/// One test pause point inside a prune pass.
 #[cfg(test)]
 #[derive(Debug)]
 struct PruneRecheckPause {
@@ -287,6 +284,56 @@ impl PruneRecheckPause {
             release_cv: Condvar::new(),
         }
     }
+
+    fn arm(&self) {
+        *self.release.lock().unwrap() = false;
+        *self.arrived.lock().unwrap() = false;
+        *self.armed.lock().unwrap() = true;
+    }
+
+    fn wait_arrived(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.arrived.lock().unwrap();
+        let (guard, _) = self
+            .arrived_cv
+            .wait_timeout_while(guard, timeout, |arrived| !*arrived)
+            .unwrap();
+        *guard
+    }
+
+    fn release(&self) {
+        *self.release.lock().unwrap() = true;
+        self.release_cv.notify_all();
+    }
+
+    fn wait_if_armed(&self) {
+        {
+            let mut armed = self.armed.lock().unwrap();
+            if !*armed {
+                return;
+            }
+            *armed = false;
+        }
+        {
+            let mut arrived = self.arrived.lock().unwrap();
+            *arrived = true;
+            self.arrived_cv.notify_all();
+        }
+        let mut release = self.release.lock().unwrap();
+        while !*release {
+            release = self.release_cv.wait(release).unwrap();
+        }
+    }
+}
+
+/// Borrowed views already held inside an active cache write transaction so
+/// durability rechecks read cache, consensus, and canonical block-tree state
+/// without taking nested locks or opening nested MDBX transactions.
+struct InTxnView<'a, C, T> {
+    cache_tx: &'a C,
+    consensus_tx: &'a T,
+    tree: &'a irys_domain::BlockTree,
+    tree_snapshot: &'a CanonicalTreeSnapshot,
+    migrated_tip: Option<u64>,
 }
 
 /// Context for cache pruning tasks. You can safely clone this struct to spawn pruning tasks on
@@ -305,9 +352,13 @@ pub struct InnerCacheTask {
     /// Replica attestations, the re-announce schedule and the pass cadence,
     /// shared by every clone of the task.
     pub replica_custody: ReplicaCustody,
-    /// Shared by a cloned task so a test thread can release the prune thread.
+    /// Shared by a cloned task so a test thread can pause before the write batch.
     #[cfg(test)]
     prune_recheck_pause: Arc<PruneRecheckPause>,
+    /// Shared by a cloned task so a test thread can pause after in-txn recheck
+    /// and delete staging, immediately before the pre-commit fence and commit.
+    #[cfg(test)]
+    prune_pre_commit_pause: Arc<PruneRecheckPause>,
 }
 
 /// Outcome of one [`InnerCacheTask::try_prune_txids_once`] attempt.
@@ -596,6 +647,134 @@ impl InnerCacheTask {
         // alive strictly through `write_tx.commit()`.
         drop(consensus_tx);
         write_tx.commit()?;
+        drop(tree_guard);
+        Ok(Some(res))
+    }
+
+    /// Runs a gated cache write transaction while holding `block_tree_guard`'s
+    /// non-blocking `try_read()` guard AND every storage module's non-blocking
+    /// `try_lock_durability_shared()` guard continuously across the consensus DB
+    /// snapshot, the write-time durability recheck, and `write_tx.commit()`.
+    ///
+    /// Lock order & atomicity:
+    /// - Cache writer gate -> MDBX RW txn -> non-blocking `block_tree_guard.try_read()`
+    ///   -> non-blocking `sm.try_lock_durability_shared()` (sorted by `sm.id`).
+    ///   Because both inner locks are non-blocking, lock-order inversion with
+    ///   deep-reorg (`block_tree.write()`) or storage invalidations
+    ///   (`durability_gate.write()`) is impossible.
+    /// - Capturing each module's `durability_invalidation_epoch` and
+    ///   `assignment_snapshot` before the closure and re-checking both right
+    ///   before `write_tx.commit()` aborts the transaction without committing
+    ///   if a wipe, rollback, CRC cut, partition shrink, assignment transition,
+    ///   or placement registration started waiting while the shared guards were held.
+    /// - Keeping all `durability_guards` and `tree_guard` alive through
+    ///   `write_tx.commit()` prevents any concurrent wipe from overlapping the
+    ///   committed deletion.
+    fn try_update_cache_with_tree_and_durability_snapshot<T, F>(
+        &self,
+        call_site: &'static str,
+        storage_modules: &[Arc<irys_domain::StorageModule>],
+        f: F,
+    ) -> eyre::Result<Option<T>>
+    where
+        F: FnOnce(
+            &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
+            &<irys_database::reth_db::DatabaseEnv as reth_db::Database>::TX,
+            &irys_domain::BlockTree,
+            &CanonicalTreeSnapshot,
+            Option<u64>,
+        ) -> eyre::Result<T>,
+    {
+        let _gate = irys_database::db::lock_writer_gate(self.db.cache(), call_site);
+        let write_tx = self.db.cache().begin_rw()?;
+        let tree_guard = match self.block_tree_guard.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                debug!(
+                    call_site,
+                    "block tree lock write-held during cache prune; deferring batch"
+                );
+                return Ok(None);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                eyre::bail!("block tree lock poisoned during {call_site}");
+            }
+        };
+        let mut ordered_modules: Vec<&Arc<irys_domain::StorageModule>> =
+            storage_modules.iter().collect();
+        ordered_modules.sort_by_key(|sm| sm.id);
+        ordered_modules.dedup_by_key(|sm| sm.id);
+
+        let mut durability_guards = Vec::with_capacity(ordered_modules.len());
+        let mut module_states = Vec::with_capacity(ordered_modules.len());
+        for sm in &ordered_modules {
+            let Some(guard) = sm.try_lock_durability_shared()? else {
+                debug!(
+                    call_site,
+                    storage_module.id = sm.id,
+                    "storage module durability gate write-held during cache prune; deferring batch"
+                );
+                return Ok(None);
+            };
+            let epoch = sm.durability_invalidation_epoch();
+            let snapshot = sm.assignment_snapshot();
+            if snapshot.registration_in_progress() {
+                debug!(
+                    call_site,
+                    storage_module.id = sm.id,
+                    "storage module placement registration active during cache prune; deferring batch"
+                );
+                return Ok(None);
+            }
+            durability_guards.push(guard);
+            module_states.push((*sm, epoch, snapshot));
+        }
+
+        // Pin `consensus_tx` while `tree_guard` and `durability_guards` are held.
+        let consensus_tx = self.db.tx()?;
+        let tree_snapshot = CanonicalTreeSnapshot::capture(&tree_guard);
+        let write_migrated_tip = irys_database::block_index_latest_height(&consensus_tx)?;
+        if tree_snapshot.has_gap_above(write_migrated_tip) {
+            debug!(
+                call_site,
+                "canonical tree has gap above migrated tip during cache prune; deferring batch"
+            );
+            return Ok(None);
+        }
+        let res = f(
+            &write_tx,
+            &consensus_tx,
+            &tree_guard,
+            &tree_snapshot,
+            write_migrated_tip,
+        )?;
+        drop(consensus_tx);
+
+        #[cfg(test)]
+        self.wait_if_prune_pre_commit_paused();
+
+        for (sm, epoch_before, snapshot_before) in &module_states {
+            if sm.durability_invalidation_epoch() != *epoch_before {
+                debug!(
+                    call_site,
+                    storage_module.id = sm.id,
+                    "storage module durability invalidation started before cache commit; aborting batch"
+                );
+                return Ok(None);
+            }
+            let snapshot_after = sm.assignment_snapshot();
+            if snapshot_after.registration_in_progress() || snapshot_after != *snapshot_before {
+                debug!(
+                    call_site,
+                    storage_module.id = sm.id,
+                    "storage module assignment or placement changed before cache commit; aborting batch"
+                );
+                return Ok(None);
+            }
+        }
+
+        write_tx.commit()?;
+        drop(durability_guards);
         drop(tree_guard);
         Ok(Some(res))
     }
@@ -910,35 +1089,50 @@ impl InnerCacheTask {
             tally.kept_unreplicated += u64::try_from(held.len())?;
             tally.reannounced += self.reannounce_held(&held, pass_now)?;
         } else {
-            // The snapshot above can go stale before this delete. A checksum
-            // mismatch sets the live interval to Uninitialized. Re-read each
-            // batch here, still outside the MDBX write: `is_data_chunk_persisted_at`
-            // takes the interval-disk lock and must not hold the cache writer.
+            // The snapshot above can go stale before this delete: a drive wipe,
+            // slot exit, rollback, partition shrink, or confirmed CRC mismatch
+            // invalidates on-disk durability. Re-check every batch inside the
+            // MDBX write transaction while holding each module's shared
+            // durability gate and checking its invalidation epoch right before
+            // commit so no wipe can race between recheck and commit.
             #[cfg(test)]
             if !durable_by_root.is_empty() {
                 self.wait_if_prune_recheck_paused();
             }
+            struct DurableBatchOutcome {
+                counts: irys_database::ReclaimCounts,
+                not_durable: u64,
+                unmigrated: Vec<(RootMigration, u64)>,
+            }
             for batch in durable_by_root.chunks(256) {
-                let confirmed = self.recheck_durable_chunk_offsets(
-                    &storage_modules,
-                    batch,
-                    effective_migration_height,
-                    &mut span_cache,
-                );
                 let offered: usize = batch.iter().map(|(_, offsets)| offsets.len()).sum();
-                let still_durable: usize = confirmed.iter().map(|(_, offsets)| offsets.len()).sum();
-                tally.not_durable += u64::try_from(offered.saturating_sub(still_durable))?;
-                if confirmed.is_empty() {
-                    continue;
-                }
-                let Some(batch_counts) = self.try_update_cache_with_tree_snapshot(
+                let Some(outcome) = self.try_update_cache_with_tree_and_durability_snapshot(
                     "cache_service.prune_chunks_batch",
-                    |write_tx, consensus_tx, tree_snapshot, write_migrated_tip| {
+                    &storage_modules,
+                    |write_tx, consensus_tx, tree_guard, tree_snapshot, write_migrated_tip| {
                         let write_effective_height = write_migrated_tip.map_or(
                             effective_migration_height,
                             |tip| effective_migration_height.min(tip),
                         );
-                        let mut batch_counts = irys_database::ReclaimCounts::default();
+                        let view = InTxnView {
+                            cache_tx: write_tx.inner(),
+                            consensus_tx,
+                            tree: tree_guard,
+                            tree_snapshot,
+                            migrated_tip: write_migrated_tip,
+                        };
+                        let confirmed = self.recheck_durable_chunk_offsets_in_tx(
+                            &view,
+                            &storage_modules,
+                            batch,
+                            write_effective_height,
+                            &mut span_cache,
+                        );
+                        let still_durable: usize =
+                            confirmed.iter().map(|(_, offsets)| offsets.len()).sum();
+                        let not_durable = u64::try_from(offered.saturating_sub(still_durable))?;
+                        let mut counts = irys_database::ReclaimCounts::default();
+                        let mut unmigrated = Vec::new();
                         for (root, durable_tx_offsets) in &confirmed {
                             let migration = Self::root_migration(
                                 write_tx.inner(),
@@ -949,35 +1143,44 @@ impl InnerCacheTask {
                             )?;
                             if migration != RootMigration::Migrated {
                                 let count = u64::try_from(durable_tx_offsets.len())?;
-                                tally.record_unmigrated(migration, count, count);
+                                unmigrated.push((migration, count));
                                 continue;
                             }
                             trace!(chunk.data_commitment = ?root, "Pruning durably stored cached chunk bodies");
-                            let counts = reclaim_cached_chunks_older_than(
+                            let root_counts = reclaim_cached_chunks_older_than(
                                 write_tx,
                                 *root,
                                 local_address,
                                 durable_tx_offsets,
                                 delete_chunks_older_than,
                             )?;
-                            if counts.deleted > 0 {
-                                debug!(chunk.data_commitment = ?root, chunk.pruned_chunks = counts.deleted, "Pruned durably stored cached chunk bodies");
+                            if root_counts.deleted > 0 {
+                                debug!(chunk.data_commitment = ?root, chunk.pruned_chunks = root_counts.deleted, "Pruned durably stored cached chunk bodies");
                             }
-                            batch_counts.deleted += counts.deleted;
-                            batch_counts.too_young += counts.too_young;
-                            batch_counts.no_ingress_hash += counts.no_ingress_hash;
+                            counts.deleted += root_counts.deleted;
+                            counts.too_young += root_counts.too_young;
+                            counts.no_ingress_hash += root_counts.no_ingress_hash;
                         }
-                        Ok(batch_counts)
+                        Ok(DurableBatchOutcome {
+                            counts,
+                            not_durable,
+                            unmigrated,
+                        })
                     },
                 )?
                 else {
+                    tally.not_durable += u64::try_from(offered)?;
                     continue;
                 };
-                // Count only deletes whose enclosing MDBX transaction committed.
-                pruned_chunks = pruned_chunks.saturating_add(batch_counts.deleted);
-                tally.deleted_durable += batch_counts.deleted;
-                tally.too_young += batch_counts.too_young;
-                tally.no_ingress_hash += batch_counts.no_ingress_hash;
+                // Count only outcomes whose enclosing MDBX transaction committed.
+                tally.not_durable += outcome.not_durable;
+                for (migration, count) in outcome.unmigrated {
+                    tally.record_unmigrated(migration, count, count);
+                }
+                pruned_chunks = pruned_chunks.saturating_add(outcome.counts.deleted);
+                tally.deleted_durable += outcome.counts.deleted;
+                tally.too_young += outcome.counts.too_young;
+                tally.no_ingress_hash += outcome.counts.no_ingress_hash;
             }
 
             tally.unplaced_attempted += u64::try_from(
@@ -1173,94 +1376,102 @@ impl InnerCacheTask {
         let mut total_pruned = 0_u64;
         let mut deleted_keys = Vec::new();
         for batch in unprotected_by_root.chunks(256) {
-            let still = Self::recheck_unplaced_chunk_offsets(storage_modules, batch);
-            let mut deletable = Vec::with_capacity(still.len());
-            for (root, offsets) in still {
-                let keep = self.assigned_unpersisted_offsets(
-                    root,
-                    &offsets,
+            let Some((batch_pruned, batch_deleted, batch_unmigrated)) = self
+                .try_update_cache_with_tree_and_durability_snapshot(
+                    "cache_service.prune_unprotected_chunks_batch",
                     storage_modules,
-                    migration_height,
-                    span_cache,
-                )?;
-                let remaining: BTreeSet<TxChunkOffset> =
-                    offsets.difference(&keep).copied().collect();
-                if !remaining.is_empty() {
-                    deletable.push((root, remaining));
-                }
-            }
-            if deletable.is_empty() {
-                continue;
-            }
-            let Some((batch_pruned, batch_deleted)) = self.try_update_cache_with_tree_snapshot(
-                "cache_service.prune_unprotected_chunks_batch",
-                |write_tx, consensus_tx, tree_snapshot, write_migrated_tip| {
-                    let write_effective_height = write_migrated_tip
-                        .map_or(migration_height, |tip| migration_height.min(tip));
-                    let mut batch_pruned = 0_u64;
-                    let mut batch_deleted = Vec::new();
-                    for (root, offsets) in &deletable {
-                        let migration = Self::root_migration(
-                            write_tx.inner(),
+                    |write_tx, consensus_tx, tree_guard, tree_snapshot, write_migrated_tip| {
+                        let write_effective_height = write_migrated_tip
+                            .map_or(migration_height, |tip| migration_height.min(tip));
+                        let view = InTxnView {
+                            cache_tx: write_tx.inner(),
                             consensus_tx,
-                            *root,
-                            write_effective_height,
-                            &tree_snapshot.publish_promotions,
-                        )?;
-                        if migration != RootMigration::Migrated {
-                            let count = u64::try_from(offsets.len())?;
-                            tally.record_unmigrated(migration, count, 0);
-                            tally.unplaced_unmigrated += count;
-                            continue;
-                        }
-                        // A proof stored since the scan protects its range.
-                        let proof_ranges = Self::local_ingress_proof_ranges(
-                            write_tx.inner(),
-                            *root,
-                            local_address,
-                        )?;
-                        let offsets: BTreeSet<_> = offsets
-                            .iter()
-                            .filter(|offset| {
-                                !proof_ranges.iter().any(|range| range.contains(offset))
-                            })
-                            .copied()
-                            .collect();
-                        if offsets.is_empty() {
-                            continue;
-                        }
-                        let pruned = delete_unprotected_cached_chunks_older_than(
-                            write_tx,
-                            *root,
-                            &offsets,
-                            delete_chunks_older_than,
-                        )?;
-                        if pruned > 0 {
-                            batch_pruned = batch_pruned.saturating_add(pruned);
-                            if pruned == u64::try_from(offsets.len())? {
-                                batch_deleted
-                                    .extend(offsets.iter().map(|offset| (*root, *offset)));
-                            } else {
-                                let mut cursor =
-                                    write_tx.cursor_dup_read::<CachedChunksIndex>()?;
-                                for &offset in &offsets {
-                                    let still_present = cursor
-                                        .seek_by_key_subkey(*root, *offset)?
-                                        .is_some_and(|entry| entry.index == offset);
-                                    if !still_present {
-                                        batch_deleted.push((*root, offset));
+                            tree: tree_guard,
+                            tree_snapshot,
+                            migrated_tip: write_migrated_tip,
+                        };
+                        let still = Self::recheck_unplaced_chunk_offsets(storage_modules, batch);
+                        let mut batch_pruned = 0_u64;
+                        let mut batch_deleted = Vec::new();
+                        let mut batch_unmigrated = Vec::new();
+                        for (root, offsets) in still {
+                            let keep = self.assigned_unpersisted_offsets_in_tx(
+                                &view,
+                                root,
+                                &offsets,
+                                storage_modules,
+                                write_effective_height,
+                                span_cache,
+                            )?;
+                            let remaining: BTreeSet<TxChunkOffset> =
+                                offsets.difference(&keep).copied().collect();
+                            if remaining.is_empty() {
+                                continue;
+                            }
+                            let migration = Self::root_migration(
+                                write_tx.inner(),
+                                consensus_tx,
+                                root,
+                                write_effective_height,
+                                &tree_snapshot.publish_promotions,
+                            )?;
+                            if migration != RootMigration::Migrated {
+                                let count = u64::try_from(remaining.len())?;
+                                batch_unmigrated.push((migration, count));
+                                continue;
+                            }
+                            // A proof stored since the scan protects its range.
+                            let proof_ranges = Self::local_ingress_proof_ranges(
+                                write_tx.inner(),
+                                root,
+                                local_address,
+                            )?;
+                            let offsets: BTreeSet<_> = remaining
+                                .iter()
+                                .filter(|offset| {
+                                    !proof_ranges.iter().any(|range| range.contains(offset))
+                                })
+                                .copied()
+                                .collect();
+                            if offsets.is_empty() {
+                                continue;
+                            }
+                            let pruned = delete_unprotected_cached_chunks_older_than(
+                                write_tx,
+                                root,
+                                &offsets,
+                                delete_chunks_older_than,
+                            )?;
+                            if pruned > 0 {
+                                batch_pruned = batch_pruned.saturating_add(pruned);
+                                if pruned == u64::try_from(offsets.len())? {
+                                    batch_deleted
+                                        .extend(offsets.iter().map(|offset| (root, *offset)));
+                                } else {
+                                    let mut cursor =
+                                        write_tx.cursor_dup_read::<CachedChunksIndex>()?;
+                                    for &offset in &offsets {
+                                        let still_present = cursor
+                                            .seek_by_key_subkey(root, *offset)?
+                                            .is_some_and(|entry| entry.index == offset);
+                                        if !still_present {
+                                            batch_deleted.push((root, offset));
+                                        }
                                     }
                                 }
+                                debug!(chunk.data_commitment = ?root, chunk.pruned_chunks = pruned, "Pruned cached chunk bodies this node does not store");
                             }
-                            debug!(chunk.data_commitment = ?root, chunk.pruned_chunks = pruned, "Pruned cached chunk bodies this node does not store");
                         }
-                    }
-                    Ok((batch_pruned, batch_deleted))
-                },
-            )?
+                        Ok((batch_pruned, batch_deleted, batch_unmigrated))
+                    },
+                )?
             else {
                 continue;
             };
+            for (migration, count) in batch_unmigrated {
+                tally.record_unmigrated(migration, count, 0);
+                tally.unplaced_unmigrated += count;
+            }
             if !batch_deleted.is_empty() {
                 // Clear hold tracking as soon as each batch commits so a
                 // failure in a later batch cannot leave stale hold entries for
@@ -1410,10 +1621,16 @@ impl InnerCacheTask {
         Ok(combined)
     }
 
-    /// Offsets whose every local placement is still persisted. An unreadable
-    /// module keeps all bodies of that root until a later pass can check it.
-    fn recheck_durable_chunk_offsets(
+    /// Offsets whose every local placement is still persisted, checked inside
+    /// an active cache write transaction under the modules' durability guards.
+    /// An unreadable module keeps all bodies of that root until a later pass
+    /// can check it.
+    fn recheck_durable_chunk_offsets_in_tx<
+        C: reth_db::transaction::DbTx,
+        T: reth_db::transaction::DbTx,
+    >(
         &self,
+        view: &InTxnView<'_, C, T>,
         storage_modules: &[Arc<irys_domain::StorageModule>],
         batch: &[(DataCommitment, BTreeSet<TxChunkOffset>)],
         migration_height: u64,
@@ -1428,7 +1645,8 @@ impl InnerCacheTask {
                         .retain(|offset| !status.unpersisted.contains(offset));
                     // Reopen can drop an unwritten placement's index row. A
                     // persisted sibling must not hide that assigned hole.
-                    let owed = self.assigned_unpersisted_offsets(
+                    let owed = self.assigned_unpersisted_offsets_in_tx(
+                        view,
                         *root,
                         &status.placed,
                         storage_modules,
@@ -1470,16 +1688,64 @@ impl InnerCacheTask {
     ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
         #[cfg(test)]
         let _timer = prune_timing::AssignmentTimer::start();
-        let mut keep = BTreeSet::new();
         if candidates.is_empty() {
-            return Ok(keep);
+            return Ok(BTreeSet::new());
         }
+        let resolved =
+            self.resolve_root_ledger_spans(data_commitment, migration_height, span_cache)?;
+        Self::assigned_unpersisted_offsets_for_spans(
+            data_commitment,
+            candidates,
+            storage_modules,
+            resolved,
+        )
+    }
+
+    /// Same as [`Self::assigned_unpersisted_offsets`], reading cache, consensus,
+    /// and canonical block-tree state through `view` without taking nested locks
+    /// or opening nested MDBX transactions.
+    fn assigned_unpersisted_offsets_in_tx<
+        C: reth_db::transaction::DbTx,
+        T: reth_db::transaction::DbTx,
+    >(
+        &self,
+        view: &InTxnView<'_, C, T>,
+        data_commitment: DataCommitment,
+        candidates: &BTreeSet<TxChunkOffset>,
+        storage_modules: &[Arc<irys_domain::StorageModule>],
+        migration_height: u64,
+        span_cache: &mut PruneSpanCache,
+    ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
+        #[cfg(test)]
+        let _timer = prune_timing::AssignmentTimer::start();
+        if candidates.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let resolved = self.resolve_root_ledger_spans_in_tx(
+            view,
+            data_commitment,
+            migration_height,
+            span_cache,
+        )?;
+        Self::assigned_unpersisted_offsets_for_spans(
+            data_commitment,
+            candidates,
+            storage_modules,
+            resolved,
+        )
+    }
+
+    fn assigned_unpersisted_offsets_for_spans(
+        data_commitment: DataCommitment,
+        candidates: &BTreeSet<TxChunkOffset>,
+        storage_modules: &[Arc<irys_domain::StorageModule>],
+        resolved: RootLedgerSpans,
+    ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
+        let mut keep = BTreeSet::new();
         let has_assigned_module = storage_modules.iter().any(|sm| {
             sm.partition_assignment()
                 .is_some_and(|a| a.ledger_id.is_some() && a.slot_index.is_some())
         });
-        let resolved =
-            self.resolve_root_ledger_spans(data_commitment, migration_height, span_cache)?;
         if resolved.has_unresolved_publish {
             // Cannot rule out a live or local Publish placement until the
             // promotion span resolves; keep every candidate offset
@@ -1515,8 +1781,9 @@ impl InnerCacheTask {
                     // `contains_offset` and the helper multiply `slot * num_chunks`
                     // in `u64`. Debug builds panic on overflow. Release builds wrap.
                     // A product that does not fit is not this slot.
-                    if (slot_index as u64)
-                        .checked_mul(sm.partition_chunks())
+                    if u64::try_from(slot_index)
+                        .ok()
+                        .and_then(|slot| slot.checked_mul(sm.partition_chunks()))
                         .is_none()
                     {
                         continue;
@@ -1557,6 +1824,94 @@ impl InnerCacheTask {
             }
         }
         Ok(keep)
+    }
+
+    /// Resolves ledger spans for `data_commitment` at or below `migration_height`
+    /// using the already-held cache write txn, consensus RO txn, and block-tree
+    /// read guard without taking nested locks or opening nested MDBX txns.
+    fn resolve_root_ledger_spans_in_tx<
+        C: reth_db::transaction::DbTx,
+        T: reth_db::transaction::DbTx,
+    >(
+        &self,
+        view: &InTxnView<'_, C, T>,
+        data_commitment: DataCommitment,
+        migration_height: u64,
+        span_cache: &mut PruneSpanCache,
+    ) -> eyre::Result<RootLedgerSpans> {
+        let Some(cached) = view.cache_tx.get::<CachedDataRoots>(data_commitment)? else {
+            return Ok(RootLedgerSpans {
+                spans: Vec::new(),
+                has_unresolved_publish: view.tree_snapshot.has_gap_above(view.migrated_tip),
+                evaluated_txs: BTreeMap::new(),
+            });
+        };
+        let mut headers = Vec::with_capacity(cached.txid_set.len());
+        for tx_id in &cached.txid_set {
+            #[cfg(test)]
+            prune_timing::record(prune_timing::Read::RootHeader);
+            if let Some(header) = tx_header_by_txid(view.consensus_tx, tx_id)? {
+                headers.push(header);
+            }
+        }
+        let migrated_tip_u64 = view.migrated_tip.unwrap_or(0);
+        let mut evaluated_txs: BTreeMap<H256, EvaluatedTxMigration> = cached
+            .txid_set
+            .into_iter()
+            .map(|tx_id| {
+                (
+                    tx_id,
+                    EvaluatedTxMigration {
+                        included_height: None,
+                        promoted_height: None,
+                    },
+                )
+            })
+            .collect();
+        let mut spans = Vec::new();
+        let mut has_unresolved_publish = view.tree_snapshot.has_gap_above(view.migrated_tip);
+        for header in &headers {
+            let canonical_promoted = if migration_height > migrated_tip_u64
+                && view.tree_snapshot.latest_height > migrated_tip_u64
+                && header.promoted_height().is_none()
+            {
+                view.tree_snapshot
+                    .publish_promotions
+                    .get(&header.id)
+                    .copied()
+                    .filter(|&h| h > migrated_tip_u64 && h <= migration_height)
+            } else {
+                None
+            };
+            evaluated_txs.insert(
+                header.id,
+                EvaluatedTxMigration {
+                    included_height: header.metadata().included_height,
+                    promoted_height: header.promoted_height().or(canonical_promoted),
+                },
+            );
+            for (ledger, height) in
+                Self::inclusion_placements(header, migration_height, canonical_promoted)
+            {
+                if let Some(span) = self.tx_span_in_block_in_tx(
+                    view.tree,
+                    view.consensus_tx,
+                    header.id,
+                    ledger,
+                    height,
+                    span_cache,
+                )? {
+                    spans.push(span);
+                } else if ledger == DataLedger::Publish && header.data_size > 0 {
+                    has_unresolved_publish = true;
+                }
+            }
+        }
+        Ok(RootLedgerSpans {
+            spans,
+            has_unresolved_publish,
+            evaluated_txs,
+        })
     }
 
     /// Resolves ledger spans for `data_commitment` at or below `migration_height`,
@@ -1790,51 +2145,133 @@ impl InnerCacheTask {
             .view_eyre(|tx| irys_database::canonical_header_at_height(tx, height))
     }
 
+    /// In-transaction counterpart of [`Self::tx_span_in_block`] that reuses the
+    /// already-held `BlockTree` guard and consensus RO transaction.
+    fn tx_span_in_block_in_tx<T: reth_db::transaction::DbTx>(
+        &self,
+        tree: &irys_domain::BlockTree,
+        consensus_tx: &T,
+        tx_id: H256,
+        ledger: DataLedger,
+        height: u64,
+        span_cache: &mut PruneSpanCache,
+    ) -> eyre::Result<Option<TxLedgerSpan>> {
+        #[cfg(test)]
+        if prune_timing::span_cache_disabled() {
+            span_cache.walks.clear();
+        }
+        let key = (height, ledger);
+        if !span_cache.walks.contains_key(&key) {
+            if span_cache.walks.len() >= MAX_CACHED_BLOCK_WALKS {
+                span_cache.walks.clear();
+            }
+            let walk = Self::block_ledger_walk_in_tx(tree, consensus_tx, ledger, height)?;
+            span_cache.walks.insert(key, walk);
+        }
+        let Some(Some(walk)) = span_cache.walks.get_mut(&key) else {
+            return Ok(None);
+        };
+        let chunk_size = self.config.consensus.chunk_size;
+        walk.span_of(tx_id, ledger, |id| {
+            #[cfg(test)]
+            prune_timing::record(prune_timing::Read::PrefixHeader);
+            Ok(tx_header_by_txid(consensus_tx, id)?
+                .map(|header| header.data_size.div_ceil(chunk_size)))
+        })
+    }
+
+    /// In-transaction counterpart of [`Self::block_ledger_walk`].
+    fn block_ledger_walk_in_tx<T: reth_db::transaction::DbTx>(
+        tree: &irys_domain::BlockTree,
+        consensus_tx: &T,
+        ledger: DataLedger,
+        height: u64,
+    ) -> eyre::Result<Option<BlockLedgerWalk>> {
+        let Some(block) = Self::onchain_header_at_height_in_tx(tree, consensus_tx, height)? else {
+            return Ok(None);
+        };
+        let start = if block.height == 0 {
+            LedgerChunkOffset::from(0_u64)
+        } else {
+            let Some(prev) =
+                Self::onchain_header_at_height_in_tx(tree, consensus_tx, block.height - 1)?
+            else {
+                return Ok(None);
+            };
+            LedgerChunkOffset::from(prev.ledger_total_chunks(ledger))
+        };
+        let Some(tx_ids) = block.get_data_ledger_tx_ids_ordered(ledger) else {
+            return Ok(None);
+        };
+        Ok(Some(BlockLedgerWalk {
+            tx_ids: tx_ids.to_vec(),
+            spans: Vec::new(),
+            cursor: Some(start),
+        }))
+    }
+
+    /// In-transaction counterpart of [`Self::onchain_header_at_height`].
+    fn onchain_header_at_height_in_tx<T: reth_db::transaction::DbTx>(
+        tree: &irys_domain::BlockTree,
+        consensus_tx: &T,
+        height: u64,
+    ) -> eyre::Result<Option<IrysBlockHeader>> {
+        #[cfg(test)]
+        prune_timing::record(prune_timing::Read::CanonicalLookup);
+        let (chain, _) = tree.get_canonical_chain();
+        if let Some(header) = chain
+            .iter()
+            .find(|entry| entry.height() == height)
+            .and_then(|entry| {
+                let (header, state) = tree.get_block_and_status(&entry.block_hash())?;
+                (*state == ChainState::Onchain).then(|| header.clone())
+            })
+        {
+            return Ok(Some(header));
+        }
+        #[cfg(test)]
+        prune_timing::record(prune_timing::Read::CanonicalDatabaseLookup);
+        irys_database::canonical_header_at_height(consensus_tx, height)
+    }
+
     #[cfg(test)]
     fn arm_prune_recheck_pause(&self) {
-        let pause = &self.prune_recheck_pause;
-        *pause.release.lock().unwrap() = false;
-        *pause.arrived.lock().unwrap() = false;
-        *pause.armed.lock().unwrap() = true;
+        self.prune_recheck_pause.arm();
     }
 
     #[cfg(test)]
     fn wait_for_prune_recheck_pause(&self, timeout: std::time::Duration) -> bool {
-        let pause = &self.prune_recheck_pause;
-        let guard = pause.arrived.lock().unwrap();
-        let (guard, _) = pause
-            .arrived_cv
-            .wait_timeout_while(guard, timeout, |arrived| !*arrived)
-            .unwrap();
-        *guard
+        self.prune_recheck_pause.wait_arrived(timeout)
     }
 
     #[cfg(test)]
     fn release_prune_recheck_pause(&self) {
-        let pause = &self.prune_recheck_pause;
-        *pause.release.lock().unwrap() = true;
-        pause.release_cv.notify_all();
+        self.prune_recheck_pause.release();
     }
 
     #[cfg(test)]
     fn wait_if_prune_recheck_paused(&self) {
-        let pause = &self.prune_recheck_pause;
-        {
-            let mut armed = pause.armed.lock().unwrap();
-            if !*armed {
-                return;
-            }
-            *armed = false;
-        }
-        {
-            let mut arrived = pause.arrived.lock().unwrap();
-            *arrived = true;
-            pause.arrived_cv.notify_all();
-        }
-        let mut release = pause.release.lock().unwrap();
-        while !*release {
-            release = pause.release_cv.wait(release).unwrap();
-        }
+        self.prune_recheck_pause.wait_if_armed();
+    }
+
+    #[cfg(test)]
+    fn arm_prune_pre_commit_pause(&self) {
+        self.prune_pre_commit_pause.arm();
+    }
+
+    #[cfg(test)]
+    fn wait_for_prune_pre_commit_pause(&self, timeout: std::time::Duration) -> bool {
+        self.prune_pre_commit_pause.wait_arrived(timeout)
+    }
+
+    #[cfg(test)]
+    fn release_prune_pre_commit_pause(&self) {
+        self.prune_pre_commit_pause.release();
+    }
+
+    #[cfg(test)]
+    fn wait_if_prune_pre_commit_paused(&self) {
+        self.prune_pre_commit_pause.wait_if_armed();
     }
 
     /// True when at least one body of `data_commitment` is cached.
@@ -2820,6 +3257,8 @@ impl ChunkCacheService {
                         replica_custody,
                         #[cfg(test)]
                         prune_recheck_pause: Arc::new(PruneRecheckPause::new()),
+                        #[cfg(test)]
+                        prune_pre_commit_pause: Arc::new(PruneRecheckPause::new()),
                     },
                     pruning: SerializedQueue::default(),
                     epoch: SerializedQueue::default(),
@@ -3184,6 +3623,7 @@ mod tests {
             storage_modules_guard,
             replica_custody,
             prune_recheck_pause: Arc::new(PruneRecheckPause::new()),
+            prune_pre_commit_pause: Arc::new(PruneRecheckPause::new()),
         };
         (task, tree_arc, broadcasts)
     }
@@ -3230,6 +3670,7 @@ mod tests {
                 storage_modules_guard: test_storage_modules_guard(),
                 replica_custody: ReplicaCustody::all_replicated(),
                 prune_recheck_pause: Arc::new(PruneRecheckPause::new()),
+                prune_pre_commit_pause: Arc::new(PruneRecheckPause::new()),
             },
             pruning: SerializedQueue::default(),
             epoch: SerializedQueue::default(),
@@ -3274,7 +3715,7 @@ mod tests {
             partition_assignment: Some(PartitionAssignment {
                 ledger_id: Some(ledger.into()),
                 slot_index: Some(slot_index),
-                miner_address: IrysAddress::random(),
+                miner_address: sm_config.node_config.miner_address(),
                 partition_hash: H256::random(),
                 packing: PartitionPacking::legacy(&sm_config.consensus),
             }),
@@ -5519,6 +5960,214 @@ mod tests {
             .join()
             .map_err(|_| eyre::eyre!("prune worker panicked"))??;
         assert_eq!(tally.deleted_durable, 0);
+        assert!(root_survives(&db, commitment)?);
+        Ok(())
+    }
+
+    /// Guard that releases `prune_pre_commit_pause` on drop so panics never deadlock.
+    struct PreCommitPauseRelease<'a>(&'a InnerCacheTask);
+    impl Drop for PreCommitPauseRelease<'_> {
+        fn drop(&mut self) {
+            self.0.release_prune_pre_commit_pause();
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum PreCommitInvalidation {
+        Reset,
+        Rollback,
+        LeaveSlot,
+        CrcMismatch,
+    }
+
+    fn seed_single_durable_prune_fixture() -> eyre::Result<(
+        irys_testing_utils::utils::tempfile::TempDir,
+        irys_testing_utils::utils::tempfile::TempDir,
+        DatabaseProvider,
+        DataTransactionHeader,
+        DataCommitment,
+        Arc<StorageModule>,
+        InnerCacheTask,
+    )> {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let local_address = config.irys_signer().address();
+        let (db_tmp, db) = open_test_db()?;
+        let tx_header = mock_tx(
+            H256::default(),
+            DataRoot(H256::random()),
+            32,
+            DataLedger::Submit,
+        );
+        let commitment = testing_commitment(&tx_header);
+        let bytes = vec![7_u8; 32];
+
+        db.update_eyre(|tx| set_included(tx, &tx_header.id, 1))?;
+        db.update_cache_eyre(|wtx| {
+            database::cache_data_root(wtx, &tx_header, None, &Geometry::TESTING)?;
+            database::cache_chunk(
+                wtx,
+                &UnpackedChunk {
+                    data_root: tx_header.data_root,
+                    data_size: 32,
+                    data_path: Base64(vec![1]),
+                    bytes: Base64(bytes.clone()),
+                    tx_offset: TxChunkOffset::from(0_u32),
+                },
+                &Geometry::TESTING,
+            )?;
+            irys_database::store_signer_chunk_root(
+                wtx,
+                commitment,
+                local_address,
+                TxChunkOffset::from(0_u32),
+                irys_types::generate_signer_chunk_root(&Geometry::TESTING, &bytes, local_address)?,
+            )?;
+            age_cached_chunks(wtx, commitment)
+        })?;
+
+        let sm_dir = TempDirBuilder::new().build();
+        let guard = storage_modules_guard_with_durable(
+            sm_dir.path().to_path_buf(),
+            tx_header.data_root,
+            32,
+            &[0],
+        )?;
+        let sm = guard.read()[0].clone();
+        let (task, _) = default_task(db.clone(), config, guard, ReplicaCustody::all_replicated());
+        Ok((db_tmp, sm_dir, db, tx_header, commitment, sm, task))
+    }
+
+    #[rstest::rstest]
+    #[case::storage_reset(PreCommitInvalidation::Reset)]
+    #[case::rollback(PreCommitInvalidation::Rollback)]
+    #[case::leave_slot(PreCommitInvalidation::LeaveSlot)]
+    #[case::crc_mismatch(PreCommitInvalidation::CrcMismatch)]
+    #[tokio::test]
+    async fn aborts_commit_when_invalidation_races_after_in_txn_recheck(
+        #[case] kind: PreCommitInvalidation,
+    ) -> eyre::Result<()> {
+        let (_db_tmp, _sm_dir, db, _tx_header, commitment, sm, task) =
+            seed_single_durable_prune_fixture()?;
+
+        let epoch_before = sm.durability_invalidation_epoch();
+        task.arm_prune_pre_commit_pause();
+        let _release = PreCommitPauseRelease(&task);
+        let worker = task.clone();
+        let prune_handle =
+            std::thread::spawn(move || worker.prune_durably_migrated_chunk_bodies(u64::MAX));
+        eyre::ensure!(task.wait_for_prune_pre_commit_pause(Duration::from_secs(5)));
+
+        // Start a real durability invalidation while the prune holds the shared
+        // durability gate after its in-txn recheck + delete staging and before commit.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sm_race = Arc::clone(&sm);
+        let race_handle = std::thread::spawn(move || -> eyre::Result<()> {
+            let res = match kind {
+                PreCommitInvalidation::Reset => sm_race.reset().map(|_| ()),
+                PreCommitInvalidation::Rollback => sm_race.rollback_unassigned_range(
+                    PartitionChunkOffset::from(0_u32),
+                    PartitionChunkOffset::from(0_u32),
+                    &[commitment],
+                ),
+                PreCommitInvalidation::LeaveSlot => {
+                    let mut capacity = sm_race
+                        .partition_assignment()
+                        .ok_or_else(|| eyre::eyre!("expected assigned module"))?;
+                    capacity.ledger_id = None;
+                    capacity.slot_index = None;
+                    sm_race
+                        .hold(
+                            irys_domain::drive_verdict::DriveAction::LeaveSlot(capacity),
+                            2,
+                            false,
+                        )
+                        .map(|_| ())
+                        .map_err(|fault| eyre::eyre!("{fault}"))
+                }
+                PreCommitInvalidation::CrcMismatch => sm_race
+                    .note_crc_mismatch_for_test(PartitionChunkOffset::from(0_u32), ChunkType::Data),
+            };
+            let _ = done_tx.send(());
+            res
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sm.durability_invalidation_epoch() == epoch_before {
+            eyre::ensure!(
+                Instant::now() < deadline,
+                "invalidation thread did not bump durability_invalidation_epoch"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The wipe must remain blocked on `durability_gate.write()` while the
+        // prune still holds `durability_gate.read()`.
+        eyre::ensure!(
+            done_rx.try_recv().is_err(),
+            "invalidation completed concurrently while prune held shared durability gate"
+        );
+
+        task.release_prune_pre_commit_pause();
+        let tally = prune_handle
+            .join()
+            .map_err(|_| eyre::eyre!("prune worker panicked"))??;
+        race_handle
+            .join()
+            .map_err(|_| eyre::eyre!("invalidation thread panicked"))??;
+
+        assert_eq!(tally.deleted_durable, 0);
+        assert_eq!(tally.not_durable, 1);
+        assert_eq!(
+            sm.get_chunk_type(&PartitionChunkOffset::from(0_u32)),
+            Some(ChunkType::Uninitialized)
+        );
+        assert!(root_survives(&db, commitment)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aborts_commit_when_new_placement_races_after_in_txn_recheck() -> eyre::Result<()> {
+        let (_db_tmp, _sm_dir, db, tx_header, commitment, sm, task) =
+            seed_single_durable_prune_fixture()?;
+
+        task.arm_prune_pre_commit_pause();
+        let _release = PreCommitPauseRelease(&task);
+        let worker = task.clone();
+        let prune_handle =
+            std::thread::spawn(move || worker.prune_durably_migrated_chunk_bodies(u64::MAX));
+        eyre::ensure!(task.wait_for_prune_pre_commit_pause(Duration::from_secs(5)));
+
+        index_test_placement(&sm, &tx_header, LedgerChunkRange(ii(4.into(), 4.into())), 2)?;
+        assert!(!sm.is_data_chunk_persisted_at(PartitionChunkOffset::from(4_u32)));
+
+        task.release_prune_pre_commit_pause();
+        let tally = prune_handle
+            .join()
+            .map_err(|_| eyre::eyre!("prune worker panicked"))??;
+
+        assert_eq!(tally.deleted_durable, 0);
+        assert_eq!(tally.not_durable, 1);
+        assert!(root_survives(&db, commitment)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn defers_durable_prune_without_blocking_when_durability_gate_write_held()
+    -> eyre::Result<()> {
+        let (_db_tmp, _sm_dir, db, _tx_header, commitment, sm, task) =
+            seed_single_durable_prune_fixture()?;
+
+        let wipe_guard = sm.lock_durability_exclusive_for_test();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(task.prune_durably_migrated_chunk_bodies(u64::MAX));
+        });
+        let tally = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+            eyre::eyre!("prune blocked instead of deferring on held durability gate")
+        })??;
+        drop(wipe_guard);
+
+        assert_eq!(tally.deleted_durable, 0);
+        assert_eq!(tally.not_durable, 1);
         assert!(root_survives(&db, commitment)?);
         Ok(())
     }

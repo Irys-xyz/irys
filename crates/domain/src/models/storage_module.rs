@@ -1314,6 +1314,19 @@ impl AssignmentSnapshot {
 pub struct StorageModule {
     /// an integer uniquely identifying the module
     pub id: usize,
+    /// Coordinates cache-prune durability recheck + MDBX commit (non-blocking
+    /// `try_read`) with drive wipes, resets, slot exits, rollbacks, confirmed
+    /// CRC cuts, partition shrinks, and assignment transitions (`write`).
+    ///
+    /// Lock order: `[index_recovery | resize_complete] -> durability_gate ->
+    /// assignment_state -> sync_in_progress -> pending_writes / intervals`.
+    durability_gate: RwLock<()>,
+    /// Monotonic counter incremented *before* acquiring `durability_gate.write()`.
+    /// Cache pruning checks this epoch immediately before `write_tx.commit()` so
+    /// an invalidation that started waiting on `durability_gate.write()` while
+    /// the prune held `try_read()` aborts the cache deletion instead of
+    /// committing stale durability.
+    durability_invalidation_epoch: AtomicU64,
     /// Assignment, recorded packing params, and [`ModuleAssignmentState::assignment_generation`].
     /// One lock, so a reader cannot observe a new assignment at an old generation.
     assignment_state: RwLock<ModuleAssignmentState>,
@@ -3482,6 +3495,8 @@ impl StorageModule {
 
         let module = Self {
             id: storage_module_info.id,
+            durability_gate: RwLock::new(()),
+            durability_invalidation_epoch: AtomicU64::new(0),
             assignment_state: RwLock::new(ModuleAssignmentState {
                 assignment: storage_module_info.partition_assignment,
                 // Open is the first value. No reader exists yet, so this is not a bump.
@@ -3745,6 +3760,7 @@ impl StorageModule {
         partition_assignment: PartitionAssignment,
         update_height: u64,
     ) -> eyre::Result<()> {
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.assignment_state.write().unwrap();
         self.store_assignment(&mut state, Some(partition_assignment), update_height, true)
     }
@@ -3758,6 +3774,7 @@ impl StorageModule {
     /// they are: the module is idle (not mined, not synced into) until a
     /// verdict gives it a partition again. Returns the assignment it held.
     pub fn park_assignment(&self) -> Option<PartitionAssignment> {
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.assignment_state.write().unwrap();
         let previous = state.assignment;
         state.set_assignment(None);
@@ -3771,6 +3788,7 @@ impl StorageModule {
     /// the assignment was installed.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn adopt_recorded(&self, assignment: PartitionAssignment) -> bool {
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.assignment_state.write().unwrap();
         if state.assignment.is_some() {
             return false;
@@ -3794,6 +3812,7 @@ impl StorageModule {
     /// `slot = None`, and updates `last_updated_height`. In-memory assignment is set to `None`.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn clear_assignment(&self, update_height: u64) -> eyre::Result<()> {
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.assignment_state.write().unwrap();
         self.store_assignment(&mut state, None, update_height, true)
     }
@@ -4005,7 +4024,62 @@ impl StorageModule {
     /// [`Self::store_assignment`].
     #[cfg(test)]
     pub(crate) fn set_memory_assignment(&self, next: Option<PartitionAssignment>) {
+        let _durability = self.lock_durability_exclusive();
         self.assignment_state.write().unwrap().set_assignment(next);
+    }
+
+    /// Non-blocking shared lock over durability invalidations for cache pruning.
+    ///
+    /// Returns `Ok(None)` when a wipe, rollback, CRC cut, partition shrink, or
+    /// assignment transition currently holds the exclusive side, so the caller
+    /// can defer without blocking or risking lock-order inversion.
+    ///
+    /// # Errors
+    /// Returns an error if the lock is poisoned.
+    pub fn try_lock_durability_shared(
+        &self,
+    ) -> eyre::Result<Option<std::sync::RwLockReadGuard<'_, ()>>> {
+        match self.durability_gate.try_read() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                eyre::bail!("storage module {} durability gate poisoned", self.id)
+            }
+        }
+    }
+
+    /// Monotonic counter incremented before any durability invalidation waits
+    /// on `durability_gate.write()`.
+    pub fn durability_invalidation_epoch(&self) -> u64 {
+        self.durability_invalidation_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Bump the invalidation epoch before acquiring the exclusive durability
+    /// gate so any in-flight cache prune holding the shared side detects the
+    /// pending invalidation and aborts before committing its MDBX write.
+    pub(super) fn lock_durability_exclusive(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.durability_invalidation_epoch
+            .fetch_add(1, Ordering::SeqCst);
+        self.durability_gate.write().unwrap()
+    }
+
+    /// Hold the exclusive durability gate in tests to simulate an in-progress
+    /// wipe or rollback without blocking the test thread.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn lock_durability_exclusive_for_test(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.lock_durability_exclusive()
+    }
+
+    /// Trigger a confirmed CRC mismatch cut in cross-crate tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn note_crc_mismatch_for_test(
+        &self,
+        offset: PartitionChunkOffset,
+        kind: ChunkType,
+    ) -> eyre::Result<()> {
+        let durability = self.lock_durability_exclusive();
+        let sync = self.lock_sync();
+        self.note_crc_mismatch_locked(&durability, &sync, offset, kind, "test")
     }
 
     /// Shared gate for one index commit. A poisoned lock is recovered.
@@ -5225,9 +5299,11 @@ impl StorageModule {
     /// can pack it.
     #[cfg(any(test, feature = "test-utils"))]
     fn wipe_for_reset(&self, drop_marker: bool) -> eyre::Result<Interval<PartitionChunkOffset>> {
-        // Assignment before sync. `reset_in_sync` already holds the assignment
-        // lock and then takes sync; taking sync first here would deadlock
-        // that caller, and a reader must see the bump with the wipe.
+        // Durability gate before assignment, assignment before sync.
+        // `reset_in_sync` already holds the assignment lock and then takes
+        // sync; taking sync first here would deadlock that caller, and a
+        // reader must see the bump with the wipe.
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.assignment_state.write().unwrap();
         #[cfg(test)]
         self.note_sync_lock_probe();
@@ -5380,6 +5456,7 @@ impl StorageModule {
         next: Option<PartitionAssignment>,
         update_height: u64,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.assignment_state.write().unwrap();
         #[cfg(test)]
         self.note_sync_lock_probe();
@@ -5453,6 +5530,7 @@ impl StorageModule {
         height: u64,
         stamp_v2: bool,
     ) -> Result<Held, DriveFault> {
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.assignment_state.write().unwrap();
         let _abort = AbortOnTransitionPanic(self);
         match self.hold_locked(&mut state, action, height, stamp_v2) {
@@ -8041,7 +8119,8 @@ impl StorageModule {
         kind: ChunkType,
         caller: &'static str,
     ) -> eyre::Result<CrcConfirm> {
-        let _sync_guard = self.lock_sync();
+        let durability = self.lock_durability_exclusive();
+        let sync_guard = self.lock_sync();
         if self.crc_bytes_are_unsettled(offset) {
             return Ok(CrcConfirm::Unsettled);
         }
@@ -8060,7 +8139,7 @@ impl StorageModule {
         let complete = submodule.crc_complete.load(Ordering::SeqCst);
         match chunk_crc::classify(crc, &bytes, complete) {
             chunk_crc::CrcVerdict::Mismatch => {
-                self.note_crc_mismatch(offset, kind, caller)?;
+                self.note_crc_mismatch_locked(&durability, &sync_guard, offset, kind, caller)?;
                 Ok(CrcConfirm::Confirmed)
             }
             _ => Ok(CrcConfirm::NotConfirmed(bytes)),
@@ -8298,8 +8377,22 @@ impl StorageModule {
     /// live label back and leaves the checksum-cut epoch unchanged. The next
     /// settled read can confirm the offset again. The repair is queued only
     /// after the replace commits.
+    #[cfg(test)]
     fn note_crc_mismatch(
         &self,
+        offset: PartitionChunkOffset,
+        kind: ChunkType,
+        caller: &'static str,
+    ) -> eyre::Result<()> {
+        let durability = self.lock_durability_exclusive();
+        let sync = self.lock_sync();
+        self.note_crc_mismatch_locked(&durability, &sync, offset, kind, caller)
+    }
+
+    fn note_crc_mismatch_locked(
+        &self,
+        _durability: &std::sync::RwLockWriteGuard<'_, ()>,
+        _sync: &std::sync::MutexGuard<'_, ()>,
         offset: PartitionChunkOffset,
         kind: ChunkType,
         caller: &'static str,
@@ -9164,6 +9257,7 @@ impl StorageModule {
         end: PartitionChunkOffset,
         data_commitments: &[DataCommitment],
     ) -> eyre::Result<()> {
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.lock_assignment_for_rollback();
         self.rollback_range_locked(&mut state, start, end, data_commitments)
     }
@@ -9186,6 +9280,7 @@ impl StorageModule {
         range: &LedgerChunkRange,
         data_commitments: &[DataCommitment],
     ) -> eyre::Result<Option<PartitionChunkRange>> {
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.lock_assignment_for_rollback();
         let slot = state.assignment.or_else(|| {
             let recorded = state.recorded;

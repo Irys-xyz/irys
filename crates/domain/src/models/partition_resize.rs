@@ -89,6 +89,7 @@ impl StorageModule {
         // The write lock covers the swap and the bump. A reader that holds
         // the read lock sees either the old pair or the new pair, never a
         // new width at the old generation.
+        let _durability = self.lock_durability_exclusive();
         let mut state = self.assignment_state.write().unwrap();
         let canonical_prev = self
             .canonical_partition_chunks
@@ -246,6 +247,7 @@ impl StorageModule {
             "physical truncation requires logical widths {logical} and {canonical} to already equal {chunks}"
         );
         let bound = PartitionChunkOffset(u32::try_from(chunks)?);
+        let _durability = self.lock_durability_exclusive();
         let _sync = self.lock_sync();
         let journal_path = self.resize_journal()?;
         match fs::read(&journal_path) {
