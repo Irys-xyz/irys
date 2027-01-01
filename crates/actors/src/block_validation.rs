@@ -4817,18 +4817,16 @@ pub async fn commitment_txs_are_valid(
     };
 
     for tx in commitment_txs {
-        if let CommitmentTypeV2::Unpledge { partition_hash, .. } = tx.commitment_type() {
-            let owner = parent_epoch_snapshot
-                .partition_assignments
-                .get_assignment(partition_hash)
-                .map(|assignment| assignment.miner_address);
-            if owner != Some(tx.signer()) {
-                return Err(ValidationError::UnpledgePartitionNotOwned {
-                    tx_id: tx.id(),
-                    partition_hash,
-                    signer: tx.signer(),
-                });
-            }
+        if let CommitmentTypeV2::Unpledge { partition_hash, .. } = tx.commitment_type()
+            && parent_epoch_snapshot
+                .resolve_unpledge_target(tx.signer(), partition_hash)
+                .is_none()
+        {
+            return Err(ValidationError::UnpledgePartitionNotOwned {
+                tx_id: tx.id(),
+                partition_hash,
+                signer: tx.signer(),
+            });
         }
 
         let status = simulated_snapshot.add_commitment(tx, &parent_epoch_snapshot);
@@ -12660,5 +12658,210 @@ mod tests {
 
         v1.system_ledgers = vec![entry(0), entry(0)];
         assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn commitment_txs_are_valid_accepts_unassigned_pledge_unpledge_and_unstake() {
+        use crate::commitment_refunds::{
+            derive_unpledge_refunds_from_snapshot, derive_unstake_refunds_from_snapshot,
+        };
+        use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+        use irys_domain::{
+            BlockTree, BlockTreeReadGuard, ChainState, PledgeEntry, StakeEntry, dummy_ema_snapshot,
+        };
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
+        use irys_types::{
+            BlockBody, CommitmentStatus, CommitmentTransaction, NodeConfig, SealedBlock,
+            partition::PartitionAssignment, partition_packing::PartitionPacking,
+        };
+        use std::sync::{Arc, RwLock};
+
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("test db");
+
+        let signer = IrysAddress::repeat_byte(0x11);
+        let other = IrysAddress::repeat_byte(0x22);
+        let assigned_ph = H256::repeat_byte(0x55);
+        let assigned_pledge_id = H256::repeat_byte(0xA1);
+        let unassigned_pledge_id = H256::repeat_byte(0xA2);
+
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.cumulative_diff = U256::zero();
+        genesis.test_sign();
+
+        let mut parent_epoch = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        for addr in [signer, other] {
+            parent_epoch.commitment_state.stake_commitments.insert(
+                addr,
+                StakeEntry {
+                    id: H256::random(),
+                    commitment_status: CommitmentStatus::Active,
+                    signer: addr,
+                    amount: config.consensus.stake_value.amount,
+                    reward_address: addr,
+                },
+            );
+        }
+        parent_epoch.commitment_state.pledge_commitments.insert(
+            signer,
+            vec![
+                PledgeEntry {
+                    id: assigned_pledge_id,
+                    commitment_status: CommitmentStatus::Active,
+                    signer,
+                    amount: CommitmentTransaction::calculate_pledge_value_at_count(
+                        &config.consensus,
+                        0,
+                    ),
+                    partition_hash: Some(assigned_ph),
+                },
+                PledgeEntry {
+                    id: unassigned_pledge_id,
+                    commitment_status: CommitmentStatus::Active,
+                    signer,
+                    amount: CommitmentTransaction::calculate_pledge_value_at_count(
+                        &config.consensus,
+                        1,
+                    ),
+                    partition_hash: None,
+                },
+            ],
+        );
+        parent_epoch
+            .partition_assignments
+            .capacity_partitions
+            .insert(
+                assigned_ph,
+                PartitionAssignment {
+                    partition_hash: assigned_ph,
+                    miner_address: signer,
+                    ledger_id: None,
+                    slot_index: None,
+                    packing: PartitionPacking::legacy(&config.consensus),
+                },
+            );
+
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        let mut parent = IrysBlockHeader::new_mock_header();
+        parent.height = 1;
+        parent.previous_block_hash = genesis.block_hash;
+        parent.cumulative_diff = U256::from(1);
+        parent.test_sign();
+        let sealed_parent = Arc::new(
+            SealedBlock::new(
+                parent.clone(),
+                BlockBody {
+                    block_hash: parent.block_hash,
+                    ..BlockBody::default()
+                },
+                config.consensus.chain_id,
+            )
+            .expect("seal parent"),
+        );
+        tree.add_common(
+            parent.block_hash,
+            &sealed_parent,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(parent_epoch.clone()),
+            dummy_ema_snapshot(),
+            ChainState::Onchain,
+        )
+        .expect("add parent");
+        assert!(tree.mark_tip(&parent.block_hash).expect("mark tip"));
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = 2;
+        block.previous_block_hash = parent.block_hash;
+        block.timestamp = irys_types::UnixTimestampMs::from_millis(1_800_000_000_000);
+
+        let make_unpledge = |addr: IrysAddress, count: u64, target: H256, id_byte: u8| {
+            let mut tx = CommitmentTransaction::new(&config.consensus);
+            tx.set_id(H256::repeat_byte(id_byte));
+            tx.set_signer(addr);
+            tx.set_fee(config.consensus.mempool.commitment_fee);
+            tx.set_value(CommitmentTransaction::calculate_pledge_value_at_count(
+                &config.consensus,
+                count - 1,
+            ));
+            tx.set_commitment_type(CommitmentTypeV2::Unpledge {
+                pledge_count_before_executing: count,
+                partition_hash: target,
+            });
+            tx
+        };
+
+        // 1. Targeting an assigned pledge by its pledge ID is rejected.
+        let wrong_target = make_unpledge(signer, 2, assigned_pledge_id, 0xF1);
+        let res = commitment_txs_are_valid(&config, &block, &guard, &db, &[wrong_target]).await;
+        assert!(
+            matches!(res, Err(ValidationError::UnpledgePartitionNotOwned { .. })),
+            "expected UnpledgePartitionNotOwned, got {res:?}"
+        );
+
+        // 2. Another signer targeting signer's unassigned pledge is rejected.
+        let other_target = make_unpledge(other, 1, unassigned_pledge_id, 0xF2);
+        let res = commitment_txs_are_valid(&config, &block, &guard, &db, &[other_target]).await;
+        assert!(
+            matches!(res, Err(ValidationError::UnpledgePartitionNotOwned { .. })),
+            "expected UnpledgePartitionNotOwned, got {res:?}"
+        );
+
+        // 3. Unpledging assigned partition + unassigned pledge + unstake in one block succeeds.
+        let unpledge_assigned = make_unpledge(signer, 2, assigned_ph, 0xF3);
+        let unpledge_unassigned = make_unpledge(signer, 1, unassigned_pledge_id, 0xF4);
+        let mut unstake = CommitmentTransaction::new_unstake(&config.consensus, H256::zero());
+        unstake.set_id(H256::repeat_byte(0xF5));
+        unstake.set_signer(signer);
+
+        let mut txs = vec![
+            unpledge_assigned.clone(),
+            unpledge_unassigned.clone(),
+            unstake.clone(),
+        ];
+        txs.sort();
+
+        commitment_txs_are_valid(&config, &block, &guard, &db, &txs)
+            .await
+            .expect("unpledging assigned + unassigned pledges and unstaking must validate");
+
+        // 4. Epoch refund derivation matches exact LIFO pledge principal + stake value.
+        let mut snap = CommitmentSnapshot::default();
+        for tx in &txs {
+            assert_eq!(
+                snap.add_commitment(tx, &parent_epoch),
+                CommitmentSnapshotStatus::Accepted
+            );
+        }
+        let unpledge_refunds =
+            derive_unpledge_refunds_from_snapshot(&snap, &config.consensus).expect("refunds");
+        assert_eq!(unpledge_refunds.len(), 2);
+        let total_unpledge_refund: U256 = unpledge_refunds
+            .iter()
+            .fold(U256::zero(), |acc, ev| acc + ev.amount);
+        let expected_pledge_principal =
+            CommitmentTransaction::calculate_pledge_value_at_count(&config.consensus, 0)
+                + CommitmentTransaction::calculate_pledge_value_at_count(&config.consensus, 1);
+        assert_eq!(total_unpledge_refund, expected_pledge_principal);
+
+        let unstake_refunds =
+            derive_unstake_refunds_from_snapshot(&snap, &config.consensus).expect("unstake refund");
+        assert_eq!(unstake_refunds.len(), 1);
+        assert_eq!(unstake_refunds[0].account, signer);
+        assert_eq!(
+            unstake_refunds[0].amount,
+            config.consensus.stake_value.amount
+        );
     }
 }

@@ -66,6 +66,16 @@ impl Default for EpochSnapshot {
     }
 }
 
+/// Resolution result for an `Unpledge` transaction's target hash against an `EpochSnapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpledgeTarget {
+    /// Target matches a data or capacity partition assignment owned by the signer.
+    AssignedPartition,
+    /// Target matches an active, unassigned pledge (`partition_hash == None`) owned by the signer,
+    /// referenced by its pledge commitment transaction ID.
+    UnassignedPledge,
+}
+
 /// Reasons why the EpochSnapshot functions might fail
 #[derive(Debug, thiserror::Error)]
 pub enum EpochSnapshotError {
@@ -1050,6 +1060,37 @@ impl EpochSnapshot {
         }
     }
 
+    /// Resolves whether `signer` can unpledge `target` against this epoch snapshot.
+    ///
+    /// Assigned partitions take precedence: if `target` exists in `partition_assignments`, only
+    /// that partition's owner may unpledge it. Otherwise, `target` resolves to
+    /// [`UnpledgeTarget::UnassignedPledge`] iff `signer` holds an active pledge with
+    /// `partition_hash == None` and `id == target`.
+    pub fn resolve_unpledge_target(
+        &self,
+        signer: IrysAddress,
+        target: H256,
+    ) -> Option<UnpledgeTarget> {
+        if let Some(assignment) = self.partition_assignments.get_assignment(target) {
+            return (assignment.miner_address == signer)
+                .then_some(UnpledgeTarget::AssignedPartition);
+        }
+
+        let has_unassigned = self
+            .commitment_state
+            .pledge_commitments
+            .get(&signer)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry.commitment_status == CommitmentStatus::Active
+                        && entry.partition_hash.is_none()
+                        && entry.id == target
+                })
+            });
+
+        has_unassigned.then_some(UnpledgeTarget::UnassignedPledge)
+    }
+
     /// Applies unpledge operations found in a set of epoch commitments.
     ///
     /// Behavior:
@@ -1057,14 +1098,32 @@ impl EpochSnapshot {
     ///   and from `data_partitions`, then add the partition hash to `unassigned_partitions`.
     /// - If the targeted partition is in `capacity_partitions`, remove it from that map and
     ///   add it to `unassigned_partitions`.
-    /// - In all cases the partition remains in `all_active_partitions` (global ordering).
+    /// - In all assigned cases the partition remains in `all_active_partitions` (global ordering).
+    /// - If the target is in neither partition map, check whether `signer` holds an active,
+    ///   unassigned pledge (`partition_hash == None`, not introduced in this same epoch batch)
+    ///   whose `id == partition_hash`; if so, remove that pledge entry without touching
+    ///   `unassigned_partitions` or `partition_assignments`.
     /// - If the signer does not own the targeted partition return `UnpledgeSignerMismatch`.
-    /// - If the targeted partition is not found in either map return `UnpledgeTargetNotFound`.
+    /// - If the target matches neither a partition assignment nor an unassigned pledge return
+    ///   `UnpledgeTargetNotFound`.
     /// - Remove the matching pledge entry (by `partition_hash`) from `commitment_state` when present.
     pub fn apply_unpledges(
         &mut self,
         commitments: &[CommitmentTransaction],
     ) -> Result<(), EpochSnapshotError> {
+        // Pledges introduced in this same epoch batch were not present in the parent epoch
+        // snapshot and cannot be unpledged in the same epoch they are committed.
+        let same_epoch_pledge_ids: HashSet<H256> = commitments
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.commitment_type(),
+                    irys_types::CommitmentTypeV2::Pledge { .. }
+                )
+            })
+            .map(CommitmentTransaction::id)
+            .collect();
+
         for commitment in commitments {
             let irys_types::CommitmentTypeV2::Unpledge { partition_hash, .. } =
                 &commitment.commitment_type()
@@ -1078,6 +1137,23 @@ impl EpochSnapshot {
             let data_present = self.partition_assignments.data_partitions.remove(&ph);
             let partition_miner_address = match (data_present, cap_present) {
                 (None, None) => {
+                    if !same_epoch_pledge_ids.contains(&ph)
+                        && let Some(entries) =
+                            self.commitment_state.pledge_commitments.get_mut(&signer)
+                        && let Some(pos) = entries.iter().position(|e| {
+                            e.commitment_status == CommitmentStatus::Active
+                                && e.partition_hash.is_none()
+                                && e.id == ph
+                        })
+                    {
+                        entries.remove(pos);
+                        debug!(
+                            tx.pledge_id = %ph,
+                            tx.signer = %signer,
+                            "unpledge_removed_unassigned_pledge"
+                        );
+                        continue;
+                    }
                     warn!(
                         tx.partition_hash = %ph,
                         tx.signer = %signer,
@@ -1920,6 +1996,304 @@ mod tests {
                 .filter(|h| **h == ph)
                 .count();
             assert_eq!(count, 1);
+        }
+
+        fn make_epoch_header(
+            height: u64,
+            commitments: &[CommitmentTransaction],
+        ) -> IrysBlockHeader {
+            let mut header = IrysBlockHeader::new_mock_header();
+            header.height = height;
+            header.block_hash = H256::from_low_u64_be(height + 1);
+            header.last_epoch_hash = H256::from_low_u64_be(height + 100);
+            if !commitments.is_empty() {
+                header
+                    .append_commitments(commitments)
+                    .expect("append commitments");
+            }
+            header
+        }
+
+        fn make_commitment_tx(
+            config: &ConsensusConfig,
+            signer: IrysAddress,
+            id: H256,
+            commitment_type: CommitmentTypeV2,
+        ) -> CommitmentTransaction {
+            let mut tx = CommitmentTransaction::new(config);
+            tx.set_signer(signer);
+            tx.set_id(id);
+            tx.set_commitment_type(commitment_type);
+            tx
+        }
+
+        #[test]
+        fn zero_capacity_unassigned_pledges_can_unpledge_and_unstake_without_polluting_pool() {
+            let mut node_config = NodeConfig::testing();
+            let consensus = node_config.consensus.get_mut();
+            consensus.epoch.num_blocks_in_epoch = 4;
+            consensus.epoch.capacity_scalar = 0;
+            consensus.epoch.num_capacity_partitions = Some(0);
+            consensus.hardforks.fission = None;
+            let config = Config::new_with_random_peer_id(node_config);
+
+            let signer = IrysAddress::from([0x11; 20]);
+            let other = IrysAddress::from([0x22; 20]);
+            let pledge_1_id = H256::repeat_byte(0xA1);
+            let pledge_2_id = H256::repeat_byte(0xA2);
+
+            let genesis = make_epoch_header(0, &[]);
+            let mut snapshot = EpochSnapshot::new(genesis.clone(), Vec::new(), &config);
+            assert!(snapshot.unassigned_partitions.is_empty());
+
+            // Epoch 1: stake + two pledges with zero capacity partitions available.
+            let epoch1_commitments = vec![
+                make_commitment_tx(
+                    &config.consensus,
+                    signer,
+                    H256::repeat_byte(0x01),
+                    CommitmentTypeV2::Stake,
+                ),
+                make_commitment_tx(
+                    &config.consensus,
+                    signer,
+                    pledge_1_id,
+                    CommitmentTypeV2::Pledge {
+                        pledge_count_before_executing: 0,
+                    },
+                ),
+                make_commitment_tx(
+                    &config.consensus,
+                    signer,
+                    pledge_2_id,
+                    CommitmentTypeV2::Pledge {
+                        pledge_count_before_executing: 1,
+                    },
+                ),
+            ];
+            let epoch1 = make_epoch_header(4, &epoch1_commitments);
+            snapshot
+                .perform_epoch_tasks(&Some(genesis), &epoch1, epoch1_commitments)
+                .expect("epoch 1 succeeds");
+
+            assert!(snapshot.unassigned_partitions.is_empty());
+            assert_eq!(
+                snapshot.commitment_state.pledge_commitments[&signer].len(),
+                2
+            );
+            assert!(
+                snapshot.commitment_state.pledge_commitments[&signer]
+                    .iter()
+                    .all(|e| e.partition_hash.is_none())
+            );
+            assert_eq!(
+                snapshot.resolve_unpledge_target(signer, pledge_1_id),
+                Some(UnpledgeTarget::UnassignedPledge)
+            );
+            assert_eq!(
+                snapshot.resolve_unpledge_target(signer, pledge_2_id),
+                Some(UnpledgeTarget::UnassignedPledge)
+            );
+            assert_eq!(snapshot.resolve_unpledge_target(other, pledge_1_id), None);
+
+            // Unstake alone is still blocked while unassigned pledges remain.
+            let unstake_tx = make_commitment_tx(
+                &config.consensus,
+                signer,
+                H256::repeat_byte(0x09),
+                CommitmentTypeV2::Unstake,
+            );
+            assert!(matches!(
+                snapshot.apply_unstakes(std::slice::from_ref(&unstake_tx)),
+                Err(EpochSnapshotError::UnstakeHasActivePledges { remaining: 2, .. })
+            ));
+
+            // Epoch 2: unpledge both unassigned pledges by pledge ID + unstake.
+            let epoch2_commitments = vec![
+                make_commitment_tx(
+                    &config.consensus,
+                    signer,
+                    H256::repeat_byte(0xB1),
+                    CommitmentTypeV2::Unpledge {
+                        pledge_count_before_executing: 2,
+                        partition_hash: pledge_1_id,
+                    },
+                ),
+                make_commitment_tx(
+                    &config.consensus,
+                    signer,
+                    H256::repeat_byte(0xB2),
+                    CommitmentTypeV2::Unpledge {
+                        pledge_count_before_executing: 1,
+                        partition_hash: pledge_2_id,
+                    },
+                ),
+                unstake_tx,
+            ];
+            let epoch2 = make_epoch_header(8, &epoch2_commitments);
+            snapshot
+                .perform_epoch_tasks(&Some(epoch1), &epoch2, epoch2_commitments)
+                .expect("epoch 2 unpledge + unstake succeeds");
+
+            assert!(snapshot.commitment_state.pledge_commitments[&signer].is_empty());
+            assert!(!snapshot.is_staked(signer));
+            assert!(
+                snapshot.unassigned_partitions.is_empty(),
+                "unpledging unassigned pledges must never insert pledge IDs into unassigned_partitions"
+            );
+            assert!(snapshot.all_active_partitions.is_empty());
+            assert!(
+                snapshot
+                    .partition_assignments
+                    .capacity_partitions
+                    .is_empty()
+            );
+            assert!(snapshot.partition_assignments.data_partitions.is_empty());
+        }
+
+        #[test]
+        fn unpledge_mixed_assigned_and_unassigned_rejects_assigned_by_id() {
+            let assigned_ph = H256::repeat_byte(0x55);
+            let assigned_pledge_id = H256::repeat_byte(0xC1);
+            let unassigned_pledge_id = H256::repeat_byte(0xC2);
+
+            let mut snapshot = setup_snapshot_with_assignment(assigned_ph, false);
+            let signer = snapshot.config.node_config.miner_address();
+            snapshot.commitment_state.stake_commitments.insert(
+                signer,
+                StakeEntry {
+                    id: H256::repeat_byte(0x01),
+                    commitment_status: CommitmentStatus::Active,
+                    signer,
+                    amount: U256::from(1000),
+                    reward_address: signer,
+                },
+            );
+            snapshot
+                .commitment_state
+                .pledge_commitments
+                .get_mut(&signer)
+                .unwrap()[0]
+                .id = assigned_pledge_id;
+            snapshot
+                .commitment_state
+                .pledge_commitments
+                .get_mut(&signer)
+                .unwrap()
+                .push(PledgeEntry {
+                    id: unassigned_pledge_id,
+                    commitment_status: CommitmentStatus::Active,
+                    signer,
+                    amount: U256::zero(),
+                    partition_hash: None,
+                });
+
+            assert_eq!(
+                snapshot.resolve_unpledge_target(signer, assigned_ph),
+                Some(UnpledgeTarget::AssignedPartition)
+            );
+            assert_eq!(
+                snapshot.resolve_unpledge_target(signer, unassigned_pledge_id),
+                Some(UnpledgeTarget::UnassignedPledge)
+            );
+            assert_eq!(
+                snapshot.resolve_unpledge_target(signer, assigned_pledge_id),
+                None,
+                "assigned pledge must be targeted by partition_hash, never by pledge ID"
+            );
+
+            // Attempting to unpledge an assigned pledge by its pledge ID fails.
+            let bad_tx = make_unpledge_tx(&snapshot.config.consensus, signer, assigned_pledge_id);
+            assert!(matches!(
+                snapshot.apply_unpledges(&[bad_tx]),
+                Err(EpochSnapshotError::UnpledgeTargetNotFound { .. })
+            ));
+
+            // Unpledging both (assigned by partition_hash, unassigned by pledge ID) + unstake works.
+            let unpledge_assigned =
+                make_unpledge_tx(&snapshot.config.consensus, signer, assigned_ph);
+            let unpledge_unassigned =
+                make_unpledge_tx(&snapshot.config.consensus, signer, unassigned_pledge_id);
+            let unstake = make_commitment_tx(
+                &snapshot.config.consensus,
+                signer,
+                H256::repeat_byte(0xD1),
+                CommitmentTypeV2::Unstake,
+            );
+
+            snapshot
+                .apply_unpledges(&[unpledge_assigned, unpledge_unassigned])
+                .expect("mixed unpledges succeed");
+            snapshot
+                .apply_unstakes(&[unstake])
+                .expect("unstake succeeds after both pledges removed");
+
+            assert!(snapshot.commitment_state.pledge_commitments[&signer].is_empty());
+            assert!(!snapshot.is_staked(signer));
+            assert_eq!(snapshot.unassigned_partitions, vec![assigned_ph]);
+        }
+
+        #[test]
+        fn unpledge_unassigned_rejects_other_signer_duplicate_and_same_epoch_pledge() {
+            let mut snapshot = EpochSnapshot::default();
+            let signer = IrysAddress::from([0x11; 20]);
+            let other = IrysAddress::from([0x22; 20]);
+            let unassigned_id = H256::repeat_byte(0xE1);
+            let same_epoch_id = H256::repeat_byte(0xE2);
+
+            snapshot.commitment_state.pledge_commitments.insert(
+                signer,
+                vec![
+                    PledgeEntry {
+                        id: unassigned_id,
+                        commitment_status: CommitmentStatus::Active,
+                        signer,
+                        amount: U256::zero(),
+                        partition_hash: None,
+                    },
+                    PledgeEntry {
+                        id: same_epoch_id,
+                        commitment_status: CommitmentStatus::Active,
+                        signer,
+                        amount: U256::zero(),
+                        partition_hash: None,
+                    },
+                ],
+            );
+
+            // Other signer rejected.
+            let other_tx = make_unpledge_tx(&snapshot.config.consensus, other, unassigned_id);
+            assert!(matches!(
+                snapshot.apply_unpledges(&[other_tx]),
+                Err(EpochSnapshotError::UnpledgeTargetNotFound { .. })
+            ));
+
+            // Same-epoch pledge cannot be unpledged in the same batch.
+            let same_epoch_pledge = make_commitment_tx(
+                &snapshot.config.consensus,
+                signer,
+                same_epoch_id,
+                CommitmentTypeV2::Pledge {
+                    pledge_count_before_executing: 1,
+                },
+            );
+            let same_epoch_unpledge =
+                make_unpledge_tx(&snapshot.config.consensus, signer, same_epoch_id);
+            assert!(matches!(
+                snapshot.apply_unpledges(&[same_epoch_pledge, same_epoch_unpledge]),
+                Err(EpochSnapshotError::UnpledgeTargetNotFound { .. })
+            ));
+
+            // First valid unpledge succeeds; duplicate fails.
+            let valid_tx = make_unpledge_tx(&snapshot.config.consensus, signer, unassigned_id);
+            snapshot
+                .apply_unpledges(std::slice::from_ref(&valid_tx))
+                .expect("first unassigned unpledge succeeds");
+            assert!(matches!(
+                snapshot.apply_unpledges(&[valid_tx]),
+                Err(EpochSnapshotError::UnpledgeTargetNotFound { .. })
+            ));
+            assert!(snapshot.unassigned_partitions.is_empty());
         }
     }
 

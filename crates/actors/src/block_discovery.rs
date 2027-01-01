@@ -910,7 +910,7 @@ impl BlockDiscoveryServiceInner {
                             }
                             CommitmentSnapshotStatus::Unowned => {
                                 return Err(BlockDiscoveryError::InvalidCommitmentTransaction(
-                                    "Unpledge target capacity partition not owned by signer"
+                                    "Unpledge target partition or unassigned pledge not owned by signer"
                                         .to_string(),
                                 ));
                             }
