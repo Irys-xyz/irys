@@ -80,7 +80,7 @@ use nodit::{
 };
 use rayon::prelude::*;
 use reth::chainspec::MIN_TRANSACTION_GAS;
-use reth::revm::primitives::{Address, FixedBytes};
+use reth::revm::primitives::{Address, B256, FixedBytes};
 use reth::rpc::api::EngineApiClient as _;
 use reth::rpc::types::engine::ExecutionPayload;
 use reth_db::Database as _;
@@ -3716,8 +3716,8 @@ pub fn v2_capacity_poa_is_valid(
 /// Validates that the shadow transactions in the EVM block match the expected shadow transactions
 /// generated from the Irys block data. This is a pure validation function with no side effects.
 ///
-/// The caller is responsible for fetching `execution_data` (via
-/// `ExecutionPayloadCache::wait_for_payload`) so that a local cache
+/// The caller is responsible for fetching `execution_data` and the parent EVM
+/// block's `mix_hash` (via `ExecutionPayloadCache`) so that a local cache
 /// disruption can be surfaced as the typed soft variant
 /// (`ValidationError::ExecutionPayloadCacheEvicted`) instead of being
 /// stringified into `ShadowTransactionInvalid`.
@@ -3738,6 +3738,7 @@ pub async fn shadow_transactions_are_valid(
     block: &IrysBlockHeader,
     db: &DatabaseProvider,
     execution_data: &ExecutionData,
+    parent_mix_hash: B256,
     parent_epoch_snapshot: Arc<EpochSnapshot>,
     parent_commitment_snapshot: Arc<CommitmentSnapshot>,
     block_index: BlockIndex,
@@ -3863,6 +3864,15 @@ pub async fn shadow_transactions_are_valid(
     if payload_root != Some(expected_root) {
         return Err(reject(format!(
             "EVM payload parent beacon block root {payload_root:?} is not the parent block hash {expected_root}"
+        )));
+    }
+
+    // The producer sets prev_randao (header.mix_hash) to the parent EVM block's mix_hash.
+    // Every honest block since genesis does, so this needs no activation height.
+    let payload_prev_randao = payload_v3.payload_inner.payload_inner.prev_randao;
+    if payload_prev_randao != parent_mix_hash {
+        return Err(reject(format!(
+            "EVM payload prev_randao {payload_prev_randao} does not match parent EVM block mix_hash {parent_mix_hash}"
         )));
     }
 
@@ -12660,5 +12670,176 @@ mod tests {
 
         v1.system_ledgers = vec![entry(0), entry(0)];
         assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn shadow_tx_validation_binds_prev_randao_to_parent_mix_hash() -> eyre::Result<()> {
+        use alloy_consensus::{EthereumTxEnvelope, Header, SignableTransaction as _, TxEip4844};
+        use alloy_network::TxSignerSync as _;
+        use alloy_signer_local::LocalSigner;
+        use irys_reth::IrysPayloadTypes;
+        use reth::api::{Block as _, PayloadTypes as _};
+        use reth_ethereum_primitives::BlockBody;
+
+        let (_tmp, db) = open_test_db("shadow-prev-randao");
+        let node_config = irys_types::NodeConfig::testing();
+        let config = Config::new_with_random_peer_id(node_config);
+        let miner_signer = config.irys_signer();
+        let local_signer = LocalSigner::from(miner_signer.signer.clone());
+        let reward_curve = HalvingCurve {
+            inflation_cap: config.consensus.block_reward_config.inflation_cap,
+            half_life_secs: config.consensus.block_reward_config.half_life_secs.into(),
+        };
+
+        let mut parent = IrysBlockHeader::new_mock_header();
+        parent.height = 0;
+        parent.timestamp = UnixTimestampMs::from_millis(1_700_000_000_000);
+        parent.evm_block_hash = B256::repeat_byte(0x11);
+        parent.treasury = U256::zero();
+        miner_signer.sign_block_header(&mut parent)?;
+
+        let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &parent,
+            config.consensus.clone(),
+        ))));
+        let parent_epoch = Arc::new(EpochSnapshot::new(parent.clone(), vec![], &config));
+        let parent_commitments = Arc::new(CommitmentSnapshot::default());
+        let block_index = BlockIndex::new_for_testing(db.clone());
+        let mempool = MempoolReadGuard::stub();
+        let transactions = BlockTransactions::default();
+
+        let block_timestamp = UnixTimestampMs::from_millis(1_700_000_012_000);
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = 1;
+        block.previous_block_hash = parent.block_hash;
+        block.timestamp = block_timestamp;
+        block.miner_address = miner_signer.address();
+        block.reward_address = miner_signer.address();
+        block.solution_hash = H256::repeat_byte(0x22);
+        block.poa.ledger_id = Some(0);
+        block.data_ledgers = vec![
+            empty_ledger(DataLedger::Publish),
+            empty_ledger(DataLedger::Submit),
+            empty_ledger(DataLedger::OneYear),
+            empty_ledger(DataLedger::ThirtyDay),
+        ];
+        let reward = split_block_reward(
+            full_block_reward(
+                &reward_curve,
+                config.consensus.difficulty_adjustment.block_time,
+                parent.height,
+            )?,
+            &config.consensus,
+            block_timestamp.to_secs(),
+            !block.poa.is_data_poa(),
+        )?;
+        block.reward_amount = reward.miner.amount;
+
+        let empty_expiry_delta = ledger_expiry::LedgerExpiryBalanceDelta::default();
+        let generated = generate_shadow_transactions(&ShadowTxInput {
+            block_height: block.height,
+            reward_amount: reward.miner.amount,
+            treasury_reward_share: reward.treasury.amount,
+            block_timestamp_secs: block_timestamp.to_secs(),
+            solution_hash: block.solution_hash,
+            config: &config.consensus,
+            commitment_txs: &[],
+            submit_txs: &[],
+            one_year_txs: &[],
+            thirty_day_txs: &[],
+            publish_ledger: &PublishLedgerWithTxs::default(),
+            initial_treasury_balance: parent.treasury,
+            ledger_expiry_balance_delta: &empty_expiry_delta,
+            refund_events: &[],
+            unstake_refund_events: &[],
+            epoch_snapshot: &parent_epoch,
+        })?;
+        block.treasury = generated.treasury_balance;
+
+        let signed_shadow_txs: Vec<TransactionSigned> = generated
+            .shadow_txs
+            .into_iter()
+            .map(|metadata| {
+                let mut tx_raw = metadata
+                    .shadow_tx
+                    .compose(config.consensus.chain_id, metadata.transaction_fee);
+                let signature = local_signer.sign_transaction_sync(&mut tx_raw).unwrap();
+                EthereumTxEnvelope::<TxEip4844>::Eip1559(tx_raw.into_signed(signature))
+            })
+            .collect();
+
+        let cases = [
+            (B256::ZERO, B256::ZERO, true),
+            (B256::repeat_byte(0xAA), B256::repeat_byte(0xAA), true),
+            (B256::repeat_byte(0xAA), B256::ZERO, false),
+            (B256::ZERO, B256::repeat_byte(0xBB), false),
+        ];
+
+        for (payload_prev_randao, parent_mix_hash, expect_ok) in cases {
+            let evm_block = Block {
+                header: Header {
+                    parent_hash: parent.evm_block_hash,
+                    beneficiary: block.reward_address.into(),
+                    number: block.height,
+                    gas_limit: config.consensus.reth.max_gas_limit,
+                    timestamp: block.timestamp_secs().as_secs(),
+                    mix_hash: payload_prev_randao,
+                    blob_gas_used: Some(0),
+                    excess_blob_gas: Some(0),
+                    parent_beacon_block_root: Some(block.previous_block_hash.into()),
+                    requests_hash: Some(EMPTY_REQUESTS_HASH),
+                    ..Default::default()
+                },
+                body: BlockBody {
+                    transactions: signed_shadow_txs.clone(),
+                    ommers: Vec::new(),
+                    withdrawals: Some(Default::default()),
+                },
+            }
+            .seal_slow();
+
+            let mut candidate = block.clone();
+            candidate.evm_block_hash = evm_block.hash();
+            miner_signer.sign_block_header(&mut candidate)?;
+            let execution_data = IrysPayloadTypes::block_to_payload(evm_block);
+            let ingress_signers = Arc::new(ValidatedIngressSigners {
+                block_hash: candidate.block_hash,
+                proof_ids: Vec::new(),
+                signers: Vec::new(),
+            });
+
+            let result = shadow_transactions_are_valid(
+                &config,
+                &block_tree,
+                &mempool,
+                &candidate,
+                &db,
+                &execution_data,
+                parent_mix_hash,
+                Arc::clone(&parent_epoch),
+                Arc::clone(&parent_commitments),
+                block_index.clone(),
+                &transactions,
+                &reward_curve,
+                ingress_signers,
+            )
+            .await;
+
+            if expect_ok {
+                assert!(
+                    result.is_ok(),
+                    "matching prev_randao {payload_prev_randao} == parent mix_hash {parent_mix_hash} should pass, got {result:?}"
+                );
+            } else {
+                let err = result.expect_err("mismatched prev_randao must be rejected");
+                assert_eq!(err.classify(), ErrorClass::Consensus, "{err:?}");
+                assert!(
+                    matches!(&err, ValidationError::ShadowTransactionInvalid(msg) if msg.contains("prev_randao")),
+                    "expected ShadowTransactionInvalid mentioning prev_randao, got {err:?}"
+                );
+            }
+        }
+
+        Ok(())
     }
 }
