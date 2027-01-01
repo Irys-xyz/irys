@@ -13,22 +13,30 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::str::FromStr as _;
 
+const CMC_QUOTES_URL: &str = "https://pro-api.coinmarketcap.com/v2/cryptocurrency/quotes/latest";
+
 #[derive(Debug, Clone)]
 pub struct CoinMarketCapOracle {
     client: Client,
     api_key: String,
     id: String,
+    url: String,
 }
 
 impl CoinMarketCapOracle {
     /// Create a new CoinMarketCap oracle client
     #[must_use]
     pub fn new(api_key: String, id: String) -> Self {
+        Self::new_with_url(api_key, id, CMC_QUOTES_URL.to_owned())
+    }
+
+    fn new_with_url(api_key: String, id: String, url: String) -> Self {
         let client = crate::build_http_client();
         Self {
             client,
             api_key,
             id,
+            url,
         }
     }
 
@@ -48,7 +56,7 @@ impl CoinMarketCapOracle {
 
         let resp = self
             .client
-            .get("https://pro-api.coinmarketcap.com/v2/cryptocurrency/quotes/latest")
+            .get(&self.url)
             .headers(headers)
             .query(&params)
             .send()
@@ -251,6 +259,40 @@ mod tests {
         let expected = chrono_to_unix_timestamp(expected_dt);
         let actual = chrono_to_unix_timestamp(quote.last_updated);
         assert_eq!(actual, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::found("302 Found")]
+    #[case::temporary_redirect("307 Temporary Redirect")]
+    #[tokio::test]
+    async fn current_price_rejects_redirects_without_leaking_api_key(
+        #[case] status_line: &'static str,
+    ) {
+        let now = Utc::now().to_rfc3339();
+        let forged_quote = format!(
+            r#"{{"status":{{"error_code":0}},"data":{{"1":{{"quote":{{"USD":{{"price":999.0,"last_updated":"{now}"}}}}}}}}}}"#
+        );
+        let pair = crate::test_http::RedirectPair::spawn(status_line, forged_quote).await;
+        let oracle = CoinMarketCapOracle::new_with_url(
+            "secret-cmc-key".to_owned(),
+            "1".to_owned(),
+            pair.origin_url.clone(),
+        );
+
+        let err = oracle
+            .current_price()
+            .await
+            .expect_err("redirect must be rejected");
+        assert!(
+            err.to_string()
+                .contains("CoinMarketCap API returned HTTP status"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(pair.target_hits(), 0, "redirect target must not be queried");
+        assert!(
+            pair.target_requests().is_empty(),
+            "X-CMC_PRO_API_KEY must never be forwarded"
+        );
     }
 }
 

@@ -65,7 +65,10 @@ pub(crate) const ORACLE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_ORACLE_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 pub(crate) fn build_http_client() -> reqwest::Client {
+    // Never follow redirects: custom API-key headers are not stripped on
+    // cross-host hops, and a redirected body must not be accepted as a quote.
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(ORACLE_HTTP_TIMEOUT)
         .read_timeout(ORACLE_HTTP_TIMEOUT)
         .build()
@@ -455,9 +458,120 @@ mod zero_price_tests {
 }
 
 #[cfg(test)]
+pub(crate) mod test_http {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    /// Local origin server returning a redirect to a separate local target server
+    /// that serves a valid `200 OK` body and records any incoming requests.
+    pub(crate) struct RedirectPair {
+        pub(crate) origin_url: String,
+        target_hits: Arc<AtomicUsize>,
+        target_requests: Arc<Mutex<Vec<String>>>,
+        tasks: Vec<JoinHandle<()>>,
+    }
+
+    impl RedirectPair {
+        pub(crate) async fn spawn(redirect_status: &'static str, target_body: String) -> Self {
+            let target_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind redirect target listener");
+            let target_addr = target_listener.local_addr().expect("target local_addr");
+            let target_url = format!("http://{target_addr}/quoted");
+
+            let target_hits = Arc::new(AtomicUsize::new(0));
+            let target_requests = Arc::new(Mutex::new(Vec::new()));
+            let target_hits_bg = Arc::clone(&target_hits);
+            let target_requests_bg = Arc::clone(&target_requests);
+
+            let target_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = target_listener.accept().await {
+                    let mut req = Vec::new();
+                    let mut buf = [0_u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut guard) = target_requests_bg.lock() {
+                        guard.push(String::from_utf8_lossy(&req).into_owned());
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{target_body}",
+                        target_body.len()
+                    );
+                    if sock.write_all(resp.as_bytes()).await.is_ok() {
+                        let _shutdown = sock.shutdown().await;
+                    }
+                }
+            });
+
+            let origin_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind redirect origin listener");
+            let origin_addr = origin_listener.local_addr().expect("origin local_addr");
+            let origin_url = format!("http://{origin_addr}/quote");
+
+            let origin_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = origin_listener.accept().await {
+                    let mut req = Vec::new();
+                    let mut buf = [0_u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {redirect_status}\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    if sock.write_all(resp.as_bytes()).await.is_ok() {
+                        let _shutdown = sock.shutdown().await;
+                    }
+                }
+            });
+
+            Self {
+                origin_url,
+                target_hits,
+                target_requests,
+                tasks: vec![origin_task, target_task],
+            }
+        }
+
+        pub(crate) fn target_hits(&self) -> usize {
+            self.target_hits.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn target_requests(&self) -> Vec<String> {
+            self.target_requests
+                .lock()
+                .expect("target_requests lock")
+                .clone()
+        }
+    }
+
+    impl Drop for RedirectPair {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "simpler tests")]
 mod http_limit_tests {
     use super::*;
+    use rstest::rstest;
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
 
@@ -504,6 +618,26 @@ mod http_limit_tests {
         .await;
         let resp = build_http_client().get(url).send().await.unwrap();
         assert!(read_capped_body(resp).await.is_err());
+    }
+
+    #[rstest]
+    #[case::found("302 Found", reqwest::StatusCode::FOUND)]
+    #[case::temporary_redirect("307 Temporary Redirect", reqwest::StatusCode::TEMPORARY_REDIRECT)]
+    #[tokio::test]
+    async fn does_not_follow_redirects_or_forward_api_key_headers(
+        #[case] status_line: &'static str,
+        #[case] expected_status: reqwest::StatusCode,
+    ) {
+        let pair = test_http::RedirectPair::spawn(status_line, "{}".to_owned()).await;
+        let resp = build_http_client()
+            .get(&pair.origin_url)
+            .header("x-cg-pro-api-key", "secret-oracle-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected_status);
+        assert_eq!(pair.target_hits(), 0);
+        assert!(pair.target_requests().is_empty());
     }
 }
 

@@ -346,7 +346,10 @@ pub struct HttpChunkFetcher {
 
 impl HttpChunkFetcher {
     pub fn new(ledger_id: u32, max_peer_response_bytes: u64) -> Self {
+        // Never follow redirects from untrusted peers so a response is always
+        // bound to the dialed peer address.
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
             .expect("Failed to create HTTP client");
@@ -1081,5 +1084,169 @@ mod response_cap_tests {
         let unpacked = chunk.as_unpacked().expect("unpacked chunk");
         assert_eq!(unpacked.bytes.0.len(), chunk_size);
         assert_eq!(unpacked.data_path.0.len(), data_path_len);
+    }
+
+    async fn spawn_redirect_peer(
+        status_line: &'static str,
+        target_body: Vec<u8>,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_url = format!("http://{target_addr}/redirected");
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = target_listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0_u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    target_body.len()
+                );
+                if socket.write_all(head.as_bytes()).await.is_ok()
+                    && socket.write_all(&target_body).await.is_ok()
+                {
+                    let _shutdown = socket.shutdown().await;
+                }
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+        let origin_addr = origin_listener.local_addr().expect("origin addr");
+        let origin_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = origin_listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let header_end = loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break req.len(),
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&req[..header_end]);
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            value.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while req.len() < header_end.saturating_add(content_len) {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                if socket.write_all(resp.as_bytes()).await.is_ok() {
+                    let _shutdown = socket.shutdown().await;
+                }
+            }
+        });
+
+        (origin_addr, target_hits, vec![origin_task, target_task])
+    }
+
+    #[rstest::rstest]
+    #[case::found("302 Found")]
+    #[case::temporary_redirect("307 Temporary Redirect")]
+    #[tokio::test]
+    async fn redirects_are_rejected_without_contacting_target(#[case] status_line: &'static str) {
+        use super::PersistedQueryEntry;
+        use irys_types::{DataCommitment, DataLedger};
+        use std::sync::atomic::Ordering;
+
+        let (origin_addr, target_hits, tasks) =
+            spawn_redirect_peer(status_line, chunk_json(32, 8)).await;
+        let fetcher = HttpChunkFetcher::new(
+            DataLedger::ThirtyDay.into(),
+            DEFAULT_MAX_PEER_RESPONSE_BYTES,
+        );
+        let timeout = Duration::from_secs(2);
+
+        let by_offset = fetcher
+            .fetch_chunk_by_ledger_offset(LedgerChunkOffset::from(0), origin_addr, timeout)
+            .await;
+        assert!(
+            matches!(by_offset, Err(ChunkFetchError::ServerError { .. })),
+            "ledger offset fetch must reject redirect, got {by_offset:?}"
+        );
+
+        let by_commitment = fetcher
+            .fetch_chunk_by_commitment(
+                DataCommitment(H256::repeat_byte(1)),
+                TxChunkOffset::from(0_u32),
+                origin_addr,
+                timeout,
+            )
+            .await;
+        assert!(
+            matches!(by_commitment, Err(ChunkFetchError::ServerError { .. })),
+            "commitment fetch must reject redirect, got {by_commitment:?}"
+        );
+
+        let intervals = fetcher
+            .fetch_data_intervals(0, 0, 10, origin_addr, timeout)
+            .await;
+        assert!(
+            matches!(intervals, Err(ChunkFetchError::ServerError { .. })),
+            "intervals fetch must reject redirect, got {intervals:?}"
+        );
+
+        let persisted = fetcher
+            .fetch_persisted_offsets(
+                0,
+                &[PersistedQueryEntry {
+                    offset: 0,
+                    data_commitment: DataCommitment(H256::repeat_byte(1)),
+                    tx_offset: TxChunkOffset::from(0_u32),
+                }],
+                origin_addr,
+                timeout,
+            )
+            .await;
+        assert!(
+            matches!(persisted, Err(ChunkFetchError::ServerError { .. })),
+            "persisted offsets fetch must reject redirect, got {persisted:?}"
+        );
+
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
+        for task in tasks {
+            task.abort();
+        }
     }
 }

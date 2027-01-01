@@ -36,7 +36,9 @@ impl HttpClientPool {
 
     /// Build a new HTTP client with the specified configuration
     fn build_client(timeout: Option<&Duration>) -> reqwest::Client {
+        // Never follow redirects: packing bytes must only come from the configured host.
         let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(90));
 
