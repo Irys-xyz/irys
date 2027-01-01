@@ -5,7 +5,9 @@ use crate::block_producer::ledger_expiry::LedgerExpiryError;
 use crate::chunk_ingress_service::ChunkIngressState;
 use crate::data_tx_validation::{FeeCheckMode, data_tx_structural_defect, validate_data_tx_fees};
 use crate::mempool_guard::MempoolReadGuard;
-use crate::mempool_service::{AtomicMempoolState, MempoolTxs, validate_commitment_transaction};
+use crate::mempool_service::{
+    AtomicMempoolState, MempoolTxs, TxIngressError, validate_commitment_transaction,
+};
 use crate::shadow_tx_generator::PublishLedgerWithTxs;
 use eyre::{OptionExt as _, eyre};
 use futures::FutureExt as _;
@@ -371,6 +373,8 @@ pub async fn select_best_txs(
     // Process sorted commitments
     // create a throw away commitment snapshot so we can simulate behaviour before including a commitment tx in returned txs
     let mut simulation_commitment_snapshot = commitment_snapshot.as_ref().clone();
+    let mut individually_unfunded_commitment_tx_ids: Vec<H256> = Vec::new();
+    let mut pending_balances_cache: HashMap<IrysAddress, Option<U256>> = HashMap::new();
     for tx in &sorted_commitments {
         if confirmed_commitments.contains(&tx.id()) {
             debug!(
@@ -398,6 +402,22 @@ pub async fn select_best_txs(
                 tx.signer = ?tx.signer(),
                 "rejecting commitment tx"
             );
+            if matches!(error, TxIngressError::Unfunded(_)) {
+                // Drop commitments that cannot cover their own cost on either the parent block
+                // or the canonical+pending view (matching API ingress), so unfunded gossip
+                // commitments do not linger in the mempool until anchor expiry.
+                let pending_balance =
+                    *pending_balances_cache
+                        .entry(tx.signer())
+                        .or_insert_with(|| {
+                            ctx.reth_adapter
+                                .get_balance_irys_canonical_and_pending(tx.signer(), None)
+                                .ok()
+                        });
+                if pending_balance.is_some_and(|bal| bal < tx.total_cost()) {
+                    individually_unfunded_commitment_tx_ids.push(tx.id());
+                }
+            }
             continue;
         }
 
@@ -507,6 +527,16 @@ pub async fn select_best_txs(
         }
     }
 
+    if !individually_unfunded_commitment_tx_ids.is_empty() {
+        debug!(
+            dropped_count = individually_unfunded_commitment_tx_ids.len(),
+            "Dropping individually unfunded commitment transactions from mempool"
+        );
+        mempool_state
+            .remove_unfunded_commitment_txs(&individually_unfunded_commitment_tx_ids)
+            .await;
+    }
+
     // Log commitment selection summary
     if !commitment_tx.is_empty() {
         let (mut stakes, mut pledges, mut unpledges, mut unstakes, mut update_reward_addresses) =
@@ -575,7 +605,6 @@ pub async fn select_best_txs(
     // Select data transactions in fee-priority order, respecting funding limits
     // and maximum transaction count per block
     let mut individually_unfunded_tx_ids: Vec<H256> = Vec::new();
-    let mut pending_balances_cache: HashMap<IrysAddress, Option<U256>> = HashMap::new();
     for tx in submit_ledger_txs {
         // Validate fees based on ledger type
         let Ok(ledger) = irys_types::DataLedger::try_from(tx.ledger_id) else {

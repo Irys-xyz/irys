@@ -148,6 +148,7 @@ impl Inner {
     async fn process_commitment_after_prechecks(
         &self,
         commitment_tx: &CommitmentTransaction,
+        funding_verified: bool,
     ) -> Result<bool, TxIngressError> {
         let mut need_to_process_pending_pledges_and_then_gossip = false;
         // Check pending commitments and cached commitments and active commitments of the canonical chain
@@ -168,7 +169,7 @@ impl Inner {
             | CommitmentSnapshotStatus::HasActivePledges => {
                 // Add to valid set and mark recent
                 self.mempool_state
-                    .insert_commitment_and_mark_valid(commitment_tx)
+                    .insert_commitment_and_mark_valid_with_funding(commitment_tx, funding_verified)
                     .await?;
 
                 need_to_process_pending_pledges_and_then_gossip = true;
@@ -228,10 +229,11 @@ impl Inner {
         self.precheck_commitment_ingress_common(commitment_tx)
             .await?;
 
-        // Gossip path: check only static fields from config (shape).
-        // - Validate `fee` and `value` to reject clearly wrong Stake/Pledge/Unpledge/Unstake txs.
-        // - Do not check account balance here. That is verified on API ingress
-        //   and again during selection/block validation.
+        // Gossip path: check static shape (`fee` and `value`) to reject malformed
+        // commitments, then check canonical funding to gate eviction priority without
+        // rejecting fork-relative gossip when spare capacity remains. An unfunded
+        // gossip commitment can never evict resident addresses by claiming an
+        // arbitrary fee or stake value.
         if let Err(e) = commitment_tx.validate_fee(&self.config.consensus) {
             self.mempool_state
                 .put_recent_invalid(commitment_tx.id())
@@ -247,8 +249,32 @@ impl Inner {
             return Err(e.into());
         }
 
+        let funding_verified = self.is_commitment_tx_funded(commitment_tx);
+
         // Post-processing shared with API path (trace-level status, no warn on unstaked)
-        self.process_commitment_after_prechecks(commitment_tx).await
+        self.process_commitment_after_prechecks(commitment_tx, funding_verified)
+            .await
+    }
+
+    /// Returns whether the signer has sufficient balance on the canonical chain (including
+    /// pending EVM transactions) to cover `tx.total_cost()`. Used by gossip ingress to decide
+    /// eviction eligibility without rejecting fork-relative commitments while capacity remains.
+    fn is_commitment_tx_funded(&self, tx: &CommitmentTransaction) -> bool {
+        match self
+            .reth_node_adapter
+            .get_balance_irys_canonical_and_pending(tx.signer(), None)
+        {
+            Ok(balance) => balance >= tx.total_cost(),
+            Err(e) => {
+                tracing::debug!(
+                    tx.id = %tx.id(),
+                    tx.signer = %tx.signer(),
+                    tx.error = %e,
+                    "Failed to fetch balance for gossiped commitment tx; treating as unfunded for eviction"
+                );
+                false
+            }
+        }
     }
 
     #[instrument(skip_all)]
@@ -282,9 +308,9 @@ impl Inner {
             return Err(e);
         }
 
-        // Post-processing shared with Gossip path (debug-level status, warn on unstaked)
+        // Post-processing shared with API path (API path already verified funding above)
         if self
-            .process_commitment_after_prechecks(&commitment_tx)
+            .process_commitment_after_prechecks(&commitment_tx, true)
             .await?
         {
             self.finalize_commitment_ingress(&commitment_tx).await;

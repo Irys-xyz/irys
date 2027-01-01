@@ -1090,6 +1090,30 @@ impl AtomicMempoolState {
         .await;
     }
 
+    /// Drops unconfirmed commitment transactions that failed canonical funding checks during
+    /// block selection, freeing their mempool slots while keeping `recent_valid_tx` intact
+    /// so identical unfunded gossip payloads are not immediately re-admitted.
+    pub async fn remove_unfunded_commitment_txs(&self, tx_ids: &[H256]) {
+        if tx_ids.is_empty() {
+            return;
+        }
+        let txids_set: HashSet<H256> = tx_ids.iter().copied().collect();
+        self.write_or_skip("remove_unfunded_commitment_txs", |g| {
+            g.valid_commitment_tx.retain(|_, transactions| {
+                transactions.retain(|tx| {
+                    let drop_tx =
+                        txids_set.contains(&tx.id()) && tx.metadata().included_height.is_none();
+                    if drop_tx {
+                        g.unfunded_commitment_txs.remove(&tx.id());
+                    }
+                    !drop_tx
+                });
+                !transactions.is_empty()
+            });
+        })
+        .await;
+    }
+
     /// Check if a transaction ID is in the recent valid transactions cache
     pub async fn is_recent_valid_tx(&self, tx_id: &H256) -> bool {
         self.read_or(
@@ -1207,6 +1231,7 @@ impl AtomicMempoolState {
         for tx_id in commitment_txids {
             if let Some(tx) = state.find_commitment_mut(tx_id) {
                 tx.metadata_mut().included_height = Some(height);
+                state.unfunded_commitment_txs.remove(tx_id);
                 state.recent_valid_tx.put(*tx_id, ());
             }
         }
@@ -1279,13 +1304,18 @@ impl AtomicMempoolState {
         .await;
     }
 
-    /// Inserts a commitment into the mempool valid map and marks it as recently valid.
-    /// Uses bounded insertion which may evict transactions when limits are exceeded.
-    async fn insert_commitment_and_mark_valid(
+    /// Inserts a commitment into the mempool valid map and marks it as recently valid,
+    /// recording whether its funding was verified on the canonical chain. Unverified
+    /// commitments cannot evict existing addresses when at capacity, and addresses holding
+    /// only unfunded commitments are evicted ahead of funded addresses regardless of claimed cost.
+    pub async fn insert_commitment_and_mark_valid_with_funding(
         &self,
         tx: &CommitmentTransaction,
+        funding_verified: bool,
     ) -> Result<(), TxIngressError> {
-        self.write().await?.insert_commitment_and_mark_valid(tx)
+        self.write()
+            .await?
+            .insert_commitment_and_mark_valid_with_funding(tx, funding_verified)
     }
 
     // --- Batch methods for reduced lock contention ---
@@ -1362,6 +1392,12 @@ pub struct MempoolState {
     pub max_submit_txs: usize,
     /// bounded map with manual capacity enforcement
     pub valid_commitment_tx: HashMap<IrysAddress, Vec<CommitmentTransaction>>,
+    /// Subset of `valid_commitment_tx` entries whose canonical-chain funding was NOT verified on
+    /// ingress (e.g., fork-relative gossiped commitments). Unfunded commitments cannot evict
+    /// existing addresses at capacity, addresses with only unfunded commitments are evicted ahead
+    /// of funded addresses regardless of claimed `total_cost()`, and unfunded commitments do not
+    /// contribute to a funded address's eviction value.
+    pub unfunded_commitment_txs: HashSet<H256>,
     pub max_commitment_addresses: usize,
     pub max_commitments_per_address: usize,
     /// The miner's signer instance, used to sign ingress proofs
@@ -1387,6 +1423,7 @@ pub fn create_state(
         unfunded_submit_txs: HashSet::new(),
         max_submit_txs: config.max_valid_submit_txs,
         valid_commitment_tx: HashMap::new(),
+        unfunded_commitment_txs: HashSet::new(),
         max_commitment_addresses: config.max_valid_commitment_addresses,
         max_commitments_per_address: config.max_commitments_per_address,
         recent_invalid_tx: LruCache::new(NonZeroUsize::new(config.max_invalid_items).unwrap()),
@@ -1450,6 +1487,9 @@ impl MempoolState {
             }
             !transactions.is_empty()
         });
+        for tx_id in txids_set {
+            self.unfunded_commitment_txs.remove(tx_id);
+        }
         found
     }
 
@@ -1580,30 +1620,77 @@ impl MempoolState {
         Self::min_fee_data_tx(self.valid_submit_ledger_tx.iter())
     }
 
-    /// Insert commitment tx with bounds enforcement.
+    /// Insert a funding-verified commitment tx with bounds enforcement.
     /// Enforces per-address limit and global address limit.
     /// Rejects new commitments when per-address limit is exceeded (preserves existing commitments).
-    /// Evicts lowest-value addresses when global address limit is exceeded.
+    /// Evicts unfunded addresses first, then lowest-value funded addresses, when global address limit is exceeded.
     pub fn bounded_insert_commitment_tx(
         &mut self,
         tx: &CommitmentTransaction,
     ) -> Result<(), TxIngressError> {
+        self.bounded_insert_commitment_tx_with_funding(tx, true)
+    }
+
+    /// Insert commitment tx with bounds enforcement and funding-aware eviction policy.
+    ///
+    /// - When `funding_verified == false` (e.g., a gossiped commitment whose signer is unfunded
+    ///   on the canonical chain), a new address is admitted only if there is spare capacity; it
+    ///   can never evict existing addresses by claiming an arbitrary fee or stake value.
+    /// - When `funding_verified == true` and the address table is at capacity, any address whose
+    ///   commitments are all unfunded is evicted first regardless of claimed `total_cost()`; only
+    ///   when every resident address holds at least one funded commitment does lowest-funded-value
+    ///   eviction apply.
+    pub fn bounded_insert_commitment_tx_with_funding(
+        &mut self,
+        tx: &CommitmentTransaction,
+        funding_verified: bool,
+    ) -> Result<(), TxIngressError> {
         let address = tx.signer();
         let tx_id = tx.id();
 
-        // Check for duplicate tx.id - if already exists, just return Ok()
+        // Check for duplicate tx.id - if already exists, promote funding status if now verified
         if let Some(existing_txs) = self.valid_commitment_tx.get(&address)
             && existing_txs.iter().any(|t| t.id() == tx_id)
         {
-            return Ok(()); // Duplicate, already have this commitment
+            if funding_verified {
+                self.unfunded_commitment_txs.remove(&tx_id);
+            }
+            return Ok(());
         }
 
         // Check if we need to create a new address entry
         let address_exists = self.valid_commitment_tx.contains_key(&address);
 
-        // If address doesn't exist and we're at global address limit, evict lowest value address
+        // If address doesn't exist and we're at global address limit, enforce funding-aware eviction
         if !address_exists && self.valid_commitment_tx.len() >= self.max_commitment_addresses {
-            if let Some((evict_address, evict_total_value)) = self.find_lowest_value_address() {
+            if !funding_verified {
+                warn!(
+                    new.address = ?address,
+                    new.tx_id = ?tx_id,
+                    new.value = ?tx.total_cost(),
+                    "Rejecting unfunded gossip commitment: mempool address limit reached"
+                );
+                return Err(TxIngressError::MempoolFull(
+                    "Mempool address limit reached and commitment transaction is not funded on canonical chain"
+                        .to_string(),
+                ));
+            }
+
+            if let Some((evict_address, evict_total_value)) =
+                self.find_lowest_value_unfunded_address()
+            {
+                let evicted_txs = self.evict_commitment_address(&evict_address);
+                warn!(
+                    evicted.address = ?evict_address,
+                    evicted.claimed_value = ?evict_total_value,
+                    evicted.count = ?evicted_txs.as_ref().map(std::vec::Vec::len),
+                    new.address = ?address,
+                    new.value = ?tx.total_cost(),
+                    "Mempool address limit reached: evicted unfunded address for funded commitment"
+                );
+            } else if let Some((evict_address, evict_total_value)) =
+                self.find_lowest_value_funded_address()
+            {
                 let new_value = tx.total_cost();
 
                 // Only evict if new commitment has higher value than the address being evicted
@@ -1621,7 +1708,7 @@ impl MempoolState {
                     )));
                 }
 
-                let evicted_txs = self.valid_commitment_tx.remove(&evict_address);
+                let evicted_txs = self.evict_commitment_address(&evict_address);
                 warn!(
                     evicted.address = ?evict_address,
                     evicted.total_value = ?evict_total_value,
@@ -1659,17 +1746,64 @@ impl MempoolState {
         }
 
         txs.push(tx.clone());
+        if funding_verified {
+            self.unfunded_commitment_txs.remove(&tx_id);
+        } else {
+            self.unfunded_commitment_txs.insert(tx_id);
+        }
         Ok(())
     }
 
-    /// Find address with lowest total commitment value for eviction.
-    /// Returns (Address, total_value) tuple. Ties are broken by address for determinism.
-    fn find_lowest_value_address(&self) -> Option<(IrysAddress, U256)> {
+    fn evict_commitment_address(
+        &mut self,
+        address: &IrysAddress,
+    ) -> Option<Vec<CommitmentTransaction>> {
+        let evicted = self.valid_commitment_tx.remove(address);
+        if let Some(txs) = &evicted {
+            for tx in txs {
+                self.unfunded_commitment_txs.remove(&tx.id());
+            }
+        }
+        evicted
+    }
+
+    /// Find an address whose commitments are all unverified for canonical funding, picking the
+    /// lowest claimed total cost (ties broken by address for determinism).
+    fn find_lowest_value_unfunded_address(&self) -> Option<(IrysAddress, U256)> {
         self.valid_commitment_tx
             .iter()
+            .filter(|(_, txs)| {
+                !txs.is_empty()
+                    && txs
+                        .iter()
+                        .all(|tx| self.unfunded_commitment_txs.contains(&tx.id()))
+            })
             .map(|(addr, txs)| {
                 let total = txs
                     .iter()
+                    .map(irys_types::CommitmentTransaction::total_cost)
+                    .fold(U256::zero(), irys_types::U256::saturating_add);
+                (*addr, total)
+            })
+            .min_by(|(addr_a, total_a), (addr_b, total_b)| {
+                total_a.cmp(total_b).then_with(|| addr_a.cmp(addr_b))
+            })
+    }
+
+    /// Find address with lowest total funding-verified commitment value for eviction.
+    /// Unfunded commitments held alongside funded ones do not inflate an address's value.
+    /// Returns (Address, total_value) tuple. Ties are broken by address for determinism.
+    fn find_lowest_value_funded_address(&self) -> Option<(IrysAddress, U256)> {
+        self.valid_commitment_tx
+            .iter()
+            .filter(|(_, txs)| {
+                txs.iter()
+                    .any(|tx| !self.unfunded_commitment_txs.contains(&tx.id()))
+            })
+            .map(|(addr, txs)| {
+                let total = txs
+                    .iter()
+                    .filter(|tx| !self.unfunded_commitment_txs.contains(&tx.id()))
                     .map(irys_types::CommitmentTransaction::total_cost)
                     .fold(U256::zero(), irys_types::U256::saturating_add);
                 (*addr, total)
@@ -1759,7 +1893,16 @@ impl MempoolState {
         &mut self,
         tx: &CommitmentTransaction,
     ) -> Result<(), TxIngressError> {
-        self.bounded_insert_commitment_tx(tx)?;
+        self.insert_commitment_and_mark_valid_with_funding(tx, true)
+    }
+
+    /// Inserts a commitment into the mempool valid map with funding status and marks it as recently valid.
+    pub fn insert_commitment_and_mark_valid_with_funding(
+        &mut self,
+        tx: &CommitmentTransaction,
+        funding_verified: bool,
+    ) -> Result<(), TxIngressError> {
+        self.bounded_insert_commitment_tx_with_funding(tx, funding_verified)?;
         self.recent_valid_tx.put(tx.id(), ());
         Ok(())
     }
@@ -2434,6 +2577,7 @@ mod bounded_mempool_tests {
             unfunded_submit_txs: HashSet::new(),
             max_submit_txs: max_data,
             valid_commitment_tx: HashMap::new(),
+            unfunded_commitment_txs: HashSet::new(),
             max_commitment_addresses: max_addresses,
             max_commitments_per_address: max_per_address,
             recent_invalid_tx: LruCache::new(NonZeroUsize::new(100).unwrap()),
@@ -2774,6 +2918,223 @@ mod bounded_mempool_tests {
         // Assert: Address A now has 2 commitments
         assert_eq!(state.valid_commitment_tx.get(&addr_a).unwrap().len(), 2);
     }
+
+    fn create_test_commitment_tx_with_fee(
+        signer: IrysAddress,
+        commitment_type: CommitmentTypeV2,
+        value: u64,
+        fee: u64,
+    ) -> CommitmentTransaction {
+        CommitmentTransaction::V2(irys_types::CommitmentV2WithMetadata {
+            tx: CommitmentTransactionV2 {
+                id: H256::random(),
+                anchor: H256::zero(),
+                signer,
+                signature: IrysSignature::default(),
+                fee,
+                value: U256::from(value),
+                commitment_type,
+                chain_id: 1,
+            },
+            metadata: Default::default(),
+        })
+    }
+
+    #[test]
+    fn test_unfunded_commitment_tx_cannot_evict_funded_address_regardless_of_cost() {
+        let mut state = create_test_mempool_state(10, 2, 10);
+
+        let funded_a = IrysAddress::random();
+        let funded_b = IrysAddress::random();
+        let unfunded_whale = IrysAddress::random();
+
+        // Low-cost funded Unstake (total_cost = fee only) and modest funded Stake.
+        let tx_a = create_test_commitment_tx_with_fee(funded_a, CommitmentTypeV2::Unstake, 1000, 1);
+        let tx_b = create_test_commitment_tx_with_fee(funded_b, CommitmentTypeV2::Stake, 100, 10);
+        let tx_whale = create_test_commitment_tx_with_fee(
+            unfunded_whale,
+            CommitmentTypeV2::Stake,
+            u64::MAX,
+            u64::MAX,
+        );
+
+        state
+            .bounded_insert_commitment_tx_with_funding(&tx_a, true)
+            .unwrap();
+        state
+            .bounded_insert_commitment_tx_with_funding(&tx_b, true)
+            .unwrap();
+
+        let result = state.bounded_insert_commitment_tx_with_funding(&tx_whale, false);
+        assert!(
+            matches!(result, Err(TxIngressError::MempoolFull(_))),
+            "unfunded gossip commitment must not evict funded addresses; got {result:?}"
+        );
+        assert_eq!(state.valid_commitment_tx.len(), 2);
+        assert!(state.valid_commitment_tx.contains_key(&funded_a));
+        assert!(state.valid_commitment_tx.contains_key(&funded_b));
+        assert!(!state.valid_commitment_tx.contains_key(&unfunded_whale));
+        assert!(state.unfunded_commitment_txs.is_empty());
+    }
+
+    #[test]
+    fn test_funded_commitment_tx_evicts_unfunded_address_regardless_of_claimed_cost() {
+        let mut state = create_test_mempool_state(10, 2, 10);
+
+        let attacker_a = IrysAddress::random();
+        let attacker_b = IrysAddress::random();
+        let attacker_c = IrysAddress::random();
+        let honest_stake_addr = IrysAddress::random();
+        let honest_unstake_addr = IrysAddress::random();
+
+        // Attacker fills spare capacity with unfunded Stakes claiming huge fees.
+        let unfunded_a = create_test_commitment_tx_with_fee(
+            attacker_a,
+            CommitmentTypeV2::Stake,
+            1_000,
+            10_000_000,
+        );
+        let unfunded_b = create_test_commitment_tx_with_fee(
+            attacker_b,
+            CommitmentTypeV2::Stake,
+            1_000,
+            u64::MAX,
+        );
+        state
+            .bounded_insert_commitment_tx_with_funding(&unfunded_a, false)
+            .unwrap();
+        state
+            .bounded_insert_commitment_tx_with_funding(&unfunded_b, false)
+            .unwrap();
+
+        // Another unfunded Stake cannot churn the pool when at capacity.
+        let unfunded_c = create_test_commitment_tx_with_fee(
+            attacker_c,
+            CommitmentTypeV2::Stake,
+            u64::MAX,
+            u64::MAX,
+        );
+        assert!(matches!(
+            state.bounded_insert_commitment_tx_with_funding(&unfunded_c, false),
+            Err(TxIngressError::MempoolFull(_))
+        ));
+
+        // An equal-value honest funded Stake evicts the lowest-claimed unfunded address immediately.
+        let honest_stake = create_test_commitment_tx_with_fee(
+            honest_stake_addr,
+            CommitmentTypeV2::Stake,
+            1_000,
+            1,
+        );
+        state
+            .bounded_insert_commitment_tx_with_funding(&honest_stake, true)
+            .unwrap();
+        assert_eq!(state.valid_commitment_tx.len(), 2);
+        assert!(!state.valid_commitment_tx.contains_key(&attacker_a));
+        assert!(!state.unfunded_commitment_txs.contains(&unfunded_a.id()));
+        assert!(state.valid_commitment_tx.contains_key(&honest_stake_addr));
+        assert!(state.valid_commitment_tx.contains_key(&attacker_b));
+
+        // Even a minimal-cost funded Unstake evicts the remaining u64::MAX-fee unfunded address.
+        let honest_unstake = create_test_commitment_tx_with_fee(
+            honest_unstake_addr,
+            CommitmentTypeV2::Unstake,
+            1_000,
+            1,
+        );
+        state
+            .bounded_insert_commitment_tx_with_funding(&honest_unstake, true)
+            .unwrap();
+        assert_eq!(state.valid_commitment_tx.len(), 2);
+        assert!(!state.valid_commitment_tx.contains_key(&attacker_b));
+        assert!(state.unfunded_commitment_txs.is_empty());
+        assert!(state.valid_commitment_tx.contains_key(&honest_stake_addr));
+        assert!(state.valid_commitment_tx.contains_key(&honest_unstake_addr));
+    }
+
+    #[test]
+    fn test_hybrid_address_unfunded_commitment_does_not_inflate_eviction_value() {
+        let mut state = create_test_mempool_state(10, 2, 10);
+
+        let hybrid_addr = IrysAddress::random();
+        let funded_b = IrysAddress::random();
+        let funded_c = IrysAddress::random();
+
+        // Hybrid address has a cheap funded tx (cost = 10) plus a huge unfunded tx (cost = u64::MAX).
+        let hybrid_funded =
+            create_test_commitment_tx_with_fee(hybrid_addr, CommitmentTypeV2::Unstake, 1_000, 10);
+        let hybrid_unfunded = create_test_commitment_tx_with_fee(
+            hybrid_addr,
+            CommitmentTypeV2::Pledge {
+                pledge_count_before_executing: 0,
+            },
+            u64::MAX,
+            u64::MAX,
+        );
+        let tx_b = create_test_commitment_tx_with_fee(funded_b, CommitmentTypeV2::Stake, 500, 10);
+
+        state
+            .bounded_insert_commitment_tx_with_funding(&hybrid_funded, true)
+            .unwrap();
+        state
+            .bounded_insert_commitment_tx_with_funding(&hybrid_unfunded, false)
+            .unwrap();
+        state
+            .bounded_insert_commitment_tx_with_funding(&tx_b, true)
+            .unwrap();
+
+        // Funded address with cost = 110 exceeds hybrid's verified cost (10) and must evict hybrid_addr.
+        let tx_c = create_test_commitment_tx_with_fee(funded_c, CommitmentTypeV2::Stake, 100, 10);
+        state
+            .bounded_insert_commitment_tx_with_funding(&tx_c, true)
+            .unwrap();
+
+        assert!(!state.valid_commitment_tx.contains_key(&hybrid_addr));
+        assert!(
+            !state
+                .unfunded_commitment_txs
+                .contains(&hybrid_unfunded.id())
+        );
+        assert!(state.valid_commitment_tx.contains_key(&funded_b));
+        assert!(state.valid_commitment_tx.contains_key(&funded_c));
+    }
+
+    #[tokio::test]
+    async fn test_remove_unfunded_commitment_txs_drops_only_unconfirmed() {
+        let state = AtomicMempoolState::new(create_test_mempool_state(10, 4, 10));
+
+        let unfunded_addr = IrysAddress::random();
+        let confirmed_addr = IrysAddress::random();
+
+        let unconfirmed_unfunded = create_test_commitment_tx(unfunded_addr, 500);
+        let mut confirmed_tx = create_test_commitment_tx(confirmed_addr, 600);
+        confirmed_tx.metadata_mut().included_height = Some(10);
+
+        state
+            .insert_commitment_and_mark_valid_with_funding(&unconfirmed_unfunded, false)
+            .await
+            .unwrap();
+        state
+            .insert_commitment_and_mark_valid_with_funding(&confirmed_tx, true)
+            .await
+            .unwrap();
+
+        state
+            .remove_unfunded_commitment_txs(&[unconfirmed_unfunded.id(), confirmed_tx.id()])
+            .await;
+
+        let guard = state.read().await.unwrap();
+        assert!(!guard.valid_commitment_tx.contains_key(&unfunded_addr));
+        assert!(
+            !guard
+                .unfunded_commitment_txs
+                .contains(&unconfirmed_unfunded.id())
+        );
+        // Still tracked in recent_valid_tx so identical unfunded gossip isn't immediately re-admitted.
+        assert!(guard.recent_valid_tx.contains(&unconfirmed_unfunded.id()));
+        // Confirmed commitment is never dropped by selector cleanup.
+        assert!(guard.valid_commitment_tx.contains_key(&confirmed_addr));
+    }
 }
 
 /// Shared mempool test fixtures. Three test modules in this file constructed
@@ -2796,6 +3157,7 @@ mod test_helpers {
             unfunded_submit_txs: HashSet::new(),
             max_submit_txs: 100,
             valid_commitment_tx: HashMap::new(),
+            unfunded_commitment_txs: HashSet::new(),
             max_commitment_addresses: 100,
             max_commitments_per_address: 10,
             recent_invalid_tx: LruCache::new(NonZeroUsize::new(100).unwrap()),
