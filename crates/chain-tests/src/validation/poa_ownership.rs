@@ -391,7 +391,7 @@ async fn poa_ownership_and_epoch_lifecycle() -> eyre::Result<()> {
         assert_eq!(node.get_max_difficulty_block().block_hash, tip_hash);
     }
 
-    // 3. Data PoA ledger mismatch rejected even when poa_validation skipped (skip_vdf = true)
+    // 3. Data PoA ledger mismatch rejected during prevalidation with skip_vdf = true
     {
         let block = produce_block(&node).await?;
         let (data_partition, assigned_ledger) = {

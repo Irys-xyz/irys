@@ -1823,7 +1823,7 @@ pub async fn prevalidate_block(
             block.miner_address,
             &parent_epoch_snapshot,
         )?;
-        // Here as well as in `poa_is_valid`, which trusted sync skips
+        // Checked early during prevalidation as well as in `poa_is_valid`.
         poa_ledger_matches_assignment(&block.poa, &parent_epoch_snapshot)?;
         debug!(
             block.hash = ?block.block_hash,
@@ -1841,7 +1841,7 @@ pub async fn prevalidate_block(
     );
 
     // A version 2 capacity header has no chunk here. The blocking PoA check
-    // rebuilds the entropy and checks this link when VDF/PoA validation is enabled.
+    // rebuilds the entropy and checks this link during PoA validation.
     if let Some(poa_chunk) = poa_chunk {
         solution_hash_link_is_valid(block, poa_chunk, &config.consensus.hardforks)?;
     }
@@ -1959,10 +1959,9 @@ pub async fn prevalidate_block(
         previous_block.height(),
     )
     .map_err(|e| PreValidationError::RewardCurveError(e.to_string()))?;
-    // The declared PoA kind is safe to use: `poa_is_valid` verifies a data PoA
-    // against its data path and an entropy PoA against computed entropy.
-    // Trusted sync skips `poa_is_valid`, so there the kind is trusted like the
-    // rest of the PoA.
+    // The declared PoA kind is safe to use: PoA validation runs for every block
+    // (including trusted sync) and verifies a data PoA against its data path
+    // and a capacity PoA against computed entropy.
     let is_capacity_poa = !block.poa.is_data_poa();
     let reward = split_block_reward(
         full_reward,

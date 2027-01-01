@@ -579,7 +579,6 @@ impl BlockValidationTask {
     /// Perform block validation
     #[tracing::instrument(skip_all, fields(block.hash = %self.sealed_block.header().block_hash, block.height = %self.sealed_block.header().height))]
     async fn validate_block(&self, poa_abort_slot: Arc<OnceLock<AbortHandle>>) -> ValidationResult {
-        let skip_vdf_validation = self.skip_vdf_validation;
         let poa = self.sealed_block.header().poa.clone();
         let miner_address = self.sealed_block.header().miner_address;
         let block = self.sealed_block.header();
@@ -782,10 +781,11 @@ impl BlockValidationTask {
                 async move {
                     let handle = tokio::task::spawn_blocking(move || {
                         let _guard = poa_span.enter();
-                        if skip_vdf_validation {
-                            debug!(block.hash = ?block_hash, "Skipping POA validation due to skip_vdf_validation flag");
-                            return Ok(ValidationResult::Valid);
-                        }
+                        // Always validate PoA even under `skip_vdf_validation`:
+                        // PoA does not depend on `VdfState`, V2 capacity headers
+                        // defer `chunk_hash`/`solution_hash` link checks solely
+                        // to this stage, data PoA proofs bind the reward tier,
+                        // and canonical blocks are never revalidated later.
                         // A version 2 capacity header has no chunk. Check both
                         // hashes from one entropy chunk.
                         if let Some(link) = v2_capacity_link {
@@ -3170,5 +3170,270 @@ mod resolve_stage_result_against_parent_tests {
         )
         .await;
         assert_eq!(result.unwrap_err(), ValidationCancelReason::ParentMissing);
+    }
+}
+
+#[cfg(test)]
+mod skip_vdf_poa_validation_tests {
+    use super::*;
+    use crate::block_validation::PreValidationError;
+    use crate::mempool_guard::MempoolReadGuard;
+    use crate::mempool_service::{AtomicMempoolState, create_state};
+    use crate::services::ServiceSenders;
+    use crate::validation_service::RecallWindowCache;
+    use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+    use irys_domain::{
+        BlockIndex, BlockIndexReadGuard, BlockTree, ChainSyncState, ExecutionPayloadCache,
+        PeerList, RethBlockProvider, StorageModulesReadGuard,
+    };
+    use irys_packing::compute_entropy;
+    use irys_reward_curve::HalvingCurve;
+    use irys_testing_utils::{IrysBlockHeaderTestExt as _, TempDirBuilder};
+    use irys_types::{
+        Base64, BlockBody, Config, H256, H256List, IrysBlockHeaderV1, NodeConfig, PoaData,
+        VDFLimiterInfo, partition_packing::PartitionPacking,
+    };
+    use irys_vdf::state::{VdfState, VdfStateReadonly};
+    use reth::api::Block as _;
+    use rstest::rstest;
+    use std::collections::VecDeque;
+    use std::sync::{RwLock, atomic::AtomicBool};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum TamperedPoaCase {
+        V2CapacityForgedChunkHash,
+        V2CapacityForgedSolutionHash,
+        V1CapacityForgedChunk,
+    }
+
+    #[rstest]
+    #[case::v2_capacity_forged_chunk_hash(TamperedPoaCase::V2CapacityForgedChunkHash)]
+    #[case::v2_capacity_forged_solution_hash(TamperedPoaCase::V2CapacityForgedSolutionHash)]
+    #[case::v1_capacity_forged_chunk(TamperedPoaCase::V1CapacityForgedChunk)]
+    #[tokio::test]
+    async fn skip_vdf_validation_still_rejects_invalid_poa(
+        #[case] case: TamperedPoaCase,
+    ) -> eyre::Result<()> {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().chunk_size = 32;
+        node_config.consensus.get_mut().entropy_packing_iterations = 1_000;
+        node_config.consensus.get_mut().num_chunks_in_partition = 2;
+        node_config.consensus.get_mut().num_chunks_in_recall_range = 2;
+        node_config.consensus.get_mut().match_fission_geometry();
+        // Disable Echo so genesis default snapshot needs no explicit partition assignment.
+        node_config.consensus.get_mut().hardforks.echo = None;
+        let signer = node_config.signer();
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.vdf_limiter_info = VDFLimiterInfo {
+            output: H256::zero(),
+            global_step_number: 0,
+            seed: H256::zero(),
+            next_seed: H256::zero(),
+            prev_output: H256::zero(),
+            steps: H256List(vec![]),
+            ..Default::default()
+        };
+        genesis.test_sign();
+
+        let miner = signer.address();
+        let partition_hash = H256::repeat_byte(9);
+        let step_hash = H256::repeat_byte(1);
+        let packing = PartitionPacking::legacy(&config.consensus);
+        let mut entropy = Vec::new();
+        compute_entropy(
+            packing,
+            miner,
+            0,
+            partition_hash,
+            usize::try_from(config.consensus.chunk_size)?,
+            &mut entropy,
+            config.consensus.chain_id,
+        );
+        let valid_chunk_hash = H256::from(irys_types::hash_sha256(&entropy));
+        let delta = config.consensus.hardforks.delta_for_block(0.into());
+        let valid_solution_hash = irys_types::compute_solution_hash(&entropy, 0, &step_hash, delta);
+
+        let vdf_info = VDFLimiterInfo {
+            output: step_hash,
+            global_step_number: 1,
+            seed: H256::zero(),
+            next_seed: H256::zero(),
+            prev_output: H256::zero(),
+            steps: H256List(vec![step_hash]),
+            ..Default::default()
+        };
+
+        let mut header = match case {
+            TamperedPoaCase::V2CapacityForgedChunkHash => {
+                let mut h = IrysBlockHeaderV1::new_mock_header();
+                h.poa = PoaData {
+                    partition_chunk_offset: 0,
+                    partition_hash,
+                    chunk: None,
+                    ledger_id: None,
+                    tx_path: None,
+                    data_path: None,
+                };
+                h.chunk_hash = H256::repeat_byte(0xAA);
+                h.solution_hash = valid_solution_hash;
+                IrysBlockHeader::V2(h)
+            }
+            TamperedPoaCase::V2CapacityForgedSolutionHash => {
+                let mut h = IrysBlockHeaderV1::new_mock_header();
+                h.poa = PoaData {
+                    partition_chunk_offset: 0,
+                    partition_hash,
+                    chunk: None,
+                    ledger_id: None,
+                    tx_path: None,
+                    data_path: None,
+                };
+                h.chunk_hash = valid_chunk_hash;
+                h.solution_hash = H256::repeat_byte(0xFF);
+                IrysBlockHeader::V2(h)
+            }
+            TamperedPoaCase::V1CapacityForgedChunk => {
+                let mut h = IrysBlockHeader::new_mock_header();
+                let forged_chunk = vec![0xAA; usize::try_from(config.consensus.chunk_size)?];
+                h.poa = PoaData {
+                    partition_chunk_offset: 0,
+                    partition_hash,
+                    chunk: Some(Base64(forged_chunk.clone())),
+                    ledger_id: None,
+                    tx_path: None,
+                    data_path: None,
+                };
+                h.chunk_hash = H256::from(irys_types::hash_sha256(&forged_chunk));
+                h.solution_hash =
+                    irys_types::compute_solution_hash(&forged_chunk, 0, &step_hash, delta);
+                h
+            }
+        };
+        let sealed_evm = reth_ethereum_primitives::Block::default().seal_slow();
+        header.height = 1;
+        header.previous_block_hash = genesis.block_hash;
+        header.miner_address = miner;
+        header.evm_block_hash = sealed_evm.hash();
+        header.vdf_limiter_info = vdf_info;
+        signer.sign_block_header(&mut header)?;
+
+        let block_body = BlockBody {
+            block_hash: header.block_hash,
+            data_transactions: vec![],
+            commitment_transactions: vec![],
+        };
+        let sealed_block = Arc::new(SealedBlock::new(
+            header,
+            block_body,
+            config.consensus.chain_id,
+        )?);
+
+        let tmp_dir = TempDirBuilder::new().prefix("skip_vdf_poa_unit").build();
+        let db = DatabaseProvider::for_testing(tmp_dir.path(), &tmp_dir.path().join("cache"))?;
+        let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &genesis,
+            config.consensus.clone(),
+        ))));
+        let mempool_guard =
+            MempoolReadGuard::new(AtomicMempoolState::new(create_state(&config.mempool, &[])));
+        let (service_senders, _receivers) = ServiceSenders::new();
+        let peer_list = PeerList::from_peers(
+            vec![],
+            service_senders.peer_network.clone(),
+            &config,
+            tokio::sync::broadcast::channel(8).0,
+        )?;
+        let execution_payload_provider = ExecutionPayloadCache::new(
+            peer_list,
+            RethBlockProvider::new_mock(),
+            Duration::from_millis(1),
+        );
+        execution_payload_provider
+            .add_payload_to_cache(sealed_evm)
+            .await
+            .expect("default EVM block body matches header");
+        let service_inner = Arc::new(ValidationServiceInner {
+            block_index_guard,
+            vdf_state: VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
+                10,
+                0,
+                Arc::new(AtomicBool::new(false)),
+            )))),
+            reward_curve: Arc::new(HalvingCurve {
+                inflation_cap: config.consensus.block_reward_config.inflation_cap,
+                half_life_secs: u128::from(config.consensus.block_reward_config.half_life_secs),
+            }),
+            config,
+            service_senders,
+            reth_node_adapter: None,
+            db,
+            block_tree_guard: block_tree_guard.clone(),
+            mempool_guard,
+            pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?),
+            execution_payload_provider,
+            validation_enabled: Arc::new(AtomicBool::new(true)),
+            chain_sync_state: ChainSyncState::new(true, true),
+            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new()))),
+            recall_window_cache: Arc::new(RecallWindowCache::new()),
+            ingress_signer_cache: Mutex::new(VecDeque::new()),
+        });
+
+        let task = BlockValidationTask::new(
+            sealed_block,
+            service_inner,
+            block_tree_guard,
+            true, // skip_vdf_validation = true (trusted sync fast-track)
+            tracing::Span::none(),
+        );
+        let outcome = task.validate_block(Arc::new(OnceLock::new())).await;
+
+        match case {
+            TamperedPoaCase::V2CapacityForgedChunkHash => assert!(
+                matches!(
+                    outcome,
+                    ValidationResult::Invalid(ref err)
+                        if matches!(
+                            err.err(),
+                            ValidationError::PreValidation(
+                                PreValidationError::PoAChunkHashMismatch { .. }
+                            )
+                        )
+                ),
+                "expected PoAChunkHashMismatch under skip_vdf_validation=true, got {outcome:?}"
+            ),
+            TamperedPoaCase::V2CapacityForgedSolutionHash => assert!(
+                matches!(
+                    outcome,
+                    ValidationResult::Invalid(ref err)
+                        if matches!(
+                            err.err(),
+                            ValidationError::PreValidation(
+                                PreValidationError::SolutionHashLinkInvalid { .. }
+                            )
+                        )
+                ),
+                "expected SolutionHashLinkInvalid under skip_vdf_validation=true, got {outcome:?}"
+            ),
+            TamperedPoaCase::V1CapacityForgedChunk => assert!(
+                matches!(
+                    outcome,
+                    ValidationResult::Invalid(ref err)
+                        if matches!(
+                            err.err(),
+                            ValidationError::PreValidation(
+                                PreValidationError::PoACapacityChunkMismatch { .. }
+                            )
+                        )
+                ),
+                "expected PoACapacityChunkMismatch under skip_vdf_validation=true, got {outcome:?}"
+            ),
+        }
+
+        Ok(())
     }
 }

@@ -449,3 +449,209 @@ async fn data_poa_at_tip_validates_via_block_tree_fallback() -> eyre::Result<()>
 
     Ok(())
 }
+
+/// Regression test for MC-022: `skip_vdf = true` (trusted-sync fast track) must
+/// still validate PoA in `ValidationService` rather than accepting forged PoAs
+/// into the canonical chain.
+///
+/// Covers:
+/// 1. V2 capacity block with forged `chunk_hash` passes `prevalidate_block` but
+///    is rejected in full validation (`PoAChunkHashMismatch`) under `skip_vdf = true`.
+/// 2. V2 capacity block with forged `solution_hash` passes `prevalidate_block`
+///    but is rejected in full validation (`SolutionHashLinkInvalid`) under `skip_vdf = true`.
+/// 3. Data PoA with forged chunk/paths under `skip_vdf = true` is rejected by `poa_is_valid`.
+/// 4. Genuine valid block under `skip_vdf = true` is still accepted.
+#[test_log::test(tokio::test)]
+async fn skip_vdf_still_validates_poa() -> eyre::Result<()> {
+    use crate::utils::{BlockValidationOutcome, read_block_from_state, solution_context};
+    use crate::validation::send_block_and_read_state;
+    use irys_actors::{
+        BlockProdStrategy as _, ProductionStrategy,
+        block_discovery::{BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl},
+        block_validation::{PreValidationError, ValidationError},
+    };
+    use irys_types::{H256, IrysBlockHeader, SealedBlock};
+    use std::sync::Arc;
+
+    let mut config = NodeConfig::testing_with_epochs(4);
+    config.consensus.get_mut().chunk_size = 32;
+    let signer = config.signer();
+    let chain_id = config.consensus_config().chain_id;
+
+    let node = IrysNodeTest::new_genesis(config)
+        .start_and_wait_for_packing("GENESIS", 20)
+        .await;
+    node.mine_block().await?;
+
+    let solution = solution_context(&node.node_ctx).await?;
+    let prod = ProductionStrategy {
+        inner: node.node_ctx.block_producer_inner.clone(),
+    };
+    let (valid_block, _stats, eth_payload) = prod
+        .fully_produce_new_block_without_gossip(&solution)
+        .await?
+        .ok_or_else(|| eyre::eyre!("expected a valid produced block"))?;
+
+    assert!(
+        matches!(valid_block.header().as_ref(), IrysBlockHeader::V2(_))
+            && valid_block.header().poa.chunk.is_none()
+            && valid_block.header().poa.tx_path.is_none()
+            && valid_block.header().poa.data_path.is_none(),
+        "test requires a V2 capacity block without an inline chunk"
+    );
+
+    node.node_ctx
+        .block_pool
+        .add_execution_payload_to_cache(eth_payload.block().clone())
+        .await
+        .expect("execution payload matches header");
+
+    let discovery =
+        BlockDiscoveryFacadeImpl::new(node.node_ctx.service_senders.block_discovery.clone());
+    let tip_before = node.get_max_difficulty_block().block_hash;
+
+    let reseal = |header: IrysBlockHeader| -> eyre::Result<Arc<SealedBlock>> {
+        let mut body = valid_block.to_block_body();
+        body.block_hash = header.block_hash;
+        Ok(Arc::new(SealedBlock::new(header, body, chain_id)?))
+    };
+
+    // 1. V2 capacity block with forged chunk_hash under skip_vdf = true.
+    {
+        let mut header = (**valid_block.header()).clone();
+        header.chunk_hash = H256::repeat_byte(0xAA);
+        signer.sign_block_header(&mut header)?;
+        let forged = reseal(header)?;
+
+        let event_rx = node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        discovery
+            .handle_block(Arc::clone(&forged), true)
+            .await
+            .expect("V2 capacity block defers chunk_hash check past prevalidation");
+        let outcome =
+            read_block_from_state(&node.node_ctx, &forged.header().block_hash, event_rx).await;
+        assert!(
+            matches!(
+                outcome,
+                BlockValidationOutcome::Discarded(ValidationError::PreValidation(
+                    PreValidationError::PoAChunkHashMismatch { .. }
+                ))
+            ),
+            "forged V2 capacity chunk_hash must be rejected under skip_vdf=true, got {outcome:?}"
+        );
+        assert_eq!(node.get_max_difficulty_block().block_hash, tip_before);
+    }
+
+    // 2. V2 capacity block with forged solution_hash (passing difficulty) under skip_vdf = true.
+    {
+        let mut header = (**valid_block.header()).clone();
+        header.solution_hash = H256::repeat_byte(0xFF);
+        signer.sign_block_header(&mut header)?;
+        let forged = reseal(header)?;
+
+        let event_rx = node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        discovery
+            .handle_block(Arc::clone(&forged), true)
+            .await
+            .expect("V2 capacity block defers solution_hash link check past prevalidation");
+        let outcome =
+            read_block_from_state(&node.node_ctx, &forged.header().block_hash, event_rx).await;
+        assert!(
+            matches!(
+                outcome,
+                BlockValidationOutcome::Discarded(ValidationError::PreValidation(
+                    PreValidationError::SolutionHashLinkInvalid { .. }
+                ))
+            ),
+            "forged V2 capacity solution_hash must be rejected under skip_vdf=true, got {outcome:?}"
+        );
+        assert_eq!(node.get_max_difficulty_block().block_hash, tip_before);
+    }
+
+    // 3. Data PoA with forged chunk and bogus paths under skip_vdf = true.
+    {
+        let miner = signer.address();
+        let (data_partition, assigned_ledger) = {
+            let tree = node.node_ctx.block_tree_guard.read();
+            let snapshot = tree
+                .get_epoch_snapshot(&valid_block.header().previous_block_hash)
+                .expect("parent epoch snapshot");
+            let assignment = snapshot
+                .partition_assignments
+                .data_partitions
+                .values()
+                .find(|a| a.miner_address == miner)
+                .expect("genesis owns a data partition");
+            (
+                assignment.partition_hash,
+                assignment.ledger_id.expect("data partition has a ledger"),
+            )
+        };
+        let chunk_len = usize::try_from(node.node_ctx.config.consensus.chunk_size)?;
+        let forged_chunk = vec![0x5A; chunk_len];
+        let mut header = (**valid_block.header()).clone();
+        header.poa.partition_hash = data_partition;
+        header.poa.ledger_id = Some(assigned_ledger);
+        header.poa.tx_path = Some(Base64(vec![1]));
+        header.poa.data_path = Some(Base64(vec![2]));
+        header.poa.chunk = Some(Base64(forged_chunk.clone()));
+        header.chunk_hash = H256::from(irys_types::hash_sha256(&forged_chunk));
+        let delta = node
+            .node_ctx
+            .config
+            .consensus
+            .hardforks
+            .delta_for_block(header.timestamp_secs());
+        header.solution_hash = irys_types::compute_solution_hash(
+            &forged_chunk,
+            header.poa.partition_chunk_offset,
+            &header.vdf_limiter_info.output,
+            delta,
+        );
+        signer.sign_block_header(&mut header)?;
+        let forged_data = reseal(header)?;
+
+        let outcome = send_block_and_read_state(&node.node_ctx, forged_data, true).await?;
+        assert!(
+            matches!(
+                outcome,
+                BlockValidationOutcome::Discarded(ValidationError::PreValidation(
+                    PreValidationError::PoAChunkOffsetOutOfBlockBounds
+                        | PreValidationError::MerkleProofInvalid(_)
+                ))
+            ),
+            "forged data PoA must be rejected under skip_vdf=true, got {outcome:?}"
+        );
+        assert_eq!(node.get_max_difficulty_block().block_hash, tip_before);
+    }
+
+    // 4. Genuine valid block under skip_vdf = true is still accepted.
+    {
+        let event_rx = node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        discovery
+            .handle_block(Arc::clone(&valid_block), true)
+            .await?;
+        let outcome =
+            read_block_from_state(&node.node_ctx, &valid_block.header().block_hash, event_rx).await;
+        assert!(
+            matches!(outcome, BlockValidationOutcome::StoredOnNode(_)),
+            "valid block must still be accepted under skip_vdf=true, got {outcome:?}"
+        );
+        assert_eq!(
+            node.get_max_difficulty_block().block_hash,
+            valid_block.header().block_hash
+        );
+    }
+
+    node.stop().await;
+    Ok(())
+}
