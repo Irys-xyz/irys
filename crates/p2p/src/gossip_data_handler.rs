@@ -207,6 +207,37 @@ pub(crate) fn header_fetch_semaphore() -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HEADER_FETCHES))
 }
 
+/// Validated block header ready for background body pull and block-pool ingestion.
+pub(crate) struct PreparedBlockHeaderWork {
+    source_peer_id: IrysPeerId,
+    block_header: Arc<IrysBlockHeader>,
+    skip_block_validation: bool,
+}
+
+/// Outcome of synchronous local validation and dedup for an inbound block header.
+pub(crate) enum PreparedBlockHeader {
+    /// Block is already known/processed or above sync range; no background work needed.
+    Skip,
+    /// Validated fresh header ready for background body pull and ingestion.
+    Process(PreparedBlockHeaderWork),
+}
+
+/// Validated block body ready for background block-pool ingestion.
+pub(crate) struct PreparedBlockBodyWork {
+    sealed_block: Arc<SealedBlock>,
+    skip_block_validation: bool,
+}
+
+/// Outcome of local dedup, header resolution, and sealing for an inbound block body.
+pub(crate) enum PreparedBlockBody {
+    /// Block is already known/processed or above sync range; no background work needed.
+    Skip,
+    /// Header could not be fetched (recently failed or unavailable); caller should back off.
+    HeaderUnavailable(GossipError),
+    /// Validated sealed block ready for background block-pool ingestion.
+    Process(PreparedBlockBodyWork),
+}
+
 /// Handles data received by the `GossipServer`
 #[derive(Debug)]
 pub struct GossipDataHandler<TMempoolFacade, TBlockDiscovery>
@@ -943,7 +974,7 @@ where
     /// signature check and `dedup_and_maybe_emit_reprocess`, which re-emits
     /// `AttemptReprocessingBlock` once the per-block cooldown has elapsed.
     /// A hash that is seen but not stored still needs a pull.
-    async fn skip_seen_block(&self, block_hash: &BlockHash) -> GossipResult<bool> {
+    pub(crate) async fn skip_seen_block(&self, block_hash: &BlockHash) -> GossipResult<bool> {
         if self.block_pool.is_block_requested(block_hash).await {
             return Ok(false);
         }
@@ -969,7 +1000,7 @@ where
 
     /// Returns `true` when the node is syncing and the block is ahead of the
     /// allowed sync range (`sync_target + 1`).
-    fn is_block_above_sync_range(&self, block_hash: BlockHash, height: u64) -> bool {
+    pub(crate) fn is_block_above_sync_range(&self, block_hash: BlockHash, height: u64) -> bool {
         let sync_target = self.sync_state.sync_target_height();
         if self.sync_state.is_syncing() && height > (sync_target + 1) as u64 {
             debug!(
@@ -1009,6 +1040,7 @@ where
         already_processed
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all, fields(block.hash = ?block_header.block_hash))]
     pub(crate) async fn handle_block_header(
         &self,
@@ -1047,14 +1079,16 @@ where
         .await
     }
 
-    async fn continue_block_header(
+    /// Local synchronous dedup and header validation (no network I/O).
+    /// Callers handle peer-score penalties once on `GossipError::InvalidData`.
+    pub(crate) async fn prepare_block_header(
         &self,
         source_peer_id: IrysPeerId,
         source_miner_address: IrysAddress,
         block_header: Arc<IrysBlockHeader>,
         data_source_ip: SocketAddr,
         check_signature: bool,
-    ) -> GossipResult<()> {
+    ) -> GossipResult<PreparedBlockHeader> {
         let block_hash = block_header.block_hash;
         if block_header.poa.chunk.is_none() && block_header.poa_chunk_required() {
             error!("received a block without a POA chunk");
@@ -1068,7 +1102,7 @@ where
         );
 
         if self.is_block_above_sync_range(block_hash, block_header.height) {
-            return Ok(());
+            return Ok(PreparedBlockHeader::Skip);
         }
 
         if self.skip_seen_block(&block_hash).await? {
@@ -1076,7 +1110,7 @@ where
                 "Node {}: Block {} height {} seen, not requested, and already known locally, skipping",
                 self.gossip_client.mining_address, block_header.block_hash, block_header.height
             );
-            return Ok(());
+            return Ok(PreparedBlockHeader::Skip);
         }
 
         // Canonical fields and the data-ledger shape are known from the parsed
@@ -1088,10 +1122,6 @@ where
             warn!(
                 "Node: {}: Block {} has non-canonical header fields: {}",
                 self.gossip_client.mining_address, block_header.block_hash, error
-            );
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData("Non-canonical block header fields".into()),
             );
             return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
                 error.to_string(),
@@ -1107,10 +1137,6 @@ where
                 "Node: {}: Block {} has invalid data ledgers: {}",
                 self.gossip_client.mining_address, block_header.block_hash, err
             );
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block data ledgers".into()),
-            );
             return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
                 err.to_string(),
             )));
@@ -1125,12 +1151,6 @@ where
             warn!(
                 "Node: {}: Block {} is outside a version 2 admission bound: {}",
                 self.gossip_client.mining_address, block_header.block_hash, error
-            );
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData(
-                    "Version 2 header outside an admission bound".into(),
-                ),
             );
             return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
                 error.to_string(),
@@ -1157,11 +1177,6 @@ where
                 ))
             );
 
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block signature or PoA chunk".into()),
-            );
-
             return Err(GossipError::InvalidData(
                 InvalidDataError::InvalidBlockSignature,
             ));
@@ -1172,7 +1187,7 @@ where
             .record_seen(source_peer_id, GossipCacheKey::Block(block_hash))?;
 
         if self.is_block_already_processed(&block_header).await {
-            return Ok(());
+            return Ok(PreparedBlockHeader::Skip);
         }
 
         // In trusted sync mode, this flag serves two purposes:
@@ -1184,12 +1199,28 @@ where
             data_source_ip.ip(),
         );
 
-        let use_trusted_peers_only = skip_block_validation;
-        let skip_validation_for_fast_track = skip_block_validation;
+        Ok(PreparedBlockHeader::Process(PreparedBlockHeaderWork {
+            source_peer_id,
+            block_header,
+            skip_block_validation,
+        }))
+    }
+
+    /// Pulls the block body for a validated header and submits it to the block pool.
+    pub(crate) async fn finish_block_header(
+        &self,
+        work: PreparedBlockHeaderWork,
+    ) -> GossipResult<()> {
+        let use_trusted_peers_only = work.skip_block_validation;
+        let skip_validation_for_fast_track = work.skip_block_validation;
 
         // Duplicate pulls are accepted. The block pool's dedup stops a second process_block.
         let sealed_block = self
-            .pull_block_body(&block_header, use_trusted_peers_only, source_peer_id)
+            .pull_block_body(
+                &work.block_header,
+                use_trusted_peers_only,
+                work.source_peer_id,
+            )
             .await?;
 
         self.block_pool
@@ -1198,11 +1229,50 @@ where
         Ok(())
     }
 
-    pub async fn handle_block_body(
+    async fn continue_block_header(
+        &self,
+        source_peer_id: IrysPeerId,
+        source_miner_address: IrysAddress,
+        block_header: Arc<IrysBlockHeader>,
+        data_source_ip: SocketAddr,
+        check_signature: bool,
+    ) -> GossipResult<()> {
+        let prepared = match self
+            .prepare_block_header(
+                source_peer_id,
+                source_miner_address,
+                block_header,
+                data_source_ip,
+                check_signature,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if matches!(&error, GossipError::InvalidData(_)) {
+                    self.peer_list.decrease_peer_score_by_peer_id(
+                        &source_peer_id,
+                        ScoreDecreaseReason::BogusData(error.to_string()),
+                    );
+                }
+                return Err(error);
+            }
+        };
+
+        match prepared {
+            PreparedBlockHeader::Skip => Ok(()),
+            PreparedBlockHeader::Process(work) => self.finish_block_header(work).await,
+        }
+    }
+
+    /// Dedup, resolve header (fetching if absent), validate `SealedBlock::new`,
+    /// and record seen only after validation succeeds.
+    /// Callers handle peer-score penalties once on `GossipError::InvalidData`.
+    pub(crate) async fn prepare_block_body(
         &self,
         block_body_request: GossipRequestV2<BlockBody>,
         data_source_ip: SocketAddr,
-    ) -> GossipResult<()> {
+    ) -> GossipResult<PreparedBlockBody> {
         let source_peer_id = block_body_request.peer_id;
         let source_miner_address = block_body_request.miner_address;
         let block_body = block_body_request.data;
@@ -1218,7 +1288,7 @@ where
                 "Node {}: Block {} seen, not requested, and already known locally, skipping",
                 self.gossip_client.mining_address, block_hash
             );
-            return Ok(());
+            return Ok(PreparedBlockBody::Skip);
         }
 
         let maybe_header = self.block_pool.get_block_header(&block_hash).await?;
@@ -1227,7 +1297,9 @@ where
             Some(header) => header,
             None => {
                 // A hash that failed recently does not wait for a permit.
-                self.ensure_header_fetch_not_recently_failed(&block_hash)?;
+                if let Err(err) = self.ensure_header_fetch_not_recently_failed(&block_hash) {
+                    return Ok(PreparedBlockBody::HeaderUnavailable(err));
+                }
                 let _permit = self
                     .header_fetch_semaphore
                     .acquire()
@@ -1236,7 +1308,9 @@ where
                 // Rechecked after the permit: pushes queued behind a failed fetch of the
                 // same hash do not repeat it, and a header that arrived while waiting
                 // is used instead of fetched.
-                self.ensure_header_fetch_not_recently_failed(&block_hash)?;
+                if let Err(err) = self.ensure_header_fetch_not_recently_failed(&block_hash) {
+                    return Ok(PreparedBlockBody::HeaderUnavailable(err));
+                }
                 match self.block_pool.get_block_header(&block_hash).await? {
                     Some(header) => header,
                     None => {
@@ -1248,21 +1322,24 @@ where
                                 self.sync_state.is_syncing_from_a_trusted_peer(),
                             )
                             .await;
-                        if fetched.is_err() {
-                            self.failed_header_fetches.insert(block_hash, ());
+                        match fetched {
+                            Ok(header) => header,
+                            Err(err) => {
+                                self.failed_header_fetches.insert(block_hash, ());
+                                return Ok(PreparedBlockBody::HeaderUnavailable(err));
+                            }
                         }
-                        fetched?
                     }
                 }
             }
         };
 
         if self.is_block_above_sync_range(block_hash, block_header.height) {
-            return Ok(());
+            return Ok(PreparedBlockBody::Skip);
         }
 
         if self.is_block_already_processed(&block_header).await {
-            return Ok(());
+            return Ok(PreparedBlockBody::Skip);
         }
 
         let skip_block_validation = self.should_skip_block_validation(
@@ -1277,11 +1354,7 @@ where
             self.config.consensus.chain_id,
         )
         .map_err(|e| {
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData(format!("{e:?}")),
-            );
-            GossipError::Internal(InternalGossipError::Unknown(format!(
+            GossipError::InvalidData(InvalidDataError::InvalidBlock(format!(
                 "Failed to create SealedBlock: {:?}",
                 e
             )))
@@ -1292,10 +1365,47 @@ where
         self.cache
             .record_seen(source_peer_id, GossipCacheKey::Block(block_hash))?;
 
+        Ok(PreparedBlockBody::Process(PreparedBlockBodyWork {
+            sealed_block: Arc::new(sealed_block),
+            skip_block_validation,
+        }))
+    }
+
+    /// Submits a validated sealed block to the block pool.
+    pub(crate) async fn finish_block_body(&self, work: PreparedBlockBodyWork) -> GossipResult<()> {
         self.block_pool
-            .process_block(Arc::new(sealed_block), skip_block_validation)
+            .process_block(work.sealed_block, work.skip_block_validation)
             .await?;
         Ok(())
+    }
+
+    pub async fn handle_block_body(
+        &self,
+        block_body_request: GossipRequestV2<BlockBody>,
+        data_source_ip: SocketAddr,
+    ) -> GossipResult<()> {
+        let source_peer_id = block_body_request.peer_id;
+        let prepared = match self
+            .prepare_block_body(block_body_request, data_source_ip)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if matches!(&error, GossipError::InvalidData(_)) {
+                    self.peer_list.decrease_peer_score_by_peer_id(
+                        &source_peer_id,
+                        ScoreDecreaseReason::BogusData(error.to_string()),
+                    );
+                }
+                return Err(error);
+            }
+        };
+
+        match prepared {
+            PreparedBlockBody::Skip => Ok(()),
+            PreparedBlockBody::HeaderUnavailable(err) => Err(err),
+            PreparedBlockBody::Process(work) => self.finish_block_body(work).await,
+        }
     }
 
     pub async fn pull_block_header(

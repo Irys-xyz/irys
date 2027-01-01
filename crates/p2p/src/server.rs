@@ -9,7 +9,7 @@ use crate::wire_types::{
     RejectionReason, rejected_v2_json,
 };
 use crate::{
-    gossip_data_handler::GossipDataHandler,
+    gossip_data_handler::{GossipDataHandler, PreparedBlockBody, PreparedBlockHeader},
     types::{GossipError, GossipResult, InternalGossipError, InvalidDataError},
 };
 use actix_web::{
@@ -46,6 +46,17 @@ const DEFAULT_DUPLICATE_REQUEST_WINDOW: Duration = Duration::from_secs(10);
 /// The sender's gossip client times out at 5s and treats that as a dead peer.
 /// Packing can outlive this budget; the write keeps running after the answer.
 const CHUNK_GOSSIP_REPLY_BUDGET: Duration = Duration::from_secs(4);
+
+/// Maximum concurrent background tasks processing pushed block headers.
+const DEFAULT_MAX_CONCURRENT_BLOCK_HEADERS: usize = 32;
+
+/// Maximum concurrent inbound block bodies retained during preparation or processing.
+/// Matches `P2PGossipConfig::max_concurrent_block_body_serves` so large bodies stay bounded.
+const DEFAULT_MAX_CONCURRENT_BLOCK_BODIES: usize = 8;
+
+/// How long a pushed block body waits for header resolution and validation before
+/// dropping the body and answering `RateLimited` (below the 5s client timeout).
+const BLOCK_BODY_PREPARE_BUDGET: Duration = Duration::from_secs(4);
 
 // ============================================================================
 // Temporary 1-release rolling-upgrade compatibility shim (V1 read-only GETs)
@@ -145,6 +156,9 @@ where
     data_handler: Arc<GossipDataHandler<M, B>>,
     peer_list: PeerList,
     chunk_semaphore: Arc<tokio::sync::Semaphore>,
+    block_header_semaphore: Arc<tokio::sync::Semaphore>,
+    block_body_semaphore: Arc<tokio::sync::Semaphore>,
+    block_body_prepare_budget: Duration,
     actix_workers: usize,
     /// Cancelling this token requests a controlled node shutdown. Used by the
     /// `FatalCacheCorruption` path so a poisoned local cache stops serving
@@ -159,9 +173,12 @@ where
 {
     fn clone(&self) -> Self {
         Self {
-            data_handler: self.data_handler.clone(),
+            data_handler: Arc::clone(&self.data_handler),
             peer_list: self.peer_list.clone(),
-            chunk_semaphore: self.chunk_semaphore.clone(),
+            chunk_semaphore: Arc::clone(&self.chunk_semaphore),
+            block_header_semaphore: Arc::clone(&self.block_header_semaphore),
+            block_body_semaphore: Arc::clone(&self.block_body_semaphore),
+            block_body_prepare_budget: self.block_body_prepare_budget,
             actix_workers: self.actix_workers,
             shutdown_token: self.shutdown_token.clone(),
         }
@@ -234,9 +251,29 @@ where
             data_handler: gossip_server_data_handler,
             peer_list,
             chunk_semaphore: Arc::new(tokio::sync::Semaphore::new(effective_limit)),
+            block_header_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_MAX_CONCURRENT_BLOCK_HEADERS,
+            )),
+            block_body_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_MAX_CONCURRENT_BLOCK_BODIES,
+            )),
+            block_body_prepare_budget: BLOCK_BODY_PREPARE_BUDGET,
             actix_workers,
             shutdown_token,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_block_limits(
+        mut self,
+        max_headers: usize,
+        max_bodies: usize,
+        body_prepare_budget: Duration,
+    ) -> Self {
+        self.block_header_semaphore = Arc::new(tokio::sync::Semaphore::new(max_headers));
+        self.block_body_semaphore = Arc::new(tokio::sync::Semaphore::new(max_bodies));
+        self.block_body_prepare_budget = body_prepare_budget;
+        self
     }
 
     /// Core V2 peer check - uses peer_id as primary identifier and verifies
@@ -487,6 +524,42 @@ where
         let this_node_id = server.data_handler.gossip_client.mining_address;
         let block_hash = block_header.block_hash;
         let block_height = block_header.height;
+        // Snapshot before awaiting or spawning so anchor-penalty decisions reflect
+        // node state at message acceptance, not at error observation.
+        let is_syncing = server.data_handler.sync_state.is_syncing();
+
+        if server
+            .data_handler
+            .is_block_above_sync_range(block_hash, block_height)
+        {
+            return HttpResponse::Ok().json(GossipResponse::Accepted(()));
+        }
+
+        match server.data_handler.skip_seen_block(&block_hash).await {
+            Ok(true) => return HttpResponse::Ok().json(GossipResponse::Accepted(())),
+            Ok(false) => {}
+            Err(error) => {
+                return Self::rejection_response_for_error(
+                    &error,
+                    &source_peer_id,
+                    &server.peer_list,
+                    is_syncing,
+                    "handle block header",
+                    &server.shutdown_token,
+                    &server.data_handler.config.consensus,
+                );
+            }
+        }
+
+        let Ok(permit) = Arc::clone(&server.block_header_semaphore).try_acquire_owned() else {
+            debug!(
+                "Node {:?}: Block header concurrency limit reached; rate-limiting block {} height {}",
+                this_node_id, block_hash, block_height
+            );
+            return HttpResponse::Ok()
+                .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited));
+        };
+
         if block_header.poa.chunk.is_none() && block_header.poa_chunk_required() {
             error!(
                 target = "p2p::server",
@@ -496,20 +569,42 @@ where
         }
 
         let block_header = Arc::new(block_header);
+        let prepared = match server
+            .data_handler
+            .prepare_block_header(
+                source_peer_id,
+                source_miner_address,
+                block_header,
+                source_socket_addr,
+                true,
+            )
+            .in_current_span()
+            .await
+        {
+            Ok(PreparedBlockHeader::Skip) => {
+                return HttpResponse::Ok().json(GossipResponse::Accepted(()));
+            }
+            Ok(PreparedBlockHeader::Process(work)) => work,
+            Err(error) => {
+                return Self::rejection_response_for_error(
+                    &error,
+                    &source_peer_id,
+                    &server.peer_list,
+                    is_syncing,
+                    "handle block header",
+                    &server.shutdown_token,
+                    &server.data_handler.config.consensus,
+                );
+            }
+        };
+
         let runtime_handle = server.data_handler.runtime_handle.clone();
-        // Snapshot before spawn so the anchor-penalty decision reflects node
-        // state at message acceptance, not at error observation.
-        let is_syncing = server.data_handler.sync_state.is_syncing();
         runtime_handle.spawn(
             async move {
+                let _permit = permit;
                 if let Err(error) = server
                     .data_handler
-                    .handle_block_header(
-                        source_peer_id,
-                        source_miner_address,
-                        block_header,
-                        source_socket_addr,
-                    )
+                    .finish_block_header(prepared)
                     .in_current_span()
                     .await
                 {
@@ -561,16 +656,92 @@ where
         let source_peer_id = v2_request.peer_id;
         let this_node_id = server.data_handler.gossip_client.mining_address;
         let block_hash = v2_request.data.block_hash;
+        // Snapshot before awaiting or spawning so anchor-penalty decisions reflect
+        // node state at message acceptance, not at error observation.
+        let is_syncing = server.data_handler.sync_state.is_syncing();
+
+        match server.data_handler.skip_seen_block(&block_hash).await {
+            Ok(true) => return HttpResponse::Ok().json(GossipResponse::Accepted(())),
+            Ok(false) => {}
+            Err(error) => {
+                return Self::rejection_response_for_error(
+                    &error,
+                    &source_peer_id,
+                    &server.peer_list,
+                    is_syncing,
+                    "handle block body",
+                    &server.shutdown_token,
+                    &server.data_handler.config.consensus,
+                );
+            }
+        }
+
+        let Ok(permit) = Arc::clone(&server.block_body_semaphore).try_acquire_owned() else {
+            debug!(
+                "Node {:?}: Block body concurrency limit reached; rate-limiting block body {}",
+                this_node_id, block_hash
+            );
+            return HttpResponse::Ok()
+                .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited));
+        };
+
+        let prepared = match tokio::time::timeout(
+            server.block_body_prepare_budget,
+            server
+                .data_handler
+                .prepare_block_body(v2_request, source_socket_addr)
+                .in_current_span(),
+        )
+        .await
+        {
+            Ok(Ok(PreparedBlockBody::Skip)) => {
+                return HttpResponse::Ok().json(GossipResponse::Accepted(()));
+            }
+            Ok(Ok(PreparedBlockBody::HeaderUnavailable(error))) => {
+                if error.is_advisory() {
+                    debug!(
+                        "Node {:?}: Deferring block body {}: {:?}",
+                        this_node_id, block_hash, error
+                    );
+                } else {
+                    warn!(
+                        "Node {:?}: Header unavailable for pushed block body {}: {:?}",
+                        this_node_id, block_hash, error
+                    );
+                }
+                return HttpResponse::Ok()
+                    .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited));
+            }
+            Ok(Ok(PreparedBlockBody::Process(work))) => work,
+            Ok(Err(error)) => {
+                return Self::rejection_response_for_error(
+                    &error,
+                    &source_peer_id,
+                    &server.peer_list,
+                    is_syncing,
+                    "handle block body",
+                    &server.shutdown_token,
+                    &server.data_handler.config.consensus,
+                );
+            }
+            Err(_elapsed) => {
+                debug!(
+                    "Node {:?}: Timed out preparing block body {} after {:?}; returning RateLimited",
+                    this_node_id, block_hash, server.block_body_prepare_budget
+                );
+                return HttpResponse::Ok()
+                    .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited));
+            }
+        };
 
         let runtime_handle = server.data_handler.runtime_handle.clone();
-        // Snapshot before spawn so the anchor-penalty decision reflects node
-        // state at message acceptance, not at error observation.
-        let is_syncing = server.data_handler.sync_state.is_syncing();
         runtime_handle.spawn(
             async move {
+                let _permit = permit;
                 if let Err(error) = server
                     .data_handler
-                    .handle_block_body(v2_request, source_socket_addr)
+                    .finish_block_body(prepared)
+                    .in_current_span()
                     .await
                 {
                     Self::handle_invalid_data(
@@ -2147,5 +2318,418 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn signed_test_orphan_header() -> IrysBlockHeader {
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        let mut h = irys_testing_utils::new_mock_signed_header();
+        h.height = 1;
+        h.previous_block_hash = H256::random();
+        h.test_sign();
+        h
+    }
+
+    #[actix_web::test]
+    async fn block_header_route_enforces_validation_dedup_and_concurrency_cap() {
+        use crate::tests::util::FakeGossipServer;
+        use irys_types::v2::GossipDataV2;
+        use irys_types::{GossipCacheKey, SealedBlock};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let h1 = Arc::new(signed_test_orphan_header());
+        let h2 = Arc::new(signed_test_orphan_header());
+        let mut bad_header = signed_test_orphan_header();
+        bad_header.signature = irys_types::IrysSignature::default();
+
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let gate = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let body_pulls = Arc::new(AtomicUsize::new(0));
+        let pulls_cb = Arc::clone(&body_pulls);
+        let h1_served = Arc::clone(&h1);
+        let fake_peer = FakeGossipServer::new();
+        fake_peer.set_on_pull_data_request(move |req| match req {
+            GossipDataRequestV2::BlockBody(hash) if hash == h1_served.block_hash => {
+                if pulls_cb.fetch_add(1, Ordering::SeqCst) == 0
+                    && let Some(rx) = gate.lock().unwrap().take()
+                {
+                    let _ = rx.recv_timeout(Duration::from_secs(30));
+                }
+                GossipResponse::Accepted(Some(GossipDataV2::BlockBody(Arc::new(BlockBody {
+                    block_hash: h1_served.block_hash,
+                    data_transactions: vec![],
+                    commitment_transactions: vec![],
+                }))))
+            }
+            GossipDataRequestV2::BlockBody(hash) => {
+                pulls_cb.fetch_add(1, Ordering::SeqCst);
+                GossipResponse::Accepted(Some(GossipDataV2::BlockBody(Arc::new(BlockBody {
+                    block_hash: hash,
+                    data_transactions: vec![],
+                    commitment_transactions: vec![],
+                }))))
+            }
+            _ => GossipResponse::Accepted(None),
+        });
+        let fake_addr = fake_peer.spawn();
+
+        let mining = IrysAddress::from([0x31; 20]);
+        let peer_id = IrysPeerId::from([0x31; 20]);
+        let peer_list = empty_peer_list();
+        peer_list.add_or_update_peer(
+            make_peer([0x31; 20], mining, Ipv4Addr::LOCALHOST, fake_addr.port()),
+            true,
+        );
+
+        let (tmp, cache_dir) = (TempDirBuilder::new().build(), TempDirBuilder::new().build());
+        let db =
+            irys_database::DatabaseProvider::for_testing(tmp.path(), cache_dir.path()).unwrap();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let server = GossipServer::new(
+            Arc::clone(&handler),
+            peer_list.clone(),
+            4,
+            1,
+            CancellationToken::new(),
+        )
+        .with_block_limits(1, 1, Duration::from_secs(4));
+        let header_sem = Arc::clone(&server.block_header_semaphore);
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(Data::new(server))
+                .service(TestServer::routes()),
+        )
+        .await;
+
+        let post_header = |header: &IrysBlockHeader| {
+            let req = actix_test::TestRequest::post()
+                .uri("/gossip/v2/block")
+                .peer_addr(fake_addr)
+                .set_json(GossipRequestV2 {
+                    peer_id,
+                    miner_address: mining,
+                    data: header.clone(),
+                })
+                .to_request();
+            actix_test::call_service(&app, req)
+        };
+
+        // 1. Invalid header rejected synchronously before spawn, penalised once, no permit held.
+        let initial_score = score_of(&peer_list, peer_id);
+        let resp = post_header(&bad_header).await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(json, serde_json::json!({ "Rejected": "InvalidData" }));
+        assert_eq!(score_of(&peer_list, peer_id), initial_score - 5);
+        assert_eq!(header_sem.available_permits(), 1);
+        assert_eq!(body_pulls.load(Ordering::SeqCst), 0);
+        assert!(
+            !handler
+                .cache
+                .seen_block_from_any_peer(&bad_header.block_hash)
+                .unwrap()
+        );
+
+        // 2. First valid header acquires the sole permit and spawns its body pull.
+        let resp = post_header(&h1).await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert!(json.get("Accepted").is_some(), "{json}");
+        let start = tokio::time::Instant::now();
+        while body_pulls.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(header_sem.available_permits(), 0);
+
+        // 3. Second fresh valid header is rate-limited while the first holds the permit,
+        //    not recorded as seen, and does not penalise the peer.
+        let score_before_rl = score_of(&peer_list, peer_id);
+        let resp = post_header(&h2).await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(json, serde_json::json!({ "Rejected": "RateLimited" }));
+        assert_eq!(score_of(&peer_list, peer_id), score_before_rl);
+        assert!(
+            !handler
+                .cache
+                .seen_block_from_any_peer(&h2.block_hash)
+                .unwrap()
+        );
+
+        // 4. Already-known & seen header short-circuits without consuming a permit.
+        let known = Arc::new(signed_test_orphan_header());
+        let sealed_known = Arc::new(
+            SealedBlock::new(
+                Arc::clone(&known),
+                BlockBody {
+                    block_hash: known.block_hash,
+                    ..Default::default()
+                },
+                config.consensus.chain_id,
+            )
+            .unwrap(),
+        );
+        handler
+            .block_pool
+            .test_insert_block_into_cache(sealed_known, true)
+            .await;
+        handler
+            .cache
+            .record_seen(peer_id, GossipCacheKey::Block(known.block_hash))
+            .unwrap();
+        let resp = post_header(&known).await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert!(json.get("Accepted").is_some(), "{json}");
+        assert_eq!(header_sem.available_permits(), 0);
+
+        // 5. Releasing h1's pull releases the permit so h2 is subsequently accepted.
+        release_tx.send(()).unwrap();
+        let start = tokio::time::Instant::now();
+        while header_sem.available_permits() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let resp = post_header(&h2).await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert!(json.get("Accepted").is_some(), "{json}");
+    }
+
+    #[actix_web::test]
+    async fn block_body_route_enforces_dedup_validation_timeout_and_concurrency_cap() {
+        use crate::tests::util::FakeGossipServer;
+        use irys_types::v2::GossipDataV2;
+        use irys_types::{GossipCacheKey, SealedBlock};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let h_mismatch = Arc::new(signed_test_orphan_header());
+        let h_valid = Arc::new(signed_test_orphan_header());
+        let h_missing = H256::random();
+        let h_slow = H256::random();
+
+        let (slow_tx, slow_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let slow_gate = Arc::new(std::sync::Mutex::new(Some(slow_rx)));
+        let missing_pulls = Arc::new(AtomicUsize::new(0));
+        let missing_cb = Arc::clone(&missing_pulls);
+        let h_mismatch_served = Arc::clone(&h_mismatch);
+        let h_valid_served = Arc::clone(&h_valid);
+
+        let fake_peer = FakeGossipServer::new();
+        fake_peer.set_on_pull_data_request(move |req| match req {
+            GossipDataRequestV2::BlockHeader(hash) if hash == h_mismatch_served.block_hash => {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(
+                    &h_mismatch_served,
+                ))))
+            }
+            GossipDataRequestV2::BlockHeader(hash) if hash == h_valid_served.block_hash => {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(
+                    &h_valid_served,
+                ))))
+            }
+            GossipDataRequestV2::BlockHeader(hash) if hash == h_missing => {
+                missing_cb.fetch_add(1, Ordering::SeqCst);
+                GossipResponse::Accepted(None)
+            }
+            GossipDataRequestV2::BlockHeader(hash) if hash == h_slow => {
+                if let Some(rx) = slow_gate.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(30));
+                }
+                GossipResponse::Accepted(None)
+            }
+            _ => GossipResponse::Accepted(None),
+        });
+        let fake_addr = fake_peer.spawn();
+
+        let mining = IrysAddress::from([0x41; 20]);
+        let peer_id = IrysPeerId::from([0x41; 20]);
+        let peer_list = empty_peer_list();
+        peer_list.add_or_update_peer(
+            make_peer([0x41; 20], mining, Ipv4Addr::LOCALHOST, fake_addr.port()),
+            true,
+        );
+
+        let (tmp, cache_dir) = (TempDirBuilder::new().build(), TempDirBuilder::new().build());
+        let db =
+            irys_database::DatabaseProvider::for_testing(tmp.path(), cache_dir.path()).unwrap();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let server = GossipServer::new(
+            Arc::clone(&handler),
+            peer_list.clone(),
+            4,
+            1,
+            CancellationToken::new(),
+        )
+        .with_block_limits(1, 1, Duration::from_secs(4));
+        let body_sem = Arc::clone(&server.block_body_semaphore);
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(Data::new(server))
+                .service(TestServer::routes()),
+        )
+        .await;
+
+        let post_body = |body: BlockBody| {
+            let req = actix_test::TestRequest::post()
+                .uri("/gossip/v2/block_body")
+                .peer_addr(fake_addr)
+                .set_json(GossipRequestV2 {
+                    peer_id,
+                    miner_address: mining,
+                    data: body,
+                })
+                .to_request();
+            actix_test::call_service(&app, req)
+        };
+
+        // 1. Mismatched body fails SealedBlock::new synchronously -> Rejected(InvalidData),
+        //    penalised once, not marked seen, permit released immediately.
+        let initial_score = score_of(&peer_list, peer_id);
+        let bad_body = BlockBody {
+            block_hash: h_mismatch.block_hash,
+            data_transactions: vec![DataTransactionHeader::default()],
+            commitment_transactions: vec![],
+        };
+        let resp = post_body(bad_body).await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(json, serde_json::json!({ "Rejected": "InvalidData" }));
+        // +1 for serving the header timely, -5 once for the mismatched body.
+        assert_eq!(score_of(&peer_list, peer_id), initial_score + 1 - 5);
+        assert_eq!(body_sem.available_permits(), 1);
+        assert!(
+            !handler
+                .cache
+                .seen_block_from_any_peer(&h_mismatch.block_hash)
+                .unwrap()
+        );
+
+        // 2. Unavailable header -> Rejected(RateLimited), no peer penalty, cached in
+        //    failed_header_fetches so immediate retry skips header pull.
+        let score_before_missing = score_of(&peer_list, peer_id);
+        let resp = post_body(BlockBody {
+            block_hash: h_missing,
+            ..Default::default()
+        })
+        .await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(json, serde_json::json!({ "Rejected": "RateLimited" }));
+        assert_eq!(score_of(&peer_list, peer_id), score_before_missing);
+        assert_eq!(body_sem.available_permits(), 1);
+        assert!(handler.failed_header_fetches.contains_key(&h_missing));
+        assert!(!handler.cache.seen_block_from_any_peer(&h_missing).unwrap());
+
+        let pulls_after_first = missing_pulls.load(Ordering::SeqCst);
+        let resp = post_body(BlockBody {
+            block_hash: h_missing,
+            ..Default::default()
+        })
+        .await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(json, serde_json::json!({ "Rejected": "RateLimited" }));
+        assert_eq!(missing_pulls.load(Ordering::SeqCst), pulls_after_first);
+
+        // 3. Slow header fetch exceeding prepare budget cancels cleanly, drops body,
+        //    releases permit, and answers RateLimited without penalising the peer.
+        let short_server = GossipServer::new(
+            Arc::clone(&handler),
+            peer_list.clone(),
+            4,
+            1,
+            CancellationToken::new(),
+        )
+        .with_block_limits(1, 1, Duration::from_millis(100));
+        let short_body_sem = Arc::clone(&short_server.block_body_semaphore);
+        let short_app = actix_test::init_service(
+            App::new()
+                .app_data(Data::new(short_server))
+                .service(TestServer::routes()),
+        )
+        .await;
+        let resp = actix_test::call_service(
+            &short_app,
+            actix_test::TestRequest::post()
+                .uri("/gossip/v2/block_body")
+                .peer_addr(fake_addr)
+                .set_json(GossipRequestV2 {
+                    peer_id,
+                    miner_address: mining,
+                    data: BlockBody {
+                        block_hash: h_slow,
+                        ..Default::default()
+                    },
+                })
+                .to_request(),
+        )
+        .await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(json, serde_json::json!({ "Rejected": "RateLimited" }));
+        assert_eq!(score_of(&peer_list, peer_id), score_before_missing);
+        assert_eq!(short_body_sem.available_permits(), 1);
+        let _ = slow_tx.send(());
+
+        // 4. Saturated concurrency semaphore rejects fresh bodies immediately with RateLimited,
+        //    while an already-known/seen body still short-circuits with Accepted.
+        let held = Arc::clone(&body_sem).try_acquire_owned().unwrap();
+        let resp = post_body(BlockBody {
+            block_hash: h_valid.block_hash,
+            ..Default::default()
+        })
+        .await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(json, serde_json::json!({ "Rejected": "RateLimited" }));
+        assert!(
+            !handler
+                .cache
+                .seen_block_from_any_peer(&h_valid.block_hash)
+                .unwrap()
+        );
+
+        let known = Arc::new(signed_test_orphan_header());
+        let sealed_known = Arc::new(
+            SealedBlock::new(
+                Arc::clone(&known),
+                BlockBody {
+                    block_hash: known.block_hash,
+                    ..Default::default()
+                },
+                config.consensus.chain_id,
+            )
+            .unwrap(),
+        );
+        handler
+            .block_pool
+            .test_insert_block_into_cache(sealed_known, true)
+            .await;
+        handler
+            .cache
+            .record_seen(peer_id, GossipCacheKey::Block(known.block_hash))
+            .unwrap();
+        let resp = post_body(BlockBody {
+            block_hash: known.block_hash,
+            ..Default::default()
+        })
+        .await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert!(json.get("Accepted").is_some(), "{json}");
+        drop(held);
+
+        // 5. Valid body is accepted, ingested into block_pool, marked seen, and releases permit.
+        let resp = post_body(BlockBody {
+            block_hash: h_valid.block_hash,
+            ..Default::default()
+        })
+        .await;
+        let json: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert!(json.get("Accepted").is_some(), "{json}");
+        let start = tokio::time::Instant::now();
+        while body_sem.available_permits() == 0
+            || !handler.block_pool.contains_block(&h_valid.block_hash).await
+        {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            handler
+                .cache
+                .seen_block_from_any_peer(&h_valid.block_hash)
+                .unwrap()
+        );
     }
 }
