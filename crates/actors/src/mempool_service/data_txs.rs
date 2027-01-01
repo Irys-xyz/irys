@@ -10,8 +10,8 @@ use crate::metrics;
 use eyre::eyre;
 use irys_database::{
     db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _},
+    is_data_tx_canonically_migrated,
     tables::CachedDataRoots,
-    tx_header_by_txid,
 };
 use irys_domain::HardforkConfigExt as _;
 
@@ -495,11 +495,18 @@ impl Inner {
             return Ok(status);
         }
 
-        match self.irys_db.view_eyre(|tx| tx_header_by_txid(tx, &txid)) {
-            Ok(Some(_)) => Ok(TxKnownStatus::Migrated),
-            Ok(None) => Ok(TxKnownStatus::Unknown),
-            Err(_) => Err(TxReadError::DatabaseError),
-        }
+        db_data_tx_status(&self.irys_db, &txid)
+    }
+}
+
+fn db_data_tx_status(
+    db: &irys_database::DatabaseProvider,
+    txid: &H256,
+) -> Result<TxKnownStatus, TxReadError> {
+    match db.view_eyre(|tx| is_data_tx_canonically_migrated(tx, txid)) {
+        Ok(true) => Ok(TxKnownStatus::Migrated),
+        Ok(false) => Ok(TxKnownStatus::Unknown),
+        Err(_) => Err(TxReadError::DatabaseError),
     }
 }
 
@@ -589,6 +596,50 @@ mod tests {
         let cdr =
             db.update_cache_eyre(|db_tx| Ok(db_tx.get::<CachedDataRoots>(data_commitment)?))?;
         assert_eq!(cdr.expect("root cached").expiry_height, Some(119));
+        Ok(())
+    }
+
+    /// Orphaned header rows in `IrysDataTxHeaders` without canonical metadata/MBH
+    /// must report `TxKnownStatus::Unknown` so re-ingested txs are not skipped.
+    #[test]
+    fn db_data_tx_status_treats_orphaned_header_as_unknown() -> eyre::Result<()> {
+        use irys_database::{
+            insert_block_header, insert_tx_header, set_data_tx_included_height,
+            tables::MigratedBlockHashes,
+        };
+        use irys_types::{H256List, IrysBlockHeader};
+        use reth_db::transaction::DbTxMut as _;
+
+        let dir = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let db =
+            irys_database::DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
+        let consensus = ConsensusConfig::testing();
+        let mut tx = DataTransactionHeader::new(&consensus);
+        tx.id = H256::random();
+
+        // Bare header row (simulating orphaned/legacy header without canonical inclusion).
+        db.update_eyre(|db_tx| insert_tx_header(db_tx, &tx))?;
+        assert!(matches!(
+            db_data_tx_status(&db, &tx.id),
+            Ok(TxKnownStatus::Unknown)
+        ));
+
+        // Canonical block + metadata makes it Migrated.
+        db.update_eyre(|db_tx| {
+            let mut header = IrysBlockHeader::new_mock_header();
+            header.height = 2;
+            header.block_hash = H256::random();
+            header.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![tx.id]);
+            insert_block_header(db_tx, &header)?;
+            db_tx.put::<MigratedBlockHashes>(2, header.block_hash)?;
+            set_data_tx_included_height(db_tx, &tx.id, 2)?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            db_data_tx_status(&db, &tx.id),
+            Ok(TxKnownStatus::Migrated)
+        ));
+
         Ok(())
     }
 }

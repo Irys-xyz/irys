@@ -3,9 +3,10 @@ use crate::packing_service::{PackingRequest, PackingSender};
 use eyre::{OptionExt as _, ensure};
 use irys_database::DatabaseProvider;
 use irys_database::{
-    append_block_stream_event, block_header_by_hash,
+    append_block_stream_event, block_header_by_hash, clear_orphaned_block_tx_state,
     db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _},
-    insert_commitment_tx, insert_tx_header, prune_block_stream_below, tx_header_by_txid,
+    delete_block_index_range, insert_commitment_tx, insert_tx_header, prune_block_stream_below,
+    tx_header_by_txid,
     tx_root_leaves::insert_tx_root_leaves,
 };
 use irys_domain::{
@@ -273,13 +274,13 @@ impl BlockMigrationService {
     /// is the one epoch block that genuinely first-includes its commitments, so
     /// it is excluded here and retains normal write behavior.
     fn is_non_genesis_epoch_block(&self, height: u64) -> bool {
-        height != 0 && height.is_multiple_of(self.num_blocks_in_epoch)
+        irys_database::is_non_genesis_epoch_block(height, self.num_blocks_in_epoch)
     }
 
     /// Writes the commitment replay-dedup metadata (`included_height = header
     /// height`) for every commitment in `header`.
     ///
-    /// Guarded by the invariant shared with [`clear_commitment_inclusions`]:
+    /// Guarded by the invariant shared with [`clear_orphaned_block_tx_state`]:
     /// only blocks that first-INCLUDE a commitment own its dedup metadata. A
     /// non-genesis epoch block merely re-lists (applies) the epoch's commitments
     /// as a rollup — writing `included_height = h_epoch` would overwrite the
@@ -296,24 +297,6 @@ impl BlockMigrationService {
             return Ok(());
         }
         irys_database::batch_set_commitment_tx_included_height(tx, commitment_ids, header.height)?;
-        Ok(())
-    }
-
-    /// Clears the commitment replay-dedup metadata for every commitment in
-    /// `header` (re-org orphan handling). Guarded identically to
-    /// [`persist_commitment_inclusions`] — see its docs for the epoch/genesis
-    /// invariant: orphaning a non-genesis epoch block must not delete the dedup
-    /// row of a commitment whose true (non-epoch) inclusion is still canonical.
-    fn clear_commitment_inclusions(
-        &self,
-        tx: &(impl reth_db::transaction::DbTxMut + reth_db::transaction::DbTx),
-        header: &IrysBlockHeader,
-    ) -> eyre::Result<()> {
-        let commitment_ids = header.commitment_tx_ids();
-        if commitment_ids.is_empty() || self.is_non_genesis_epoch_block(header.height) {
-            return Ok(());
-        }
-        irys_database::batch_clear_commitment_tx_metadata(tx, commitment_ids)?;
         Ok(())
     }
 
@@ -519,30 +502,12 @@ impl BlockMigrationService {
 
         let (stream_frames, prune_interval_reached) =
             self.db.update_eyre_at("persist_metadata", |tx| {
-                // Per-ledger semantics:
-                //   - Term-ledger (Submit, OneYear, ThirtyDay): delete the row.
-                //     The reorg invariant guarantees the matching Publish block is
-                //     also in `blocks_to_clear` (if the tx was promoted at all),
-                //     so either iteration order ends with the row deleted.
-                //   - Publish ledger: clear `promoted_height` only.  A Submit-confirmed
-                //     `included_height` on the same tx must not be disturbed
-                //     (Publish-only orphan: Submit stays canonical, row kept as
-                //     `{Some, None}`).
+                // Clear orphaned canonical tx metadata and header/commitment rows
+                // (idempotent with `recover_from_network_partition`'s Phase 4 commit
+                // for migrated orphans, and safe for Publish-only / epoch-rollup
+                // orphans).
                 for block in blocks_to_clear {
-                    let header = block.header();
-                    for dl in &header.data_ledgers {
-                        let tx_ids = &dl.tx_ids.0;
-                        if tx_ids.is_empty() {
-                            continue;
-                        }
-                        if dl.ledger_id == DataLedger::Publish as u32 {
-                            irys_database::batch_clear_data_tx_promoted_height(tx, tx_ids)?;
-                        } else {
-                            // Term ledger (Submit / OneYear / ThirtyDay)
-                            irys_database::batch_clear_data_tx_included_height(tx, tx_ids)?;
-                        }
-                    }
-                    self.clear_commitment_inclusions(tx, header)?;
+                    clear_orphaned_block_tx_state(tx, block.header(), self.num_blocks_in_epoch)?;
                 }
                 let mut frames = Vec::with_capacity(prepared_stream.len());
                 for (event, payload) in prepared_stream {
@@ -707,6 +672,7 @@ impl BlockMigrationService {
         // while the block index is still intact.
         struct BlockRollbackInfo {
             height: u64,
+            header: IrysBlockHeader,
             ledger_ranges: Vec<(DataLedger, LedgerChunkRange)>,
             data_commitments: Vec<DataCommitment>,
             emission: U256,
@@ -761,6 +727,7 @@ impl BlockMigrationService {
 
             rollback_infos.push(BlockRollbackInfo {
                 height: h,
+                header,
                 ledger_ranges,
                 data_commitments,
                 emission: block_emission(&self.reward_curve, self.block_time_secs, h)?,
@@ -768,16 +735,22 @@ impl BlockMigrationService {
         }
 
         // Phases 2-4 mutate three stores that cannot share a transaction — the
-        // per-submodule DBs, the block index, and in-memory supply state — so a
-        // failure partway leaves them inconsistent. Once mutation begins we abort
-        // the node rather than return an error and keep running on a
-        // partially-rolled-back state. Nothing re-runs this roll back on restart:
-        // the next start keeps the block index as it is, re-packs the cleared module
-        // ranges, re-indexes them from the block index and syncs their data from
-        // peers. If the heavier fork arrives again, its reorg runs the roll back
-        // again (each step is idempotent). Crash-safe journaled recovery is the
-        // proper fix, tracked for the storage-module rework. Everything above this
-        // point is read-only, so its failures propagate normally.
+        // per-submodule RocksDBs, `supply_state.dat`, and the consensus MDBX DB
+        // — ordered so Phase 4 is the single consensus commit boundary:
+        //   - Phase 2 clears storage-module intervals (`Uninitialized`) and offset
+        //     indexes before the block index moves; a crash before Phase 4 keeps the
+        //     intact block index, and startup repacks + re-indexes from it.
+        //   - Phase 3 rewinds `supply_state.dat` before the block index moves; a
+        //     crash before Phase 4 leaves the checkpoint <= block index, and startup
+        //     backfills the gap from the intact block index.
+        //   - Phase 4 atomically clears orphaned tx metadata/headers and truncates
+        //     the block index (`IrysBlockIndexItems` + `MigratedBlockHashes`) in one
+        //     consensus RW transaction; a crash after Phase 4 leaves all three stores
+        //     consistent at `fork_parent_height`.
+        // Once mutation begins we abort the node on error rather than keep running
+        // on partially-rolled-back in-memory state; each phase is idempotent if the
+        // heavier fork arrives again after restart. Everything above this point is
+        // read-only, so its failures propagate normally.
         /// Holds every module's data writes paused for the rollback; resumes on
         /// drop, including on the abort path.
         struct PausedDataWrites(Vec<Arc<StorageModule>>);
@@ -919,8 +892,17 @@ impl BlockMigrationService {
                 supply_state.rollback_reward(fork_parent_height, &rolled_back_emissions)?;
             }
 
-            // Phase 4: Truncate block index
-            block_index.truncate_to_height(fork_parent_height)?;
+            // Phase 4: Atomically clear orphaned tx metadata/headers and truncate the
+            // block index in one consensus RW transaction so a crash, early return, or
+            // downstream error before `persist_metadata` cannot commit a truncated
+            // index alongside stranded tx metadata or orphaned header rows.
+            self.db
+                .update_eyre_at("recover_from_network_partition", |tx| {
+                    for info in &rollback_infos {
+                        clear_orphaned_block_tx_state(tx, &info.header, self.num_blocks_in_epoch)?;
+                    }
+                    delete_block_index_range(tx, (fork_parent_height + 1)..)
+                })?;
 
             Ok(())
         };
@@ -929,9 +911,10 @@ impl BlockMigrationService {
             panic!(
                 "network-partition rollback failed after mutation began; aborting the \
                  node to avoid running on partially-rolled-back state (storage modules, \
-                 supply_state.dat and the block index may be left partially rolled back; \
-                 the next start keeps the block index, backfills supply_state.dat from \
-                 the lower checkpoint, and re-syncs the cleared storage ranges): {err:#}"
+                 supply_state.dat and the consensus DB may be left at the pre-commit \
+                 boundary; the next start keeps the intact block index, backfills \
+                 supply_state.dat from the lower checkpoint, and repacks/re-indexes \
+                 the cleared storage ranges): {err:#}"
             );
         }
 
@@ -3576,5 +3559,382 @@ mod tests {
             "an accepted send is not recorded for a later tick"
         );
         Ok(())
+    }
+
+    /// Regression test for MC-001/MC-003/MC-004/MC-006/MC-007:
+    /// `recover_from_network_partition` clears orphaned tx metadata AND deletes
+    /// orphaned `IrysDataTxHeaders` / `IrysCommitments` in the SAME consensus DB
+    /// transaction as `delete_block_index_range`, without needing `persist_metadata`
+    /// to run afterward. Canonical Submit headers (for Publish-only orphans) and
+    /// canonical commitments re-listed in an orphaned non-genesis epoch block survive.
+    #[test]
+    fn recover_from_network_partition_atomically_clears_tx_metadata_and_headers() -> eyre::Result<()>
+    {
+        use irys_database::{
+            commitment_tx_by_txid, is_commitment_tx_canonically_migrated,
+            is_data_tx_canonically_migrated,
+        };
+        use irys_types::{
+            CommitmentTransaction, CommitmentTransactionV2, CommitmentV2WithMetadata,
+            SystemTransactionLedger,
+        };
+
+        let (db, _db_tmp) = open_db()?;
+        let epoch_len = 3_u64;
+        let (mut svc, _svc_tmp) = make_service_with_epoch(db.clone(), epoch_len);
+        svc.set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(
+            Vec::new(),
+        ))));
+
+        let make_data_tx = |id: H256, ledger: DataLedger| {
+            DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1 {
+                    id,
+                    data_root: DataRoot(H256::random()),
+                    data_size: 1,
+                    ledger_id: u32::from(ledger),
+                    ..Default::default()
+                },
+                metadata: DataTransactionMetadata::new(),
+            })
+        };
+        let make_commit = |id: H256| {
+            CommitmentTransaction::V2(CommitmentV2WithMetadata::new(CommitmentTransactionV2 {
+                id,
+                ..Default::default()
+            }))
+        };
+
+        // Block 0 (genesis): empty.
+        let genesis = make_block_header(0, H256::zero(), 0, vec![]);
+        let genesis_sealed =
+            SealedBlock::new_unchecked(Arc::new(genesis.clone()), BlockTransactions::default());
+        svc.persist_block(&genesis_sealed, false)?;
+
+        // Block 1 (canonical, survives rollback to height 1): Submit tx + commitment.
+        let kept_submit_tx = make_data_tx(H256::random(), DataLedger::Publish);
+        let kept_commit_tx = make_commit(H256::random());
+        let mut h1 = make_block_header(1, genesis.block_hash, 1, vec![kept_submit_tx.id]);
+        h1.system_ledgers = vec![SystemTransactionLedger {
+            ledger_id: u32::from(SystemLedger::Commitment),
+            tx_ids: H256List(vec![kept_commit_tx.id()]),
+        }];
+        h1.test_sign();
+        let mut h1_data = HashMap::new();
+        h1_data.insert(DataLedger::Submit, vec![kept_submit_tx.clone()]);
+        let mut h1_sys = HashMap::new();
+        h1_sys.insert(SystemLedger::Commitment, vec![kept_commit_tx.clone()]);
+        let h1_sealed = SealedBlock::new_unchecked(
+            Arc::new(h1.clone()),
+            BlockTransactions {
+                data_txs: h1_data,
+                system_txs: h1_sys,
+            },
+        );
+        svc.persist_block(&h1_sealed, false)?;
+
+        // Block 2 (orphaned): Submit tx, OneYear tx, Publish promotion of kept_submit_tx,
+        // and a new commitment tx.
+        let orphan_submit_tx = make_data_tx(H256::random(), DataLedger::Submit);
+        let orphan_oneyear_tx = make_data_tx(H256::random(), DataLedger::OneYear);
+        let orphan_commit_tx = make_commit(H256::random());
+        let mut h2 = make_block_header(2, h1.block_hash, 2, vec![orphan_submit_tx.id]);
+        h2.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![kept_submit_tx.id]);
+        h2.data_ledgers.push(DataTransactionLedger {
+            ledger_id: u32::from(DataLedger::OneYear),
+            tx_root: H256::zero(),
+            tx_ids: H256List(vec![orphan_oneyear_tx.id]),
+            total_chunks: 1,
+            expires: Some(10),
+            proofs: None,
+            required_proof_count: None,
+        });
+        h2.system_ledgers = vec![SystemTransactionLedger {
+            ledger_id: u32::from(SystemLedger::Commitment),
+            tx_ids: H256List(vec![orphan_commit_tx.id()]),
+        }];
+        h2.test_sign();
+        let mut h2_data = HashMap::new();
+        h2_data.insert(DataLedger::Submit, vec![orphan_submit_tx.clone()]);
+        h2_data.insert(DataLedger::Publish, vec![kept_submit_tx.clone()]);
+        h2_data.insert(DataLedger::OneYear, vec![orphan_oneyear_tx.clone()]);
+        let mut h2_sys = HashMap::new();
+        h2_sys.insert(SystemLedger::Commitment, vec![orphan_commit_tx.clone()]);
+        let h2_sealed = SealedBlock::new_unchecked(
+            Arc::new(h2.clone()),
+            BlockTransactions {
+                data_txs: h2_data,
+                system_txs: h2_sys,
+            },
+        );
+        svc.persist_block(&h2_sealed, false)?;
+
+        // Block 3 (orphaned non-genesis epoch rollup at height = epoch_len = 3):
+        // re-lists `kept_commit_tx`.
+        let mut h3 = make_block_header(3, h2.block_hash, 2, vec![]);
+        h3.system_ledgers = vec![SystemTransactionLedger {
+            ledger_id: u32::from(SystemLedger::Commitment),
+            tx_ids: H256List(vec![kept_commit_tx.id()]),
+        }];
+        h3.test_sign();
+        let mut h3_sys = HashMap::new();
+        h3_sys.insert(SystemLedger::Commitment, vec![kept_commit_tx.clone()]);
+        let h3_sealed = SealedBlock::new_unchecked(
+            Arc::new(h3),
+            BlockTransactions {
+                data_txs: HashMap::new(),
+                system_txs: h3_sys,
+            },
+        );
+        svc.persist_block(&h3_sealed, false)?;
+
+        // Roll back to height 1 WITHOUT ever calling `persist_metadata` (simulates a
+        // crash or early return right after `recover_from_network_partition`).
+        svc.recover_from_network_partition(1)?;
+
+        assert_eq!(svc.block_index_guard.read().latest_height(), 1);
+        assert!(svc.block_index_guard.read().get_item(2).is_none());
+        assert!(svc.block_index_guard.read().get_item(3).is_none());
+
+        db.view_eyre(|tx| {
+            // Orphaned term-ledger txs: metadata + header rows both deleted.
+            for orphan_id in [orphan_submit_tx.id, orphan_oneyear_tx.id] {
+                assert!(irys_database::get_data_tx_metadata(tx, &orphan_id)?.is_none());
+                assert!(tx_header_by_txid(tx, &orphan_id)?.is_none());
+                assert!(!is_data_tx_canonically_migrated(tx, &orphan_id)?);
+            }
+
+            // Publish-only orphan: promoted_height cleared, Submit included_height + header kept.
+            let kept_meta = irys_database::get_data_tx_metadata(tx, &kept_submit_tx.id)?
+                .expect("canonical Submit tx metadata must survive Publish orphan");
+            assert_eq!(kept_meta.included_height, Some(1));
+            assert_eq!(kept_meta.promoted_height, None);
+            assert!(tx_header_by_txid(tx, &kept_submit_tx.id)?.is_some());
+            assert!(is_data_tx_canonically_migrated(tx, &kept_submit_tx.id)?);
+
+            // Orphaned non-epoch commitment: metadata + commitment row both deleted.
+            assert!(
+                irys_database::get_commitment_tx_metadata(tx, &orphan_commit_tx.id())?.is_none()
+            );
+            assert!(commitment_tx_by_txid(tx, &orphan_commit_tx.id())?.is_none());
+            assert!(!is_commitment_tx_canonically_migrated(
+                tx,
+                &orphan_commit_tx.id()
+            )?);
+
+            // Canonical commitment re-listed in orphaned epoch rollup: preserved.
+            let kept_commit_meta =
+                irys_database::get_commitment_tx_metadata(tx, &kept_commit_tx.id())?
+                    .expect("canonical commitment metadata must survive epoch-rollup orphan");
+            assert_eq!(kept_commit_meta.included_height, Some(1));
+            assert!(commitment_tx_by_txid(tx, &kept_commit_tx.id())?.is_some());
+            assert!(is_commitment_tx_canonically_migrated(
+                tx,
+                &kept_commit_tx.id()
+            )?);
+
+            Ok(())
+        })?;
+
+        Ok(())
+    }
+
+    /// Regression test for MC-007: if a crash occurs after Phase 2/3 (storage module
+    /// cleared and `supply_state.dat` rewound to `fork_parent_height`) and before Phase 4
+    /// commits, restarting and re-running `recover_from_network_partition` is idempotent
+    /// and leaves `supply_state.dat`, the block index, and tx tables consistent.
+    #[test]
+    fn recover_from_network_partition_is_idempotent_after_pre_phase4_supply_rewind()
+    -> eyre::Result<()> {
+        let (db, _db_tmp) = open_db()?;
+        let supply_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("recover_supply_idempotent")
+            .build();
+        let node_config = NodeConfig {
+            base_directory: supply_tmp.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let consensus = ConsensusConfig::testing();
+        let reward_curve = Arc::new(reward_curve_from_config(&consensus));
+        let block_time = consensus.difficulty_adjustment.block_time;
+
+        let e0 = block_emission(&reward_curve, block_time, 0)?;
+        let e1 = block_emission(&reward_curve, block_time, 1)?;
+        let e2 = block_emission(&reward_curve, block_time, 2)?;
+
+        // Seed supply_state.dat at persisted_backfill_height = Some(2), then rewind it to 0
+        // (simulating Phase 3 having committed on disk right before a crash prior to Phase 4).
+        let supply_pre_crash = Arc::new(SupplyState::new(&node_config)?);
+        supply_pre_crash.add_block_reward(3, block_emission(&reward_curve, block_time, 3)?)?;
+        supply_pre_crash.add_historical_sum_and_mark_ready(e0 + e1 + e2)?;
+        assert_eq!(supply_pre_crash.persisted_backfill_height(), Some(2));
+        supply_pre_crash.rollback_reward(0, &[(1, e1), (2, e2)])?;
+        assert_eq!(supply_pre_crash.persisted_backfill_height(), Some(0));
+        assert_eq!(supply_pre_crash.persisted_backfill_value(), e0);
+
+        // Simulate restart: reload SupplyState from disk while BlockIndex is still at height 2.
+        let supply_restarted = Arc::new(SupplyState::new(&node_config)?);
+        assert_eq!(supply_restarted.persisted_backfill_height(), Some(0));
+        assert_eq!(supply_restarted.persisted_backfill_value(), e0);
+
+        let block_index = BlockIndex::new_for_testing(db.clone());
+        let block_index_guard = BlockIndexReadGuard::new(block_index);
+        let mut tree_genesis = IrysBlockHeader::new_mock_header();
+        tree_genesis.height = 0;
+        tree_genesis.previous_block_hash = H256::zero();
+        tree_genesis.test_sign();
+        let cache = Arc::new(RwLock::new(BlockTree::new(
+            &tree_genesis,
+            consensus.clone(),
+        )));
+        let (packing_sender, _packing_rx) = tokio::sync::mpsc::channel(16);
+        let (storage_module_sender, _storage_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut svc = BlockMigrationService::new(
+            db.clone(),
+            block_index_guard,
+            Some(Arc::clone(&supply_restarted)),
+            reward_curve,
+            block_time,
+            consensus.data_tree_geometry()?,
+            consensus.epoch.num_blocks_in_epoch,
+            consensus.block_tree_depth,
+            u64::from(consensus.block_migration_depth),
+            cache,
+            packing_sender,
+            storage_module_sender,
+            false,
+        );
+        svc.set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(
+            Vec::new(),
+        ))));
+
+        let h0 = make_block_header(0, H256::zero(), 0, vec![]);
+        let h1 = make_block_header(1, h0.block_hash, 0, vec![]);
+        let orphan_tx_id = H256::random();
+        let h2 = make_block_header(2, h1.block_hash, 1, vec![orphan_tx_id]);
+        svc.persist_block(
+            &SealedBlock::new_unchecked(Arc::new(h0), BlockTransactions::default()),
+            false,
+        )?;
+        svc.persist_block(
+            &SealedBlock::new_unchecked(Arc::new(h1), BlockTransactions::default()),
+            false,
+        )?;
+        let h2_sealed = make_sealed_with_submit_txs(h2, &[(orphan_tx_id, H256::random())]);
+        let mut h2_body = (**h2_sealed.transactions()).clone();
+        h2_body
+            .data_txs
+            .get_mut(&DataLedger::Submit)
+            .expect("submit tx present")[0]
+            .data_size = 1;
+        svc.persist_block(
+            &SealedBlock::new_unchecked(Arc::clone(h2_sealed.header()), h2_body),
+            false,
+        )?;
+
+        // Re-running recovery after restart must succeed idempotently.
+        svc.recover_from_network_partition(0)?;
+
+        assert_eq!(svc.block_index_guard.read().latest_height(), 0);
+        assert_eq!(supply_restarted.persisted_backfill_height(), Some(0));
+        assert_eq!(supply_restarted.persisted_backfill_value(), e0);
+        assert!(read_data_tx_metadata(&db, &orphan_tx_id).is_none());
+        assert!(
+            db.view_eyre(|tx| tx_header_by_txid(tx, &orphan_tx_id))?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// Regression test for MC-001 on direct `persist_metadata` orphan cleanup:
+    /// deletes orphaned `IrysDataTxHeaders` (term ledger) and `IrysCommitments`
+    /// (non-epoch), while preserving Publish-only Submit headers and epoch-rollup
+    /// commitments.
+    #[test]
+    fn persist_metadata_deletes_orphaned_headers_and_preserves_canonical() -> eyre::Result<()> {
+        use irys_database::commitment_tx_by_txid;
+        use irys_types::{
+            CommitmentTransaction, CommitmentTransactionV2, CommitmentV2WithMetadata,
+        };
+
+        let (db, _db_tmp) = open_db()?;
+        let epoch_len = 4_u64;
+        let (svc, _svc_tmp) = make_service_with_epoch(db.clone(), epoch_len);
+
+        let orphan_submit_id = H256::random();
+        let publish_only_id = H256::random();
+        let orphan_commit =
+            CommitmentTransaction::V2(CommitmentV2WithMetadata::new(CommitmentTransactionV2 {
+                id: H256::random(),
+                ..Default::default()
+            }));
+        let kept_commit =
+            CommitmentTransaction::V2(CommitmentV2WithMetadata::new(CommitmentTransactionV2 {
+                id: H256::random(),
+                ..Default::default()
+            }));
+
+        let orphan_submit_sealed = make_sealed_single_ledger_tx(
+            make_block_header_with_ledger(2, H256::random(), DataLedger::Submit, orphan_submit_id),
+            DataLedger::Submit,
+            orphan_submit_id,
+        );
+        let orphan_publish_sealed = make_sealed_single_ledger_tx(
+            make_block_header_with_ledger(2, H256::random(), DataLedger::Publish, publish_only_id),
+            DataLedger::Publish,
+            publish_only_id,
+        );
+        let orphan_commit_sealed = make_sealed_commitment(make_commitment_header(
+            2,
+            H256::random(),
+            vec![orphan_commit.id()],
+        ));
+        let orphan_epoch_sealed = make_sealed_commitment(make_commitment_header(
+            epoch_len,
+            H256::random(),
+            vec![kept_commit.id()],
+        ));
+
+        db.update_eyre(|tx| {
+            insert_tx_header(
+                tx,
+                &orphan_submit_sealed
+                    .transactions()
+                    .get_ledger_txs(DataLedger::Submit)[0],
+            )?;
+            insert_tx_header(
+                tx,
+                &orphan_publish_sealed
+                    .transactions()
+                    .get_ledger_txs(DataLedger::Publish)[0],
+            )?;
+            insert_commitment_tx(tx, &orphan_commit)?;
+            insert_commitment_tx(tx, &kept_commit)?;
+            irys_database::set_data_tx_included_height(tx, &orphan_submit_id, 2)?;
+            irys_database::set_data_tx_included_height(tx, &publish_only_id, 1)?;
+            irys_database::set_data_tx_promoted_height(tx, &publish_only_id, 2)?;
+            irys_database::set_commitment_tx_included_height(tx, &orphan_commit.id(), 2)?;
+            irys_database::set_commitment_tx_included_height(tx, &kept_commit.id(), 1)?;
+            Ok(())
+        })?;
+
+        svc.persist_metadata(
+            &[
+                orphan_submit_sealed,
+                orphan_publish_sealed,
+                orphan_commit_sealed,
+                orphan_epoch_sealed,
+            ],
+            &[],
+            StreamEmission::Disabled,
+        )?;
+
+        db.view_eyre(|tx| {
+            assert!(tx_header_by_txid(tx, &orphan_submit_id)?.is_none());
+            assert!(tx_header_by_txid(tx, &publish_only_id)?.is_some());
+            assert!(commitment_tx_by_txid(tx, &orphan_commit.id())?.is_none());
+            assert!(commitment_tx_by_txid(tx, &kept_commit.id())?.is_some());
+            Ok(())
+        })
     }
 }
