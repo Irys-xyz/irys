@@ -2733,7 +2733,7 @@ mod tests {
             unpack_permits: Arc::new(tokio::sync::Semaphore::new(unpack_permits)),
             ingress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             held_bodies: Arc::default(),
-            data_tree_geometry: Geometry::new(chunk_size, 1).expect("valid test geometry"),
+            data_tree_geometry: Geometry::new(chunk_size, chunk_size).expect("valid test geometry"),
             chain_id: 7,
             block_tree: guard,
             chain_sync_state: ChainSyncState::new(false, false),
@@ -2767,7 +2767,8 @@ mod tests {
             &mut entropy,
             7,
         );
-        let geometry = Geometry::new(chunk_size as u64, 1).expect("one segment per chunk");
+        let geometry =
+            Geometry::new(chunk_size as u64, chunk_size as u64).expect("one segment per chunk");
         let tree = irys_data_tree::DataTree::from_bytes(geometry, data).expect("test data tree");
         PackedChunk {
             data_root: DataRoot(H256(*tree.data_root().as_bytes())),

@@ -1248,11 +1248,11 @@ async fn slow_heavy_migrated_tx_chunk_ranges_and_faults() -> eyre::Result<()> {
     Ok(())
 }
 
-fn fixture_config(chunk_size: u64, segments: u32, partition_chunks: u64) -> NodeConfig {
+fn fixture_config(chunk_size: u64, segment_size: u64, partition_chunks: u64) -> NodeConfig {
     NodeConfig::testing()
         .with_consensus(|consensus| {
             consensus.chunk_size = chunk_size;
-            consensus.segments_per_chunk = segments;
+            consensus.segment_size = segment_size;
             consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
             consensus.num_chunks_in_partition = partition_chunks;
             consensus.num_chunks_in_recall_range = 8;
@@ -1351,7 +1351,7 @@ struct FixtureRange {
 
 async fn assert_fixture_ranges(
     chunk_size: u64,
-    segments: u32,
+    segment_size: u64,
     partition_chunks: u64,
     blob: &'static [u8],
     ranges_json: &str,
@@ -1360,7 +1360,7 @@ async fn assert_fixture_ranges(
     let blob_hash = hex::encode(irys_types::hash_sha256(blob));
     assert_eq!(blob_hash, file.blob_sha256);
     let migrated = migrate_data(
-        fixture_config(chunk_size, segments, partition_chunks),
+        fixture_config(chunk_size, segment_size, partition_chunks),
         blob.to_vec(),
         120,
     )
@@ -1452,7 +1452,7 @@ async fn slow_heavy_fixture_chunk_262144_ranges_match() -> eyre::Result<()> {
     initialize_tracing();
     assert_fixture_ranges(
         262_144,
-        64,
+        4_096,
         16,
         include_bytes!("../../fixtures/e2e-receipt/chunk-262144-seg-64/blob.bin"),
         include_str!("../../fixtures/e2e-receipt/chunk-262144-seg-64/ranges.json"),
@@ -1465,7 +1465,7 @@ async fn slow_heavy_fixture_chunk_32_ranges_match() -> eyre::Result<()> {
     initialize_tracing();
     assert_fixture_ranges(
         32,
-        4,
+        8,
         320,
         include_bytes!("../../fixtures/e2e-receipt/chunk-32-seg-4/blob.bin"),
         include_str!("../../fixtures/e2e-receipt/chunk-32-seg-4/ranges.json"),

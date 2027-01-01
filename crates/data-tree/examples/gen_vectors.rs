@@ -181,7 +181,7 @@ const ROOTS_MAINNET_DESCRIPTION: &str = concat!(
 );
 
 const ROOTS_TESTING_DESCRIPTION: &str = concat!(
-    "Testing-geometry roots (spec §10): chunk_size 32, segments_per_chunk 4. ",
+    "Testing-geometry roots (spec §10): chunk_size 32, segment_size 8. ",
     "Bytes are mod251, the pattern of the printed root table. ",
     "The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_root, ",
     "and data_commitment."
@@ -399,7 +399,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 fn assert_every_upload_has_a_size_proof(cases: impl Iterator<Item = (GeometryJson, u64, bool)>) {
     let mut uploads = std::collections::BTreeMap::new();
     for (geometry, data_size, size_proof) in cases {
-        let upload = (geometry.chunk_size, geometry.segments_per_chunk, data_size);
+        let upload = (geometry.chunk_size, geometry.segment_size, data_size);
         *uploads.entry(upload).or_insert(false) |= size_proof;
     }
     for (upload, has_size_proof) in uploads {
@@ -2941,7 +2941,7 @@ fn two_digest_case() -> NegativeCase {
 
 fn two_digest_geometry() -> Geometry {
     let chunk_size = u64::try_from(HASH_SIZE).expect("hash width fits") * 2;
-    Geometry::new(chunk_size, 1).expect("two digests are one segment")
+    Geometry::new(chunk_size, chunk_size).expect("two digests are one segment")
 }
 
 fn build_upload(geometry: Geometry, pattern: &str, data_size: u64) -> (Vec<u8>, DataTree) {
@@ -3092,14 +3092,14 @@ struct NotedProofVector {
 #[derive(Serialize, Clone, Copy)]
 struct GeometryJson {
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
 }
 
 impl From<Geometry> for GeometryJson {
     fn from(geometry: Geometry) -> Self {
         Self {
             chunk_size: geometry.chunk_size(),
-            segments_per_chunk: geometry.segments_per_chunk(),
+            segment_size: geometry.segment_size(),
         }
     }
 }

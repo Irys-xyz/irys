@@ -797,7 +797,7 @@ mod tests {
 
         // Root built with half-sized chunks fails RootMismatch under Mainnet.
         let f = Fixture::two();
-        let half_geo = Geometry::new(GEO.chunk_size() / 2, GEO.segments_per_chunk()).unwrap();
+        let half_geo = Geometry::new(GEO.chunk_size() / 2, GEO.segment_size()).unwrap();
         let entries: Vec<_> = f
             .txs
             .iter()
@@ -810,9 +810,9 @@ mod tests {
         r.proof.tx_path = Base64(tree.proof(0).unwrap().into_bytes());
         assert_root_mismatch(v_proof(&r, r.proof.block_hash));
 
-        // Same chunk_size but different segments_per_chunk fails RootMismatch at Layer 2
-        // because tx_root commits DataCommitment (which binds both chunk_size and segments_per_chunk).
-        let wrong_seg_geo = Geometry::new(GEO.chunk_size(), GEO.segments_per_chunk() / 2).unwrap();
+        // Same chunk_size but different segment_size fails RootMismatch at Layer 2
+        // because tx_root commits DataCommitment (which binds both chunk_size and segment_size).
+        let wrong_seg_geo = Geometry::new(GEO.chunk_size(), GEO.segment_size() * 2).unwrap();
         assert_root_mismatch(verify_tx_receipt(
             f.txs[0].id,
             Submit,
@@ -1942,12 +1942,12 @@ mod tests {
     }
 
     /// A receipt verified under `(32, 4)` preserves its authenticated
-    /// `DataCommitment` so `verify_chunk_range_proof` rejects `(32, 2)` even
+    /// `DataCommitment` so `verify_chunk_range_proof` rejects `(32, 16)` even
     /// though both geometries share `chunk_size = 32` and the same chunk count.
     #[test]
-    fn chunk_range_proof_rejects_same_chunk_size_different_segments_per_chunk() {
-        let geom_4 = Geometry::new(32, 4).unwrap();
-        let geom_2 = Geometry::new(32, 2).unwrap();
+    fn chunk_range_proof_rejects_same_chunk_size_different_segment_size() {
+        let geom_4 = Geometry::new(32, 8).unwrap();
+        let geom_2 = Geometry::new(32, 16).unwrap();
         let payload: Vec<u8> = (0_u8..65).map(|i| i.wrapping_mul(17)).collect();
         let tree = irys_data_tree::DataTree::from_bytes(geom_4, &payload).unwrap();
         let data_root = DataRoot(H256(*tree.data_root().as_bytes()));

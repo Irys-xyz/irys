@@ -21,12 +21,12 @@ proptest! {
 
     #[test]
     fn rejected_geometry_returns_an_error(parts in strategies::rejected_geometry()) {
-        let result = Geometry::new(parts.chunk_size, parts.segments_per_chunk);
+        let result = Geometry::new(parts.chunk_size, parts.segment_size);
         assert!(
             result.is_err(),
-            "Geometry::new accepted chunk_size={} segments_per_chunk={}",
+            "Geometry::new accepted chunk_size={} segment_size={}",
             parts.chunk_size,
-            parts.segments_per_chunk
+            parts.segment_size
         );
     }
 }
@@ -34,21 +34,20 @@ proptest! {
 fn check_accepted_geometry(geometry: Geometry) {
     let segments_per_chunk = geometry.segments_per_chunk();
     let chunk_size = geometry.chunk_size();
+    let segment_size = geometry.segment_size();
 
     assert!(segments_per_chunk.is_power_of_two());
     assert!(segments_per_chunk >= 1);
     assert!(segments_per_chunk <= MAX_SEGMENTS_PER_CHUNK);
     assert!(chunk_size >= 1);
-    assert_eq!(chunk_size % u64::from(segments_per_chunk), 0);
+    assert!(segment_size >= 1);
+    assert_eq!(chunk_size % segment_size, 0);
     assert!(chunk_size.checked_mul(u64::from(MAX_CHUNK_COUNT)).is_some());
-    assert_eq!(
-        geometry.segment_size() * u64::from(segments_per_chunk),
-        chunk_size
-    );
+    assert_eq!(segment_size * u64::from(segments_per_chunk), chunk_size);
     // `h = log2(segments_per_chunk)` (spec §2).
     assert_eq!(geometry.height(), segments_per_chunk.trailing_zeros());
 
-    let again = Geometry::new(chunk_size, segments_per_chunk)
+    let again = Geometry::new(chunk_size, segment_size)
         .expect("parameters taken from an accepted geometry");
     assert_eq!(again, geometry);
     assert_eq!(

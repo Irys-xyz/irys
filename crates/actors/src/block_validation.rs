@@ -6805,7 +6805,7 @@ mod tests {
             ledger,
             txs,
             ConsensusConfig::testing().chain_id,
-            &irys_types::data_tree::Geometry::new(4, 1).unwrap(),
+            &irys_types::data_tree::Geometry::new(4, 4).unwrap(),
             max,
         )
     }
@@ -6830,7 +6830,7 @@ mod tests {
             ledger,
             txs,
             snapshot,
-            &irys_types::data_tree::Geometry::new(4, 1).unwrap(),
+            &irys_types::data_tree::Geometry::new(4, 4).unwrap(),
             &test_pool(),
             max_per_tx,
             max_per_signer,

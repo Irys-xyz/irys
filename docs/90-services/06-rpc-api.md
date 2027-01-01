@@ -184,16 +184,16 @@ and a different `dataSize` are different data. A client computes the commitment 
 
 ```text
 data_commitment = tagged_hash("irys/l1/data-commitment/v1",
-                              data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
+                              data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be64(segment_size))
 ```
 
-The message is 50 bytes. A chunk path is `be32(c) ‖ R_c ‖` sibling hashes. Its length is 36 bytes
+The message is 56 bytes. A chunk path is `be32(c) ‖ R_c ‖` sibling hashes. Its length is 36 bytes
 plus a multiple of 32.
 
 `tagged_hash` is the BIP-340 construction in the data-tree spec. `‖` is
-concatenation, `be64` / `be16` are big-endian integers, and `data_root` is the 32 bytes of
-`dataRoot`. `chunk_size` and `segments_per_chunk` come from `GET /v1/network/config` (the consensus
-config): `chunkSize` is a JSON string (a `u64`), `segmentsPerChunk` is a JSON number.
+concatenation, `be64` is a big-endian 64-bit integer, and `data_root` is the 32 bytes of
+`dataRoot`. `chunk_size` and `segment_size` come from `GET /v1/network/config` (the consensus
+config): `chunkSize` and `segmentSize` are JSON strings (each a `u64`).
 
 A packed response includes `packingFormat` and `packingIterations`: the packing
 that produced `bytes`. A client unpacks with these values. A node first checks

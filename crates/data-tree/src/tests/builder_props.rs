@@ -193,7 +193,7 @@ fn builder_geometry() -> impl Strategy<Value = Geometry> {
         let segment_count = u64::from(segments_per_chunk);
         let max_segment_size = builder_max_chunk_size() / segment_count;
         (1_u64..=max_segment_size).prop_map(move |segment_size| {
-            Geometry::new(segment_count * segment_size, segments_per_chunk)
+            Geometry::new(segment_count * segment_size, segment_size)
                 .expect("builder geometry fits the chunk cap")
         })
     })

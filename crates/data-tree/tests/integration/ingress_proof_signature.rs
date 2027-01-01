@@ -14,7 +14,7 @@ use serde::Deserialize;
 struct Case {
     name: String,
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
     chain_id: u64,
     tx_id_hex: String,
     data_root_hex: String,
@@ -42,7 +42,7 @@ fn independent_signing_digest_matches_the_python_vector() {
 
     for case in &cases {
         assert_eq!(case.message_len, 144, "{}", case.name);
-        let geometry = Geometry::new(case.chunk_size, case.segments_per_chunk)
+        let geometry = Geometry::new(case.chunk_size, case.segment_size)
             .unwrap_or_else(|error| panic!("{}: geometry: {error}", case.name));
         let data_root = DataRoot::from(decode_32(&case.data_root_hex));
         let commitment = irys_data_tree::data_commitment(&geometry, &data_root, case.data_size);

@@ -146,7 +146,7 @@ Conventions: `tagged(t, m) = SHA-256(SHA-256(t) ‖ SHA-256(t) ‖ m)`; `opt(x) 
 | `irys/l1/data-root/v1/segment-leaf` | `segment_bytes` (`1..=segment_size` B exact) |
 | `irys/l1/data-root/v1/node` | `left[32] ‖ right[32]` (64 B) |
 | `irys/l1/data-root/v1/chunk-leaf` | `be32(c) ‖ R_c[32]` (36 B) |
-| `irys/l1/data-commitment/v1` | `data_root[32] ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC)` (50 B) |
+| `irys/l1/data-commitment/v1` | `data_root[32] ‖ be64(n) ‖ be64(chunk_size) ‖ be64(segment_size)` (56 B) |
 | `irys/l1/chunk-key/v1` | `data_commitment[32] ‖ be32(c)` (36 B) |
 | `irys/l1/ingress-root/v1/segment-leaf` | `signer[20] ‖ segment_bytes` |
 | `irys/l1/ingress-root/v1/chunk-leaf` / `node` | `be32(c) ‖ R_c^(S)[32]` (36 B) / `left[32] ‖ right[32]` (64 B) |

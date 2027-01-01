@@ -7,7 +7,7 @@
 //! commitment already anchored under the correct geometry, fails under
 //! another geometry. A commitment re-derived under a chosen geometry
 //! authenticates nothing (spec §6). A future fork that changes `chunk_size`
-//! or `segments_per_chunk` must refuse data transactions whose `anchor` block
+//! or `segment_size` must refuse data transactions whose `anchor` block
 //! is below its activation height, so a transaction signed for the old
 //! geometry never lands under the new one.
 //!

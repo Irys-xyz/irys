@@ -1,7 +1,7 @@
 //! The data commitment binds `data_size` and the geometry (spec §3, §9).
 //!
 //! A commitment and a `chunk_key` are specific to one `(data_size, chunk_size,
-//! segments_per_chunk)`.
+//! segment_size)`.
 
 use sha2::{Digest as _, Sha256};
 
@@ -12,12 +12,10 @@ use crate::{DataTree, chunk_root, data_commitment, verify_chunk, verify_segment,
 
 /// `be64` width (spec §3).
 const BE64_LEN: usize = 8;
-/// `be16` width (spec §3).
-const BE16_LEN: usize = 2;
-/// `T ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (spec §3).
-const COMMITMENT_MESSAGE_LEN: usize = HASH_SIZE + BE64_LEN + BE64_LEN + BE16_LEN;
+/// `T ‖ be64(data_size) ‖ be64(chunk_size) ‖ be64(segment_size)` (spec §3).
+const COMMITMENT_MESSAGE_LEN: usize = HASH_SIZE + BE64_LEN + BE64_LEN + BE64_LEN;
 
-/// Break: `data_commitment` omits `chunk_size` or `segments_per_chunk`.
+/// Break: `data_commitment` omits `chunk_size` or `segment_size`.
 ///
 /// Then one commitment is valid under two geometries that split the same bytes
 /// differently, `chunk_key` aliases, and proofs under one geometry verify under
@@ -29,8 +27,8 @@ const COMMITMENT_MESSAGE_LEN: usize = HASH_SIZE + BE64_LEN + BE64_LEN + BE16_LEN
 /// root, and only the commitment separates it.
 #[test]
 fn commitment_and_chunk_key_bind_geometry() {
-    let wide = Geometry::new(8, 2).unwrap();
-    let narrow = Geometry::new(4, 1).unwrap();
+    let wide = Geometry::new(8, 4).unwrap();
+    let narrow = Geometry::new(4, 4).unwrap();
     let data = b"AAAABBBB";
     let data_size = u64::try_from(data.len()).unwrap();
     let wide_tree = DataTree::from_bytes(wide, data).unwrap();
@@ -123,8 +121,8 @@ fn commitment_and_chunk_key_bind_geometry() {
 
     // Same height, different segment size. A chunk shorter than both segment
     // sizes shares a chunk root. The commitment still differs.
-    let coarse = Geometry::new(32, 4).unwrap();
-    let wider_chunk = Geometry::new(64, 4).unwrap();
+    let coarse = Geometry::new(32, 8).unwrap();
+    let wider_chunk = Geometry::new(64, 16).unwrap();
     let short = b"xyz";
     assert_eq!(
         chunk_root(&coarse, short).unwrap(),
@@ -234,33 +232,33 @@ fn assert_equal_proofs_need_their_own_geometry(
     }
 }
 
-/// Break: two of `(data_size, chunk_size, segments_per_chunk)` share one encoding.
+/// Break: two of `(data_size, chunk_size, segment_size)` share one encoding.
 ///
 /// Each triple below is a valid geometry. Dropping a field, or writing two
 /// fields without a fixed width, makes at least one pair equal.
 #[test]
 fn commitment_differs_for_each_size_and_geometry() {
     let triples = [
-        (1_u64, 8_u64, 1_u32),
-        (1, 8, 2),
-        (1, 16, 1),
-        (1, 16, 2),
-        (8, 8, 1),
-        (8, 16, 1),
-        (16, 8, 1),
-        (16, 16, 2),
-        (16, 32, 2),
-        (32, 16, 2),
-        (9, 8, 2),
-        (255, 256, 256),
-        (256, 256, 1),
+        (1_u64, 8_u64, 8_u64),
+        (1, 8, 4),
+        (1, 16, 16),
+        (1, 16, 8),
+        (8, 8, 8),
+        (8, 16, 16),
+        (16, 8, 8),
+        (16, 16, 8),
+        (16, 32, 16),
+        (32, 16, 8),
+        (9, 8, 4),
+        (255, 256, 1),
         (256, 256, 256),
+        (256, 256, 1),
     ];
     let root = DataRoot::from([0x41; HASH_SIZE]);
     let commitments: Vec<DataCommitment> = triples
         .iter()
-        .map(|(data_size, chunk_size, segments_per_chunk)| {
-            let geometry = Geometry::new(*chunk_size, *segments_per_chunk).unwrap();
+        .map(|(data_size, chunk_size, segment_size)| {
+            let geometry = Geometry::new(*chunk_size, *segment_size).unwrap();
             data_commitment(&geometry, &root, *data_size)
         })
         .collect();
@@ -276,18 +274,18 @@ fn commitment_differs_for_each_size_and_geometry() {
 }
 
 #[test]
-fn commitment_message_is_fifty_big_endian_bytes() {
-    let geometry = Geometry::new(256, 256).unwrap();
+fn commitment_message_is_fifty_six_big_endian_bytes() {
+    let geometry = Geometry::new(256, 1).unwrap();
     let data_size = 1_u64;
     let tree = DataTree::from_bytes(geometry, &[0x11]).unwrap();
     let message = commitment_message(&geometry, &tree.data_root(), data_size);
-    assert_eq!(COMMITMENT_MESSAGE_LEN, 50);
+    assert_eq!(COMMITMENT_MESSAGE_LEN, 56);
     assert_eq!(
         message[HASH_SIZE..],
         [
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // data_size = 1
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // chunk_size = 256
-            0x01, 0x00, // segments_per_chunk = 256
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // segment_size = 1
         ]
     );
     assert_eq!(
@@ -296,7 +294,7 @@ fn commitment_message_is_fifty_big_endian_bytes() {
     );
 
     // Neither integer is a single-byte value, so a swapped endianness fails.
-    let geometry = Geometry::new(0x0100, 1).unwrap();
+    let geometry = Geometry::new(0x0100, 0x0100).unwrap();
     let data_size = 0x0201_u64;
     let data = vec![0_u8; usize::try_from(data_size).unwrap()];
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
@@ -314,13 +312,11 @@ fn commitment_message(
     root: &DataRoot,
     data_size: u64,
 ) -> [u8; COMMITMENT_MESSAGE_LEN] {
-    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
-        .expect("segments_per_chunk fits be16: Geometry::new caps it at 256");
     let mut message = Vec::with_capacity(COMMITMENT_MESSAGE_LEN);
     message.extend_from_slice(root.as_bytes());
     message.extend_from_slice(&data_size.to_be_bytes());
     message.extend_from_slice(&geometry.chunk_size().to_be_bytes());
-    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
+    message.extend_from_slice(&geometry.segment_size().to_be_bytes());
     message.try_into().expect("every field has a fixed width")
 }
 

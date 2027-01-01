@@ -1651,7 +1651,7 @@ mod tests {
             seen.db_nanos.lock().unwrap().is_some() && seen.cpu_nanos.lock().unwrap().is_some()
         );
         assert!(derive_tx_path_at_offset(&db, DataLedger::Publish, 5, &GEO).is_err());
-        let wide_geo = Geometry::new(64, 4).unwrap();
+        let wide_geo = Geometry::new(64, 16).unwrap();
         assert!(
             derive_tx_path_at_offset(&db, DataLedger::Publish, 0, &wide_geo)
                 .unwrap_err()

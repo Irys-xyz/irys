@@ -4,38 +4,38 @@
     {
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4
+        "segment_size": 8
       },
       "pattern": "mod251",
       "data_size": 33,
       "signer": "3131313131313131313131313131313131313131",
       "chunk_start": 0,
       "chunk_end": 2,
-      "data_commitment": "37c3053d49fd87e524445f0e62ebde3cb68f0f42bc1dd3cb3f743d88f43f7790",
+      "data_commitment": "c31d361f742dfab9a699442ebadc8ea625d1b4f32299a0d210d4ab8578b6bbd3",
       "signer_chunk_roots": [
         "374e99fb9bf2191c93b8a3d2694da40542a1a694ed885fed97059ef15941639d",
         "6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180"
       ],
       "range_root": "d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c",
-      "ingress_root": "740efa5e6cd42a88ed78922d2442cb3789e465ffc66d0304a6c9ab9f8a104455"
+      "ingress_root": "dccce71f8e10abac571363c36aa4e3cb3e820fb4fc8d14cd54c58dece80adb01"
     },
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64
+        "segment_size": 4096
       },
       "pattern": "mod251",
       "data_size": 262145,
       "signer": "3131313131313131313131313131313131313131",
       "chunk_start": 0,
       "chunk_end": 2,
-      "data_commitment": "edbe837eda6658c0f6eb12bd2f4c7668a2a884af8a85e66567ef7af21be596c9",
+      "data_commitment": "97923faf24873c2c01f8471f786081a08ccf141eccb6f62df402c3172376cba6",
       "signer_chunk_roots": [
         "367d08c067882f305aeea3720d34b32bd4e14935e270f053dca126ab238c8c58",
         "53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89"
       ],
       "range_root": "4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b",
-      "ingress_root": "d533674cd70f698dadf3bb541104f7e35a34d4b7091f3bf16d49a567201698b2"
+      "ingress_root": "4ce9516e2adbc5f3b644f94d71ae76ea4e1cae3f468007aabb4328d7b56be749"
     }
   ]
 }

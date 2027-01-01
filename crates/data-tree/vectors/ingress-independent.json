@@ -3,7 +3,7 @@
     "name": "testing/one-byte/whole",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 1,
@@ -11,15 +11,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "a389af379068bafe3c6b7d699af4b7bbc54bf0d1ba007884c34eeac183abb842",
-    "data_commitment_hex": "24682926e82d430a0a178ec81db572958e307753ae5ea62dba43ca11de8d091e",
-    "ingress_root_hex": "ca83b2ea25fd48b11de9c4e7fc6cb78be2cf7f9c4f90034b37eaf61cffa7b9e0",
+    "data_commitment_hex": "f74e4262e71e839ab2be81676390e04a5f878eb212e3455f1f6566e5c54bc2be",
+    "ingress_root_hex": "4b4fa2189491c736ac462358fa5367d6eaab6e9597dae2a6cd082ce764b720bb",
     "opening": null
   },
   {
     "name": "testing/one-chunk/whole",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 32,
@@ -27,15 +27,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "d854a9f7ed40ae563c05d1e6f212f74b300df98e4e8af68563e233fd09408809",
-    "data_commitment_hex": "c58836a7d4864abf7ae82ae25336b4aa58ad39bc81b81b07d9aa0441cc0631ef",
-    "ingress_root_hex": "829d7a81a042bb93972414e1eb27c42d9bbca83ed2991523e00aae60600c0e38",
+    "data_commitment_hex": "510865772f2d46f8306680362315e59a9862167a7e2a4ea82ea783bd3e0b1923",
+    "ingress_root_hex": "7fe990fa35835aab8cbdc910cbccb49582bc3e8765c4c82fae078860a8164a43",
     "opening": null
   },
   {
     "name": "testing/one-chunk-plus-byte/whole",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 33,
@@ -43,15 +43,15 @@
     "chunk_start": 0,
     "chunk_end": 2,
     "data_root_hex": "c6834c12eca35f8920371a3b8ad0aac2c7ed0c888f2bacba14c35bb00e8b8f96",
-    "data_commitment_hex": "f03ead730026727f1b74cbf436a8fee8fd0de98c15463a3c4a78c8bc51edc71d",
-    "ingress_root_hex": "e45c721c782866709f4e19ce7771efdb0a53a8a7a57a0fbbf8432fe55fc15138",
+    "data_commitment_hex": "4319fa878eda1f6e9b7c40eaa0ac7e40594584f35041d1b9064c0eb8b0d4a8b1",
+    "ingress_root_hex": "5af7c266483ce9e3630bc7ef3af479e6b6de37391c40ba2b6f1cda4cbc743fb4",
     "opening": null
   },
   {
     "name": "testing/one-chunk-plus-byte/first",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 33,
@@ -59,15 +59,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "c6834c12eca35f8920371a3b8ad0aac2c7ed0c888f2bacba14c35bb00e8b8f96",
-    "data_commitment_hex": "f03ead730026727f1b74cbf436a8fee8fd0de98c15463a3c4a78c8bc51edc71d",
-    "ingress_root_hex": "5a96854c4c22e4f1cbf2dacf11fbb5a60b4dd82cc6c8fcde0f8b9116d949b01b",
+    "data_commitment_hex": "4319fa878eda1f6e9b7c40eaa0ac7e40594584f35041d1b9064c0eb8b0d4a8b1",
+    "ingress_root_hex": "5f76a7eebb4937c3ad1c7bb46c229f264341fcb73ae1a3f02ef1d5bffd834d99",
     "opening": null
   },
   {
     "name": "testing/one-chunk-plus-byte/end-short",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 33,
@@ -75,15 +75,15 @@
     "chunk_start": 1,
     "chunk_end": 2,
     "data_root_hex": "c6834c12eca35f8920371a3b8ad0aac2c7ed0c888f2bacba14c35bb00e8b8f96",
-    "data_commitment_hex": "f03ead730026727f1b74cbf436a8fee8fd0de98c15463a3c4a78c8bc51edc71d",
-    "ingress_root_hex": "580453924eb1d9dc1cffcbd3db70c86ebe72dfe41d6cb7e3ea014c3a35e35e59",
+    "data_commitment_hex": "4319fa878eda1f6e9b7c40eaa0ac7e40594584f35041d1b9064c0eb8b0d4a8b1",
+    "ingress_root_hex": "ccafd58b1437438e0d7e81128bae887b57e9733c223e90d558c64aa7a4479fb2",
     "opening": null
   },
   {
     "name": "testing/one-chunk-plus-byte/whole-alt-signer",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 33,
@@ -91,15 +91,15 @@
     "chunk_start": 0,
     "chunk_end": 2,
     "data_root_hex": "c6834c12eca35f8920371a3b8ad0aac2c7ed0c888f2bacba14c35bb00e8b8f96",
-    "data_commitment_hex": "f03ead730026727f1b74cbf436a8fee8fd0de98c15463a3c4a78c8bc51edc71d",
-    "ingress_root_hex": "24052e8d6558418553f657d04f033ccebb24bb2b941dd9c3c50772d9dc557ce8",
+    "data_commitment_hex": "4319fa878eda1f6e9b7c40eaa0ac7e40594584f35041d1b9064c0eb8b0d4a8b1",
+    "ingress_root_hex": "da82bbf3e5a49e4bf52dc16c2c878bb9639fccf9df2af7139d0721949059eb28",
     "opening": null
   },
   {
     "name": "testing/three-chunks/whole",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 96,
@@ -107,15 +107,15 @@
     "chunk_start": 0,
     "chunk_end": 3,
     "data_root_hex": "a5b54a7a591fb45ef5d1e68764c45ee3c0e9c2a062b4eaa9dc0182254ca75373",
-    "data_commitment_hex": "d1c8533989f808b2bba8a1c23d5b38d816c95ebd256c7a0c470db8db2c7795f2",
-    "ingress_root_hex": "a0ebe6278f76e59b4517c3476337654cae9fc12101a67e9599b2f4b6b12e1285",
+    "data_commitment_hex": "5b2cc9296a0df8329fa99c9f274855ece837e7f832d34161f1c6b82cea1ade63",
+    "ingress_root_hex": "c2a16e5a39cbdc9dfdac7a03f981c2a6401e4d2ad67337779aa071b1653be99e",
     "opening": null
   },
   {
     "name": "testing/three-chunks/first",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 96,
@@ -123,15 +123,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "a5b54a7a591fb45ef5d1e68764c45ee3c0e9c2a062b4eaa9dc0182254ca75373",
-    "data_commitment_hex": "d1c8533989f808b2bba8a1c23d5b38d816c95ebd256c7a0c470db8db2c7795f2",
-    "ingress_root_hex": "94b304a33f08b727dc92e65a0657719e3ba807faad1bb54e413e063f5bfda349",
+    "data_commitment_hex": "5b2cc9296a0df8329fa99c9f274855ece837e7f832d34161f1c6b82cea1ade63",
+    "ingress_root_hex": "a21bf7ff60a52edb215a5acc77996bdc4bc3071d0f6e4a13d80c44bfcd32b65a",
     "opening": null
   },
   {
     "name": "testing/three-chunks/middle",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 96,
@@ -139,15 +139,15 @@
     "chunk_start": 1,
     "chunk_end": 2,
     "data_root_hex": "a5b54a7a591fb45ef5d1e68764c45ee3c0e9c2a062b4eaa9dc0182254ca75373",
-    "data_commitment_hex": "d1c8533989f808b2bba8a1c23d5b38d816c95ebd256c7a0c470db8db2c7795f2",
-    "ingress_root_hex": "8793b2cbb00163cfd3ae855d34c2a8fbc697c5a4f35d89bb1afd98d27c2bc14f",
+    "data_commitment_hex": "5b2cc9296a0df8329fa99c9f274855ece837e7f832d34161f1c6b82cea1ade63",
+    "ingress_root_hex": "d15786043063bf5ba9fa6df5501f02a276badd5221a58a97399105c504d9ea19",
     "opening": null
   },
   {
     "name": "testing/five-short/whole",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 144,
@@ -155,15 +155,15 @@
     "chunk_start": 0,
     "chunk_end": 5,
     "data_root_hex": "89af32b0db1d728f8877cb2df99021b3af4738957d2ae63479aaec5d26537909",
-    "data_commitment_hex": "ca8d8ec72c0be65b5f277061d2328c7b033c453aab25658860a5cbc44149a954",
-    "ingress_root_hex": "cd713594abf148540e8e8014feb06d982e0bc9d64ff5cf7b977d5f449c71bf2d",
+    "data_commitment_hex": "daeaa1716e7ef523715f3c7decf4d19981902addaa98979d258b326a919127b4",
+    "ingress_root_hex": "233b3063a66a85979c3c6970162158c53276b1e82e2ffeff5e84302f95372c7b",
     "opening": null
   },
   {
     "name": "testing/five-short/first",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 144,
@@ -171,15 +171,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "89af32b0db1d728f8877cb2df99021b3af4738957d2ae63479aaec5d26537909",
-    "data_commitment_hex": "ca8d8ec72c0be65b5f277061d2328c7b033c453aab25658860a5cbc44149a954",
-    "ingress_root_hex": "e7ba6d471daa8ded56103de12ebbd2b9ebf6dbff824754397646cbb4cbec23e1",
+    "data_commitment_hex": "daeaa1716e7ef523715f3c7decf4d19981902addaa98979d258b326a919127b4",
+    "ingress_root_hex": "804d41383124f0590e6ea4476557e3bcfe4bcc603365185d4a2d6c5df3d8f29b",
     "opening": null
   },
   {
     "name": "testing/five-short/middle",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 144,
@@ -187,15 +187,15 @@
     "chunk_start": 1,
     "chunk_end": 3,
     "data_root_hex": "89af32b0db1d728f8877cb2df99021b3af4738957d2ae63479aaec5d26537909",
-    "data_commitment_hex": "ca8d8ec72c0be65b5f277061d2328c7b033c453aab25658860a5cbc44149a954",
-    "ingress_root_hex": "417a7452ef0ef7578f957c08d0efb99d89fed0c14404decff080e3d0b52899e3",
+    "data_commitment_hex": "daeaa1716e7ef523715f3c7decf4d19981902addaa98979d258b326a919127b4",
+    "ingress_root_hex": "b0f1b3612dbe99a4d35bee8a1ad8c3290bdc202b8a2dd4cd3007f55f7c7a7227",
     "opening": null
   },
   {
     "name": "testing/five-short/end-short",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 144,
@@ -203,15 +203,15 @@
     "chunk_start": 3,
     "chunk_end": 5,
     "data_root_hex": "89af32b0db1d728f8877cb2df99021b3af4738957d2ae63479aaec5d26537909",
-    "data_commitment_hex": "ca8d8ec72c0be65b5f277061d2328c7b033c453aab25658860a5cbc44149a954",
-    "ingress_root_hex": "03700b4446a165c3e94776f99e33ba850542ce013d2f8bc17faef43c77125364",
+    "data_commitment_hex": "daeaa1716e7ef523715f3c7decf4d19981902addaa98979d258b326a919127b4",
+    "ingress_root_hex": "6cbcf77b1949044626f65fd472e66bc614bedfdbad04be0e396d1644fe5a8374",
     "opening": null
   },
   {
     "name": "testing/eight-chunks/whole",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 256,
@@ -219,15 +219,15 @@
     "chunk_start": 0,
     "chunk_end": 8,
     "data_root_hex": "4daf23959a7e29cd61e4392afd0be35c2ebcad99ce83395364fdd462eea34206",
-    "data_commitment_hex": "71cd15440ad2324e26e4e977a8b1b83ca63e612016d6a057bae994cb5495b7ad",
-    "ingress_root_hex": "af78504ac1b8b77e3136a9ff370d62d5cd8cdade847d2b9ce67ea7b4dc9a7748",
+    "data_commitment_hex": "a3de69e5009fc196b639651c3cd25e849afb63fb47e84df87f1854b3b7ee2f08",
+    "ingress_root_hex": "d623d4bc91809635db0a43a3eedd0cad9fc02917b7a0ce2599d3db7dad629305",
     "opening": null
   },
   {
     "name": "testing/eight-chunks/first",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 256,
@@ -235,15 +235,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "4daf23959a7e29cd61e4392afd0be35c2ebcad99ce83395364fdd462eea34206",
-    "data_commitment_hex": "71cd15440ad2324e26e4e977a8b1b83ca63e612016d6a057bae994cb5495b7ad",
-    "ingress_root_hex": "87e1cf2f86707e51f92ae567920c5b6617292d5210f9fc09800da60d2e38291c",
+    "data_commitment_hex": "a3de69e5009fc196b639651c3cd25e849afb63fb47e84df87f1854b3b7ee2f08",
+    "ingress_root_hex": "688614be9d798f552b31a5ecf862e92d58cc66bae4b3612b44fdd51938bc1064",
     "opening": null
   },
   {
     "name": "testing/eight-chunks/middle",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 256,
@@ -251,8 +251,8 @@
     "chunk_start": 2,
     "chunk_end": 5,
     "data_root_hex": "4daf23959a7e29cd61e4392afd0be35c2ebcad99ce83395364fdd462eea34206",
-    "data_commitment_hex": "71cd15440ad2324e26e4e977a8b1b83ca63e612016d6a057bae994cb5495b7ad",
-    "ingress_root_hex": "4b5b02b2a6119f8823da4ccb3257f68f484a62a8ddf3f4b3b89b7a55d1671c01",
+    "data_commitment_hex": "a3de69e5009fc196b639651c3cd25e849afb63fb47e84df87f1854b3b7ee2f08",
+    "ingress_root_hex": "a3819e5f1c2fd22c06ce66e3ea04eade9cbf92637719c5bb9ebd322f5c23ecba",
     "opening": {
       "chunk": 3,
       "segment": 1,
@@ -265,7 +265,7 @@
     "name": "testing/thirteen-partial/whole",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 404,
@@ -273,15 +273,15 @@
     "chunk_start": 0,
     "chunk_end": 13,
     "data_root_hex": "30b1281274539c833c93a0ea8e04c6de1e9525478c4cda6c25d77ec010a5dc85",
-    "data_commitment_hex": "6a09fbd7a5f346e3387f0f3a609bc2c6abb974a1a07b94a66bd2825fb219168b",
-    "ingress_root_hex": "ea08d4d98b16ba89662c9569c3f15d6414ee80706c64e2e5527146ecfff5d411",
+    "data_commitment_hex": "baa6ef3b5101739189d5a9fcaab9fd3417f39342b3bfe846309aa09cdc6467e3",
+    "ingress_root_hex": "bb35010f1d05230be125b0fd15051bd4db1825cd74ea63787149bb53826e3f9c",
     "opening": null
   },
   {
     "name": "testing/thirteen-partial/first",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 404,
@@ -289,15 +289,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "30b1281274539c833c93a0ea8e04c6de1e9525478c4cda6c25d77ec010a5dc85",
-    "data_commitment_hex": "6a09fbd7a5f346e3387f0f3a609bc2c6abb974a1a07b94a66bd2825fb219168b",
-    "ingress_root_hex": "118e6fbf0abaf076eb11868aa901c090fe100354fb77916818ab871fdf8752b9",
+    "data_commitment_hex": "baa6ef3b5101739189d5a9fcaab9fd3417f39342b3bfe846309aa09cdc6467e3",
+    "ingress_root_hex": "417bf7b85d647be04ce294299ad1959afd12cc6216b2e55bf6004760138a6d8d",
     "opening": null
   },
   {
     "name": "testing/thirteen-partial/middle",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 404,
@@ -305,15 +305,15 @@
     "chunk_start": 4,
     "chunk_end": 8,
     "data_root_hex": "30b1281274539c833c93a0ea8e04c6de1e9525478c4cda6c25d77ec010a5dc85",
-    "data_commitment_hex": "6a09fbd7a5f346e3387f0f3a609bc2c6abb974a1a07b94a66bd2825fb219168b",
-    "ingress_root_hex": "338061df54a075a95c8e2aa46ec5d04235992f1ede7b756014e629777672d4ac",
+    "data_commitment_hex": "baa6ef3b5101739189d5a9fcaab9fd3417f39342b3bfe846309aa09cdc6467e3",
+    "ingress_root_hex": "e8ac7af2ee21e55e54655bb363277bf270d23e6e90972763c6d2157119b109d1",
     "opening": null
   },
   {
     "name": "testing/thirteen-partial/end-short",
     "geometry": {
       "chunk_size": 32,
-      "segments_per_chunk": 4
+      "segment_size": 8
     },
     "seed": 1,
     "data_size": 404,
@@ -321,8 +321,8 @@
     "chunk_start": 11,
     "chunk_end": 13,
     "data_root_hex": "30b1281274539c833c93a0ea8e04c6de1e9525478c4cda6c25d77ec010a5dc85",
-    "data_commitment_hex": "6a09fbd7a5f346e3387f0f3a609bc2c6abb974a1a07b94a66bd2825fb219168b",
-    "ingress_root_hex": "d020060f9214e48b755ddff64e5df5d887bec0c4aff8be624332ab7c2fec791c",
+    "data_commitment_hex": "baa6ef3b5101739189d5a9fcaab9fd3417f39342b3bfe846309aa09cdc6467e3",
+    "ingress_root_hex": "79814a400519011cafe3038e60adcb9d5b94d19d3283aee03d784222d9f2e6b9",
     "opening": {
       "chunk": 12,
       "segment": 2,
@@ -335,7 +335,7 @@
     "name": "production/one-byte/whole",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 1,
@@ -343,15 +343,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "a389af379068bafe3c6b7d699af4b7bbc54bf0d1ba007884c34eeac183abb842",
-    "data_commitment_hex": "aba4c465077195ff7146cf12084172932e11f58733029f1bee0e44fe77477766",
-    "ingress_root_hex": "8440447a456a5682cecff1d23af25847aea597a12358a27b0e876d0726f2be91",
+    "data_commitment_hex": "ef9db6987e6d5960cbcc1d9d2fb9a1379ec296a4c32af6272508205d9c24b880",
+    "ingress_root_hex": "0395a7cd8a826b7a26dbbd3c35af5c81090aa3027fb6fee686c6b508ab0a78f9",
     "opening": null
   },
   {
     "name": "production/one-chunk/whole",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 262144,
@@ -359,15 +359,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "7ec606f9190c7f330276d0182ac4084b38ebbbfb08a8175f2ade3c24af09657a",
-    "data_commitment_hex": "c7ebef2771d73a85caab0b64ba68d0f9defe771e84d7d18b95ea6e52b7f320ef",
-    "ingress_root_hex": "2a0789c5910b701650de5f374c1058524f7d09a8ec190efa648eff7ffc15f38c",
+    "data_commitment_hex": "72d2eb36186a16b22f058fdb3a0f0765f73ee790eb3872d4dbe44e290477ce2a",
+    "ingress_root_hex": "af3393fdee4e6991baa640b08513a95370abfc0343163dae9987afbc66c68cf9",
     "opening": null
   },
   {
     "name": "production/one-chunk-plus-byte/whole",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 262145,
@@ -375,15 +375,15 @@
     "chunk_start": 0,
     "chunk_end": 2,
     "data_root_hex": "aeb22c29cf6f61def762259bc84a8f81b86843f66b354e863134bf2603e57fba",
-    "data_commitment_hex": "943e5d9062758485f9914120f41d202fbb61ddbba4bf264094ac7f12621488a1",
-    "ingress_root_hex": "94094e10ab7c563c478f39fa1bdaf682983ce4210d337a6fc7c52431aee987ec",
+    "data_commitment_hex": "9cf0707d8cf1519562cf715ca0a01a450b8fb1f8ea00895d5a3aba6a4fb47b06",
+    "ingress_root_hex": "9458de0f881793ffc9af3be61428125b8f42179c6e7e4f90c3c1b676d5af175e",
     "opening": null
   },
   {
     "name": "production/one-chunk-plus-byte/first",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 262145,
@@ -391,15 +391,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "aeb22c29cf6f61def762259bc84a8f81b86843f66b354e863134bf2603e57fba",
-    "data_commitment_hex": "943e5d9062758485f9914120f41d202fbb61ddbba4bf264094ac7f12621488a1",
-    "ingress_root_hex": "4bb43cba16636c2440a78ab26cadf1a95648d159afa739847d8e1061d6082bdc",
+    "data_commitment_hex": "9cf0707d8cf1519562cf715ca0a01a450b8fb1f8ea00895d5a3aba6a4fb47b06",
+    "ingress_root_hex": "bc2e9c27dd90fdcdceeba104a412e8f516d39d6de1f5a7ac3dd3f6f5b1f84eb4",
     "opening": null
   },
   {
     "name": "production/one-chunk-plus-byte/end-short",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 262145,
@@ -407,15 +407,15 @@
     "chunk_start": 1,
     "chunk_end": 2,
     "data_root_hex": "aeb22c29cf6f61def762259bc84a8f81b86843f66b354e863134bf2603e57fba",
-    "data_commitment_hex": "943e5d9062758485f9914120f41d202fbb61ddbba4bf264094ac7f12621488a1",
-    "ingress_root_hex": "8bc7551acb7c2157b15346e63728e92d306dedfd3819580b05c25fefef0d1568",
+    "data_commitment_hex": "9cf0707d8cf1519562cf715ca0a01a450b8fb1f8ea00895d5a3aba6a4fb47b06",
+    "ingress_root_hex": "4f72f59686993af7d964a741982a9b2e782f4ea8fa625ba45e574b6ddeece4d7",
     "opening": null
   },
   {
     "name": "production/three-chunks/whole",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 786432,
@@ -423,15 +423,15 @@
     "chunk_start": 0,
     "chunk_end": 3,
     "data_root_hex": "295900b8718ac7f961e74e3f41579336c2eb5931c5d2bf69de66fda482023c62",
-    "data_commitment_hex": "2675a062bfe008256c6e629f2eea49540dcf7b70395fb7a6930a822dc28915e1",
-    "ingress_root_hex": "a190a2a8a0bdb36da0bbd3f2c414eceb0b7cbf86ccb5b7f9cce7550424acc679",
+    "data_commitment_hex": "c0109a77102491a20b21a04b84145f7e392017feae3933b1e89b9e438562865e",
+    "ingress_root_hex": "e9305d36de2614b8129b797f9a3f92b465095dfe4eb00f12350f158930dfbd76",
     "opening": null
   },
   {
     "name": "production/three-chunks/first",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 786432,
@@ -439,15 +439,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "295900b8718ac7f961e74e3f41579336c2eb5931c5d2bf69de66fda482023c62",
-    "data_commitment_hex": "2675a062bfe008256c6e629f2eea49540dcf7b70395fb7a6930a822dc28915e1",
-    "ingress_root_hex": "a91e686cd041d1ea355e97404f31a40bc44fcaf6470d73ba5f01d74fa7d3e908",
+    "data_commitment_hex": "c0109a77102491a20b21a04b84145f7e392017feae3933b1e89b9e438562865e",
+    "ingress_root_hex": "1293c5146f707b5cbdb7d920e2c7ec8647a4dbda2b260e5b3063854494f9f2b5",
     "opening": null
   },
   {
     "name": "production/three-chunks/middle",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 786432,
@@ -455,15 +455,15 @@
     "chunk_start": 1,
     "chunk_end": 2,
     "data_root_hex": "295900b8718ac7f961e74e3f41579336c2eb5931c5d2bf69de66fda482023c62",
-    "data_commitment_hex": "2675a062bfe008256c6e629f2eea49540dcf7b70395fb7a6930a822dc28915e1",
-    "ingress_root_hex": "62477a271143b6e279cb039eebde204f6a1e3e3ff5239c52e756ff202bdc51b7",
+    "data_commitment_hex": "c0109a77102491a20b21a04b84145f7e392017feae3933b1e89b9e438562865e",
+    "ingress_root_hex": "8e168ade2efbd5880b9730b511566fe0bdce9c8027120b1acd05aedca3b361e8",
     "opening": null
   },
   {
     "name": "production/five-short/whole",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 1056768,
@@ -471,15 +471,15 @@
     "chunk_start": 0,
     "chunk_end": 5,
     "data_root_hex": "0b94a0f32be8e437bf622bceac8c9771a4edd7af85e403ba99abba4b224474e1",
-    "data_commitment_hex": "644f38fd3686de34c84ae1bc14988d030d6fda02a7fa081022c00daa0ad181eb",
-    "ingress_root_hex": "b8da2afd527a4ca58d152201634243fb489880fc899c3d7f3188be9230dab472",
+    "data_commitment_hex": "604023aa71a810388041fb018b4fdd4dace6474021195287b9c2d16597b36a80",
+    "ingress_root_hex": "7be79b23e5b9ff0d8d0808ce0b2f6419f2c388ec9899dcfbb8cfdc9b071c777c",
     "opening": null
   },
   {
     "name": "production/five-short/first",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 1056768,
@@ -487,15 +487,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "0b94a0f32be8e437bf622bceac8c9771a4edd7af85e403ba99abba4b224474e1",
-    "data_commitment_hex": "644f38fd3686de34c84ae1bc14988d030d6fda02a7fa081022c00daa0ad181eb",
-    "ingress_root_hex": "f01984ded9bde8c94aa3577e1bdd605057427602d36412c091869154c8a0d641",
+    "data_commitment_hex": "604023aa71a810388041fb018b4fdd4dace6474021195287b9c2d16597b36a80",
+    "ingress_root_hex": "15f44b42f5b0823b2148c65c4558fe9d84a3411e71998c9c887a2edc40d85082",
     "opening": null
   },
   {
     "name": "production/five-short/middle",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 1056768,
@@ -503,15 +503,15 @@
     "chunk_start": 1,
     "chunk_end": 3,
     "data_root_hex": "0b94a0f32be8e437bf622bceac8c9771a4edd7af85e403ba99abba4b224474e1",
-    "data_commitment_hex": "644f38fd3686de34c84ae1bc14988d030d6fda02a7fa081022c00daa0ad181eb",
-    "ingress_root_hex": "d190f925c0c13f6fa62ecccc2b0dabda37a60cbdc6f8d9a7bdf804a56e7242ec",
+    "data_commitment_hex": "604023aa71a810388041fb018b4fdd4dace6474021195287b9c2d16597b36a80",
+    "ingress_root_hex": "27d2d636ae65781f4e6a95cf684d2156ebeb772befdac8714ba23e16aa7a062a",
     "opening": null
   },
   {
     "name": "production/five-short/end-short",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 1056768,
@@ -519,8 +519,8 @@
     "chunk_start": 3,
     "chunk_end": 5,
     "data_root_hex": "0b94a0f32be8e437bf622bceac8c9771a4edd7af85e403ba99abba4b224474e1",
-    "data_commitment_hex": "644f38fd3686de34c84ae1bc14988d030d6fda02a7fa081022c00daa0ad181eb",
-    "ingress_root_hex": "4683a0c8756fe4ac313a7fef44e42a6329b09cd429cf0dc8d549e8c45ea4964f",
+    "data_commitment_hex": "604023aa71a810388041fb018b4fdd4dace6474021195287b9c2d16597b36a80",
+    "ingress_root_hex": "a40aa25c6e7d808854c28a8ac87d5505c9579a5497110db4ced786ad71b47ab2",
     "opening": {
       "chunk": 4,
       "segment": 1,
@@ -533,7 +533,7 @@
     "name": "production/eight-chunks/whole",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 2097152,
@@ -541,15 +541,15 @@
     "chunk_start": 0,
     "chunk_end": 8,
     "data_root_hex": "4b684a8601dcbfb822e592d0e064fad689a27fb105afca3517f20a8dcc3f303a",
-    "data_commitment_hex": "faa74002b3dfdb3f4d5196a62e20bd42e7965d2f0a9ec8fda3a4b5afe00158fa",
-    "ingress_root_hex": "c7c1fc2cf6f2485668bc629ad769a5da4e1835cb5739aa2e0d27bae2ab12d220",
+    "data_commitment_hex": "6b366f0359c0ff2e578a2e92937814f5aab32be97b8a5d5367632c425b24125b",
+    "ingress_root_hex": "991634f39cb6ff4b135f23ed143d5a7a22f8156d5f58d189e38f672da9545c21",
     "opening": null
   },
   {
     "name": "production/eight-chunks/first",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 2097152,
@@ -557,15 +557,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "4b684a8601dcbfb822e592d0e064fad689a27fb105afca3517f20a8dcc3f303a",
-    "data_commitment_hex": "faa74002b3dfdb3f4d5196a62e20bd42e7965d2f0a9ec8fda3a4b5afe00158fa",
-    "ingress_root_hex": "57b814be1851cd8b93da8fadadffc43f830713aa1c39833b1a0a194b1969e2d8",
+    "data_commitment_hex": "6b366f0359c0ff2e578a2e92937814f5aab32be97b8a5d5367632c425b24125b",
+    "ingress_root_hex": "7a7efb1c05639411c20e820bedd432dc9bc89878574166f07567f689cd22bafd",
     "opening": null
   },
   {
     "name": "production/eight-chunks/middle",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 2097152,
@@ -573,15 +573,15 @@
     "chunk_start": 2,
     "chunk_end": 5,
     "data_root_hex": "4b684a8601dcbfb822e592d0e064fad689a27fb105afca3517f20a8dcc3f303a",
-    "data_commitment_hex": "faa74002b3dfdb3f4d5196a62e20bd42e7965d2f0a9ec8fda3a4b5afe00158fa",
-    "ingress_root_hex": "09b524dc616a74ee0aeeb2efbb5922eaf2a9b1b96103288fde771263cb2c723a",
+    "data_commitment_hex": "6b366f0359c0ff2e578a2e92937814f5aab32be97b8a5d5367632c425b24125b",
+    "ingress_root_hex": "04980641ee808bf67d7e94421dcb54798aac6c837fc185284e83b897d899efe9",
     "opening": null
   },
   {
     "name": "production/thirteen-partial/whole",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 3155968,
@@ -589,15 +589,15 @@
     "chunk_start": 0,
     "chunk_end": 13,
     "data_root_hex": "946aa7b2f35223b805327cc4ebba48ed57203d984f5eec4512d19abba84f8861",
-    "data_commitment_hex": "415c369adcc6a5404b317c4f85d7b7e6d0e65bc26d38944c0539a5c699337532",
-    "ingress_root_hex": "551521afc7eba5b78cdda6bf71743cb30c9933702ce7d452e2bc40f9a1f694da",
+    "data_commitment_hex": "8f2a216f5e6fc7a6fb01cd8917f2ec50617dcee7f4f39ee31daf199edfc0c317",
+    "ingress_root_hex": "bc2c6820d50e523e5eb7e9f894b74f7e313abbea0ca6cba2cd2126e5646a10c2",
     "opening": null
   },
   {
     "name": "production/thirteen-partial/first",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 3155968,
@@ -605,15 +605,15 @@
     "chunk_start": 0,
     "chunk_end": 1,
     "data_root_hex": "946aa7b2f35223b805327cc4ebba48ed57203d984f5eec4512d19abba84f8861",
-    "data_commitment_hex": "415c369adcc6a5404b317c4f85d7b7e6d0e65bc26d38944c0539a5c699337532",
-    "ingress_root_hex": "825714794a15ea8a3080006d6f5017810ef242691bc5e70e6f460cdd561d5cee",
+    "data_commitment_hex": "8f2a216f5e6fc7a6fb01cd8917f2ec50617dcee7f4f39ee31daf199edfc0c317",
+    "ingress_root_hex": "ed15f79c0a9e5c41260c14848b54c944e13b315c9fdd278b2c180f49d2bcdf93",
     "opening": null
   },
   {
     "name": "production/thirteen-partial/middle",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 3155968,
@@ -621,15 +621,15 @@
     "chunk_start": 4,
     "chunk_end": 8,
     "data_root_hex": "946aa7b2f35223b805327cc4ebba48ed57203d984f5eec4512d19abba84f8861",
-    "data_commitment_hex": "415c369adcc6a5404b317c4f85d7b7e6d0e65bc26d38944c0539a5c699337532",
-    "ingress_root_hex": "b4bba10b6de1574197c5a6a110383234f81cacc96c87dadc413de185f106a4be",
+    "data_commitment_hex": "8f2a216f5e6fc7a6fb01cd8917f2ec50617dcee7f4f39ee31daf199edfc0c317",
+    "ingress_root_hex": "028cfce7f904e2ccf7022d6ddb38e567c14e006a7ca67ae23771f3904c0da217",
     "opening": null
   },
   {
     "name": "production/thirteen-partial/end-short",
     "geometry": {
       "chunk_size": 262144,
-      "segments_per_chunk": 64
+      "segment_size": 4096
     },
     "seed": 1,
     "data_size": 3155968,
@@ -637,8 +637,8 @@
     "chunk_start": 11,
     "chunk_end": 13,
     "data_root_hex": "946aa7b2f35223b805327cc4ebba48ed57203d984f5eec4512d19abba84f8861",
-    "data_commitment_hex": "415c369adcc6a5404b317c4f85d7b7e6d0e65bc26d38944c0539a5c699337532",
-    "ingress_root_hex": "82e1a8f442f34dcdf3902dd596051f710dc5deaf5bbdba7f3cd17dbb38655f56",
+    "data_commitment_hex": "8f2a216f5e6fc7a6fb01cd8917f2ec50617dcee7f4f39ee31daf199edfc0c317",
+    "ingress_root_hex": "6fa9288f853f53bbcef4baea435de9535b9fe715eafa61d4721626ae79fe0431",
     "opening": null
   }
 ]
