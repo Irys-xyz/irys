@@ -37,7 +37,7 @@ entry = tagged_hash("irys/l1/tx-root/v1/tx-entry",
 where `data_commitment = data_commitment(geometry, data_root, data_size)`.
 The message is 85 bytes. The tagged hash uses the BIP-340 construction from
 the data-tree spec. The ledger ID makes Submit and Publish entries different.
-The consensus geometry (`chunk_size` and `segments_per_chunk`) comes from
+The consensus geometry (`chunk_size` and `segment_size`) comes from
 trusted configuration and is bound into `data_commitment`.
 
 ## Prefix commitment decision

@@ -2,7 +2,7 @@
   {
     "name": "testing-one-chunk",
     "chunk_size": 32,
-    "segments_per_chunk": 4,
+    "segment_size": 8,
     "chain_id": 7,
     "tx_id_hex": "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30",
     "data_root_hex": "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041",
@@ -11,14 +11,14 @@
     "chunk_end": 1,
     "ingress_root_hex": "333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152",
     "anchor_hex": "4445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263",
-    "commitment_hex": "3edaba5c6656f26c3334f82b74c444b21519782875e3850fb4c06bdceacac3d0",
-    "digest_hex": "a2b61e29d1db0d95b49ab15473d414240d3d72bc95d599f37cd09743955502aa",
+    "commitment_hex": "95396c37b517b4793bc0f9b8e22a7f9804d10a083bf20f2018f1446521704fc9",
+    "digest_hex": "4a83535d4cb963a86027543dfb96471b93ae14616955abd313c1e98dab9f0a93",
     "message_len": 144
   },
   {
     "name": "mainnet-partial",
     "chunk_size": 262144,
-    "segments_per_chunk": 64,
+    "segment_size": 4096,
     "chain_id": 1270,
     "tx_id_hex": "abacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9ca",
     "data_root_hex": "cdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebec",
@@ -27,14 +27,14 @@
     "chunk_end": 66055,
     "ingress_root_hex": "eff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e",
     "anchor_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
-    "commitment_hex": "354c919850c16ff064946945bf54e23c9ef7767c884839b6b94d516fa50a41a0",
-    "digest_hex": "787efa696ea7d2cb755a592ec6e30890355a4bd9ce9eb338cd4893e367055141",
+    "commitment_hex": "1ff9d209c75225b11cf02a29f333f3ce601127a7dd97b08ebf45058ec901fef7",
+    "digest_hex": "416c7df81f681d3a1f5617a91e4f83b5dac0c6319b34f12f8bc38eef570ed63f",
     "message_len": 144
   },
   {
     "name": "wide-chain-and-range",
     "chunk_size": 262144,
-    "segments_per_chunk": 64,
+    "segment_size": 4096,
     "chain_id": 72623859790382856,
     "tx_id_hex": "55565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374",
     "data_root_hex": "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485",
@@ -43,8 +43,8 @@
     "chunk_end": 2147483649,
     "ingress_root_hex": "7778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293949596",
     "anchor_hex": "88898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7",
-    "commitment_hex": "488c48954d4d781e6cb8f4bba06928319267fb14eda106fd4f1bbd526dfc157f",
-    "digest_hex": "dc76328dcf2b1874c7c861f9dee828bb1eb2b00bbf1e1afcf1c6f16f1383961e",
+    "commitment_hex": "ccd9e9599ab9889074188937be9a7ce536f0c4d67749811c9c2a47c92dffacf2",
+    "digest_hex": "81af6fb2630b1692e69e526878a75bb2c3b53a770efa35ee2f02fc9862b2cad0",
     "message_len": 144
   }
 ]

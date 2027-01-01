@@ -8,8 +8,8 @@ use rstest::rstest;
 #[test]
 fn presets_match_new() {
     // spec §2: the literals below are the mainnet and `testing()` parameter table.
-    assert_eq!(Geometry::MAINNET, Geometry::new(262_144, 64).unwrap());
-    assert_eq!(Geometry::TESTING, Geometry::new(32, 4).unwrap());
+    assert_eq!(Geometry::MAINNET, Geometry::new(262_144, 4_096).unwrap());
+    assert_eq!(Geometry::TESTING, Geometry::new(32, 8).unwrap());
     assert_eq!(Geometry::MAINNET.segment_size(), 4_096);
     assert_eq!(Geometry::MAINNET.height(), 6);
     assert_eq!(Geometry::TESTING.segment_size(), 8);
@@ -24,39 +24,52 @@ fn presets_match_new() {
 
 #[test]
 fn segments_per_chunk_of_one_is_allowed() {
-    // Any multiple of one segment. Height is 0 because `h = log2(1)` (spec §2).
+    // Any chunk with `segment_size == chunk_size` has 1 segment. Height is 0 because `h = log2(1)` (spec §2).
     const CHUNK_SIZE: u64 = 8;
-    let geometry = Geometry::new(CHUNK_SIZE, 1).unwrap();
+    let geometry = Geometry::new(CHUNK_SIZE, CHUNK_SIZE).unwrap();
     assert_eq!(geometry.height(), 0);
     assert_eq!(geometry.segment_size(), CHUNK_SIZE);
+    assert_eq!(geometry.segments_per_chunk(), 1);
 }
 
 // Rejected `Geometry::new` inputs (spec §2).
 #[rstest]
-#[case(Geometry::TESTING.chunk_size(), 0, GeometryError::SegmentsPerChunk { segments_per_chunk: 0 })]
-#[case(Geometry::TESTING.chunk_size(), 3, GeometryError::SegmentsPerChunk { segments_per_chunk: 3 })]
-#[case(
-    u64::from(MAX_SEGMENTS_PER_CHUNK) * 2,
-    MAX_SEGMENTS_PER_CHUNK * 2,
-    GeometryError::SegmentsPerChunk { segments_per_chunk: MAX_SEGMENTS_PER_CHUNK * 2 }
-)]
-#[case(0, 1, GeometryError::ChunkSizeZero)]
+#[case(0, 8, GeometryError::ChunkSizeZero)]
+#[case(Geometry::TESTING.chunk_size(), 0, GeometryError::SegmentSizeZero)]
 #[case(
     Geometry::TESTING.chunk_size() - 2,
-    Geometry::TESTING.segments_per_chunk(),
+    Geometry::TESTING.segment_size(),
     GeometryError::ChunkSizeNotMultiple {
         chunk_size: Geometry::TESTING.chunk_size() - 2,
-        segments_per_chunk: Geometry::TESTING.segments_per_chunk(),
+        segment_size: Geometry::TESTING.segment_size(),
     }
 )]
-#[case((u64::MAX / u64::from(MAX_CHUNK_COUNT)) + 1, 1, GeometryError::MaxDataSizeOverflow)]
-#[case(u64::MAX, 1, GeometryError::MaxDataSizeOverflow)]
+#[case(
+    4,
+    8,
+    GeometryError::ChunkSizeNotMultiple {
+        chunk_size: 4,
+        segment_size: 8,
+    }
+)]
+#[case(24, 8, GeometryError::SegmentsPerChunk { segments_per_chunk: 3 })]
+#[case(
+    u64::from(MAX_SEGMENTS_PER_CHUNK) * 2,
+    1,
+    GeometryError::SegmentsPerChunk { segments_per_chunk: u64::from(MAX_SEGMENTS_PER_CHUNK) * 2 }
+)]
+#[case(
+    (u64::MAX / u64::from(MAX_CHUNK_COUNT)) + 1,
+    (u64::MAX / u64::from(MAX_CHUNK_COUNT)) + 1,
+    GeometryError::MaxDataSizeOverflow
+)]
+#[case(u64::MAX, u64::MAX, GeometryError::MaxDataSizeOverflow)]
 fn geometry_new_rejects(
     #[case] chunk_size: u64,
-    #[case] segments_per_chunk: u32,
+    #[case] segment_size: u64,
     #[case] expect: GeometryError,
 ) {
-    assert_eq!(Geometry::new(chunk_size, segments_per_chunk), Err(expect));
+    assert_eq!(Geometry::new(chunk_size, segment_size), Err(expect));
 }
 
 #[test]
@@ -119,10 +132,11 @@ fn geometry_at_max_chunk_count() -> Geometry {
     let segment_count = u64::from(segments_per_chunk);
     let largest_chunk_size = u64::MAX / u64::from(MAX_CHUNK_COUNT);
     let chunk_size = largest_chunk_size - (largest_chunk_size % segment_count);
-    let geometry = Geometry::new(chunk_size, segments_per_chunk)
+    let segment_size = chunk_size / segment_count;
+    let geometry = Geometry::new(chunk_size, segment_size)
         .expect("max chunk count times this chunk size fits u64");
     assert_eq!(
-        Geometry::new(chunk_size + segment_count, segments_per_chunk),
+        Geometry::new(chunk_size + segment_count, segment_size + 1),
         Err(GeometryError::MaxDataSizeOverflow)
     );
     geometry

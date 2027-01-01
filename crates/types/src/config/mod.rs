@@ -1597,7 +1597,7 @@ mod tests {
         annual_cost_per_gb = 0.01
         decay_rate = 0.01
         chunk_size = 32
-        segments_per_chunk = 4
+        segment_size = 8
         block_migration_depth = 6
         block_tree_depth = 50
         num_chunks_in_partition = 10
@@ -2249,43 +2249,40 @@ mod tests {
         );
     }
 
-    /// A consensus file written before `segments_per_chunk` existed still loads, with
+    /// A consensus file written before `segment_size` existed still loads, with
     /// 4 KiB segments, and hashes the same as one that writes the preset value.
     #[test]
-    fn omitted_segments_per_chunk_defaults_to_4kib_segments() {
+    fn omitted_segment_size_defaults_to_4kib_segments() {
         let mainnet = ConsensusConfig::mainnet();
         let full = toml::to_string(&mainnet).expect("mainnet consensus serializes");
-        let line = format!("segments_per_chunk = {}\n", mainnet.segments_per_chunk);
+        let line = format!("segment_size = {}\n", mainnet.segment_size);
         assert_eq!(full.matches(line.as_str()).count(), 1, "{full}");
         let without = full.replace(line.as_str(), "");
 
         let parsed: ConsensusConfig =
-            toml::from_str(&without).expect("a config without segments_per_chunk loads");
+            toml::from_str(&without).expect("a config without segment_size loads");
 
-        assert_eq!(
-            parsed.chunk_size / u64::from(parsed.segments_per_chunk),
-            consensus::DEFAULT_SEGMENT_SIZE
-        );
-        assert_eq!(parsed.segments_per_chunk, mainnet.segments_per_chunk);
+        assert_eq!(parsed.segment_size, consensus::DEFAULT_SEGMENT_SIZE);
+        assert_eq!(parsed.segment_size, mainnet.segment_size);
         assert_eq!(parsed.keccak256_hash(), mainnet.keccak256_hash());
     }
 
-    /// The default is fixed for the standard chunk, so a smaller chunk that omits the
+    /// The default is 4 KiB, so a smaller chunk that omits the
     /// field is refused at load instead of running with some other segment size.
     #[test]
-    fn omitted_segments_per_chunk_fails_validation_for_a_small_chunk() {
+    fn omitted_segment_size_fails_validation_for_a_small_chunk() {
         let testing = ConsensusConfig::testing();
         let full = toml::to_string(&testing).expect("testing consensus serializes");
-        let line = format!("segments_per_chunk = {}\n", testing.segments_per_chunk);
+        let line = format!("segment_size = {}\n", testing.segment_size);
         assert_eq!(full.matches(line.as_str()).count(), 1, "{full}");
         let parsed: ConsensusConfig = toml::from_str(&full.replace(line.as_str(), ""))
-            .expect("a config without segments_per_chunk loads");
+            .expect("a config without segment_size loads");
 
         let mut node_config = NodeConfig::testing();
         *node_config.consensus.get_mut() = parsed;
         let err = Config::new_with_random_peer_id(node_config)
             .validate()
-            .expect_err("64 segments cannot split a 32-byte chunk");
+            .expect_err("4 KiB segments cannot split a 32-byte chunk");
         assert!(
             err.to_string().contains("invalid data tree geometry"),
             "got: {err}"
@@ -2301,19 +2298,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::not_power_of_two(32, 3)]
-    #[case::above_maximum(1 << 20, 512)]
+    #[case::not_power_of_two(96, 32)]
+    #[case::above_maximum(1 << 20, 2048)]
     #[case::not_a_divisor(96, 64)]
     #[case::zero(32, 0)]
     fn validate_rejects_an_invalid_data_tree_geometry(
         #[case] chunk_size: u64,
-        #[case] segments_per_chunk: u32,
+        #[case] segment_size: u64,
     ) {
         let mut node_config = NodeConfig::testing();
         {
             let consensus = node_config.consensus.get_mut();
             consensus.chunk_size = chunk_size;
-            consensus.segments_per_chunk = segments_per_chunk;
+            consensus.segment_size = segment_size;
         }
         let err = Config::new_with_random_peer_id(node_config)
             .validate()
@@ -2327,8 +2324,12 @@ mod tests {
     #[test]
     fn validate_rejects_a_chunk_larger_than_packing_supports() {
         let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().chunk_size =
-            ConsensusConfig::CHUNK_SIZE + crate::merkle::HASH_SIZE as u64;
+        let chunk_size = ConsensusConfig::CHUNK_SIZE + crate::merkle::HASH_SIZE as u64;
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.chunk_size = chunk_size;
+            consensus.segment_size = chunk_size;
+        }
         let err = Config::new_with_random_peer_id(node_config)
             .validate()
             .expect_err("packing has a fixed maximum chunk size")

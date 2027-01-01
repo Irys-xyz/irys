@@ -70,7 +70,7 @@ pub(crate) struct VectorFile<T> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct GeometryJson {
     pub chunk_size: u64,
-    pub segments_per_chunk: u32,
+    pub segment_size: u64,
 }
 
 #[derive(Debug, Deserialize)]

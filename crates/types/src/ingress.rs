@@ -763,16 +763,16 @@ mod tests {
     fn pinned_vector_signature(name: &str) -> (&'static str, &'static str) {
         match name {
             "testing-one-chunk" => (
-                "48be4d9b64dec07218243372e2af953142e53816dab37c06c892fa37a4b2c984159694332bfe7feab9ee173ad84563501dacafbe5a32ca172aadd2e919d5e7041c",
-                "ab62f83d0bda5312ad1c01f7764f17d4f24574b7a3c92e3453a9687d736ecbab",
+                "e40a9712a53a59d460fa75739268f0747dbf01227782b3ddcd14fbab1ce8a8287406226fb7b5943f9459be61b4ff5d367677e51e9e4cd1eb28bfe5d065c8f60e1b",
+                "86b0dfc0891728fe7a8de0ff7bf90699e651efae3ec16937932991b639a43747",
             ),
             "mainnet-partial" => (
-                "2d3efcbe4f942216a487089607915921097693502c89922a74450e3d5f770a7a796eeb427dcb4a7eab0bc216b8ac89eeaa2a80f9adf496c404d5acaf503ecb4b1c",
-                "07896802de5a5eeff77be86bf4bd9715c043a453521bd301c9e94ec2c2a214b7",
+                "e88781657d4b9787f4a4edaebf0ecfc90469375f9cb1f5acdeae7ff75e613f65408bb7010d3d1a772a761b378964783e4cad63d7a5f5ead706ed1b1df4f346661c",
+                "4a9e5a809b440838ad3db970e5ddd4565869c42f1b3975de2229a5f64b680ce1",
             ),
             "wide-chain-and-range" => (
-                "6fbb4f61291fc538ff85e497c412ccc63e9c72040ff3fb1efa9321baad44574d3b82772b05b52eb2b9801e7aea92084215b82fa4cc895a70a7d8429f5f2fd5e71c",
-                "d0e3f423baaa6e7fbede01b8d42722d6eccabbc579865b97ade3c3f40ae00757",
+                "23ad67744fc940c236d3db0eae825c9693fc30c66f7e70ac961084087ce194d3394b2616f53b8433c515863c99a9bca4b442fb354a0d115e96b9c8415e699baa1b",
+                "d95575a7359cb38df8ad7ad6e4e06895eccfe3ba32ded2edd2c4742f0a0014fd",
             ),
             other => panic!("no pinned signature for {other}"),
         }
@@ -791,8 +791,7 @@ mod tests {
             let name = case["name"].as_str().expect("vector name");
             let num = |k: &str| case[k].as_u64().expect("vector number");
             let hash = |k: &str| H256::from_slice(&hex::decode(case[k].as_str().unwrap()).unwrap());
-            let geometry =
-                Geometry::new(num("chunk_size"), u32::try_from(num("segments_per_chunk"))?)?;
+            let geometry = Geometry::new(num("chunk_size"), num("segment_size"))?;
             let mut proof = IngressProof::V2(IngressProofV2 {
                 signature: IrysSignature::default(),
                 tx_id: hash("tx_id_hex"),
@@ -1243,7 +1242,7 @@ mod tests {
         assert!(verify_ingress_chunk_root(&proof, 1, &path, CHAIN_ID, &f.geometry).is_err());
         assert!(verify_ingress_chunk_root(&proof, 0, &path, CHAIN_ID, &f.geometry).is_err());
         assert!(verify_ingress_chunk_root(&proof, 2, &path, 18, &f.geometry).is_err());
-        let other_geo = Geometry::new(32, 2).expect("valid geometry");
+        let other_geo = Geometry::new(32, 16).expect("valid geometry");
         assert!(verify_ingress_chunk_root(&proof, 2, &path, CHAIN_ID, &other_geo).is_err());
 
         // Root is bound to signer and range.

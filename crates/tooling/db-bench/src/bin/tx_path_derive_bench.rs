@@ -44,7 +44,7 @@ Rebuild one ledger tx path from consensus tables. Mining does not call this bina
 --prefetch LIST           Tx-header read threads per derive (rayon pool), e.g. 1,4,16,32. Default 1 (serial).
                           T>1 cold numbers are contention, not isolated cold reads.
 --chunk-size N            Ledger chunk size in bytes. Default 262144.
---segments-per-chunk N    Data-tree segments per chunk (power of 2, 1..=256). Default 64.
+--segment-size N          Data-tree segment size in bytes (divides chunk-size; quotient power of 2 in 1..=256). Default 4096.
 --ledgers LIST            publish,submit,one_year,thirty_day. Aliases: 0,1,10,20,one_month.
 --synthetic LIST          Tree widths. Default 10,100,1000,10000.
 --cold-only | --warm-only Default is both. Passing both flags is an error.
@@ -73,8 +73,7 @@ derive-real and derive-synthetic call the production derive.
 ";
 
 const DEFAULT_CHUNK: u64 = 262_144;
-const DEFAULT_SEGMENTS_PER_CHUNK: u32 =
-    irys_types::data_tree::Geometry::MAINNET.segments_per_chunk();
+const DEFAULT_SEGMENT_SIZE: u64 = irys_types::data_tree::Geometry::MAINNET.segment_size();
 const DEFAULT_SAMPLES: usize = 1000;
 const BUCKETS: [&str; 6] = ["1", "2-10", "11-100", "101-1000", "1001-10000", ">10000"];
 
@@ -91,7 +90,7 @@ struct Args {
     samples: usize,
     threads: usize,
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
     ledgers: Vec<DataLedger>,
     synthetic: Vec<usize>,
     /// Tx-header read threads per derive. 1 reads serially.
@@ -110,7 +109,7 @@ impl Default for Args {
             samples: DEFAULT_SAMPLES,
             threads: 1,
             chunk_size: DEFAULT_CHUNK,
-            segments_per_chunk: DEFAULT_SEGMENTS_PER_CHUNK,
+            segment_size: DEFAULT_SEGMENT_SIZE,
             ledgers: vec![
                 DataLedger::Publish,
                 DataLedger::Submit,
@@ -145,7 +144,7 @@ fn entry() -> eyre::Result<i32> {
         return Ok(0);
     };
     if let Some(dir) = &args.prepare {
-        let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
+        let geometry = bench_geometry(args.chunk_size, args.segment_size)?;
         prepare_fixture(dir, &geometry)?;
         return Ok(0);
     }
@@ -185,11 +184,11 @@ fn run(args: &Args) -> eyre::Result<i32> {
         return Ok(2);
     }
     println!(
-        "samples={} threads={} chunk_size={} segments_per_chunk={} cold={} warm={}",
+        "samples={} threads={} chunk_size={} segment_size={} cold={} warm={}",
         args.samples,
         args.threads,
         args.chunk_size,
-        args.segments_per_chunk,
+        args.segment_size,
         u8::from(args.cold),
         u8::from(args.warm)
     );
@@ -247,7 +246,7 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
     if selected.is_empty() {
         eyre::bail!("no migrated data txs in the selected ledgers");
     }
-    let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
+    let geometry = bench_geometry(args.chunk_size, args.segment_size)?;
     let disk = device_for(db_path);
     let mut attempted = 0_usize;
     let mut succeeded = 0_usize;
@@ -343,7 +342,7 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
         eyre::bail!("consensus DB has no tx headers");
     }
     println!("tx headers available: {}", ids.len());
-    let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
+    let geometry = bench_geometry(args.chunk_size, args.segment_size)?;
     let disk = device_for(db_path);
     let mut attempted = 0_usize;
     let mut succeeded = 0_usize;
@@ -1063,9 +1062,9 @@ fn suggested_run_args(consensus: &Path, geometry: &irys_types::data_tree::Geomet
         args.push("--chunk-size".to_owned());
         args.push(geometry.chunk_size().to_string());
     }
-    if geometry.segments_per_chunk() != DEFAULT_SEGMENTS_PER_CHUNK {
-        args.push("--segments-per-chunk".to_owned());
-        args.push(geometry.segments_per_chunk().to_string());
+    if geometry.segment_size() != DEFAULT_SEGMENT_SIZE {
+        args.push("--segment-size".to_owned());
+        args.push(geometry.segment_size().to_string());
     }
     args
 }
@@ -1115,9 +1114,9 @@ fn prepared_block(
 
 fn bench_geometry(
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
 ) -> eyre::Result<irys_types::data_tree::Geometry> {
-    irys_types::data_tree::Geometry::new(chunk_size, segments_per_chunk).map_err(eyre::Report::new)
+    irys_types::data_tree::Geometry::new(chunk_size, segment_size).map_err(eyre::Report::new)
 }
 
 fn set_fixture_ledger(
@@ -1399,9 +1398,9 @@ fn apply_flag(
             mark_once(seen, "--chunk-size")?;
             args.chunk_size = parse_int(next_value(raw, index_at, flag)?, flag)?;
         }
-        "--segments-per-chunk" => {
-            mark_once(seen, "--segments-per-chunk")?;
-            args.segments_per_chunk = parse_int(next_value(raw, index_at, flag)?, flag)?;
+        "--segment-size" => {
+            mark_once(seen, "--segment-size")?;
+            args.segment_size = parse_int(next_value(raw, index_at, flag)?, flag)?;
         }
         "--ledgers" => {
             mark_once(seen, "--ledgers")?;
@@ -1520,7 +1519,7 @@ fn validate(args: &Args) -> eyre::Result<()> {
     if args.chunk_size == 0 {
         eyre::bail!("--chunk-size must be >= 1");
     }
-    bench_geometry(args.chunk_size, args.segments_per_chunk)?;
+    bench_geometry(args.chunk_size, args.segment_size)?;
     Ok(())
 }
 
@@ -1637,7 +1636,7 @@ mod tests {
         let tmp = temp();
         let fixture_dir = tmp.path().join("custom.copy");
         let custom_geometry =
-            super::bench_geometry(super::DEFAULT_CHUNK, 32).expect("custom geometry");
+            super::bench_geometry(super::DEFAULT_CHUNK, 8192).expect("custom geometry");
         super::prepare_fixture(&fixture_dir, &custom_geometry).expect("prepare custom fixture");
 
         let db = super::open_consensus_ro(&fixture_dir.join("consensus")).expect("open ro");
@@ -1667,31 +1666,31 @@ mod tests {
     #[test]
     fn suggested_run_args_round_trip_geometry() {
         let consensus = std::path::Path::new("/tmp/fixture.copy/consensus");
-        for (chunk_size, segments_per_chunk, expect_chunk_flag, expect_seg_flag) in [
+        for (chunk_size, segment_size, expect_chunk_flag, expect_seg_flag) in [
             (
                 super::DEFAULT_CHUNK,
-                super::DEFAULT_SEGMENTS_PER_CHUNK,
+                super::DEFAULT_SEGMENT_SIZE,
                 false,
                 false,
             ),
-            (super::DEFAULT_CHUNK, 32, false, true),
-            (4096, super::DEFAULT_SEGMENTS_PER_CHUNK, true, false),
-            (32, 4, true, true),
+            (super::DEFAULT_CHUNK, 8192, false, true),
+            (8192, super::DEFAULT_SEGMENT_SIZE, true, false),
+            (32, 8, true, true),
         ] {
-            let geometry = super::bench_geometry(chunk_size, segments_per_chunk).expect("geometry");
+            let geometry = super::bench_geometry(chunk_size, segment_size).expect("geometry");
             let raw = super::suggested_run_args(consensus, &geometry);
             assert_eq!(
                 raw.iter().any(|arg| arg == "--chunk-size"),
                 expect_chunk_flag
             );
             assert_eq!(
-                raw.iter().any(|arg| arg == "--segments-per-chunk"),
+                raw.iter().any(|arg| arg == "--segment-size"),
                 expect_seg_flag
             );
             let parsed = parse_args(&raw).expect("parse").expect("not help");
             assert_eq!(parsed.db.as_deref(), Some(consensus));
             assert_eq!(parsed.samples, 30);
-            let recovered = super::bench_geometry(parsed.chunk_size, parsed.segments_per_chunk)
+            let recovered = super::bench_geometry(parsed.chunk_size, parsed.segment_size)
                 .expect("recovered geometry");
             assert_eq!(recovered, geometry);
         }
@@ -1744,8 +1743,8 @@ mod tests {
             vec!["--db", "/tmp/db", "--threads", "0"],
             vec!["--db", "/tmp/db", "--samples", "0"],
             vec!["--db", "/tmp/db", "--chunk-size", "0"],
-            vec!["--db", "/tmp/db", "--segments-per-chunk", "0"],
-            vec!["--db", "/tmp/db", "--segments-per-chunk", "3"],
+            vec!["--db", "/tmp/db", "--segment-size", "0"],
+            vec!["--db", "/tmp/db", "--segment-size", "3"],
             vec!["--db", "/tmp/a", "--db", "/tmp/b"],
             vec!["--not-a-flag"],
         ];

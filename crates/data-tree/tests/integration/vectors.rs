@@ -381,19 +381,19 @@ fn assert_printed_spec(
     for (size, expected) in [
         (
             1,
-            "9ac2e4a441ba5fece1ca2c8db6c2321e0744788ccd63428c816c4702af5e6c58",
+            "935bf5040299643912c2ffa01eb8d4b002acfdeb7dd61a64c16f83d5d5585b75",
         ),
         (
             4_096,
-            "392e170946ebb5aff3ecc678607298cf08e5cd62b941f038a37e3155eab7de00",
+            "c79f41048f75d0dc3cfa6e01c5f7ea06fa0a471b4e47d50cacde56cf6a8e00c4",
         ),
         (
             262_144,
-            "03771d7527aad6432102aa1b24bed78ed0e27ba4dc730329617c6457d1ffcc0f",
+            "61af78d4e93be67bd4e45d2a4fce36a25d713356e339eea3cbc4c49d73c54d47",
         ),
         (
             917_504,
-            "375bbe07b53acc7e00bfda59b706578e0231ff14e50fb51b30b0b7880f115539",
+            "0bb7ed0964bd31454d7711d37916acd49c1490fbf4952bc32bb9194497a525f3",
         ),
     ] {
         assert!(
@@ -409,8 +409,8 @@ fn assert_printed_spec(
         primitives.cases.iter().any(|c| matches!(
             c,
             PrimitiveCase::ChunkKey { data_size: 112, chunk_index: 3, commitment, hash, .. }
-                if commitment == "d5f274c9e26bfa600debce8ae95a51871a7f6155ad8bf0bc616c61e00eb53598"
-                    && hash == "ab410957a567e9e71fa5f8b4ce46518092103487c4f8cd9ec0e88d1091686854"
+                if commitment == "d99d15bae1ac66dfd7202f0030b47c67af1570d083107cf3d84ade67ddfcac2c"
+                    && hash == "f7ed0873826db978b90a88f979612f1e9ef716daab6ed44e20ad653d2580fc4a"
         )),
         "spec §10 chunk_key"
     );
@@ -481,43 +481,43 @@ const TESTING_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
         1,
         1,
         "dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5",
-        "5bbeeeea7fbf4174b12310a8d12987939697b1428fdd7cf5a55dca3034ddfaf8",
+        "b3dc7000f18bfcbdb4015fc98d007afd0485fb45ab5fcd3a7b9c4a60240c3938",
     ),
     (
         8,
         1,
         "7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49",
-        "0cc6fa3cf21b3bd0163e0a6735f9f68624eb6bf7ba77685d6e4198834e7df0af",
+        "4b35c67f053ea1462f864e2520650db8ad2e30fe654fe41a388313903d043177",
     ),
     (
         9,
         1,
         "d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3",
-        "c5d034b31ddc319ac3e6ba17668a97d723ad3f28945fd0e895a3ac22197516c5",
+        "a753f9297fb44782a28898579c774489c6964a6a4433b0cd80c9d0f83c89f68b",
     ),
     (
         32,
         1,
         "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
-        "2bb770531aa0350bcaf6c070eae07dad9c4c90b0372bfeb97440b4fa3f8ce34b",
+        "3d5e79e69e7b82acc71113713677abb731b36f885f163212b46b6ee967d13ccf",
     ),
     (
         33,
         2,
         "7a30db5bcdad151f8fb0d45628ad38e5cac50045d6ae4ced02756d9a934e6755",
-        "37c3053d49fd87e524445f0e62ebde3cb68f0f42bc1dd3cb3f743d88f43f7790",
+        "c31d361f742dfab9a699442ebadc8ea625d1b4f32299a0d210d4ab8578b6bbd3",
     ),
     (
         112,
         4,
         "a6f282feab927c626bb97531beaaff8fa33eaaf7ca42a0a0d2b33f5f96d3ae82",
-        "d5f274c9e26bfa600debce8ae95a51871a7f6155ad8bf0bc616c61e00eb53598",
+        "d99d15bae1ac66dfd7202f0030b47c67af1570d083107cf3d84ade67ddfcac2c",
     ),
     (
         157,
         5,
         "5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903",
-        "c1ec5696016e5db87c5a9b5246abc1a5297cf8a55b4cd4082e25fce6e51d64cc",
+        "2409c70d2e4816f7eed822010e7fe45cad3a1b745e0170f85e373034a6a01589",
     ),
 ];
 
@@ -527,55 +527,55 @@ const MAINNET_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
         1,
         1,
         "dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5",
-        "bc7ee6e7a1ca2db165abd0057e43143289d1351c1bdca292706395f1901d488b",
+        "ae300596b0587ad89d07caa496f952d7fce02c6c51b56bafcef07e2b427c78ad",
     ),
     (
         4_095,
         1,
         "d2ca8e20e74b080cfec5dab1d520269af4bcbd85b777de33359aed64254b27dc",
-        "f4401c8df4d729ac1dd5221f27c9526b53c91fc776dafba9fdb3dcecd8e6f36b",
+        "77e95b5084c5ca8cd038ad53a4b67f8f4949d23f4cd7cef4b7a2b750c288c1bf",
     ),
     (
         4_096,
         1,
         "f55095c26b395c04fe3f93bf3ff648564770b0f3b787dc66f89d22f9eca1c2e3",
-        "15d2ee7d5f6e5cc94101948782428e1ba8fa5c0010ae75d8c3afb33a796b1a73",
+        "4fcf1e2aeb67d7fa1cda95212349c46f3b9173464b0025e6eca3c7cdf2b48922",
     ),
     (
         4_097,
         1,
         "a4d17438d154b815ff1f526f73ff67b5a03fc7670e1bedc8d23d2974b6869f16",
-        "bf08f03ecdd426067d010d3a0486cd656a05b0bd6fd01a14a4d5d51be1c41dc8",
+        "b3225adc1c321b5cc67aece4d206ab80322b03cce29e0f7d81d114cfe8397a02",
     ),
     (
         262_143,
         1,
         "c843ec0da8fa1c48315f51fdc55dae90e48a9663cbd879448bcc0648ba7f3d22",
-        "9ac8618c97bd5e1785a30096dd9d64724ef143d2a7eb41c6f5f2848a01db6686",
+        "e520bb5496132f95e754e25137775387361c358bc9f1aeac6c12fd503a902e14",
     ),
     (
         262_144,
         1,
         "d775a5ca8d6b94197bfa1217233194c3edbba1984c8571383947228a6fd0c3ef",
-        "e5b42ea47fbdfd99421c5831c3c2107d34a20e8a51bcb4d4b1ad1ece95728a71",
+        "54d3a260efd37b0d0bb2cebbc94c8e25d782a701967e0ac70dfe3b041ce08202",
     ),
     (
         262_145,
         2,
         "2b44582c7a324f0af64da58a0745107bfa00e442bd984ff21e321180f15e6cf2",
-        "edbe837eda6658c0f6eb12bd2f4c7668a2a884af8a85e66567ef7af21be596c9",
+        "97923faf24873c2c01f8471f786081a08ccf141eccb6f62df402c3172376cba6",
     ),
     (
         917_504,
         4,
         "4f8056329fd6acfddfe3b0d676dfacecac76ce3b6fca403e91f31993e932baa7",
-        "d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d",
+        "2f97c8bfd1d8b44ee5678f74c0bc0a6c4fb34985b697f9077820d12ae00bbdba",
     ),
     (
         1_310_720,
         5,
         "ce139d506bd3d9486a2bad5f5a3dd44465d6aa00a0ceabbef60e1deb4552b71c",
-        "c2f6cc7b24251addc2119ce89a7c2934395dfff09deb2b1bb2180d44729135b5",
+        "cc50addb041222efae333fa097995f5a03d01275027f12b344c937e355c923b2",
     ),
 ];
 
@@ -596,7 +596,7 @@ fn assert_spec_chunk_proof(file: &VectorFile<ChunkProofCase>) {
     assert_eq!(case.proof, printed, "spec §10 n=112 chunk proof");
     assert_eq!(
         case.data_commitment,
-        "d5f274c9e26bfa600debce8ae95a51871a7f6155ad8bf0bc616c61e00eb53598"
+        "d99d15bae1ac66dfd7202f0030b47c67af1570d083107cf3d84ade67ddfcac2c"
     );
 }
 
@@ -1377,7 +1377,7 @@ fn build_upload_with_bytes(key: &UploadKey) -> (Vec<u8>, DataTree) {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct UploadKey {
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
     pattern: String,
     data_size: u64,
 }
@@ -1386,14 +1386,14 @@ impl UploadKey {
     fn new(geometry: &GeometryJson, pattern: &str, data_size: u64) -> Self {
         Self {
             chunk_size: geometry.chunk_size,
-            segments_per_chunk: geometry.segments_per_chunk,
+            segment_size: geometry.segment_size,
             pattern: pattern.to_string(),
             data_size,
         }
     }
 
     fn geometry(&self) -> Geometry {
-        Geometry::new(self.chunk_size, self.segments_per_chunk).expect("vector geometry is valid")
+        Geometry::new(self.chunk_size, self.segment_size).expect("vector geometry is valid")
     }
 }
 
@@ -1452,13 +1452,13 @@ fn segment_slice<'a>(
 }
 
 fn geometry_of(json: &GeometryJson) -> Geometry {
-    Geometry::new(json.chunk_size, json.segments_per_chunk)
+    Geometry::new(json.chunk_size, json.segment_size)
         .unwrap_or_else(|err| panic!("vector geometry: {err}"))
 }
 
 fn assert_same_geometry(json: &GeometryJson, geometry: Geometry) {
     assert_eq!(json.chunk_size, geometry.chunk_size());
-    assert_eq!(json.segments_per_chunk, geometry.segments_per_chunk());
+    assert_eq!(json.segment_size, geometry.segment_size());
 }
 
 fn error_kind(err: &VerifyError) -> &'static str {

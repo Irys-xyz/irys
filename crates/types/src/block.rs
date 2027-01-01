@@ -2873,8 +2873,8 @@ mod tests {
 
     #[test]
     fn tx_root_merklize_verify_tagged_hash_and_errors() {
-        let geom = irys_data_tree::Geometry::new(CHUNK_SZ, 4).unwrap();
-        let geom_other_seg = irys_data_tree::Geometry::new(CHUNK_SZ, 2).unwrap();
+        let geom = irys_data_tree::Geometry::new(CHUNK_SZ, CHUNK_SZ / 4).unwrap();
+        let geom_other_seg = irys_data_tree::Geometry::new(CHUNK_SZ, CHUNK_SZ / 2).unwrap();
         let geom_unit = irys_data_tree::Geometry::new(1, 1).unwrap();
         let root_of =
             |lid, txs: &[DataTransactionHeader]| Dtl::merklize_tx_root(lid, txs, &geom).unwrap().0;
@@ -2900,7 +2900,7 @@ mod tests {
             Dtl::tx_entry_hash(lid, &tx, &geom),
             H256(crate::hash_sha256(&preimage))
         );
-        // Different segments_per_chunk yields a different tx_entry_hash even with identical chunk_size.
+        // Different segment_size yields a different tx_entry_hash even with identical chunk_size.
         assert_ne!(
             Dtl::tx_entry_hash(lid, &tx, &geom),
             Dtl::tx_entry_hash(lid, &tx, &geom_other_seg)
@@ -2931,7 +2931,7 @@ mod tests {
         }
         assert_eq!(off, total_width);
 
-        // Commits to prefix_size, metadata_format, data_root, segments_per_chunk, and ledger_id; matches compute_tx_root.
+        // Commits to prefix_size, metadata_format, data_root, segment_size, and ledger_id; matches compute_tx_root.
         let (a, b, c) = (receipt_tx(1, 256), receipt_tx(2, 512), receipt_tx(3, 300));
         let base_root = root_of(0, &[a.clone(), b.clone()]);
         for edit in [

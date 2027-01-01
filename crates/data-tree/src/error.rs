@@ -8,25 +8,28 @@ use thiserror::Error;
 /// `Geometry::new` rejected a parameter set (spec §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum GeometryError {
-    /// `segments_per_chunk` must be a power of two in `1..=MAX_SEGMENTS_PER_CHUNK`.
-    #[error(
-        "segments_per_chunk {segments_per_chunk} must be a power of two in 1..={max_segments_per_chunk}",
-        max_segments_per_chunk = crate::geometry::MAX_SEGMENTS_PER_CHUNK
-    )]
-    SegmentsPerChunk {
-        /// Rejected value.
-        segments_per_chunk: u32,
-    },
     /// `chunk_size` is 0.
     #[error("chunk_size must be greater than 0")]
     ChunkSizeZero,
-    /// `chunk_size` is not divisible by `segments_per_chunk`.
-    #[error("chunk_size {chunk_size} is not divisible by segments_per_chunk {segments_per_chunk}")]
+    /// `segment_size` is 0.
+    #[error("segment_size must be greater than 0")]
+    SegmentSizeZero,
+    /// `chunk_size` is not divisible by `segment_size`.
+    #[error("chunk_size {chunk_size} is not divisible by segment_size {segment_size}")]
     ChunkSizeNotMultiple {
         /// Rejected chunk size.
         chunk_size: u64,
-        /// Rejected segments per chunk.
-        segments_per_chunk: u32,
+        /// Rejected segment size.
+        segment_size: u64,
+    },
+    /// Derived `segments_per_chunk = chunk_size / segment_size` must be a power of two in `1..=MAX_SEGMENTS_PER_CHUNK`.
+    #[error(
+        "segments_per_chunk {segments_per_chunk} (chunk_size / segment_size) must be a power of two in 1..={max_segments_per_chunk}",
+        max_segments_per_chunk = crate::geometry::MAX_SEGMENTS_PER_CHUNK
+    )]
+    SegmentsPerChunk {
+        /// Rejected derived value (`chunk_size / segment_size`).
+        segments_per_chunk: u64,
     },
     /// `MAX_CHUNK_COUNT * chunk_size` does not fit in `u64`.
     #[error("MAX_CHUNK_COUNT * chunk_size does not fit in u64")]

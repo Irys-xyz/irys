@@ -14,57 +14,63 @@ pub const MAX_CHUNK_COUNT: u32 = u32::MAX;
 /// Mainnet and testnet chunk size, 256 KiB (spec §2).
 const MAINNET_CHUNK_SIZE: u64 = 262_144;
 
-/// Mainnet and testnet segments per chunk (spec §2).
-const MAINNET_SEGMENTS_PER_CHUNK: u32 = 64;
+/// Mainnet and testnet segment size, 4 KiB (spec §2).
+const MAINNET_SEGMENT_SIZE: u64 = 4_096;
 
 /// `testing()` chunk size (spec §2). Not the hash width: a test chunk happens to
 /// be 32 bytes as well.
 const TESTING_CHUNK_SIZE: u64 = 32;
 
-/// `testing()` segments per chunk (spec §2).
-const TESTING_SEGMENTS_PER_CHUNK: u32 = 4;
+/// `testing()` segment size, 8 bytes (spec §2).
+const TESTING_SEGMENT_SIZE: u64 = 8;
 
-/// Validated `(chunk_size, segments_per_chunk)`.
+/// Validated `(chunk_size, segment_size)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
 }
 
 impl Geometry {
-    /// Mainnet and testnet: 256 KiB chunks and 64 segments.
-    pub const MAINNET: Self = Self::from_parts(MAINNET_CHUNK_SIZE, MAINNET_SEGMENTS_PER_CHUNK);
+    /// Mainnet and testnet: 256 KiB chunks and 4 KiB segments (64 segments per chunk).
+    pub const MAINNET: Self = Self::from_parts(MAINNET_CHUNK_SIZE, MAINNET_SEGMENT_SIZE);
 
-    /// `testing()`: 32-byte chunks and 4 segments.
-    pub const TESTING: Self = Self::from_parts(TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK);
+    /// `testing()`: 32-byte chunks and 8-byte segments (4 segments per chunk).
+    pub const TESTING: Self = Self::from_parts(TESTING_CHUNK_SIZE, TESTING_SEGMENT_SIZE);
 
     /// Accept a geometry or say which rule failed (spec §2).
     ///
-    /// `segments_per_chunk` may be 1. The lower bound of 2 is a consumer
-    /// rule (spec §2); this crate does not make it.
-    pub const fn new(chunk_size: u64, segments_per_chunk: u32) -> Result<Self, GeometryError> {
-        if segments_per_chunk > MAX_SEGMENTS_PER_CHUNK || !segments_per_chunk.is_power_of_two() {
-            return Err(GeometryError::SegmentsPerChunk { segments_per_chunk });
-        }
+    /// `chunk_size / segment_size` (`segments_per_chunk`) may be 1. The lower bound of 2 is a
+    /// consumer rule (spec §2); this crate does not make it.
+    pub const fn new(chunk_size: u64, segment_size: u64) -> Result<Self, GeometryError> {
         if chunk_size == 0 {
             return Err(GeometryError::ChunkSizeZero);
         }
-        if !chunk_size.is_multiple_of(segments_per_chunk as u64) {
+        if segment_size == 0 {
+            return Err(GeometryError::SegmentSizeZero);
+        }
+        if !chunk_size.is_multiple_of(segment_size) {
             return Err(GeometryError::ChunkSizeNotMultiple {
                 chunk_size,
-                segments_per_chunk,
+                segment_size,
             });
+        }
+        let segments_per_chunk = chunk_size / segment_size;
+        if segments_per_chunk > MAX_SEGMENTS_PER_CHUNK as u64
+            || !segments_per_chunk.is_power_of_two()
+        {
+            return Err(GeometryError::SegmentsPerChunk { segments_per_chunk });
         }
         if chunk_size.checked_mul(MAX_CHUNK_COUNT as u64).is_none() {
             return Err(GeometryError::MaxDataSizeOverflow);
         }
-        Ok(Self::from_parts(chunk_size, segments_per_chunk))
+        Ok(Self::from_parts(chunk_size, segment_size))
     }
 
-    const fn from_parts(chunk_size: u64, segments_per_chunk: u32) -> Self {
+    const fn from_parts(chunk_size: u64, segment_size: u64) -> Self {
         Self {
             chunk_size,
-            segments_per_chunk,
+            segment_size,
         }
     }
 
@@ -73,20 +79,20 @@ impl Geometry {
         self.chunk_size
     }
 
-    /// Leaves in one chunk subtree. A power of two in `1..=MAX_SEGMENTS_PER_CHUNK`.
-    pub const fn segments_per_chunk(&self) -> u32 {
-        self.segments_per_chunk
+    /// Byte length of one full segment.
+    pub const fn segment_size(&self) -> u64 {
+        self.segment_size
     }
 
-    /// `chunk_size / segments_per_chunk`.
-    pub const fn segment_size(&self) -> u64 {
-        self.chunk_size / (self.segments_per_chunk as u64)
+    /// Leaves in one chunk subtree (`chunk_size / segment_size`). A power of two in `1..=MAX_SEGMENTS_PER_CHUNK`.
+    pub const fn segments_per_chunk(&self) -> u32 {
+        (self.chunk_size / self.segment_size) as u32
     }
 
     /// `h = log2(segments_per_chunk)`, the height of a chunk subtree (spec §2).
     pub const fn height(&self) -> u32 {
         // `segments_per_chunk` is a power of two, so `trailing_zeros` is `log2`.
-        self.segments_per_chunk.trailing_zeros()
+        self.segments_per_chunk().trailing_zeros()
     }
 
     /// `MAX_CHUNK_COUNT * chunk_size`. The product fits in `u64`.
@@ -175,10 +181,11 @@ impl Geometry {
                 chunk_count,
             });
         }
-        if segment_index >= self.segments_per_chunk {
+        let segments_per_chunk = self.segments_per_chunk();
+        if segment_index >= segments_per_chunk {
             return Err(SizeError::SegmentIndexOutOfRange {
                 segment_index,
-                segments_per_chunk: self.segments_per_chunk,
+                segments_per_chunk,
             });
         }
         let segment_size = self.segment_size();

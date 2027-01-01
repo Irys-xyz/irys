@@ -189,7 +189,7 @@ pub struct TxRootEntry {
     /// Transaction identifier. Included in the entry hash.
     pub tx_id: [u8; HASH_SIZE],
     /// Data commitment (`data_commitment(geometry, data_root, data_size)`),
-    /// binding `data_root`, `data_size`, `chunk_size`, and `segments_per_chunk`.
+    /// binding `data_root`, `data_size`, `chunk_size`, and `segment_size`.
     /// Included in the entry hash.
     pub data_commitment: DataCommitment,
     /// Raw transaction data size. Included in the entry hash.
@@ -199,7 +199,7 @@ pub struct TxRootEntry {
     /// Prefix metadata format. Included in the entry hash.
     pub metadata_format: u8,
     /// Consensus chunk size used to derive the `TxRootTree` leaf width.
-    /// Geometry (`chunk_size` and `segments_per_chunk`) is committed via
+    /// Geometry (`chunk_size` and `segment_size`) is committed via
     /// `data_commitment`.
     pub chunk_size: u64,
 }
@@ -414,25 +414,21 @@ pub fn ingress_root(
     ))
 }
 
-/// Tagged hash of `data_root ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC)` (spec §3, §4).
+/// Tagged hash of `data_root ‖ be64(n) ‖ be64(chunk_size) ‖ be64(segment_size)` (spec §3, §4).
 ///
 /// A commitment has its own tag. Thus, a commitment cannot have the same hash
-/// form as an internal tree node. `Geometry::new` caps `segments_per_chunk` at
-/// [`MAX_SEGMENTS_PER_CHUNK`](crate::geometry::MAX_SEGMENTS_PER_CHUNK), so the
-/// `be16` write does not truncate.
+/// form as an internal tree node.
 ///
 /// `n` is `data_size`. Any `u64` is accepted: this function does not
 /// range-check it.
 pub fn data_commitment(geometry: &Geometry, root: &DataRoot, data_size: u64) -> DataCommitment {
-    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
-        .expect("segments_per_chunk fits be16: Geometry::new caps it at MAX_SEGMENTS_PER_CHUNK");
     DataCommitment::from(digest(
         TreeDomainTag::DataCommitment,
         &[
             root.as_bytes(),
             &data_size.to_be_bytes(),
             &geometry.chunk_size().to_be_bytes(),
-            &segments_per_chunk.to_be_bytes(),
+            &geometry.segment_size().to_be_bytes(),
         ],
     ))
 }

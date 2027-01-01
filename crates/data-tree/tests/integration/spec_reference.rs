@@ -108,12 +108,12 @@ struct VectorFile<T> {
 #[derive(Deserialize, Clone, Copy)]
 struct GeometryJson {
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
 }
 
 impl GeometryJson {
     fn to_ref(self) -> Geometry {
-        Geometry::new(self.chunk_size, self.segments_per_chunk).expect("vector geometry")
+        Geometry::new(self.chunk_size, self.segment_size).expect("vector geometry")
     }
 }
 
@@ -222,7 +222,7 @@ struct IngressCase {
 struct IngressProofSignatureCase {
     name: String,
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
     chain_id: u64,
     tx_id_hex: String,
     data_root_hex: String,
@@ -394,13 +394,13 @@ impl PatternUpload {
 /// (spec §4), so repeating pattern chunks in a 1 GiB upload are hashed once per phase.
 #[derive(Default)]
 struct UploadSet {
-    roots: HashMap<(u64, u32, bool, u64, usize), Hash>,
-    uploads: HashMap<(u64, u32, String, u64), PatternUpload>,
+    roots: HashMap<(u64, u64, bool, u64, usize), Hash>,
+    uploads: HashMap<(u64, u64, String, u64), PatternUpload>,
 }
 
 impl UploadSet {
     fn get(&mut self, gj: GeometryJson, pattern: &str, n: u64) -> &PatternUpload {
-        let key = (gj.chunk_size, gj.segments_per_chunk, pattern.to_string(), n);
+        let key = (gj.chunk_size, gj.segment_size, pattern.to_string(), n);
         let Self { roots, uploads } = self;
         uploads.entry(key).or_insert_with(|| {
             let g = gj.to_ref();
@@ -413,13 +413,7 @@ impl UploadSet {
                     } else {
                         0
                     };
-                    let rkey = (
-                        g.chunk_size,
-                        g.segments_per_chunk,
-                        pattern == MOD251,
-                        phase,
-                        len,
-                    );
+                    let rkey = (g.chunk_size, g.segment_size, pattern == MOD251, phase, len);
                     *roots.entry(rkey).or_insert_with(|| {
                         reference::chunk_root(&g, &pattern_bytes(pattern, start, len))
                     })
@@ -678,7 +672,7 @@ fn reference_matches_ingress_and_signature_vectors() {
     assert_eq!(sigs.len(), 3);
     for c in &sigs {
         assert_eq!(c.message_len, 144, "{}", c.name);
-        let g = Geometry::new(c.chunk_size, c.segments_per_chunk).expect("geometry");
+        let g = Geometry::new(c.chunk_size, c.segment_size).expect("geometry");
         let com = reference::data_commitment(&g, &hash_of(&c.data_root_hex), c.data_size);
         assert_hex(&com, &c.commitment_hex, &c.name);
         let d = reference::ingress_proof_signing_digest(
@@ -706,16 +700,16 @@ fn reference_rederives_every_printed_ingress_value() {
     );
     for (g, exp_chunk, exp_range, exp_root) in [
         (
-            Geometry::new(32, 4).unwrap(),
+            Geometry::new(32, 8).unwrap(),
             "6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180",
             "d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c",
-            "740efa5e6cd42a88ed78922d2442cb3789e465ffc66d0304a6c9ab9f8a104455",
+            "dccce71f8e10abac571363c36aa4e3cb3e820fb4fc8d14cd54c58dece80adb01",
         ),
         (
-            Geometry::new(262_144, 64).unwrap(),
+            Geometry::new(262_144, 4_096).unwrap(),
             "53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89",
             "4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b",
-            "d533674cd70f698dadf3bb541104f7e35a34d4b7091f3bf16d49a567201698b2",
+            "4ce9516e2adbc5f3b644f94d71ae76ea4e1cae3f468007aabb4328d7b56be749",
         ),
     ] {
         let (n, cs) = (g.chunk_size + 1, to_usize(g.chunk_size));
@@ -1086,9 +1080,9 @@ mod differential {
 
     /// spec §2 mainnet and testing geometries.
     const MAINNET_CHUNK_SIZE: u64 = 262_144;
-    const MAINNET_SEGMENTS_PER_CHUNK: u32 = 64;
+    const MAINNET_SEGMENT_SIZE: u64 = 4_096;
     const TESTING_CHUNK_SIZE: u64 = 32;
-    const TESTING_SEGMENTS_PER_CHUNK: u32 = 4;
+    const TESTING_SEGMENT_SIZE: u64 = 8;
 
     /// Chunk counts for which `depth(c, C)` is compared.
     const DEPTH_CHUNK_COUNT_LIMIT: u32 = 130;
@@ -1104,10 +1098,10 @@ mod differential {
     }
 
     impl Pair {
-        fn new(cs: u64, spc: u32) -> Self {
+        fn new(cs: u64, seg_size: u64) -> Self {
             Self {
-                g: Geometry::new(cs, spc).expect("ref geometry"),
-                cg: CrateGeometry::new(cs, spc).expect("crate geometry"),
+                g: Geometry::new(cs, seg_size).expect("ref geometry"),
+                cg: CrateGeometry::new(cs, seg_size).expect("crate geometry"),
             }
         }
 
@@ -1144,8 +1138,8 @@ mod differential {
         ) -> Result<(), Rejection> {
             let anchored = DataCommitment::from(*com);
             let ctx = format!(
-                "cs={} spc={} {} {}: n={} c={} j={:?}",
-                self.g.chunk_size, self.g.segments_per_chunk, i.what, i.detail, i.n, i.c, i.j
+                "cs={} seg={} {} {}: n={} c={} j={:?}",
+                self.g.chunk_size, self.g.segment_size, i.what, i.detail, i.n, i.c, i.j
             );
             let (oracle, actual) = match i.j {
                 None => (
@@ -1645,11 +1639,11 @@ mod differential {
         ];
 
         let mut roots_by_geometry = Vec::new();
-        for (cs, spc) in [
-            (TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK),
-            (TESTING_CHUNK_SIZE, 2),
+        for (cs, seg_size) in [
+            (TESTING_CHUNK_SIZE, TESTING_SEGMENT_SIZE),
+            (TESTING_CHUNK_SIZE, 16),
         ] {
-            let pair = Pair::new(cs, spc);
+            let pair = Pair::new(cs, seg_size);
             let g = &pair.g;
 
             let mut crate_entries = Vec::with_capacity(txs.len());
@@ -1696,7 +1690,7 @@ mod differential {
                 });
             }
 
-            let label = format!("cs={cs} spc={spc}");
+            let label = format!("cs={cs} seg={seg_size}");
             roots_by_geometry.push(assert_tx_root_matches_reference(
                 &crate_entries,
                 &ref_leaves,
@@ -1704,7 +1698,7 @@ mod differential {
             ));
         }
 
-        // Changing segments_per_chunk with identical raw bytes must produce a distinct tx_root.
+        // Changing segment_size with identical raw bytes must produce a distinct tx_root.
         assert_ne!(roots_by_geometry[0], roots_by_geometry[1]);
     }
 
@@ -1716,19 +1710,20 @@ mod differential {
     }
 
     #[rstest]
-    #[case::testing(TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK, GeometryPlan::AllSmall)]
-    #[case::one_segment(8, 1, GeometryPlan::AllSmall)]
-    #[case::two_segments(64, 2, GeometryPlan::DenseThenBoundary)]
+    #[case::testing(TESTING_CHUNK_SIZE, TESTING_SEGMENT_SIZE, GeometryPlan::AllSmall)]
+    #[case::one_segment(8, 8, GeometryPlan::AllSmall)]
+    #[case::two_segments(64, 32, GeometryPlan::DenseThenBoundary)]
     // A chunk size that is not a power of two: 8 segments of 3 bytes.
-    #[case::eight_segments(24, 8, GeometryPlan::DenseThenBoundary)]
+    #[case::eight_segments(24, 3, GeometryPlan::DenseThenBoundary)]
     // 256 segments of 1 byte: segment edges near both ends and middle of first two chunks.
-    #[case::max_segments(256, 256, GeometryPlan::MaxSegments)]
-    #[case::mainnet(MAINNET_CHUNK_SIZE, MAINNET_SEGMENTS_PER_CHUNK, GeometryPlan::Mainnet)]
+    #[case::max_segments(256, 1, GeometryPlan::MaxSegments)]
+    #[case::mainnet(MAINNET_CHUNK_SIZE, MAINNET_SEGMENT_SIZE, GeometryPlan::Mainnet)]
     fn reference_matches_crate_across_geometries(
         #[case] cs: u64,
-        #[case] spc: u32,
+        #[case] seg_size: u64,
         #[case] kind: GeometryPlan,
     ) {
+        let spc = u32::try_from(cs / seg_size).expect("spc fits u32");
         let plan = match kind {
             GeometryPlan::AllSmall => Plan {
                 sizes: (1..=cs * SMALL_GEOMETRY_CHUNK_LIMIT).collect(),
@@ -1765,7 +1760,7 @@ mod differential {
                 }
             }
         };
-        let pair = Pair::new(cs, spc);
+        let pair = Pair::new(cs, seg_size);
         if matches!(kind, GeometryPlan::Mainnet) {
             assert_eq!(pair.cg, CrateGeometry::MAINNET);
         }
@@ -1780,7 +1775,7 @@ mod differential {
     fn reference_matches_crate_on_geometry_and_depth() {
         assert_eq!(
             CrateGeometry::TESTING,
-            CrateGeometry::new(TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK).unwrap()
+            CrateGeometry::new(TESTING_CHUNK_SIZE, TESTING_SEGMENT_SIZE).unwrap()
         );
         for cc in 1..=DEPTH_CHUNK_COUNT_LIMIT {
             for c in 0..cc {

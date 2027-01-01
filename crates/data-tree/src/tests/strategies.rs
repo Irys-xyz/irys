@@ -156,16 +156,17 @@ pub(super) fn any_geometry() -> impl Strategy<Value = Geometry> {
 /// Parameters [`Geometry::new`] must reject (spec §2). Each arm breaks one rule.
 #[derive(Debug, Clone)]
 pub(super) struct RejectedGeometry {
-    /// Candidate `chunk_size`. May be 0 or not a multiple of the segment count.
+    /// Candidate `chunk_size`. May be 0 or not a multiple of `segment_size`.
     pub chunk_size: u64,
-    /// Candidate `segments_per_chunk`. May be outside the power-of-two range.
-    pub segments_per_chunk: u32,
+    /// Candidate `segment_size`. May be 0, not divide `chunk_size`, or yield invalid `segments_per_chunk`.
+    pub segment_size: u64,
 }
 
 pub(super) fn rejected_geometry() -> impl Strategy<Value = RejectedGeometry> {
     prop_oneof![
         3 => bad_segments_per_chunk(),
         2 => zero_chunk_size(),
+        2 => zero_segment_size(),
         3 => chunk_size_not_multiple(),
         3 => product_overflows(),
     ]
@@ -434,33 +435,32 @@ fn any_segments_per_chunk() -> impl Strategy<Value = u32> {
 }
 
 fn one_segment_geometry() -> impl Strategy<Value = Geometry> {
-    // `segments_per_chunk = 1`. Height is `log2(1) = 0` (spec §2).
+    // `segments_per_chunk = 1` (`segment_size == chunk_size`). Height is `log2(1) = 0` (spec §2).
     const ONE_SEGMENT: u32 = 1;
     chunk_size_choices(ONE_SEGMENT).prop_map(move |chunk_size| {
-        Geometry::new(chunk_size, ONE_SEGMENT).expect("one segment and a fitting chunk size")
+        Geometry::new(chunk_size, chunk_size).expect("one segment and a fitting chunk size")
     })
 }
 
 fn max_segments_geometry() -> impl Strategy<Value = Geometry> {
     chunk_size_choices(MAX_SEGMENTS_PER_CHUNK).prop_map(|chunk_size| {
-        Geometry::new(chunk_size, MAX_SEGMENTS_PER_CHUNK)
+        Geometry::new(chunk_size, chunk_size / u64::from(MAX_SEGMENTS_PER_CHUNK))
             .expect("max segments and a fitting chunk size")
     })
 }
 
 fn one_byte_segment_geometry() -> impl Strategy<Value = Geometry> {
-    // `chunk_size == segments_per_chunk`, so each segment is one byte (spec §2).
+    // `segment_size == 1`, so `chunk_size == segments_per_chunk` (spec §2).
     any_segments_per_chunk().prop_map(|segments_per_chunk| {
         let chunk_size = u64::from(segments_per_chunk);
-        Geometry::new(chunk_size, segments_per_chunk)
-            .expect("one-byte segments fit: segments_per_chunk <= 256")
+        Geometry::new(chunk_size, 1).expect("one-byte segments fit: segments_per_chunk <= 256")
     })
 }
 
 fn one_chunk_geometry() -> impl Strategy<Value = Geometry> {
     any_segments_per_chunk().prop_flat_map(|segments_per_chunk| {
         chunk_size_choices(segments_per_chunk).prop_map(move |chunk_size| {
-            Geometry::new(chunk_size, segments_per_chunk)
+            Geometry::new(chunk_size, chunk_size / u64::from(segments_per_chunk))
                 .expect("a multiple of segments_per_chunk within the tree bound")
         })
     })
@@ -471,7 +471,7 @@ fn largest_product_geometry() -> impl Strategy<Value = Geometry> {
     // product with `MAX_CHUNK_COUNT` still fits `u64` (spec §2).
     any_segments_per_chunk().prop_map(|segments_per_chunk| {
         let chunk_size = largest_chunk_size(segments_per_chunk);
-        Geometry::new(chunk_size, segments_per_chunk)
+        Geometry::new(chunk_size, chunk_size / u64::from(segments_per_chunk))
             .expect("largest fitting chunk size is accepted")
     })
 }
@@ -481,8 +481,8 @@ fn uniform_geometry() -> impl Strategy<Value = Geometry> {
         let segment_count = u64::from(segments_per_chunk);
         let largest = largest_chunk_size(segments_per_chunk);
         let max_factor = largest / segment_count;
-        (1_u64..=max_factor).prop_map(move |factor| {
-            Geometry::new(factor * segment_count, segments_per_chunk)
+        (1_u64..=max_factor).prop_map(move |segment_size| {
+            Geometry::new(segment_size * segment_count, segment_size)
                 .expect("factor is at most the largest that fits")
         })
     })
@@ -517,12 +517,19 @@ fn largest_chunk_size(segments_per_chunk: u32) -> u64 {
 }
 
 fn bad_segments_per_chunk() -> impl Strategy<Value = RejectedGeometry> {
-    (rejected_segments_per_chunk(), edge_biased_u64()).prop_map(
-        |(segments_per_chunk, chunk_size)| RejectedGeometry {
-            chunk_size,
-            segments_per_chunk,
-        },
-    )
+    (rejected_segments_per_chunk(), 1_u64..=1024).prop_map(|(segments_per_chunk, segment_size)| {
+        let spc = u64::from(segments_per_chunk);
+        let chunk_size = spc.saturating_mul(segment_size);
+        let actual_seg = if chunk_size == u64::MAX {
+            1
+        } else {
+            segment_size
+        };
+        RejectedGeometry {
+            chunk_size: spc.checked_mul(actual_seg).unwrap_or(spc),
+            segment_size: actual_seg,
+        }
+    })
 }
 
 fn rejected_segments_per_chunk() -> impl Strategy<Value = u32> {
@@ -531,7 +538,6 @@ fn rejected_segments_per_chunk() -> impl Strategy<Value = u32> {
     let in_range_not_power = (1_u32..=MAX_SEGMENTS_PER_CHUNK)
         .prop_filter("power of two", |value| !value.is_power_of_two());
     prop_oneof![
-        EXTREME_VALUE_WEIGHT => Just(0_u32),
         EXTREME_VALUE_WEIGHT => Just(MAX_SEGMENTS_PER_CHUNK + 1),
         EXTREME_VALUE_WEIGHT => Just(u32::MAX),
         POWER_OF_TWO_WEIGHT => in_range_not_power,
@@ -540,44 +546,43 @@ fn rejected_segments_per_chunk() -> impl Strategy<Value = u32> {
 }
 
 fn zero_chunk_size() -> impl Strategy<Value = RejectedGeometry> {
-    any_segments_per_chunk().prop_map(|segments_per_chunk| RejectedGeometry {
+    edge_biased_u64().prop_map(|segment_size| RejectedGeometry {
         chunk_size: 0,
-        segments_per_chunk,
+        segment_size,
+    })
+}
+
+fn zero_segment_size() -> impl Strategy<Value = RejectedGeometry> {
+    edge_biased_u64().prop_map(|chunk_size| RejectedGeometry {
+        chunk_size,
+        segment_size: 0,
     })
 }
 
 fn chunk_size_not_multiple() -> impl Strategy<Value = RejectedGeometry> {
-    (segments_per_chunk_at_least_two(), edge_biased_u64()).prop_map(
-        |(segments_per_chunk, quotient)| {
-            let segment_count = u64::from(segments_per_chunk);
-            // Remainder is in `1..segment_count`, so `chunk_size` is not a multiple.
-            let remainder = 1 + (quotient % (segment_count - 1));
-            let chunk_size = match quotient.checked_mul(segment_count) {
-                Some(base) => base.checked_add(remainder).unwrap_or(remainder),
-                None => remainder,
-            };
-            debug_assert_ne!(chunk_size % segment_count, 0);
-            debug_assert_ne!(chunk_size, 0);
-            RejectedGeometry {
-                chunk_size,
-                segments_per_chunk,
-            }
-        },
-    )
-}
-
-fn segments_per_chunk_at_least_two() -> impl Strategy<Value = u32> {
-    // Shifts `1..=log2(MAX)` are `2, 4, ..., MAX_SEGMENTS_PER_CHUNK`.
-    let max_shift = MAX_SEGMENTS_PER_CHUNK.trailing_zeros();
-    (1..=max_shift).prop_map(|shift| 1_u32 << shift)
+    (2_u64..=4096, edge_biased_u64()).prop_map(|(segment_size, quotient)| {
+        // Remainder is in `1..segment_size`, so `chunk_size` is not a multiple.
+        let remainder = 1 + (quotient % (segment_size - 1));
+        let chunk_size = match quotient.checked_mul(segment_size) {
+            Some(base) => base.checked_add(remainder).unwrap_or(remainder),
+            None => remainder,
+        };
+        debug_assert_ne!(chunk_size % segment_size, 0);
+        debug_assert_ne!(chunk_size, 0);
+        RejectedGeometry {
+            chunk_size,
+            segment_size,
+        }
+    })
 }
 
 fn product_overflows() -> impl Strategy<Value = RejectedGeometry> {
     (any_segments_per_chunk(), edge_biased_u64()).prop_map(|(segments_per_chunk, seed)| {
         let chunk_size = overflowing_chunk_size(segments_per_chunk, seed);
+        let segment_size = chunk_size / u64::from(segments_per_chunk);
         RejectedGeometry {
             chunk_size,
-            segments_per_chunk,
+            segment_size,
         }
     })
 }
@@ -716,7 +721,7 @@ fn biased_length_up_to(lengths: Vec<usize>, uniform_max: usize) -> impl Strategy
 fn small_geometry() -> impl Strategy<Value = Geometry> {
     let testing_shape = Geometry::new(
         Geometry::TESTING.chunk_size(),
-        Geometry::TESTING.segments_per_chunk(),
+        Geometry::TESTING.segment_size(),
     )
     .expect("testing chunk size with the honest chunk cap");
     prop_oneof![
@@ -736,7 +741,7 @@ fn varied_small_geometry() -> impl Strategy<Value = Geometry> {
             UNIFORM_GEOMETRY_WEIGHT => 1_u64..=max_segment_size,
         ]
         .prop_map(move |segment_size| {
-            Geometry::new(segment_count * segment_size, segments_per_chunk)
+            Geometry::new(segment_count * segment_size, segment_size)
                 .expect("small geometry fits the byte cap and u64")
         })
     })

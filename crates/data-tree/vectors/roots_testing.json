@@ -1,8 +1,8 @@
 {
-  "description": "Testing-geometry roots (spec §10): chunk_size 32, segments_per_chunk 4. Bytes are mod251, the pattern of the printed root table. The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_root, and data_commitment.",
+  "description": "Testing-geometry roots (spec §10): chunk_size 32, segment_size 8. Bytes are mod251, the pattern of the printed root table. The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_root, and data_commitment.",
   "geometry": {
     "chunk_size": 32,
-    "segments_per_chunk": 4
+    "segment_size": 8
   },
   "cases": [
     {
@@ -16,7 +16,7 @@
         "dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5"
       ],
       "data_root": "dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5",
-      "data_commitment": "5bbeeeea7fbf4174b12310a8d12987939697b1428fdd7cf5a55dca3034ddfaf8"
+      "data_commitment": "b3dc7000f18bfcbdb4015fc98d007afd0485fb45ab5fcd3a7b9c4a60240c3938"
     },
     {
       "pattern": "mod251",
@@ -29,7 +29,7 @@
         "7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49"
       ],
       "data_root": "7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49",
-      "data_commitment": "0cc6fa3cf21b3bd0163e0a6735f9f68624eb6bf7ba77685d6e4198834e7df0af"
+      "data_commitment": "4b35c67f053ea1462f864e2520650db8ad2e30fe654fe41a388313903d043177"
     },
     {
       "pattern": "mod251",
@@ -42,7 +42,7 @@
         "d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3"
       ],
       "data_root": "d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3",
-      "data_commitment": "c5d034b31ddc319ac3e6ba17668a97d723ad3f28945fd0e895a3ac22197516c5"
+      "data_commitment": "a753f9297fb44782a28898579c774489c6964a6a4433b0cd80c9d0f83c89f68b"
     },
     {
       "pattern": "mod251",
@@ -55,7 +55,7 @@
         "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d"
       ],
       "data_root": "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
-      "data_commitment": "2bb770531aa0350bcaf6c070eae07dad9c4c90b0372bfeb97440b4fa3f8ce34b"
+      "data_commitment": "3d5e79e69e7b82acc71113713677abb731b36f885f163212b46b6ee967d13ccf"
     },
     {
       "pattern": "mod251",
@@ -70,7 +70,7 @@
         "a6de7c550625fa4809f167086ec74cc0246eba95efa45dbc647bc94ff415dadb"
       ],
       "data_root": "7a30db5bcdad151f8fb0d45628ad38e5cac50045d6ae4ced02756d9a934e6755",
-      "data_commitment": "37c3053d49fd87e524445f0e62ebde3cb68f0f42bc1dd3cb3f743d88f43f7790"
+      "data_commitment": "c31d361f742dfab9a699442ebadc8ea625d1b4f32299a0d210d4ab8578b6bbd3"
     },
     {
       "pattern": "mod251",
@@ -89,7 +89,7 @@
         "0171795a70e762f8faf1d79ca15438c7846419c3f5611e240182b1c1279c953a"
       ],
       "data_root": "a6f282feab927c626bb97531beaaff8fa33eaaf7ca42a0a0d2b33f5f96d3ae82",
-      "data_commitment": "d5f274c9e26bfa600debce8ae95a51871a7f6155ad8bf0bc616c61e00eb53598"
+      "data_commitment": "d99d15bae1ac66dfd7202f0030b47c67af1570d083107cf3d84ade67ddfcac2c"
     },
     {
       "pattern": "mod251",
@@ -110,7 +110,7 @@
         "2c0770894561d52276b99fbe58778eaeb4a42cfd2f5b8cb007117bfa02b8371e"
       ],
       "data_root": "5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903",
-      "data_commitment": "c1ec5696016e5db87c5a9b5246abc1a5297cf8a55b4cd4082e25fce6e51d64cc"
+      "data_commitment": "2409c70d2e4816f7eed822010e7fe45cad3a1b745e0170f85e373034a6a01589"
     }
   ]
 }

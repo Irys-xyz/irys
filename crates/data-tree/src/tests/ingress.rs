@@ -605,7 +605,7 @@ fn primitive_hashes_are_signer_index_geometry_and_range_bound() {
         reference_final_root(&root, &commitment, &SIGNER, 0, 2)
     );
     // The size and the geometry are bound through the commitment (spec §12.3).
-    let other_geometry = Geometry::new(32, 2).unwrap();
+    let other_geometry = Geometry::new(32, 16).unwrap();
     let other_chunk_size = Geometry::new(16, 4).unwrap();
     let commitments = [
         DataCommitment::from([0x45; HASH_SIZE]),
@@ -748,7 +748,7 @@ fn ingress_path_without_bytes_rejects_every_changed_field() {
     );
     // Same chunk size, another segment count: path length stays, commitment changes.
     check(
-        |a| a.geometry = Geometry::new(32, 2).unwrap(),
+        |a| a.geometry = Geometry::new(32, 16).unwrap(),
         E::CommitmentMismatch,
     );
 
@@ -986,7 +986,7 @@ fn chunk_opening_rejects_exact_negative_cases() {
     );
     check(|a| a.chunk_index = 0, E::CommitmentMismatch);
     check(
-        |a| a.geometry = Geometry::new(32, 2).unwrap(),
+        |a| a.geometry = Geometry::new(32, 16).unwrap(),
         E::CommitmentMismatch,
     );
 
@@ -1099,7 +1099,7 @@ fn segment_opening_rejects_exact_negative_cases() {
         assert_eq!(segment_result(&attempt), Err(expected));
     };
     check(
-        |a| a.geometry = Geometry::new(32, 2).unwrap(),
+        |a| a.geometry = Geometry::new(32, 16).unwrap(),
         E::InvalidSegmentLength {
             expected: 16,
             actual: 8,
@@ -1340,15 +1340,15 @@ fn paired_openings_cover_mainnet_odd_ranges_and_geometry_heights() {
         2,
         1,
     );
-    let one = Geometry::new(8, 1).unwrap();
+    let one = Geometry::new(8, 8).unwrap();
     assert_paired_opening(one, 23, 0, 3, 2, 0);
-    let many = Geometry::new(256, 256).unwrap();
+    let many = Geometry::new(256, 1).unwrap();
     assert_paired_opening(many, 3 * 256 - 1, 0, 3, 2, 254);
 }
 
 #[test]
 fn ingress_boundaries_cover_max_indexes_and_sizes() {
-    let max_index = Geometry::new(4, 1).unwrap();
+    let max_index = Geometry::new(4, 4).unwrap();
     let data_size = max_index.max_data_size();
     let commitment = DataCommitment::from([0x44; HASH_SIZE]);
     let start = u32::MAX - 1;
@@ -1371,7 +1371,8 @@ fn ingress_boundaries_cover_max_indexes_and_sizes() {
     builder.finish().unwrap();
 
     // The largest chunk size whose `MAX_CHUNK_COUNT` chunks still fit `u64`.
-    let near_u64 = Geometry::new(u64::MAX / u64::from(crate::MAX_CHUNK_COUNT), 1).unwrap();
+    let near_chunk_size = u64::MAX / u64::from(crate::MAX_CHUNK_COUNT);
+    let near_u64 = Geometry::new(near_chunk_size, near_chunk_size).unwrap();
     let first_chunk_len = near_u64.chunk_size();
     for data_size in [u64::MAX - 1, u64::MAX] {
         let mut builder =
@@ -1424,7 +1425,7 @@ fn ingress_boundaries_cover_max_indexes_and_sizes() {
 
 #[test]
 fn maximum_chunk_index_paired_opening_matches_expected_root() {
-    let geometry = Geometry::new(4, 1).unwrap();
+    let geometry = Geometry::new(4, 4).unwrap();
     let data_size = geometry.max_data_size();
     let chunk_count = geometry.chunk_count(data_size).unwrap();
     let chunk_index = chunk_count - 1;
@@ -1462,7 +1463,7 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
     assert_eq!(ingress_root, expected);
     assert_eq!(
         ingress_root.to_string(),
-        "b62e7b0be601bfe27cda5131f9ffdf764297c79ae4765a6fb4d0e191117ec9f2"
+        "4e13fcaddebeb8160f686eb048771717fe008d8308d0996887d52db37669e631"
     );
 
     let ingress_path = chunk_root_item(chunk_index, &signer_root);

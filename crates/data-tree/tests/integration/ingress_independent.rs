@@ -32,7 +32,7 @@ struct Case {
 #[derive(Debug, Deserialize)]
 struct VectorGeometry {
     chunk_size: u64,
-    segments_per_chunk: u32,
+    segment_size: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,7 +58,7 @@ fn independent_ingress_vectors_match_every_field_and_opening() {
     let mut opening_count = 0;
     for case in cases {
         let label = &case.name;
-        let geometry = Geometry::new(case.geometry.chunk_size, case.geometry.segments_per_chunk)
+        let geometry = Geometry::new(case.geometry.chunk_size, case.geometry.segment_size)
             .unwrap_or_else(|error| panic!("{label}: geometry: {error}"));
         let data = vector_bytes(case.data_size, case.seed);
         let tree = DataTree::from_bytes(geometry, &data)

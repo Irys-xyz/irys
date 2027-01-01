@@ -57,14 +57,14 @@ fn rightmost_proofs_verify_only_for_the_true_size_in_test_geometry() {
 
 /// One segment per chunk (`h = 0`), two segments, and eight segments of 3 bytes.
 #[rstest]
-#[case::one_segment_per_chunk(8, 1)]
-#[case::two_segments_per_chunk(16, 2)]
-#[case::eight_segments_per_chunk(24, 8)]
+#[case::one_segment_per_chunk(8, 8)]
+#[case::two_segments_per_chunk(16, 8)]
+#[case::eight_segments_per_chunk(24, 3)]
 fn rightmost_proofs_verify_only_for_the_true_size(
     #[case] chunk_size: u64,
-    #[case] segments_per_chunk: u32,
+    #[case] segment_size: u64,
 ) {
-    let geometry = Geometry::new(chunk_size, segments_per_chunk).unwrap();
+    let geometry = Geometry::new(chunk_size, segment_size).unwrap();
     let tally = sweep(
         &geometry,
         OTHER_GEOMETRY_LAST_CHUNK_COUNT * chunk_size,

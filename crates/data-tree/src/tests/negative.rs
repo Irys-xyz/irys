@@ -323,7 +323,7 @@ fn a_wrong_chunk_root_or_geometry_is_rejected() {
     );
 
     // The same chunk count under another geometry. The anchored commitment rejects it.
-    let same_count = Geometry::new(32, 2).unwrap();
+    let same_count = Geometry::new(32, 16).unwrap();
     assert_eq!(
         verify_chunk_root(&same_count, &commitment, data_size, 0, &path),
         Err(VerifyError::CommitmentMismatch)
@@ -344,7 +344,7 @@ fn a_wrong_chunk_root_or_geometry_is_rejected() {
         Err(VerifyError::ChunkRootMismatch)
     );
     // Another chunk count changes the path length.
-    let other_count = Geometry::new(64, 4).unwrap();
+    let other_count = Geometry::new(64, 16).unwrap();
     let derived = hash::data_commitment(&other_count, &tree.data_root(), data_size);
     assert_eq!(
         verify_chunk_root(&other_count, &derived, data_size, 0, &path),

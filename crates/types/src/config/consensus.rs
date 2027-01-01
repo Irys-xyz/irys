@@ -85,10 +85,11 @@ pub struct ConsensusConfig {
     /// Size of each data chunk in bytes
     pub chunk_size: u64,
 
-    /// Segments per chunk in the data tree (spec §2). A power of two, 1 to 256, dividing `chunk_size`.
-    /// Defaults to 4 KiB segments at the standard chunk size (see `default_segments_per_chunk`).
-    #[serde(default = "default_segments_per_chunk")]
-    pub segments_per_chunk: u32,
+    /// Size of each data-tree segment in bytes (spec §2).
+    /// Must divide `chunk_size` so `chunk_size / segment_size` is a power of two in `1..=256`.
+    /// Defaults to 4 KiB (`DEFAULT_SEGMENT_SIZE`).
+    #[serde(default = "default_segment_size")]
+    pub segment_size: u64,
 
     /// Defines how many blocks must pass before a block is marked as finalized
     pub block_migration_depth: u32,
@@ -200,22 +201,19 @@ fn default_max_future_timestamp_drift_millis() -> u128 {
     15_000
 }
 
-/// Segment size a config gets when it omits `segments_per_chunk`.
+/// Segment size a config gets when it omits `segment_size` (4 KiB).
 pub const DEFAULT_SEGMENT_SIZE: u64 = 4 * 1024;
 
-/// `segments_per_chunk` for a config that omits it: 4 KiB segments at the standard
-/// 256 KiB chunk, so 64.
+/// `segment_size` for a config that omits it: 4 KiB (`DEFAULT_SEGMENT_SIZE`).
 ///
 /// Intent: configs written before the data tree geometry existed (custom consensus
-/// blocks in deployed config files) keep loading, with the segment size the presets
-/// use. A serde default cannot read `chunk_size`, so the value is fixed for the
-/// standard chunk. A config with another chunk size that omits the field gets 64 and
-/// fails `Config::validate` if 64 does not divide its chunk, rather than loading with
-/// some other segment size. The default is a plain value, so omitting the field and
-/// writing 64 give the same consensus config hash.
-fn default_segments_per_chunk() -> u32 {
-    u32::try_from(ConsensusConfig::CHUNK_SIZE / DEFAULT_SEGMENT_SIZE)
-        .expect("256 KiB / 4 KiB fits in u32")
+/// blocks in deployed config files) keep loading, with the 4 KiB segment size the
+/// presets use. A config with a smaller chunk size (such as `testing()`'s 32 B)
+/// that omits the field gets 4 KiB and fails `Config::validate` rather than loading
+/// with an unintended segment size. The default is a plain value, so omitting the
+/// field and writing `4096` give the same consensus config hash.
+const fn default_segment_size() -> u64 {
+    DEFAULT_SEGMENT_SIZE
 }
 
 /// # Consensus Configuration Source
@@ -632,11 +630,11 @@ impl ConsensusConfig {
         }
     }
 
-    /// The data tree geometry (spec §2) from `chunk_size` and `segments_per_chunk`.
+    /// The data tree geometry (spec §2) from `chunk_size` and `segment_size`.
     pub fn data_tree_geometry(&self) -> Result<irys_data_tree::Geometry> {
         Ok(irys_data_tree::Geometry::new(
             self.chunk_size,
-            self.segments_per_chunk,
+            self.segment_size,
         )?)
     }
 
@@ -834,8 +832,8 @@ impl ConsensusConfig {
             safe_minimum_number_of_years: 200,
             // Size of each data chunk in bytes
             chunk_size: 256 * 1024, // 256KiB
-            // 256 KiB chunk / 64 segments = 4 KiB segments (spec §2)
-            segments_per_chunk: 64,
+            // 256 KiB chunk / 4 KiB segments = 64 segments per chunk (spec §2)
+            segment_size: DEFAULT_SEGMENT_SIZE,
             // Defines the number of confirmations before a block is migrated to the index
             block_migration_depth: 6,
             // Number of blocks to retain in the block tree from chain head
@@ -1072,8 +1070,8 @@ impl ConsensusConfig {
             expected_genesis_hash: None,
             token_price_safe_range: Amount::percentage(dec!(1)).expect("valid percentage"),
             chunk_size: CHUNK_SIZE,
-            // 32 B chunk / 4 segments = 8 B segments (spec §2)
-            segments_per_chunk: 4,
+            // 32 B chunk / 8 B segments = 4 segments per chunk (spec §2)
+            segment_size: 8,
             num_chunks_in_partition: TEST_NUM_CHUNKS_IN_PARTITION,
             num_chunks_in_recall_range: TEST_NUM_CHUNKS_IN_RECALL_RANGE,
             num_partitions_per_slot: ReplicaCount::new(1),
@@ -1233,8 +1231,8 @@ impl ConsensusConfig {
             )),
             token_price_safe_range: Amount::percentage(dec!(1)).expect("valid percentage"),
             chunk_size: Self::CHUNK_SIZE,
-            // 256 KiB chunk / 64 segments = 4 KiB segments (spec §2)
-            segments_per_chunk: 64,
+            // 256 KiB chunk / 4 KiB segments = 64 segments per chunk (spec §2)
+            segment_size: DEFAULT_SEGMENT_SIZE,
             num_chunks_in_partition: Self::CHUNKS_PER_PARTITION_20TB,
             num_chunks_in_recall_range: 400,
             num_partitions_per_slot: ReplicaCount::new(10),
@@ -1496,7 +1494,7 @@ mod tests {
         // update this snapshot.
         assert_eq!(
             config.keccak256_hash(),
-            H256::from_base58("7YPYAWqE5hBx6EFoJ5KAZyMk9HWsobgerJbpPzN5oTsp"), // spellchecker:disable-line
+            H256::from_base58("59ZMdbQU9pML1NNrqxTSPc8vGw36BJtV6796Pt7xGY7Z"), // spellchecker:disable-line
             "mainnet consensus-config hash snapshot changed"
         );
     }
@@ -1514,7 +1512,7 @@ mod tests {
         );
         assert_eq!(
             config.keccak256_hash(),
-            H256::from_base58("32wnadWpfcGna2grujCfNDFB7A8oTJn3YjEBAakpfTwg"), // spellchecker:disable-line
+            H256::from_base58("2Zc19Cw7SUcBY5aspWUruSdAzUjtSCyQCCvaVBd3WDRG"), // spellchecker:disable-line
             "testnet consensus-config hash snapshot changed"
         );
     }
@@ -1861,7 +1859,7 @@ mod tests {
     #[test]
     fn test_consensus_hash_regression() {
         let config = ConsensusConfig::testing();
-        let expected_hash = H256::from_base58("DYRZBErVAj1upA9RwAZL4vvEBDRZ6335CkoWhzLbVJtM");
+        let expected_hash = H256::from_base58("5KhmGbRhmS1m5ZtBwqBgw9iBRwVVnToZCvWU2DfbqTuw");
         assert_eq!(
             config.keccak256_hash(),
             expected_hash,

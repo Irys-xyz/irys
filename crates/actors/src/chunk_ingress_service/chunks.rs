@@ -3364,7 +3364,7 @@ mod tests {
         let mut node_config = NodeConfig::testing();
         node_config.consensus = ConsensusOptions::Custom(ConsensusConfig {
             chunk_size: 5,
-            segments_per_chunk: 1,
+            segment_size: 5,
             num_chunks_in_partition: 5,
             ..ConsensusConfig::testing()
         });

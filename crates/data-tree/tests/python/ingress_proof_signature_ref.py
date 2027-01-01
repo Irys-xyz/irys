@@ -24,15 +24,15 @@ def tagged_hash(name, message):
     return hashlib.sha256(tag + tag + message).digest()
 
 
-def data_commitment(chunk_size, segments_per_chunk, data_root, data_size):
+def data_commitment(chunk_size, segment_size, data_root, data_size):
     message = (
         data_root
         + data_size.to_bytes(8, "big")
         + chunk_size.to_bytes(8, "big")
-        + segments_per_chunk.to_bytes(2, "big")
+        + segment_size.to_bytes(8, "big")
     )
-    if len(message) != 50:
-        raise SystemExit(f"data commitment message is {len(message)} bytes, not 50")
+    if len(message) != 56:
+        raise SystemExit(f"data commitment message is {len(message)} bytes, not 56")
     return tagged_hash(NAME_DATA_COMMITMENT, message)
 
 
@@ -56,13 +56,13 @@ def fill(first):
     return bytes((first + index) % 256 for index in range(32))
 
 
-def case(name, chunk_size, segments_per_chunk, chain_id, tx_byte, root_byte, data_size,
+def case(name, chunk_size, segment_size, chain_id, tx_byte, root_byte, data_size,
          chunk_start, chunk_end, ingress_byte, anchor_byte):
     tx_id = fill(tx_byte)
     data_root = fill(root_byte)
     ingress_root = fill(ingress_byte)
     anchor = fill(anchor_byte)
-    commitment = data_commitment(chunk_size, segments_per_chunk, data_root, data_size)
+    commitment = data_commitment(chunk_size, segment_size, data_root, data_size)
     message = signing_message(
         chain_id, tx_id, commitment, chunk_start, chunk_end, ingress_root, anchor
     )
@@ -70,7 +70,7 @@ def case(name, chunk_size, segments_per_chunk, chain_id, tx_byte, root_byte, dat
     return {
         "name": name,
         "chunk_size": chunk_size,
-        "segments_per_chunk": segments_per_chunk,
+        "segment_size": segment_size,
         "chain_id": chain_id,
         "tx_id_hex": tx_id.hex(),
         "data_root_hex": data_root.hex(),
@@ -90,7 +90,7 @@ def main():
         case(
             "testing-one-chunk",
             32,
-            4,
+            8,
             7,
             0x11,
             0x22,
@@ -103,7 +103,7 @@ def main():
         case(
             "mainnet-partial",
             262144,
-            64,
+            4096,
             1270,
             0xAB,
             0xCD,
@@ -118,7 +118,7 @@ def main():
         case(
             "wide-chain-and-range",
             262144,
-            64,
+            4096,
             0x0102030405060708,
             0x55,
             0x66,

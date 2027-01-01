@@ -11669,18 +11669,18 @@ mod tests {
         tune: impl FnOnce(&mut NodeConfig),
     ) -> Config {
         let testing = ConsensusConfig::testing();
-        // A chunk size the testing segment count does not divide gets one
-        // segment, so the data tree geometry stays valid.
-        let segments_per_chunk = if chunk_size.is_multiple_of(u64::from(testing.segments_per_chunk))
-        {
-            testing.segments_per_chunk
-        } else {
-            1
-        };
+        // A chunk size incompatible with the testing segment size gets one
+        // segment (`segment_size = chunk_size`), so the data tree geometry stays valid.
+        let segment_size =
+            if irys_types::data_tree::Geometry::new(chunk_size, testing.segment_size).is_ok() {
+                testing.segment_size
+            } else {
+                chunk_size
+            };
         let mut node = NodeConfig {
             consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
                 chunk_size,
-                segments_per_chunk,
+                segment_size,
                 num_chunks_in_partition: chunks,
                 ..testing
             }),

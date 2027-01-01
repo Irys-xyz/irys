@@ -577,7 +577,7 @@ fn invalid_ranges_mutations_and_swapped_boundaries_are_rejected() {
     long_b.push(0);
     assert!(f.verify_range(first, count, &long_b, &proof).is_err());
     assert!(verify_segment_range(&f.g, &f.com, f.size() - 1, first, count, bytes, &proof).is_err());
-    let wrong_g = Geometry::new(32, 2).unwrap();
+    let wrong_g = Geometry::new(32, 16).unwrap();
     assert!(verify_segment_range(&wrong_g, &f.com, f.size(), first, count, bytes, &proof).is_err());
 
     // Segments 3..=8: last of chunk 0, all of chunk 1, first of chunk 2.

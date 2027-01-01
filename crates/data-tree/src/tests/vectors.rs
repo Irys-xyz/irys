@@ -26,7 +26,7 @@ fn primitive_vectors() {
     hasher.update(root.as_bytes());
     hasher.update(data_size.to_be_bytes());
     hasher.update(mainnet.chunk_size().to_be_bytes());
-    hasher.update(64_u16.to_be_bytes());
+    hasher.update(mainnet.segment_size().to_be_bytes());
     let expected: [u8; HASH_SIZE] = hasher.finalize().into();
     assert_eq!(
         hash::data_commitment(&mainnet, &root, data_size).as_bytes(),

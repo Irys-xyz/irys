@@ -47,37 +47,49 @@ const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
 /// Largest chunk count representable by the be32 chunk index (spec §2).
 const MAX_CHUNK_COUNT: u32 = u32::MAX;
 
-/// `G = (chunk_size, segments_per_chunk)` (spec §2).
+/// `G = (chunk_size, segment_size)` (spec §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Geometry {
     pub(crate) chunk_size: u64,
-    pub(crate) segments_per_chunk: u32,
+    pub(crate) segment_size: u64,
 }
 
 impl Geometry {
     /// Apply the spec §2 validity rules.
-    pub(crate) fn new(chunk_size: u64, segments_per_chunk: u32) -> Result<Self, &'static str> {
-        if !segments_per_chunk.is_power_of_two() || segments_per_chunk > MAX_SEGMENTS_PER_CHUNK {
-            return Err("segments_per_chunk must be a power of two in 1..=256");
-        }
+    pub(crate) fn new(chunk_size: u64, segment_size: u64) -> Result<Self, &'static str> {
         if chunk_size < 1 {
             return Err("chunk_size must be at least 1");
         }
-        if !chunk_size.is_multiple_of(u64::from(segments_per_chunk)) {
-            return Err("chunk_size must be a multiple of segments_per_chunk");
+        if segment_size < 1 {
+            return Err("segment_size must be at least 1");
+        }
+        if !chunk_size.is_multiple_of(segment_size) {
+            return Err("chunk_size must be a multiple of segment_size");
+        }
+        let segments_per_chunk = chunk_size / segment_size;
+        if !segments_per_chunk.is_power_of_two()
+            || segments_per_chunk > u64::from(MAX_SEGMENTS_PER_CHUNK)
+        {
+            return Err("segments_per_chunk must be a power of two in 1..=256");
         }
         if chunk_size.checked_mul(u64::from(MAX_CHUNK_COUNT)).is_none() {
             return Err("chunk_size * MAX_CHUNK_COUNT must fit in u64");
         }
         Ok(Self {
             chunk_size,
-            segments_per_chunk,
+            segment_size,
         })
     }
 
-    /// `segment_size = chunk_size / segments_per_chunk` (spec §2).
+    /// `segment_size` (spec §2).
     pub(crate) fn segment_size(&self) -> u64 {
-        self.chunk_size / u64::from(self.segments_per_chunk)
+        self.segment_size
+    }
+
+    /// `segments_per_chunk = chunk_size / segment_size` (spec §2).
+    pub(crate) fn segments_per_chunk(&self) -> u32 {
+        u32::try_from(self.chunk_size / self.segment_size)
+            .expect("segments_per_chunk <= MAX_SEGMENTS_PER_CHUNK")
     }
 
     /// `max = MAX_CHUNK_COUNT × chunk_size` (spec §5).
@@ -537,15 +549,13 @@ pub(crate) fn data_root(chunk_leaves: &[Hash]) -> Hash {
     )
 }
 
-/// Tagged hash of `data_root ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC)` (spec §3).
+/// Tagged hash of `data_root ‖ be64(n) ‖ be64(chunk_size) ‖ be64(segment_size)` (spec §3).
 pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) -> Hash {
-    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk)
-        .expect("segments_per_chunk is at most 256 (spec §2)");
-    let mut message = Vec::with_capacity(50);
+    let mut message = Vec::with_capacity(56);
     message.extend_from_slice(root);
     message.extend_from_slice(&data_size.to_be_bytes());
     message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
-    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
+    message.extend_from_slice(&geometry.segment_size.to_be_bytes());
     tagged_hash(COMMITMENT_TAG, &message)
 }
 
@@ -690,7 +700,7 @@ pub(crate) fn segment_range_proof(
     segment_count: u64,
     data: &[u8],
 ) -> Vec<u8> {
-    let per_chunk = u64::from(geometry.segments_per_chunk);
+    let per_chunk = u64::from(geometry.segments_per_chunk());
     let end_segment = first_segment + segment_count;
     let first_chunk = u32::try_from(first_segment / per_chunk).expect("chunk index fits");
     let last_chunk = u32::try_from((end_segment - 1) / per_chunk).expect("chunk index fits");
@@ -1019,7 +1029,7 @@ pub(crate) fn verify_segment_range(
     }
 
     let chunk_count = geometry.chunk_count(data_size);
-    let per_chunk = u64::from(geometry.segments_per_chunk);
+    let per_chunk = u64::from(geometry.segments_per_chunk());
     let first_chunk = u32::try_from(first_segment / per_chunk).expect("chunk index fits");
     let last_chunk = u32::try_from((end_segment - 1) / per_chunk).expect("chunk index fits");
     let mut in_chunk_hash_count = 0_usize;

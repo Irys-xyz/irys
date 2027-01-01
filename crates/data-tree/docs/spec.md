@@ -16,7 +16,7 @@ Chunks stay 256 KiB for storage and transfer. Segments of 4 KiB exist only insid
 Example: 917,504 bytes = 3.5 chunks, so C = 4.
 
 Commitment   data_commitment = tagged_hash("irys/l1/data-commitment/v1",
-(binds data,                     data_root ‖ be64(size) ‖ be64(chunk_size) ‖ be16(SPC))
+(binds data,                     data_root ‖ be64(size) ‖ be64(chunk_size) ‖ be64(segment_size))
  size and          |
  geometry)     data_root
                    /            \
@@ -44,7 +44,7 @@ Read it from the bottom up: each chunk's 64 segments hash into a chunk root; eac
 | Leaf | one chunk: `H(H(chunk) ‖ H(note))` | one 4 KiB segment: `tagged_hash("irys/l1/data-root/v1/segment-leaf", bytes)` |
 | Node | `H(H(left) ‖ H(right) ‖ H(note))`, with a 32-byte offset note | `tagged_hash("irys/l1/data-root/v1/node", left ‖ right)`, no note |
 | Domain separation | none: a leaf and a node differ only in how many parts they hash | BIP-340 tagged-hash names from the L1 registry (§3, §12, §13) |
-| Tree shape | `build_layer`: pair nodes left to right, carry an unpaired node up a level | the same shape at the chunk level; inside each chunk, a perfect subtree of 64 segment leaves, with empty leaves past the data |
+| Tree shape | `build_layer`: pair nodes left to right, carry an unpaired node up a level | the same RFC 9162 shape at both levels: at the chunk level, and inside each chunk over its real segment leaves (up to 64 leaves, unpadded) |
 | Position in a proof | read from the byte-offset notes | computed from the chunk index `c`, the chunk count `C`, and, inside a chunk, the segment index `s`; `c` is also hashed into the chunk leaf (§3). A single-segment proof repeats `s` as `be16(s)`. The verifier checks that value and does not climb from it |
 | Proof contents | at each level, both children and a note (96 B), plus the leaf (64 B) | the chunk index and the chunk root (36 B), then at each chunk level only the sibling (32 B). A path therefore opens the chunk root with no chunk bytes |
 | Proof order | root to leaf | leaf to root: each step is one hash, so the check starts at the leaf and climbs. |
@@ -81,12 +81,12 @@ The price: about 11% more hashing per chunk and 3% per chunk check (§8).
 
 | Parameter | Mainnet and testnet | `testing()` | Rule |
 | --- | --- | --- | --- |
-| `chunk_size` | 262,144 | 32 | unchanged consensus field |
-| `segments_per_chunk` (SPC) | 64 | 4 | NEW consensus config field: a power of two, 1 ≤ SPC ≤ 256 in the tree; consumers may impose tighter rules. `chunk_size ≥ 1`, `chunk_size % SPC == 0`, and `chunk_size × MAX_CHUNK_COUNT < 2^64` (no `u64` overflow), checked at config load |
-| `segment_size` | 4,096 | 8 | `chunk_size / SPC` |
-| `h` | 6 | 2 | `log2(SPC)`, the height of a chunk subtree |
+| `chunk_size` | 262,144 | 32 | unchanged consensus field; `chunk_size ≥ 1`, and `chunk_size × MAX_CHUNK_COUNT < 2^64` (no `u64` overflow), checked at config load |
+| `segment_size` | 4,096 | 8 | NEW consensus config field (in bytes): `segment_size ≥ 1`, `chunk_size % segment_size == 0`, and derived `SPC = chunk_size / segment_size` is a power of two in `1 ≤ SPC ≤ 256` (consumers may impose tighter rules), checked at config load |
+| `segments_per_chunk` (SPC) | 64 | 4 | derived `chunk_size / segment_size` |
+| `h` | 6 | 2 | `log2(SPC)`, the height of a full chunk subtree |
 
-`G = (chunk_size, segments_per_chunk)`.
+`G = (chunk_size, segment_size)`.
 
 The tree is a general primitive. `MAX_CHUNK_COUNT = 2^32 − 1` is the largest
 chunk count it encodes because `chunk_key` and `chunk_leaf` encode `c` as
@@ -96,7 +96,7 @@ chunk count it encodes because `chunk_key` and `chunk_leaf` encode `c` as
 | Name | Value |
 | --- | --- |
 | `data_root` | the root over the data only (`T` below). It has the name of the v1 root but not its value: v1 text says "v1 `data_root`" |
-| `data_commitment` | tagged hash of `data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)`: the identity of a v2 upload. It binds the size and the geometry |
+| `data_commitment` | tagged hash of `data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be64(segment_size)`: the identity of a v2 upload. It binds the size and the geometry |
 
 Each value has its own newtype in code, so a function signature rejects the wrong one; a deliberate conversion through raw bytes is a decode, not a proof.
 
@@ -132,7 +132,7 @@ This table is the L1 data-tree name registry. The block header tags are in `docs
 | `irys/l1/data-root/v1/segment-leaf` | segment bytes, 0 to `segment_size` bytes | segment leaf at the exact byte length |
 | `irys/l1/data-root/v1/node` | `left ‖ right` (64 B) | every internal node |
 | `irys/l1/data-root/v1/chunk-leaf` | `be32(c) ‖ R_c` (36 B) | chunk-level leaf |
-| `irys/l1/data-commitment/v1` | `data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (50 B) | identity of a v2 upload; not an internal tree node |
+| `irys/l1/data-commitment/v1` | `data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be64(segment_size)` (56 B) | identity of a v2 upload; not an internal tree node |
 | `irys/l1/chunk-key/v1` | `data_commitment ‖ be32(c)` (36 B) | chunk identity key; not part of the tree |
 | `irys/l1/ingress-root/v1/segment-leaf` | `signer[20] ‖ segment_bytes` (20 to `20 + segment_size` B) | signer-bound segment leaf |
 | `irys/l1/ingress-root/v1/chunk-leaf` | `be32(c) ‖ R_c^(S)` (36 B) | absolute chunk index and signer-bound chunk root |
@@ -153,7 +153,7 @@ ingress_segment_leaf(S, bytes) = tagged_hash("irys/l1/ingress-root/v1/segment-le
 ingress_chunk_leaf(c, R) = tagged_hash("irys/l1/ingress-root/v1/chunk-leaf", be32(c) ‖ R)
 ingress_node(l, r) = tagged_hash("irys/l1/ingress-root/v1/node", l ‖ r)
 data_commitment(G, T, n) = tagged_hash("irys/l1/data-commitment/v1",
-    T ‖ be64(n) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
+    T ‖ be64(n) ‖ be64(chunk_size) ‖ be64(segment_size))
 ingress_root(range_root, D, S, chunk_start, chunk_end) = tagged_hash("irys/l1/ingress-root/v1",
     range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end))
 ingress_proof_signing_digest(G, chain_id, tx_id, data_root, data_size,
@@ -167,7 +167,7 @@ tx_entry(...) = tagged_hash("irys/l1/tx-root/v1/tx-entry",
     where D = data_commitment(G, data_root, data_size)
 ```
 
-Every message has fixed-width fields followed by at most one variable-length field, so it has one reading. The data-commitment message is 50 bytes. `Geometry::new` requires `chunk_size` to fit in `u64` and `segments_per_chunk` to be at most 256, so neither field truncates. The commitment binds its geometry. It does not authenticate geometry chosen by a consumer; the consumer gets geometry from a trusted source such as consensus configuration (§6).
+Every message has fixed-width fields followed by at most one variable-length field, so it has one reading. The data-commitment message is 56 bytes. `Geometry::new` requires `chunk_size` and `segment_size` to be positive `u64` values with `chunk_size % segment_size == 0` and derived `SPC = chunk_size / segment_size` a power of two in `1..=256`, so no field truncates. The commitment binds its geometry. It does not authenticate geometry chosen by a consumer; the consumer gets geometry from a trusted source such as consensus configuration (§6).
 
 A segment hashes at its exact length. No padding is hashed. A segment leaf does not include its index; the fixed shape gives the position (§9). A chunk leaf includes its index, so a chunk root shown at another index fails (§6, §9).
 
@@ -190,7 +190,7 @@ T(L[0..C]):
 
 data_root  = T(L_0 ..= L_{C−1})
 data_commitment = tagged_hash("irys/l1/data-commitment/v1",
-    data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
+    data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be64(segment_size))
 ```
 
 **Why the commitment has its own name.** A commitment must not have the same hash form as an internal tree node. For an honest upload of `2^k` chunks, a party can name the commitment as a tree root without hash work and can open the chunks under that name. A store or an API that keeps tree roots and commitments together can then use one type as the other type. Separate tagged-hash names make the commitment and internal-node constructions different.
@@ -470,7 +470,7 @@ Under the same geometry, a segment proof passes as `(c', j)` against the re-deri
 
 The data-commitment tagged hash for the claimed size equals the re-derived commitment, so the proof passes against it and fails against the anchored commitment.
 
-Across geometries the commitment differs. Its message binds `chunk_size` and `segments_per_chunk` (§3), so the data-commitment tagged hash under `G'` is not the commitment under `G`. Equal steps and an equal `chunk_len` are not the accept rule under `G'`.
+Across geometries the commitment differs. Its message binds `chunk_size` and `segment_size` (§3), so the data-commitment tagged hash under `G'` is not the commitment under `G`. Equal steps and an equal `chunk_len` are not the accept rule under `G'`.
 
 | Honest chunk with its path | Passes against the re-derived commitment as |
 | --- | --- |
@@ -492,7 +492,7 @@ Test geometry, same geometry. The last chunk holds three segments (`s = 3`). The
 
 `chunk_key` is the chunk-key tagged hash of `data_commitment ‖ be32(c)`. The chunk leaf does not cover the commitment, so two uploads with the same chunk bytes at the same index have the same chunk leaf. Identity needs the commitment, which carries the size and the geometry. `chunk_key` keeps both.
 
-**Keys.** Everything keyed by data uses `data_commitment`, never `data_root`. Two txs with the same `data_root` and different sizes then never share a key, so the multi-size state that v2 deletes cannot come back. `data_commitment` and `chunk_key` bind the geometry. Two geometries that split the same bytes do not share a key. A change of `chunk_size` or `segments_per_chunk` does not alias those keys, so that change needs no reset and no re-key.
+**Keys.** Everything keyed by data uses `data_commitment`, never `data_root`. Two txs with the same `data_root` and different sizes then never share a key, so the multi-size state that v2 deletes cannot come back. `data_commitment` and `chunk_key` bind the geometry. Two geometries that split the same bytes do not share a key. A change of `chunk_size` or `segment_size` does not alias those keys, so that change needs no reset and no re-key.
 
 ## 8. Cost
 
@@ -533,7 +533,7 @@ hashes the nodes that join the covered range and its boundary siblings.
 | --- | --- |
 | Positional binding | The shape is a function of `(data_size, chunk_size, SPC)`. The verifier derives every direction bit from `(c, j)` and requires the exact proof length. Known attacks on RFC 6962-style proofs (an inner node shown as a leaf, or a proof checked against another leaf count) need a verifier that does not know the leaf count; here `C` is fixed before any hashing. A proof for position `i` shown as position `k` fails when the bytes differ. A chunk shown at another chunk index always fails: the chunk leaf hashes the index, so it fails at the leaf even when the bytes match. A single-segment proof starts with `be16(s)`, and that value must equal the requested `j`. The original proof always fails at another requested segment index before the climb. Because the segment leaf has no index, equal segment bytes can still verify with the destination position's own proof; replacing only the `be16(s)` prefix suffices only when the sibling list also works for that destination position. Identity is still `chunk_key` (§7) |
 | Range offset and length binding | `first_segment` fixes the first leaf, every in-chunk direction, and every chunk index. The exact byte-length check fixes the derived segment count before hashing. The index in each `be32(k) ‖ R_k` item must equal the verifier's own index. Each shared boundary hash has one level, side, and subtree position from the deterministic boundary walk. Moving the range changes a direction, a `chunk_leaf` index, or the required boundary list. Extending or shortening the range changes the exact byte length, the boundary list, or both. A shared sibling cannot move with the range because its side and level are not encoded by the proof; the verifier derives them from the anchored start and count |
-| Size and geometry binding | The verifier computes the data commitment from the climbed root, its own `data_size` and its own geometry, and compares it with an anchored commitment (§5, §6). A wrong size or geometry fails. The message is 50 bytes and every field is fixed width. `Geometry::new` requires `chunk_size` to fit in `u64` and `segments_per_chunk` ≤ 256, so neither field truncates |
+| Size and geometry binding | The verifier computes the data commitment from the climbed root, its own `data_size` and its own geometry, and compares it with an anchored commitment (§5, §6). A wrong size or geometry fails. The message is 56 bytes and every field is fixed width (`be64` across all three byte-size fields). `Geometry::new` validates `chunk_size` and `segment_size` as `u64`, so no field truncates |
 | Domain separation | Distinct BIP-340 names and fixed-width messages (§3). A 64-byte segment equal to `l ‖ r` hashes under the segment-leaf name, never the node name. A data commitment does not have the internal-node hash form. A tagged value and an untagged raw-data hash are not separated and must never be compared. Key by the commitment, never the bare root (§7) |
 | One hash per node | v1 hashes each part of a node first, then the concatenation (4 SHA-256 calls per node). v2 applies one tagged hash to `l ‖ r`. With the cached 64-byte name prefix, this uses the same SHA-256 block count as the former one-byte construction. The inner hashes add no security: `l` and `r` are already 32-byte hashes, and forging any proof still needs a SHA-256 collision at the first node where the honest and forged inputs differ (about 2^128 work). Fixed widths make `l ‖ r` readable only one way. Length extension does not apply: the tree has no secrets and every node message is fixed-width |
 | No malleability | A chunk path is the chunk index, the chunk root, and the sibling hashes. A single-segment proof adds `be16(s)` in front of the in-chunk siblings and that path. Each index must equal the verifier's own index. The chunk root and the siblings are inputs of the climb. `be16(s)` is not. For a fixed `(data_commitment, G, data_size, c[, j])` the valid proof is unique up to SHA-256 collisions |
@@ -565,17 +565,17 @@ Data is `b[i] = i mod 251`. Siblings are leaf to root.
 leaf("")              8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1
 ```
 
-Test geometry (`chunk_size` 32, SPC 4, `segment_size` 8):
+Test geometry (`chunk_size` 32, `segment_size` 8, SPC 4):
 
 ```
 n    C  data_root                                                    data_commitment
-1    1  dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5  5bbeeeea7fbf4174b12310a8d12987939697b1428fdd7cf5a55dca3034ddfaf8
-8    1  7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49  0cc6fa3cf21b3bd0163e0a6735f9f68624eb6bf7ba77685d6e4198834e7df0af
-9    1  d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3  c5d034b31ddc319ac3e6ba17668a97d723ad3f28945fd0e895a3ac22197516c5
-32   1  4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d  2bb770531aa0350bcaf6c070eae07dad9c4c90b0372bfeb97440b4fa3f8ce34b
-33   2  7a30db5bcdad151f8fb0d45628ad38e5cac50045d6ae4ced02756d9a934e6755  37c3053d49fd87e524445f0e62ebde3cb68f0f42bc1dd3cb3f743d88f43f7790
-112  4  a6f282feab927c626bb97531beaaff8fa33eaaf7ca42a0a0d2b33f5f96d3ae82  d5f274c9e26bfa600debce8ae95a51871a7f6155ad8bf0bc616c61e00eb53598
-157  5  5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903  c1ec5696016e5db87c5a9b5246abc1a5297cf8a55b4cd4082e25fce6e51d64cc
+1    1  dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5  b3dc7000f18bfcbdb4015fc98d007afd0485fb45ab5fcd3a7b9c4a60240c3938
+8    1  7168d45c5b4cfa6508c7b2daaddef6f7177595d814c3e287b0a0f120a3eb7e49  4b35c67f053ea1462f864e2520650db8ad2e30fe654fe41a388313903d043177
+9    1  d764abb7a95898e804454fdcb65ff1024786055b3586c77e345baec0932543c3  a753f9297fb44782a28898579c774489c6964a6a4433b0cd80c9d0f83c89f68b
+32   1  4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d  3d5e79e69e7b82acc71113713677abb731b36f885f163212b46b6ee967d13ccf
+33   2  7a30db5bcdad151f8fb0d45628ad38e5cac50045d6ae4ced02756d9a934e6755  c31d361f742dfab9a699442ebadc8ea625d1b4f32299a0d210d4ab8578b6bbd3
+112  4  a6f282feab927c626bb97531beaaff8fa33eaaf7ca42a0a0d2b33f5f96d3ae82  d99d15bae1ac66dfd7202f0030b47c67af1570d083107cf3d84ade67ddfcac2c
+157  5  5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903  2409c70d2e4816f7eed822010e7fe45cad3a1b745e0170f85e373034a6a01589
 
 For C = 1 the data_root is the chunk leaf chunk_leaf(0, R_0) (§4):
 n = 1, chunk_leaf(0, R_0):
@@ -599,30 +599,30 @@ n = 112, segment proof (c = 3, j = 1) (be16(1), 1 in-chunk sibling for s = 2, be
   9f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd3972
   8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934
 n = 112, chunk_key(c = 3):
-  ab410957a567e9e71fa5f8b4ce46518092103487c4f8cd9ec0e88d1091686854
+  f7ed0873826db978b90a88f979612f1e9ef716daab6ed44e20ad653d2580fc4a
 ```
 
-Mainnet geometry (`chunk_size` 262,144, SPC 64):
+Mainnet geometry (`chunk_size` 262,144, `segment_size` 4,096, SPC 64):
 
 ```
 n        C  data_root                                                    data_commitment
-1        1  dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5  bc7ee6e7a1ca2db165abd0057e43143289d1351c1bdca292706395f1901d488b
-4095     1  d2ca8e20e74b080cfec5dab1d520269af4bcbd85b777de33359aed64254b27dc  f4401c8df4d729ac1dd5221f27c9526b53c91fc776dafba9fdb3dcecd8e6f36b
-4096     1  f55095c26b395c04fe3f93bf3ff648564770b0f3b787dc66f89d22f9eca1c2e3  15d2ee7d5f6e5cc94101948782428e1ba8fa5c0010ae75d8c3afb33a796b1a73
-4097     1  a4d17438d154b815ff1f526f73ff67b5a03fc7670e1bedc8d23d2974b6869f16  bf08f03ecdd426067d010d3a0486cd656a05b0bd6fd01a14a4d5d51be1c41dc8
-262143   1  c843ec0da8fa1c48315f51fdc55dae90e48a9663cbd879448bcc0648ba7f3d22  9ac8618c97bd5e1785a30096dd9d64724ef143d2a7eb41c6f5f2848a01db6686
-262144   1  d775a5ca8d6b94197bfa1217233194c3edbba1984c8571383947228a6fd0c3ef  e5b42ea47fbdfd99421c5831c3c2107d34a20e8a51bcb4d4b1ad1ece95728a71
-262145   2  2b44582c7a324f0af64da58a0745107bfa00e442bd984ff21e321180f15e6cf2  edbe837eda6658c0f6eb12bd2f4c7668a2a884af8a85e66567ef7af21be596c9
-917504   4  4f8056329fd6acfddfe3b0d676dfacecac76ce3b6fca403e91f31993e932baa7  d880628a920df464a0349c307020112dcbde60819cfc9b4962eed15090146c1d
-1310720  5  ce139d506bd3d9486a2bad5f5a3dd44465d6aa00a0ceabbef60e1deb4552b71c  c2f6cc7b24251addc2119ce89a7c2934395dfff09deb2b1bb2180d44729135b5
+1        1  dacd92381d3059c5e1bac21c5c590d40814fc6b500951721d132d2b23d9beda5  ae300596b0587ad89d07caa496f952d7fce02c6c51b56bafcef07e2b427c78ad
+4095     1  d2ca8e20e74b080cfec5dab1d520269af4bcbd85b777de33359aed64254b27dc  77e95b5084c5ca8cd038ad53a4b67f8f4949d23f4cd7cef4b7a2b750c288c1bf
+4096     1  f55095c26b395c04fe3f93bf3ff648564770b0f3b787dc66f89d22f9eca1c2e3  4fcf1e2aeb67d7fa1cda95212349c46f3b9173464b0025e6eca3c7cdf2b48922
+4097     1  a4d17438d154b815ff1f526f73ff67b5a03fc7670e1bedc8d23d2974b6869f16  b3225adc1c321b5cc67aece4d206ab80322b03cce29e0f7d81d114cfe8397a02
+262143   1  c843ec0da8fa1c48315f51fdc55dae90e48a9663cbd879448bcc0648ba7f3d22  e520bb5496132f95e754e25137775387361c358bc9f1aeac6c12fd503a902e14
+262144   1  d775a5ca8d6b94197bfa1217233194c3edbba1984c8571383947228a6fd0c3ef  54d3a260efd37b0d0bb2cebbc94c8e25d782a701967e0ac70dfe3b041ce08202
+262145   2  2b44582c7a324f0af64da58a0745107bfa00e442bd984ff21e321180f15e6cf2  97923faf24873c2c01f8471f786081a08ccf141eccb6f62df402c3172376cba6
+917504   4  4f8056329fd6acfddfe3b0d676dfacecac76ce3b6fca403e91f31993e932baa7  2f97c8bfd1d8b44ee5678f74c0bc0a6c4fb34985b697f9077820d12ae00bbdba
+1310720  5  ce139d506bd3d9486a2bad5f5a3dd44465d6aa00a0ceabbef60e1deb4552b71c  cc50addb041222efae333fa097995f5a03d01275027f12b344c937e355c923b2
 ```
 
 **Signer-bound ingress vectors.** These use signer `0x31` repeated 20 times, data `b[i] = i mod 251`, `n = chunk_size + 1`, and range `[0, 2)`. The final chunk is one byte and uses an unpadded single-segment subtree (`s = 1`, `R_1^(S) = ingress_segment_leaf(S, bytes)`). The naive RFC-shaped tree and `IngressTreeBuilder` both produce these values. `src/tests/ingress.rs` pins them.
 
 | Geometry | final signer chunk root | range root | ingress root |
 | --- | --- | --- | --- |
-| testing (`chunk_size = 32`, SPC 4) | `6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180` | `d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c` | `740efa5e6cd42a88ed78922d2442cb3789e465ffc66d0304a6c9ab9f8a104455` |
-| mainnet (`chunk_size = 262144`, SPC 64) | `53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89` | `4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b` | `d533674cd70f698dadf3bb541104f7e35a34d4b7091f3bf16d49a567201698b2` |
+| testing (`chunk_size = 32`, `segment_size = 8`) | `6d7ccf1188a43614033654c5d85dc14a3cb51e02a53f802af151e9172584d180` | `d8af931f38902d949814b59cceb62bebfb7062e8e13ee60e851d2fd968ed468c` | `dccce71f8e10abac571363c36aa4e3cb3e820fb4fc8d14cd54c58dece80adb01` |
+| mainnet (`chunk_size = 262144`, `segment_size = 4096`) | `53aaa06273b7a0539093d365fb76bf017b0544c3c215bf62d50b692385a83c89` | `4d388d8db80ce43984dccfc6a4f91e8135cfd06ed99a0bf87ec1d9489addae8b` | `4ce9516e2adbc5f3b644f94d71ae76ea4e1cae3f468007aabb4328d7b56be749` |
 
 For both geometries:
 
@@ -698,6 +698,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-22 | The node ledger `tx_root` uses a zero-based Merkle sum `TxRootTree<TxRootDomain>` (§13) keeping tags `irys/l1/tx-root/v2/{leaf,node,count}`: leaf `value ‖ be64(width)` (40 B), node `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (80 B), and count root `inner_root ‖ be32(N)` (36 B when `N > 0`; 32 zero bytes when `N == 0`). Wire proofs carry only the `depth(leaf_index, N)` 40-byte sibling steps (0 bytes for a 1-tx block; no 40 B leaf step). Verification yields `(block_chunk_range, total_width)` directly: PoA checks `total_width` against the owning block's span, while receipt verifiers derive `previous_total_chunks = total_chunks - total_width` directly from `total_width` with no trusted previous total. This row supersedes the 2026-12-20 `tx_root` row. superseded 2026-12-23: normalized to /v1 before freeze. |
 | 2026-12-22 | Unify `irys/l1/ingress-root/v2` range encoding to half-open `[chunk_start, chunk_end)` (start inclusive, end exclusive): `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B). This matches `irys/l1/ingress-proof/v2/signature` (§12.9) and the 138 B in-block record. The tag name stays `irys/l1/ingress-root/v2` because no mainnet/v2 block has used the prior preimage. This row supersedes the trailing `be32(chunk_count)` field of the 2026-12-17 ingress-root row. superseded 2026-12-23: normalized to /v1 before freeze. |
 | 2026-12-23 | Normalize all 6 pre-release data-tree domain tags that had no shipped v1 wire predecessor (`irys/l1/data-commitment/v1`, `irys/l1/ingress-root/v1`, `irys/l1/tx-root/v1/{tx-entry,leaf,node,count}`) to `/v1`. Protocol-object aligned tags (`irys/l1/ingress-proof/v2/signature` and `irys/l1/header/v2/*`) remain `/v2`. This row supersedes the `/v2` tag names in the 2026-12-17 data-commitment row, the 2026-12-18 tag-version row, the 2026-12-20 `tx_root` row, and the 2026-12-22 `tx_root` and ingress-root rows. |
+| 2027-01-01 | Parameterize `Geometry`, `ConsensusConfig`, and `irys/l1/data-commitment/v1` by `segment_size: u64` (bytes: 4,096 mainnet/testnet, 8 testing) instead of `segments_per_chunk` (count). `data_commitment` preimage becomes `data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be64(segment_size)` (56 B), using uniform `be64` across all three byte-size fields. `segments_per_chunk = chunk_size / segment_size` remains derived and validated as a power of two in `1..=256`. This row supersedes the `segments_per_chunk` field in the 2026-10-18, 2026-12-10, and 2026-12-17 rows. |
 
 Status: binding. Every chunk (including a partial last chunk) uses an unpadded RFC 9162 pair-and-carry tree over its real segments, and the chunk level keeps today's RFC 9162 shape over chunk leaves.
 
