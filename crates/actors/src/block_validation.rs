@@ -958,12 +958,25 @@ pub enum ValidationError {
     ExecutionLayerFailed(String) => Consensus,
 
     /// Local reth engine RPC transport failure during payload submission
-    /// (engine HTTP client unreachable, request error, etc.). This is a
-    /// node-level fault — the EL is broken on this node, not the peer's
-    /// block. Classified as `is_node_fault()` so the handler aborts and
-    /// the supervisor restarts the node clean.
+    /// (engine HTTP client unreachable, non-2xx HTTP status, broken pipe,
+    /// etc.). This is a node-level fault — the EL is broken on this node, not
+    /// the peer's block. Classified as `is_node_fault()` so the handler aborts
+    /// and the supervisor restarts the node clean. Distinct from
+    /// [`Self::ExecutionLayerTimeout`], which covers client-side request
+    /// timeouts.
     #[error("Execution layer transport failure: {0}")]
     ExecutionLayerTransportFailed(String) => NodeFault,
+
+    /// Local reth engine RPC request timed out waiting for payload validation
+    /// (the engine HTTP client's default 60 s request timeout elapsed while
+    /// Reth was executing or queueing `engine_newPayloadV4`). Unlike a hard
+    /// transport failure (`ExecutionLayerTransportFailed`), a timeout does not
+    /// prove the local EL is broken — a slow/crafted block or transient
+    /// validation contention can trigger it across healthy validators
+    /// simultaneously. Classified as `SoftInternal` so the block is discarded
+    /// without aborting the validator and can re-enter via fresh gossip.
+    #[error("Execution layer request timed out: {0}")]
+    ExecutionLayerTimeout(String) => SoftInternal,
 
     /// Recall range validation failed (consensus mismatch — peer-attributable).
     #[error("Recall range validation failed: {0}")]
@@ -1194,6 +1207,7 @@ impl ValidationError {
             Self::EpochMissingCommitment { .. } => "epoch_missing_commitment",
             Self::CommitmentWrongOrder { .. } => "commitment_wrong_order",
             Self::ExecutionLayerTransportFailed(_) => "execution_layer_transport_failed",
+            Self::ExecutionLayerTimeout(_) => "execution_layer_timeout",
             Self::RecallRangeStepsUnavailable(_) => "recall_range_steps_unavailable",
             Self::ShadowTxNodeFault(_) => "shadow_tx_node_fault",
             Self::ExecutionPayloadCacheEvicted { .. } => "execution_payload_cache_evicted",
@@ -4043,17 +4057,23 @@ fn extract_leading_shadow_txs(
 }
 
 /// Typed error from [`submit_payload_to_reth`]. Distinguishes local EL
-/// transport failures (node fault) from genuine consensus rejections of
-/// the payload, so the caller can dispatch the correct
-/// `ValidationResult` variant instead of bucketing every failure as
-/// `Invalid`.
+/// transport failures (node fault), client-side request timeouts (soft
+/// internal), and genuine consensus rejections of the payload, so the caller
+/// can dispatch the correct `ValidationResult` variant instead of bucketing
+/// every failure as `Invalid` or aborting every validator on a slow block.
 #[derive(Debug, thiserror::Error)]
 pub enum SubmitPayloadError {
-    /// Local engine-RPC transport failure (HTTP client unreachable, request
-    /// failed mid-flight, etc.). The local EL is broken, not the peer's
-    /// block — classify as node fault.
+    /// Local engine-RPC transport failure (HTTP client unreachable, non-2xx
+    /// HTTP response, broken stream, server-side RPC error, etc.). The local
+    /// EL is broken, not the peer's block — classify as node fault.
     #[error("local reth engine transport failure: {0}")]
     LocalTransport(String),
+    /// Local engine-RPC request timed out waiting for Reth to finish
+    /// validating the payload (jsonrpsee client default 60 s timeout). A slow
+    /// block or transient engine-queue contention can trigger this on healthy
+    /// validators simultaneously — classify as soft internal, not node fault.
+    #[error("local reth engine request timed out: {0}")]
+    RequestTimeout(String),
     /// Payload structure rejected before submission (non-V3 payload,
     /// missing versioned hashes). Consensus rejection.
     #[error("payload structure invalid: {0}")]
@@ -4064,23 +4084,45 @@ pub enum SubmitPayloadError {
     PayloadRejected(String),
 }
 
-/// Maps an engine-client error to a validation outcome. A request that exceeds
-/// the client's size limit fails locally before any byte is sent; its size is
-/// fixed by the block's payload, so the block is rejected. Every other client
-/// error (connection, IO, timeout, server-side failure) is a local fault.
+impl From<SubmitPayloadError> for ValidationError {
+    fn from(err: SubmitPayloadError) -> Self {
+        match err {
+            SubmitPayloadError::LocalTransport(msg) => Self::ExecutionLayerTransportFailed(msg),
+            SubmitPayloadError::RequestTimeout(msg) => Self::ExecutionLayerTimeout(msg),
+            SubmitPayloadError::PayloadStructure(msg)
+            | SubmitPayloadError::PayloadRejected(msg) => Self::ExecutionLayerFailed(msg),
+        }
+    }
+}
+
+/// Maps an engine-client error to a validation outcome.
+/// - `HttpTransportError::RequestTooLarge` fails locally before any byte is
+///   sent; its size is fixed by the block's payload, so the block is rejected.
+/// - `Error::RequestTimeout` means the engine HTTP client hit its request
+///   timeout (60 s by default) while Reth was still validating or queued;
+///   this is a soft-internal outcome so a slow/crafted block or transient
+///   contention cannot abort every validator.
+/// - Every other client error (connection, IO, non-2xx HTTP status, parse,
+///   server-side RPC failure) indicates a broken local EL and remains a
+///   local transport node fault.
 fn classify_engine_client_error(error: &jsonrpsee_core::client::Error) -> SubmitPayloadError {
     use jsonrpsee_http_client::transport::Error as HttpTransportError;
-    if let jsonrpsee_core::client::Error::Transport(source) = error
-        && matches!(
-            source.downcast_ref::<HttpTransportError>(),
-            Some(HttpTransportError::RequestTooLarge)
-        )
-    {
-        return SubmitPayloadError::PayloadRejected(
-            "engine request exceeded the engine client's size limit".to_string(),
-        );
+    match error {
+        jsonrpsee_core::client::Error::RequestTimeout => {
+            SubmitPayloadError::RequestTimeout(error.to_string())
+        }
+        jsonrpsee_core::client::Error::Transport(source)
+            if matches!(
+                source.downcast_ref::<HttpTransportError>(),
+                Some(HttpTransportError::RequestTooLarge)
+            ) =>
+        {
+            SubmitPayloadError::PayloadRejected(
+                "engine request exceeded the engine client's size limit".to_string(),
+            )
+        }
+        _ => SubmitPayloadError::LocalTransport(error.to_string()),
     }
-    SubmitPayloadError::LocalTransport(error.to_string())
 }
 
 /// Submits the EVM payload to reth for execution layer validation.
@@ -6953,7 +6995,13 @@ mod tests {
             V::ExecutionLayerTransportFailed("rpc down".into()),
             NodeFault,
             "node_fault",
-            None,
+            Some("execution_layer_transport_failed"),
+        );
+        check_ve(
+            V::ExecutionLayerTimeout("Request timeout".into()),
+            SoftInternal,
+            "internal_error",
+            Some("execution_layer_timeout"),
         );
         check_ve(
             V::ParentBlockMissing { block_hash: z },
@@ -7266,24 +7314,58 @@ mod tests {
             ));
         }
 
-        // Engine client error classification + request limit copy check.
+        // Engine client error classification + full SubmitPayloadError -> ValidationResult dispatch.
         use jsonrpsee_http_client::transport::Error as HttpTransportError;
+        let too_large = classify_engine_client_error(&jsonrpsee_core::client::Error::Transport(
+            HttpTransportError::RequestTooLarge.into(),
+        ));
+        assert!(matches!(too_large, SubmitPayloadError::PayloadRejected(_)));
+        let too_large_ve = ValidationError::from(too_large);
         assert!(matches!(
-            classify_engine_client_error(&jsonrpsee_core::client::Error::Transport(
-                HttpTransportError::RequestTooLarge.into(),
-            )),
-            SubmitPayloadError::PayloadRejected(_)
+            too_large_ve,
+            ValidationError::ExecutionLayerFailed(_)
         ));
         assert!(matches!(
-            classify_engine_client_error(&jsonrpsee_core::client::Error::Transport(
+            ValidationResult::from(too_large_ve),
+            ValidationResult::Invalid(_)
+        ));
+
+        for transport_err in [
+            jsonrpsee_core::client::Error::Transport(
                 HttpTransportError::Rejected { status_code: 503 }.into(),
-            )),
-            SubmitPayloadError::LocalTransport(_)
-        ));
+            ),
+            jsonrpsee_core::client::Error::ServiceDisconnect,
+        ] {
+            let classified = classify_engine_client_error(&transport_err);
+            assert!(matches!(classified, SubmitPayloadError::LocalTransport(_)));
+            let ve = ValidationError::from(classified);
+            assert!(matches!(
+                ve,
+                ValidationError::ExecutionLayerTransportFailed(_)
+            ));
+            assert!(ve.is_node_fault());
+            match ValidationResult::from(ve) {
+                ValidationResult::InternalFailure(inner) => assert!(inner.is_node_fault()),
+                other => panic!("expected InternalFailure(node-fault), got {other:?}"),
+            }
+        }
+
+        let timed_out =
+            classify_engine_client_error(&jsonrpsee_core::client::Error::RequestTimeout);
+        assert!(matches!(timed_out, SubmitPayloadError::RequestTimeout(_)));
+        let timeout_ve = ValidationError::from(timed_out);
         assert!(matches!(
-            classify_engine_client_error(&jsonrpsee_core::client::Error::RequestTimeout),
-            SubmitPayloadError::LocalTransport(_)
+            timeout_ve,
+            ValidationError::ExecutionLayerTimeout(_)
         ));
+        assert_eq!(timeout_ve.classify(), ErrorClass::SoftInternal);
+        assert!(!timeout_ve.is_node_fault());
+        assert_eq!(timeout_ve.metric_reason(), "execution_layer_timeout");
+        match ValidationResult::from(timeout_ve) {
+            ValidationResult::InternalFailure(inner) => assert!(!inner.is_node_fault()),
+            other => panic!("expected InternalFailure(soft), got {other:?}"),
+        }
+
         assert_eq!(
             irys_types::config::ENGINE_CLIENT_MAX_REQUEST_BYTES,
             u64::from(jsonrpsee_core::TEN_MB_SIZE_BYTES),

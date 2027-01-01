@@ -1327,21 +1327,26 @@ impl BlockValidationTask {
                         ValidationResult::Valid
                     }
                     Err(err) => {
-                        tracing::error!(custom.error = ?err, "Reth execution layer validation failed");
-                        // Dispatch on the typed error: local transport
-                        // failures are node faults (broken local EL,
-                        // not the peer's block); structural and
-                        // payload-rejection failures are consensus
-                        // rejections.
-                        match err {
-                            SubmitPayloadError::LocalTransport(msg) => {
-                                ValidationError::ExecutionLayerTransportFailed(msg).into()
+                        match &err {
+                            SubmitPayloadError::RequestTimeout(_) => {
+                                tracing::warn!(
+                                    custom.error = ?err,
+                                    "Reth execution layer validation timed out"
+                                );
                             }
-                            SubmitPayloadError::PayloadStructure(msg)
-                            | SubmitPayloadError::PayloadRejected(msg) => {
-                                ValidationError::ExecutionLayerFailed(msg).into()
+                            _ => {
+                                tracing::error!(
+                                    custom.error = ?err,
+                                    "Reth execution layer validation failed"
+                                );
                             }
                         }
+                        // Dispatch on the typed error via `From<SubmitPayloadError>`:
+                        // local transport failures are node faults (broken local EL),
+                        // client request timeouts are soft internal (slow block or
+                        // transient contention), and structural/payload rejections are
+                        // consensus rejections.
+                        ValidationError::from(err).into()
                     }
                 };
                 metrics::record_validation_result(
@@ -2618,7 +2623,7 @@ mod side_channel_cancel_race_tests {
         ValidationError::ShadowTxNodeFault("treasury underflow".to_string())
     )]
     #[case::execution_layer_transport(
-        ValidationError::ExecutionLayerTransportFailed("engine rpc timeout".to_string())
+        ValidationError::ExecutionLayerTransportFailed("engine rpc connection refused".to_string())
     )]
     #[tokio::test]
     async fn non_task_panicked_node_fault_surfaces_through_side_channel(
