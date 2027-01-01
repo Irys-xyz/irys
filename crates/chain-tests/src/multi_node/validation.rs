@@ -43,9 +43,11 @@ fn insert_block_header_for_gossip_test(
 /// Sub-cases execute in strict order so mempool tx counts match expectations:
 /// 1. `invalid_evm_block_reward` (0 mempool txs)
 /// 2. `evm_payload_on_wrong_evm_parent` (0 mempool txs)
-/// 3. `invalid_reth_hash` (0 mempool txs)
-/// 4. `shadow_txs_different_order` (posts 2 txs; MUST run before misalignment so `submit_txs.len() == 2`)
-/// 5. `shadow_txs_misalignment` (posts 1 extra tx and appends it to `tampered_mempool.submit_txs`)
+/// 3. `evm_payload_with_mismatched_prev_randao` (0 mempool txs)
+/// 4. `invalid_reth_hash` (0 mempool txs)
+/// 5. `shadow_txs_different_order` (posts 2 txs; MUST run before misalignment so `submit_txs.len() == 2`)
+/// 6. `shadow_txs_misalignment` (posts 1 extra tx and appends it to `tampered_mempool.submit_txs`)
+/// 7. `honest_block_matching_parent_mix_hash` (verifies matching `prev_randao` succeeds end-to-end)
 #[test_log::test(tokio::test)]
 async fn heavy_forged_blocks_rejected_by_validation() -> eyre::Result<()> {
     let num_blocks_in_epoch = 2;
@@ -225,7 +227,89 @@ async fn heavy_forged_blocks_rejected_by_validation() -> eyre::Result<()> {
         );
     }
 
-    // 3. Invalid Reth block hash in Irys block header (swapped to another valid EVM payload)
+    // 3. EVM payload with mismatched prev_randao / mix_hash (not bound to parent EVM block)
+    {
+        struct EvilBlockProdStrategy {
+            pub prod: ProductionStrategy,
+            pub forged_mix_hash: alloy_primitives::B256,
+        }
+
+        #[async_trait::async_trait]
+        impl BlockProdStrategy for EvilBlockProdStrategy {
+            fn inner(&self) -> &BlockProducerInner {
+                &self.prod.inner
+            }
+
+            async fn create_evm_block(
+                &self,
+                prev_block_header: &IrysBlockHeader,
+                perv_evm_block: &reth_ethereum_primitives::Block,
+                mempool: &irys_actors::block_producer::MempoolTxsBundle,
+                block_reward: BlockRewardSplit,
+                timestamp_ms: UnixTimestampMs,
+                solution_hash: H256,
+                reward_address: irys_types::IrysAddress,
+            ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
+            {
+                assert_ne!(
+                    perv_evm_block.header.mix_hash, self.forged_mix_hash,
+                    "forged mix_hash must differ from parent EVM block mix_hash"
+                );
+                let mut tampered_prev_evm_block = perv_evm_block.clone();
+                tampered_prev_evm_block.header.mix_hash = self.forged_mix_hash;
+                self.prod
+                    .create_evm_block(
+                        prev_block_header,
+                        &tampered_prev_evm_block,
+                        mempool,
+                        block_reward,
+                        timestamp_ms,
+                        solution_hash,
+                        reward_address,
+                    )
+                    .await
+            }
+        }
+
+        let forged_mix_hash = alloy_primitives::B256::repeat_byte(0xAA);
+        let block_prod_strategy = EvilBlockProdStrategy {
+            prod: ProductionStrategy {
+                inner: peer_node.node_ctx.block_producer_inner.clone(),
+            },
+            forged_mix_hash,
+        };
+
+        peer_node.gossip_disable();
+        let (block, eth_payload) = block_prod_strategy
+            .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
+            .await?
+            .unwrap();
+        assert_eq!(eth_payload.block().header().mix_hash, forged_mix_hash);
+        insert_block_header_for_gossip_test(
+            &peer_node,
+            block.header().block_hash,
+            (**block.header()).clone(),
+        )?;
+        peer_node.gossip_enable();
+
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        peer_node.gossip_block_to_peers(block.header())?;
+        peer_node.gossip_eth_block_to_peers(eth_payload.block())?;
+
+        let outcome =
+            read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx)
+                .await;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::ShadowTransactionInvalid(msg) if msg.contains("prev_randao")),
+            "block whose EVM payload prev_randao does not match parent mix_hash should be rejected",
+        );
+    }
+
+    // 4. Invalid Reth block hash in Irys block header (swapped to another valid EVM payload)
     {
         let block_prod_strategy = ProductionStrategy {
             inner: peer_node.node_ctx.block_producer_inner.clone(),
@@ -430,6 +514,22 @@ async fn heavy_forged_blocks_rejected_by_validation() -> eyre::Result<()> {
             |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
             "block with misaligned shadow transactions should be rejected",
         );
+    }
+
+    // 7. Honest block with prev_randao bound to parent EVM mix_hash is accepted end-to-end
+    {
+        let parent_before = genesis_node.get_max_difficulty_block();
+        let parent_evm = genesis_node
+            .wait_for_evm_block(parent_before.evm_block_hash, seconds_to_wait)
+            .await?;
+        let honest_block = peer_node.mine_block().await?;
+        genesis_node
+            .wait_until_height(honest_block.height, seconds_to_wait)
+            .await?;
+        let honest_evm = genesis_node
+            .wait_for_evm_block(honest_block.evm_block_hash, seconds_to_wait)
+            .await?;
+        assert_eq!(honest_evm.header.mix_hash, parent_evm.header.mix_hash);
     }
 
     peer_node.stop().await;

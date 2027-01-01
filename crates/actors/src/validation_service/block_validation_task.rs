@@ -950,6 +950,27 @@ impl BlockValidationTask {
             // gossip. Diagnostic distinction lives one layer down in the
             // `ExecutionPayloadWaitError` variant; we log each variant
             // distinctly so operators can grep / count them.
+            let map_payload_wait_error = |err: irys_domain::ExecutionPayloadWaitError| match err {
+                irys_domain::ExecutionPayloadWaitError::ReceiverDisrupted { evm_block_hash } => {
+                    tracing::warn!(
+                        ?evm_block_hash,
+                        "execution payload wait disrupted: receiver dropped (LRU eviction or cache removal)"
+                    );
+                    ValidationError::ExecutionPayloadCacheEvicted { evm_block_hash }
+                }
+                irys_domain::ExecutionPayloadWaitError::WaitTimeout {
+                    evm_block_hash,
+                    elapsed_ms,
+                } => {
+                    tracing::warn!(
+                        ?evm_block_hash,
+                        elapsed_ms,
+                        "execution payload wait timed out: peer advertised header but never served payload"
+                    );
+                    ValidationError::ExecutionPayloadCacheEvicted { evm_block_hash }
+                }
+            };
+
             let execution_data = match self
                 .service_inner
                 .execution_payload_provider
@@ -959,36 +980,60 @@ impl BlockValidationTask {
             {
                 Ok(payload) => payload,
                 Err(err) => {
-                    let validation_err = match err {
-                        irys_domain::ExecutionPayloadWaitError::ReceiverDisrupted {
-                            evm_block_hash,
-                        } => {
-                            tracing::warn!(
-                                ?evm_block_hash,
-                                "execution payload wait disrupted: receiver dropped (LRU eviction or cache removal)"
-                            );
-                            ValidationError::ExecutionPayloadCacheEvicted { evm_block_hash }
-                        }
-                        irys_domain::ExecutionPayloadWaitError::WaitTimeout {
-                            evm_block_hash,
-                            elapsed_ms,
-                        } => {
-                            tracing::warn!(
-                                ?evm_block_hash,
-                                elapsed_ms,
-                                "execution payload wait timed out: peer advertised header but never served payload"
-                            );
-                            ValidationError::ExecutionPayloadCacheEvicted { evm_block_hash }
-                        }
-                    };
                     return Err(finish_stage_err(
                         "shadow_tx",
                         started,
                         &shadow_tx_captures,
-                        validation_err,
+                        map_payload_wait_error(err),
                     ));
                 }
             };
+
+            let parent = match crate::block_tree_service::get_block_header(
+                &self.block_tree_guard,
+                &self.service_inner.db,
+                block.previous_block_hash,
+                false,
+            ) {
+                Ok(Some(parent)) => parent,
+                Ok(None) => {
+                    return Err(finish_stage_err(
+                        "shadow_tx",
+                        started,
+                        &shadow_tx_captures,
+                        ValidationError::ParentBlockMissing {
+                            block_hash: block.previous_block_hash,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    return Err(finish_stage_err(
+                        "shadow_tx",
+                        started,
+                        &shadow_tx_captures,
+                        ValidationError::ShadowTxNodeFault(err.to_string()),
+                    ));
+                }
+            };
+
+            let parent_evm_block = match self
+                .service_inner
+                .execution_payload_provider
+                .wait_for_sealed_block(&parent.evm_block_hash, false)
+                .in_current_span()
+                .await
+            {
+                Ok(parent_evm_block) => parent_evm_block,
+                Err(err) => {
+                    return Err(finish_stage_err(
+                        "shadow_tx",
+                        started,
+                        &shadow_tx_captures,
+                        map_payload_wait_error(err),
+                    ));
+                }
+            };
+            let parent_mix_hash = parent_evm_block.header().mix_hash;
 
             let result = shadow_transactions_are_valid(
                 config,
@@ -997,6 +1042,7 @@ impl BlockValidationTask {
                 block,
                 &self.service_inner.db,
                 &execution_data,
+                parent_mix_hash,
                 shadow_tx_epoch_snapshot,
                 parent_commitment_snapshot,
                 block_index,
