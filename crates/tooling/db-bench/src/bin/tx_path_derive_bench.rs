@@ -247,6 +247,7 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
     if selected.is_empty() {
         eyre::bail!("no migrated data txs in the selected ledgers");
     }
+    let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
     let disk = device_for(db_path);
     let mut attempted = 0_usize;
     let mut succeeded = 0_usize;
@@ -256,8 +257,6 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
         let label = format!("derive-real prefetch={prefetch}");
         let phase = |cold: bool, shared: Option<&DatabaseEnv>| {
             let selected = &selected;
-            let chunk_size = args.chunk_size;
-            let segments_per_chunk = args.segments_per_chunk;
             measure(
                 &label,
                 cold,
@@ -267,7 +266,6 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                 disk.as_ref(),
                 true,
                 move |rng| {
-                    let geometry = bench_geometry(chunk_size, segments_per_chunk)?;
                     let (ledger, offset) = pick_offset(rng, selected)?;
                     let fresh;
                     let db = match shared {
@@ -345,6 +343,7 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
         eyre::bail!("consensus DB has no tx headers");
     }
     println!("tx headers available: {}", ids.len());
+    let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
     let disk = device_for(db_path);
     let mut attempted = 0_usize;
     let mut succeeded = 0_usize;
@@ -374,7 +373,6 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                     disk.as_ref(),
                     true,
                     move |_rng| {
-                        let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
                         let fresh;
                         let db = match shared {
                             Some(db) => db,
@@ -1045,15 +1043,31 @@ fn prepare_fixture(dir: &Path, geometry: &irys_types::data_tree::Geometry) -> ey
     })?;
     drop(db);
 
+    let suggested = suggested_run_args(&consensus, geometry);
     println!("prepared consensus {}", consensus.display());
     println!(
         "schema V5, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
     );
-    println!(
-        "run: tx-path-derive-bench --db {} --samples 30",
-        consensus.display(),
-    );
+    println!("run: tx-path-derive-bench {}", suggested.join(" "));
     Ok(())
+}
+
+fn suggested_run_args(consensus: &Path, geometry: &irys_types::data_tree::Geometry) -> Vec<String> {
+    let mut args = vec![
+        "--db".to_owned(),
+        consensus.display().to_string(),
+        "--samples".to_owned(),
+        "30".to_owned(),
+    ];
+    if geometry.chunk_size() != DEFAULT_CHUNK {
+        args.push("--chunk-size".to_owned());
+        args.push(geometry.chunk_size().to_string());
+    }
+    if geometry.segments_per_chunk() != DEFAULT_SEGMENTS_PER_CHUNK {
+        args.push("--segments-per-chunk".to_owned());
+        args.push(geometry.segments_per_chunk().to_string());
+    }
+    args
 }
 
 fn make_txs(next_id: &mut u64, count: usize, chunk_size: u64) -> Vec<DataTransactionHeader> {
@@ -1090,20 +1104,12 @@ fn prepared_block(
     let mut block = IrysBlockHeader::new_mock_header();
     block.height = height;
     block.block_hash = hid(height.saturating_add(1));
-    set_fixture_ledger(
-        &mut block,
-        DataLedger::Publish,
-        publish,
-        publish_total,
-        geometry,
-    );
-    set_fixture_ledger(
-        &mut block,
-        DataLedger::Submit,
-        submit,
-        submit_total,
-        geometry,
-    );
+    for (ledger, txs, total) in [
+        (DataLedger::Publish, publish, publish_total),
+        (DataLedger::Submit, submit, submit_total),
+    ] {
+        set_fixture_ledger(&mut block, ledger, txs, total, geometry);
+    }
     block
 }
 
@@ -1121,7 +1127,7 @@ fn set_fixture_ledger(
     total: u64,
     geometry: &irys_types::data_tree::Geometry,
 ) {
-    let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, geometry)
+    let root = DataTransactionLedger::compute_tx_root(ledger.get_id(), txs, geometry)
         .expect("fixture txs have positive sizes");
     let slot = block
         .data_ledgers
@@ -1656,6 +1662,39 @@ mod tests {
             mismatch.is_err(),
             "deriving a custom-geometry fixture with MAINNET geometry must fail root check"
         );
+    }
+
+    #[test]
+    fn suggested_run_args_round_trip_geometry() {
+        let consensus = std::path::Path::new("/tmp/fixture.copy/consensus");
+        for (chunk_size, segments_per_chunk, expect_chunk_flag, expect_seg_flag) in [
+            (
+                super::DEFAULT_CHUNK,
+                super::DEFAULT_SEGMENTS_PER_CHUNK,
+                false,
+                false,
+            ),
+            (super::DEFAULT_CHUNK, 32, false, true),
+            (4096, super::DEFAULT_SEGMENTS_PER_CHUNK, true, false),
+            (32, 4, true, true),
+        ] {
+            let geometry = super::bench_geometry(chunk_size, segments_per_chunk).expect("geometry");
+            let raw = super::suggested_run_args(consensus, &geometry);
+            assert_eq!(
+                raw.iter().any(|arg| arg == "--chunk-size"),
+                expect_chunk_flag
+            );
+            assert_eq!(
+                raw.iter().any(|arg| arg == "--segments-per-chunk"),
+                expect_seg_flag
+            );
+            let parsed = parse_args(&raw).expect("parse").expect("not help");
+            assert_eq!(parsed.db.as_deref(), Some(consensus));
+            assert_eq!(parsed.samples, 30);
+            let recovered = super::bench_geometry(parsed.chunk_size, parsed.segments_per_chunk)
+                .expect("recovered geometry");
+            assert_eq!(recovered, geometry);
+        }
     }
 
     fn args(parts: &[&str]) -> super::Args {

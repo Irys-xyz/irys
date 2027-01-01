@@ -240,7 +240,6 @@ fn derive_tx_path_at_offset_timed(
     pool: Option<&rayon::ThreadPool>,
 ) -> eyre::Result<DerivedTxPath> {
     let chunk_size = geometry.chunk_size();
-    eyre::ensure!(chunk_size > 0, "chunk size must be non-zero");
     let started = Instant::now();
     let cpu_nanos;
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
@@ -327,7 +326,6 @@ pub fn derive_tx_path_at_offset_cached(
     geometry: &Geometry,
 ) -> eyre::Result<DerivedTxPath> {
     let chunk_size = geometry.chunk_size();
-    eyre::ensure!(chunk_size > 0, "chunk size must be non-zero");
     let started = Instant::now();
     let hit = cache.loaded.as_ref().is_some_and(|block| {
         block.ledger == ledger
@@ -557,7 +555,6 @@ pub fn derive_tx_path_synthetic_with(
 ) -> eyre::Result<DerivedTxPath> {
     let chunk_size = geometry.chunk_size();
     eyre::ensure!(!tx_ids.is_empty(), "synthetic tx set is empty");
-    checked_tx_chunk_count(1, chunk_size)?;
     let started = Instant::now();
     let cpu_nanos;
     let block = db

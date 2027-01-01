@@ -159,15 +159,9 @@ impl TxLeafBinding {
 
     /// Build the tx-entry hash that is associated with the stored path.
     pub fn tx_entry_hash(&self, geometry: &irys_types::data_tree::Geometry) -> H256 {
-        let commitment = self.data_commitment(geometry);
-        irys_types::DataTransactionLedger::tx_entry_hash_fields(
-            self.ledger_id,
-            self.tx_id,
-            commitment,
-            self.data_size,
-            self.prefix_size,
-            self.metadata_format,
-        )
+        H256(irys_types::data_tree::tx_entry_hash(
+            &self.tx_root_entry(geometry),
+        ))
     }
 
     /// Build the complete typed tx-root entry under one geometry.

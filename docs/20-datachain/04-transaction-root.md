@@ -128,7 +128,7 @@ recomputes `tx_root_count_root(inner_root, N) == tx_root`, and returns
 `start` to equal the trusted block-relative offset.
 
 Geometry always comes from a trusted source. A proof does not select the
-chunk size.
+geometry.
 
 ## Range guarantee
 

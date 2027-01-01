@@ -16322,18 +16322,31 @@ mod tests {
         )
     }
 
+    fn singleton_tx_path(
+        ledger_id: u32,
+        header: &DataTransactionHeader,
+        geometry: &irys_types::data_tree::Geometry,
+    ) -> eyre::Result<TxPath> {
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            ledger_id,
+            std::slice::from_ref(header),
+            geometry,
+        )?;
+        Ok(proofs.into_iter().next().expect("singleton tx proof").proof)
+    }
+
     fn index_one(storage: &StorageModule, tx_index: u32) -> eyre::Result<()> {
         let chunk_size = storage.config.consensus.chunk_size;
         let chunks = storage.config.consensus.num_chunks_in_partition;
         let header = data_header(H256::repeat_byte(4), chunks * chunk_size);
-        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+        let tx_path = singleton_tx_path(
             DataLedger::Publish.get_id(),
-            std::slice::from_ref(&header),
+            &header,
             &storage.config.data_tree_geometry(),
         )?;
         storage.index_transaction_data_in(
             &header,
-            &proofs[0].proof,
+            &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1)),
             11,
             DataLedger::Publish,
@@ -17032,12 +17045,11 @@ mod tests {
         assert_eq!(unpacked.len(), 4);
         let mut header = tx.header;
         header.ledger_id = u32::from(DataLedger::Submit);
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+        let tx_path = singleton_tx_path(
             header.ledger_id,
-            std::slice::from_ref(&header),
+            &header,
             &storage.config.data_tree_geometry(),
         )?;
-        let tx_path = proofs[0].proof.clone();
         storage.index_transaction_data(
             &header,
             &tx_path,
@@ -17287,14 +17299,11 @@ mod tests {
             let unpacked = tx.data_chunks()?;
             let mut header = tx.header;
             header.ledger_id = u32::from(DataLedger::Submit);
-            let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-                header.ledger_id,
-                std::slice::from_ref(&header),
-                &config.data_tree_geometry(),
-            )?;
+            let tx_path =
+                singleton_tx_path(header.ledger_id, &header, &config.data_tree_geometry())?;
             storage.index_transaction_data(
                 &header,
-                &proofs[0].proof,
+                &tx_path,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1)),
                 0,
                 DataLedger::Submit,
@@ -17445,14 +17454,14 @@ mod tests {
         let tx = signer
             .sign_transaction(signer.create_transaction(vec![0xA5; chunk_size], H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+        let tx_path = singleton_tx_path(
             DataLedger::Submit.get_id(),
-            std::slice::from_ref(&tx.header),
+            &tx.header,
             &config.data_tree_geometry(),
         )?;
         storage.index_transaction_data(
             &tx.header,
-            &proofs[0].proof,
+            &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
             DataLedger::Submit,
@@ -18267,14 +18276,14 @@ mod tests {
         let num_chunks = data_size.div_ceil(chunk_size as usize) as u32;
         assert_eq!(num_chunks, 3);
         let end = start + num_chunks - 1;
-        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+        let tx_path = singleton_tx_path(
             tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            &tx.header,
             &sm.config.data_tree_geometry(),
         )?;
         sm.index_transaction_data(
             &tx.header,
-            &proofs[0].proof,
+            &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(start, end)),
             0,
             DataLedger::Publish,
@@ -18434,14 +18443,14 @@ mod tests {
             let signer = IrysSigner::random_signer(&config.consensus);
             let tx = signer
                 .sign_transaction(signer.create_transaction(vec![0, 1, 2, 3, 4], H256::zero())?)?;
-            let (_, tx_paths) = DataTransactionLedger::merklize_tx_root(
+            let tx_path = singleton_tx_path(
                 tx.header.ledger_id,
-                std::slice::from_ref(&tx.header),
+                &tx.header,
                 &config.data_tree_geometry(),
             )?;
             sm.index_transaction_data(
                 &tx.header,
-                &tx_paths[0].proof,
+                &tx_path,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 0,
                 DataLedger::Publish,
@@ -20188,14 +20197,14 @@ mod tests {
         // The path leaf must name Submit, not the header default.
         let mut header = tx.header;
         header.ledger_id = u32::from(DataLedger::Submit);
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+        let tx_path = singleton_tx_path(
             header.ledger_id,
-            std::slice::from_ref(&header),
+            &header,
             &storage.config.data_tree_geometry(),
         )?;
         storage.index_transaction_data(
             &header,
-            &proofs[0].proof,
+            &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
             DataLedger::Submit,
@@ -22208,12 +22217,11 @@ mod tests {
             },
             metadata: irys_types::DataTransactionMetadata::new(),
         });
-        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+        let tx_path = singleton_tx_path(
             DataLedger::Submit.get_id(),
-            std::slice::from_ref(&header),
+            &header,
             &storage.config.data_tree_geometry(),
         )?;
-        let tx_path = proofs[0].proof.clone();
         let start = slot as u64 * chunks;
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(start, start + chunks - 1));
         storage.index_transaction_data_in(
@@ -23117,14 +23125,14 @@ mod tests {
         // The path leaf must name Submit, not the header default.
         let mut header = tx.header.clone();
         header.ledger_id = u32::from(DataLedger::Submit);
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+        let tx_path = singleton_tx_path(
             header.ledger_id,
-            std::slice::from_ref(&header),
+            &header,
             &storage.config.data_tree_geometry(),
         )?;
         storage.index_transaction_data(
             &header,
-            &proofs[0].proof,
+            &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             1,
             DataLedger::Submit,
@@ -23312,15 +23320,15 @@ mod tests {
         // The path leaf must name Submit, not the header default.
         let mut header = tx.header.clone();
         header.ledger_id = u32::from(DataLedger::Submit);
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+        let tx_path = singleton_tx_path(
             header.ledger_id,
-            std::slice::from_ref(&header),
+            &header,
             &storage.config.data_tree_geometry(),
         )?;
         let last = u32::try_from(pattern.len() - 1)?;
         storage.index_transaction_data(
             &header,
-            &proofs[0].proof,
+            &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, last)),
             block_height,
             DataLedger::Submit,

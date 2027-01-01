@@ -1725,6 +1725,17 @@ mod tests {
         .expect("tx write");
     }
 
+    fn single_submit_tx_root(tx_header: &DataTransactionHeader) -> H256 {
+        build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(tx_header),
+            0,
+            &Geometry::TESTING,
+        )
+        .expect("one-chunk root")
+        .0
+    }
+
     /// Populate a 2-block migrated Submit chain (height 0 -> height 1) with a
     /// valid one-chunk tx_root and custom `header_total_chunks` on block 1.
     fn setup_migrated_submit_receipt(
@@ -1733,13 +1744,7 @@ mod tests {
     ) -> (DatabaseProvider, irys_testing_utils::tempfile::TempDir) {
         let (db, tmp) = open_db();
         let tx_header = make_tx(tx_id, H256::repeat_byte(0x22), 32);
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            &Geometry::TESTING,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(&tx_header);
         let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
         let mut inclusion = signed_block(
             1,
@@ -2129,13 +2134,7 @@ mod tests {
         tx_header: &DataTransactionHeader,
     ) -> H256 {
         let tx_id = tx_header.id;
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(tx_header),
-            0,
-            &Geometry::TESTING,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(tx_header);
         let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
         let mut inclusion =
             signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
@@ -2636,13 +2635,7 @@ mod tests {
         let (db, _tmp) = open_db();
         let tx_id = H256::repeat_byte(0x91);
         let tx_header = make_tx(tx_id, H256::repeat_byte(0x22), 32);
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            &Geometry::TESTING,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(&tx_header);
         let mut parent = IrysBlockHeader::new_mock_header();
         parent.height = 0;
         parent.test_sign();
@@ -2691,13 +2684,7 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            &Geometry::TESTING,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(&tx_header);
         let parent = signed_v2_block(
             0,
             H256::zero(),
@@ -2771,13 +2758,7 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            &Geometry::TESTING,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(&tx_header);
         let genesis = signed_v2_block(
             0,
             H256::zero(),

@@ -946,7 +946,7 @@ Each thing that a holder of a v1 path or root could do is listed here. "Provided
 | Open the signer-bound leaf hash of an ingress proof with no bytes | Provided by `verify_ingress_chunk_root`; `ingress_path_opens_the_signer_root_without_bytes` |
 | Check an ingress proof from the bytes of its range | Provided by `verify_ingress_proof` in `irys-types` (§12.8), which also proves that the bytes are the named data; `standalone_check_accepts_full_and_partial_ranges` |
 | Build every path up front | Provided by `DataTree::chunk_proof`, on demand; `every_chunk_verifies` |
-| Read the leaf hash from a stored transaction path | Rebuilt directly by the verifier from the complete transaction entry and trusted chunk size (`tx_root_leaf = tagged_hash("irys/l1/tx-root/v1/leaf", entry_hash ‖ be64(leaf_width))`, §13); the wire path carries only the `depth` 40-byte sibling steps (no redundant leaf step) |
+| Read the leaf hash from a stored transaction path | Rebuilt directly by the verifier from the complete transaction entry and trusted geometry (`tx_root_leaf = tagged_hash("irys/l1/tx-root/v1/leaf", entry_hash ‖ be64(leaf_width))`, §13); the wire path carries only the `depth` 40-byte sibling steps (no redundant leaf step) |
 | Non-overlapping ranges in `tx_root` | Provided structurally by `TxRootTree<TxRootDomain>` (§13), even without rebuilding the block |
 | Build an ingress segment path | No public function builds one. One can be added with no format change |
 

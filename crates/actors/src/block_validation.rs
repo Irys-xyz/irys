@@ -3045,11 +3045,8 @@ fn validate_poa_tx_path(
     leaf_count: usize,
     block_chunk_start: u64,
     trusted_block_total: u64,
-    ledger_id: u32,
-    owning_tx: &DataTransactionHeader,
-    geometry: &irys_types::data_tree::Geometry,
+    tx_entry: &irys_types::data_tree::TxRootEntry,
 ) -> Result<(), PreValidationError> {
-    let tx_entry = DataTransactionLedger::tx_root_entry(ledger_id, owning_tx, geometry);
     let root = irys_types::data_tree::TxRoot::<irys_types::data_tree::TxRootDomain>::from_header(
         tx_root.0,
     );
@@ -3058,7 +3055,7 @@ fn validate_poa_tx_path(
         leaf_index,
         leaf_count,
         &irys_types::data_tree::TxRootPath::from_block(tx_path.to_vec()),
-        &tx_entry,
+        tx_entry,
         block_chunk_start,
     )
     .map_err(|error| match error {
@@ -3530,6 +3527,8 @@ pub fn poa_is_valid(
             block_chunk_offset,
             config.chunk_size,
         )?;
+        let tx_entry =
+            DataTransactionLedger::tx_root_entry(ledger_id, &hit.tx, &data_tree_geometry);
         validate_poa_tx_path(
             bb.tx_root,
             &tx_path.0,
@@ -3537,12 +3536,11 @@ pub fn poa_is_valid(
             hit.leaf_count,
             hit.block_chunk_start,
             bb.end_chunk_offset - bb.start_chunk_offset,
-            ledger_id,
-            &hit.tx,
-            &data_tree_geometry,
+            &tx_entry,
         )?;
         let owning_tx = hit.tx;
         let tx_chunk_index = hit.tx_chunk_index;
+        let data_commitment = irys_types::DataCommitment::from(tx_entry.data_commitment);
 
         // The tx author builds the data tree, and PoA is the only check of its
         // shape for a tx without ingress proofs. The data path must open
@@ -3561,7 +3559,7 @@ pub fn poa_is_valid(
         // entropy work. The bytes are checked against the path below.
         verify_data_chunk_path(
             &data_tree_geometry,
-            owning_tx.data_commitment(&data_tree_geometry),
+            data_commitment,
             owning_tx.data_size,
             TxChunkOffset(chunk_index),
             &data_path.0,
@@ -3595,7 +3593,7 @@ pub fn poa_is_valid(
 
         verify_data_chunk(
             &data_tree_geometry,
-            owning_tx.data_commitment(&data_tree_geometry),
+            data_commitment,
             owning_tx.data_size,
             TxChunkOffset(chunk_index),
             chunk_data,
@@ -11174,25 +11172,20 @@ mod tests {
             let (root, paths) =
                 DataTransactionLedger::merklize_tx_root(lid, &headers, &geom).unwrap();
             let p1 = &paths[1].proof;
-            validate_poa_tx_path(root, p1, 1, 3, 1, 3, lid, &headers[1], &geom).unwrap();
+            let entry = |ledger_id, h: &DataTransactionHeader| {
+                DataTransactionLedger::tx_root_entry(ledger_id, h, &geom)
+            };
+            let e1 = entry(lid, &headers[1]);
+            let e2 = entry(lid, &headers[2]);
+            validate_poa_tx_path(root, p1, 1, 3, 1, 3, &e1).unwrap();
             for (label, res) in [
                 (
                     "total width below leaf end",
-                    validate_poa_tx_path(root, p1, 1, 3, 1, 1, lid, &headers[1], &geom),
+                    validate_poa_tx_path(root, p1, 1, 3, 1, 1, &e1),
                 ),
                 (
                     "last leaf end != total width",
-                    validate_poa_tx_path(
-                        root,
-                        &paths[2].proof,
-                        2,
-                        3,
-                        2,
-                        4,
-                        lid,
-                        &headers[2],
-                        &geom,
-                    ),
+                    validate_poa_tx_path(root, &paths[2].proof, 2, 3, 2, 4, &e2),
                 ),
             ] {
                 let err = res.expect_err(label);
@@ -11208,7 +11201,7 @@ mod tests {
                     1,
                     3,
                     &irys_types::data_tree::TxRootPath::from_block(p1.clone()),
-                    &DataTransactionLedger::tx_root_entry(lid, &headers[1], &geom),
+                    &e1,
                     2,
                 ),
                 Err(irys_types::data_tree::TxRootVerifyError::StartMismatch {
@@ -11217,7 +11210,7 @@ mod tests {
                 })
             );
             assert_eq!(
-                validate_poa_tx_path(root, p1, 1, 3, 2, 3, lid, &headers[1], &geom),
+                validate_poa_tx_path(root, p1, 1, 3, 2, 3, &e1),
                 Err(PreValidationError::PoAChunkOffsetOutOfTxBounds)
             );
             assert_merkle_rejected(
@@ -11228,28 +11221,26 @@ mod tests {
                     3,
                     1,
                     3,
-                    DataLedger::Publish.get_id(),
-                    &headers[1],
-                    &geom,
+                    &entry(DataLedger::Publish.get_id(), &headers[1]),
                 ),
                 "wrong ledger",
             );
             assert_merkle_rejected(
-                validate_poa_tx_path(root, p1, 1, 3, 1, 3, lid, &headers[2], &geom),
+                validate_poa_tx_path(root, p1, 1, 3, 1, 3, &e2),
                 "wrong header",
             );
             let mut wrong_sz = headers[1].clone();
             wrong_sz.data_size -= 1;
             assert_merkle_rejected(
-                validate_poa_tx_path(root, p1, 1, 3, 1, 3, lid, &wrong_sz, &geom),
+                validate_poa_tx_path(root, p1, 1, 3, 1, 3, &entry(lid, &wrong_sz)),
                 "wrong size",
             );
             assert_merkle_rejected(
-                validate_poa_tx_path(root, p1, 0, 3, 1, 3, lid, &headers[1], &geom),
+                validate_poa_tx_path(root, p1, 0, 3, 1, 3, &e1),
                 "wrong leaf_index",
             );
             assert_merkle_rejected(
-                validate_poa_tx_path(root, p1, 1, 2, 1, 3, lid, &headers[1], &geom),
+                validate_poa_tx_path(root, p1, 1, 2, 1, 3, &e1),
                 "wrong leaf_count",
             );
         }

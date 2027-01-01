@@ -130,6 +130,10 @@ impl VerifiedReceipt {
         self.verified.data_root()
     }
 
+    pub fn data_commitment(&self) -> irys_types::DataCommitment {
+        self.verified.data_commitment()
+    }
+
     pub fn data_size(&self) -> u64 {
         self.verified.data_size()
     }
@@ -733,13 +737,9 @@ async fn collect_range_bytes(
     let byte_len_usize = usize::try_from(byte_len).map_err(|_| {
         ReceiptClientError::ChunkVerify(eyre!("requested length does not fit in memory"))
     })?;
-    // The commitment is derived from the verified root and size. The chunk
-    // JSON does not choose it.
-    let commitment = irys_types::data_tree::data_commitment(
-        geometry,
-        verified.data_root(),
-        verified.data_size(),
-    );
+    // Reuse the commitment authenticated during `verify_tx_receipt`.
+    // The chunk JSON does not choose it.
+    let commitment = verified.data_commitment();
     let mut out = Vec::with_capacity(byte_len_usize);
     for (index, root) in chunk_range.zip(roots) {
         let expected_len = geometry

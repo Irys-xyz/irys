@@ -1097,15 +1097,9 @@ impl DataTransactionLedger {
         tx: &DataTransactionHeader,
         geometry: &irys_data_tree::Geometry,
     ) -> H256 {
-        let commitment = crate::data_tree::data_commitment(geometry, tx.data_root, tx.data_size);
-        Self::tx_entry_hash_fields(
-            ledger_id,
-            tx.id,
-            commitment,
-            tx.data_size,
-            tx.prefix_size,
-            tx.metadata_format,
-        )
+        H256(irys_data_tree::tx_entry_hash(&Self::tx_root_entry(
+            ledger_id, tx, geometry,
+        )))
     }
 
     /// Return the transaction-entry hash from its complete field set.
@@ -1136,11 +1130,10 @@ impl DataTransactionLedger {
         tx: &DataTransactionHeader,
         geometry: &irys_data_tree::Geometry,
     ) -> TxRootEntry {
-        let commitment = crate::data_tree::data_commitment(geometry, tx.data_root, tx.data_size);
         TxRootEntry {
             ledger_id,
             tx_id: tx.id.0,
-            data_commitment: commitment.into(),
+            data_commitment: tx.data_commitment(geometry).into(),
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
             metadata_format: tx.metadata_format,
@@ -2950,15 +2943,12 @@ mod tests {
             edit(&mut b2);
             assert_ne!(base_root, root_of(0, &[a.clone(), b2]));
         }
+        let all = [a, b, c];
         assert_ne!(
             base_root,
-            Dtl::compute_tx_root(0, &[a.clone(), b.clone()], &geom_other_seg).unwrap()
+            Dtl::compute_tx_root(0, &all[..2], &geom_other_seg).unwrap()
         );
-        assert_ne!(
-            root_of(0, std::slice::from_ref(&a)),
-            root_of(1, std::slice::from_ref(&a))
-        );
-        let all = [a, b, c];
+        assert_ne!(root_of(0, &all[..1]), root_of(1, &all[..1]));
         for n in 0..=all.len() {
             assert_eq!(
                 Dtl::compute_tx_root(1, &all[..n], &geom).unwrap(),
