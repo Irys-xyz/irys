@@ -301,6 +301,51 @@ fn test_import_genesis_default_dir() {
 }
 
 #[test]
+fn test_snapshot_import_expected_genesis_hash_parsing() {
+    use crate::cli_args::SnapshotMode;
+
+    let expected = H256::repeat_byte(0x42);
+    let base58 = expected.to_string();
+    let hex_prefixed = format!("0x{}", hex::encode(expected.as_bytes()));
+
+    for raw in [base58.as_str(), hex_prefixed.as_str()] {
+        let cli = IrysCli::try_parse_from([
+            "irys-cli",
+            "snapshot",
+            "import",
+            "--input",
+            "snap.tar.zst",
+            "--expected-genesis-hash",
+            raw,
+        ])
+        .expect("valid snapshot import args");
+        match cli.command {
+            Commands::Snapshot {
+                mode:
+                    SnapshotMode::Import {
+                        expected_genesis_hash,
+                        ..
+                    },
+            } => assert_eq!(expected_genesis_hash, Some(expected)),
+            other => panic!("expected Snapshot Import, got {other:?}"),
+        }
+    }
+
+    assert!(
+        IrysCli::try_parse_from([
+            "irys-cli",
+            "snapshot",
+            "import",
+            "--input",
+            "snap.tar.zst",
+            "--expected-genesis-hash",
+            "not-a-valid-hash",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
 fn test_inspect_genesis_default_dir() {
     let args = &["irys-cli", "inspect-genesis"];
     let cli = IrysCli::try_parse_from(args).expect("valid CLI args");

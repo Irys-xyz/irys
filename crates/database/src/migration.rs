@@ -766,6 +766,12 @@ fn reject_stored_row(table: &'static str, key: H256, reason: &'static str) -> ey
     DatabaseMigrationError::StoredRowRejected { table, key, reason }.into()
 }
 
+#[derive(Clone, Copy)]
+enum RowTagPolicy {
+    LegacyOnly,
+    LegacyOrCurrent,
+}
+
 /// Read retained legacy consensus rows before any V7→V8 stamp write.
 ///
 /// A V7 row with a new storage tag is refused. A legacy row must decode and
@@ -773,12 +779,28 @@ fn reject_stored_row(table: &'static str, key: H256, reason: &'static str) -> ey
 /// V7 store; an older store is already refused when that table is not empty.
 /// The function does not write.
 pub fn validate_v7_consensus_rows(consensus: &DatabaseEnv) -> eyre::Result<()> {
-    validate_consensus_rows(consensus, true)
+    validate_consensus_rows(consensus, true, RowTagPolicy::LegacyOnly)
 }
 
-fn validate_consensus_rows(consensus: &DatabaseEnv, check_data: bool) -> eyre::Result<()> {
+/// Read all consensus rows in a `CURRENT` (V8) store and verify decoding and
+/// key binding.
+///
+/// Unlike [`refuse_unbootable_consensus`], which skips full-table scans on
+/// `CURRENT` so local node startup stays O(1), untrusted snapshot imports call
+/// this before purging or replacing target state. Both retained legacy rows and
+/// V8-tagged rows are accepted; malformed bytes or legacy key mismatches are
+/// refused. The function does not write.
+pub fn validate_current_consensus_rows(consensus: &DatabaseEnv) -> eyre::Result<()> {
+    validate_consensus_rows(consensus, true, RowTagPolicy::LegacyOrCurrent)
+}
+
+fn validate_consensus_rows(
+    consensus: &DatabaseEnv,
+    check_data: bool,
+    policy: RowTagPolicy,
+) -> eyre::Result<()> {
     read_without_timeout(consensus, |tx| {
-        validate_consensus_rows_in_tx(tx, check_data)
+        validate_consensus_rows_in_tx(tx, check_data, policy)
     })
 }
 
@@ -786,46 +808,50 @@ fn check_tagged_row(
     table: &'static str,
     key: H256,
     bytes: &[u8],
+    policy: RowTagPolicy,
     decode_and_bind: impl FnOnce(&[u8], H256) -> Result<(), &'static str>,
 ) -> eyre::Result<()> {
-    if storage_tag_is_new(bytes) {
+    if matches!(policy, RowTagPolicy::LegacyOnly) && storage_tag_is_new(bytes) {
         return Err(reject_stored_row(table, key, "new storage tag"));
     }
     decode_and_bind(bytes, key).map_err(|reason| reject_stored_row(table, key, reason))
 }
 
-fn check_block_bytes(hash: H256, bytes: &[u8]) -> eyre::Result<()> {
+fn check_block_bytes(hash: H256, bytes: &[u8], policy: RowTagPolicy) -> eyre::Result<()> {
     use crate::compact_row::{bind_block, decode_block};
 
-    check_tagged_row("IrysBlockHeaders", hash, bytes, |bytes, hash| {
+    check_tagged_row("IrysBlockHeaders", hash, bytes, policy, |bytes, hash| {
         let decoded = decode_block(bytes).map_err(|error| error.reason)?;
         bind_block(decoded, hash).map_err(|error| error.reason)?;
         Ok(())
     })
 }
 
-fn check_data_bytes(id: H256, bytes: &[u8]) -> eyre::Result<()> {
+fn check_data_bytes(id: H256, bytes: &[u8], policy: RowTagPolicy) -> eyre::Result<()> {
     use crate::compact_row::{bind_data_tx, decode_data_tx};
 
-    check_tagged_row("IrysDataTxHeaders", id, bytes, |bytes, id| {
+    check_tagged_row("IrysDataTxHeaders", id, bytes, policy, |bytes, id| {
         let decoded = decode_data_tx(bytes).map_err(|error| error.reason)?;
         bind_data_tx(decoded, id).map_err(|error| error.reason)?;
         Ok(())
     })
 }
 
-fn check_commitment_bytes(id: H256, bytes: &[u8]) -> eyre::Result<()> {
+fn check_commitment_bytes(id: H256, bytes: &[u8], policy: RowTagPolicy) -> eyre::Result<()> {
     use crate::compact_row::{bind_commitment, decode_commitment};
 
-    check_tagged_row("IrysCommitments", id, bytes, |bytes, id| {
+    check_tagged_row("IrysCommitments", id, bytes, policy, |bytes, id| {
         let decoded = decode_commitment(bytes).map_err(|error| error.reason)?;
         bind_commitment(decoded, id).map_err(|error| error.reason)?;
         Ok(())
     })
 }
 
-/// Same row check as [`validate_v7_consensus_rows`], on the caller's transaction.
-pub(crate) fn validate_consensus_rows_in_tx<TX>(tx: &TX, check_data: bool) -> eyre::Result<()>
+fn validate_consensus_rows_in_tx<TX>(
+    tx: &TX,
+    check_data: bool,
+    policy: RowTagPolicy,
+) -> eyre::Result<()>
 where
     TX: reth_db::transaction::DbTx,
 {
@@ -836,7 +862,7 @@ where
     let mut headers = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
     for row in headers.walk(None)? {
         let (key, value) = row?;
-        check_block_bytes(key.key()?, value.raw_value())?;
+        check_block_bytes(key.key()?, value.raw_value(), policy)?;
     }
     drop(headers);
 
@@ -844,14 +870,14 @@ where
         let mut data_txs = tx.cursor_read::<RawTable<IrysDataTxHeaders>>()?;
         for row in data_txs.walk(None)? {
             let (key, value) = row?;
-            check_data_bytes(key.key()?, value.raw_value())?;
+            check_data_bytes(key.key()?, value.raw_value(), policy)?;
         }
     }
 
     let mut commitments = tx.cursor_read::<RawTable<IrysCommitments>>()?;
     for row in commitments.walk(None)? {
         let (key, value) = row?;
-        check_commitment_bytes(key.key()?, value.raw_value())?;
+        check_commitment_bytes(key.key()?, value.raw_value(), policy)?;
     }
     Ok(())
 }
@@ -859,6 +885,21 @@ where
 /// A V7 cache keeps its rows. A new cache tag, or a row that does not decode,
 /// is refused before the stamp write.
 pub fn validate_v7_cache_rows<TX: reth_db::transaction::DbTx>(tx: &TX) -> eyre::Result<()> {
+    validate_cache_rows_in_tx(tx, RowTagPolicy::LegacyOnly)
+}
+
+/// Validate all `CachedDataRoots` rows in a `CURRENT` (V8) cache store.
+///
+/// Accepts both retained legacy rows and V8-tagged rows, refusing any row that
+/// fails to decode.
+pub fn validate_current_cache_rows<TX: reth_db::transaction::DbTx>(tx: &TX) -> eyre::Result<()> {
+    validate_cache_rows_in_tx(tx, RowTagPolicy::LegacyOrCurrent)
+}
+
+fn validate_cache_rows_in_tx<TX: reth_db::transaction::DbTx>(
+    tx: &TX,
+    policy: RowTagPolicy,
+) -> eyre::Result<()> {
     use crate::compact_row::decode_cache;
     use crate::tables::CachedDataRoots;
     use reth_db::cursor::DbCursorRO as _;
@@ -869,7 +910,7 @@ pub fn validate_v7_cache_rows<TX: reth_db::transaction::DbTx>(tx: &TX) -> eyre::
         let (key, value) = row?;
         let bytes = value.raw_value();
         let root = key.key()?.0;
-        if cache_storage_tag_is_new(bytes) {
+        if matches!(policy, RowTagPolicy::LegacyOnly) && cache_storage_tag_is_new(bytes) {
             return Err(reject_stored_row(
                 "CachedDataRoots",
                 root,
@@ -1321,7 +1362,7 @@ fn refuse_unbootable_consensus_and_read_version(
     match stored {
         Some(DatabaseVersion::CURRENT) => {}
         Some(DatabaseVersion::V7) => validate_v7_consensus_rows(consensus)?,
-        _ => validate_consensus_rows(consensus, false)?,
+        _ => validate_consensus_rows(consensus, false, RowTagPolicy::LegacyOnly)?,
     }
     Ok(stored)
 }
@@ -3645,6 +3686,142 @@ mod tests {
             pair.stamp_raw(c_raw, k_raw);
             assert!(pair.check().unwrap_err().to_string().contains(expected));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_current_rows_accepts_v8_rows_and_rejects_corrupt_entries() -> eyre::Result<()> {
+        use crate::tables::{
+            CachedDataRoots, IrysBlockHeaders, IrysCommitments, IrysDataTxHeaders,
+        };
+        use irys_types::DataCommitment;
+        use reth_db::tables::{RawKey, RawTable, RawValue};
+
+        let pair = DbPair::new();
+        pair.stamp(
+            Some(DatabaseVersion::CURRENT),
+            Some(DatabaseVersion::CURRENT),
+        );
+
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.block_hash = H256::repeat_byte(0x11);
+        let data_tx = DataTransactionHeader::new(&ConsensusConfig::testing());
+        let commitment = irys_types::CommitmentTransaction::new_stake(
+            &ConsensusConfig::testing(),
+            H256::repeat_byte(0x22),
+        );
+
+        pair.consensus.update_eyre(|tx| {
+            crate::insert_block_header(tx, &header)?;
+            crate::insert_tx_header(tx, &data_tx)?;
+            crate::insert_commitment_tx(tx, &commitment)?;
+            Ok(())
+        })?;
+        pair.cache.update_eyre(|tx| {
+            tx.put::<CachedDataRoots>(
+                DataCommitment(H256::repeat_byte(0x33)),
+                crate::db_cache::CachedDataRoot::default(),
+            )?;
+            Ok(())
+        })?;
+
+        validate_current_consensus_rows(&pair.consensus)?;
+        pair.cache.view(|tx| validate_current_cache_rows(tx))??;
+
+        // Corrupt a second block header row (after cursor.first()).
+        let corrupt_header = DbPair::new();
+        corrupt_header.stamp(
+            Some(DatabaseVersion::CURRENT),
+            Some(DatabaseVersion::CURRENT),
+        );
+        corrupt_header.consensus.update_eyre(|tx| {
+            crate::insert_block_header(tx, &header)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(H256::repeat_byte(0xFF)),
+                RawValue::from_vec(vec![0x81, 0xFF]),
+            )?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            validate_current_consensus_rows(&corrupt_header.consensus)
+                .unwrap_err()
+                .downcast_ref::<DatabaseMigrationError>(),
+            Some(DatabaseMigrationError::StoredRowRejected {
+                table: "IrysBlockHeaders",
+                ..
+            })
+        ));
+
+        // Corrupt a data tx row.
+        let corrupt_data = DbPair::new();
+        corrupt_data.stamp(
+            Some(DatabaseVersion::CURRENT),
+            Some(DatabaseVersion::CURRENT),
+        );
+        corrupt_data.consensus.update_eyre(|tx| {
+            tx.put::<RawTable<IrysDataTxHeaders>>(
+                RawKey::new(H256::repeat_byte(0x44)),
+                RawValue::from_vec(vec![0x81]),
+            )?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            validate_current_consensus_rows(&corrupt_data.consensus)
+                .unwrap_err()
+                .downcast_ref::<DatabaseMigrationError>(),
+            Some(DatabaseMigrationError::StoredRowRejected {
+                table: "IrysDataTxHeaders",
+                ..
+            })
+        ));
+
+        // Corrupt a commitment row.
+        let corrupt_commit = DbPair::new();
+        corrupt_commit.stamp(
+            Some(DatabaseVersion::CURRENT),
+            Some(DatabaseVersion::CURRENT),
+        );
+        corrupt_commit.consensus.update_eyre(|tx| {
+            tx.put::<RawTable<IrysCommitments>>(
+                RawKey::new(H256::repeat_byte(0x55)),
+                RawValue::from_vec(vec![0x81]),
+            )?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            validate_current_consensus_rows(&corrupt_commit.consensus)
+                .unwrap_err()
+                .downcast_ref::<DatabaseMigrationError>(),
+            Some(DatabaseMigrationError::StoredRowRejected {
+                table: "IrysCommitments",
+                ..
+            })
+        ));
+
+        // Corrupt a V8 cache row.
+        let corrupt_cache = DbPair::new();
+        corrupt_cache.stamp(
+            Some(DatabaseVersion::CURRENT),
+            Some(DatabaseVersion::CURRENT),
+        );
+        corrupt_cache.cache.update_eyre(|tx| {
+            tx.put::<RawTable<CachedDataRoots>>(
+                RawKey::new(DataCommitment(H256::repeat_byte(0x66))),
+                RawValue::from_vec(vec![0x00, 0x80]),
+            )?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            corrupt_cache
+                .cache
+                .view(|tx| validate_current_cache_rows(tx))?
+                .unwrap_err()
+                .downcast_ref::<DatabaseMigrationError>(),
+            Some(DatabaseMigrationError::StoredRowRejected {
+                table: "CachedDataRoots",
+                ..
+            })
+        ));
         Ok(())
     }
 }

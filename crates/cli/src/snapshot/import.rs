@@ -4,8 +4,13 @@ use irys_database::reth_db::mdbx::{DatabaseArguments, MaxReadTransactionDuration
 use irys_database::reth_db::transaction::DbTx as _;
 use irys_database::reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind};
 use irys_database::tables::IrysBlockHeaders;
-use irys_reth_node_bridge::snapshot::RETH_DB_DIR;
+use irys_reth_node_bridge::snapshot::{
+    RETH_DB_DIR, RETH_STATIC_FILES_DIR, dir_contains_regular_file,
+};
+use irys_types::H256;
 use reth_node_core::version::default_client_version;
+use reth_node_types::NodeTypes;
+use reth_provider::providers::StaticFileProvider;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +19,8 @@ use super::archive;
 use super::manifest::{MANIFEST_FILENAME, ManifestFile, SNAPSHOT_FORMAT_VERSION, SnapshotManifest};
 use super::{
     BLOCK_INDEX_SUBDIR, GENESIS_COMMITMENTS_FILE, GENESIS_FILE, IRYS_CACHE_SUBDIR,
-    IRYS_CONSENSUS_SUBDIR, RETH_SUBDIR, STORAGE_MODULES_SUBDIR,
+    IRYS_CONSENSUS_SUBDIR, RETH_SUBDIR, STORAGE_MODULES_SUBDIR, verify_consensus_db_genesis,
+    verify_genesis_sidecars,
 };
 
 #[derive(Debug, Clone)]
@@ -23,6 +29,7 @@ pub(crate) struct ImportOpts {
     pub data_dir: PathBuf,
     pub force: bool,
     pub expected_chain_id: u64,
+    pub expected_genesis_hash: H256,
     pub expected_irys_schema_version: u32,
 }
 
@@ -60,6 +67,10 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     let staging =
         tempfile::TempDir::new().context("creating snapshot extraction staging directory")?;
     let extracted = archive::unpack(&opts.input, staging.path())?;
+    eyre::ensure!(
+        extracted == manifest,
+        "extracted manifest differs from preflight archive manifest — refusing to import"
+    );
     verify_checksums(staging.path(), &extracted.files)?;
 
     let allowed_roots = manifest_root_entries(&extracted.files);
@@ -67,9 +78,9 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     verify_no_extra_entries(staging.path(), &extracted.files)?;
     require_genesis_files_are_plain(staging.path())?;
     // One read-only open. The stored stamp must match the manifest, and every
-    // refusal runs before the typed header walk. An older stamp with no refused
-    // row still imports; startup can migrate it.
-    sanity_check_consensus_db(staging.path(), &extracted)?;
+    // refusal and full-table validation runs before placement. An older stamp
+    // with no refused row still imports; startup can migrate it.
+    sanity_check_consensus_db(staging.path(), &extracted, opts.expected_chain_id)?;
 
     std::fs::create_dir_all(&opts.data_dir)
         .with_context(|| format!("creating data dir {}", opts.data_dir.display()))?;
@@ -91,7 +102,11 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
 /// truncated `mdbx.dat` fails to open. An empty DB fails the header check.
 /// Run against the staging dir before placement so a bad archive never
 /// overwrites the target.
-fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::Result<()> {
+fn sanity_check_consensus_db(
+    root: &Path,
+    manifest: &SnapshotManifest,
+    expected_chain_id: u64,
+) -> eyre::Result<()> {
     let consensus_dir = root.join(IRYS_CONSENSUS_SUBDIR);
     if !consensus_dir.join("mdbx.dat").is_file() {
         eyre::bail!(
@@ -144,9 +159,15 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
             manifest.irys_schema_version
         );
     }
-    // Data-transaction, proof, and V7 row checks. A blocks-only older stamp
+    // Data-transaction, proof, and legacy row checks. A blocks-only older stamp
     // still imports; startup can migrate it.
     irys_database::migration::refuse_unbootable_consensus(&env)?;
+    // `refuse_unbootable_consensus` intentionally stays O(1) on CURRENT for
+    // local node startup. Snapshot imports are untrusted, so validate every
+    // consensus row in CURRENT stores before purging or replacing target state.
+    if stored == Some(irys_types::DatabaseVersion::CURRENT) {
+        irys_database::migration::validate_current_consensus_rows(&env)?;
+    }
     sanity_check_cache_db(root, manifest)?;
     sanity_check_reth_db(root)?;
     let tx = env
@@ -167,6 +188,10 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
     row.into_value(hash)
         .context("binding the first staged block header")?;
     drop(cursor);
+    let verified_genesis =
+        verify_consensus_db_genesis(&tx, expected_chain_id, Some(manifest.genesis_block_hash))
+            .context("verifying staged consensus DB genesis identity")?;
+    verify_genesis_sidecars(root, &verified_genesis, expected_chain_id)?;
     drop(tx);
     drop(env);
     Ok(())
@@ -220,22 +245,24 @@ fn sanity_check_cache_db(root: &Path, manifest: &SnapshotManifest) -> eyre::Resu
         version == Some(manifest.irys_schema_version),
         "snapshot cache schema version disagrees with consensus"
     );
-    // Same read transaction. A V7 root that does not decode must not be placed.
+    // Same read transaction. Any V7 or CURRENT cache root that does not decode
+    // must not be placed.
     if version == Some(u32::from(irys_types::DatabaseVersion::V7)) {
         irys_database::migration::validate_v7_cache_rows(&tx)?;
+    } else if version == Some(u32::from(irys_types::DatabaseVersion::CURRENT)) {
+        irys_database::migration::validate_current_cache_rows(&tx)?;
     }
     Ok(())
 }
 
-/// The staged Reth payload must contain an openable execution DB. Without this
-/// a repacked archive that drops `reth/` (or ships a corrupt-but-checksummed
-/// Reth DB) would import "successfully" and pair the snapshot's consensus
-/// state with the importing node's stale execution state. Run against staging
-/// BEFORE placement, mirroring `sanity_check_consensus_db`. A valid archive
-/// therefore always declares `reth/` in its manifest, so `--force` purges any
-/// stale `reth/` via `purge_node_local_state`.
+/// The staged Reth payload must contain an openable execution DB and a
+/// non-empty, valid `static_files/` directory. Without this a repacked archive
+/// that drops `reth/` or `reth/static_files/` (or ships corrupt-but-checksummed
+/// Reth state) would purge the target and leave an unbootable node. Run against
+/// staging BEFORE placement, mirroring `sanity_check_consensus_db`.
 fn sanity_check_reth_db(root: &Path) -> eyre::Result<()> {
-    let reth_db_dir = root.join(RETH_SUBDIR).join(RETH_DB_DIR);
+    let reth_dir = root.join(RETH_SUBDIR);
+    let reth_db_dir = reth_dir.join(RETH_DB_DIR);
     if !reth_db_dir.join("mdbx.dat").is_file() {
         eyre::bail!(
             "snapshot Reth DB is missing mdbx.dat at {}",
@@ -256,6 +283,34 @@ fn sanity_check_reth_db(root: &Path) -> eyre::Result<()> {
         )
     })?;
     drop(env);
+
+    let static_files_dir = reth_dir.join(RETH_STATIC_FILES_DIR);
+    if !static_files_dir.is_dir() {
+        eyre::bail!(
+            "snapshot Reth state is missing {} directory at {}",
+            RETH_STATIC_FILES_DIR,
+            static_files_dir.display()
+        );
+    }
+    if !dir_contains_regular_file(&static_files_dir)? {
+        eyre::bail!(
+            "snapshot Reth {} directory at {} contains no files",
+            RETH_STATIC_FILES_DIR,
+            static_files_dir.display()
+        );
+    }
+    let provider =
+        StaticFileProvider::<<irys_reth::IrysEthereumNode as NodeTypes>::Primitives>::read_only(
+            &static_files_dir,
+            false,
+        )
+        .with_context(|| {
+            format!(
+                "sanity opening snapshot Reth static_files at {}",
+                static_files_dir.display()
+            )
+        })?;
+    drop(provider);
     Ok(())
 }
 
@@ -581,6 +636,13 @@ fn verify_compatibility(manifest: &SnapshotManifest, opts: &ImportOpts) -> eyre:
             opts.expected_chain_id
         );
     }
+    if manifest.genesis_block_hash != opts.expected_genesis_hash {
+        eyre::bail!(
+            "snapshot genesis_block_hash {} does not match expected_genesis_hash {}",
+            manifest.genesis_block_hash,
+            opts.expected_genesis_hash
+        );
+    }
     // A schema newer than this binary understands is never importable, even
     // with --force: the binary cannot run forward-incompatible state. --force
     // only relaxes the older-than-CURRENT case (migrations run on first boot).
@@ -672,6 +734,9 @@ mod tests {
                 reth.update(|_tx| Ok::<(), eyre::Report>(()))
                     .expect("reth outer")
                     .expect("reth inner");
+                let static_files = dir.path().join(RETH_SUBDIR).join(RETH_STATIC_FILES_DIR);
+                std::fs::create_dir_all(&static_files).expect("mk static_files");
+                std::fs::write(static_files.join("headers.jf"), b"hdr").expect("write static");
             }
         }
         dir
@@ -681,6 +746,7 @@ mod tests {
         SnapshotManifest {
             format_version: SNAPSHOT_FORMAT_VERSION,
             chain_id: 1,
+            genesis_block_hash: H256::repeat_byte(0x11),
             irys_schema_version: version,
             irys_tip_height: None,
             reth_tip_height: None,
@@ -701,7 +767,7 @@ mod tests {
     ) {
         let dir = setup_bad_consensus(kind);
         let manifest = manifest_with_schema(u32::from(irys_types::DatabaseVersion::CURRENT));
-        let err = sanity_check_consensus_db(dir.path(), &manifest).unwrap_err();
+        let err = sanity_check_consensus_db(dir.path(), &manifest, 1).unwrap_err();
         assert!(
             err.to_string().contains(expected_msg),
             "expected `{expected_msg}` in error, got: {err}"
@@ -723,6 +789,50 @@ mod tests {
         std::fs::write(reth_db.join("mdbx.dat"), b"not-a-real-mdbx").expect("write garbage");
         let err = sanity_check_reth_db(dir.path()).unwrap_err();
         assert!(err.to_string().contains("sanity opening"), "got: {err}");
+    }
+
+    #[test]
+    fn sanity_check_reth_db_rejects_missing_empty_or_corrupt_static_files() {
+        let dir = TempDirBuilder::new().build();
+        let reth_db = dir.path().join(RETH_SUBDIR).join(RETH_DB_DIR);
+        std::fs::create_dir_all(&reth_db).expect("mk reth db");
+        DatabaseEnv::open(
+            &reth_db,
+            DatabaseEnvKind::RW,
+            DatabaseArguments::new(default_client_version())
+                .with_log_level(None)
+                .with_exclusive(Some(false)),
+        )
+        .expect("open reth")
+        .update(|_tx| Ok::<(), eyre::Report>(()))
+        .expect("outer")
+        .expect("inner");
+
+        // Missing static_files dir.
+        let err = sanity_check_reth_db(dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("missing static_files"),
+            "got: {err}"
+        );
+
+        // Empty static_files dir.
+        let static_files = dir.path().join(RETH_SUBDIR).join(RETH_STATIC_FILES_DIR);
+        std::fs::create_dir_all(&static_files).expect("mk static_files");
+        let err = sanity_check_reth_db(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("contains no files"), "got: {err}");
+
+        // Corrupt static_file jar matching Reth's segment filename pattern.
+        std::fs::write(
+            static_files.join("static_file_headers_0_499999"),
+            b"corrupt",
+        )
+        .expect("write corrupt jar");
+        let err = sanity_check_reth_db(dir.path()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("sanity opening snapshot Reth static_files"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -837,6 +947,7 @@ mod tests {
         SnapshotManifest {
             format_version: format,
             chain_id,
+            genesis_block_hash: H256::repeat_byte(0x11),
             irys_schema_version: schema,
             irys_tip_height: None,
             reth_tip_height: None,
@@ -909,10 +1020,27 @@ mod tests {
             data_dir: PathBuf::from("/tmp/unused"),
             force: false,
             expected_chain_id: 2,
+            expected_genesis_hash: manifest.genesis_block_hash,
             expected_irys_schema_version: 3,
         };
         let err = run_import(opts).unwrap_err();
         assert!(err.to_string().contains("chain_id"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_genesis_hash_mismatch_even_with_force() {
+        let manifest = manifest_with(1, 3, SNAPSHOT_FORMAT_VERSION);
+        let (_dir, archive_path) = make_archive(&manifest);
+        let opts = ImportOpts {
+            input: archive_path,
+            data_dir: PathBuf::from("/tmp/unused"),
+            force: true,
+            expected_chain_id: 1,
+            expected_genesis_hash: H256::repeat_byte(0x99),
+            expected_irys_schema_version: 3,
+        };
+        let err = run_import(opts).unwrap_err();
+        assert!(err.to_string().contains("genesis_block_hash"), "got: {err}");
     }
 
     #[test]
@@ -924,6 +1052,7 @@ mod tests {
             data_dir: PathBuf::from("/tmp/unused"),
             force: false,
             expected_chain_id: 1,
+            expected_genesis_hash: manifest.genesis_block_hash,
             expected_irys_schema_version: 3,
         };
         let err = run_import(opts).unwrap_err();
@@ -939,6 +1068,7 @@ mod tests {
             data_dir: PathBuf::from("/tmp/unused"),
             force: false,
             expected_chain_id: 1,
+            expected_genesis_hash: manifest.genesis_block_hash,
             expected_irys_schema_version: 3,
         };
         let err = run_import(opts).unwrap_err();
@@ -1015,6 +1145,7 @@ mod tests {
             data_dir: PathBuf::from("/tmp/unused"),
             force: true,
             expected_chain_id: 1,
+            expected_genesis_hash: manifest.genesis_block_hash,
             expected_irys_schema_version: 3,
         };
         let err = run_import(opts).unwrap_err();

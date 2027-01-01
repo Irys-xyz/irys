@@ -40,6 +40,7 @@ pub(crate) fn import_genesis_to_db(genesis_dir: &Path, config: &Config) -> eyre:
         save_genesis_block_to_disk, save_genesis_commitments_to_disk,
     };
     use irys_database::database;
+    use irys_database::reth_db::Database as _;
     use irys_database::reth_db::transaction::DbTx as _;
     use irys_database::scoped_tx::{Consensus, begin_scoped_rw};
     use irys_domain::BlockIndex;
@@ -112,15 +113,61 @@ pub(crate) fn import_genesis_to_db(genesis_dir: &Path, config: &Config) -> eyre:
         &commitments,
     )?;
 
-    let db = cli_init_irys_db(DatabaseEnvKind::RW)?;
+    let db = open_irys_db(&config.node_config, DatabaseEnvKind::RW)?;
     let block_index = BlockIndex::new(&config.node_config, db.clone())?;
 
-    if block_index.num_blocks() > 0 {
+    let existing_blocks = block_index.num_blocks();
+    if existing_blocks > 1 {
         bail!(
             "Refusing to import genesis: block index already has {} block(s). \
 Use an empty/reset database before importing.",
-            block_index.num_blocks()
+            existing_blocks
         );
+    }
+
+    if existing_blocks == 1 {
+        let read_tx = db.tx()?;
+        let existing_hash = database::block_index_hash_by_height(&read_tx, 0)?;
+        let Some(existing_hash) = existing_hash else {
+            bail!(
+                "Refusing to import genesis: block index reports 1 block but height 0 is missing."
+            );
+        };
+        if existing_hash != genesis_block.block_hash {
+            bail!(
+                "Refusing to import genesis: block index already contains a different genesis \
+                 block ({existing_hash}, importing {}). Use an empty/reset database before importing.",
+                genesis_block.block_hash
+            );
+        }
+        let Some(existing_header) =
+            database::block_header_by_hash(&read_tx, &existing_hash, false)?
+        else {
+            bail!(
+                "Refusing to import genesis: block index has genesis hash {existing_hash}, \
+                 but its block header is missing from the database."
+            );
+        };
+        let existing_commitments = load_block_commitments(&read_tx, &existing_header)?;
+        let existing_ids: Vec<H256> = existing_commitments
+            .iter()
+            .map(irys_types::CommitmentTransaction::id)
+            .collect();
+        let incoming_ids: Vec<H256> = commitments
+            .iter()
+            .map(irys_types::CommitmentTransaction::id)
+            .collect();
+        eyre::ensure!(
+            existing_ids == incoming_ids,
+            "Refusing to import genesis: existing database genesis commitments differ from input."
+        );
+        drop(read_tx);
+
+        save_genesis_block_to_disk(genesis_block, &config.node_config.base_directory)
+            .wrap_err("writing genesis block to node base_directory")?;
+        save_genesis_commitments_to_disk(&commitments, &config.node_config.base_directory)
+            .wrap_err("writing genesis commitments to node base_directory")?;
+        return Ok(());
     }
 
     let genesis_body = BlockBody {
@@ -134,6 +181,13 @@ Use an empty/reset database before importing.",
         config.consensus.chain_id,
     )?;
 
+    // Write sidecars atomically BEFORE committing the consensus DB transaction:
+    // if either sidecar write fails, the DB remains empty so a retry succeeds cleanly.
+    save_genesis_block_to_disk(genesis_block.clone(), &config.node_config.base_directory)
+        .wrap_err("writing genesis block to node base_directory before DB commit")?;
+    save_genesis_commitments_to_disk(&commitments, &config.node_config.base_directory)
+        .wrap_err("writing genesis commitments to node base_directory before DB commit")?;
+
     let write_tx = begin_scoped_rw::<Consensus>(db.consensus().as_ref())?;
     database::insert_block_header(&write_tx, &genesis_block)?;
     for commitment_tx in &commitments {
@@ -141,11 +195,6 @@ Use an empty/reset database before importing.",
     }
     BlockIndex::push_block(&write_tx, &genesis_sealed, config.consensus.chunk_size)?;
     write_tx.commit()?;
-
-    save_genesis_block_to_disk(genesis_block, &config.node_config.base_directory)
-        .wrap_err("writing genesis block to node base_directory — Database was already updated successfully. You may need to manually copy the genesis files to resolve this.")?;
-    save_genesis_commitments_to_disk(&commitments, &config.node_config.base_directory)
-        .wrap_err("writing genesis commitments to node base_directory — Database was already updated successfully. You may need to manually copy the genesis files to resolve this.")?;
 
     Ok(())
 }
@@ -433,5 +482,118 @@ mod tests {
             Some(u32::from(DatabaseVersion::V7))
         );
         assert_eq!(file_names(root.path()), files_before);
+    }
+
+    fn build_valid_genesis_dir(
+        config: &irys_types::Config,
+    ) -> (tempfile::TempDir, irys_types::H256) {
+        use irys_chain::genesis_builder::{GenesisMinerEntry, build_signed_genesis_block};
+        use irys_chain::genesis_utilities::{
+            save_genesis_block_to_disk, save_genesis_commitments_to_disk,
+        };
+        use std::sync::Arc;
+
+        let genesis_dir = TempDirBuilder::new().build();
+        let miner = GenesisMinerEntry {
+            signing_key: config.node_config.mining_key.clone(),
+            pledge_count: 1,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let output = rt
+            .block_on(build_signed_genesis_block(config, &[miner]))
+            .expect("build signed genesis");
+        save_genesis_block_to_disk(Arc::new(output.block.clone()), genesis_dir.path())
+            .expect("save genesis block");
+        save_genesis_commitments_to_disk(&output.commitments, genesis_dir.path())
+            .expect("save genesis commitments");
+        (genesis_dir, output.block.block_hash)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn import_genesis_leaves_db_empty_on_sidecar_failure_and_retries_cleanly() {
+        use super::import_genesis_to_db;
+        use irys_domain::BlockIndex;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = root.path().to_path_buf();
+        let config = irys_types::Config::new_with_random_peer_id(node_config);
+        let (genesis_dir, genesis_hash) = build_valid_genesis_dir(&config);
+
+        // Pre-create writable consensus + cache DB subdirs, then make base_directory read-only
+        // so opening the DB succeeds while writing .irys_genesis.json into base_directory fails.
+        drop(open_irys_db(&config.node_config, DatabaseEnvKind::RW).expect("init empty dbs"));
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o555))
+            .expect("chmod base_dir ro");
+
+        let err = import_genesis_to_db(genesis_dir.path(), &config)
+            .expect_err("sidecar write failure must fail import");
+        assert!(
+            err.to_string().contains("writing genesis block"),
+            "unexpected error: {err}"
+        );
+
+        // Restore permissions and verify DB was NOT committed before sidecar failure.
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod base_dir rw");
+        let db = open_irys_db(&config.node_config, DatabaseEnvKind::RW).expect("reopen db");
+        let index = BlockIndex::new(&config.node_config, db.clone()).expect("block index");
+        assert_eq!(
+            index.num_blocks(),
+            0,
+            "DB must remain empty when sidecar write fails"
+        );
+        drop(index);
+        drop(db);
+
+        // Retry succeeds cleanly and writes both DB and sidecars.
+        import_genesis_to_db(genesis_dir.path(), &config).expect("retry must succeed");
+        assert!(root.path().join(".irys_genesis.json").is_file());
+        assert!(root.path().join(".irys_genesis_commitments.json").is_file());
+
+        // Idempotent retry with identical genesis (e.g. if sidecars were lost after DB commit)
+        // restores sidecars without failing.
+        std::fs::remove_file(root.path().join(".irys_genesis.json")).expect("remove sidecar");
+        import_genesis_to_db(genesis_dir.path(), &config)
+            .expect("idempotent retry of identical genesis must restore sidecars");
+        assert!(root.path().join(".irys_genesis.json").is_file());
+
+        let db = open_irys_db(&config.node_config, DatabaseEnvKind::RO).expect("reopen ro");
+        let index = BlockIndex::new(&config.node_config, db).expect("block index");
+        assert_eq!(index.num_blocks(), 1);
+        assert_eq!(
+            index.get_item(0).expect("genesis item").block_hash,
+            genesis_hash
+        );
+    }
+
+    #[test]
+    fn import_genesis_refuses_different_genesis_when_db_already_populated() {
+        use super::import_genesis_to_db;
+
+        let root = TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = root.path().to_path_buf();
+        let config_a = irys_types::Config::new_with_random_peer_id(node_config.clone());
+        let (genesis_dir_a, _) = build_valid_genesis_dir(&config_a);
+        import_genesis_to_db(genesis_dir_a.path(), &config_a).expect("first import");
+
+        // Build a distinct genesis block (different timestamp) for the same base_directory.
+        let mut node_config_b = node_config;
+        node_config_b.consensus.get_mut().genesis.timestamp_millis += 1000;
+        let config_b = irys_types::Config::new_with_random_peer_id(node_config_b);
+        let (genesis_dir_b, _) = build_valid_genesis_dir(&config_b);
+
+        let err = import_genesis_to_db(genesis_dir_b.path(), &config_b)
+            .expect_err("different genesis must be refused");
+        assert!(
+            err.to_string().contains("different genesis block"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -87,12 +87,14 @@ fn run_snapshot(mode: SnapshotMode) -> eyre::Result<()> {
             no_throttle_mvcc,
         } => {
             let data_dir = data_dir.unwrap_or_else(|| node_config.base_directory.clone());
-            let chain_id = verified_chain_id_for_export(&node_config, &data_dir, chain_id)?;
+            let expected_genesis_hash =
+                resolve_export_expected_genesis(&node_config, &config, &data_dir)?;
             run_export(ExportOpts {
                 data_dir,
                 output,
                 include_caches,
                 chain_id,
+                expected_genesis_hash,
                 copy_flags: irys_database::snapshot::CopyFlags {
                     compact: !no_compact,
                     throttle_mvcc: !no_throttle_mvcc,
@@ -103,66 +105,82 @@ fn run_snapshot(mode: SnapshotMode) -> eyre::Result<()> {
             input,
             data_dir,
             force,
+            expected_genesis_hash,
         } => {
             let data_dir = data_dir.unwrap_or_else(|| node_config.base_directory.clone());
+            let expected_genesis_hash =
+                resolve_import_expected_genesis(&config, expected_genesis_hash)?;
             run_import(ImportOpts {
                 input,
                 data_dir,
                 force,
                 expected_chain_id: chain_id,
+                expected_genesis_hash,
                 expected_irys_schema_version: irys_schema_version,
             })
         }
     }
 }
 
-/// Refuse to label an export with `chain_id` unless the snapshotted data dir's
-/// `.irys_genesis.json` is present and byte-identical to the active config's
-/// `base_directory/.irys_genesis.json`. Genesis blocks are deterministic per
-/// chain, so identical genesis bytes prove the data dir belongs to the
-/// configured network. Fails closed: a missing genesis on either side means
-/// the chain identity cannot be proven, so the export is refused rather than
-/// stamped with an unverified `chain_id`.
-fn verified_chain_id_for_export(
+/// Resolve the expected genesis hash to bind on snapshot export.
+///
+/// Always prefers `config.consensus.expected_genesis_hash` when set. When
+/// unset and `--data-dir` differs from `node_config.base_directory`, loads
+/// `base_directory/.irys_genesis.json` if present so exporting a foreign
+/// `--data-dir` still binds to the local network's genesis. In all cases
+/// `run_export` verifies the snapshotted consensus DB's height-0 genesis
+/// block and commitment `chain_id` directly.
+fn resolve_export_expected_genesis(
     node_config: &NodeConfig,
+    config: &Config,
     data_dir: &std::path::Path,
-    chain_id: u64,
-) -> eyre::Result<u64> {
-    let local_path = node_config
-        .base_directory
-        .join(crate::snapshot::GENESIS_FILE);
-    let target_path = data_dir.join(crate::snapshot::GENESIS_FILE);
-    let (Some(local), Some(target)) = (
-        read_optional_file(&local_path)?,
-        read_optional_file(&target_path)?,
-    ) else {
-        eyre::bail!(
-            "cannot verify chain identity for export: {} must be present in both \
-             --data-dir {} and the configured base_directory {}. Refusing to label \
-             the snapshot with an unverified chain_id={chain_id}.",
-            crate::snapshot::GENESIS_FILE,
-            data_dir.display(),
-            node_config.base_directory.display(),
-        );
-    };
-    if local != target {
-        eyre::bail!(
-            "--data-dir {} has a different {} than the configured base_directory {}; \
-             the data dir appears to belong to a different chain. Refusing to label \
-             the snapshot with chain_id={chain_id}.",
-            data_dir.display(),
-            crate::snapshot::GENESIS_FILE,
-            node_config.base_directory.display(),
-        );
+) -> eyre::Result<Option<irys_types::H256>> {
+    if let Some(expected) = config.consensus.expected_genesis_hash {
+        return Ok(Some(expected));
     }
-    Ok(chain_id)
+    if data_dir != node_config.base_directory
+        && node_config
+            .base_directory
+            .join(crate::snapshot::GENESIS_FILE)
+            .is_file()
+    {
+        let local_genesis = irys_chain::genesis_utilities::load_genesis_block_from_disk(
+            &node_config.base_directory,
+        )
+        .map_err(|e| {
+            eyre::eyre!(
+                "failed to load local {} from {}: {e}",
+                crate::snapshot::GENESIS_FILE,
+                node_config.base_directory.display()
+            )
+        })?;
+        return Ok(Some(local_genesis.block_hash));
+    }
+    Ok(None)
 }
 
-fn read_optional_file(path: &std::path::Path) -> eyre::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(eyre::Report::new(e).wrap_err(format!("reading {}", path.display()))),
+/// Resolve the required genesis block hash for snapshot import.
+///
+/// Fails closed if neither `consensus.expected_genesis_hash` nor
+/// `--expected-genesis-hash` is configured, or if both are provided and disagree.
+fn resolve_import_expected_genesis(
+    config: &Config,
+    cli_expected: Option<irys_types::H256>,
+) -> eyre::Result<irys_types::H256> {
+    match (config.consensus.expected_genesis_hash, cli_expected) {
+        (Some(cfg_hash), Some(cli_hash)) => {
+            eyre::ensure!(
+                cfg_hash == cli_hash,
+                "--expected-genesis-hash {cli_hash} disagrees with \
+                 consensus.expected_genesis_hash {cfg_hash} in config.toml"
+            );
+            Ok(cfg_hash)
+        }
+        (Some(hash), None) | (None, Some(hash)) => Ok(hash),
+        (None, None) => bail!(
+            "cannot verify snapshot genesis identity: set consensus.expected_genesis_hash in \
+             config.toml or pass --expected-genesis-hash <hash>"
+        ),
     }
 }
 
@@ -629,5 +647,34 @@ mod tests {
             }),
             "rolling back to finalized height must keep FinalizedBlock"
         );
+    }
+
+    #[test]
+    fn resolve_import_expected_genesis_fails_closed_and_detects_conflict() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().expected_genesis_hash = None;
+        let config_none = Config::new_with_random_peer_id(node_config.clone());
+        let err = resolve_import_expected_genesis(&config_none, None).unwrap_err();
+        assert!(err.to_string().contains("expected_genesis_hash"), "{err}");
+
+        let hash_a = H256::repeat_byte(0xAA);
+        let hash_b = H256::repeat_byte(0xBB);
+        assert_eq!(
+            resolve_import_expected_genesis(&config_none, Some(hash_a)).unwrap(),
+            hash_a
+        );
+
+        node_config.consensus.get_mut().expected_genesis_hash = Some(hash_a);
+        let config_pinned = Config::new_with_random_peer_id(node_config);
+        assert_eq!(
+            resolve_import_expected_genesis(&config_pinned, None).unwrap(),
+            hash_a
+        );
+        assert_eq!(
+            resolve_import_expected_genesis(&config_pinned, Some(hash_a)).unwrap(),
+            hash_a
+        );
+        let conflict = resolve_import_expected_genesis(&config_pinned, Some(hash_b)).unwrap_err();
+        assert!(conflict.to_string().contains("disagrees"), "{conflict}");
     }
 }

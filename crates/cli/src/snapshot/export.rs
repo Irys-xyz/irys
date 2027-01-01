@@ -1,5 +1,5 @@
 use eyre::Context as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use irys_database::reth_db::mdbx::DatabaseArguments;
@@ -10,13 +10,15 @@ use irys_database::{
     IrysDatabaseArgs as _, block_index_latest_height, database_schema_version, open_or_create_db,
 };
 use irys_reth_node_bridge::snapshot::snapshot_reth_state;
+use irys_types::H256;
 use reth_node_core::version::default_client_version;
 
 use super::archive;
 use super::manifest::{MANIFEST_FILENAME, SNAPSHOT_FORMAT_VERSION, SnapshotManifest};
 use super::{
     BLOCK_INDEX_SUBDIR, GENESIS_COMMITMENTS_FILE, GENESIS_FILE, IRYS_CACHE_SUBDIR,
-    IRYS_CONSENSUS_SUBDIR, RETH_SUBDIR,
+    IRYS_CONSENSUS_SUBDIR, RETH_SUBDIR, VerifiedGenesis, verify_consensus_db_genesis,
+    verify_genesis_sidecars,
 };
 
 #[derive(Debug, Clone)]
@@ -25,6 +27,7 @@ pub(crate) struct ExportOpts {
     pub output: PathBuf,
     pub include_caches: bool,
     pub chain_id: u64,
+    pub expected_genesis_hash: Option<H256>,
     pub copy_flags: CopyFlags,
 }
 
@@ -35,19 +38,23 @@ pub(crate) fn run_export(opts: ExportOpts) -> eyre::Result<()> {
             opts.data_dir.display()
         );
     }
+    verify_output_path_disjoint_from_data_dir(&opts.data_dir, &opts.output)?;
 
     let staging = tempfile::TempDir::new().context("creating snapshot staging directory")?;
     let staging_path = staging.path();
 
-    let (effective_schema_version, source_tip) = snapshot_irys_consensus(&opts, staging_path)?;
+    let (effective_schema_version, source_tip, verified_genesis) =
+        snapshot_irys_consensus(&opts, staging_path)?;
     copy_block_index(&opts, staging_path)?;
     copy_genesis_files(&opts, staging_path)?;
+    verify_genesis_sidecars(staging_path, &verified_genesis, opts.chain_id)?;
     let reth_tip = snapshot_reth(&opts, staging_path)?;
 
     let files = archive::build_file_list(staging_path)?;
     let manifest = SnapshotManifest {
         format_version: SNAPSHOT_FORMAT_VERSION,
         chain_id: opts.chain_id,
+        genesis_block_hash: verified_genesis.block_hash,
         irys_schema_version: effective_schema_version,
         irys_tip_height: source_tip,
         reth_tip_height: reth_tip,
@@ -60,12 +67,106 @@ pub(crate) fn run_export(opts: ExportOpts) -> eyre::Result<()> {
     archive::pack(staging_path, &opts.output)
 }
 
-/// Open the source consensus DB read-only, snapshot it into staging, then
-/// strip node-local tables from the copy. Returns the source's schema version
-/// and the tip height. A source DB with no schema-version stamp is a hard
-/// error: stamping the archive with this binary's version would let the
-/// importer's schema gate pass for un-migrated state.
-fn snapshot_irys_consensus(opts: &ExportOpts, staging: &Path) -> eyre::Result<(u32, Option<u64>)> {
+/// Resolve `path` to an absolute canonical path even when the leaf (or trailing
+/// suffix) does not yet exist on disk. Existing prefixes (including symlinks)
+/// are canonicalized via `std::fs::canonicalize`; non-existent trailing
+/// components are normalized lexically.
+fn resolve_path_for_overlap_check(path: &Path) -> eyre::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("reading current working directory")?
+            .join(path)
+    };
+    if absolute.exists() {
+        return std::fs::canonicalize(&absolute)
+            .with_context(|| format!("canonicalizing {}", absolute.display()));
+    }
+    let mut existing = absolute.as_path();
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing)
+        .with_context(|| format!("canonicalizing ancestor {}", existing.display()))?;
+    for part in missing_tail.into_iter().rev() {
+        for comp in Path::new(&part).components() {
+            match comp {
+                Component::Normal(seg) => resolved.push(seg),
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Refuse to write a snapshot output that targets a directory, aliases or lies
+/// inside `--data-dir`, is an ancestor of `--data-dir`, or has a missing parent.
+fn verify_output_path_disjoint_from_data_dir(data_dir: &Path, output: &Path) -> eyre::Result<()> {
+    let canonical_data_dir = std::fs::canonicalize(data_dir)
+        .with_context(|| format!("canonicalizing data dir {}", data_dir.display()))?;
+    if output.is_dir() {
+        eyre::bail!(
+            "snapshot output path {} is a directory; provide a file path",
+            output.display()
+        );
+    }
+    let output_parent = match output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !output_parent.is_dir() {
+        eyre::bail!(
+            "snapshot output parent directory {} does not exist or is not a directory",
+            output_parent.display()
+        );
+    }
+    let resolved_output = resolve_path_for_overlap_check(output)?;
+    if resolved_output == canonical_data_dir
+        || resolved_output.starts_with(&canonical_data_dir)
+        || canonical_data_dir.starts_with(&resolved_output)
+    {
+        eyre::bail!(
+            "snapshot output {} overlaps source --data-dir {}; choose an output path outside --data-dir",
+            output.display(),
+            data_dir.display()
+        );
+    }
+    // Also reject a symlink inside `--data-dir` whose target points outside (or
+    // a dangling symlink pointing into `--data-dir`).
+    let canonical_parent = std::fs::canonicalize(output_parent)
+        .with_context(|| format!("canonicalizing output parent {}", output_parent.display()))?;
+    if canonical_parent == canonical_data_dir || canonical_parent.starts_with(&canonical_data_dir) {
+        eyre::bail!(
+            "snapshot output {} resides inside source --data-dir {}; choose an output path outside --data-dir",
+            output.display(),
+            data_dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Open the source consensus DB read-only, verify its genesis block and
+/// commitment `chain_id`, snapshot it into staging, then strip node-local
+/// tables from the copy. Returns `(schema_version, tip_height, verified_genesis)`.
+/// A source DB with no schema-version stamp is a hard error: stamping the
+/// archive with this binary's version would let the importer's schema gate pass
+/// for un-migrated state.
+fn snapshot_irys_consensus(
+    opts: &ExportOpts,
+    staging: &Path,
+) -> eyre::Result<(u32, Option<u64>, VerifiedGenesis)> {
     let src_path = opts.data_dir.join(IRYS_CONSENSUS_SUBDIR);
     if !src_path.is_dir() {
         eyre::bail!(
@@ -74,7 +175,7 @@ fn snapshot_irys_consensus(opts: &ExportOpts, staging: &Path) -> eyre::Result<(u
         );
     }
 
-    let (schema_version, tip_height) = {
+    let (schema_version, tip_height, verified_genesis) = {
         let src_db = open_irys_db_ro(&src_path)?;
         let mut tx = src_db.tx().context("begin source consensus RO tx")?;
         let schema = database_schema_version(&mut tx)
@@ -86,6 +187,14 @@ fn snapshot_irys_consensus(opts: &ExportOpts, staging: &Path) -> eyre::Result<(u
                     src_path.display()
                 )
             })?;
+        let verified_genesis =
+            verify_consensus_db_genesis(&tx, opts.chain_id, opts.expected_genesis_hash)
+                .with_context(|| {
+                    format!(
+                        "verifying genesis identity in source consensus DB at {}",
+                        src_path.display()
+                    )
+                })?;
         let tip = block_index_latest_height(&tx).context("reading source tip height")?;
 
         let dest = staging.join(IRYS_CONSENSUS_SUBDIR);
@@ -98,7 +207,7 @@ fn snapshot_irys_consensus(opts: &ExportOpts, staging: &Path) -> eyre::Result<(u
                 .context("copying Irys cache mdbx")?;
         }
 
-        (schema, tip)
+        (schema, tip, verified_genesis)
     };
 
     let dest_path = staging.join(IRYS_CONSENSUS_SUBDIR);
@@ -113,7 +222,7 @@ fn snapshot_irys_consensus(opts: &ExportOpts, staging: &Path) -> eyre::Result<(u
         .context("stripping node-local rows from Irys consensus copy")?;
     drop(copy_db);
 
-    Ok((schema_version, tip_height))
+    Ok((schema_version, tip_height, verified_genesis))
 }
 
 fn copy_block_index(opts: &ExportOpts, staging: &Path) -> eyre::Result<()> {
@@ -183,14 +292,15 @@ fn now_unix_secs() -> u64 {
 mod tests {
     use super::*;
     use crate::snapshot::archive::unpack;
+    use crate::snapshot::test_fixtures::{insert_signed_genesis, signed_genesis};
+    use irys_chain::genesis_utilities::save_genesis_block_to_disk;
     use irys_database::insert_peer_list_item;
     use irys_database::reth_db::cursor::DbCursorRO as _;
     use irys_database::reth_db::transaction::DbTx as _;
     use irys_database::tables::{IrysBlockHeaders, PeerListItems};
     use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::{
-        IrysAddress, IrysBlockHeader, IrysPeerId, PeerAddress, PeerListItem, PeerScore,
-    };
+    use irys_types::{IrysAddress, IrysPeerId, PeerAddress, PeerListItem, PeerScore};
+    use std::sync::Arc;
 
     fn make_peer(byte: u8) -> (IrysPeerId, PeerListItem) {
         let addr = IrysAddress::repeat_byte(byte);
@@ -213,12 +323,11 @@ mod tests {
         (peer_id, item)
     }
 
-    fn populate_irys_db(env: &DatabaseEnv) -> irys_types::H256 {
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.block_hash.0[0] = 0x77;
-        env.update(|tx| irys_database::insert_block_header(tx, &block))
-            .expect("insert block")
-            .expect("insert block ok");
+    fn populate_irys_db(env: &DatabaseEnv, chain_id: u64) -> irys_types::IrysBlockHeader {
+        let (genesis, commitments) = signed_genesis(chain_id);
+        env.update(|tx| insert_signed_genesis(tx, &genesis, &commitments))
+            .expect("insert genesis outer")
+            .expect("insert genesis inner");
 
         let (peer_a, item_a) = make_peer(0xA0);
         let (peer_b, item_b) = make_peer(0xB0);
@@ -238,7 +347,7 @@ mod tests {
         .expect("stamp schema outer")
         .expect("stamp schema inner");
 
-        block.block_hash
+        genesis
     }
 
     fn populate_reth_db(path: &Path) {
@@ -255,7 +364,7 @@ mod tests {
             .expect("rw inner");
     }
 
-    fn build_fixture_data_dir() -> (tempfile::TempDir, PathBuf, irys_types::H256) {
+    fn build_fixture_data_dir(chain_id: u64) -> (tempfile::TempDir, PathBuf, irys_types::H256) {
         let dir = TempDirBuilder::new().build();
         let data_dir = dir.path().to_path_buf();
 
@@ -266,7 +375,7 @@ mod tests {
             DatabaseArguments::irys_testing().expect("testing args"),
         )
         .expect("open irys db");
-        let block_hash = populate_irys_db(&irys_db);
+        let genesis = populate_irys_db(&irys_db, chain_id);
         drop(irys_db);
 
         let block_index = data_dir.join(BLOCK_INDEX_SUBDIR);
@@ -274,7 +383,7 @@ mod tests {
         std::fs::write(block_index.join("supply_state.dat"), [0_u8; 50])
             .expect("write supply_state");
 
-        std::fs::write(data_dir.join(GENESIS_FILE), b"{}").expect("write genesis");
+        save_genesis_block_to_disk(Arc::new(genesis.clone()), &data_dir).expect("write genesis");
 
         let reth_dir = data_dir.join(RETH_SUBDIR);
         let reth_db_dir = reth_dir.join("db");
@@ -287,7 +396,7 @@ mod tests {
         // Node-local sidecars that must NOT survive.
         std::fs::write(reth_dir.join("jwt.hex"), b"secret").expect("write jwt");
 
-        (dir, data_dir, block_hash)
+        (dir, data_dir, genesis.block_hash)
     }
 
     fn peer_count(env: &DatabaseEnv) -> usize {
@@ -312,7 +421,7 @@ mod tests {
 
     #[test]
     fn end_to_end_export_archive() {
-        let (_data_keep, data_dir, block_hash) = build_fixture_data_dir();
+        let (_data_keep, data_dir, block_hash) = build_fixture_data_dir(12345);
         let out_dir = TempDirBuilder::new().build();
         let archive_path = out_dir.path().join("snap.tar.zst");
 
@@ -321,6 +430,7 @@ mod tests {
             output: archive_path.clone(),
             include_caches: false,
             chain_id: 12345,
+            expected_genesis_hash: Some(block_hash),
             copy_flags: CopyFlags {
                 compact: true,
                 throttle_mvcc: true,
@@ -333,6 +443,7 @@ mod tests {
         let unpack_dir = TempDirBuilder::new().build();
         let manifest = unpack(&archive_path, unpack_dir.path()).expect("unpack");
         assert_eq!(manifest.chain_id, 12345);
+        assert_eq!(manifest.genesis_block_hash, block_hash);
         assert_eq!(manifest.format_version, SNAPSHOT_FORMAT_VERSION);
         assert!(!manifest.includes_caches);
 
@@ -387,6 +498,7 @@ mod tests {
             output: out_dir.path().join("snap.tar.zst"),
             include_caches: false,
             chain_id: 1,
+            expected_genesis_hash: None,
             copy_flags: CopyFlags::default(),
         })
         .unwrap_err();
@@ -415,6 +527,7 @@ mod tests {
             output: out_dir.path().join("snap.tar.zst"),
             include_caches: false,
             chain_id: 1,
+            expected_genesis_hash: None,
             copy_flags: CopyFlags::default(),
         })
         .unwrap_err();
@@ -422,5 +535,110 @@ mod tests {
             err.to_string().contains("no schema-version stamp"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn export_rejects_chain_id_and_genesis_mismatch_against_db() {
+        let (_keep, data_dir, genesis_hash) = build_fixture_data_dir(12345);
+        let out_dir = TempDirBuilder::new().build();
+
+        // Wrong chain_id must be rejected even though .irys_genesis.json is untouched.
+        let err = run_export(ExportOpts {
+            data_dir: data_dir.clone(),
+            output: out_dir.path().join("wrong-chain.tar.zst"),
+            include_caches: false,
+            chain_id: 99999,
+            expected_genesis_hash: None,
+            copy_flags: CopyFlags::default(),
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("chain_id"),
+            "expected chain_id mismatch from DB commitment, got: {err:#}"
+        );
+
+        // Wrong expected_genesis_hash must be rejected.
+        let err = run_export(ExportOpts {
+            data_dir: data_dir.clone(),
+            output: out_dir.path().join("wrong-genesis.tar.zst"),
+            include_caches: false,
+            chain_id: 12345,
+            expected_genesis_hash: Some(H256::repeat_byte(0xEE)),
+            copy_flags: CopyFlags::default(),
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("genesis"),
+            "expected genesis mismatch, got: {err:#}"
+        );
+
+        // Tampered .irys_genesis.json sidecar that disagrees with the DB must be rejected.
+        let (other_genesis, _) = signed_genesis(12345);
+        save_genesis_block_to_disk(Arc::new(other_genesis), &data_dir).unwrap();
+        let err = run_export(ExportOpts {
+            data_dir,
+            output: out_dir.path().join("tampered-sidecar.tar.zst"),
+            include_caches: false,
+            chain_id: 12345,
+            expected_genesis_hash: Some(genesis_hash),
+            copy_flags: CopyFlags::default(),
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(GENESIS_FILE),
+            "expected sidecar mismatch error, got: {err:#}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn export_rejects_output_overlapping_data_dir_without_destroying_source() {
+        let (_keep, data_dir, genesis_hash) = build_fixture_data_dir(12345);
+        let original_mdbx = std::fs::read(data_dir.join(IRYS_CONSENSUS_SUBDIR).join("mdbx.dat"))
+            .expect("read original mdbx");
+
+        // 1. Direct path inside --data-dir (targeting live mdbx.dat).
+        let err = run_export(ExportOpts {
+            data_dir: data_dir.clone(),
+            output: data_dir.join(IRYS_CONSENSUS_SUBDIR).join("mdbx.dat"),
+            include_caches: false,
+            chain_id: 12345,
+            expected_genesis_hash: Some(genesis_hash),
+            copy_flags: CopyFlags::default(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "got: {err}");
+        assert_eq!(
+            std::fs::read(data_dir.join(IRYS_CONSENSUS_SUBDIR).join("mdbx.dat")).unwrap(),
+            original_mdbx,
+            "source mdbx.dat must not be truncated"
+        );
+
+        // 2. Non-existent file inside --data-dir.
+        let err = run_export(ExportOpts {
+            data_dir: data_dir.clone(),
+            output: data_dir.join("snap.tar.zst"),
+            include_caches: false,
+            chain_id: 12345,
+            expected_genesis_hash: Some(genesis_hash),
+            copy_flags: CopyFlags::default(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "got: {err}");
+
+        // 3. Symlink outside --data-dir pointing into --data-dir.
+        let link_dir = TempDirBuilder::new().build();
+        let symlink_into_data = link_dir.path().join("alias");
+        std::os::unix::fs::symlink(&data_dir, &symlink_into_data).expect("symlink");
+        let err = run_export(ExportOpts {
+            data_dir,
+            output: symlink_into_data.join("snap.tar.zst"),
+            include_caches: false,
+            chain_id: 12345,
+            expected_genesis_hash: Some(genesis_hash),
+            copy_flags: CopyFlags::default(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "got: {err}");
     }
 }

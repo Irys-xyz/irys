@@ -1,9 +1,10 @@
 use eyre::Context as _;
 use sha2::{Digest as _, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::File,
-    io::{BufReader, BufWriter, Read as _},
-    path::Path,
+    io::{BufReader, BufWriter, Read as _, Write as _},
+    path::{Component, Path},
 };
 
 use super::manifest::{MANIFEST_FILENAME, ManifestFile, SnapshotManifest};
@@ -80,7 +81,8 @@ fn hash_file(path: &Path) -> eyre::Result<(u64, String)> {
 }
 
 /// Pack `staging_dir` (which must already contain `manifest.json`) into a
-/// zstd-compressed tarball at `output`.
+/// zstd-compressed tarball at `output` atomically via a sibling temp file,
+/// `sync_all`, and rename so a failed pack never truncates a prior file.
 pub(crate) fn pack(staging_dir: &Path, output: &Path) -> eyre::Result<()> {
     if !staging_dir.join(MANIFEST_FILENAME).is_file() {
         eyre::bail!(
@@ -89,21 +91,42 @@ pub(crate) fn pack(staging_dir: &Path, output: &Path) -> eyre::Result<()> {
             MANIFEST_FILENAME
         );
     }
-    let output_file = File::create(output)
-        .with_context(|| format!("creating snapshot output {}", output.display()))?;
-    let encoder = zstd::Encoder::new(BufWriter::new(output_file), ZSTD_COMPRESSION_LEVEL)
-        .context("initializing zstd encoder")?;
-    let mut tar_builder = tar::Builder::new(encoder);
-    tar_builder.follow_symlinks(false);
-    tar_builder
-        .append_dir_all(".", staging_dir)
-        .with_context(|| format!("packing {} into tar", staging_dir.display()))?;
-    let encoder = tar_builder.into_inner().context("finalizing tar")?;
-    encoder.finish().context("finalizing zstd")?;
+    let parent = match output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).with_context(|| {
+        format!(
+            "creating temporary snapshot file in {} for {}",
+            parent.display(),
+            output.display()
+        )
+    })?;
+    {
+        let encoder = zstd::Encoder::new(BufWriter::new(tmp.as_file_mut()), ZSTD_COMPRESSION_LEVEL)
+            .context("initializing zstd encoder")?;
+        let mut tar_builder = tar::Builder::new(encoder);
+        tar_builder.follow_symlinks(false);
+        tar_builder
+            .append_dir_all(".", staging_dir)
+            .with_context(|| format!("packing {} into tar", staging_dir.display()))?;
+        let encoder = tar_builder.into_inner().context("finalizing tar")?;
+        let mut writer = encoder.finish().context("finalizing zstd")?;
+        writer.flush().context("flushing snapshot output")?;
+    }
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing temporary snapshot for {}", output.display()))?;
+    tmp.persist(output)
+        .map_err(|e| eyre::Report::new(e.error))
+        .with_context(|| format!("persisting snapshot output to {}", output.display()))?;
     Ok(())
 }
 
-/// Decompress and untar `archive` into `target_dir`, then read and return the manifest.
+/// Decompress and untar `archive` into `target_dir`, rejecting unsafe entry
+/// paths (`RootDir`, `Prefix`, `ParentDir`), non-regular/non-directory entries
+/// (symlinks, hardlinks, special files), and duplicate regular-file paths
+/// before unpacking each entry. Then read and return the manifest.
 pub(crate) fn unpack(archive: &Path, target_dir: &Path) -> eyre::Result<SnapshotManifest> {
     std::fs::create_dir_all(target_dir)
         .with_context(|| format!("creating target dir {}", target_dir.display()))?;
@@ -111,8 +134,47 @@ pub(crate) fn unpack(archive: &Path, target_dir: &Path) -> eyre::Result<Snapshot
         File::open(archive).with_context(|| format!("opening snapshot {}", archive.display()))?;
     let decoder = zstd::Decoder::new(BufReader::new(f)).context("initializing zstd decoder")?;
     let mut tar = tar::Archive::new(decoder);
-    tar.unpack(target_dir)
-        .with_context(|| format!("extracting to {}", target_dir.display()))?;
+    let mut seen_files: BTreeSet<String> = BTreeSet::new();
+    for entry in tar
+        .entries()
+        .with_context(|| format!("reading entries from {}", archive.display()))?
+    {
+        let mut entry = entry?;
+        let entry_path = entry.path()?.into_owned();
+        let entry_type = entry.header().entry_type();
+        let is_file = entry_type.is_file() || entry_type.is_gnu_sparse();
+        if !(is_file || entry_type.is_dir()) {
+            eyre::bail!(
+                "archive {} contains unsupported entry type {:?} at {}",
+                archive.display(),
+                entry_type,
+                entry_path.display()
+            );
+        }
+        let normalized = validate_archive_entry_path(&entry_path, archive)?;
+        if is_file {
+            if normalized.is_empty() {
+                eyre::bail!(
+                    "archive {} contains file entry with empty normalized path {}",
+                    archive.display(),
+                    entry_path.display()
+                );
+            }
+            if !seen_files.insert(normalized.clone()) {
+                eyre::bail!(
+                    "archive {} contains duplicate file entry {normalized:?}",
+                    archive.display()
+                );
+            }
+        }
+        entry.unpack_in(target_dir).with_context(|| {
+            format!(
+                "extracting {} to {}",
+                entry_path.display(),
+                target_dir.display()
+            )
+        })?;
+    }
     read_manifest_from_dir(target_dir)
 }
 
@@ -154,16 +216,19 @@ pub(crate) fn read_manifest_from_archive(archive: &Path) -> eyre::Result<Snapsho
     let mut manifest_json: Option<String> = None;
     for entry in tar.entries()? {
         let mut entry = entry?;
-        if !is_root_manifest_path(&entry.path()?) {
-            continue;
-        }
-        if manifest_json.is_some() {
+        let entry_path = entry.path()?.into_owned();
+        let is_root_manifest = is_root_manifest_path(&entry_path);
+        if is_root_manifest && manifest_json.is_some() {
             eyre::bail!(
                 "archive {} contains more than one root {MANIFEST_FILENAME}; refusing to \
                  import (a duplicate manifest can present one manifest for the preflight \
                  compatibility check and another for file placement)",
                 archive.display()
             );
+        }
+        validate_archive_entry_path(&entry_path, archive)?;
+        if !is_root_manifest {
+            continue;
         }
         let mut buf = String::new();
         // Read at most MAX_MANIFEST_BYTES + 1 — if the read returns more than
@@ -190,26 +255,49 @@ pub(crate) fn read_manifest_from_archive(archive: &Path) -> eyre::Result<Snapsho
     serde_json::from_str(&buf).context("parsing manifest from archive")
 }
 
-/// Accept only the archive's root manifest: bare `manifest.json` or `./manifest.json`.
-/// Reject anything nested (e.g. `foo/manifest.json`) — those would let a crafted
-/// archive bypass `verify_compatibility` while `unpack()` later reads a different
-/// root manifest.
-fn is_root_manifest_path(path: &std::path::Path) -> bool {
-    let mut comps = path.components();
-    let Some(first) = comps.next() else {
-        return false;
-    };
-    let first = match first {
-        std::path::Component::CurDir => match comps.next() {
-            Some(c) => c,
-            None => return false,
-        },
-        other => other,
-    };
-    if comps.next().is_some() {
-        return false;
+/// Reject any tar entry path that contains `RootDir`, `Prefix`, or `ParentDir`,
+/// returning the normalized relative path built from `Normal` components.
+fn validate_archive_entry_path(path: &Path, archive: &Path) -> eyre::Result<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                eyre::bail!(
+                    "archive {} contains unsafe entry path {} (root, prefix, and `..` \
+                     components are rejected)",
+                    archive.display(),
+                    path.display()
+                );
+            }
+        }
     }
-    matches!(first, std::path::Component::Normal(n) if n == MANIFEST_FILENAME)
+    Ok(parts.join("/"))
+}
+
+/// Match any tar entry path that `tar::Entry::unpack_in` would resolve to the
+/// root `manifest.json` file.
+///
+/// `tar::Entry::unpack_in` strips `Prefix`, `RootDir`, and `CurDir` components
+/// and skips any path containing `ParentDir`. Mirroring those exact rules here
+/// guarantees that entries such as `/manifest.json`, `///manifest.json`, or
+/// `/./manifest.json` cannot bypass the duplicate-manifest guard.
+fn is_root_manifest_path(path: &Path) -> bool {
+    let mut single_normal: Option<&std::ffi::OsStr> = None;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir => return false,
+            Component::Normal(name) => {
+                if single_normal.is_some() {
+                    return false;
+                }
+                single_normal = Some(name);
+            }
+        }
+    }
+    matches!(single_normal, Some(name) if name == MANIFEST_FILENAME)
 }
 
 #[cfg(test)]
@@ -281,6 +369,7 @@ mod tests {
             let manifest = SnapshotManifest {
                 format_version: SNAPSHOT_FORMAT_VERSION,
                 chain_id: 42,
+                genesis_block_hash: irys_types::H256::repeat_byte(0xAA),
                 irys_schema_version: 3,
                 irys_tip_height: None,
                 reth_tip_height: None,
@@ -317,6 +406,7 @@ mod tests {
         let manifest = SnapshotManifest {
             format_version: SNAPSHOT_FORMAT_VERSION,
             chain_id: 1024,
+            genesis_block_hash: irys_types::H256::repeat_byte(0xBB),
             irys_schema_version: 3,
             irys_tip_height: Some(7),
             reth_tip_height: Some(7),
@@ -344,6 +434,7 @@ mod tests {
         let bogus = SnapshotManifest {
             format_version: SNAPSHOT_FORMAT_VERSION,
             chain_id: 9999,
+            genesis_block_hash: irys_types::H256::repeat_byte(0xCC),
             irys_schema_version: 99,
             irys_tip_height: None,
             reth_tip_height: None,
@@ -378,8 +469,10 @@ mod tests {
     #[test]
     fn read_manifest_archive_accepts_root_dot_prefix() {
         // `tar::Builder::append_dir_all(".", staging)` emits entries with
-        // `./manifest.json` paths. Confirm both bare and ./ root forms match.
-        for prefix in ["", "./"] {
+        // `./manifest.json` paths. Confirm root forms (including leading `/`,
+        // which `tar::Entry::unpack_in` strips) match so duplicate detection
+        // catches `/manifest.json` smuggling.
+        for prefix in ["", "./", "/", "///", "/./"] {
             assert!(is_root_manifest_path(Path::new(&format!(
                 "{prefix}{MANIFEST_FILENAME}"
             ))));
@@ -411,6 +504,7 @@ mod tests {
             SnapshotManifest {
                 format_version: SNAPSHOT_FORMAT_VERSION,
                 chain_id,
+                genesis_block_hash: irys_types::H256::repeat_byte(0xDD),
                 irys_schema_version: 3,
                 irys_tip_height: None,
                 reth_tip_height: None,
@@ -441,6 +535,114 @@ mod tests {
         assert!(
             err.to_string().contains("more than one root"),
             "expected duplicate-manifest rejection, got: {err}"
+        );
+    }
+
+    /// Write a raw tar entry whose header name may start with `/` (bypassing
+    /// `tar::Header::set_path`, which refuses leading slashes).
+    fn append_raw_path_entry<W: std::io::Write>(
+        builder: &mut tar::Builder<W>,
+        raw_name: &[u8],
+        payload: &[u8],
+    ) {
+        let mut header = tar::Header::new_gnu();
+        let name_slot = &mut header.as_gnu_mut().expect("gnu header").name;
+        name_slot[..raw_name.len()].copy_from_slice(raw_name);
+        header.set_size(u64::try_from(payload.len()).expect("len fits in u64"));
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder.append(&header, payload).expect("append raw entry");
+    }
+
+    #[test]
+    fn leading_slash_manifest_is_rejected_as_duplicate_and_unsafe_path() {
+        let valid = SnapshotManifest {
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            chain_id: 1,
+            genesis_block_hash: irys_types::H256::repeat_byte(0x11),
+            irys_schema_version: 8,
+            irys_tip_height: None,
+            reth_tip_height: None,
+            includes_caches: false,
+            created_at_unix_secs: 0,
+            created_by: "decoy".to_owned(),
+            files: vec![],
+        };
+        let evil = SnapshotManifest {
+            chain_id: 9999,
+            created_by: "evil".to_owned(),
+            ..valid.clone()
+        };
+
+        // 1. Decoy `manifest.json` followed by `/manifest.json` must trigger duplicate guard.
+        let dir = TempDirBuilder::new().build();
+        let dup_archive = dir.path().join("dup-slash.tar.zst");
+        {
+            let f = File::create(&dup_archive).unwrap();
+            let enc = zstd::Encoder::new(BufWriter::new(f), ZSTD_COMPRESSION_LEVEL).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            append_raw_path_entry(
+                &mut builder,
+                b"manifest.json",
+                &serde_json::to_vec(&valid).unwrap(),
+            );
+            append_raw_path_entry(
+                &mut builder,
+                b"/manifest.json",
+                &serde_json::to_vec(&evil).unwrap(),
+            );
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let err = read_manifest_from_archive(&dup_archive).unwrap_err();
+        assert!(
+            err.to_string().contains("more than one root"),
+            "expected duplicate root manifest rejection, got: {err}"
+        );
+        let dst = TempDirBuilder::new().build();
+        let unpack_err = unpack(&dup_archive, dst.path()).unwrap_err();
+        assert!(
+            unpack_err.to_string().contains("unsafe entry path"),
+            "unpack must also reject /manifest.json, got: {unpack_err}"
+        );
+
+        // 2. Standalone `/manifest.json` must also be rejected in preflight and unpack.
+        let solo_archive = dir.path().join("solo-slash.tar.zst");
+        {
+            let f = File::create(&solo_archive).unwrap();
+            let enc = zstd::Encoder::new(BufWriter::new(f), ZSTD_COMPRESSION_LEVEL).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            append_raw_path_entry(
+                &mut builder,
+                b"/manifest.json",
+                &serde_json::to_vec(&evil).unwrap(),
+            );
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let err = read_manifest_from_archive(&solo_archive).unwrap_err();
+        assert!(
+            err.to_string().contains("unsafe entry path"),
+            "expected unsafe path rejection, got: {err}"
+        );
+        let unpack_err = unpack(&solo_archive, dst.path()).unwrap_err();
+        assert!(
+            unpack_err.to_string().contains("unsafe entry path"),
+            "expected unsafe path rejection in unpack, got: {unpack_err}"
+        );
+    }
+
+    #[test]
+    fn failed_pack_does_not_truncate_existing_output_file() {
+        let dir = TempDirBuilder::new().build();
+        let existing_output = dir.path().join("existing.tar.zst");
+        std::fs::write(&existing_output, b"previous-good-snapshot").unwrap();
+
+        // Staging dir missing manifest.json causes pack() to fail.
+        let empty_staging = TempDirBuilder::new().build();
+        assert!(pack(empty_staging.path(), &existing_output).is_err());
+        assert_eq!(
+            std::fs::read(&existing_output).unwrap(),
+            b"previous-good-snapshot"
         );
     }
 }

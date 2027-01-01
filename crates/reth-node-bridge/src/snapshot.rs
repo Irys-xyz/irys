@@ -117,6 +117,18 @@ pub fn snapshot_reth_state(
                 dest_static.display()
             )
         })?;
+        if tip.is_some() && !dir_contains_regular_file(&dest_static)? {
+            eyre::bail!(
+                "reth static_files at {} is empty despite Finish checkpoint {:?}",
+                src_static.display(),
+                tip
+            );
+        }
+    } else if let Some(finish_tip) = tip {
+        eyre::bail!(
+            "expected reth static_files at {} for Finish checkpoint {finish_tip}",
+            src_static.display()
+        );
     }
 
     // Check the files this copy wrote. A sample path can stay allowed while a
@@ -124,6 +136,26 @@ pub fn snapshot_reth_state(
     refuse_unexported_reth_files(dest_reth_dir)?;
 
     Ok(tip)
+}
+
+/// Returns `true` when `dir` contains at least one regular file (recursively).
+pub fn dir_contains_regular_file(dir: &Path) -> eyre::Result<bool> {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in
+            std::fs::read_dir(&current).with_context(|| format!("reading {}", current.display()))?
+        {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_file() {
+                return Ok(true);
+            }
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Every regular file under `dest_reth_dir` must be an exported Reth path.
@@ -336,6 +368,36 @@ mod tests {
         let err =
             snapshot_reth_state(src_dir.path(), dest_dir.path(), CopyFlags::default()).unwrap_err();
         assert!(err.to_string().contains("not empty"), "got: {err}");
+    }
+
+    #[test]
+    fn snapshot_fails_when_finish_checkpoint_present_but_static_files_missing_or_empty() {
+        let src_dir = TempDirBuilder::new().build();
+        let src_reth = src_dir.path().join("reth");
+        let src_db = src_reth.join("db");
+        std::fs::create_dir_all(&src_db).expect("create src db");
+        let env = open_reth_db_rw(&src_db);
+        populate_reth_db(&env);
+        drop(env);
+        write_finish_checkpoint(&src_db, 10);
+
+        let dest_dir = TempDirBuilder::new().build();
+        let err = snapshot_reth_state(
+            &src_reth,
+            &dest_dir.path().join("missing-static"),
+            CopyFlags::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("static_files"), "got: {err}");
+
+        std::fs::create_dir_all(src_reth.join("static_files")).expect("create empty static_files");
+        let err = snapshot_reth_state(
+            &src_reth,
+            &dest_dir.path().join("empty-static"),
+            CopyFlags::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("empty"), "got: {err}");
     }
 
     #[test]

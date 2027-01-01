@@ -190,6 +190,12 @@ pub(crate) enum SnapshotMode {
         /// `.irys_submodules.toml` is kept. Use with care.
         #[arg(long)]
         force: bool,
+
+        /// Expected genesis block hash (base58 or 64-char hex) used to bind the
+        /// snapshot to a specific chain. Required when `consensus.expected_genesis_hash`
+        /// is not set in config.toml; must match if both are set.
+        #[arg(long, value_parser = parse_genesis_hash)]
+        expected_genesis_hash: Option<H256>,
     },
 }
 
@@ -227,6 +233,14 @@ pub(crate) fn parse_rollback_target(target: &str) -> eyre::Result<RollbackTarget
         "Invalid target {} - could not parse as a height or a valid base58 irys block hash",
         target
     )
+}
+
+pub(crate) fn parse_genesis_hash(raw: &str) -> Result<H256, String> {
+    if let Ok(hash) = H256::from_base58_result(raw) {
+        return Ok(hash);
+    }
+    raw.parse::<H256>()
+        .map_err(|_| format!("invalid genesis block hash {raw:?}: expected base58 or 64-char hex"))
 }
 
 pub(crate) fn timestamp_millis_to_secs(millis: u128) -> eyre::Result<u64> {
