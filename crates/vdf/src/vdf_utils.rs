@@ -44,6 +44,7 @@ impl ReanchorSignals {
     /// fast-forward receiver. Release.
     pub(crate) fn record_shutdown_stop(&self) {
         self.stopped_for_shutdown.store(true, Ordering::Release);
+        self.clear_buffer_suspect();
     }
 
     /// True once `run_vdf` has exited on the shutdown token. A poisoned-lock exit
@@ -57,12 +58,19 @@ impl ReanchorSignals {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Clear the suspect flag without bumping `generation` (`run_vdf` only, on
+    /// skipped/aborted heal or exit so non-applied heals cannot leave free-run
+    /// paused or metrics stuck). Release.
+    pub(crate) fn clear_buffer_suspect(&self) {
+        self.buffer_suspect.store(false, Ordering::Release);
+        crate::metrics::record_buffer_suspect(false);
+    }
+
     /// After `reanchor_seeds_to`: bump generation and clear suspect (`run_vdf` only).
     pub(crate) fn record_heal_applied(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.buffer_suspect.store(false, Ordering::Release);
+        self.clear_buffer_suspect();
         self.suspect_notify.notify_waiters();
-        crate::metrics::record_buffer_suspect(false);
         crate::metrics::record_reanchor_healed();
     }
 
@@ -115,6 +123,10 @@ impl ReanchorSignals {
 impl ReanchorSignals {
     pub fn test_record_heal_applied(&self) {
         self.record_heal_applied();
+    }
+
+    pub fn test_set_recompute_in_progress(&self, in_progress: bool) {
+        self.set_recompute_in_progress(in_progress);
     }
 }
 

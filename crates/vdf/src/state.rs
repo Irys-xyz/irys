@@ -399,7 +399,8 @@ impl VdfStateReadonly {
             .await
     }
 
-    /// Like [`Self::wait_for_step`], holding the stall timer open while suspect.
+    /// Like [`Self::wait_for_step`], holding the stall timer open while a re-anchor
+    /// recompute is in progress.
     pub async fn wait_for_step_or_suspect(
         &self,
         desired_step_number: u64,
@@ -493,8 +494,7 @@ impl VdfStateReadonly {
             if advanced {
                 last_observed_step = current_step;
             }
-            let heal_in_progress =
-                signals.is_some_and(|s| s.is_buffer_suspect() || s.is_recompute_in_progress());
+            let heal_in_progress = signals.is_some_and(ReanchorSignals::is_recompute_in_progress);
             if advanced || heal_in_progress {
                 last_progress_at = Instant::now();
             } else if last_progress_at.elapsed() >= progress_timeout {
@@ -1563,8 +1563,9 @@ mod tests {
         let readonly = VdfStateReadonly::new(Arc::clone(&inner));
         let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
         let signals = crate::vdf_utils::ReanchorSignals::new();
-        // A re-anchor is queued: buffer suspect, local stepping paused.
+        // A re-anchor recompute is actively running: local stepping paused.
         signals.mark_buffer_suspect();
+        signals.set_recompute_in_progress(true);
         let progress_timeout = std::time::Duration::from_secs(15);
 
         // The heal takes far longer than `progress_timeout`; only when it applies
@@ -1580,6 +1581,7 @@ mod tests {
                     .global_step
                     .store(200, Ordering::Relaxed);
                 signals.record_heal_applied();
+                signals.set_recompute_in_progress(false);
             })
         };
 
@@ -1590,7 +1592,53 @@ mod tests {
         healer.await.unwrap();
         assert!(
             result.is_ok(),
-            "a suspect buffer must suppress the stall panic across a long heal, got: {result:?}"
+            "an active recompute must suppress the stall panic across a long heal, got: {result:?}"
+        );
+    }
+
+    /// A leftover `buffer_suspect` flag without active tail recomputation must
+    /// not suppress the stall timeout indefinitely in either wait variant.
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_step_stalls_when_suspect_without_active_recompute() {
+        let inner = Arc::new(RwLock::new(vdf_state_at(100)));
+        let readonly = VdfStateReadonly::new(inner);
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        let signals = crate::vdf_utils::ReanchorSignals::new();
+        signals.mark_buffer_suspect();
+        assert!(!signals.is_recompute_in_progress());
+
+        let timeout = std::time::Duration::from_secs(15);
+        let stage_a_err = readonly
+            .wait_for_step_or_suspect(200, Arc::clone(&cancel), timeout, &signals)
+            .await
+            .expect_err("bare suspect flag without recompute must still stall Stage A wait");
+        assert!(
+            matches!(
+                stage_a_err.downcast_ref::<WaitForStepError>(),
+                Some(WaitForStepError::Stalled { .. })
+            ),
+            "expected Stalled, got: {stage_a_err}"
+        );
+
+        let stage_f_err = readonly
+            .wait_for_step_or_reanchor_on_branch(
+                200,
+                Arc::clone(&cancel),
+                timeout,
+                &signals,
+                signals.generation(),
+                H256::zero(),
+                101,
+                &[],
+            )
+            .await
+            .expect_err("bare suspect flag without recompute must still stall Stage F wait");
+        assert!(
+            matches!(
+                stage_f_err.downcast_ref::<WaitForStepError>(),
+                Some(WaitForStepError::Stalled { .. })
+            ),
+            "expected Stalled, got: {stage_f_err}"
         );
     }
 

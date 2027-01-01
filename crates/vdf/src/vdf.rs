@@ -147,7 +147,9 @@ pub fn run_vdf<B: BlockProvider>(
             None
         };
         if let Some(req) = pending_reanchor {
-            reanchor_signals.mark_buffer_suspect();
+            if !req.canonical_seeds.is_empty() {
+                reanchor_signals.mark_buffer_suspect();
+            }
             let request_anchor = req.canonical_seeds.back().map(|s| (req.c_step, s.0));
             let new_next_seed = req.next_seed;
             let outcome = heal_tail(
@@ -177,6 +179,11 @@ pub fn run_vdf<B: BlockProvider>(
                     broadcast_mining_service.broadcast_reanchored();
                 }
                 HealResult::Skipped => {
+                    // Clear suspect before releasing recompute so a skipped
+                    // request never wedges free-run or wakes wait_for_suspect
+                    // on a stale flag; if the buffer still diverges, the checks
+                    // below re-detect it on the next iteration.
+                    reanchor_signals.clear_buffer_suspect();
                     reanchor_signals.set_recompute_in_progress(false);
                     metrics::record_reanchor_skipped();
                     warn!(
@@ -185,6 +192,7 @@ pub fn run_vdf<B: BlockProvider>(
                     );
                 }
                 HealResult::PoisonedLock => {
+                    reanchor_signals.clear_buffer_suspect();
                     reanchor_signals.set_recompute_in_progress(false);
                     return;
                 }
@@ -445,10 +453,13 @@ pub fn run_vdf<B: BlockProvider>(
                                 broadcast_mining_service.broadcast_reanchored();
                             }
                             HealResult::Skipped => {
+                                if !shutdown_token.is_cancelled() {
+                                    reanchor_signals.mark_buffer_suspect();
+                                }
                                 reanchor_signals.set_recompute_in_progress(false);
-                                reanchor_signals.mark_buffer_suspect();
                             }
                             HealResult::PoisonedLock => {
+                                reanchor_signals.clear_buffer_suspect();
                                 reanchor_signals.set_recompute_in_progress(false);
                                 return;
                             }
@@ -1447,10 +1458,55 @@ mod tests {
             "an applied heal must clear the suspect flag"
         );
 
-        // (2) Queue a request the thread must SKIP: an empty canonical window
-        // is a deterministic skip that leaves the buffer untouched. Consumed
-        // only after (1) cleared suspect, so the flag can return solely via
-        // the consume-time re-mark under test.
+        // (2) Queue a second valid request after (1) cleared suspect, holding a
+        // read lock on `vdf_state` from another OS thread so `heal_tail` blocks
+        // at the write lock while both consume-time flags are observable.
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let lock_holder = std::thread::spawn({
+            let vdf_state = vdf_state.clone();
+            move || {
+                let _guard = vdf_state.read().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        let second_heal = crate::vdf_utils::ReanchorRequest {
+            canonical_seeds: (1..=live_step)
+                .map(|i| Seed(H256::from_low_u64_be(i + 100)))
+                .collect(),
+            c_step: live_step,
+            seed: H256::repeat_byte(0x33),
+            next_seed: H256::repeat_byte(0x22),
+        };
+        assert!(
+            reanchor_tx.try_send(second_heal),
+            "VDF receiver must be live"
+        );
+        poll_until(
+            || signals.is_buffer_suspect() && signals.is_recompute_in_progress(),
+            "consuming a re-anchor request to re-mark the buffer suspect while recomputing",
+        )
+        .await;
+        release_tx.send(()).unwrap();
+        lock_holder.join().unwrap();
+
+        poll_until(
+            || signals.generation() == 2,
+            "the second healing request to apply after lock release",
+        )
+        .await;
+        assert!(
+            !signals.is_buffer_suspect() && !signals.is_recompute_in_progress(),
+            "an applied heal must clear both suspect and recompute flags"
+        );
+
+        // (3) Queue an empty request (`HealResult::Skipped`) after marking
+        // suspect: the skip must clear both flags without bumping generation,
+        // and must not suppress the wait_for_step_or_suspect stall timeout.
+        signals.mark_buffer_suspect();
         let skip_request = crate::vdf_utils::ReanchorRequest {
             canonical_seeds: std::collections::VecDeque::new(),
             c_step: live_step,
@@ -1462,14 +1518,36 @@ mod tests {
             "VDF receiver must be live"
         );
         poll_until(
-            || signals.is_buffer_suspect(),
-            "consuming a re-anchor request to re-mark the buffer suspect",
+            || !signals.is_buffer_suspect() && !signals.is_recompute_in_progress(),
+            "a skipped re-anchor to clear suspect and recompute flags",
         )
         .await;
         assert_eq!(
             signals.generation(),
-            1,
+            2,
             "a skipped re-anchor must not apply a heal"
+        );
+
+        let vdf_steps_guard = crate::state::VdfStateReadonly::new(vdf_state.clone());
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        let wait_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            vdf_steps_guard.wait_for_step_or_suspect(
+                live_step + 10,
+                Arc::clone(&cancel),
+                Duration::from_millis(150),
+                &signals,
+            ),
+        )
+        .await
+        .expect("wait_for_step_or_suspect must not hang after HealResult::Skipped")
+        .expect_err("parked VDF after HealResult::Skipped must surface Stalled");
+        assert!(
+            matches!(
+                wait_err.downcast_ref::<crate::state::WaitForStepError>(),
+                Some(crate::state::WaitForStepError::Stalled { .. })
+            ),
+            "expected WaitForStepError::Stalled, got: {wait_err}"
         );
 
         shutdown_token.cancel();
