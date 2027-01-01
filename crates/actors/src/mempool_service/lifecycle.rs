@@ -57,19 +57,17 @@ impl Inner {
         sealed_block: Arc<SealedBlock>,
     ) -> Result<(), TxIngressError> {
         let block = sealed_block.header();
-        let submit_txids = &block.data_ledgers[DataLedger::Submit].tx_ids.0;
-        let publish_txids = &block.data_ledgers[DataLedger::Publish].tx_ids.0;
+        let submit_txids = block
+            .get_data_ledger_tx_ids_ordered(DataLedger::Submit)
+            .unwrap_or(&[]);
+        let publish_txids = block
+            .get_data_ledger_tx_ids_ordered(DataLedger::Publish)
+            .unwrap_or(&[]);
         let one_year_txids = block
-            .data_ledgers
-            .iter()
-            .find(|l| l.ledger_id == DataLedger::OneYear as u32)
-            .map(|l| l.tx_ids.0.as_slice())
+            .get_data_ledger_tx_ids_ordered(DataLedger::OneYear)
             .unwrap_or(&[]);
         let thirty_day_txids = block
-            .data_ledgers
-            .iter()
-            .find(|l| l.ledger_id == DataLedger::ThirtyDay as u32)
-            .map(|l| l.tx_ids.0.as_slice())
+            .get_data_ledger_tx_ids_ordered(DataLedger::ThirtyDay)
             .unwrap_or(&[]);
         let commitment_txids = block.commitment_tx_ids();
 
@@ -829,7 +827,13 @@ impl Inner {
                 })?;
 
                 let header = promoted_in_block.header();
-                let publish_ledger = &header.data_ledgers[DataLedger::Publish];
+                let publish_ledger = header.data_ledger(DataLedger::Publish).ok_or_else(|| {
+                    eyre::eyre!(
+                        "confirmed block {} at height {} is missing Publish data ledger",
+                        header.block_hash,
+                        header.height
+                    )
+                })?;
                 let publish_txs = promoted_in_block
                     .transactions()
                     .get_ledger_txs(DataLedger::Publish);

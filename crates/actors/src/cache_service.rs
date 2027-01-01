@@ -364,7 +364,10 @@ impl InnerCacheTask {
                     .iter()
                     .rev()
                     .find_map(|entry| {
-                        (entry.header().data_ledgers[ledger_id].total_chunks <= chunk_offset)
+                        entry
+                            .header()
+                            .data_ledger(ledger_id)
+                            .is_some_and(|dl| dl.total_chunks <= chunk_offset)
                             .then_some(entry.height())
                     })
                     .ok_or_else(|| {

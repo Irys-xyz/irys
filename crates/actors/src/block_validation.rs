@@ -1550,14 +1550,12 @@ async fn recover_validated_ingress_signers_with(
     recover: impl Fn(&IngressProof) -> Result<IrysAddress, String> + Send + Sync + 'static,
 ) -> Result<Arc<ValidatedIngressSigners>, PreValidationError> {
     let block = sealed_block.header();
-    let publish_ledger = block
-        .data_ledgers
-        .iter()
-        .find(|ledger| ledger.ledger_id == u32::from(DataLedger::Publish))
-        .ok_or_else(|| PreValidationError::InvalidDataLedgersLength {
-            expected: DataLedger::Publish.into(),
+    let publish_ledger = block.data_ledger(DataLedger::Publish).ok_or_else(|| {
+        PreValidationError::InvalidDataLedgersLength {
+            expected: 2,
             got: block.data_ledgers.len(),
-        })?;
+        }
+    })?;
     let publish_txs = sealed_block
         .transactions()
         .get_ledger_txs(DataLedger::Publish)
@@ -1649,15 +1647,31 @@ pub async fn prevalidate_block(
         });
     }
 
-    // Pin the peer-supplied required coverage count before decoding proof groups.
-    let publish_ledger = block
-        .data_ledgers
-        .iter()
-        .find(|dl| dl.ledger_id == DataLedger::Publish as u32)
-        .ok_or_else(|| PreValidationError::InvalidDataLedgersLength {
-            expected: DataLedger::Publish.into(),
+    let cascade_for_epoch = config
+        .consensus
+        .hardforks
+        .cascade_for_epoch(&parent_epoch_snapshot);
+    let expected_data_ledgers = if cascade_for_epoch.is_active() {
+        u32::try_from(DataLedger::ALL.len()).unwrap_or(4)
+    } else {
+        2
+    };
+
+    // Pin the peer-supplied required coverage count before decoding proof groups,
+    // and require both mandatory base ledgers (Publish and Submit) before any
+    // PoA/VDF/signature work or block-tree insertion.
+    let publish_ledger = block.data_ledger(DataLedger::Publish).ok_or_else(|| {
+        PreValidationError::InvalidDataLedgersLength {
+            expected: expected_data_ledgers,
             got: block.data_ledgers.len(),
-        })?;
+        }
+    })?;
+    if block.data_ledger(DataLedger::Submit).is_none() {
+        return Err(PreValidationError::InvalidDataLedgersLength {
+            expected: expected_data_ledgers,
+            got: block.data_ledgers.len(),
+        });
+    }
     // N is taken at the block's own timestamp to match block production and
     // `data_txs_are_valid`, so an honestly-produced block always passes — see the
     // doc comment on `publish_ingress_proof_count_is_valid`.
@@ -1994,13 +2008,9 @@ pub async fn prevalidate_block(
     // ========================================
     // Data Ledger Validation
     // ========================================
-    // Ensure only active data ledgers are present in the block
-    let cascade_for_epoch = config
-        .consensus
-        .hardforks
-        .cascade_for_epoch(&parent_epoch_snapshot);
-
-    // Validate 'expires' field on term ledgers
+    // Validate 'expires' field on term ledgers and ensure only active data
+    // ledgers are present, then require the exact canonical ledger set and
+    // order before the block can enter the block tree.
     validate_term_ledger_expiry(block, &config.consensus, cascade_for_epoch)?;
     for ledger in &block.data_ledgers {
         match DataLedger::try_from(ledger.ledger_id) {
@@ -2018,6 +2028,8 @@ pub async fn prevalidate_block(
             }
         }
     }
+    extract_data_ledgers(block, cascade_for_epoch)
+        .map_err(|e| PreValidationError::DataLedgerExtractionFailed(e.to_string()))?;
 
     // ========================================
     // Transaction validation
@@ -12660,5 +12672,56 @@ mod tests {
 
         v1.system_ledgers = vec![entry(0), entry(0)];
         assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn v1_header_missing_submit_ledger_rejected_by_prevalidate_block() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().hardforks.cascade = None;
+        let config = Config::new_with_random_peer_id(node_config);
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = previous_block.height + 1;
+        block.previous_block_hash = previous_block.block_hash;
+        block
+            .data_ledgers
+            .retain(|dl| dl.ledger_id == u32::from(DataLedger::Publish));
+        block.test_sign();
+        assert!(matches!(block, IrysBlockHeader::V1(_)));
+        let block_hash = block.block_hash;
+
+        let sealed_block =
+            SealedBlock::new_unchecked(Arc::new(block), BlockTransactions::default());
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+
+        let err = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .expect_err("V1 header missing Submit ledger must fail prevalidation");
+
+        assert_eq!(
+            err,
+            PreValidationError::InvalidDataLedgersLength {
+                expected: 2,
+                got: 1,
+            }
+        );
+        assert_eq!(err.classify(), ErrorClass::Consensus);
+        assert!(!prevalidation_post_ingress_cap_work_seen(block_hash));
     }
 }

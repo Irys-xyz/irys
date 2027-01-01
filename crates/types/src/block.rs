@@ -495,10 +495,7 @@ impl IrysBlockHeader {
         }
         // Publish followed by Submit, or the full ledger list. The parent
         // epoch's cascade state picks one. Both are valid shapes.
-        let pre_cascade = [DataLedger::Publish, DataLedger::Submit];
-        if !ledger_ids_are(&self.data_ledgers, &pre_cascade)
-            && !ledger_ids_are(&self.data_ledgers, &DataLedger::ALL)
-        {
+        if !self.has_valid_data_ledger_shape() {
             return Err(V2AdmissionError::Bound("data ledgers"));
         }
 
@@ -566,9 +563,7 @@ impl IrysBlockHeader {
     /// before activation). This is the canonical chunk count both the producer
     /// and validator feed into the ledger-expiry fee calculation.
     pub fn ledger_total_chunks(&self, ledger: DataLedger) -> u64 {
-        self.data_ledgers
-            .iter()
-            .find(|dl| dl.ledger_id == ledger)
+        self.data_ledger(ledger)
             .map(|dl| dl.total_chunks)
             .unwrap_or(0)
     }
@@ -952,12 +947,24 @@ impl IrysBlockHeaderV1 {
         Ok(data_txids)
     }
 
-    /// Returns the transaction IDs for a specific data ledger in their original order
-    pub fn get_data_ledger_tx_ids_ordered(&self, ledger_id: DataLedger) -> Option<&[H256]> {
+    /// Return the header's entry for `ledger`, if present.
+    pub fn data_ledger(&self, ledger: DataLedger) -> Option<&DataTransactionLedger> {
         self.data_ledgers
             .iter()
-            .find(|l| l.ledger_id == ledger_id as u32)
-            .map(|l| l.tx_ids.0.as_slice())
+            .find(|dl| dl.ledger_id == u32::from(ledger))
+    }
+
+    /// Whether `data_ledgers` matches one of the two protocol shapes:
+    /// `[Publish, Submit]` (pre-Cascade) or `DataLedger::ALL` (post-Cascade).
+    pub fn has_valid_data_ledger_shape(&self) -> bool {
+        const PRE_CASCADE: [DataLedger; 2] = [DataLedger::Publish, DataLedger::Submit];
+        ledger_ids_are(&self.data_ledgers, &PRE_CASCADE)
+            || ledger_ids_are(&self.data_ledgers, &DataLedger::ALL)
+    }
+
+    /// Returns the transaction IDs for a specific data ledger in their original order
+    pub fn get_data_ledger_tx_ids_ordered(&self, ledger_id: DataLedger) -> Option<&[H256]> {
+        self.data_ledger(ledger_id).map(|l| l.tx_ids.0.as_slice())
     }
 }
 
@@ -3087,6 +3094,31 @@ mod tests {
         assert_eq!(h.data_ledgers.len(), 2);
         assert_eq!(h.data_ledgers[0].ledger_id, DL::Publish as u32);
         assert_eq!(h.data_ledgers[1].ledger_id, DL::Submit as u32);
+        assert!(h.has_valid_data_ledger_shape());
+        assert_eq!(h.data_ledger(DL::Publish).map(|l| l.ledger_id), Some(0));
+        assert_eq!(h.data_ledger(DL::Submit).map(|l| l.ledger_id), Some(1));
+        assert!(h.data_ledger(DL::OneYear).is_none());
+
+        let mut missing_submit = h.clone();
+        missing_submit.data_ledgers.truncate(1);
+        assert!(!missing_submit.has_valid_data_ledger_shape());
+        assert!(missing_submit.data_ledger(DL::Submit).is_none());
+
+        let mut swapped = h.clone();
+        swapped.data_ledgers.swap(0, 1);
+        assert!(!swapped.has_valid_data_ledger_shape());
+
+        let mut post_cascade = h;
+        post_cascade.data_ledgers.push(Dtl {
+            ledger_id: DL::OneYear.into(),
+            ..Default::default()
+        });
+        assert!(!post_cascade.has_valid_data_ledger_shape());
+        post_cascade.data_ledgers.push(Dtl {
+            ledger_id: DL::ThirtyDay.into(),
+            ..Default::default()
+        });
+        assert!(post_cascade.has_valid_data_ledger_shape());
     }
 
     #[test]

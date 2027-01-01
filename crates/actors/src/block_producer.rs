@@ -1312,9 +1312,8 @@ pub trait BlockProdStrategy {
             metrics::record_block_producer_rebuild(rebuild_attempts as u64);
         }
 
-        if !block.header().data_ledgers[DataLedger::Publish]
-            .tx_ids
-            .is_empty()
+        if let Some(publish_ledger) = block.header().data_ledger(DataLedger::Publish)
+            && !publish_ledger.tx_ids.is_empty()
         {
             debug!(
                 "Publish Block:\n hash:{}\n height: {}\n solution_hash: {}\n global_step:{}\n parent: {}\n publish txids: {:#?}",
@@ -1323,7 +1322,7 @@ pub trait BlockProdStrategy {
                 block.header().solution_hash,
                 block.header().vdf_limiter_info.global_step_number,
                 block.header().previous_block_hash,
-                block.header().data_ledgers[DataLedger::Publish].tx_ids,
+                publish_ledger.tx_ids,
             );
         }
 
@@ -1666,7 +1665,17 @@ pub trait BlockProdStrategy {
             // Cascade term-only ledgers may be absent prior to activation and start from 0.
             let parent_total_chunks = match ledger {
                 DataLedger::Publish | DataLedger::Submit => {
-                    prev_block_header.data_ledgers[ledger].total_chunks
+                    prev_block_header
+                        .data_ledger(ledger)
+                        .ok_or_else(|| {
+                            BlockProductionError::irrecoverable(eyre::eyre!(
+                                "parent block {} at height {} is missing {:?} data ledger",
+                                prev_block_header.block_hash,
+                                prev_block_header.height,
+                                ledger
+                            ))
+                        })?
+                        .total_chunks
                 }
                 DataLedger::OneYear | DataLedger::ThirtyDay => {
                     prev_block_header.ledger_total_chunks(ledger)
