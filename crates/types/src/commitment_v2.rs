@@ -79,6 +79,8 @@ impl CommitmentTransactionV2 {
     /// Create a new unpledge transaction that refunds the most recent pledge's cost.
     /// Refund = cost of the last pledge made (existing_pledges - 1)
     /// Returns 0 if user has no pledges. The refund is in the `value` field.
+    /// `partition_hash` targets either an assigned partition hash or, for an unassigned pledge
+    /// (`PledgeEntry.partition_hash == None`), that pledge's commitment transaction ID.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn new_unpledge(
         config: &ConsensusConfig,
@@ -115,6 +117,8 @@ pub enum CommitmentTypeV2 {
         #[serde(rename = "pledgeCountBeforeExecuting", with = "string_u64")]
         pledge_count_before_executing: u64,
     },
+    /// Releases either an assigned partition (by its partition hash) or an active unassigned
+    /// pledge (by its pledge commitment transaction ID).
     Unpledge {
         #[serde(rename = "pledgeCountBeforeExecuting", with = "string_u64")]
         pledge_count_before_executing: u64,
