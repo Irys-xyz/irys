@@ -1494,8 +1494,12 @@ mod tests {
         lock_holder.join().unwrap();
 
         poll_until(
-            || signals.generation() == 2,
-            "the second healing request to apply after lock release",
+            || {
+                signals.generation() == 2
+                    && !signals.is_buffer_suspect()
+                    && !signals.is_recompute_in_progress()
+            },
+            "the second healing request to apply and clear both flags after lock release",
         )
         .await;
         assert!(
