@@ -434,15 +434,19 @@ impl BlockDiscoveryServiceInner {
         // The ingress-proof cap and decoder must read the Publish entry by ledger id;
         // peer-controlled header order does not identify a ledger.
         let publish_ledger = new_block_header
-            .data_ledgers
-            .iter()
-            .find(|ledger| ledger.ledger_id == DataLedger::Publish as u32)
+            .data_ledger(DataLedger::Publish)
             .ok_or_else(|| {
                 BlockDiscoveryError::InvalidDataLedgersLength(
-                    DataLedger::Publish.into(),
+                    2,
                     new_block_header.data_ledgers.len(),
                 )
             })?;
+        if new_block_header.data_ledger(DataLedger::Submit).is_none() {
+            return Err(BlockDiscoveryError::InvalidDataLedgersLength(
+                2,
+                new_block_header.data_ledgers.len(),
+            ));
+        }
 
         // Get references to transactions for anchor validation
         let publish_txs = transactions.get_ledger_txs(DataLedger::Publish);
@@ -1818,5 +1822,92 @@ mod data_tx_lookup_tests {
             .expect("caller3 join")
             .expect("in-flight item 3 completes cleanly");
         shutdown_task.await.expect("shutdown completes after drain");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn v1_header_missing_submit_is_rejected_without_entering_block_tree() -> eyre::Result<()>
+    {
+        use crate::mempool_service::{AtomicMempoolState, create_state};
+        use irys_domain::{BlockIndex, BlockTree, BlockTreeReadGuard};
+        use irys_reward_curve::HalvingCurve;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::{DataTransactionLedger, NodeConfig, U256};
+        use irys_vdf::state::VdfState;
+        use std::sync::{RwLock, atomic::AtomicBool};
+
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().hardforks.fission = None;
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.previous_block_hash = H256::zero();
+        genesis.cumulative_diff = U256::from(0);
+        genesis.test_sign();
+
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = 1;
+        header.previous_block_hash = genesis.block_hash;
+        header.data_ledgers = vec![DataTransactionLedger {
+            ledger_id: u32::from(DataLedger::Publish),
+            ..Default::default()
+        }];
+        header.test_sign();
+        assert!(matches!(header, IrysBlockHeader::V1(_)));
+        let block_hash = header.block_hash;
+        let body = BlockBody {
+            block_hash,
+            data_transactions: vec![],
+            commitment_transactions: vec![],
+        };
+        let block = Arc::new(SealedBlock::new(header, body, config.consensus.chain_id)?);
+
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("discovery_missing_submit")
+            .build();
+        let db = DatabaseProvider::for_testing(tmp_dir.path(), &tmp_dir.path().join("cache"))?;
+        let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &genesis,
+            config.consensus.clone(),
+        ))));
+        let mempool_guard =
+            MempoolReadGuard::new(AtomicMempoolState::new(create_state(&config.mempool, &[])));
+        let (service_senders, mut receivers) = crate::services::ServiceSenders::new();
+        let validator = BlockDiscoveryServiceInner {
+            block_index_guard,
+            block_tree_guard: block_tree_guard.clone(),
+            mempool_guard,
+            pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?),
+            reward_curve: Arc::new(HalvingCurve {
+                inflation_cap: config.consensus.block_reward_config.inflation_cap,
+                half_life_secs: config.consensus.block_reward_config.half_life_secs as u128,
+            }),
+            db,
+            vdf_steps_guard: VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
+                10,
+                0,
+                Arc::new(AtomicBool::new(false)),
+            )))),
+            block_tree_sender: service_senders.block_tree.clone(),
+            gossip_broadcast_sender: service_senders.gossip_broadcast.clone(),
+            validation_service_sender: service_senders.validation_service.clone(),
+            config,
+        };
+
+        let verdict = validator.block_discovered(block, true).await;
+        assert!(
+            matches!(
+                verdict,
+                Err(BlockDiscoveryError::InvalidDataLedgersLength(2, 1))
+            ),
+            "expected InvalidDataLedgersLength(2, 1), got {verdict:?}"
+        );
+        assert!(block_tree_guard.read().get_block(&block_hash).is_none());
+        assert!(
+            receivers.block_tree.try_recv().is_err(),
+            "Submit-less V1 header must not be sent to block tree"
+        );
+        Ok(())
     }
 }

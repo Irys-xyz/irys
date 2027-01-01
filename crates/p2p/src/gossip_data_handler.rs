@@ -79,6 +79,13 @@ fn data_ledger_ids_are_known(header: &IrysBlockHeader) -> eyre::Result<()> {
         }
         seen.push(ledger.ledger_id);
     }
+    if !header.has_valid_data_ledger_shape() {
+        eyre::bail!(
+            "Malformed block {:?}: invalid data ledger shape ({} ledgers)",
+            header.block_hash,
+            header.data_ledgers.len(),
+        );
+    }
     Ok(())
 }
 
@@ -2542,8 +2549,8 @@ mod tests {
                 .is_none()
         );
 
-        // 2. Invalid data ledgers (unknown & duplicate) rejected before body pull
-        for ledger_ids in [vec![99_u32], vec![0, 0]] {
+        // 2. Invalid data ledgers (unknown, duplicate, missing Submit, swapped) rejected before body pull
+        for ledger_ids in [vec![99_u32], vec![0, 0], vec![0], vec![1, 0]] {
             let mut h = irys_testing_utils::new_mock_signed_header();
             h.height = 1;
             h.previous_block_hash = H256::random();

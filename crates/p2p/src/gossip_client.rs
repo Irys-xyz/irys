@@ -1875,6 +1875,12 @@ impl GossipClient {
         if let Err(error) = header.check_v2_admission_bounds(&self.consensus) {
             return Err(PeerNetworkError::UnexpectedData(error.to_string()));
         }
+        if !header.has_valid_data_ledger_shape() {
+            return Err(PeerNetworkError::UnexpectedData(format!(
+                "Invalid data ledger shape ({} ledgers)",
+                header.data_ledgers.len()
+            )));
+        }
         if !header.is_signature_and_poa_chunk_valid(&self.consensus) {
             return Err(PeerNetworkError::UnexpectedData(
                 "Invalid block signature or PoA chunk".into(),

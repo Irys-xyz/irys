@@ -386,7 +386,17 @@ fn get_tx_path_pairs<'a>(
     let (tx_root, proofs) =
         DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, chunk_size)?;
 
-    let block_tx_root = block.data_ledgers[ledger].tx_root;
+    let block_tx_root = block
+        .data_ledger(ledger)
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "block {} at height {} is missing {:?} data ledger",
+                block.block_hash,
+                block.height,
+                ledger
+            )
+        })?
+        .tx_root;
     if tx_root != block_tx_root {
         return Err(eyre::eyre!(
             "Invalid tx_root for {:?} ledger - expected {} got {} ",

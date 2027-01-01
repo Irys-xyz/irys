@@ -24,8 +24,8 @@ use irys_database::{
 };
 use irys_domain::{BlockTreeReadGuard, ChainState};
 use irys_types::{
-    BlockHash, Config, DataLedger, H256, IrysBlockHeader, IrysTransactionId, LedgerChunkOffset,
-    LedgerChunkRange,
+    BlockHash, Config, DataLedger, DataTransactionLedger, H256, IrysBlockHeader, IrysTransactionId,
+    LedgerChunkOffset, LedgerChunkRange,
 };
 use nodit::interval::ii;
 use reth_db::Database as _;
@@ -33,6 +33,16 @@ use reth_db::transaction::DbTx as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
+
+fn submit_ledger(block: &IrysBlockHeader) -> eyre::Result<&DataTransactionLedger> {
+    block.data_ledger(DataLedger::Submit).ok_or_else(|| {
+        eyre::eyre!(
+            "block {} at height {} is missing Submit data ledger",
+            block.block_hash,
+            block.height
+        )
+    })
+}
 
 /// Resolve each requested tx's first Submit-ledger chunk offset on the branch
 /// ending at `parent_hash`.
@@ -71,7 +81,7 @@ pub(crate) fn submit_start_offsets_on_branch(
     let mut remaining: BTreeSet<H256> = tx_ids.iter().copied().collect();
     let mut offsets = BTreeMap::new();
 
-    let mut own_offset = parent.data_ledgers[DataLedger::Submit].total_chunks;
+    let mut own_offset = submit_ledger(&parent)?.total_chunks;
     for (tx_id, data_size) in own_submit_txs {
         if remaining.remove(tx_id) {
             offsets.insert(*tx_id, own_offset);
@@ -87,7 +97,7 @@ pub(crate) fn submit_start_offsets_on_branch(
     let mut inclusion_blocks = Vec::new();
     walk_ancestors_tree_then_db(block_tree, db, parent_hash, walk_min_height, |header| {
         let mut included_tx_ids = Vec::new();
-        for tx_id in &header.data_ledgers[DataLedger::Submit].tx_ids.0 {
+        for tx_id in &submit_ledger(header)?.tx_ids.0 {
             if remaining.remove(tx_id) {
                 included_tx_ids.push(*tx_id);
             }
@@ -115,7 +125,7 @@ pub(crate) fn submit_start_offsets_on_branch(
         inclusion_blocks
             .iter()
             .filter_map(|(block, _)| {
-                let submit_tx_ids = &block.data_ledgers[DataLedger::Submit].tx_ids.0;
+                let submit_tx_ids = block.get_data_ledger_tx_ids_ordered(DataLedger::Submit)?;
                 tree.get_sealed_block(&block.block_hash)
                     .map(|sealed| {
                         sealed
@@ -291,7 +301,7 @@ fn lookup_via_migrated_metadata(
         // `compute_submit_range` would return a wrong, unrelated Submit
         // delta for any such tx_id passed in.  Mirrors the same Submit-
         // membership check the tree path applies.
-        let submit_txs = &block.data_ledgers[DataLedger::Submit].tx_ids.0;
+        let submit_txs = &submit_ledger(&block)?.tx_ids.0;
         if !submit_txs.iter().any(|t| t == tx_id) {
             return Ok(None);
         }
@@ -355,7 +365,7 @@ fn lookup_via_block_tree(
     let start_idx = max_idx.saturating_sub(depth.saturating_sub(1));
     for entry in canonical[start_idx..=max_idx].iter().rev() {
         let block = entry.header();
-        let submit_txs = &block.data_ledgers[DataLedger::Submit].tx_ids.0;
+        let submit_txs = &submit_ledger(block)?.tx_ids.0;
         if !submit_txs.iter().any(|t| t == tx_id) {
             continue;
         }
@@ -432,7 +442,7 @@ pub(crate) fn submit_tx_sizes_from_db(
     tx: &impl reth_db::transaction::DbTx,
     block: &IrysBlockHeader,
 ) -> eyre::Result<Vec<(IrysTransactionId, u64)>> {
-    block.data_ledgers[DataLedger::Submit]
+    submit_ledger(block)?
         .tx_ids
         .0
         .iter()
@@ -470,7 +480,7 @@ pub(crate) fn tx_range_within(
     let Some(block_range) = block_range else {
         return Ok(None);
     };
-    let submit_txs = &block.data_ledgers[DataLedger::Submit].tx_ids.0;
+    let submit_txs = &submit_ledger(block)?.tx_ids.0;
     if submit_txs.as_slice() == [*tx_id] {
         return Ok(Some(block_range));
     }
@@ -531,10 +541,11 @@ pub(crate) fn compute_submit_range(
         prev.is_some() || block.height == 0,
         "prev must be Some for non-genesis block"
     );
-    let total = block.data_ledgers[DataLedger::Submit].total_chunks;
-    let prev_total = prev
-        .map(|p| p.data_ledgers[DataLedger::Submit].total_chunks)
-        .unwrap_or(0);
+    let total = submit_ledger(block)?.total_chunks;
+    let prev_total = match prev {
+        Some(p) => submit_ledger(p)?.total_chunks,
+        None => 0,
+    };
     // Regression must be checked before any short-circuit: total < prev_total
     // is corruption regardless of whether total is zero.
     if total < prev_total {
@@ -1695,6 +1706,72 @@ mod tests {
         )?;
 
         assert!(!offsets.contains_key(&missing_tx));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn missing_submit_ledger_on_parent_or_ancestor_returns_error_without_panicking()
+    -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let tx_id = H256::random();
+        let genesis = make_signed_header(0, H256::zero(), 0, 10, vec![]);
+
+        let mut submitless_parent = make_signed_header(1, genesis.block_hash, 1, 10, vec![]);
+        submitless_parent
+            .data_ledgers
+            .retain(|dl| dl.ledger_id == u32::from(DataLedger::Publish));
+        submitless_parent.test_sign();
+
+        let child = make_signed_header(2, submitless_parent.block_hash, 2, 10, vec![]);
+        let guard = build_tree(
+            genesis.clone(),
+            vec![submitless_parent.clone(), child.clone()],
+        );
+
+        // Direct Submit-less parent: previously panicked in Index<DataLedger>.
+        let parent_err = submit_start_offsets_on_branch(
+            &[tx_id],
+            submitless_parent.block_hash,
+            &[],
+            &guard,
+            &db,
+            &config,
+        )
+        .expect_err("Submit-less parent must return an error, not panic");
+        assert!(
+            parent_err
+                .to_string()
+                .contains("missing Submit data ledger"),
+            "{parent_err}"
+        );
+
+        // Submit-less ancestor walked during inclusion lookup.
+        let ancestor_err =
+            submit_start_offsets_on_branch(&[tx_id], child.block_hash, &[], &guard, &db, &config)
+                .expect_err("Submit-less ancestor must return an error, not panic");
+        assert!(
+            ancestor_err
+                .to_string()
+                .contains("missing Submit data ledger"),
+            "{ancestor_err}"
+        );
+
+        let range_err = compute_submit_range(&submitless_parent, Some(&genesis))
+            .expect_err("compute_submit_range must error when block Submit ledger is absent");
+        assert!(
+            range_err.to_string().contains("missing Submit data ledger"),
+            "{range_err}"
+        );
+
+        let prev_range_err = compute_submit_range(&child, Some(&submitless_parent))
+            .expect_err("compute_submit_range must error when prev Submit ledger is absent");
+        assert!(
+            prev_range_err
+                .to_string()
+                .contains("missing Submit data ledger"),
+            "{prev_range_err}"
+        );
         Ok(())
     }
 }
