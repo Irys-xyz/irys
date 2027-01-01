@@ -4822,7 +4822,7 @@ dependencies = [
  "jsonrpsee-core",
  "jsonrpsee-http-client",
  "libc",
- "lru 0.14.0",
+ "lru 0.16.3",
  "nodit",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -5177,7 +5177,7 @@ dependencies = [
  "irys-testing-utils",
  "irys-types",
  "libc",
- "lru 0.14.0",
+ "lru 0.16.3",
  "metrics",
  "nodit",
  "num-bigfloat",
@@ -5293,7 +5293,7 @@ dependencies = [
  "irys-types",
  "irys-utils",
  "irys-vdf",
- "lru 0.14.0",
+ "lru 0.16.3",
  "moka",
  "opentelemetry",
  "proptest",
@@ -6285,15 +6285,6 @@ name = "lru"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "234cf4f4a04dc1f57e24b96cc0cd600cf2af460d4161ac5ecdd0af8e1f3b2a38"
-dependencies = [
- "hashbrown 0.15.5",
-]
-
-[[package]]
-name = "lru"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f8cc7106155f10bdf99a6f379688f543ad6596a415375b36a59a054ceda1198"
 dependencies = [
  "hashbrown 0.15.5",
 ]

@@ -1417,12 +1417,14 @@ impl MempoolState {
                 return Some(tx);
             }
         }
-        for (_, pledges_cache) in self.pending_pledges.iter_mut() {
-            if let Some(tx) = pledges_cache.get_mut(tx_id) {
-                return Some(tx);
-            }
-        }
-        None
+        // Avoid `LruCache::iter_mut` (RUSTSEC-2026-0002 in `lru < 0.16.3`): locate the
+        // owning signer with shared `iter()` + `contains()`, then borrow only that entry
+        // mutably via `peek_mut()` so outer `pending_pledges` LRU ordering is preserved.
+        let signer = self
+            .pending_pledges
+            .iter()
+            .find_map(|(signer, pledges_cache)| pledges_cache.contains(tx_id).then_some(*signer))?;
+        self.pending_pledges.peek_mut(&signer)?.get_mut(tx_id)
     }
 
     fn recent_tx_status(&self, tx_id: &H256) -> Option<TxKnownStatus> {
@@ -3325,6 +3327,204 @@ mod apply_block_confirmed_updates_tests {
             meta.promoted_height,
             Some(height),
             "Publish-only tx must have promoted_height set"
+        );
+    }
+
+    #[test]
+    fn find_commitment_mut_mutates_pending_pledge_and_preserves_outer_lru_order() {
+        let mut state = empty_mempool_state();
+        let signer_lru = IrysAddress::random();
+        let signer_mru = IrysAddress::random();
+        let target_id = H256::repeat_byte(0x11);
+        let sibling_id = H256::repeat_byte(0x12);
+        let other_signer_id = H256::repeat_byte(0x22);
+        let missing_id = H256::repeat_byte(0xFF);
+
+        let mut lru_pledges = LruCache::new(NonZeroUsize::new(4).unwrap());
+        lru_pledges.put(target_id, commitment_tx_with_id(target_id, signer_lru));
+        lru_pledges.put(sibling_id, commitment_tx_with_id(sibling_id, signer_lru));
+        state.pending_pledges.put(signer_lru, lru_pledges);
+
+        let mut mru_pledges = LruCache::new(NonZeroUsize::new(4).unwrap());
+        mru_pledges.put(
+            other_signer_id,
+            commitment_tx_with_id(other_signer_id, signer_mru),
+        );
+        state.pending_pledges.put(signer_mru, mru_pledges);
+
+        assert_eq!(
+            state.pending_pledges.peek_lru().map(|(s, _)| *s),
+            Some(signer_lru)
+        );
+
+        let tx = state
+            .find_commitment_mut(&target_id)
+            .expect("target pending pledge must be found");
+        tx.metadata_mut().included_height = Some(77);
+
+        // Mutating an entry inside `signer_lru` must not promote `signer_lru` in the outer cache.
+        assert_eq!(
+            state.pending_pledges.peek_lru().map(|(s, _)| *s),
+            Some(signer_lru),
+            "outer pending_pledges LRU order must remain unchanged"
+        );
+        let lru_inner = state.pending_pledges.peek(&signer_lru).unwrap();
+        assert_eq!(
+            lru_inner
+                .peek(&target_id)
+                .unwrap()
+                .metadata()
+                .included_height,
+            Some(77)
+        );
+        assert_eq!(
+            lru_inner
+                .peek(&sibling_id)
+                .unwrap()
+                .metadata()
+                .included_height,
+            None,
+            "sibling pending pledge must remain untouched"
+        );
+        assert_eq!(
+            state
+                .pending_pledges
+                .peek(&signer_mru)
+                .unwrap()
+                .peek(&other_signer_id)
+                .unwrap()
+                .metadata()
+                .included_height,
+            None,
+            "other signer's pending pledge must remain untouched"
+        );
+        assert!(
+            state.find_commitment_mut(&missing_id).is_none(),
+            "absent tx id must return None"
+        );
+    }
+
+    #[test]
+    fn find_commitment_mut_prefers_valid_commitment_tx_over_pending_pledges() {
+        let mut state = empty_mempool_state();
+        let signer = IrysAddress::random();
+        let shared_id = H256::repeat_byte(0x33);
+
+        state
+            .valid_commitment_tx
+            .insert(signer, vec![commitment_tx_with_id(shared_id, signer)]);
+
+        let mut pending_inner = LruCache::new(NonZeroUsize::new(4).unwrap());
+        pending_inner.put(shared_id, commitment_tx_with_id(shared_id, signer));
+        state.pending_pledges.put(signer, pending_inner);
+
+        state
+            .find_commitment_mut(&shared_id)
+            .expect("commitment must be found")
+            .metadata_mut()
+            .included_height = Some(99);
+
+        assert_eq!(
+            state.valid_commitment_tx[&signer][0]
+                .metadata()
+                .included_height,
+            Some(99),
+            "valid_commitment_tx entry must be mutated first"
+        );
+        assert_eq!(
+            state
+                .pending_pledges
+                .peek(&signer)
+                .unwrap()
+                .peek(&shared_id)
+                .unwrap()
+                .metadata()
+                .included_height,
+            None,
+            "pending_pledges duplicate must remain untouched when valid_commitment_tx matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_block_confirmed_updates_and_reorg_clear_work_on_pending_pledges() {
+        let signer_a = IrysAddress::random();
+        let signer_b = IrysAddress::random();
+        let pending_id = H256::repeat_byte(0x44);
+        let untouched_id = H256::repeat_byte(0x45);
+
+        let mut state = empty_mempool_state();
+        let mut cache_a = LruCache::new(NonZeroUsize::new(4).unwrap());
+        cache_a.put(untouched_id, commitment_tx_with_id(untouched_id, signer_a));
+        state.pending_pledges.put(signer_a, cache_a);
+
+        let mut cache_b = LruCache::new(NonZeroUsize::new(4).unwrap());
+        cache_b.put(pending_id, commitment_tx_with_id(pending_id, signer_b));
+        state.pending_pledges.put(signer_b, cache_b);
+
+        let mempool_state = AtomicMempoolState::new(state);
+        let height = 123_u64;
+
+        mempool_state
+            .apply_block_confirmed_updates(&[], &[pending_id], &[], height)
+            .await
+            .unwrap();
+
+        {
+            let guard = mempool_state.state.read().await;
+            assert_eq!(
+                guard
+                    .pending_pledges
+                    .peek(&signer_b)
+                    .unwrap()
+                    .peek(&pending_id)
+                    .unwrap()
+                    .metadata()
+                    .included_height,
+                Some(height),
+                "pending pledge must have included_height set by apply_block_confirmed_updates"
+            );
+            assert_eq!(
+                guard
+                    .pending_pledges
+                    .peek(&signer_a)
+                    .unwrap()
+                    .peek(&untouched_id)
+                    .unwrap()
+                    .metadata()
+                    .included_height,
+                None,
+                "unconfirmed pending pledge must remain untouched"
+            );
+            assert!(
+                guard.recent_valid_tx.contains(&pending_id),
+                "confirmed pending pledge must be recorded in recent_valid_tx"
+            );
+        }
+
+        // Mirror commitment reorg cleanup (`lifecycle.rs`), clearing included_height via find_commitment_mut.
+        let cleared = mempool_state
+            .try_write(|state| {
+                state
+                    .find_commitment_mut(&pending_id)
+                    .map(|tx| tx.metadata_mut().included_height = None)
+                    .is_some()
+            })
+            .await
+            .unwrap();
+        assert!(cleared, "reorg cleanup must locate pending pledge");
+
+        let guard = mempool_state.state.read().await;
+        assert_eq!(
+            guard
+                .pending_pledges
+                .peek(&signer_b)
+                .unwrap()
+                .peek(&pending_id)
+                .unwrap()
+                .metadata()
+                .included_height,
+            None,
+            "included_height must be cleared after reorg cleanup"
         );
     }
 }
