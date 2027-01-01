@@ -34,6 +34,15 @@ pub struct SlotPoint {
     pub offset: u32,
 }
 
+/// One attested chunk placement: a slot position bound to the chunk identity
+/// `(data_commitment, tx_offset)` attested there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WitnessedPlacement {
+    pub point: SlotPoint,
+    pub data_commitment: DataCommitment,
+    pub tx_offset: TxChunkOffset,
+}
+
 /// One cached body the pass would delete, with every slot position its
 /// root's ledger spans give it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,33 +107,39 @@ pub(super) fn spans_touch_live_slot(
     })
 }
 
-/// Positions that some assignee other than `local` attests. This node never
+/// Placements that some assignee other than `local` attests. This node never
 /// witnesses its own custody, even if it is also an assignee.
 pub fn remote_witnesses(
-    attestations: &[(IrysAddress, SlotPoint)],
+    attestations: &[(IrysAddress, WitnessedPlacement)],
     local: IrysAddress,
-) -> BTreeSet<SlotPoint> {
+) -> BTreeSet<WitnessedPlacement> {
     attestations
         .iter()
         .filter(|(assignee, _)| *assignee != local)
-        .map(|(_, point)| *point)
+        .map(|(_, placement)| *placement)
         .collect()
 }
 
 /// Whether a body may be released: it has at least one position, and every
-/// position in a live slot is `witnessed`. Positions in expired slots need
-/// no witness. A body with no position at all is kept, because a missing
-/// span means its placement is unknown, not absent.
+/// position in a live slot is `witnessed` for this exact `(data_commitment,
+/// tx_offset)`. Positions in expired slots need no witness. A body with no
+/// position at all is kept, because a missing span means its placement is
+/// unknown, not absent.
 pub fn chunk_released(
+    data_commitment: DataCommitment,
+    tx_offset: TxChunkOffset,
     points: &[SlotPoint],
     live: impl Fn(&SlotPoint) -> bool,
-    witnessed: &BTreeSet<SlotPoint>,
+    witnessed: &BTreeSet<WitnessedPlacement>,
 ) -> bool {
     !points.is_empty()
-        && points
-            .iter()
-            .filter(|point| live(point))
-            .all(|point| witnessed.contains(point))
+        && points.iter().filter(|point| live(point)).all(|point| {
+            witnessed.contains(&WitnessedPlacement {
+                point: *point,
+                data_commitment,
+                tx_offset,
+            })
+        })
 }
 
 /// Answers which cached bodies a prune pass may delete. Synchronous: the
@@ -369,7 +384,10 @@ impl HttpReplicaCoverage {
     /// Runs `queries` at most `max_in_flight` at a time, each cut at
     /// `request_timeout` and all at `pass_deadline`. A failed, late or
     /// unanswered query attests nothing.
-    async fn gather_async(&self, mut queries: Vec<SlotQuery>) -> Vec<(IrysAddress, SlotPoint)> {
+    async fn gather_async(
+        &self,
+        mut queries: Vec<SlotQuery>,
+    ) -> Vec<(IrysAddress, WitnessedPlacement)> {
         if queries.is_empty() {
             return Vec::new();
         }
@@ -419,8 +437,8 @@ impl HttpReplicaCoverage {
             .store((start + attempted) % query_count, Ordering::Relaxed);
         let mut attestations = Vec::new();
         for (query, answer) in answers {
-            let offsets = match answer {
-                Ok(Ok(offsets)) => offsets,
+            let entries = match answer {
+                Ok(Ok(entries)) => entries,
                 Ok(Err(error)) => {
                     debug!(assignee = ?query.assignee, ?error, "No attestation from assignee");
                     continue;
@@ -430,18 +448,22 @@ impl HttpReplicaCoverage {
                     continue;
                 }
             };
-            let asked: BTreeSet<u32> = query.entries.iter().map(|e| e.offset).collect();
+            let asked: BTreeSet<PersistedQueryEntry> = query.entries.iter().copied().collect();
             attestations.extend(
-                offsets
+                entries
                     .into_iter()
-                    .filter(|offset| asked.contains(offset))
-                    .map(|offset| {
+                    .filter(|entry| asked.contains(entry))
+                    .map(|entry| {
                         (
                             query.assignee,
-                            SlotPoint {
-                                ledger: query.ledger,
-                                slot_index: query.slot_index,
-                                offset,
+                            WitnessedPlacement {
+                                point: SlotPoint {
+                                    ledger: query.ledger,
+                                    slot_index: query.slot_index,
+                                    offset: entry.offset,
+                                },
+                                data_commitment: entry.data_commitment,
+                                tx_offset: entry.tx_offset,
                             },
                         )
                     }),
@@ -475,7 +497,15 @@ impl ReplicaCoverage for HttpReplicaCoverage {
         let witnessed = remote_witnesses(&attestations, self.local_miner);
         candidates
             .iter()
-            .filter(|candidate| chunk_released(&candidate.points, live, &witnessed))
+            .filter(|candidate| {
+                chunk_released(
+                    candidate.data_commitment,
+                    candidate.tx_offset,
+                    &candidate.points,
+                    live,
+                    &witnessed,
+                )
+            })
             .map(|candidate| (candidate.data_commitment, candidate.tx_offset))
             .collect()
     }
@@ -920,39 +950,87 @@ mod tests {
         ));
     }
 
+    fn witnessed_placement(
+        slot_index: usize,
+        offset: u32,
+        root: u8,
+        tx_offset: u32,
+    ) -> WitnessedPlacement {
+        WitnessedPlacement {
+            point: point(slot_index, offset),
+            data_commitment: DataCommitment(H256::repeat_byte(root)),
+            tx_offset: TxChunkOffset::from(tx_offset),
+        }
+    }
+
     #[test]
     fn the_release_rule_needs_a_remote_witness_for_every_live_position() {
         let local = IrysAddress::repeat_byte(0);
         let remote = IrysAddress::repeat_byte(1);
+        let root_a = DataCommitment(H256::repeat_byte(0xA));
+        let tx0 = TxChunkOffset::from(0);
         let live_slot_zero = |p: &SlotPoint| p.slot_index == 0;
-        let witnessed = |answers: &[(IrysAddress, SlotPoint)]| remote_witnesses(answers, local);
+        let witnessed =
+            |answers: &[(IrysAddress, WitnessedPlacement)]| remote_witnesses(answers, local);
 
         assert!(
-            !chunk_released(&[], |_| true, &BTreeSet::new()),
+            !chunk_released(root_a, tx0, &[], |_| true, &BTreeSet::new()),
             "a body with no position is kept"
         );
         assert!(
-            chunk_released(&[point(1, 0)], live_slot_zero, &BTreeSet::new()),
+            chunk_released(
+                root_a,
+                tx0,
+                &[point(1, 0)],
+                live_slot_zero,
+                &BTreeSet::new()
+            ),
             "a body whose every slot has expired is released"
         );
         assert!(chunk_released(
+            root_a,
+            tx0,
             &[point(0, 4)],
             live_slot_zero,
-            &witnessed(&[(remote, point(0, 4))])
+            &witnessed(&[(remote, witnessed_placement(0, 4, 0xA, 0))])
         ));
         assert!(
             !chunk_released(
+                root_a,
+                tx0,
                 &[point(0, 4)],
                 live_slot_zero,
-                &witnessed(&[(local, point(0, 4))])
+                &witnessed(&[(remote, witnessed_placement(0, 4, 0xB, 0))])
+            ),
+            "attesting chunk B at the same offset must not release chunk A"
+        );
+        assert!(
+            !chunk_released(
+                root_a,
+                tx0,
+                &[point(0, 4)],
+                live_slot_zero,
+                &witnessed(&[(remote, witnessed_placement(0, 4, 0xA, 1))])
+            ),
+            "attesting a different tx_offset at the same offset must not release chunk A"
+        );
+        assert!(
+            !chunk_released(
+                root_a,
+                tx0,
+                &[point(0, 4)],
+                live_slot_zero,
+                &witnessed(&[(local, witnessed_placement(0, 4, 0xA, 0))])
             ),
             "the local node never witnesses its own custody"
         );
         assert!(
             !chunk_released(
+                root_a,
+                tx0,
                 &[point(0, 4), point(0, 5)],
                 |_| true,
-                &witnessed(&[(remote, point(0, 4))])
+                &witnessed(&[(remote, witnessed_placement(0, 4, 0xA, 0))])
             ),
             "every live position needs a witness"
         );
@@ -960,31 +1038,45 @@ mod tests {
 
     proptest::proptest! {
         /// Released exactly when the body has a position and every live
-        /// position has an attestation from an assignee other than the
-        /// local node; any other assignee's silence does not block it.
+        /// position has an attestation for this exact chunk identity from an
+        /// assignee other than the local node; any other assignee's silence
+        /// does not block it.
         #[test]
         fn a_body_is_released_iff_every_live_position_has_a_remote_witness(
             positions in proptest::collection::btree_set((0..2_usize, 0..4_u32), 0..5),
             expired in proptest::collection::btree_set(0..2_usize, 0..3),
-            answers in proptest::collection::vec((0..3_u8, 0..2_usize, 0..4_u32), 0..12),
+            answers in proptest::collection::vec((0..3_u8, 0..2_usize, 0..4_u32, 0..2_u8), 0..12),
         ) {
             let local = IrysAddress::repeat_byte(0);
+            let target_root = DataCommitment(H256::repeat_byte(0));
+            let target_tx = TxChunkOffset::from(0);
             let points: Vec<SlotPoint> =
                 positions.iter().map(|(slot, offset)| point(*slot, *offset)).collect();
-            let attestations: Vec<(IrysAddress, SlotPoint)> = answers
+            let attestations: Vec<(IrysAddress, WitnessedPlacement)> = answers
                 .iter()
-                .map(|(who, slot, offset)| (IrysAddress::repeat_byte(*who), point(*slot, *offset)))
+                .map(|(who, slot, offset, root)| {
+                    (
+                        IrysAddress::repeat_byte(*who),
+                        witnessed_placement(*slot, *offset, *root, 0),
+                    )
+                })
                 .collect();
             let live = |p: &SlotPoint| !expired.contains(&p.slot_index);
             let expected = !points.is_empty()
                 && points.iter().filter(|p| live(p)).all(|p| {
-                    attestations
-                        .iter()
-                        .any(|(who, attested)| *who != local && attested == p)
+                    attestations.iter().any(|(who, attested)| {
+                        *who != local
+                            && attested.point == *p
+                            && attested.data_commitment == target_root
+                            && attested.tx_offset == target_tx
+                    })
                 });
 
             let witnessed = remote_witnesses(&attestations, local);
-            proptest::prop_assert_eq!(chunk_released(&points, live, &witnessed), expected);
+            proptest::prop_assert_eq!(
+                chunk_released(target_root, target_tx, &points, live, &witnessed),
+                expected
+            );
         }
     }
     use crate::chunk_fetcher::MockChunkFetcher;
@@ -1154,14 +1246,37 @@ mod tests {
 
         for expected in [
             vec![],
-            vec![(miner(2), point(0, 1))],
-            vec![(miner(2), point(0, 2))],
+            vec![(miner(2), witnessed_placement(0, 1, 0xA, 0))],
+            vec![(miner(2), witnessed_placement(0, 2, 0xA, 1))],
         ] {
             let slots = coverage.slots_of(&candidates);
             let queries = coverage.queries(&candidates, &slots, |_| true);
             assert_eq!(coverage.gather_async(queries).await, expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn peer_attesting_foreign_chunk_identity_at_asked_offset_does_not_release() {
+        let foreign_entry = PersistedQueryEntry {
+            offset: 1,
+            data_commitment: DataCommitment(H256::repeat_byte(0xB)),
+            tx_offset: TxChunkOffset::from(0),
+        };
+        let fetcher = Arc::new(
+            MockChunkFetcher::new(
+                usize::try_from(DataLedger::ThirtyDay).expect("ledger id fits usize"),
+            )
+            .with_persisted_entries(addr(1), vec![foreign_entry]),
+        );
+        let (_runtime, coverage) =
+            coverage_over(topology(false, &[1], &[1]), &fetcher, quick_limits());
+
+        let released = coverage.released(&[candidate(0xA, 0, &[point(0, 1)])]);
+        assert!(
+            released.is_empty(),
+            "attesting chunk B at offset 1 must not release chunk A"
+        );
     }
 
     /// A timed-out peer, a peer without the route (404), a peer with no

@@ -22,8 +22,7 @@ use irys_types::v2::ChunkBroadcastMode;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     Config, DataCommitment, DataLedger, DataTransactionHeader, GIGABYTE, H256, IrysBlockHeader,
-    LedgerChunkOffset, PartitionChunkOffset, SendTraced as _, TokioServiceHandle, Traced,
-    TxChunkOffset, UnixTimestamp,
+    LedgerChunkOffset, SendTraced as _, TokioServiceHandle, Traced, TxChunkOffset, UnixTimestamp,
 };
 use reth::tasks::shutdown::Shutdown;
 use reth_db::cursor::{DbCursorRO as _, DbDupCursorRO as _};
@@ -1501,54 +1500,44 @@ impl InnerCacheTask {
                     continue;
                 };
                 for sm in storage_modules {
-                    // Read live assignments here so a module assigned during
-                    // `ledger_spans_for_root` is never omitted from the check.
-                    let Some((ledger_id, slot_index)) = sm
-                        .partition_assignment()
-                        .and_then(|a| Some((a.ledger_id?, a.slot_index?)))
+                    // Capture one snapshot here so slot selection, ledger-to-
+                    // partition translation, placement identity, and committed
+                    // durability all bind to the same assignment generation.
+                    let snapshot = sm.assignment_snapshot();
+                    let Some(ledger_id) = snapshot
+                        .assignment
+                        .and_then(|a| a.slot_index.and(a.ledger_id))
                     else {
                         continue;
                     };
                     if ledger_id != u32::from(span.ledger) {
                         continue;
                     }
-                    // `contains_offset` and the helper multiply `slot * num_chunks`
-                    // in `u64`. Debug builds panic on overflow. Release builds wrap.
-                    // A product that does not fit is not this slot.
-                    if (slot_index as u64)
-                        .checked_mul(sm.partition_chunks())
-                        .is_none()
-                    {
-                        continue;
-                    }
-                    // A refused mapping (width clamped below the chain's) does
-                    // not show that this module holds no copy. Keep the body.
-                    if sm.get_storage_module_ledger_offsets().is_err() {
-                        keep_offset = true;
-                        break 'spans;
-                    }
-                    if !sm.contains_offset(ledger_offset) {
-                        continue;
-                    }
-                    let Ok(partition_raw) =
-                        sm.make_offset_partition_relative_guarded(ledger_offset)
-                    else {
-                        continue;
+                    let partition_offset = match snapshot.lookup_ledger_offset(ledger_offset) {
+                        irys_domain::SnapshotSlotLookup::NotInSlot => continue,
+                        // A refused mapping (width clamped below the chain's,
+                        // or end overflow) does not show that this module holds
+                        // no copy. Keep the body.
+                        irys_domain::SnapshotSlotLookup::MappingRefused => {
+                            keep_offset = true;
+                            break 'spans;
+                        }
+                        irys_domain::SnapshotSlotLookup::InSlot(offset) => offset,
                     };
-                    let partition_offset = PartitionChunkOffset::from(partition_raw);
-                    // One placement point read. A span view would walk every
-                    // interval in the partition for a single candidate.
-                    let indexed = sm.data_root_and_tx_offset_at(partition_offset)?;
-                    let names_this_chunk = indexed.is_some_and(|(commitment, _root, tx_off)| {
-                        commitment == data_commitment && tx_off == *tx_offset
-                    });
-                    // A stored placement for a different chunk means the Data
-                    // label is that chunk's bytes, not this one's.
-                    if (indexed.is_some() && !names_this_chunk)
-                        || !sm.is_data_chunk_persisted_at(partition_offset)
-                    {
-                        keep_offset = true;
-                        break 'spans;
+                    // One point read combining durability and placement in a
+                    // single RocksDB snapshot under `snapshot`. A reset or
+                    // foreign placement keeps the cached body conservatively.
+                    match sm.persisted_chunk_at_for_assignment(partition_offset, &snapshot)? {
+                        irys_domain::PersistedChunkAt::Persisted { placement }
+                            if placement.is_none_or(|(commitment, tx_off)| {
+                                commitment == data_commitment && tx_off == *tx_offset
+                            }) => {}
+                        irys_domain::PersistedChunkAt::AssignmentChanged
+                        | irys_domain::PersistedChunkAt::NotPersisted
+                        | irys_domain::PersistedChunkAt::Persisted { .. } => {
+                            keep_offset = true;
+                            break 'spans;
+                        }
                     }
                 }
             }

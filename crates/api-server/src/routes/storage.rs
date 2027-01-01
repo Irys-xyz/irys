@@ -7,8 +7,8 @@ use actix_web::web::{self, Data, Json, Path, Query};
 use irys_actors::chunk_fetcher::{
     MAX_PERSISTED_QUERY_ENTRIES, PersistedOffsetsResponse, PersistedQueryEntry,
 };
-use irys_domain::{ChunkType, StorageModule};
-use irys_types::{DataCommitment, DataLedger, H256, PartitionChunkOffset, TxChunkOffset, ii};
+use irys_domain::{AssignmentSnapshot, ChunkType, PersistedChunkAt, StorageModule};
+use irys_types::{DataLedger, H256, PartitionChunkOffset, ii};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -275,59 +275,62 @@ fn unique_persisted_entries(entries: Vec<PersistedQueryEntry>) -> Vec<PersistedQ
         .collect()
 }
 
-/// Offsets of `entries` that hold a crash-safe placement of exactly the
-/// requested chunk, ascending and unique. `persisted` is
-/// `StorageModule::is_data_chunk_persisted_at`; `indexed` gives the data
-/// commitment and tx offset of `StorageModule::data_root_and_tx_offset_at`.
-/// A failed index read attests nothing.
-fn persisted_offsets(
+/// Placements of `entries` that hold a crash-safe copy of exactly the
+/// requested `(data_commitment, tx_offset)` under one assignment generation,
+/// ascending and unique.
+///
+/// `lookup` performs an atomic durability + placement read bound to the
+/// captured [`AssignmentSnapshot`]. Any `AssignmentChanged` aborts the whole
+/// batch and attests nothing; a failed index read attests nothing for that
+/// entry.
+fn persisted_entries(
     entries: &[PersistedQueryEntry],
-    persisted: impl Fn(PartitionChunkOffset) -> bool,
-    indexed: impl Fn(PartitionChunkOffset) -> eyre::Result<Option<(DataCommitment, TxChunkOffset)>>,
-) -> Vec<u32> {
-    let mut offsets: Vec<u32> = entries
-        .iter()
-        .filter(|entry| {
-            let offset = PartitionChunkOffset::from(entry.offset);
-            let names_this_chunk = matches!(
-                indexed(offset),
-                Ok(Some((data_commitment, tx_offset)))
-                    if data_commitment == entry.data_commitment && tx_offset == entry.tx_offset
-            );
-            names_this_chunk && persisted(offset)
-        })
-        .map(|entry| entry.offset)
-        .collect();
+    lookup: impl Fn(PartitionChunkOffset) -> eyre::Result<PersistedChunkAt>,
+) -> Vec<PersistedQueryEntry> {
+    let mut attested = Vec::new();
+    for entry in entries {
+        let offset = PartitionChunkOffset::from(entry.offset);
+        match lookup(offset) {
+            Ok(PersistedChunkAt::AssignmentChanged) => return Vec::new(),
+            Ok(PersistedChunkAt::Persisted {
+                placement: Some((data_commitment, tx_offset)),
+            }) if data_commitment == entry.data_commitment && tx_offset == entry.tx_offset => {
+                attested.push(*entry);
+            }
+            Ok(PersistedChunkAt::NotPersisted | PersistedChunkAt::Persisted { .. }) | Err(_) => {}
+        }
+    }
+    attested.sort_unstable();
+    attested.dedup();
+    attested
+}
+
+/// Unique ascending offsets derived from identity-bound `attested` entries.
+fn offsets_from_entries(entries: &[PersistedQueryEntry]) -> Vec<u32> {
+    let mut offsets: Vec<u32> = entries.iter().map(|entry| entry.offset).collect();
     offsets.sort_unstable();
     offsets.dedup();
     offsets
 }
 
-/// The data commitment and tx offset the storage module indexes at `offset`.
-fn indexed_commitment_and_tx_offset(
-    module: &StorageModule,
-    offset: PartitionChunkOffset,
-) -> eyre::Result<Option<(DataCommitment, TxChunkOffset)>> {
-    Ok(module
-        .data_root_and_tx_offset_at(offset)?
-        .map(|(data_commitment, _data_root, tx_offset)| (data_commitment, tx_offset)))
-}
-
-/// This node's storage module for `ledger` slot `slot_index`, if it is
-/// assigned one.
-fn slot_module(
+/// This node's storage module for `ledger` slot `slot_index` together with the
+/// [`AssignmentSnapshot`] that witnessed that assignment.
+fn slot_module_with_snapshot(
     storage_modules: &[Arc<StorageModule>],
     ledger: DataLedger,
     slot_index: usize,
-) -> Option<Arc<StorageModule>> {
-    storage_modules
-        .iter()
-        .find(|sm| {
-            sm.partition_assignment().is_some_and(|pa| {
-                pa.ledger_id == Some(ledger.into()) && pa.slot_index == Some(slot_index)
-            })
-        })
-        .cloned()
+) -> Option<(Arc<StorageModule>, AssignmentSnapshot)> {
+    let ledger_id = Some(ledger.into());
+    for sm in storage_modules {
+        let snapshot = sm.assignment_snapshot();
+        if snapshot
+            .assignment
+            .is_some_and(|pa| pa.ledger_id == ledger_id && pa.slot_index == Some(slot_index))
+        {
+            return Some((Arc::clone(sm), snapshot));
+        }
+    }
+    None
 }
 
 /// Which requested chunks this node holds as crash-safe placements in its
@@ -339,26 +342,36 @@ pub async fn post_persisted(
     app_state: Data<ApiState>,
 ) -> Result<Json<PersistedOffsetsResponse>, ApiError> {
     check_persisted_query_size(entries.len())?;
-    let module = slot_module(
+    let module_and_snapshot = slot_module_with_snapshot(
         &app_state.chunk_provider.storage_modules_guard.read(),
         params.ledger,
         params.slot_index,
     );
-    let assigned = module.is_some();
-    let persisted = match module {
-        Some(module) => {
+    let (assigned, attested) = match module_and_snapshot {
+        Some((module, snapshot)) => {
             let entries = unique_persisted_entries(entries.into_inner());
             let permit = admit_persisted_query(&app_state.persisted_query_admission)?;
+            let ledger = params.ledger;
+            let slot_index = params.slot_index;
             // Up to one index point read per entry: keep them off the
             // actix worker. The blocking task owns the permit, because a
             // dropped request does not stop it.
             web::block(move || {
                 let _permit = permit;
-                persisted_offsets(
-                    &entries,
-                    |offset| module.is_data_chunk_persisted_at(offset),
-                    |offset| indexed_commitment_and_tx_offset(&module, offset),
-                )
+                let mut attested = persisted_entries(&entries, |offset| {
+                    module.persisted_chunk_at_for_assignment(offset, &snapshot)
+                });
+                // A reset or reassignment that landed during or right after
+                // the batch invalidates every attestation from `snapshot`.
+                let still_same_snapshot = module.assignment_unchanged(&snapshot);
+                if !still_same_snapshot {
+                    attested.clear();
+                }
+                let assigned = still_same_snapshot
+                    || module.partition_assignment().is_some_and(|pa| {
+                        pa.ledger_id == Some(ledger.into()) && pa.slot_index == Some(slot_index)
+                    });
+                (assigned, attested)
             })
             .await
             .map_err(|error| {
@@ -368,13 +381,15 @@ pub async fn post_persisted(
                 )
             })?
         }
-        None => Vec::new(),
+        None => (false, Vec::new()),
     };
+    let persisted = offsets_from_entries(&attested);
     Ok(Json(PersistedOffsetsResponse {
         ledger: params.ledger,
         slot_index: params.slot_index,
         assigned,
         persisted,
+        attested: Some(attested),
     }))
 }
 
@@ -743,8 +758,9 @@ mod tests {
     use irys_domain::StorageModuleInfo;
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{
-        Config, ConsensusConfig, ConsensusOptions, NodeConfig, PartitionChunkOffset, ii,
-        partition::PartitionAssignment, partition_chunk_offset_ii,
+        Config, ConsensusConfig, ConsensusOptions, DataCommitment, NodeConfig,
+        PartitionChunkOffset, TxChunkOffset, ii, partition::PartitionAssignment,
+        partition_chunk_offset_ii,
     };
 
     const PARTITION_CHUNKS: u64 = 20;
@@ -978,24 +994,27 @@ mod tests {
         }
     }
 
-    /// Offset 0 is persisted and indexed as asked. Offset 1 is indexed as
-    /// asked but not persisted (live only, or mid-write). Offset 2 is
-    /// persisted but the index names another chunk. Offset 3 has no index
-    /// row. Offset 4's index read fails. Only offset 0 is attested.
+    /// Offset 0 is persisted and indexed as asked. Offset 1 is not persisted.
+    /// Offset 2 is persisted but the index names another chunk. Offset 3 has no
+    /// index row. Offset 4's index read fails. Only offset 0 is attested.
+    /// Any `AssignmentChanged` aborts the whole batch and attests nothing.
     #[core::prelude::v1::test]
-    fn persisted_offsets_lists_only_persisted_placements_of_the_asked_chunk() {
+    fn persisted_entries_lists_only_persisted_placements_of_the_asked_chunk() {
         let root = DataCommitment(H256::repeat_byte(1));
         let other = DataCommitment(H256::repeat_byte(2));
-        let persisted = |offset: PartitionChunkOffset| *offset != 1;
-        let indexed =
-            |offset: PartitionChunkOffset| -> eyre::Result<Option<(DataCommitment, TxChunkOffset)>> {
-                match *offset {
-                    0 | 1 => Ok(Some((root, TxChunkOffset::from(*offset)))),
-                    2 => Ok(Some((other, TxChunkOffset::from(2)))),
-                    3 => Ok(None),
-                    _ => Err(eyre::eyre!("index read failed")),
-                }
-            };
+        let lookup = |offset: PartitionChunkOffset| -> eyre::Result<PersistedChunkAt> {
+            match *offset {
+                0 => Ok(PersistedChunkAt::Persisted {
+                    placement: Some((root, TxChunkOffset::from(0))),
+                }),
+                1 => Ok(PersistedChunkAt::NotPersisted),
+                2 => Ok(PersistedChunkAt::Persisted {
+                    placement: Some((other, TxChunkOffset::from(2))),
+                }),
+                3 => Ok(PersistedChunkAt::Persisted { placement: None }),
+                _ => Err(eyre::eyre!("index read failed")),
+            }
+        };
         let query = [
             asked(4, root, 4),
             asked(0, root, 0),
@@ -1004,10 +1023,25 @@ mod tests {
             asked(3, root, 3),
             asked(0, root, 0),
         ];
-        assert_eq!(persisted_offsets(&query, persisted, indexed), vec![0]);
+        let attested = persisted_entries(&query, lookup);
+        assert_eq!(attested, vec![asked(0, root, 0)]);
+        assert_eq!(offsets_from_entries(&attested), vec![0]);
         assert!(
-            persisted_offsets(&[asked(0, root, 5)], persisted, indexed).is_empty(),
+            persisted_entries(&[asked(0, root, 5)], lookup).is_empty(),
             "the right root at the wrong tx offset is another chunk"
+        );
+
+        let reset_mid_batch = |offset: PartitionChunkOffset| -> eyre::Result<PersistedChunkAt> {
+            match *offset {
+                0 => Ok(PersistedChunkAt::Persisted {
+                    placement: Some((root, TxChunkOffset::from(0))),
+                }),
+                _ => Ok(PersistedChunkAt::AssignmentChanged),
+            }
+        };
+        assert!(
+            persisted_entries(&[asked(0, root, 0), asked(1, root, 1)], reset_mid_batch).is_empty(),
+            "an assignment change mid-batch must abort and attest nothing"
         );
     }
 
@@ -1026,10 +1060,13 @@ mod tests {
     }
 
     /// Against a real ledger-assigned module: a persisted, indexed chunk is
-    /// attested; the same offset asked as another chunk is not; an indexed
-    /// offset whose body was never written is not.
+    /// attested with its identity; the same offset asked as another chunk is
+    /// not; an indexed offset whose body was never written is not; a reset
+    /// after snapshot capture replacing chunk A with durable chunk B attests
+    /// nothing for the stale snapshot.
     #[actix_web::test]
     async fn persisted_offsets_reads_a_real_storage_module() -> eyre::Result<()> {
+        use irys_actors::chunk_fetcher::parse_persisted_offsets;
         use irys_types::{
             DataTransactionLedger, LedgerChunkOffset, LedgerChunkRange, irys::IrysSigner,
             ledger_chunk_offset_ii,
@@ -1085,19 +1122,79 @@ mod tests {
         assert!(!module.is_data_chunk_persisted_at(PartitionChunkOffset::from(1)));
 
         let root = tx.header.data_commitment(&config.data_tree_geometry());
-        let read = |query: &[PersistedQueryEntry]| {
-            persisted_offsets(
-                query,
-                |offset| module.is_data_chunk_persisted_at(offset),
-                |offset| indexed_commitment_and_tx_offset(&module, offset),
-            )
+        let snapshot = module.assignment_snapshot();
+        let read = |query: &[PersistedQueryEntry], snap: &AssignmentSnapshot| {
+            persisted_entries(query, |offset| {
+                module.persisted_chunk_at_for_assignment(offset, snap)
+            })
         };
-        assert_eq!(read(&[asked(0, root, 0), asked(1, root, 1)]), vec![0]);
-        assert!(read(&[asked(0, DataCommitment(H256::repeat_byte(7)), 0)]).is_empty());
+        let asked_both = [asked(0, root, 0), asked(1, root, 1)];
+        let attested = read(&asked_both, &snapshot);
+        assert_eq!(attested, vec![asked(0, root, 0)]);
         assert!(
-            read(&[asked(0, DataCommitment(tx.header.data_root.0), 0)]).is_empty(),
+            read(
+                &[asked(0, DataCommitment(H256::repeat_byte(7)), 0)],
+                &snapshot
+            )
+            .is_empty()
+        );
+        assert!(
+            read(
+                &[asked(0, DataCommitment(tx.header.data_root.0), 0)],
+                &snapshot
+            )
+            .is_empty(),
             "the bare data tree root is not the commitment"
         );
+
+        // Wire response carries both `persisted` offsets and identity-bound
+        // `attested` entries, and round-trips through `parse_persisted_offsets`.
+        let response = PersistedOffsetsResponse {
+            ledger: DataLedger::Submit,
+            slot_index: 0,
+            assigned: true,
+            persisted: offsets_from_entries(&attested),
+            attested: Some(attested.clone()),
+        };
+        let body = serde_json::to_vec(&response)?;
+        assert_eq!(
+            parse_persisted_offsets(&body, DataLedger::Submit, 0, &asked_both)?,
+            attested
+        );
+
+        // A reset replacing chunk A with durable chunk B invalidates `snapshot`.
+        let tx_b = signer
+            .sign_transaction(signer.create_transaction(vec![4_u8; 32], H256::repeat_byte(2))?)?;
+        let chunks_b = tx_b.data_chunks()?;
+        let mut header_b = tx_b.header.clone();
+        header_b.ledger_id = u32::from(DataLedger::Submit);
+        let (_, paths_b) = DataTransactionLedger::merklize_tx_root(
+            header_b.ledger_id,
+            std::slice::from_ref(&header_b),
+            config.consensus.chunk_size,
+        )?;
+        module.reset()?;
+        module.pack_with_zeros();
+        module.index_transaction_data(
+            &header_b,
+            &paths_b[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            2,
+            DataLedger::Submit,
+        )?;
+        module.write_data_chunk(&chunks_b[0])?;
+        module.force_sync_pending_chunks()?;
+        assert!(
+            read(&[asked(0, root, 0)], &snapshot).is_empty(),
+            "stale snapshot must attest nothing after reset"
+        );
+        let root_b = tx_b.header.data_commitment(&config.data_tree_geometry());
+        let fresh = module.assignment_snapshot();
+        assert_eq!(
+            read(&[asked(0, root_b, 0)], &fresh),
+            vec![asked(0, root_b, 0)]
+        );
+        assert!(read(&[asked(0, root, 0)], &fresh).is_empty());
         Ok(())
     }
 
@@ -1178,9 +1275,11 @@ mod tests {
             module_with_assignment(2, &config, capacity_assignment_for(&config, H256::random())),
         ];
 
-        let found = slot_module(&modules, DataLedger::ThirtyDay, 1).expect("assigned slot");
+        let (found, snapshot) =
+            slot_module_with_snapshot(&modules, DataLedger::ThirtyDay, 1).expect("assigned slot");
         assert!(Arc::ptr_eq(&found, &modules[1]));
-        assert!(slot_module(&modules, DataLedger::ThirtyDay, 0).is_none());
-        assert!(slot_module(&modules, DataLedger::Publish, 1).is_none());
+        assert!(found.assignment_unchanged(&snapshot));
+        assert!(slot_module_with_snapshot(&modules, DataLedger::ThirtyDay, 0).is_none());
+        assert!(slot_module_with_snapshot(&modules, DataLedger::Publish, 1).is_none());
     }
 }

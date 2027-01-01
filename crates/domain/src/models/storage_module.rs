@@ -831,10 +831,14 @@ pub(crate) enum SyncPausePoint {
     /// The chunk-file barrier is free. `fdatasync` has not started, so a
     /// recall can pass the barrier without waiting for that syscall.
     AfterChunkFileBarrier,
-    /// `is_data_chunk_durable_at` / `is_data_span_persisted` has checked
-    /// `pending_writes` and released the lock, before reading `intervals` and
-    /// the RocksDB snapshot.
+    /// `is_data_chunk_durable_at` / `is_data_span_persisted` /
+    /// `persisted_chunk_at_for_assignment` has checked `pending_writes` and
+    /// released the lock, before reading `intervals` and the RocksDB snapshot.
     AfterPendingCheck,
+    /// `persisted_chunk_at_for_assignment` / `is_owned_span_persisted` has read
+    /// its RocksDB snapshot and released the view, before the post-read
+    /// `pending_writes` and `assignment_unchanged` checks.
+    AfterPersistedSnapshotRead,
 }
 
 /// Test barrier in a registration. The wait holds neither `sync_in_progress`
@@ -1122,6 +1126,39 @@ pub struct ChunkPlacementStatus {
     pub unpersisted: BTreeSet<TxChunkOffset>,
 }
 
+/// Result of checking whether an offset durably holds a `Data` chunk under a
+/// captured [`AssignmentSnapshot`], paired with the covering placement read
+/// from the same RocksDB snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistedChunkAt {
+    /// The module's assignment, generation, or partition width changed.
+    AssignmentChanged,
+    /// Not durably persisted `Data` (pending, written-ahead, live label not
+    /// `Data`, out of submodule range, or RocksDB lacks committed `Data`
+    /// interval + presence row).
+    NotPersisted,
+    /// Durably persisted `Data` in one consistent RocksDB snapshot, paired
+    /// with the covering `(data_commitment, tx_offset)` from that snapshot
+    /// (`None` if no covering placement row exists).
+    Persisted {
+        placement: Option<(DataCommitment, TxChunkOffset)>,
+    },
+}
+
+/// Outcome of mapping a ledger offset into a captured [`AssignmentSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotSlotLookup {
+    /// The captured snapshot is not assigned a representable slot covering
+    /// the offset.
+    NotInSlot,
+    /// The captured slot's ledger mapping is refused (retained width differs
+    /// from canonical width, or slot end overflows `u64`).
+    MappingRefused,
+    /// The ledger offset maps to this partition-relative offset in the
+    /// captured slot.
+    InSlot(PartitionChunkOffset),
+}
+
 /// Assignment, the packing file this module records, and the assignment generation.
 ///
 /// The generation counts changes to what the offsets hold. It is not
@@ -1302,6 +1339,31 @@ impl AssignmentSnapshot {
             .ok_or_else(|| eyre!("chunk offset not in storage module"))?;
         Ok(PartitionChunkOffset(u32::try_from(start)?))
     }
+    /// Maps `ledger_offset` into a partition-relative offset using only the
+    /// captured assignment and widths.
+    pub fn lookup_ledger_offset(&self, ledger_offset: LedgerChunkOffset) -> SnapshotSlotLookup {
+        match self.ledger_range() {
+            LedgerRangeRead::NoPartition
+            | LedgerRangeRead::NoSlot
+            | LedgerRangeRead::NotRepresentable(_) => SnapshotSlotLookup::NotInSlot,
+            LedgerRangeRead::WidthChanged { .. } | LedgerRangeRead::EndOverflow { .. } => {
+                SnapshotSlotLookup::MappingRefused
+            }
+            LedgerRangeRead::Ready(range) => {
+                if !range.contains_point(ledger_offset) {
+                    return SnapshotSlotLookup::NotInSlot;
+                }
+                let Some(rel) = (*ledger_offset).checked_sub(*range.start()) else {
+                    return SnapshotSlotLookup::NotInSlot;
+                };
+                match u32::try_from(rel) {
+                    Ok(raw) => SnapshotSlotLookup::InSlot(PartitionChunkOffset::from(raw)),
+                    Err(_) => SnapshotSlotLookup::NotInSlot,
+                }
+            }
+        }
+    }
+
     /// `true` when a placement registration was active at the moment this
     /// snapshot was taken.
     pub const fn registration_in_progress(&self) -> bool {
@@ -4610,6 +4672,81 @@ impl StorageModule {
         self.is_data_chunk_durable_at(offset)
     }
 
+    /// Atomically checks whether `offset` is durably persisted `Data` under
+    /// `snapshot`, resolving its covering placement in the same RocksDB snapshot.
+    ///
+    /// Capturing `snapshot` before this call and re-checking
+    /// [`Self::assignment_unchanged`] before and after the read prevents a
+    /// concurrent reset or reassignment from pairing a pre-reset placement
+    /// identity with post-reset durable `Data`. Reading committed `Data`
+    /// interval, presence row, and covering placement inside one RocksDB view
+    /// prevents torn identity/durability observations even without a reset.
+    ///
+    /// # Errors
+    /// Returns RocksDB read errors from the submodule index view.
+    pub fn persisted_chunk_at_for_assignment(
+        &self,
+        offset: PartitionChunkOffset,
+        snapshot: &AssignmentSnapshot,
+    ) -> eyre::Result<PersistedChunkAt> {
+        if !self.assignment_unchanged(snapshot) {
+            return Ok(PersistedChunkAt::AssignmentChanged);
+        }
+        {
+            let pending = self
+                .pending_writes
+                .read()
+                .map_err(|_| eyre!("pending_writes lock poisoned"))?;
+            if pending.contains_key(&offset) || pending.written_ahead.contains_key(&offset) {
+                return Ok(PersistedChunkAt::NotPersisted);
+            }
+        }
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterPendingCheck);
+        let labeled_data = self
+            .intervals
+            .read()
+            .map_err(|_| eyre!("intervals lock poisoned"))?
+            .get_at_point(offset)
+            .is_some_and(|chunk_type| *chunk_type == ChunkType::Data);
+        if !labeled_data {
+            return Ok(PersistedChunkAt::NotPersisted);
+        }
+        let Ok((_, submodule)) = self.get_submodule_for_offset(offset) else {
+            return Ok(PersistedChunkAt::NotPersisted);
+        };
+        let chunk_size = self.config.consensus.chunk_size;
+        let snapshot_result = submodule.db.view(|tx| {
+            let committed = tx.chunk_intervals_cover(offset, offset, ChunkIntervalType::Data)?
+                && tx.has_offset_meta(offset)?;
+            if !committed {
+                return Ok(None);
+            }
+            let placement = Self::resolve_placement(tx, offset, chunk_size)?.map(
+                |(data_commitment, _data_root, tx_offset, _data_size)| (data_commitment, tx_offset),
+            );
+            Ok(Some(placement))
+        })?;
+        let Some(placement) = snapshot_result else {
+            return Ok(PersistedChunkAt::NotPersisted);
+        };
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterPersistedSnapshotRead);
+        {
+            let pending = self
+                .pending_writes
+                .read()
+                .map_err(|_| eyre!("pending_writes lock poisoned"))?;
+            if pending.contains_key(&offset) || pending.written_ahead.contains_key(&offset) {
+                return Ok(PersistedChunkAt::NotPersisted);
+            }
+        }
+        if !self.assignment_unchanged(snapshot) {
+            return Ok(PersistedChunkAt::AssignmentChanged);
+        }
+        Ok(PersistedChunkAt::Persisted { placement })
+    }
+
     /// Transaction offsets whose every indexed local placement is fsynced
     /// and committed as `Data` in RocksDB.
     #[cfg(test)]
@@ -4805,24 +4942,59 @@ impl StorageModule {
         )
     }
 
+    fn span_is_pending(&self, span: Interval<PartitionChunkOffset>) -> eyre::Result<bool> {
+        let pending = self
+            .pending_writes
+            .read()
+            .map_err(|_| eyre!("pending_writes lock poisoned"))?;
+        Ok(pending.range(span.start()..=span.end()).next().is_some()
+            || pending
+                .written_ahead
+                .range(span.start()..=span.end())
+                .next()
+                .is_some())
+    }
+
     /// True when live intervals of `data_commitment` cover every offset of
-    /// `span` without a hole, and every offset is persisted `Data`.
+    /// `span` without a hole, and every offset is persisted `Data` within the
+    /// same assignment generation.
     fn is_owned_span_persisted(
         &self,
         data_commitment: DataCommitment,
         span: Interval<PartitionChunkOffset>,
     ) -> eyre::Result<bool> {
+        let snapshot = self.assignment_snapshot();
+        if self.span_is_pending(span)? {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterPendingCheck);
+        {
+            let intervals = self
+                .intervals
+                .read()
+                .map_err(|_| eyre!("intervals lock poisoned"))?;
+            if !data_runs_cover(&intervals, span) {
+                return Ok(false);
+            }
+        }
         let start = span.start().0;
         let end = span.end().0;
-        // Labels alone cannot prove ownership, and holes still need index heal.
+        // Check ownership, committed Data intervals, and presence rows inside
+        // one RocksDB snapshot per submodule so a concurrent reset cannot pair
+        // pre-reset ownership with post-reset durability.
         let mut covered_until = u64::from(start);
         for (range, submodule) in self.submodules.overlapping(span) {
+            let sub_start = range.start().max(span.start());
+            let sub_end = range.end().min(span.end());
             let owned = submodule.db.view(|tx| {
+                if !tx.chunk_intervals_cover(sub_start, sub_end, ChunkIntervalType::Data)?
+                    || tx.offset_row_missing(sub_start, sub_end)?
+                {
+                    return Ok(None);
+                }
                 let mut next = covered_until;
-                for row in tx.tx_intervals_in_range(
-                    range.start().max(span.start()),
-                    range.end().min(span.end()),
-                )? {
+                for row in tx.tx_intervals_in_range(sub_start, sub_end)? {
                     if u64::from(row.start.0) > next
                         || tx.interval_data_commitment(&row)? != data_commitment
                     {
@@ -4840,7 +5012,12 @@ impl StorageModule {
         if covered_until != u64::from(end) + 1 {
             return Ok(false);
         }
-        self.is_data_span_persisted(span)
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterPersistedSnapshotRead);
+        if self.span_is_pending(span)? {
+            return Ok(false);
+        }
+        Ok(self.assignment_unchanged(&snapshot))
     }
 
     /// [`Self::is_data_chunk_persisted_at`] for every offset of `span`, read
@@ -4849,20 +5026,9 @@ impl StorageModule {
     /// per submodule confirms both committed `Data` intervals and presence rows
     /// across the whole span. A RocksDB read error is returned, not reported as
     /// "not persisted".
+    #[cfg(test)]
     fn is_data_span_persisted(&self, span: Interval<PartitionChunkOffset>) -> eyre::Result<bool> {
-        let span_is_pending = || -> eyre::Result<bool> {
-            let pending = self
-                .pending_writes
-                .read()
-                .map_err(|_| eyre!("pending_writes lock poisoned"))?;
-            Ok(pending.range(span.start()..=span.end()).next().is_some()
-                || pending
-                    .written_ahead
-                    .range(span.start()..=span.end())
-                    .next()
-                    .is_some())
-        };
-        if span_is_pending()? {
+        if self.span_is_pending(span)? {
             return Ok(false);
         }
         #[cfg(test)]
@@ -4888,7 +5054,7 @@ impl StorageModule {
                 return Ok(false);
             }
         }
-        Ok(!span_is_pending()?)
+        Ok(!self.span_is_pending(span)?)
     }
 
     /// Candidate offsets of `data_commitment` that this module is assigned to
@@ -24725,6 +24891,112 @@ mod tests {
             after - before,
             0,
             "uncovered-only work above headroom spun immediate durable points inside interval"
+        );
+        Ok(())
+    }
+
+    /// MC-023 regression: a reset replacing unpersisted or durable chunk A with
+    /// durable chunk B while `persisted_chunk_at_for_assignment` or
+    /// `is_owned_span_persisted` is in flight must never attest chunk A.
+    #[test]
+    fn persisted_chunk_at_rejects_reset_replacing_a_with_durable_b() -> eyre::Result<()> {
+        let (_tmp, config, storage) = open_assigned_module("persisted_attestation_reset_race", 0)?;
+        let storage = Arc::new(storage);
+        let chunk_size = config.consensus.chunk_size;
+        let offset = off(0);
+
+        let root_a = H256::repeat_byte(0xAA);
+        let root_b = H256::repeat_byte(0xBB);
+        let commitment_a = irys_types::data_tree::data_commitment(
+            &config.data_tree_geometry(),
+            DataRoot(root_a),
+            chunk_size,
+        );
+        let commitment_b = irys_types::data_tree::data_commitment(
+            &config.data_tree_geometry(),
+            DataRoot(root_b),
+            chunk_size,
+        );
+
+        // Case 1: chunk A is indexed at offset 0 (not yet persisted). Reader
+        // captures `snapshot` and pauses at `AfterPendingCheck`. While paused,
+        // a reset wipes A and installs durable chunk B at offset 0.
+        seed_placement_row(&storage, root_a, root_a, 0, 0, 0, chunk_size, true)?;
+        let snapshot_a = storage.assignment_snapshot();
+        storage.pause_next_sync_at(SyncPausePoint::AfterPendingCheck);
+        let reader_mod = Arc::clone(&storage);
+        let reader = std::thread::spawn(move || {
+            reader_mod.persisted_chunk_at_for_assignment(offset, &snapshot_a)
+        });
+        assert!(
+            storage.wait_for_sync_pause(Duration::from_secs(5)),
+            "reader did not pause at AfterPendingCheck"
+        );
+
+        storage.reset()?;
+        storage.pack_with_zeros();
+        seed_placement_row(&storage, root_b, root_b, 0, 0, 0, chunk_size, true)?;
+        put(&storage, 0, 0xBB, ChunkType::Data);
+        storage.force_sync_pending_chunks()?;
+
+        storage.release_sync_pause();
+        let outcome = reader.join().expect("reader thread panicked")?;
+        assert_eq!(
+            outcome,
+            PersistedChunkAt::AssignmentChanged,
+            "reset replacing A with durable B must report AssignmentChanged, not attest A"
+        );
+
+        // Fresh snapshot observes durable B accurately.
+        let snapshot_b = storage.assignment_snapshot();
+        assert_eq!(
+            storage.persisted_chunk_at_for_assignment(offset, &snapshot_b)?,
+            PersistedChunkAt::Persisted {
+                placement: Some((commitment_b, TxChunkOffset::from(0_u32))),
+            }
+        );
+
+        // Case 2: durable B is read in the RocksDB snapshot, then a reset
+        // lands before the post-read assignment check (`AfterPersistedSnapshotRead`).
+        storage.pause_next_sync_at(SyncPausePoint::AfterPersistedSnapshotRead);
+        let reader_mod = Arc::clone(&storage);
+        let reader = std::thread::spawn(move || {
+            reader_mod.persisted_chunk_at_for_assignment(offset, &snapshot_b)
+        });
+        assert!(
+            storage.wait_for_sync_pause(Duration::from_secs(5)),
+            "reader did not pause at AfterPersistedSnapshotRead"
+        );
+
+        storage.reset()?;
+        storage.pack_with_zeros();
+        seed_placement_row(&storage, root_a, root_a, 0, 0, 0, chunk_size, true)?;
+        put(&storage, 0, 0xAA, ChunkType::Data);
+        storage.force_sync_pending_chunks()?;
+
+        storage.release_sync_pause();
+        let outcome = reader.join().expect("reader thread panicked")?;
+        assert_eq!(
+            outcome,
+            PersistedChunkAt::AssignmentChanged,
+            "post-snapshot reset must invalidate the attestation"
+        );
+
+        // Case 3: `is_owned_span_persisted` rejects a reset after its snapshot read.
+        storage.pause_next_sync_at(SyncPausePoint::AfterPersistedSnapshotRead);
+        let reader_mod = Arc::clone(&storage);
+        let reader = std::thread::spawn(move || {
+            reader_mod.is_owned_span_persisted(commitment_a, ii(offset, offset))
+        });
+        assert!(
+            storage.wait_for_sync_pause(Duration::from_secs(5)),
+            "span reader did not pause at AfterPersistedSnapshotRead"
+        );
+        storage.reset()?;
+        storage.release_sync_pause();
+        assert!(
+            !reader.join().expect("span reader thread panicked")?,
+            "is_owned_span_persisted must return false after a concurrent reset"
         );
         Ok(())
     }

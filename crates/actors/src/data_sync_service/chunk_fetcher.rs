@@ -2,9 +2,14 @@ use irys_domain::ChunkType;
 #[cfg(any(test, feature = "test-utils"))]
 use irys_types::PackedChunk;
 use irys_types::{ChunkFormat, DataCommitment, DataLedger, LedgerChunkOffset, TxChunkOffset};
-use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 #[cfg(any(test, feature = "test-utils"))]
 use std::{collections::HashMap, sync::RwLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 
 /// Largest intervals body read from a peer. An older peer ignores the window
 /// and sends its whole list; past this the answer is dropped and the peer's
@@ -119,7 +124,9 @@ pub const MAX_PERSISTED_QUERY_ENTRIES: usize = 4_096;
 
 /// One chunk a custodian asks an assignee about: a partition-relative offset
 /// in the assignee's slot, and the chunk expected there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedQueryEntry {
     pub offset: u32,
@@ -136,21 +143,27 @@ pub struct PersistedOffsetsResponse {
     /// Whether the answering node has a storage module for the slot.
     pub assigned: bool,
     /// Requested offsets whose placement of the requested chunk survives a
-    /// crash on the answering node: persisted `Data` in `intervals.json`,
-    /// not mid-write, and indexed as that `(data_commitment, tx_offset)`.
+    /// crash on the answering node: committed `Data` interval and presence row
+    /// in RocksDB, not mid-write, and indexed as that `(data_commitment, tx_offset)`
+    /// within the same assignment generation.
     pub persisted: Vec<u32>,
+    /// Identity-bound placements corresponding to `persisted`, ascending and
+    /// unique. Present on newer nodes; omitted by legacy offset-only peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested: Option<Vec<PersistedQueryEntry>>,
 }
 
 /// Parse and check one persisted-placement answer. The peer is not trusted:
-/// the echo must match the request, every listed offset must have been
-/// asked about, and an unassigned node attests nothing. Returns the
-/// attested offsets, ascending and unique.
+/// the echo must match the request, every attested placement must have been
+/// asked about, and an unassigned node attests nothing. Returns the attested
+/// placements bound to their `(data_commitment, tx_offset)` identity,
+/// ascending and unique.
 pub fn parse_persisted_offsets(
     body: &[u8],
     ledger: DataLedger,
     slot_index: usize,
     requested: &[PersistedQueryEntry],
-) -> Result<Vec<u32>, ChunkFetchError> {
+) -> Result<Vec<PersistedQueryEntry>, ChunkFetchError> {
     let invalid = |message: String| ChunkFetchError::InvalidResponse { message };
     let wire: PersistedOffsetsResponse =
         serde_json::from_slice(body).map_err(|e| invalid(format!("persisted JSON: {e}")))?;
@@ -160,11 +173,14 @@ pub fn parse_persisted_offsets(
             wire.ledger, wire.slot_index
         )));
     }
-    let asked: BTreeSet<u32> = requested.iter().map(|entry| entry.offset).collect();
+    let asked_offsets: BTreeSet<u32> = requested.iter().map(|entry| entry.offset).collect();
     let mut persisted = wire.persisted;
     persisted.sort_unstable();
     persisted.dedup();
-    if let Some(stray) = persisted.iter().find(|offset| !asked.contains(offset)) {
+    if let Some(stray) = persisted
+        .iter()
+        .find(|offset| !asked_offsets.contains(offset))
+    {
         return Err(invalid(format!(
             "persisted answer lists offset {stray}, which was not asked"
         )));
@@ -174,7 +190,63 @@ pub fn parse_persisted_offsets(
             "an unassigned node cannot attest a placement".to_string(),
         ));
     }
-    Ok(persisted)
+    if let Some(mut attested) = wire.attested {
+        if !wire.assigned && !attested.is_empty() {
+            return Err(invalid(
+                "an unassigned node cannot attest a placement".to_string(),
+            ));
+        }
+        attested.sort_unstable();
+        attested.dedup();
+        let asked_entries: BTreeSet<PersistedQueryEntry> = requested.iter().copied().collect();
+        if let Some(stray) = attested.iter().find(|entry| !asked_entries.contains(entry)) {
+            return Err(invalid(format!(
+                "persisted answer attests unasked placement at offset {}",
+                stray.offset
+            )));
+        }
+        let mut attested_offsets: Vec<u32> = attested.iter().map(|entry| entry.offset).collect();
+        attested_offsets.sort_unstable();
+        attested_offsets.dedup();
+        if attested_offsets != persisted {
+            return Err(invalid(
+                "persisted offsets disagree with attested entries".to_string(),
+            ));
+        }
+        return Ok(attested);
+    }
+
+    // Legacy offset-only peer: resolve each attested offset back to the unique
+    // identity asked at that offset. If the request asked two distinct chunks
+    // at the same offset, an offset-only reply is ambiguous and rejected.
+    let mut by_offset: BTreeMap<u32, Option<(DataCommitment, TxChunkOffset)>> = BTreeMap::new();
+    for entry in requested {
+        let identity = Some((entry.data_commitment, entry.tx_offset));
+        by_offset
+            .entry(entry.offset)
+            .and_modify(|existing| {
+                if *existing != identity {
+                    *existing = None;
+                }
+            })
+            .or_insert(identity);
+    }
+    let mut resolved = Vec::with_capacity(persisted.len());
+    for offset in persisted {
+        let Some(Some((data_commitment, tx_offset))) = by_offset.get(&offset).copied() else {
+            return Err(invalid(format!(
+                "offset-only persisted answer is ambiguous for offset {offset}"
+            )));
+        };
+        resolved.push(PersistedQueryEntry {
+            offset,
+            data_commitment,
+            tx_offset,
+        });
+    }
+    resolved.sort_unstable();
+    resolved.dedup();
+    Ok(resolved)
 }
 
 // Define a factory function type
@@ -330,7 +402,7 @@ pub trait ChunkFetcher: Send + Sync + std::fmt::Debug {
         _entries: &[PersistedQueryEntry],
         _api_addr: SocketAddr,
         _timeout: Duration,
-    ) -> Result<Vec<u32>, ChunkFetchError> {
+    ) -> Result<Vec<PersistedQueryEntry>, ChunkFetchError> {
         Err(ChunkFetchError::NotFound {
             detail: "this fetcher does not ask for persisted placements".to_string(),
         })
@@ -490,7 +562,7 @@ impl ChunkFetcher for HttpChunkFetcher {
         entries: &[PersistedQueryEntry],
         api_addr: SocketAddr,
         timeout: Duration,
-    ) -> Result<Vec<u32>, ChunkFetchError> {
+    ) -> Result<Vec<PersistedQueryEntry>, ChunkFetchError> {
         let ledger = self.ledger()?;
         // The route takes the ledger's serde name, e.g. `ThirtyDay`.
         let url = format!("http://{api_addr}/v1/storage/persisted/{ledger:?}/{slot_index}");
@@ -524,6 +596,10 @@ pub struct MockChunkFetcher {
     /// Persisted-placement answer per peer: the offsets it would attest.
     /// A peer with no entry has no persisted route.
     pub persisted_responses: Arc<RwLock<HashMap<SocketAddr, Result<Vec<u32>, ChunkFetchError>>>>,
+    /// Identity-bound persisted-placement answer per peer. Takes precedence
+    /// over `persisted_responses` when present for a peer.
+    pub persisted_entry_responses:
+        Arc<RwLock<HashMap<SocketAddr, Result<Vec<PersistedQueryEntry>, ChunkFetchError>>>>,
     /// Delay before a peer's persisted answer, to model a slow peer.
     pub persisted_delays: Arc<RwLock<HashMap<SocketAddr, Duration>>>,
     pub persisted_request_log: Arc<RwLock<Vec<(usize, Vec<PersistedQueryEntry>, SocketAddr)>>>,
@@ -606,7 +682,7 @@ impl ChunkFetcher for MockChunkFetcher {
         entries: &[PersistedQueryEntry],
         api_addr: SocketAddr,
         _timeout: Duration,
-    ) -> Result<Vec<u32>, ChunkFetchError> {
+    ) -> Result<Vec<PersistedQueryEntry>, ChunkFetchError> {
         self.persisted_request_log
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -620,7 +696,26 @@ impl ChunkFetcher for MockChunkFetcher {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
-        let asked: BTreeSet<u32> = entries.iter().map(|entry| entry.offset).collect();
+        if let Some(answer) = self
+            .persisted_entry_responses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&api_addr)
+            .cloned()
+        {
+            return answer;
+        }
+        let mut by_offset: BTreeMap<u32, Option<PersistedQueryEntry>> = BTreeMap::new();
+        for &entry in entries {
+            by_offset
+                .entry(entry.offset)
+                .and_modify(|existing| {
+                    if *existing != Some(entry) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(entry));
+        }
         self.persisted_responses
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -632,10 +727,13 @@ impl ChunkFetcher for MockChunkFetcher {
                 })
             })
             .map(|offsets| {
-                offsets
+                let mut resolved: Vec<PersistedQueryEntry> = offsets
                     .into_iter()
-                    .filter(|offset| asked.contains(offset))
-                    .collect()
+                    .filter_map(|offset| by_offset.get(&offset).copied().flatten())
+                    .collect();
+                resolved.sort_unstable();
+                resolved.dedup();
+                resolved
             })
     }
 }
@@ -667,6 +765,19 @@ impl MockChunkFetcher {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(peer, Ok(offsets));
+        self
+    }
+
+    /// `peer` returns exact identity-bound persisted entries.
+    pub fn with_persisted_entries(
+        self,
+        peer: SocketAddr,
+        entries: Vec<PersistedQueryEntry>,
+    ) -> Self {
+        self.persisted_entry_responses
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer, Ok(entries));
         self
     }
 }
@@ -929,7 +1040,11 @@ mod tests {
         assert_eq!(line, "POST /v1/storage/persisted/ThirtyDay/3 HTTP/1.1");
         let sent: Vec<PersistedQueryEntry> = serde_json::from_slice(&body).unwrap();
         assert_eq!(sent, asked);
-        assert_eq!(persisted, vec![5, 7], "ascending, only what was attested");
+        assert_eq!(
+            persisted,
+            query(&[5, 7]),
+            "ascending, only what was attested"
+        );
     }
 
     #[tokio::test]
@@ -950,7 +1065,7 @@ mod tests {
         let body = persisted_answer(0, true, &[9, 2, 9]);
         let persisted =
             parse_persisted_offsets(&body, DataLedger::ThirtyDay, 0, &query(&[2, 9])).unwrap();
-        assert_eq!(persisted, vec![2, 9]);
+        assert_eq!(persisted, query(&[2, 9]));
     }
 
     #[test]
@@ -959,11 +1074,33 @@ mod tests {
         let mut wrong_ledger: serde_json::Value =
             serde_json::from_slice(&persisted_answer(0, true, &[1])).unwrap();
         wrong_ledger["ledger"] = serde_json::json!("Submit");
+        let wrong_identity = serde_json::to_vec(&PersistedOffsetsResponse {
+            ledger: DataLedger::ThirtyDay,
+            slot_index: 0,
+            assigned: true,
+            persisted: vec![1],
+            attested: Some(vec![PersistedQueryEntry {
+                offset: 1,
+                data_commitment: DataCommitment(irys_types::H256::repeat_byte(9)),
+                tx_offset: TxChunkOffset::from(1),
+            }]),
+        })
+        .unwrap();
+        let mismatched_sets = serde_json::to_vec(&PersistedOffsetsResponse {
+            ledger: DataLedger::ThirtyDay,
+            slot_index: 0,
+            assigned: true,
+            persisted: vec![1, 2],
+            attested: Some(query(&[1])),
+        })
+        .unwrap();
         for (name, body) in [
             ("wrong ledger", serde_json::to_vec(&wrong_ledger).unwrap()),
             ("wrong slot", persisted_answer(1, true, &[1])),
             ("offset never asked", persisted_answer(0, true, &[1, 4])),
             ("unassigned yet attesting", persisted_answer(0, false, &[1])),
+            ("unasked identity at asked offset", wrong_identity),
+            ("persisted/attested mismatch", mismatched_sets),
             ("not JSON", b"nope".to_vec()),
         ] {
             assert!(
@@ -974,6 +1111,42 @@ mod tests {
                 "{name} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn persisted_answer_handles_identity_disambiguation_and_rejects_ambiguous_legacy() {
+        let entry_a = PersistedQueryEntry {
+            offset: 4,
+            data_commitment: DataCommitment(irys_types::H256::repeat_byte(0xAA)),
+            tx_offset: TxChunkOffset::from(0),
+        };
+        let entry_b = PersistedQueryEntry {
+            offset: 4,
+            data_commitment: DataCommitment(irys_types::H256::repeat_byte(0xBB)),
+            tx_offset: TxChunkOffset::from(0),
+        };
+        let requested = [entry_a, entry_b];
+
+        // Legacy offset-only response cannot distinguish A vs B at offset 4.
+        let legacy = persisted_answer(0, true, &[4]);
+        assert!(matches!(
+            parse_persisted_offsets(&legacy, DataLedger::ThirtyDay, 0, &requested),
+            Err(ChunkFetchError::InvalidResponse { .. })
+        ));
+
+        // Identity-bound response attests only B and never A.
+        let modern = serde_json::to_vec(&PersistedOffsetsResponse {
+            ledger: DataLedger::ThirtyDay,
+            slot_index: 0,
+            assigned: true,
+            persisted: vec![4],
+            attested: Some(vec![entry_b]),
+        })
+        .unwrap();
+        assert_eq!(
+            parse_persisted_offsets(&modern, DataLedger::ThirtyDay, 0, &requested).unwrap(),
+            vec![entry_b]
+        );
     }
 
     #[tokio::test]
@@ -993,7 +1166,7 @@ mod tests {
             .fetch_persisted_offsets(0, &query(&[1]), silent, Duration::from_secs(1))
             .await;
 
-        assert_eq!(answered, vec![1, 3], "only offsets that were asked");
+        assert_eq!(answered, query(&[1, 3]), "only offsets that were asked");
         assert!(matches!(missing, Err(ChunkFetchError::NotFound { .. })));
         assert_eq!(fetcher.persisted_request_log.read().unwrap().len(), 2);
     }
