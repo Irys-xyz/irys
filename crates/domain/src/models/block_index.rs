@@ -7,8 +7,9 @@
 use eyre::Result;
 use irys_database::DatabaseProvider;
 use irys_database::{
-    block_index_item_by_height, block_index_latest_height, block_index_num_blocks,
-    db::IrysDatabaseExt as _, delete_block_index_range, insert_block_index_item,
+    block_index_hash_by_height, block_index_item_by_height, block_index_latest_height,
+    block_index_num_blocks, db::IrysDatabaseExt as _, delete_block_index_range,
+    insert_block_index_item,
 };
 use irys_types::{
     BlockIndexItem, DataLedger, H256, LedgerChunkOffset, LedgerIndexItem, NodeConfig, SealedBlock,
@@ -125,14 +126,9 @@ impl BlockIndex {
         })
     }
 
-    /// Retrieves the most recent [`BlockIndexItem`] from the block index
+    /// Retrieves the most recent [`BlockIndexItem`] from the block index.
     pub fn get_latest_item(&self) -> Option<BlockIndexItem> {
-        let latest_height = self
-            .db
-            .view_eyre(block_index_latest_height)
-            .ok()
-            .flatten()?;
-        self.get_item(latest_height)
+        self.try_latest_item().ok().flatten().map(|(_, item)| item)
     }
 
     /// Retrieves a range of [`BlockIndexItem`]s from the block index
@@ -286,6 +282,50 @@ impl BlockIndex {
                 ))
             })
             .map_err(BlockBoundsError::Internal)?
+    }
+
+    /// Like [`Self::get_block_bounds_at_height`], but verifies that
+    /// `anchor_height` is indexed with `expected_anchor_hash` inside the same
+    /// MDBX read transaction as the bounds search.
+    ///
+    /// Returns `Ok(None)` when `anchor_height` is absent (un-migrated or
+    /// concurrently truncated) or carries a different canonical hash, avoiding
+    /// cross-view races between an anchor check and the binary search.
+    pub fn get_block_bounds_at_height_for_hash(
+        &self,
+        ledger: DataLedger,
+        chunk_offset: LedgerChunkOffset,
+        anchor_height: u64,
+        expected_anchor_hash: H256,
+    ) -> Result<Option<BlockBounds>, BlockBoundsError> {
+        self.db
+            .view_eyre(|tx| {
+                Ok(Self::block_bounds_at_height_for_hash_in_tx(
+                    tx,
+                    ledger,
+                    chunk_offset,
+                    anchor_height,
+                    expected_anchor_hash,
+                ))
+            })
+            .map_err(BlockBoundsError::Internal)?
+    }
+
+    /// Single-transaction variant of [`Self::get_block_bounds_at_height_for_hash`].
+    pub fn block_bounds_at_height_for_hash_in_tx<T: DbTx>(
+        tx: &T,
+        ledger: DataLedger,
+        chunk_offset: LedgerChunkOffset,
+        anchor_height: u64,
+        expected_anchor_hash: H256,
+    ) -> Result<Option<BlockBounds>, BlockBoundsError> {
+        let Some(indexed_hash) = block_index_hash_by_height(tx, anchor_height)? else {
+            return Ok(None);
+        };
+        if indexed_hash != expected_anchor_hash {
+            return Ok(None);
+        }
+        Self::block_bounds_at_height_in_tx(tx, ledger, chunk_offset, anchor_height).map(Some)
     }
 
     /// [`Self::block_bounds_at_height_in_tx`] anchored on the latest height
@@ -1301,5 +1341,177 @@ mod tests {
             error.to_string().contains("Submit"),
             "the error names the ledger: {error}"
         );
+    }
+
+    #[test]
+    fn get_block_bounds_at_height_for_hash_handles_match_absence_mismatch_and_errors()
+    -> eyre::Result<()> {
+        let (_tmp, block_index, items) = build_index_with_late_publish(4, 2);
+        let anchor_height = 3;
+        let anchor_hash = items[3].block_hash;
+
+        // Matching anchor hash returns Some(bounds) in a single view.
+        let bounds = block_index
+            .get_block_bounds_at_height_for_hash(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(60),
+                anchor_height,
+                anchor_hash,
+            )?
+            .expect("matching anchor hash resolves bounds");
+        assert_eq!(
+            (
+                bounds.height,
+                bounds.block_hash,
+                bounds.start_chunk_offset,
+                bounds.end_chunk_offset
+            ),
+            (3, anchor_hash, 50, 100)
+        );
+
+        // Matching anchor hash still surfaces typed OffsetBeyondFrontier / LedgerInactive.
+        let beyond = block_index.get_block_bounds_at_height_for_hash(
+            DataLedger::Publish,
+            LedgerChunkOffset::from(100),
+            anchor_height,
+            anchor_hash,
+        );
+        assert!(matches!(
+            beyond,
+            Err(BlockBoundsError::OffsetBeyondFrontier { .. })
+        ));
+
+        let inactive = block_index.get_block_bounds_at_height_for_hash(
+            DataLedger::Publish,
+            LedgerChunkOffset::from(0),
+            1,
+            items[1].block_hash,
+        );
+        assert!(matches!(
+            inactive,
+            Err(BlockBoundsError::LedgerInactive { .. })
+        ));
+
+        // Mismatched hash returns Ok(None) rather than computing bounds for another fork.
+        assert_eq!(
+            block_index.get_block_bounds_at_height_for_hash(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(60),
+                anchor_height,
+                H256::repeat_byte(0xFF),
+            )?,
+            None
+        );
+
+        // Truncated/absent anchor height returns Ok(None), never BlockBoundsError::Internal.
+        block_index.truncate_to_height(1)?;
+        assert_eq!(
+            block_index.get_block_bounds_at_height_for_hash(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(60),
+                anchor_height,
+                anchor_hash,
+            )?,
+            None
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn single_view_bounds_and_latest_item_survive_concurrent_truncate() -> eyre::Result<()> {
+        let (_tmp, block_index) = build_uniform_index(6);
+        let items: Vec<BlockIndexItem> = (0..6)
+            .map(|h| block_index.get_item(h).expect("seed item"))
+            .collect();
+        let anchor_height = 5;
+        let anchor_hash = items[5].block_hash;
+        let expected_h3_hash = items[3].block_hash;
+
+        // Also prove MVCC snapshot isolation deterministically: hold a read tx open
+        // while another thread commits a truncation down to height 0, then run the
+        // single-view lookup inside the held tx.
+        block_index.db().view_eyre(|tx| {
+            std::thread::scope(|s| {
+                s.spawn(|| block_index.truncate_to_height(0))
+                    .join()
+                    .map_err(|_| eyre::eyre!("truncate thread panicked"))?
+            })?;
+            let bounds = BlockIndex::block_bounds_at_height_for_hash_in_tx(
+                tx,
+                DataLedger::Publish,
+                LedgerChunkOffset::from(350),
+                anchor_height,
+                anchor_hash,
+            )?
+            .expect("held read snapshot must still resolve pre-truncate anchor");
+            assert_eq!(
+                (
+                    bounds.height,
+                    bounds.block_hash,
+                    bounds.start_chunk_offset,
+                    bounds.end_chunk_offset
+                ),
+                (3, expected_h3_hash, 300, 400)
+            );
+            Ok(())
+        })?;
+
+        // Re-populate heights 1..=5, then race writer truncate/re-push against readers.
+        for (h, item) in items.iter().enumerate().skip(1) {
+            block_index.push_item(item, u64::try_from(h)?)?;
+        }
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_writer = std::sync::Arc::clone(&stop);
+        let writer_index = block_index.clone();
+        let writer_items = items;
+        let writer = std::thread::spawn(move || -> eyre::Result<()> {
+            for _ in 0..200 {
+                writer_index.truncate_to_height(0)?;
+                for (h, item) in writer_items.iter().enumerate().skip(1) {
+                    writer_index.push_item(item, u64::try_from(h)?)?;
+                }
+            }
+            stop_writer.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        });
+
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            // Single-view get_latest_item must never return None while height 0 stays present.
+            assert!(
+                block_index.get_latest_item().is_some(),
+                "get_latest_item must observe a consistent non-empty snapshot across truncates"
+            );
+            match block_index.get_block_bounds_at_height_for_hash(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(350),
+                anchor_height,
+                anchor_hash,
+            ) {
+                Ok(Some(bounds)) => {
+                    assert_eq!(
+                        (
+                            bounds.height,
+                            bounds.block_hash,
+                            bounds.start_chunk_offset,
+                            bounds.end_chunk_offset
+                        ),
+                        (3, expected_h3_hash, 300, 400)
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    panic!(
+                        "concurrent truncate must return Ok(Some) or Ok(None), never error: {err:?}"
+                    );
+                }
+            }
+        }
+
+        writer
+            .join()
+            .map_err(|_| eyre::eyre!("writer thread panicked"))??;
+        Ok(())
     }
 }

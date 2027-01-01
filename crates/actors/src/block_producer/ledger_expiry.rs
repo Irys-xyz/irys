@@ -64,10 +64,11 @@ use crate::shadow_tx_generator::RollingHash;
 use eyre::{OptionExt as _, ensure, eyre};
 use irys_database::DatabaseProvider;
 use irys_database::{
-    canonical_promoted_height, canonical_submit_height, db::IrysDatabaseExt as _,
-    reth_db::transaction::DbTx as _, tables::MigratedBlockHashes,
+    block_index_hash_by_height, block_index_item_by_height, canonical_promoted_height,
+    canonical_submit_height, db::IrysDatabaseExt as _, reth_db::transaction::DbTx as _,
+    tables::MigratedBlockHashes,
 };
-use irys_domain::{BlockIndex, BlockTreeReadGuard, EpochSnapshot};
+use irys_domain::{BlockBoundsError, BlockIndex, BlockTreeReadGuard, EpochSnapshot};
 use irys_types::partition_resize::PartitionGeometry;
 use irys_types::{
     BlockHeight, BlockIndexItem, Config, DataLedger, DataTransactionHeader, H256, IrysAddress,
@@ -176,7 +177,6 @@ pub async fn calculate_expired_ledger_fees(
         parent_block_header.ledger_total_chunks(ledger_type),
         parent_block_header.block_hash,
         block_tree_guard,
-        db,
     )? {
         Some(br) => br,
         None => {
@@ -542,7 +542,6 @@ pub async fn expired_submit_tx_ids(
         parent_block_header.ledger_total_chunks(DataLedger::Submit),
         parent_block_header.block_hash,
         block_tree_guard,
-        db,
     )? {
         Some(br) => br,
         // No chunks were ever uploaded into the expired slot ranges.
@@ -829,29 +828,28 @@ fn resolve_submit_inclusion(
     // Fast path: migrated inclusion (branch-invariant below the reorg floor, where
     // the slot-lifetime invariant keeps expired txs — see the doc above). Capped at
     // the parent — Submit inclusion is strictly before the block being evaluated.
+    // Run the canonical height check and both index reads inside a single MDBX view.
     let max_height = range.block_height.saturating_sub(1);
-    if let Some(h) = db.view_eyre(|tx| canonical_submit_height(tx, &txid, max_height))? {
-        let item = block_index
-            .get_item(h)
-            .ok_or_eyre("canonical_submit_height returned a height absent from the block index")?;
+    if let Some(inclusion) = db.view_eyre(|tx| -> eyre::Result<Option<SubmitInclusion>> {
+        let Some(h) = canonical_submit_height(tx, &txid, max_height)? else {
+            return Ok(None);
+        };
+        let item = block_index_item_by_height(tx, &h)?;
         let total = ledger_total_of_index_item(&item, DataLedger::Submit);
         let base = if h == 0 {
             0
         } else {
-            block_index
-                .get_item(h - 1)
-                .map(|i| ledger_total_of_index_item(&i, DataLedger::Submit))
-                .ok_or_eyre(
-                    "migrated predecessor must be indexed \
-                     (below the reorg floor → finalized)",
-                )?
+            let prev = block_index_item_by_height(tx, &(h - 1))?;
+            ledger_total_of_index_item(&prev, DataLedger::Submit)
         };
-        return Ok(Some(SubmitInclusion {
+        Ok(Some(SubmitInclusion {
             block_hash: item.block_hash,
             base,
             total,
             sealed_block: None,
-        }));
+        }))
+    })? {
+        return Ok(Some(inclusion));
     }
 
     // Slow path: un-migrated inclusion — walk the parent ancestry by hash. The
@@ -1113,24 +1111,12 @@ fn is_canonical_at(db: &DatabaseProvider, hash: H256, height: u64) -> eyre::Resu
 /// Unified C1 side-fork error: the expiry walk reached a block that is not the
 /// canonical block at `height` — i.e. it descended onto a side-fork ancestor off
 /// the validated block's own branch. Shared by the pure walk
-/// (`walk_submit_inclusion`) and [`assert_canonical_via_mbh`].
+/// (`walk_submit_inclusion`) and [`resolve_ledger_offset_to_block`].
 fn c1_non_canonical_ancestor_err(height: u64, hash: H256) -> eyre::Report {
     eyre::eyre!(
         "expiry walk reached a non-canonical ancestor at height {height} \
          (supplied {hash}) — off the validated block's branch (C1 guard)"
     )
-}
-
-/// C1 side-fork guard: confirm `hash` is the canonical block at `height` per
-/// `MigratedBlockHashes` before trusting a height-keyed (canonical-only) index
-/// lookup for it. Without this, a walk that descended onto a side-fork ancestor
-/// below the block-tree window would attribute the canonical block's chunks to
-/// the wrong block.
-fn assert_canonical_via_mbh(db: &DatabaseProvider, hash: H256, height: u64) -> eyre::Result<()> {
-    if !is_canonical_at(db, hash, height)? {
-        return Err(c1_non_canonical_ancestor_err(height, hash));
-    }
-    Ok(())
 }
 
 /// Branch-correct resolution of the canonical block that introduced chunk
@@ -1147,32 +1133,41 @@ fn assert_canonical_via_mbh(db: &DatabaseProvider, hash: H256, height: u64) -> e
 /// search (finalized ⇒ branch-invariant, O(log n)). Slow path: offsets in the
 /// un-migrated tail are resolved by walking the parent chain BY HASH (`get_block`
 /// + `previous_block_hash`); a predecessor below the block-tree window is read
-/// from the index only after the `MigratedBlockHashes` C1 check confirms it is
-/// canonical at that height. No `get_canonical_chain` or height→hash tree lookup
-/// is ever used for the forky region. The fast/slow split is branch-safe for the
-/// offsets this is called with: callers only resolve *expired* partitions, which
-/// the slot-lifetime > `block_tree_depth` config invariant keeps below the reorg
-/// floor, so a migrated offset's block is finalized and shared by every branch
-/// (migrated rows above the floor are reorg-mutable, but expired
-/// offsets never reach there); an un-migrated offset's block is on the parent's
-/// own chain.
+/// from the index in a single MDBX view after the `MigratedBlockHashes` C1 check
+/// confirms it is canonical at that height. No `get_canonical_chain` or
+/// height→hash tree lookup is ever used for the forky region. The fast/slow split
+/// is branch-safe for the offsets this is called with: callers only resolve
+/// *expired* partitions, which the slot-lifetime > `block_tree_depth` config
+/// invariant keeps below the reorg floor, so a migrated offset's block is
+/// finalized and shared by every branch (migrated rows above the floor are
+/// reorg-mutable, but expired offsets never reach there); an un-migrated
+/// offset's block is on the parent's own chain.
 fn resolve_ledger_offset_to_block(
     offset: u64,
     parent_hash: H256,
     ledger: DataLedger,
     block_tree_guard: &BlockTreeReadGuard,
     block_index: &BlockIndex,
-    db: &DatabaseProvider,
 ) -> eyre::Result<(BlockHeight, H256, u64, u64)> {
-    // Fast path: migrated region (index binary search). Branch-invariant for the
-    // expired offsets this is called with — kept below the reorg floor by the
-    // slot-lifetime > block_tree_depth config invariant; see the doc above.
-    let index_tip_total = block_index
-        .get_latest_item()
-        .map(|item| ledger_total_of_index_item(&item, ledger))
-        .unwrap_or(0);
-    if offset < index_tip_total {
-        return resolve_offset_via_index(block_index, ledger, offset);
+    // Fast path: migrated region (single-view index binary search).
+    // Branch-invariant for the expired offsets this is called with — kept below
+    // the reorg floor by the slot-lifetime > block_tree_depth config invariant;
+    // see the doc above.
+    match block_index.get_block_bounds(ledger, LedgerChunkOffset::from(offset)) {
+        Ok(bounds) => {
+            return Ok((
+                bounds.height,
+                bounds.block_hash,
+                bounds.start_chunk_offset,
+                bounds.end_chunk_offset,
+            ));
+        }
+        Err(
+            BlockBoundsError::IndexEmpty
+            | BlockBoundsError::LedgerInactive { .. }
+            | BlockBoundsError::OffsetBeyondFrontier { .. },
+        ) => {}
+        Err(BlockBoundsError::Internal(err)) => return Err(err),
     }
 
     // Slow path: un-migrated tail — walk the parent ancestry by hash.
@@ -1185,16 +1180,16 @@ fn resolve_ledger_offset_to_block(
         } else if let Some(prev) = tree.get_block(&header.previous_block_hash) {
             prev.ledger_total_chunks(ledger)
         } else {
-            // Predecessor below the tree window → canonical index, C1-gated.
+            // Predecessor below the tree window → canonical index, C1-gated in one view.
             let prev_height = header.height - 1;
-            assert_canonical_via_mbh(db, header.previous_block_hash, prev_height)?;
-            block_index
-                .get_item(prev_height)
-                .map(|i| ledger_total_of_index_item(&i, ledger))
-                .ok_or_eyre(
-                    "expiry walk: predecessor below block_tree window must be indexed \
-                     (block_tree_depth > block_migration_depth)",
-                )?
+            let prev_hash = header.previous_block_hash;
+            block_index.db().view_eyre(|tx| {
+                if block_index_hash_by_height(tx, prev_height)? != Some(prev_hash) {
+                    return Err(c1_non_canonical_ancestor_err(prev_height, prev_hash));
+                }
+                let item = block_index_item_by_height(tx, &prev_height)?;
+                Ok(ledger_total_of_index_item(&item, ledger))
+            })?
         };
         if (prev_total..total).contains(&offset) {
             return Ok((header.height, cursor, prev_total, total));
@@ -1411,7 +1406,6 @@ fn find_block_range(
     parent_total_chunks: u64,
     parent_block_hash: H256,
     block_tree_guard: &BlockTreeReadGuard,
-    db: &DatabaseProvider,
 ) -> eyre::Result<Option<BlockRange>> {
     // Per-block branch-correct base offset (hash → base). Miner attribution is
     // per-slot (`slot_miners` below), NOT per-block: a block straddling two
@@ -1469,7 +1463,6 @@ fn find_block_range(
                 ledger_type,
                 block_tree_guard,
                 block_index,
-                db,
             )?;
 
             // Update min_height if this is the first block or a lower height.
@@ -2760,7 +2753,7 @@ mod tests {
 
         // 1. Range is bounded by parent_total (not index tip): totals 0,4,7,12,15.
         let (db, _dir) = test_db()?;
-        let idx = BlockIndex::new_for_testing(db.clone());
+        let idx = BlockIndex::new_for_testing(db);
         let rows: Vec<_> = [0_u64, 4, 7, 12, 15]
             .into_iter()
             .map(|t| (H256::random(), t))
@@ -2777,7 +2770,6 @@ mod tests {
                 parent_total,
                 parent_hash,
                 &guard,
-                &db,
             )?
             .expect("slot 0 holds data");
             assert_eq!(
@@ -2788,7 +2780,7 @@ mod tests {
 
         // 2. Mid-chain Cascade: OneYear offset resolves across pre-activation 2-ledger index items.
         let (db2, _dir2) = test_db()?;
-        let idx2 = BlockIndex::new_for_testing(db2.clone());
+        let idx2 = BlockIndex::new_for_testing(db2);
         push_submit_index(
             &idx2,
             &[
@@ -2836,7 +2828,6 @@ mod tests {
             18,
             parent_hash,
             &guard,
-            &db2,
         )?
         .expect("OneYear slot 0 holds data");
         assert_eq!((range.min_block.height, range.max_block.height), (3, 4));
@@ -2876,7 +2867,6 @@ mod tests {
             22,
             headers[4].block_hash,
             &guard,
-            &db,
         )?
         .expect("slot 1 holds data");
         assert_eq!((range.min_block.height, range.min_block.base), (2, 8));
@@ -2944,7 +2934,6 @@ mod tests {
             8,
             headers2[1].block_hash,
             &guard2,
-            &db2,
         )?
         .expect("straddle slots hold data");
         let (tx_to_miners, _) = collect_tx_to_miners_from_range(

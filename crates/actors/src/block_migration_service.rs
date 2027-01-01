@@ -1009,14 +1009,14 @@ impl BlockMigrationService {
         let first = first.header();
 
         let block_index = self.block_index_guard.read();
-        let latest_indexed = block_index
-            .get_latest_item()
+        let (latest_height, latest_indexed) = block_index
+            .try_latest_item()?
             .ok_or_eyre("Block index is empty")?;
 
         ensure!(
-            block_index.latest_height() + 1 == first.height,
+            latest_height + 1 == first.height,
             "Height gap detected: block index at height {} ({}), trying to migrate height {} ({})",
-            &block_index.latest_height(),
+            latest_height,
             &latest_indexed.block_hash,
             &first.height,
             &first.block_hash

@@ -27,7 +27,8 @@ use alloy_rpc_types_engine::ExecutionData;
 use eyre::ensure;
 use irys_database::DatabaseProvider;
 use irys_database::{
-    block_header_by_hash, canonical_promoted_height, canonical_submit_height,
+    block_header_by_hash, block_index_hash_by_height, block_index_item_by_height,
+    canonical_promoted_height, canonical_submit_height,
     db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _},
     tables::MigratedBlockHashes,
 };
@@ -3073,40 +3074,23 @@ fn validate_poa_tx_path(
     Ok(())
 }
 
-/// Gate a `block_index` lookup on `prev_hash` being the canonical block at
-/// `prev_height` according to `MigratedBlockHashes`.  Returns `Ok(())` when
-/// the hash matches; `Err(PoAOffCanonicalAncestor)` on mismatch;
-/// `Err(BlockBoundsLookupError)` on any MDBX failure.
-fn assert_canonical_via_migrated_hashes(
-    db: &DatabaseProvider,
-    prev_hash: BlockHash,
-    prev_height: u64,
-) -> Result<(), PreValidationError> {
-    let canonical_at_height = db
-        .view(|tx| tx.get::<MigratedBlockHashes>(prev_height))
-        .map_err(|e| {
-            PreValidationError::BlockBoundsLookupError(format!(
-                "MigratedBlockHashes view failed at height {prev_height}: {e}"
-            ))
-        })?
-        .map_err(|e| {
-            PreValidationError::BlockBoundsLookupError(format!(
-                "MigratedBlockHashes read failed at height {prev_height}: {e}"
-            ))
-        })?;
-    if canonical_at_height != Some(prev_hash) {
-        return Err(PreValidationError::PoAOffCanonicalAncestor {
-            ancestor_hash: prev_hash,
-            height: prev_height,
-        });
+fn map_block_bounds_error(ledger: DataLedger, err: BlockBoundsError) -> PreValidationError {
+    match err {
+        BlockBoundsError::OffsetBeyondFrontier { .. } => {
+            PreValidationError::PoAChunkOffsetOutOfBlockBounds
+        }
+        BlockBoundsError::LedgerInactive { .. } => PreValidationError::PoALedgerInactive {
+            ledger_id: ledger.get_id(),
+        },
+        other @ (BlockBoundsError::IndexEmpty | BlockBoundsError::Internal(_)) => {
+            PreValidationError::BlockBoundsLookupError(other.to_string())
+        }
     }
-    Ok(())
 }
 
 fn get_data_poa_bounds_with_block_tree_fallback(
     block_index_guard: &BlockIndexReadGuard,
     block_tree_guard: &BlockTreeReadGuard,
-    db: &DatabaseProvider,
     parent_block_hash: BlockHash,
     parent_height: u64,
     ledger: DataLedger,
@@ -3123,59 +3107,37 @@ fn get_data_poa_bounds_with_block_tree_fallback(
     // hand; the index paths use the hash carried by `BlockBounds` so the
     // returned hash and bounds come from the same index snapshot.
     //
-    // Fast path: parent is migrated. Identical disambiguation to the prior
-    // implementation — offsets past chain-max and ledger-not-active are
-    // consensus-invalid, lookup failures past those checks are local.
+    // Fast path: parent is migrated. Both the anchor-hash check and the
+    // bounds binary search run inside a single MDBX read transaction so a
+    // concurrent `truncate_to_height` (deep-reorg recovery) cannot split them
+    // into a spurious `BlockBoundsLookupError` NodeFault or pair a matching
+    // hash check with a replacement fork's bounds.
     //
-    // The hash-mismatch fall-through below is load-bearing in release builds:
-    // `block_index.get_item(parent_height)` returns the *canonical* indexed
-    // item, which may not be the peer's claimed parent. A peer-submitted block
-    // whose `parent_block_hash` is a non-canonical sibling at a migrated
-    // `parent_height` would otherwise have its PoA bounds computed against
-    // the canonical anchor — wrong fork. `block_tree`'s reorg-abort backstop
-    // fires later, but the PoA verdict would already have been derived from
-    // a fork-mismatched view. Fall through to the block_tree walk on
-    // mismatch so the bounds are anchored on the supplied parent.
+    // If the anchor is absent (un-migrated or truncated before our view) or
+    // carries a different canonical hash (non-canonical fork crossing the
+    // migration boundary), fall through to the `block_tree` walk anchored on
+    // `parent_block_hash`.
     {
         let index = block_index_guard.read();
-        if let Some(parent_item) = index.get_item(parent_height)
-            && parent_item.block_hash == parent_block_hash
+        if let Some(bounds) = index
+            .get_block_bounds_at_height_for_hash(
+                ledger,
+                LedgerChunkOffset::from(ledger_chunk_offset),
+                parent_height,
+                parent_block_hash,
+            )
+            .map_err(|e| map_block_bounds_error(ledger, e))?
         {
-            let bounds = index
-                .get_block_bounds_at_height(
-                    ledger,
-                    LedgerChunkOffset::from(ledger_chunk_offset),
-                    parent_height,
-                )
-                .map_err(|e| match e {
-                    BlockBoundsError::OffsetBeyondFrontier { .. } => {
-                        PreValidationError::PoAChunkOffsetOutOfBlockBounds
-                    }
-                    BlockBoundsError::LedgerInactive { .. } => {
-                        PreValidationError::PoALedgerInactive {
-                            ledger_id: ledger.get_id(),
-                        }
-                    }
-                    other @ (BlockBoundsError::IndexEmpty | BlockBoundsError::Internal(_)) => {
-                        PreValidationError::BlockBoundsLookupError(other.to_string())
-                    }
-                })?;
             let owning_hash = bounds.block_hash;
             return Ok((bounds, owning_hash));
         }
-        // Either the index doesn't have parent_height yet (un-migrated window)
-        // or the indexed canonical at parent_height differs from the supplied
-        // parent (non-canonical fork crossing the migration boundary). Either
-        // way, fall through to the block_tree walk which anchors on the
-        // supplied `parent_block_hash`. Drop the index lock first to keep
-        // the tree-then-index ordering when we re-enter for older history.
     }
 
     // Fallback path: walk the parent chain in block_tree until we find the
     // block whose [prev_total, curr_total) range contains ledger_chunk_offset.
     // If the walk falls off the bottom of block_tree before finding the
-    // chunk, delegate the remainder to block_index's binary search (older
-    // history is always indexed).
+    // chunk, resolve the boundary and any remaining search inside one MDBX
+    // view transaction gated on `MigratedBlockHashes[prev_height] == prev_hash`.
     let tree = block_tree_guard.read();
 
     // Anchor: parent's data_ledgers[ledger].total_chunks defines the upper
@@ -3188,7 +3150,7 @@ fn get_data_poa_bounds_with_block_tree_fallback(
             })?;
     let (parent_total, parent_tx_root) =
         ledger_entry_in(parent_header, ledger).ok_or(PreValidationError::PoALedgerInactive {
-            ledger_id: ledger as u32,
+            ledger_id: ledger.get_id(),
         })?;
     if ledger_chunk_offset >= parent_total {
         return Err(PreValidationError::PoAChunkOffsetOutOfBlockBounds);
@@ -3203,136 +3165,123 @@ fn get_data_poa_bounds_with_block_tree_fallback(
     loop {
         let prev_hash = curr.previous_block_hash;
         let curr_height = curr.height;
+        let curr_block_hash = curr.block_hash;
 
-        // prev_total for the predecessor of `curr`:
-        //  - genesis (curr_height == 0): no predecessor, prev_total = 0
-        //  - predecessor in block_tree: read its data_ledgers entry
-        //    (missing entry ⇒ ledger introduced at `curr`, prev_total = 0)
-        //  - predecessor not in block_tree: read from block_index
-        //    (block_tree_depth > block_migration_depth guarantees this is
-        //    always indexed; missing entry for this ledger ⇒ ledger not yet
-        //    introduced at that height, prev_total = 0)
-        let prev_total: u64 = if curr_height == 0 {
-            0
-        } else if let Some(prev_header) = tree.get_block(&prev_hash) {
-            ledger_entry_in(prev_header, ledger)
-                .map(|(total, _)| total)
-                .unwrap_or(0)
-        } else {
-            // Predecessor is below block_tree's window. The height-keyed
-            // `block_index` is canonical-only, so consulting it for `prev_hash`'s
-            // ledger totals is safe ONLY when `prev_hash` is the canonical block
-            // at this height; otherwise the walk has descended onto a side-fork
-            // ancestor and the canonical totals would attribute the WRONG
-            // block's chunks (the original C1 vulnerability). Gate the lookup
-            // via `MigratedBlockHashes[prev_height]`.
-            let prev_height = curr_height - 1;
-            assert_canonical_via_migrated_hashes(db, prev_hash, prev_height)?;
-            // `prev_hash` is canonical at `prev_height`. Inline `Result` block
-            // so `None` from `get_item` propagates as `BlockBoundsLookupError`
-            // (node fault) rather than silently collapsing to `prev_total = 0`
-            // like a missing ledger entry.
-            let lookup: Result<u64, PreValidationError> = {
-                let index = block_index_guard.read();
-                match index.get_item(prev_height) {
-                    // `None` here violates the invariant documented above:
-                    // `block_tree_depth > block_migration_depth` guarantees
-                    // predecessors below `block_tree`'s window are always
-                    // indexed. Surface as a node fault instead of producing
-                    // a consensus-valid `BlockBounds` rooted at offset 0 on
-                    // a corrupted node.
-                    None => Err(PreValidationError::BlockBoundsLookupError(format!(
-                        "block_index missing item at height {prev_height} (invariant violated: \
-                         block_tree_depth > block_migration_depth guarantees this is \
-                         always indexed; predecessor of block at height {curr_height} unreachable)",
-                    ))),
-                    // `Some(item)` but no matching ledger entry is legitimate:
-                    // the ledger had not yet been introduced at that height.
-                    Some(item) => Ok(item
-                        .ledgers
-                        .iter()
-                        .find(|l| l.ledger == ledger)
-                        .map(|l| l.total_chunks)
-                        .unwrap_or(0)),
-                }
-            };
-            lookup?
-        };
-
-        if ledger_chunk_offset >= prev_total {
-            // Found: chunk falls in [prev_total, curr_total) for `curr`.
-            // `curr_tx_root` was set when we descended into `curr` (or
-            // initially from the parent header) — it always reflects the
-            // tx_root of the block we're returning. `curr` is the owning block,
-            // so its hash is available directly (no DB fetch).
+        if curr_height == 0 {
             return Ok((
                 BlockBounds {
-                    height: curr_height,
-                    block_hash: curr.block_hash,
+                    height: 0,
+                    block_hash: curr_block_hash,
                     ledger,
-                    start_chunk_offset: prev_total,
+                    start_chunk_offset: 0,
                     end_chunk_offset: curr_total,
                     tx_root: curr_tx_root,
                 },
-                curr.block_hash,
+                curr_block_hash,
             ));
         }
 
-        // Descend to predecessor. We already proved `ledger_chunk_offset <
-        // parent_total` above, so genesis is unreachable here in well-formed
-        // data — but guard against logic errors anyway.
-        if curr_height == 0 {
-            return Err(PreValidationError::BlockBoundsLookupError(format!(
-                "chunk offset {} not located in chain ending at parent {} (height {})",
-                ledger_chunk_offset, parent_block_hash, parent_height
-            )));
+        if let Some(prev_header) = tree.get_block(&prev_hash) {
+            let prev_total = ledger_entry_in(prev_header, ledger)
+                .map(|(total, _)| total)
+                .unwrap_or(0);
+            if ledger_chunk_offset >= prev_total {
+                return Ok((
+                    BlockBounds {
+                        height: curr_height,
+                        block_hash: curr_block_hash,
+                        ledger,
+                        start_chunk_offset: prev_total,
+                        end_chunk_offset: curr_total,
+                        tx_root: curr_tx_root,
+                    },
+                    curr_block_hash,
+                ));
+            }
+
+            // We only reach here when `prev_total > 0`. Since `prev_total`
+            // was sourced from `ledger_entry_in(prev_header, ledger)` in
+            // the same loop iteration, the entry must exist with a real
+            // tx_root. Re-look it up and trust it — no defensive defaults
+            // that could silently surface H256::zero() as
+            // `MerkleProofInvalid` (peer attribution) for a local-state
+            // inconsistency.
+            let (prev_total_check, prev_tx_root) = ledger_entry_in(prev_header, ledger)
+                .expect("predecessor must have ledger entry: prev_total > 0 was sourced from it");
+            debug_assert_eq!(
+                prev_total, prev_total_check,
+                "ledger_entry_in must be stable across re-lookups within a single loop iteration"
+            );
+            curr_total = prev_total_check;
+            curr_tx_root = prev_tx_root;
+            curr = prev_header;
+            continue;
         }
 
-        match tree.get_block(&prev_hash) {
-            Some(prev_header) => {
-                // We only reach here when `prev_total > 0`. Since `prev_total`
-                // was sourced from `ledger_entry_in(prev_header, ledger)` in
-                // the same loop iteration, the entry must exist with a real
-                // tx_root. Re-look it up and trust it — no defensive defaults
-                // that could silently surface H256::zero() as
-                // `MerkleProofInvalid` (peer attribution) for a local-state
-                // inconsistency.
-                let (prev_total_check, prev_tx_root) = ledger_entry_in(prev_header, ledger).expect(
-                    "predecessor must have ledger entry: prev_total > 0 was sourced from it",
-                );
-                debug_assert_eq!(
-                    prev_total, prev_total_check,
-                    "ledger_entry_in must be stable across re-lookups within a single loop iteration"
-                );
-                curr_total = prev_total_check;
-                curr_tx_root = prev_tx_root;
-                curr = prev_header;
-            }
-            None => {
-                // Predecessor is below block_tree's window — delegate the
-                // remainder of the search to block_index's binary search,
-                // anchored at (curr_height - 1). The binary search is HEIGHT-
-                // keyed and resolves through the canonical chain, so it is
-                // only safe to trust when `prev_hash` is the canonical block
-                // at that height. Otherwise the walk has descended onto an
-                // abandoned side-fork ancestor and the canonical bounds would
-                // be for the WRONG block (the C1 vulnerability prior to this
-                // fix). Gate via `MigratedBlockHashes[prev_height]`.
-                let prev_height = curr_height - 1;
-                assert_canonical_via_migrated_hashes(db, prev_hash, prev_height)?;
-                drop(tree);
-                let index = block_index_guard.read();
-                let bounds = index
-                    .get_block_bounds_at_height(
-                        ledger,
-                        LedgerChunkOffset::from(ledger_chunk_offset),
-                        prev_height,
-                    )
-                    .map_err(|e| PreValidationError::BlockBoundsLookupError(e.to_string()))?;
+        // Predecessor is below block_tree's window. Release `tree` and run the
+        // C1 canonical check, predecessor-total read, and any delegated binary
+        // search inside ONE MDBX read transaction so a concurrent
+        // `truncate_to_height` cannot split the canonical gate from the index
+        // read (avoiding both spurious `BlockBoundsLookupError` NodeFaults and
+        // cross-fork reads).
+        let prev_height = curr_height - 1;
+        drop(tree);
+        let index = block_index_guard.read();
+        let outcome = index
+            .db()
+            .view(|tx| -> Result<(BlockBounds, H256), PreValidationError> {
+                let canonical_at_height =
+                    block_index_hash_by_height(tx, prev_height).map_err(|e| {
+                        PreValidationError::BlockBoundsLookupError(format!(
+                            "MigratedBlockHashes read failed at height {prev_height}: {e}"
+                        ))
+                    })?;
+                if canonical_at_height != Some(prev_hash) {
+                    return Err(PreValidationError::PoAOffCanonicalAncestor {
+                        ancestor_hash: prev_hash,
+                        height: prev_height,
+                    });
+                }
+                let prev_item = block_index_item_by_height(tx, &prev_height).map_err(|e| {
+                    PreValidationError::BlockBoundsLookupError(format!(
+                        "block_index item read failed at canonical height {prev_height}: {e}"
+                    ))
+                })?;
+                let prev_total = prev_item
+                    .ledgers
+                    .iter()
+                    .find(|l| l.ledger == ledger)
+                    .map(|l| l.total_chunks)
+                    .unwrap_or(0);
+                if ledger_chunk_offset >= prev_total {
+                    return Ok((
+                        BlockBounds {
+                            height: curr_height,
+                            block_hash: curr_block_hash,
+                            ledger,
+                            start_chunk_offset: prev_total,
+                            end_chunk_offset: curr_total,
+                            tx_root: curr_tx_root,
+                        },
+                        curr_block_hash,
+                    ));
+                }
+                let bounds = BlockIndex::block_bounds_at_height_in_tx(
+                    tx,
+                    ledger,
+                    LedgerChunkOffset::from(ledger_chunk_offset),
+                    prev_height,
+                )
+                .map_err(|e| map_block_bounds_error(ledger, e))?;
                 let owning_hash = bounds.block_hash;
-                return Ok((bounds, owning_hash));
-            }
-        }
+                Ok((bounds, owning_hash))
+            })
+            .map_err(|e| {
+                PreValidationError::BlockBoundsLookupError(format!(
+                    "block index view failed at height {prev_height}: {e}"
+                ))
+            })?;
+        return outcome;
     }
 }
 
@@ -3485,7 +3434,6 @@ pub fn poa_is_valid(
         let (bb, owning_block_hash) = get_data_poa_bounds_with_block_tree_fallback(
             block_index_guard,
             block_tree_guard,
-            db,
             parent_block_hash,
             parent_height,
             ledger,
@@ -7877,7 +7825,7 @@ mod tests {
     #[test]
     fn poa_bounds_c1_side_fork_and_snapshot_hash() {
         let (_tmp, db) = open_test_db("poa_bounds_c1_and_snapshot");
-        let block_index = BlockIndex::new_for_testing(db.clone());
+        let block_index = BlockIndex::new_for_testing(db);
         let genesis_hash = BlockHash::random();
         let canonical_h1_hash = BlockHash::random();
         let genesis_submit_root = H256::random();
@@ -7935,7 +7883,6 @@ mod tests {
         let err = get_data_poa_bounds_with_block_tree_fallback(
             &block_index_guard,
             &block_tree_guard,
-            &db,
             side_fork_hash,
             2,
             DataLedger::Submit,
@@ -7957,7 +7904,6 @@ mod tests {
         let (bounds, owning_hash) = get_data_poa_bounds_with_block_tree_fallback(
             &block_index_guard,
             &block_tree_guard,
-            &db,
             canonical_h1_hash,
             1,
             DataLedger::Submit,
@@ -7973,6 +7919,268 @@ mod tests {
             ),
             (0, genesis_hash, genesis_submit_root, genesis_hash)
         );
+    }
+
+    /// MC-009 regression: single-view canonical PoA bounds handle truncated or
+    /// replaced anchors cleanly (falling back to `block_tree`, `ParentNotInCache`,
+    /// or `PoAOffCanonicalAncestor`) and never abort with `BlockBoundsLookupError`
+    /// (`NodeFault`) under concurrent `truncate_to_height`.
+    #[test]
+    fn poa_bounds_single_view_handles_truncate_reorg_and_concurrency() {
+        let (_tmp, db) = open_test_db("poa_bounds_single_view_truncate");
+        let block_index = BlockIndex::new_for_testing(db);
+        let h0_hash = BlockHash::random();
+        let h0_root = H256::random();
+        let h1_hash = BlockHash::random();
+        let h1_root = H256::random();
+        push_submit_index_item(&block_index, 0, h0_hash, 10, h0_root);
+        push_submit_index_item(&block_index, 1, h1_hash, 20, h1_root);
+
+        let genesis_for_tree = new_mock_signed_header();
+        let mut tree = BlockTree::new(&genesis_for_tree, ConsensusConfig::testing());
+
+        let mut h2_hdr = IrysBlockHeader::new_mock_header();
+        h2_hdr.height = 2;
+        h2_hdr.previous_block_hash = h1_hash;
+        let h2_root = H256::random();
+        h2_hdr.data_ledgers = vec![
+            DataTransactionLedger {
+                tx_root: H256::random(),
+                ..empty_ledger(DataLedger::Publish)
+            },
+            DataTransactionLedger {
+                tx_root: h2_root,
+                total_chunks: 30,
+                ..empty_ledger(DataLedger::Submit)
+            },
+        ];
+        h2_hdr.test_sign();
+        let h2_hash = h2_hdr.block_hash;
+        let h2_sealed = Arc::new(
+            SealedBlock::new(
+                h2_hdr.clone(),
+                BlockBody {
+                    block_hash: h2_hash,
+                    ..Default::default()
+                },
+                ConsensusConfig::testing().chain_id,
+            )
+            .expect("seal h2"),
+        );
+        tree.blocks.insert(
+            h2_hash,
+            BlockMetadata {
+                block: h2_sealed,
+                chain_state: ChainState::NotOnchain(BlockState::ValidBlock),
+                timestamp: SystemTime::now(),
+                children: HashSet::new(),
+                epoch_snapshot: dummy_epoch_snapshot(),
+                commitment_snapshot: Arc::new(CommitmentSnapshot::default()),
+                ema_snapshot: EmaSnapshot::genesis(&h2_hdr),
+                insertion_sequence: 0,
+            },
+        );
+        push_submit_index_item(&block_index, 2, h2_hash, 30, h2_root);
+
+        let block_index_guard = BlockIndexReadGuard::new(block_index.clone());
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+
+        // 1. Below-tree single-view path resolves both `h2`-owned (offset 25) and
+        //    indexed predecessor-owned (offset 5 -> h0) chunks when h2 is not indexed.
+        block_index.truncate_to_height(1).expect("truncate to h1");
+        let (b_curr, own_curr) = get_data_poa_bounds_with_block_tree_fallback(
+            &block_index_guard,
+            &block_tree_guard,
+            h2_hash,
+            2,
+            DataLedger::Submit,
+            25,
+        )
+        .expect("h2-owned offset resolves across tree/index boundary");
+        assert_eq!(
+            (
+                b_curr.height,
+                b_curr.start_chunk_offset,
+                b_curr.end_chunk_offset,
+                own_curr
+            ),
+            (2, 20, 30, h2_hash)
+        );
+        let (b_old, own_old) = get_data_poa_bounds_with_block_tree_fallback(
+            &block_index_guard,
+            &block_tree_guard,
+            h2_hash,
+            2,
+            DataLedger::Submit,
+            5,
+        )
+        .expect("older offset delegates inside the same MDBX view");
+        assert_eq!(
+            (
+                b_old.height,
+                b_old.start_chunk_offset,
+                b_old.end_chunk_offset,
+                own_old
+            ),
+            (0, 0, 10, h0_hash)
+        );
+
+        // 2. Truncating h1 removes h2's predecessor from the index: must return
+        //    PoAOffCanonicalAncestor (not NodeFault) when walking from h2, and
+        //    ParentNotInCache (SoftInternal, not NodeFault) when anchored at h1.
+        block_index.truncate_to_height(0).expect("truncate to h0");
+        let err_below = get_data_poa_bounds_with_block_tree_fallback(
+            &block_index_guard,
+            &block_tree_guard,
+            h2_hash,
+            2,
+            DataLedger::Submit,
+            25,
+        )
+        .expect_err("truncated predecessor must not succeed");
+        assert!(
+            !err_below.is_node_fault(),
+            "must not NodeFault: {err_below:?}"
+        );
+        assert_eq!(
+            err_below,
+            PreValidationError::PoAOffCanonicalAncestor {
+                ancestor_hash: h1_hash,
+                height: 1,
+            }
+        );
+
+        let err_anchor = get_data_poa_bounds_with_block_tree_fallback(
+            &block_index_guard,
+            &block_tree_guard,
+            h1_hash,
+            1,
+            DataLedger::Submit,
+            5,
+        )
+        .expect_err("truncated anchor absent from tree must return ParentNotInCache");
+        assert!(
+            !err_anchor.is_node_fault(),
+            "must not NodeFault: {err_anchor:?}"
+        );
+        assert_eq!(
+            err_anchor,
+            PreValidationError::ParentNotInCache {
+                parent_hash: h1_hash,
+                expected_height: 1,
+            }
+        );
+
+        // 3. Reorged replacement block at h1 with a different hash must fall through
+        //    rather than returning replacement-fork bounds.
+        push_submit_index_item(&block_index, 1, BlockHash::random(), 99, H256::random());
+        let err_reorg = get_data_poa_bounds_with_block_tree_fallback(
+            &block_index_guard,
+            &block_tree_guard,
+            h1_hash,
+            1,
+            DataLedger::Submit,
+            5,
+        )
+        .expect_err("mismatched hash at anchor must not return replacement-fork bounds");
+        assert_eq!(
+            err_reorg,
+            PreValidationError::ParentNotInCache {
+                parent_hash: h1_hash,
+                expected_height: 1,
+            }
+        );
+
+        // 4. Concurrent truncate/re-push stress test against fast-path and fallback-path reads.
+        block_index.truncate_to_height(0).expect("reset to h0");
+        push_submit_index_item(&block_index, 1, h1_hash, 20, h1_root);
+        push_submit_index_item(&block_index, 2, h2_hash, 30, h2_root);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let writer_index = block_index;
+        let writer = std::thread::spawn(move || -> eyre::Result<()> {
+            for _ in 0..200 {
+                writer_index.truncate_to_height(0)?;
+                push_submit_index_item(&writer_index, 1, h1_hash, 20, h1_root);
+                push_submit_index_item(&writer_index, 2, h2_hash, 30, h2_root);
+            }
+            stop_writer.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        });
+
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            // Fast-path + fallback check anchored at h2 (present in tree and oscillating in index).
+            match get_data_poa_bounds_with_block_tree_fallback(
+                &block_index_guard,
+                &block_tree_guard,
+                h2_hash,
+                2,
+                DataLedger::Submit,
+                5,
+            ) {
+                Ok((bounds, owning_hash)) => {
+                    assert_eq!(
+                        (
+                            bounds.height,
+                            bounds.start_chunk_offset,
+                            bounds.end_chunk_offset,
+                            owning_hash
+                        ),
+                        (0, 0, 10, h0_hash)
+                    );
+                }
+                Err(PreValidationError::PoAOffCanonicalAncestor {
+                    ancestor_hash,
+                    height,
+                }) => {
+                    assert_eq!((ancestor_hash, height), (h1_hash, 1));
+                }
+                Err(other) => {
+                    panic!(
+                        "concurrent truncate on h2 lookup must never NodeFault or surface unexpected error: {other:?}"
+                    );
+                }
+            }
+
+            // Fast-path check anchored at h1 (absent from tree and oscillating in index).
+            match get_data_poa_bounds_with_block_tree_fallback(
+                &block_index_guard,
+                &block_tree_guard,
+                h1_hash,
+                1,
+                DataLedger::Submit,
+                15,
+            ) {
+                Ok((bounds, owning_hash)) => {
+                    assert_eq!(
+                        (
+                            bounds.height,
+                            bounds.start_chunk_offset,
+                            bounds.end_chunk_offset,
+                            owning_hash
+                        ),
+                        (1, 10, 20, h1_hash)
+                    );
+                }
+                Err(PreValidationError::ParentNotInCache {
+                    parent_hash,
+                    expected_height,
+                }) => {
+                    assert_eq!((parent_hash, expected_height), (h1_hash, 1));
+                }
+                Err(other) => {
+                    panic!(
+                        "concurrent truncate on h1 lookup must never NodeFault or surface unexpected error: {other:?}"
+                    );
+                }
+            }
+        }
+
+        writer
+            .join()
+            .expect("writer thread joined")
+            .expect("writer succeeded");
     }
 
     /// Capacity PoA packing rules:

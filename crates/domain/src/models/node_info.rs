@@ -16,12 +16,13 @@ pub async fn get_node_info(
 ) -> eyre::Result<NodeInfo> {
     let (block_index_height, block_index_hash) = {
         let state = block_index.read();
-        (
-            state.latest_height(),
-            state
-                .get_latest_item()
-                .map_or(H256::zero(), |i| i.block_hash),
-        )
+        state
+            .try_latest_item()
+            .ok()
+            .flatten()
+            .map_or((0, H256::zero()), |(height, item)| {
+                (height, item.block_hash)
+            })
     };
 
     let (chain, blocks) = get_canonical_chain(block_tree.clone()).await?;
