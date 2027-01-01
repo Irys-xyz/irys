@@ -1143,11 +1143,11 @@
   "v2_gossip_data_ingress_proof": {
     "IngressProof": {
       "anchor": "G4uuv9rGsWEX7BnBGcjttD77SQutCB6rbzdKzkzbcHve",
-      "chainId": 1270,
+      "chainId": "1270",
       "chunkEnd": 2,
       "chunkStart": 1,
       "dataRoot": "Fw5KdYvFgue4q1HAQ264JTZax6VUr3jDVBJ1szuQ7dHE",
-      "dataSize": 262145,
+      "dataSize": "262145",
       "ingressRoot": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
       "signature": "11111111111111111111111111111112K3n5t4wSaF5mj27Tw9vStXWLWyRjjiH5Cp3CFLpKVCrAv",
       "txId": "FsA2VFTF6cLqgv2exim91anphwHHAz3PvmdMpcroNHxX",

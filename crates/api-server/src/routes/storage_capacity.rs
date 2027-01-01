@@ -48,8 +48,6 @@ pub struct StorageCapacityResponse {
     #[serde(with = "irys_types::serialization::string_u64")]
     chunk_bytes: u64,
     #[serde(with = "irys_types::serialization::optional_string_u64")]
-    target_ingress_bytes_per_second: Option<u64>,
-    #[serde(with = "irys_types::serialization::optional_string_u64")]
     reserve_chunks_per_epoch: Option<u64>,
     total_partition_ids: usize,
     ledgers: Vec<LedgerCapacity>,
@@ -138,13 +136,7 @@ fn capacity_report(
         epoch_hash: epoch.epoch_block.block_hash,
         geometry,
         chunk_bytes: epoch.config.consensus.chunk_size,
-        target_ingress_bytes_per_second: epoch
-            .partition_resize
-            .map(|r| r.params.target_ingress_bytes_per_second),
-        reserve_chunks_per_epoch: epoch
-            .partition_resize
-            .map(|r| r.params.reserve_chunks(&epoch.config.consensus))
-            .transpose()?,
+        reserve_chunks_per_epoch: epoch.partition_resize.map(|r| r.params.reserve_chunks),
         total_partition_ids: epoch.all_active_partitions.len(),
         ledgers,
         local,
@@ -240,7 +232,7 @@ mod tests {
         assert_eq!(ledger.assigned_replicas, 1);
         assert_eq!(ledger.local.packed_chunks, 3);
         assert_eq!(ledger.local.packed_writable_chunks, 3);
-        assert_eq!(report.target_ingress_bytes_per_second, None);
+        assert_eq!(report.reserve_chunks_per_epoch, None);
         // An assignment from an old branch must not inflate current readiness.
         epoch.partition_assignments.data_partitions.clear();
         assert_eq!(

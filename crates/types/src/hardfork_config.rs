@@ -1050,7 +1050,7 @@ mod tests {
             activation_timestamp = \"2027-01-01T00:00:00+00:00\"
             partition_chunks = 14500000
             recall_chunks = 80
-            target_ingress_bytes_per_second = 20000000
+            reserve_chunks = 6591797
             minimum_partition_ids = 0
             entropy_packing_iterations = 66000000
         ";
@@ -1076,7 +1076,7 @@ mod tests {
             activation_timestamp = \"2027-01-01T00:00:00+00:00\"
             partition_chunks = 14500000
             recall_chunks = 80
-            target_ingress_bytes_per_second = 20000000
+            reserve_chunks = 6591797
             minimum_partition_ids = 0
         ";
         assert!(toml::from_str::<IrysHardforkConfig>(without).is_err());
@@ -1090,7 +1090,7 @@ mod tests {
             activation_timestamp = \"2027-01-01T00:00:00+00:00\"
             partition_chunks = 14500000
             recall_chunks = 80
-            target_ingress_bytes_per_second = 20000000
+            reserve_chunks = 6591797
             minimum_partition_ids = 0
             entropy_packing_iterations = 66000000
         ";
@@ -1113,7 +1113,7 @@ mod tests {
             activation_timestamp = \"2027-01-01T00:00:00+00:00\"
             partition_chunks = 14500000
             recall_chunks = 80
-            target_ingress_bytes_per_second = 20000000
+            reserve_chunks = 6591797
             minimum_partition_ids = 0
             entropy_packing_iterations = 66000000
             activation_difficulty = \"1000000\"

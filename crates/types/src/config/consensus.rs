@@ -527,7 +527,7 @@ pub struct VdfConsensusConfig {
     /// Minimum number of steps to store in FIFO VecDeque to allow for network forks
     pub max_allowed_vdf_fork_steps: u64,
 
-    /// Target number of SHA-1 operations per second for VDF calibration
+    /// Target number of SHA-256 iterations per VDF step for VDF calibration
     pub sha_1s_difficulty: u64,
 }
 
@@ -1046,7 +1046,7 @@ impl ConsensusConfig {
     pub fn testing() -> Self {
         const DEFAULT_BLOCK_TIME: u64 = 1;
         const CHUNK_SIZE: u64 = 32;
-        const SHA1_DIFFICULTY: u64 = 1_000;
+        const VDF_STEP_DIFFICULTY: u64 = 1_000;
         const TEST_NUM_CHUNKS_IN_PARTITION: u64 = 10;
         const TEST_NUM_CHUNKS_IN_RECALL_RANGE: u64 = 2;
 
@@ -1094,11 +1094,11 @@ impl ConsensusConfig {
                 commitment_fee: 100,
             },
             vdf: VdfConsensusConfig {
-                // Reset VDF every ~100 blocks. This is not tied to real-world time due to the low sha1_difficulty for this testing config.
+                // Reset VDF every ~100 blocks. This is not tied to real-world time due to the low sha_1s_difficulty for this testing config.
                 reset_frequency: 100 * 12,
                 num_checkpoints_in_vdf_step: 25,
                 max_allowed_vdf_fork_steps: 60_000,
-                sha_1s_difficulty: SHA1_DIFFICULTY,
+                sha_1s_difficulty: VDF_STEP_DIFFICULTY,
             },
 
             epoch: EpochConfig {
@@ -1201,13 +1201,12 @@ impl ConsensusConfig {
                 // Fission hardfork - enabled from genesis for testing. The
                 // geometry and the packing iterations equal the legacy values, so
                 // genesis does not resize or change the entropy.
-                // The ingress target sizes the reserve to one partition per epoch:
-                // 3 B/s * 100 blocks * 1 s / 32 B chunks = 10 chunks.
+                // Reserve one partition per epoch.
                 fission: Some(Fission {
                     activation_timestamp: UnixTimestamp::from_secs(0),
                     partition_chunks: TEST_NUM_CHUNKS_IN_PARTITION,
                     recall_chunks: TEST_NUM_CHUNKS_IN_RECALL_RANGE,
-                    target_ingress_bytes_per_second: 3,
+                    reserve_chunks: TEST_NUM_CHUNKS_IN_PARTITION,
                     minimum_partition_ids: 0,
                     entropy_packing_iterations: 1000,
                     activation_difficulty: None,
@@ -1861,7 +1860,7 @@ mod tests {
     #[test]
     fn test_consensus_hash_regression() {
         let config = ConsensusConfig::testing();
-        let expected_hash = H256::from_base58("DYRZBErVAj1upA9RwAZL4vvEBDRZ6335CkoWhzLbVJtM");
+        let expected_hash = H256::from_base58("HhL3bPvqBJgmX72rt6shqUVp9f6qAn4GnUzxRBzydas7");
         assert_eq!(
             config.keccak256_hash(),
             expected_hash,

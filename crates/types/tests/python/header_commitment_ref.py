@@ -143,19 +143,19 @@ def commitment(case: dict) -> dict:
             be(case["chain_id"], 8),
             be(header["height"], 8),
             bytes.fromhex(header["previous_block_hash_hex"]),
-            be(header["timestamp_ms"], 16),
+            be(header["timestamp_ms"], 8),
             bytes.fromhex(header["cumulative_diff_hex"]),
             bytes.fromhex(header["evm_block_hash_hex"]),
             bytes.fromhex(header["miner_address_hex"]),
         ]
     )
-    if len(chain) != 148:
+    if len(chain) != 140:
         raise ValueError(f"chain message {len(chain)}")
     state = b"".join(
         [
             bytes.fromhex(header["diff_hex"]),
             bytes.fromhex(header["previous_cumulative_diff_hex"]),
-            be(header["last_diff_timestamp_ms"], 16),
+            be(header["last_diff_timestamp_ms"], 8),
             bytes.fromhex(header["last_epoch_hash_hex"]),
             bytes.fromhex(header["reward_address_hex"]),
             bytes.fromhex(header["reward_amount_hex"]),
@@ -164,7 +164,7 @@ def commitment(case: dict) -> dict:
             bytes.fromhex(header["treasury_hex"]),
         ]
     )
-    if len(state) != 260:
+    if len(state) != 252:
         raise ValueError(f"state message {len(state)}")
     checkpoints = b"".join(bytes.fromhex(item) for item in vdf["last_step_checkpoints_hex"])
     steps = b"".join(bytes.fromhex(item) for item in vdf["steps_hex"])

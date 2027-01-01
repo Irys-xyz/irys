@@ -193,7 +193,7 @@ mod tests {
         config.hardforks.fission = Some(Fission {
             partition_chunks: 40,
             recall_chunks: 2,
-            target_ingress_bytes_per_second: 32,
+            reserve_chunks: 10,
             minimum_partition_ids: 0,
             entropy_packing_iterations: config.entropy_packing_iterations,
             activation_difficulty: None,

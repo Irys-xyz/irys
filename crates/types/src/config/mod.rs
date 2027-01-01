@@ -593,6 +593,16 @@ impl Config {
             self.consensus.vdf.sha_1s_difficulty,
             self.consensus.vdf.num_checkpoints_in_vdf_step,
         );
+        // Else `num_iterations_per_checkpoint()` silently drops the remainder.
+        ensure!(
+            self.consensus
+                .vdf
+                .sha_1s_difficulty
+                .is_multiple_of(self.consensus.vdf.num_checkpoints_in_vdf_step as u64),
+            "vdf.sha_1s_difficulty ({}) must be divisible by vdf.num_checkpoints_in_vdf_step ({})",
+            self.consensus.vdf.sha_1s_difficulty,
+            self.consensus.vdf.num_checkpoints_in_vdf_step,
+        );
 
         // A reorg within block_migration_depth changes the reset seed of a boundary the VDF
         // loop already crossed only when the loop is about a reset window or more past the
@@ -1107,7 +1117,7 @@ pub struct VdfConfig {
     /// Minimum number of steps to store in FIFO VecDeque to allow for network forks
     pub max_allowed_vdf_fork_steps: u64,
 
-    /// Target number of SHA-1 operations per second for VDF calibration
+    /// Target number of SHA-256 iterations per VDF step for VDF calibration
     pub sha_1s_difficulty: u64,
 
     /// When true, the local step uses a 25ms floor instead of one second.
@@ -1390,14 +1400,16 @@ pub mod serde_utils {
         Ok(val as u128)
     }
 
-    /// Serialize a `u128` timestamp drift value as a `u64` so it can be encoded by `toml`
-    /// As this stores time and only 15 seconds, the 128 bit -> 64bit conversion is not a concern
+    /// Serialize a `u128` millisecond value as a `u64` so it can be encoded by `toml`.
+    /// Rejects values exceeding `u64::MAX` instead of silently truncating.
     pub fn u128_millis_to_u64<S>(value: &u128, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        // this type conversion is safe as time stores a value of 15 seconds, and not millions of years
-        serializer.serialize_u64(*value as u64)
+        let val = u64::try_from(*value).map_err(|_| {
+            serde::ser::Error::custom(format!("millisecond value {value} exceeds u64::MAX"))
+        })?;
+        serializer.serialize_u64(val)
     }
 
     pub fn duration_from_string<'de, D>(deserializer: D) -> Result<Duration, D::Error>
@@ -1693,7 +1705,7 @@ mod tests {
         activation_timestamp = "1970-01-01T00:00:00+00:00"
         partition_chunks = 10
         recall_chunks = 2
-        target_ingress_bytes_per_second = 3
+        reserve_chunks = 10
         minimum_partition_ids = 0
         entropy_packing_iterations = 1000
 
@@ -3031,6 +3043,12 @@ mod validate_tests {
             c.vdf.sha_1s_difficulty = c.vdf.num_checkpoints_in_vdf_step as u64 - 1;
         },
         "sha_1s_difficulty"
+    )]
+    #[case::sha_difficulty_not_divisible_by_checkpoints(
+        |c: &mut ConsensusConfig| {
+            c.vdf.sha_1s_difficulty = c.vdf.num_checkpoints_in_vdf_step as u64 + 1;
+        },
+        "divisible"
     )]
     #[case::epoch_longer_than_a_year(
         |c: &mut ConsensusConfig| {

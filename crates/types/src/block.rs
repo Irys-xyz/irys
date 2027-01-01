@@ -85,13 +85,15 @@ pub struct VDFLimiterInfo {
     /// has VDF_CHECKPOINT_COUNT_IN_STEP checkpoints, the last of which is that step's output.
     /// This field would be more accurately named "steps" as checkpoints are between steps.
     pub steps: H256List,
-    /// The number of SHA2-256 iterations in a single VDF checkpoint. The protocol aims to keep the
-    /// checkpoint calculation time to around 40ms by varying this parameter. Note: there are
-    /// 25 checkpoints in a single VDF step - so the protocol aims to keep the step calculation at
-    /// 1 second by varying this parameter.
+    /// The number of SHA-256 iterations in a single VDF step (matching
+    /// `VdfConsensusConfig::sha_1s_difficulty`; divided evenly across
+    /// `num_checkpoints_in_vdf_step` checkpoints). Reserved and forced `None`
+    /// on V2 headers until dynamic VDF difficulty is activated.
     #[serde(default, with = "option_u64_stringify")]
     pub vdf_difficulty: Option<u64>,
-    /// The VDF difficulty scheduled for to be applied after the next VDF reset line.
+    /// The per-step SHA-256 VDF difficulty scheduled to take effect after the
+    /// next VDF reset line. Reserved and forced `None` on V2 headers until
+    /// dynamic VDF difficulty is activated.
     #[serde(default, with = "option_u64_stringify")]
     pub next_vdf_difficulty: Option<u64>,
 }

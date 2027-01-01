@@ -5324,7 +5324,7 @@ mod tests {
             activation_timestamp: UnixTimestamp::from_secs(0),
             partition_chunks: 4,
             recall_chunks: 1,
-            target_ingress_bytes_per_second: 1,
+            reserve_chunks: 1,
             minimum_partition_ids: 0,
             entropy_packing_iterations: 1,
             activation_difficulty: None,

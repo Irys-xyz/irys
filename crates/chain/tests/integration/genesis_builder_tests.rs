@@ -298,7 +298,7 @@ fn test_config_with_fission(activation_secs: u64) -> Config {
             activation_timestamp: UnixTimestamp::from_secs(activation_secs),
             partition_chunks: 4,
             recall_chunks: 1,
-            target_ingress_bytes_per_second: 32,
+            reserve_chunks: 6,
             minimum_partition_ids: 0,
             // Above the legacy count, so a legacy-packed genesis assignment shows.
             entropy_packing_iterations: consensus
@@ -831,16 +831,10 @@ async fn fission_genesis_derived_reserve_gives_every_ledger_a_partition() {
     }];
     let partition_chunks = 8;
     let config = with_consensus(&test_config_with_fission(0), |consensus| {
-        let target_ingress_bytes_per_second = partition_chunks * consensus.chunk_size
-            / consensus.epoch.num_blocks_in_epoch
-            / consensus.difficulty_adjustment.block_time;
-        assert!(target_ingress_bytes_per_second > 0);
         let fission = consensus.hardforks.fission.as_mut().unwrap();
         fission.partition_chunks = partition_chunks;
-        fission.target_ingress_bytes_per_second = target_ingress_bytes_per_second;
-        let fission = *fission;
-        let reserve_chunks = fission.reserve_chunks(consensus).unwrap();
-        assert!((1..=partition_chunks).contains(&reserve_chunks));
+        fission.reserve_chunks = partition_chunks;
+        assert!((1..=partition_chunks).contains(&fission.reserve_chunks));
     });
     let snapshot = fission_genesis_snapshot(&config, &miners).await;
     assert!(snapshot.partition_resize.is_some(), "genesis is E");

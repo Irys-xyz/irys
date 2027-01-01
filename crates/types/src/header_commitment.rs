@@ -84,7 +84,7 @@ impl HeaderCommitment {
             &chain_id.to_be_bytes(),
             &height.to_be_bytes(),
             &previous_block_hash.0,
-            &timestamp.as_millis().to_be_bytes(),
+            &timestamp_be64(timestamp),
             &cumulative_diff.to_be_bytes(),
             evm_block_hash.as_slice(),
             miner_address.as_slice(),
@@ -197,6 +197,14 @@ pub(crate) fn data_ledger_detail_hash(ledger: &DataTransactionLedger) -> H256 {
     ]))
 }
 
+/// Narrow a millisecond timestamp to `be64` (saturating at `u64::MAX`).
+/// V2 canonical header validation rejects timestamps exceeding `u64::MAX` before hashing.
+fn timestamp_be64(ts: &UnixTimestampMs) -> [u8; 8] {
+    u64::try_from(ts.as_millis())
+        .unwrap_or(u64::MAX)
+        .to_be_bytes()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one argument per field in the state commitment"
@@ -215,7 +223,7 @@ fn state_hash(
     STATE.digest(&[
         &diff.to_be_bytes(),
         &previous_cumulative_diff.to_be_bytes(),
-        &last_diff_timestamp.as_millis().to_be_bytes(),
+        &timestamp_be64(last_diff_timestamp),
         &last_epoch_hash.0,
         reward_address.as_slice(),
         &reward_amount.to_be_bytes(),
@@ -546,7 +554,8 @@ mod tests {
 
     impl FlipBit for UnixTimestampMs {
         fn bit_count(&self) -> usize {
-            u128::BITS as usize
+            // V2 headers commit to `be64(timestamp_ms)` and reject values > `u64::MAX`.
+            u64::BITS as usize
         }
         fn flip_bit(&mut self, bit: usize) {
             *self = Self::from_millis(self.as_millis() ^ (1 << bit));

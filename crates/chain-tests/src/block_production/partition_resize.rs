@@ -38,7 +38,7 @@ fn fission_at(activation_timestamp: UnixTimestamp, entropy_packing_iterations: u
         activation_timestamp,
         partition_chunks: 8,
         recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
+        reserve_chunks: 4,
         minimum_partition_ids: 0,
         entropy_packing_iterations,
         activation_difficulty: None,
@@ -173,7 +173,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     let geometry = epoch.geometry();
     assert_eq!(geometry.partition_chunks, 8);
     assert_eq!(geometry.recall_chunks, 2);
-    assert_eq!(state.params.target_ingress_bytes_per_second, 32);
+    assert_eq!(state.params.reserve_chunks, 4);
     // The activation block's proof is still checked against the parent geometry.
     irys_actors::block_validation::recall_recall_range_is_valid(
         &activation,

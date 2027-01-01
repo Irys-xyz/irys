@@ -168,6 +168,7 @@ impl PackedChunk {
 #[serde(rename_all = "camelCase", default)]
 struct PackedChunkWire {
     data_root: DataRoot,
+    #[serde(with = "string_u64")]
     data_size: u64,
     data_path: Base64,
     bytes: Base64,
@@ -494,9 +495,13 @@ mod tests {
 
         let packed = PackedChunk {
             data_root: root,
+            data_size: u64::MAX,
             ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 1 })
         };
         let json = serde_json::to_value(&packed).unwrap();
         assert_eq!(json["dataRoot"], serde_json::to_value(root.0).unwrap());
+        assert_eq!(json["dataSize"], serde_json::json!(u64::MAX.to_string()));
+        let roundtrip: PackedChunk = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip.data_size, u64::MAX);
     }
 }

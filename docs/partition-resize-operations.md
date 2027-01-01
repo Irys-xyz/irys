@@ -9,7 +9,7 @@ For the eventual coordinated network schedule, add this table to the consensus c
 activation_timestamp = "<RFC 3339, e.g. 2027-01-01T00:00:00+00:00>"  # rollout value, not yet agreed
 partition_chunks = 14500000
 recall_chunks = 80
-target_ingress_bytes_per_second = 20000000
+reserve_chunks = 6591797
 minimum_partition_ids = 0
 entropy_packing_iterations = 66000000
 ```
@@ -44,21 +44,21 @@ The slots are backfilled in ledger order, with Publish first. Backfill uses the 
 
 A drive packed before startup keeps its prefix only when its recorded genesis hash matches the new genesis and its recorded packing count matches its new assignment. A drive packed at another count is reset and packed again at the Fission count. Startup refuses a drive recorded for another genesis, even when its partition hash matches. There is no carry-over procedure for such drives. At startup, each drive without a resize journal gets one and is truncated to the new size.
 
-Each active ledger receives enough cumulative slots for its reservations plus one epoch of target ingress. Expired slot indexes remain part of cumulative addressing. Reservations can exceed the target. Eligible pledged replicas are assigned through the existing rules. The ingress target is not a throughput limit.
+Each active ledger receives enough cumulative slots for its reservations plus `reserve_chunks` of unreserved epoch headroom. Expired slot indexes remain part of cumulative addressing. Reservations can exceed the reserve. Eligible pledged replicas are assigned through the existing rules. `reserve_chunks` is not a throughput limit.
 
-#### Choosing the ingress target for a genesis activation
+#### Choosing `reserve_chunks` for a genesis activation
 
 At genesis E, each data ledger gets this number of slots:
 
-`ceil(target × num_blocks_in_epoch × block_time / chunk_size / partition_chunks)`
+`ceil(reserve_chunks / partition_chunks)`
 
 Genesis partitions fill the slots in ledger order, with Publish first. If the slot count needs more partitions than genesis provides, later ledgers get none.
 
-To give each ledger one slot, choose a target that meets this rule:
+To give each ledger one slot, choose `reserve_chunks` that meets this rule:
 
-`target × num_blocks_in_epoch × block_time ≤ partition_chunks × chunk_size`
+`1 ≤ reserve_chunks ≤ partition_chunks`
 
-`Fission::proposed` meets this rule with `ConsensusConfig::mainnet()`. Its target is 20,000,000 bytes/s. One 7,200-block epoch at 12 seconds per block is 1,728,000,000,000 bytes. This is 6,591,797 chunks after division by the 262,144-byte chunk size and rounding up. One resized partition has 14,500,000 chunks, so each ledger gets one slot.
+`Fission::proposed` sets `reserve_chunks = 6_591_797` (matching 20,000,000 bytes/s across one 7,200-block epoch at 12 s/block and 262,144-byte chunks). One resized partition has 14,500,000 chunks, so each ledger gets one slot.
 
 The activation snapshot records its original ID inventory and sampling origin. Replay reconstructs them; later epochs do not expand the same inventory again. Forks carry their own activation snapshots, so mining and validation follow the selected branch's geometry.
 
@@ -78,7 +78,7 @@ After disk space is released, append fresh directory paths (absolute, or relativ
 
 ## Capacity reporting
 
-`GET /v1/storage/capacity` reports the active `geometry` (partition chunks, recall chunks, sampling origin), chunk bytes, target ingress, derived epoch reserve, and total partition-ID supply. Network allocation is captured with the canonical tip and epoch snapshot.
+`GET /v1/storage/capacity` reports the active `geometry` (partition chunks, recall chunks, sampling origin), chunk bytes, configured epoch reserve (`reserve_chunks_per_epoch`), and total partition-ID supply. Network allocation is captured with the canonical tip and epoch snapshot.
 
 Each ledger reports reservations, cumulative allocated slots and headroom, required/assigned replicas for nonexpired slots, and fully assigned slots. The nested `local` counts and top-level `local` total describe only this node: packed chunks include observed entropy and data, while packed writable chunks count entropy on ledger-assigned modules accepting data writes. Packed capacity-pool entropy is not reported as writable ledger capacity. Local counters are observational, include pending writes, and may advance during a request; they are not a network-wide durability or throughput guarantee. Assignments that disagree with the captured epoch are excluded. Targets and epoch reserves are `null` before activation.
 
