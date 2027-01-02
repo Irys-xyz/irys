@@ -578,9 +578,7 @@ impl<S: VdfSpawnStrategy> VdfScheduler<S> {
         let stage = VdfTaskStage::from(current.stage_signal.load(Ordering::Relaxed));
         // A large batch can span several rewrite/re-anchor drains. Do not
         // charge that backpressure to the FastForwardBatch stage timer.
-        if stage == VdfTaskStage::FastForwardBatch
-            && (reanchor_signals.is_recompute_in_progress() || reanchor_signals.is_buffer_suspect())
-        {
+        if stage == VdfTaskStage::FastForwardBatch && reanchor_signals.is_recompute_in_progress() {
             *current
                 .last_progress_at
                 .lock()
@@ -1759,10 +1757,13 @@ mod tests {
         let signals = irys_vdf::fast_forward_channel().2;
         let timeout = Duration::from_secs(5);
         signals.mark_buffer_suspect();
+        signals.test_set_recompute_in_progress(true);
         assert!(scheduler.abort_stalled_current(timeout, &signals).is_none());
         assert_eq!(cancel.load(Ordering::Relaxed), CancelEnum::Continue as u8);
 
-        signals.test_record_heal_applied();
+        // Clearing recompute while suspect remains set must not suppress the
+        // watchdog indefinitely once `last_progress_at` exceeds `timeout`.
+        signals.test_set_recompute_in_progress(false);
         assert!(scheduler.abort_stalled_current(timeout, &signals).is_none());
         *scheduler
             .current
@@ -1773,7 +1774,7 @@ mod tests {
             .unwrap() = stale();
         let (_, stage) = scheduler
             .abort_stalled_current(timeout, &signals)
-            .expect("watchdog must abort stalled FastForwardBatch after heal clears");
+            .expect("watchdog must abort stalled FastForwardBatch once recompute ends even if suspect remains set");
         assert_eq!(stage, VdfTaskStage::FastForwardBatch);
         assert_eq!(cancel.load(Ordering::Relaxed), CancelEnum::Cancelled as u8);
         let _ = (&mut scheduler.current.as_mut().unwrap().handle).await;
