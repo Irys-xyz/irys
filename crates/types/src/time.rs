@@ -196,10 +196,15 @@ impl UnixTimestampMs {
         self.0
     }
 
-    /// Converts to seconds (lossy - truncates sub-second precision)
+    /// Converts to seconds (lossy - truncates sub-second precision, saturating at `u64::MAX`).
     #[inline]
     pub const fn to_secs(self) -> UnixTimestamp {
-        UnixTimestamp::from_secs((self.0 / 1000) as u64)
+        let secs = self.0 / 1000;
+        if secs > u64::MAX as u128 {
+            UnixTimestamp::from_secs(u64::MAX)
+        } else {
+            UnixTimestamp::from_secs(secs as u64)
+        }
     }
 
     /// Returns a mutable reference to the underlying bytes (for testing purposes)
@@ -652,7 +657,7 @@ mod unix_timestamp_ms_property_tests {
         #[test]
         fn to_secs_consistent_with_division(millis in any::<u128>()) {
             let ts = UnixTimestampMs::from_millis(millis);
-            let expected_secs = (millis / 1000) as u64;
+            let expected_secs = (millis / 1000).min(u128::from(u64::MAX)) as u64;
             prop_assert_eq!(ts.to_secs().as_secs(), expected_secs);
         }
 
@@ -688,5 +693,23 @@ mod unix_timestamp_ms_property_tests {
     #[case::too_long(&[0_u8; 17])]
     fn unix_timestamp_ms_decode_rejects_wrong_length(#[case] bytes: &[u8]) {
         assert!(<UnixTimestampMs as reth_db::table::Decode>::decode(bytes).is_err());
+    }
+
+    #[test]
+    fn to_secs_saturates_above_u64_max() {
+        let max_exact = u128::from(u64::MAX) * 1000 + 999;
+        assert_eq!(
+            UnixTimestampMs::from_millis(max_exact).to_secs(),
+            UnixTimestamp::from_secs(u64::MAX)
+        );
+        let first_overflow = (u128::from(u64::MAX) + 1) * 1000;
+        assert_eq!(
+            UnixTimestampMs::from_millis(first_overflow).to_secs(),
+            UnixTimestamp::from_secs(u64::MAX)
+        );
+        assert_eq!(
+            UnixTimestampMs::from_millis(u128::MAX).to_secs(),
+            UnixTimestamp::from_secs(u64::MAX)
+        );
     }
 }

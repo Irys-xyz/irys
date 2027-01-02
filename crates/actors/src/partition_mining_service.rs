@@ -1941,7 +1941,7 @@ mod tests {
             activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
             partition_chunks: 8,
             recall_chunks: 2,
-            target_ingress_bytes_per_second: 32,
+            reserve_chunks: 6,
             minimum_partition_ids: 0,
             entropy_packing_iterations: c.entropy_packing_iterations,
             activation_difficulty: None,

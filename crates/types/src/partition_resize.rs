@@ -60,7 +60,9 @@ pub struct Fission {
     pub activation_timestamp: UnixTimestamp,
     pub partition_chunks: u64,
     pub recall_chunks: u64,
-    pub target_ingress_bytes_per_second: u64,
+    /// Unreserved per-epoch chunk buffer added to each ledger's reserved chunks
+    /// when sizing cumulative slots.
+    pub reserve_chunks: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
     /// Iterations for partitions assigned from activation on; earlier assignments keep theirs.
@@ -84,7 +86,8 @@ impl Fission {
             activation_timestamp,
             partition_chunks: 14_500_000,
             recall_chunks: 80,
-            target_ingress_bytes_per_second: 20_000_000,
+            // Matches 20_000_000 B/s * 7_200 blocks/epoch * 12 s/block / 262_144 B/chunk (rounded up).
+            reserve_chunks: 6_591_797,
             minimum_partition_ids: 0,
             entropy_packing_iterations: 66_000_000,
             activation_difficulty: None,
@@ -135,8 +138,8 @@ impl Fission {
             "partition resize requires nonzero epoch and difficulty intervals"
         );
         ensure!(
-            self.target_ingress_bytes_per_second > 0,
-            "partition resize ingress target must be nonzero"
+            self.reserve_chunks > 0,
+            "partition resize reserve chunks must be nonzero"
         );
         ensure!(
             self.entropy_packing_iterations >= config.entropy_packing_iterations,
@@ -150,7 +153,6 @@ impl Fission {
             self.entropy_packing_iterations > 0,
             "partition resize packing iterations must be nonzero"
         );
-        self.reserve_chunks(config)?;
         // `child_cumulative_diff` divides `U256::MAX - diff` by `factor`,
         // clamps `target` to at least 1, and adds `U256::MAX / target` (and
         // `next_cumulative_diff` divides `U256::MAX` by `U256::MAX - diff`
@@ -180,23 +182,12 @@ impl Fission {
         height.is_multiple_of(num_blocks_in_epoch) && timestamp >= self.activation_timestamp
     }
 
-    pub fn reserve_chunks(&self, config: &ConsensusConfig) -> Result<u64, PartitionResizeError> {
-        let bytes = u128::from(self.target_ingress_bytes_per_second)
-            .checked_mul(u128::from(config.epoch.num_blocks_in_epoch))
-            .and_then(|n| n.checked_mul(u128::from(config.difficulty_adjustment.block_time)))
-            .ok_or(PartitionResizeError::Overflow("ingress reserve"))?;
-        // `Config::validate` rejects `chunk_size == 0` before this can run.
-        u64::try_from(bytes.div_ceil(u128::from(config.chunk_size)))
-            .map_err(|_| PartitionResizeError::Overflow("ingress reserve"))
-    }
-
     pub fn additional_slots(
         &self,
         reserved_chunks: u64,
         allocated_slots: u64,
-        config: &ConsensusConfig,
     ) -> Result<u64, PartitionResizeError> {
-        let required = (u128::from(reserved_chunks) + u128::from(self.reserve_chunks(config)?))
+        let required = (u128::from(reserved_chunks) + u128::from(self.reserve_chunks))
             .div_ceil(u128::from(self.partition_chunks));
         u64::try_from(required)
             .map(|required| required.saturating_sub(allocated_slots))
@@ -281,25 +272,25 @@ mod tests {
             3_801_088_000_000
         );
         assert_eq!(resize.partition_chunks / resize.recall_chunks, 181_250);
-        assert_eq!(resize.reserve_chunks(&config)?, 6_591_797);
+        assert_eq!(resize.reserve_chunks, 6_591_797);
         assert_eq!(
             resize.preserved_id_floor(1000, config.num_chunks_in_partition)?,
             5210
         );
-        assert_eq!(resize.additional_slots(0, 0, &config)?, 1);
-        let reserve = resize.reserve_chunks(&config)?;
+        assert_eq!(resize.additional_slots(0, 0)?, 1);
+        let reserve = resize.reserve_chunks;
         assert_eq!(
-            resize.additional_slots(resize.partition_chunks - reserve, 1, &config)?,
+            resize.additional_slots(resize.partition_chunks - reserve, 1)?,
             0
         );
         assert_eq!(
-            resize.additional_slots(resize.partition_chunks - reserve + 1, 1, &config)?,
+            resize.additional_slots(resize.partition_chunks - reserve + 1, 1)?,
             1
         );
         // Aggregate reservations only; no transaction crosses a slot in these tests.
         let reserved = 500_000_000_000_000_u64.div_ceil(config.chunk_size);
-        assert_eq!(resize.additional_slots(reserved, 0, &config)?, 132);
-        assert_eq!(resize.additional_slots(reserved, 200, &config)?, 0);
+        assert_eq!(resize.additional_slots(reserved, 0)?, 132);
+        assert_eq!(resize.additional_slots(reserved, 200)?, 0);
         Ok(())
     }
 
@@ -563,7 +554,7 @@ mod tests {
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             Fission {
-                target_ingress_bytes_per_second: 0,
+                reserve_chunks: 0,
                 entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
@@ -574,13 +565,12 @@ mod tests {
         ] {
             assert!(resize.validate(&config).is_err());
         }
-        let mut huge = config;
-        huge.epoch.num_blocks_in_epoch = u64::MAX;
-        huge.difficulty_adjustment.block_time = u64::MAX;
-        assert!(
-            Fission::proposed(UnixTimestamp::from_secs(0))
-                .reserve_chunks(&huge)
-                .is_err()
-        );
+        let overflowing = Fission {
+            partition_chunks: 1,
+            recall_chunks: 1,
+            reserve_chunks: u64::MAX,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        assert!(overflowing.additional_slots(u64::MAX, 0).is_err());
     }
 }

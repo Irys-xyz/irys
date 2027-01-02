@@ -416,6 +416,14 @@ pub enum PreValidationError {
     /// input that validation does not read.
     #[error("system ledger {ledger_id} has no transaction ids")]
     SystemLedgerEmpty { ledger_id: u32 } => (Consensus, LocalFault, "system_ledger_empty"),
+    /// A version 2 header commits to `timestamp` and `last_diff_timestamp` as
+    /// `be64` milliseconds, so values above `u64::MAX` are non-canonical and
+    /// must be rejected before hashing.
+    #[error("version 2 header {field} ({value}) exceeds u64::MAX ms")]
+    TimestampOverflow {
+        field: &'static str,
+        value: UnixTimestampMs,
+    } => (Consensus, LocalFault, "timestamp_overflow"),
     /// Version 2 system ledgers must appear in strictly ascending `ledger_id`
     /// order (no duplicates or inversions) so the block hash has a single
     /// canonical form.
@@ -1241,6 +1249,21 @@ pub fn block_header_fields_are_canonical(
             }
         }
         IrysBlockHeader::V2(block) => {
+            // Version 2 commits to `be64(timestamp)` and `be64(last_diff_timestamp)`.
+            // Reject values above `u64::MAX` before hashing so non-canonical upper
+            // bits cannot alias at `u64::MAX`.
+            if block.timestamp.as_millis() > u128::from(u64::MAX) {
+                return Err(PreValidationError::TimestampOverflow {
+                    field: "timestamp",
+                    value: block.timestamp,
+                });
+            }
+            if block.last_diff_timestamp.as_millis() > u128::from(u64::MAX) {
+                return Err(PreValidationError::TimestampOverflow {
+                    field: "last_diff_timestamp",
+                    value: block.last_diff_timestamp,
+                });
+            }
             // Paths are both absent (capacity) or both present with a non-empty
             // data_path (data; tx_path may be 0 bytes for a 1-tx block). A data
             // PoA reads its ledger id; a capacity PoA does not, so the id would
@@ -6901,7 +6924,7 @@ mod tests {
                 activation_timestamp: UnixTimestamp::from_secs(0),
                 partition_chunks,
                 recall_chunks: 2,
-                target_ingress_bytes_per_second: 32,
+                reserve_chunks: 6,
                 minimum_partition_ids: 0,
                 entropy_packing_iterations: iterations,
                 activation_difficulty: None,
@@ -12674,6 +12697,41 @@ mod tests {
         assert!(block_header_fields_are_canonical(&v1).is_ok());
 
         v1.system_ledgers = vec![entry(0), entry(0)];
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[test]
+    fn v2_rejects_timestamps_above_u64_max() {
+        let overflow = UnixTimestampMs::from_millis(u128::from(u64::MAX) + 1);
+        let max_valid = UnixTimestampMs::from_millis(u128::from(u64::MAX));
+
+        let mut v2 = v2_header();
+        v2.timestamp = max_valid;
+        v2.last_diff_timestamp = max_valid;
+        assert!(block_header_fields_are_canonical(&v2).is_ok());
+
+        v2.timestamp = overflow;
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::TimestampOverflow {
+                field: "timestamp",
+                value: overflow,
+            })
+        );
+
+        v2.timestamp = max_valid;
+        v2.last_diff_timestamp = overflow;
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::TimestampOverflow {
+                field: "last_diff_timestamp",
+                value: overflow,
+            })
+        );
+
+        let mut v1 = IrysBlockHeader::new_mock_header();
+        v1.timestamp = overflow;
+        v1.last_diff_timestamp = overflow;
         assert!(block_header_fields_are_canonical(&v1).is_ok());
     }
 }

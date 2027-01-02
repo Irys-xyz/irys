@@ -92,8 +92,7 @@ impl EpochSnapshot {
             // A ledger first activated here is absent from this header and has no reservations yet.
             let reserved = block.ledger_total_chunks(ledger);
             let allocated = self.ledgers[ledger].slot_count() as u64;
-            let additional =
-                params.additional_slots(reserved, allocated, &self.config.consensus)?;
+            let additional = params.additional_slots(reserved, allocated)?;
             self.ledgers[ledger].allocate_slots(additional, block.height);
         }
         Ok(())
@@ -202,7 +201,7 @@ mod tests {
             activation_timestamp: UnixTimestamp::from_secs(10),
             partition_chunks: 40,
             recall_chunks: 2,
-            target_ingress_bytes_per_second: 32,
+            reserve_chunks: 6,
             minimum_partition_ids: 0,
             entropy_packing_iterations: fission_iterations,
             activation_difficulty: None,
@@ -653,7 +652,7 @@ mod tests {
             activation_timestamp: UnixTimestamp::from_secs(10),
             partition_chunks: 40,
             recall_chunks: 2,
-            target_ingress_bytes_per_second: 32,
+            reserve_chunks: 6,
             minimum_partition_ids: 0,
             entropy_packing_iterations: fission_iterations,
             activation_difficulty: None,

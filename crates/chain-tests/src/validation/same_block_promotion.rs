@@ -100,7 +100,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
         activation_timestamp,
         partition_chunks: 8,
         recall_chunks: 2,
-        target_ingress_bytes_per_second: 256,
+        reserve_chunks: 32,
         minimum_partition_ids: 20,
         activation_difficulty: None,
     });
@@ -293,7 +293,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
         activation_timestamp: UnixTimestamp::from_secs(0),
         partition_chunks: 8,
         recall_chunks: 2,
-        target_ingress_bytes_per_second: 256,
+        reserve_chunks: 32,
         minimum_partition_ids: 20,
         activation_difficulty: None,
     });

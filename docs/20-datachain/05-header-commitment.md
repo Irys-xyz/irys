@@ -12,7 +12,7 @@ signing preimage, and its block hash is `keccak(signature)`.
 
 ## Encoding
 
-- `||` joins bytes. Integers are big-endian: `be32`, `be64`, `be128`, `be256`.
+- `||` joins bytes. Integers are big-endian: `be32`, `be64`, `be256`.
 - `tagged(tag, message)` is the BIP-340 tagged SHA-256 from the data-tree spec.
 - `opt(x)` is `0x00 || zeros` for an absent value and `0x01 || x` for a present
   value. The zeros have the width of `x`. Thus, an absent value and a present
@@ -33,7 +33,7 @@ chain = tagged("irys/l1/header/v2/chain",
   be64(chain_id)
   || be64(height)
   || previous_block_hash[32]
-  || be128(timestamp)
+  || be64(timestamp)
   || be256(cumulative_diff)
   || evm_block_hash[32]
   || miner_address[20])
@@ -43,7 +43,7 @@ detail = tagged("irys/l1/header/v2/detail", state || mining)
 state = tagged("irys/l1/header/v2/state",
   be256(diff)
   || be256(previous_cumulative_diff)
-  || be128(last_diff_timestamp)
+  || be64(last_diff_timestamp)
   || last_epoch_hash[32]
   || reward_address[20]
   || be256(reward_amount)
@@ -188,8 +188,12 @@ Validation rejects a version 2 header that has one of these values:
 - System ledgers that are not in strictly ascending `ledger_id` order (including
   duplicate ledger IDs).
 - A value in `vdf_difficulty` or `next_vdf_difficulty`. No rule reads these
-  fields. They keep their place in the hash, so a later fork can permit values
-  with no format change.
+  fields yet; when a later fork activates dynamic VDF difficulty, both fields
+  measure SHA-256 iterations per VDF step (matching `sha_1s_difficulty`). They
+  keep their place in the hash, so that fork can permit values with no format
+  change.
+- A `timestamp` or `last_diff_timestamp` above `u64::MAX` milliseconds. Version
+  2 commits to both as `be64`.
 
 `Some(0)` is a usual value for `poa.ledger_id`, because the Publish ledger has
 ID 0.

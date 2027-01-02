@@ -80,7 +80,7 @@ pub(crate) fn fission_params_for_testing(
         activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
         partition_chunks: consensus.num_chunks_in_partition,
         recall_chunks: consensus.num_chunks_in_recall_range,
-        target_ingress_bytes_per_second: 1,
+        reserve_chunks: 1,
         minimum_partition_ids: 0,
         entropy_packing_iterations: consensus.entropy_packing_iterations,
         activation_difficulty: None,

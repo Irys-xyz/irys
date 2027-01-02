@@ -3,7 +3,7 @@ use crate::versioning::impl_integer_tagged;
 use crate::{
     DataCommitment, DataRoot, DataTransactionHeader, H256, IngressRoot, IrysAddress, IrysSignature,
     VersionDiscriminant, Versioned, VersioningError, compact_with_discriminant, decode_rlp_version,
-    encode_rlp_version, split_discriminant,
+    encode_rlp_version, split_discriminant, string_u64,
 };
 use alloy_primitives::{ChainId, keccak256};
 use bytes::BufMut;
@@ -318,10 +318,12 @@ pub struct IngressProofV2 {
     pub signature: IrysSignature,
     pub tx_id: H256,
     pub data_root: DataRoot,
+    #[serde(with = "string_u64")]
     pub data_size: u64,
     pub chunk_start: u32,
     pub chunk_end: u32,
     pub ingress_root: IngressRoot,
+    #[serde(with = "string_u64")]
     pub chain_id: ChainId,
     pub anchor: H256,
 }
@@ -1490,5 +1492,22 @@ mod tests {
             prop_assert_ne!(buf_signed.as_ref(), buf_unsigned.as_ref());
             prop_assert_eq!(IngressProof::decode(&mut buf_signed.as_ref()).unwrap().signature, sig);
         }
+    }
+
+    #[test]
+    fn ingress_proof_v2_serializes_u64_fields_as_strings() {
+        let proof = IngressProofV2 {
+            data_size: u64::MAX,
+            chain_id: (1_u64 << 54) + 7,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&proof).unwrap();
+        assert_eq!(json["dataSize"], serde_json::json!(u64::MAX.to_string()));
+        assert_eq!(
+            json["chainId"],
+            serde_json::json!(((1_u64 << 54) + 7).to_string())
+        );
+        let roundtrip: IngressProofV2 = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, proof);
     }
 }
