@@ -1,7 +1,7 @@
 use crate::mempool_service::{
     Inner, TxIngressError, TxReadError, validate_commitment_transaction, validate_tx_signature,
 };
-use irys_database::{commitment_tx_by_txid, db::IrysDatabaseExt as _};
+use irys_database::{db::IrysDatabaseExt as _, is_commitment_tx_canonically_migrated};
 use irys_domain::{CommitmentSnapshotStatus, HardforkConfigExt as _};
 use irys_types::{
     CommitmentTransaction, CommitmentTypeV2, CommitmentValidationError, H256, IrysAddress,
@@ -328,14 +328,11 @@ impl Inner {
         Ok(())
     }
 
-    /// Checks the database index for an existing commitment transaction by id.
+    /// Checks the database for a canonically migrated commitment transaction by id.
     fn is_known_commitment_in_db(&self, tx_id: &H256) -> Result<bool, TxIngressError> {
-        let known_in_db = self
-            .irys_db
-            .view_eyre(|dbtx| commitment_tx_by_txid(dbtx, tx_id))
-            .map_err(|e| TxIngressError::DatabaseError(e.to_string()))?
-            .is_some();
-        Ok(known_in_db)
+        self.irys_db
+            .view_eyre(|dbtx| is_commitment_tx_canonically_migrated(dbtx, tx_id))
+            .map_err(|e| TxIngressError::DatabaseError(e.to_string()))
     }
 
     /// Processes any pending pledges for a newly staked address by re-ingesting them via gossip path.
@@ -397,15 +394,8 @@ impl Inner {
         {
             return Ok(status);
         }
-        //now check the database
-        match self
-            .irys_db
-            .view_eyre(|tx| commitment_tx_by_txid(tx, &commitment_tx_id))
-        {
-            Ok(Some(_)) => Ok(TxKnownStatus::Migrated),
-            Ok(None) => Ok(TxKnownStatus::Unknown),
-            Err(_) => Err(TxReadError::DatabaseError),
-        }
+        // Check whether the commitment is canonically migrated in the database.
+        db_commitment_tx_status(&self.irys_db, &commitment_tx_id)
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?commitment_tx.id()))]
@@ -470,5 +460,73 @@ impl Inner {
                 }
             }
         }
+    }
+}
+
+fn db_commitment_tx_status(
+    db: &irys_database::DatabaseProvider,
+    tx_id: &H256,
+) -> Result<TxKnownStatus, TxReadError> {
+    match db.view_eyre(|tx| is_commitment_tx_canonically_migrated(tx, tx_id)) {
+        Ok(true) => Ok(TxKnownStatus::Migrated),
+        Ok(false) => Ok(TxKnownStatus::Unknown),
+        Err(_) => Err(TxReadError::DatabaseError),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irys_database::{
+        DatabaseProviderTestExt as _, insert_block_header, insert_commitment_tx,
+        set_commitment_tx_included_height, tables::MigratedBlockHashes,
+    };
+    use irys_types::{
+        CommitmentTransactionV2, CommitmentV2WithMetadata, H256List, IrysBlockHeader, SystemLedger,
+        SystemTransactionLedger,
+    };
+    use reth_db::transaction::DbTxMut as _;
+
+    /// Orphaned commitment rows in `IrysCommitments` without canonical metadata/MBH
+    /// must report `TxKnownStatus::Unknown` so re-ingested commitments are not skipped.
+    #[test]
+    fn db_commitment_tx_status_treats_orphaned_row_as_unknown() -> eyre::Result<()> {
+        let dir = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let db =
+            irys_database::DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
+        let commit_tx =
+            CommitmentTransaction::V2(CommitmentV2WithMetadata::new(CommitmentTransactionV2 {
+                id: H256::random(),
+                ..Default::default()
+            }));
+        let commit_id = commit_tx.id();
+
+        // Bare commitment row without canonical metadata/MBH.
+        db.update_eyre(|tx| insert_commitment_tx(tx, &commit_tx))?;
+        assert!(matches!(
+            db_commitment_tx_status(&db, &commit_id),
+            Ok(TxKnownStatus::Unknown)
+        ));
+
+        // Canonical block + metadata makes it Migrated.
+        db.update_eyre(|tx| {
+            let mut header = IrysBlockHeader::new_mock_header();
+            header.height = 1;
+            header.block_hash = H256::random();
+            header.system_ledgers = vec![SystemTransactionLedger {
+                ledger_id: u32::from(SystemLedger::Commitment),
+                tx_ids: H256List(vec![commit_id]),
+            }];
+            insert_block_header(tx, &header)?;
+            tx.put::<MigratedBlockHashes>(1, header.block_hash)?;
+            set_commitment_tx_included_height(tx, &commit_id, 1)?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            db_commitment_tx_status(&db, &commit_id),
+            Ok(TxKnownStatus::Migrated)
+        ));
+
+        Ok(())
     }
 }

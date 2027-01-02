@@ -115,11 +115,12 @@ pub(crate) fn import_genesis_to_db(genesis_dir: &Path, config: &Config) -> eyre:
     let db = cli_init_irys_db(DatabaseEnvKind::RW)?;
     let block_index = BlockIndex::new(&config.node_config, db.clone())?;
 
-    if block_index.num_blocks() > 0 {
+    let existing_blocks = block_index.try_num_blocks()?;
+    if existing_blocks > 0 {
         bail!(
             "Refusing to import genesis: block index already has {} block(s). \
 Use an empty/reset database before importing.",
-            block_index.num_blocks()
+            existing_blocks
         );
     }
 

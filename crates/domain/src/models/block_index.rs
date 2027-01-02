@@ -88,6 +88,12 @@ impl BlockIndex {
         self.db.view_eyre(block_index_num_blocks).unwrap_or(0)
     }
 
+    /// Fallible variant of [`Self::num_blocks`]. A DB read error propagates
+    /// instead of being masked as `0`.
+    pub fn try_num_blocks(&self) -> eyre::Result<u64> {
+        self.db.view_eyre(block_index_num_blocks)
+    }
+
     /// Returns the latest block height stored by the block index
     pub fn latest_height(&self) -> u64 {
         self.db

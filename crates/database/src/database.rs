@@ -492,6 +492,57 @@ pub fn canonical_ledger_height<T: DbTx>(
     }
 }
 
+/// Returns the content-verified term-ledger (`Submit`, `OneYear`, or
+/// `ThirtyDay`) inclusion height of `txid`, if any, capped at `max_height`.
+///
+/// `Some(h)` means `IrysDataTxMetadata` carries `included_height = h <= max_height`,
+/// `MigratedBlockHashes[h]` names a canonical block, and that block carries
+/// `txid` in a non-Publish (term) data ledger.
+pub fn canonical_data_tx_included_height<T: DbTx>(
+    tx: &T,
+    txid: &IrysTransactionId,
+    max_height: u64,
+) -> eyre::Result<Option<u64>> {
+    let Some(metadata) = crate::get_data_tx_metadata(tx, txid)? else {
+        return Ok(None);
+    };
+    let Some(height) = metadata.included_height else {
+        return Ok(None);
+    };
+    if height > max_height {
+        return Ok(None);
+    }
+    let Some(canonical_header) = canonical_header_at_height(tx, height)? else {
+        return Ok(None);
+    };
+    let publish_id = u32::from(DataLedger::Publish);
+    let in_term_ledger = canonical_header
+        .data_ledgers
+        .iter()
+        .any(|dl| dl.ledger_id != publish_id && dl.tx_ids.0.contains(txid));
+    if !in_term_ledger {
+        return Ok(None);
+    }
+    Ok(Some(height))
+}
+
+/// Returns `true` iff `txid` is canonically migrated in any term data ledger
+/// (`Submit`, `OneYear`, or `ThirtyDay`).
+pub fn is_data_tx_canonically_migrated<T: DbTx>(
+    tx: &T,
+    txid: &IrysTransactionId,
+) -> eyre::Result<bool> {
+    Ok(canonical_data_tx_included_height(tx, txid, u64::MAX)?.is_some())
+}
+
+/// Returns `true` iff `txid` is canonically migrated in the commitment ledger.
+pub fn is_commitment_tx_canonically_migrated<T: DbTx>(
+    tx: &T,
+    txid: &IrysTransactionId,
+) -> eyre::Result<bool> {
+    Ok(canonical_commitment_included_height(tx, txid, u64::MAX)?.is_some())
+}
+
 /// Returns the content-verified commitment inclusion height of `txid`, if any,
 /// capped at `max_height`.
 ///
@@ -3814,6 +3865,86 @@ mod tests {
                 db.view_eyre(|tx| canonical_submit_height(tx, &tx_id, reorg_floor))?,
                 None
             );
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::submit(DataLedger::Submit)]
+        #[case::oneyear(DataLedger::OneYear)]
+        #[case::thirtyday(DataLedger::ThirtyDay)]
+        fn is_data_tx_canonically_migrated_rejects_orphaned_header_across_term_ledgers(
+            #[case] ledger: DataLedger,
+        ) -> eyre::Result<()> {
+            let (_dir, db) = open_consensus_db();
+            let tx_id = H256::random();
+
+            // Bare header row without canonical metadata or MBH is NOT migrated.
+            db.update(|tx| -> Result<(), DatabaseError> {
+                insert_tx_header(tx, &v1_tx_header(tx_id, DataRoot::default(), 0))
+                    .map_err(|e| DatabaseError::Other(e.to_string()))
+            })??;
+            assert!(!db.view_eyre(|tx| is_data_tx_canonically_migrated(tx, &tx_id))?);
+
+            // Once canonical metadata + MBH + block content match, it IS migrated.
+            db.update(|tx| -> Result<(), DatabaseError> {
+                set_data_tx_included_height(tx, &tx_id, 5)?;
+                insert_canonical_block(tx, 5, H256::random(), ledger, vec![tx_id])
+            })??;
+            assert!(db.view_eyre(|tx| is_data_tx_canonically_migrated(tx, &tx_id))?);
+
+            // After MBH truncation (even if stale header + metadata remained), it is NOT migrated.
+            db.update(|tx| -> Result<(), DatabaseError> {
+                tx.delete::<MigratedBlockHashes>(5, None)?;
+                Ok(())
+            })??;
+            assert!(!db.view_eyre(|tx| is_data_tx_canonically_migrated(tx, &tx_id))?);
+            Ok(())
+        }
+
+        #[test]
+        fn is_commitment_tx_canonically_migrated_rejects_orphaned_row() -> eyre::Result<()> {
+            use irys_types::{
+                CommitmentTransaction, CommitmentTransactionV2, CommitmentV2WithMetadata,
+                SystemLedger, SystemTransactionLedger,
+            };
+
+            let (_dir, db) = open_consensus_db();
+            let commit_tx =
+                CommitmentTransaction::V2(CommitmentV2WithMetadata::new(CommitmentTransactionV2 {
+                    id: H256::random(),
+                    ..Default::default()
+                }));
+            let commit_id = commit_tx.id();
+
+            // Bare IrysCommitments row without canonical metadata/MBH is NOT migrated.
+            db.update(|tx| -> Result<(), DatabaseError> {
+                insert_commitment_tx(tx, &commit_tx)
+                    .map_err(|e| DatabaseError::Other(e.to_string()))
+            })??;
+            assert!(!db.view_eyre(|tx| is_commitment_tx_canonically_migrated(tx, &commit_id))?);
+
+            // Canonical metadata + MBH + block header carrying the commitment IS migrated.
+            db.update(|tx| -> Result<(), DatabaseError> {
+                let mut header = IrysBlockHeader::new_mock_header();
+                header.height = 3;
+                header.block_hash = H256::random();
+                header.system_ledgers = vec![SystemTransactionLedger {
+                    ledger_id: u32::from(SystemLedger::Commitment),
+                    tx_ids: H256List(vec![commit_id]),
+                }];
+                insert_block_header(tx, &header)
+                    .map_err(|e| DatabaseError::Other(e.to_string()))?;
+                tx.put::<MigratedBlockHashes>(3, header.block_hash)?;
+                crate::db_index::set_commitment_tx_included_height(tx, &commit_id, 3)
+            })??;
+            assert!(db.view_eyre(|tx| is_commitment_tx_canonically_migrated(tx, &commit_id))?);
+
+            // After MBH truncation, orphaned row is NOT migrated.
+            db.update(|tx| -> Result<(), DatabaseError> {
+                tx.delete::<MigratedBlockHashes>(3, None)?;
+                Ok(())
+            })??;
+            assert!(!db.view_eyre(|tx| is_commitment_tx_canonically_migrated(tx, &commit_id))?);
             Ok(())
         }
     }

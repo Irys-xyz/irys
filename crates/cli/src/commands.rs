@@ -204,12 +204,15 @@ pub(crate) async fn run(args: IrysCli) -> eyre::Result<()> {
         }
         Commands::RollbackBlocks { mode } => {
             let node_config: NodeConfig = load_config()?;
+            let num_blocks_in_epoch = node_config.consensus_config().epoch.num_blocks_in_epoch;
             let db = cli_init_irys_db(DatabaseEnvKind::RW)?;
 
             let block_index = irys_domain::BlockIndex::new(&node_config, db.clone())?;
 
-            let latest = block_index.latest_height();
-            let num = block_index.num_blocks();
+            let Some(latest) = block_index.try_latest_height()? else {
+                warn!("Block index is empty; nothing to roll back");
+                return Ok(());
+            };
 
             let target_height = match mode {
                 RollbackMode::ToBlock { target } => match parse_rollback_target(&target)? {
@@ -224,19 +227,9 @@ pub(crate) async fn run(args: IrysCli) -> eyre::Result<()> {
                         height
                     }
                     RollbackTarget::Hash(hash) => {
-                        let mut found_height = None;
-                        for h in 0..num {
-                            if let Some(item) = block_index.get_item(h)
-                                && item.block_hash == hash
-                            {
-                                found_height = Some(h);
-                                break;
-                            }
-                        }
-                        let height = found_height.ok_or_eyre(format!(
-                            "Unable to find block {} in the block index",
-                            hash
-                        ))?;
+                        let height = find_block_height_by_hash(&db, latest, hash)?.ok_or_eyre(
+                            format!("Unable to find block {} in the block index", hash),
+                        )?;
                         info!("Found block {} at height {}", &hash, &height);
                         height
                     }
@@ -245,13 +238,20 @@ pub(crate) async fn run(args: IrysCli) -> eyre::Result<()> {
             };
 
             let remove_count = latest.saturating_sub(target_height);
+            if remove_count == 0 {
+                info!(
+                    "Block index is already at target height {}; nothing to roll back",
+                    target_height
+                );
+                return Ok(());
+            }
 
             info!(
                 "Old height: {}, target height: {} - removing {} blocks",
                 latest, target_height, remove_count
             );
 
-            rollback_block_index_to(&db, &block_index, target_height, latest)?;
+            rollback_block_index_to(&db, target_height, num_blocks_in_epoch)?;
 
             info!("Rollback complete. New tip is at height {}", target_height);
             Ok(())
@@ -480,24 +480,56 @@ pub(crate) async fn run(args: IrysCli) -> eyre::Result<()> {
     }
 }
 
-/// Truncates the block index and deletes block headers above `target_height` in
-/// a single consensus DB transaction, deleting the `FinalizedBlock` record when
-/// `target_height` rolls back below it.
+fn find_block_height_by_hash(
+    db: &irys_database::DatabaseProvider,
+    latest: u64,
+    hash: irys_types::BlockHash,
+) -> eyre::Result<Option<u64>> {
+    use irys_database::db::IrysDatabaseExt as _;
+
+    db.view_eyre(|tx| {
+        for h in 0..=latest {
+            if irys_database::block_index_hash_by_height(tx, h)? == Some(hash) {
+                return Ok(Some(h));
+            }
+        }
+        Ok(None)
+    })
+}
+
+/// Truncates the block index, clears canonical tx metadata and orphaned
+/// tx/commitment header rows, and deletes block headers above `target_height`
+/// in a single consensus DB transaction, deleting the `FinalizedBlock` record
+/// when `target_height` rolls back below it.
 fn rollback_block_index_to(
     db: &irys_database::DatabaseProvider,
-    block_index: &irys_domain::BlockIndex,
     target_height: u64,
-    latest: u64,
+    num_blocks_in_epoch: u64,
 ) -> eyre::Result<()> {
     use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
     use irys_database::scoped_tx::{Consensus, begin_scoped_rw};
 
     let rw_tx = begin_scoped_rw::<Consensus>(db.consensus().as_ref())?;
 
+    let Some(latest) = irys_database::block_index_latest_height(&rw_tx)? else {
+        warn!("Block index is empty; skipping rollback without touching FinalizedBlock");
+        return Ok(());
+    };
+    if target_height >= latest {
+        warn!(
+            "Block index is at {}, not above target height {}; skipping rollback",
+            latest, target_height
+        );
+        return Ok(());
+    }
+
     for h in (target_height + 1)..=latest {
-        if let Some(item) = block_index.get_item(h) {
-            info!("Removing block {}@{}", &item.block_hash, h);
-            rw_tx.delete::<irys_database::tables::IrysBlockHeaders>(item.block_hash, None)?;
+        if let Some(block_hash) = irys_database::block_index_hash_by_height(&rw_tx, h)? {
+            info!("Removing block {}@{}", &block_hash, h);
+            if let Some(header) = irys_database::block_header_by_hash(&rw_tx, &block_hash, false)? {
+                irys_database::clear_orphaned_block_tx_state(&rw_tx, &header, num_blocks_in_epoch)?;
+            }
+            rw_tx.delete::<irys_database::tables::IrysBlockHeaders>(block_hash, None)?;
         }
     }
 
@@ -589,8 +621,12 @@ mod tests {
     #[test]
     fn rollback_below_finalized_deletes_finalized_record_and_truncates_index() {
         let (_dir, db, block_index, headers) = setup_index_with_finalized(5, 3);
+        let num_blocks_in_epoch = NodeConfig::testing()
+            .consensus_config()
+            .epoch
+            .num_blocks_in_epoch;
 
-        rollback_block_index_to(&db, &block_index, 2, 5).expect("rollback below finalized");
+        rollback_block_index_to(&db, 2, num_blocks_in_epoch).expect("rollback below finalized");
 
         assert_eq!(block_index.latest_height(), 2);
         assert!(block_index.get_item(3).is_none());
@@ -616,8 +652,12 @@ mod tests {
     #[test]
     fn rollback_to_finalized_height_preserves_finalized_record() {
         let (_dir, db, block_index, headers) = setup_index_with_finalized(5, 3);
+        let num_blocks_in_epoch = NodeConfig::testing()
+            .consensus_config()
+            .epoch
+            .num_blocks_in_epoch;
 
-        rollback_block_index_to(&db, &block_index, 3, 5).expect("rollback to finalized");
+        rollback_block_index_to(&db, 3, num_blocks_in_epoch).expect("rollback to finalized");
 
         assert_eq!(block_index.latest_height(), 3);
         assert!(block_index.get_item(4).is_none());
@@ -628,6 +668,198 @@ mod tests {
                 block_hash: headers[3].block_hash,
             }),
             "rolling back to finalized height must keep FinalizedBlock"
+        );
+    }
+
+    /// Regression test for MC-003 (CLI): `rollback_block_index_to` clears orphaned
+    /// tx metadata and deletes orphaned `IrysDataTxHeaders` / `IrysCommitments` in
+    /// the same transaction as index truncation, while preserving canonical Submit
+    /// headers (for Publish-only rollbacks) and canonical commitments re-listed in
+    /// rolled-back epoch rollup blocks.
+    #[test]
+    fn rollback_clears_orphaned_tx_metadata_and_headers_preserving_canonical() {
+        use irys_database::{
+            commitment_tx_by_txid, get_commitment_tx_metadata, get_data_tx_metadata,
+            insert_commitment_tx, insert_tx_header, set_commitment_tx_included_height,
+            set_data_tx_included_height, set_data_tx_promoted_height, tx_header_by_txid,
+        };
+        use irys_types::{
+            CommitmentTransaction, CommitmentTransactionV2, CommitmentV2WithMetadata, DataLedger,
+            DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
+            DataTransactionLedger, DataTransactionMetadata, H256List, SystemLedger,
+            SystemTransactionLedger,
+        };
+
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+        let db = DatabaseProvider::for_testing(
+            &node_config.base_directory,
+            &node_config.irys_cache_data_dir(),
+        )
+        .expect("open test db");
+        let block_index = BlockIndex::new_for_testing(db.clone());
+        let num_blocks_in_epoch = 4_u64;
+
+        let make_tx = |id: H256, ledger: DataLedger| {
+            DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1 {
+                    id,
+                    ledger_id: u32::from(ledger),
+                    ..Default::default()
+                },
+                metadata: DataTransactionMetadata::new(),
+            })
+        };
+        let make_commit = |id: H256| {
+            CommitmentTransaction::V2(CommitmentV2WithMetadata::new(CommitmentTransactionV2 {
+                id,
+                ..Default::default()
+            }))
+        };
+
+        let kept_submit = make_tx(H256::random(), DataLedger::Publish);
+        let orphan_submit = make_tx(H256::random(), DataLedger::Submit);
+        let kept_commit = make_commit(H256::random());
+        let orphan_commit = make_commit(H256::random());
+
+        let ledger_entry = |ledger: DataLedger, ids: Vec<H256>| DataTransactionLedger {
+            ledger_id: u32::from(ledger),
+            tx_root: H256::zero(),
+            tx_ids: H256List(ids),
+            total_chunks: 0,
+            expires: None,
+            proofs: None,
+            required_proof_count: None,
+        };
+
+        for height in 0..=4_u64 {
+            let mut header = IrysBlockHeader::default();
+            header.height = height;
+            header.block_hash = H256::from_low_u64_be(height + 10);
+            if height == 1 {
+                header.data_ledgers = vec![ledger_entry(DataLedger::Submit, vec![kept_submit.id])];
+                header.system_ledgers = vec![SystemTransactionLedger {
+                    ledger_id: u32::from(SystemLedger::Commitment),
+                    tx_ids: H256List(vec![kept_commit.id()]),
+                }];
+            } else if height == 3 {
+                header.data_ledgers = vec![
+                    ledger_entry(DataLedger::Publish, vec![kept_submit.id]),
+                    ledger_entry(DataLedger::Submit, vec![orphan_submit.id]),
+                ];
+                header.system_ledgers = vec![SystemTransactionLedger {
+                    ledger_id: u32::from(SystemLedger::Commitment),
+                    tx_ids: H256List(vec![orphan_commit.id()]),
+                }];
+            } else if height == 4 {
+                // Non-genesis epoch rollup block re-listing `kept_commit`.
+                header.system_ledgers = vec![SystemTransactionLedger {
+                    ledger_id: u32::from(SystemLedger::Commitment),
+                    tx_ids: H256List(vec![kept_commit.id()]),
+                }];
+            }
+
+            db.update_eyre_at("seed_block", |tx| insert_block_header(tx, &header))
+                .expect("insert header");
+            block_index
+                .push_item(
+                    &irys_types::BlockIndexItem {
+                        block_hash: header.block_hash,
+                        num_ledgers: 0,
+                        ledgers: vec![],
+                    },
+                    height,
+                )
+                .expect("push block index item");
+        }
+
+        db.update_eyre_at("seed_txs", |tx| {
+            insert_tx_header(tx, &kept_submit)?;
+            insert_tx_header(tx, &orphan_submit)?;
+            insert_commitment_tx(tx, &kept_commit)?;
+            insert_commitment_tx(tx, &orphan_commit)?;
+            set_data_tx_included_height(tx, &kept_submit.id, 1)?;
+            set_data_tx_promoted_height(tx, &kept_submit.id, 3)?;
+            set_data_tx_included_height(tx, &orphan_submit.id, 3)?;
+            set_commitment_tx_included_height(tx, &kept_commit.id(), 1)?;
+            set_commitment_tx_included_height(tx, &orphan_commit.id(), 3)?;
+            Ok(())
+        })
+        .expect("seed txs");
+
+        rollback_block_index_to(&db, 2, num_blocks_in_epoch).expect("rollback to height 2");
+
+        assert_eq!(block_index.try_latest_height().expect("latest"), Some(2));
+        db.view_eyre(|tx| {
+            assert!(get_data_tx_metadata(tx, &orphan_submit.id)?.is_none());
+            assert!(tx_header_by_txid(tx, &orphan_submit.id)?.is_none());
+            assert!(get_commitment_tx_metadata(tx, &orphan_commit.id())?.is_none());
+            assert!(commitment_tx_by_txid(tx, &orphan_commit.id())?.is_none());
+
+            let kept_meta = get_data_tx_metadata(tx, &kept_submit.id)?
+                .expect("canonical Submit metadata preserved");
+            assert_eq!(kept_meta.included_height, Some(1));
+            assert_eq!(kept_meta.promoted_height, None);
+            assert!(tx_header_by_txid(tx, &kept_submit.id)?.is_some());
+
+            let kept_commit_meta = get_commitment_tx_metadata(tx, &kept_commit.id())?
+                .expect("canonical commitment metadata preserved across epoch rollup");
+            assert_eq!(kept_commit_meta.included_height, Some(1));
+            assert!(commitment_tx_by_txid(tx, &kept_commit.id())?.is_some());
+            Ok(())
+        })
+        .expect("verify rolled-back tx state");
+    }
+
+    /// Regression test for MC-035: rolling back an empty index or a no-op target
+    /// (`target_height >= latest`) must never delete `FinalizedBlock`.
+    #[test]
+    fn rollback_noop_and_empty_index_preserve_finalized_block() {
+        let num_blocks_in_epoch = NodeConfig::testing()
+            .consensus_config()
+            .epoch
+            .num_blocks_in_epoch;
+
+        // Case 1: Empty block index with a stored FinalizedBlock record.
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+        let empty_db = DatabaseProvider::for_testing(
+            &node_config.base_directory,
+            &node_config.irys_cache_data_dir(),
+        )
+        .expect("open empty db");
+        let stored_finalized = FinalizedBlock {
+            height: 3,
+            block_hash: H256::from_low_u64_be(99),
+        };
+        empty_db
+            .update_eyre_at("seed_finalized", |tx| {
+                advance_finalized_block(tx, &stored_finalized)
+            })
+            .expect("store finalized");
+
+        rollback_block_index_to(&empty_db, 0, num_blocks_in_epoch)
+            .expect("empty-index rollback is a safe no-op");
+        assert_eq!(
+            empty_db.view_eyre(finalized_block).expect("read finalized"),
+            Some(stored_finalized),
+            "empty index must not delete FinalizedBlock"
+        );
+
+        // Case 2: Non-empty index where target_height >= latest.
+        let (_dir2, db, block_index, headers) = setup_index_with_finalized(5, 3);
+        rollback_block_index_to(&db, 5, num_blocks_in_epoch)
+            .expect("no-op rollback at current tip");
+        assert_eq!(block_index.try_latest_height().expect("latest"), Some(5));
+        assert_eq!(
+            db.view_eyre(finalized_block).expect("read finalized"),
+            Some(FinalizedBlock {
+                height: 3,
+                block_hash: headers[3].block_hash,
+            }),
+            "no-op rollback must not touch FinalizedBlock"
         );
     }
 }

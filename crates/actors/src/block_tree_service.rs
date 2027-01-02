@@ -1236,6 +1236,10 @@ impl BlockTreeServiceInner {
             "block_tree.transition: mark_tip"
         );
         if !changed {
+            eyre::ensure!(
+                !needs_index_rollback,
+                "mark_tip returned false for {candidate} after network-partition index rollback to height {fork_height}"
+            );
             return Ok(None);
         }
 
