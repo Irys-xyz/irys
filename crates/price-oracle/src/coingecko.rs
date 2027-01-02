@@ -20,6 +20,7 @@ use std::{collections::HashMap, sync::Arc};
 pub struct CoinGeckoOracle {
     client: Client,
     api_key: String,
+    api_key_header: HeaderName,
     coin_id: String,
     url: Arc<String>,
 }
@@ -27,17 +28,27 @@ pub struct CoinGeckoOracle {
 impl CoinGeckoOracle {
     #[must_use]
     pub fn new(api_key: String, coin_id: String, use_demo_api: bool) -> Self {
-        let client = crate::build_http_client();
         let base_url = if use_demo_api {
             "https://api.coingecko.com/api/v3"
         } else {
             "https://pro-api.coingecko.com/api/v3"
         };
         let url = format!("{base_url}/simple/price");
+        Self::new_with_url(api_key, coin_id, use_demo_api, url)
+    }
+
+    fn new_with_url(api_key: String, coin_id: String, use_demo_api: bool, url: String) -> Self {
+        let client = crate::build_http_client();
+        let api_key_header = if use_demo_api {
+            HeaderName::from_static("x-cg-demo-api-key")
+        } else {
+            HeaderName::from_static("x-cg-pro-api-key")
+        };
 
         Self {
             client,
             api_key,
+            api_key_header,
             coin_id,
             url: Arc::new(url),
         }
@@ -47,13 +58,8 @@ impl CoinGeckoOracle {
     pub async fn current_price(&self) -> eyre::Result<CoinGeckoQuote> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let header_name = if self.url.starts_with("https://api.coingecko.com") {
-            HeaderName::from_static("x-cg-demo-api-key")
-        } else {
-            HeaderName::from_static("x-cg-pro-api-key")
-        };
         headers.insert(
-            header_name,
+            self.api_key_header.clone(),
             HeaderValue::from_str(&self.api_key).context("invalid API key header value")?,
         );
 
@@ -130,6 +136,7 @@ struct SimplePriceData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
     use rust_decimal_macros::dec;
     use std::collections::HashMap;
 
@@ -148,5 +155,41 @@ mod tests {
         assert_eq!(entry.last_updated_at, Some(1711356300));
         let amount = Amount::<(IrysPrice, Usd)>::token(entry.usd).unwrap();
         assert_eq!(amount.token_to_decimal().unwrap(), dec!(67187.3358936566));
+    }
+
+    #[rstest]
+    #[case::found_pro("302 Found", false)]
+    #[case::found_demo("302 Found", true)]
+    #[case::temporary_redirect_pro("307 Temporary Redirect", false)]
+    #[case::temporary_redirect_demo("307 Temporary Redirect", true)]
+    #[tokio::test]
+    async fn current_price_rejects_redirects_without_leaking_api_key(
+        #[case] status_line: &'static str,
+        #[case] use_demo_api: bool,
+    ) {
+        let now = UnixTimestamp::now().expect("system clock").as_secs();
+        let forged_quote = format!(r#"{{"irys":{{"usd":999.0,"last_updated_at":{now}}}}}"#);
+        let pair = crate::test_http::RedirectPair::spawn(status_line, forged_quote).await;
+        let oracle = CoinGeckoOracle::new_with_url(
+            "secret-coingecko-key".to_owned(),
+            "irys".to_owned(),
+            use_demo_api,
+            pair.origin_url.clone(),
+        );
+
+        let err = oracle
+            .current_price()
+            .await
+            .expect_err("redirect must be rejected");
+        assert!(
+            err.to_string()
+                .contains("CoinGecko API returned HTTP status"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(pair.target_hits(), 0, "redirect target must not be queried");
+        assert!(
+            pair.target_requests().is_empty(),
+            "API-key header must never be forwarded"
+        );
     }
 }

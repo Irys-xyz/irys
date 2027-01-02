@@ -5707,7 +5707,7 @@ pub async fn data_txs_are_valid(
         // Enforce data availability by verifying ingress proofs with the actual chunks
         // possible future improvements: refresh peer list on failure of all 5, try peers concurrently
         if config.consensus.enable_full_ingress_proof_validation {
-            let client = reqwest::Client::new();
+            let client = ingress_proof_chunk_http_client();
 
             // Fetch active peers once outside the chunk loop (take up to 5)
             let api_addrs: Vec<_> = {
@@ -6543,6 +6543,14 @@ pub(crate) fn required_ingress_proofs_total(
     let configured = hardforks.number_of_ingress_proofs_total_at(timestamp);
     let stakes = u8::try_from(epoch_snapshot.active_stake_count()).unwrap_or(u8::MAX);
     configured.min(stakes.max(1))
+}
+
+fn ingress_proof_chunk_http_client() -> reqwest::Client {
+    // Never follow redirects from untrusted peers during ingress-proof validation.
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Failed to create HTTP client")
 }
 
 #[cfg(test)]
@@ -12675,5 +12683,74 @@ mod tests {
 
         v1.system_ledgers = vec![entry(0), entry(0)];
         assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[rstest::rstest]
+    #[case::found("302 Found", reqwest::StatusCode::FOUND)]
+    #[case::temporary_redirect("307 Temporary Redirect", reqwest::StatusCode::TEMPORARY_REDIRECT)]
+    #[tokio::test]
+    async fn ingress_proof_chunk_http_client_does_not_follow_redirects(
+        #[case] status_line: &'static str,
+        #[case] expected_status: reqwest::StatusCode,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_url = format!("http://{target_addr}/chunk");
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = target_listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _read = sock.read(&mut buf).await;
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                if sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let _shutdown = sock.shutdown().await;
+                }
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+        let origin_addr = origin_listener.local_addr().expect("origin addr");
+        let origin_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin_listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _read = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                if sock.write_all(resp.as_bytes()).await.is_ok() {
+                    let _shutdown = sock.shutdown().await;
+                }
+            }
+        });
+
+        let client = ingress_proof_chunk_http_client();
+        let resp = client
+            .get(format!(
+                "http://{origin_addr}/v1/chunk/data-commitment/0/0/0"
+            ))
+            .send()
+            .await
+            .expect("origin request succeeds");
+        assert_eq!(resp.status(), expected_status);
+        assert!(!resp.status().is_success());
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        origin_task.abort();
+        target_task.abort();
     }
 }

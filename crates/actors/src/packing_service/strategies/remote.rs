@@ -195,10 +195,15 @@ impl RemotePackingStrategy {
 
         // Check connectivity
         debug!("Attempting to connect to remote packing host {}", &v1_url);
-        if let Err(e) = client.get(format!("{}/info", v1_url)).send().await {
+        let info_response = client
+            .get(format!("{}/info", v1_url))
+            .send()
+            .await
+            .map_err(|e| format!("Unable to connect to remote packing host {} - {}", url, e))?;
+        if !info_response.status().is_success() {
             return Err(format!(
-                "Unable to connect to remote packing host {} - {}",
-                url, e
+                "Remote packing host {v1_url} /info returned HTTP {}",
+                info_response.status()
             ));
         }
 
@@ -222,14 +227,14 @@ impl RemotePackingStrategy {
             .await
             .map_err(|e| format!("Error sending packing request to {} - {}", v1_url, e))?;
 
-        // An error status still has a body. Do not pack those bytes.
-        let response = response.error_for_status().map_err(|e| {
-            let status = match e.status() {
-                Some(status) => status.to_string(),
-                None => e.to_string(),
-            };
-            format!("Remote packing host {v1_url} returned HTTP {status}")
-        })?;
+        // Reject any non-2xx status (including 3xx redirects, which `error_for_status`
+        // accepts) so a redirect or error body is never persisted as entropy.
+        if !response.status().is_success() {
+            return Err(format!(
+                "Remote packing host {v1_url} returned HTTP {}",
+                response.status()
+            ));
+        }
 
         let stream = response.bytes_stream();
 
@@ -1042,6 +1047,129 @@ mod short_stream_tests {
         assert!(
             matches!(result, Ok(Err(_))),
             "a long-range dribble must fail inside the capped budget, got {result:?}"
+        );
+    }
+
+    fn spawn_redirect_packing_pair(
+        redirect_status: &'static str,
+        redirect_info: bool,
+        redirect_body: Vec<u8>,
+    ) -> (SocketAddr, Arc<AtomicUsize>) {
+        let (target_listener, target_addr) = bind_local("bind redirect target");
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+        std::thread::spawn(move || {
+            serve_for(
+                target_listener,
+                Duration::from_secs(5),
+                move |mut stream| {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0_u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let body = [0xEE_u8; 32];
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                },
+            );
+        });
+
+        let (origin_listener, origin_addr) = bind_local("bind redirect origin");
+        std::thread::spawn(move || {
+            serve_for(
+                origin_listener,
+                Duration::from_secs(5),
+                move |mut stream| {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0_u8; 1024];
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while std::time::Instant::now() < deadline {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if request_complete(&buf) {
+                                    break;
+                                }
+                            }
+                            Err(err)
+                                if err.kind() == std::io::ErrorKind::WouldBlock
+                                    || err.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let is_pack = text.contains("POST /v1/pack");
+                    if (redirect_info && !is_pack) || (!redirect_info && is_pack) {
+                        let path = if is_pack { "/v1/pack" } else { "/v1/info" };
+                        let head = format!(
+                            "HTTP/1.1 {redirect_status}\r\nLocation: http://{target_addr}{path}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            redirect_body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&redirect_body);
+                    } else {
+                        let head =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(head.as_bytes());
+                    }
+                },
+            );
+        });
+
+        (origin_addr, target_hits)
+    }
+
+    #[rstest::rstest]
+    #[case::pack_302("302 Found", false)]
+    #[case::pack_307("307 Temporary Redirect", false)]
+    #[case::info_302("302 Found", true)]
+    #[case::info_307("307 Temporary Redirect", true)]
+    #[test_log::test(tokio::test)]
+    async fn remote_pack_rejects_redirects_and_writes_no_entropy(
+        #[case] status_line: &'static str,
+        #[case] redirect_info: bool,
+    ) {
+        let (_tmp, config, module, hash) = test_module("remote_redirect");
+        // Include a full chunk-sized body on the 3xx response to verify 3xx
+        // payloads are never streamed into StorageModule.
+        let (origin_addr, target_hits) =
+            spawn_redirect_packing_pair(status_line, redirect_info, vec![0xCC; 32]);
+
+        let result = pack_with_timeout(
+            origin_addr,
+            config,
+            &module,
+            hash,
+            Some(Duration::from_secs(2)),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "redirect response ({status_line}, info={redirect_info}) must fail, got {result:?}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
+        assert_eq!(
+            module.get_chunk_type(&PartitionChunkOffset(0)),
+            Some(ChunkType::Uninitialized),
+            "no redirected or 3xx bytes may be persisted as entropy"
         );
     }
 
