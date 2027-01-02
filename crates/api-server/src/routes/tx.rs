@@ -534,7 +534,7 @@ fn build_tx_receipt(
             ledger_entry,
             tx,
             leaf_index,
-            geometry.chunk_size(),
+            &geometry,
             leaves,
         ) {
             Some(built) => built,
@@ -603,7 +603,7 @@ fn try_saved_tx_root_proof(
     ledger_entry: &DataTransactionLedger,
     tx: &DataTransactionHeader,
     leaf_index: usize,
-    chunk_size: u64,
+    geometry: &irys_types::data_tree::Geometry,
     leaves: &[TxRootLeaf],
 ) -> Option<BuiltTxRootProof> {
     let result: eyre::Result<BuiltTxRootProof> = (|| {
@@ -616,7 +616,7 @@ fn try_saved_tx_root_proof(
         let expected_leaf = DataTransactionLedger::tx_root_leaves(
             ledger_entry.ledger_id,
             std::slice::from_ref(tx),
-            chunk_size,
+            geometry,
         )?;
         eyre::ensure!(
             leaves.get(leaf_index) == expected_leaf.first(),
@@ -657,15 +657,12 @@ fn tx_root_proof_from_headers(
     leaf_index: usize,
     geometry: Geometry,
 ) -> Result<BuiltTxRootProof, ApiError> {
-    let (tx_root, tx_proof, chunk_total) = build_tx_root_proof(
-        ledger_entry.ledger_id,
-        headers,
-        leaf_index,
-        geometry.chunk_size(),
-    )
-    .map_err(|error| ApiError::Internal {
-        err: format!("cannot build transaction path: {error}"),
-    })?;
+    let (tx_root, tx_proof, chunk_total) =
+        build_tx_root_proof(ledger_entry.ledger_id, headers, leaf_index, &geometry).map_err(
+            |error| ApiError::Internal {
+                err: format!("cannot build transaction path: {error}"),
+            },
+        )?;
     if tx_root != ledger_entry.tx_root {
         return Err(ApiError::Internal {
             err: String::from("rebuilt transaction root does not match the block header"),
@@ -1728,6 +1725,17 @@ mod tests {
         .expect("tx write");
     }
 
+    fn single_submit_tx_root(tx_header: &DataTransactionHeader) -> H256 {
+        build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(tx_header),
+            0,
+            &Geometry::TESTING,
+        )
+        .expect("one-chunk root")
+        .0
+    }
+
     /// Populate a 2-block migrated Submit chain (height 0 -> height 1) with a
     /// valid one-chunk tx_root and custom `header_total_chunks` on block 1.
     fn setup_migrated_submit_receipt(
@@ -1736,13 +1744,7 @@ mod tests {
     ) -> (DatabaseProvider, irys_testing_utils::tempfile::TempDir) {
         let (db, tmp) = open_db();
         let tx_header = make_tx(tx_id, H256::repeat_byte(0x22), 32);
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(&tx_header);
         let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
         let mut inclusion = signed_block(
             1,
@@ -2132,13 +2134,7 @@ mod tests {
         tx_header: &DataTransactionHeader,
     ) -> H256 {
         let tx_id = tx_header.id;
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(tx_header);
         let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
         let mut inclusion =
             signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
@@ -2639,13 +2635,7 @@ mod tests {
         let (db, _tmp) = open_db();
         let tx_id = H256::repeat_byte(0x91);
         let tx_header = make_tx(tx_id, H256::repeat_byte(0x22), 32);
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(&tx_header);
         let mut parent = IrysBlockHeader::new_mock_header();
         parent.height = 0;
         parent.test_sign();
@@ -2694,13 +2684,7 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(&tx_header);
         let parent = signed_v2_block(
             0,
             H256::zero(),
@@ -2774,13 +2758,7 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let (tx_root, _, _) = build_tx_root_proof(
-            u32::from(DataLedger::Submit),
-            std::slice::from_ref(&tx_header),
-            0,
-            32,
-        )
-        .expect("one-chunk root");
+        let tx_root = single_submit_tx_root(&tx_header);
         let genesis = signed_v2_block(
             0,
             H256::zero(),
@@ -2844,8 +2822,10 @@ mod tests {
         let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
         let submit = DataLedger::Submit.get_id();
         let (tx_root, total_width) =
-            DataTransactionLedger::compute_tx_root_and_width(submit, &txs, cs).expect("tx_root");
-        let leaves = DataTransactionLedger::tx_root_leaves(submit, &txs, cs).expect("leaves");
+            DataTransactionLedger::compute_tx_root_and_width(submit, &txs, &geometry)
+                .expect("tx_root");
+        let leaves =
+            DataTransactionLedger::tx_root_leaves(submit, &txs, &geometry).expect("leaves");
 
         let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
         let mut inclusion = signed_block(
@@ -2988,12 +2968,15 @@ mod tests {
             DataTransactionLedger::compute_tx_root_and_width(
                 submit,
                 std::slice::from_ref(&singleton_tx),
-                cs,
+                &geometry,
             )
             .expect("singleton tx_root");
-        let singleton_leaves =
-            DataTransactionLedger::tx_root_leaves(submit, std::slice::from_ref(&singleton_tx), cs)
-                .expect("singleton leaves");
+        let singleton_leaves = DataTransactionLedger::tx_root_leaves(
+            submit,
+            std::slice::from_ref(&singleton_tx),
+            &geometry,
+        )
+        .expect("singleton leaves");
         let mut singleton_block = signed_block(
             2,
             block_hash,
@@ -3030,7 +3013,7 @@ mod tests {
                 singleton_ledger_entry,
                 &singleton_tx,
                 0,
-                cs,
+                &geometry,
                 &wrong_smaller,
             )
             .is_none(),
@@ -3160,11 +3143,13 @@ mod tests {
         previous_total_chunks: u64,
         txs: &[DataTransactionHeader],
     ) -> (IrysBlockHeader, IrysBlockHeader, u64) {
-        let cs = Geometry::TESTING.chunk_size();
         let tx_ids: Vec<H256> = txs.iter().map(|tx| tx.id).collect();
-        let (tx_root, total_width) =
-            DataTransactionLedger::compute_tx_root_and_width(u32::from(ledger), txs, cs)
-                .expect("tx_root");
+        let (tx_root, total_width) = DataTransactionLedger::compute_tx_root_and_width(
+            u32::from(ledger),
+            txs,
+            &Geometry::TESTING,
+        )
+        .expect("tx_root");
         let parent = signed_four_ledger_v2_block(
             0,
             H256::zero(),
@@ -3316,7 +3301,8 @@ mod tests {
             ),
             make_ledger_tx(ledger, H256::repeat_byte(0x53), H256::repeat_byte(0xC3), cs),
         ];
-        let leaves = DataTransactionLedger::tx_root_leaves(ledger_id, &txs, cs).expect("leaves");
+        let leaves =
+            DataTransactionLedger::tx_root_leaves(ledger_id, &txs, &geometry).expect("leaves");
         let (parent, inclusion, _) = signed_four_ledger_v2_pair(ledger, 0, &txs);
         let block_hash = inclusion.block_hash();
 
@@ -3785,8 +3771,8 @@ mod tests {
         // `total_chunks` (shifting an unvalidated offset into expired slot 0)
         // must be rejected before checking expiry, falling back to tx headers
         // and still serving the live slot 1 range with 200 OK.
-        let mut corrupt_leaves =
-            DataTransactionLedger::tx_root_leaves(ledger_id, &txs, cs).expect("saved leaves");
+        let mut corrupt_leaves = DataTransactionLedger::tx_root_leaves(ledger_id, &txs, &geometry)
+            .expect("saved leaves");
         corrupt_leaves[0].width = 1;
         corrupt_leaves[1].width = 5;
         let corrupt_total = corrupt_leaves[0].width + corrupt_leaves[1].width;

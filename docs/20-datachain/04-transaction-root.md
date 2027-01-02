@@ -28,15 +28,17 @@ For transaction `tx` in `ledger_id`, define:
 entry = tagged_hash("irys/l1/tx-root/v1/tx-entry",
   be32(ledger_id)
   || tx.id[32]
-  || data_root[32]
+  || data_commitment[32]
   || be64(data_size)
   || be64(prefix_size)
   || u8(metadata_format))
 ```
 
+where `data_commitment = data_commitment(geometry, data_root, data_size)`.
 The message is 85 bytes. The tagged hash uses the BIP-340 construction from
 the data-tree spec. The ledger ID makes Submit and Publish entries different.
-The chunk size is trusted consensus geometry. It is not part of this message.
+The consensus geometry (`chunk_size` and `segments_per_chunk`) comes from
+trusted configuration and is bound into `data_commitment`.
 
 ## Prefix commitment decision
 
@@ -46,7 +48,7 @@ The data tree already commits to these bytes. The node did not check
 `prefix_hash` against the data. Thus, this field was a second commitment from
 the signer, and it could disagree with the data permanently.
 
-The tx entry binds `data_root`, `data_size`, and `prefix_size`. A
+The tx entry binds `data_commitment`, `data_size`, and `prefix_size`. A
 transaction receipt proves this entry's inclusion. It does not prove the data
 content. A reader can fetch chunks separately and check them against the data
 tree with their data paths.
@@ -126,7 +128,7 @@ recomputes `tx_root_count_root(inner_root, N) == tx_root`, and returns
 `start` to equal the trusted block-relative offset.
 
 Geometry always comes from a trusted source. A proof does not select the
-chunk size.
+geometry.
 
 ## Range guarantee
 
@@ -254,8 +256,9 @@ verifier does these steps:
    block hash.
 3. Require `proof.leafIndex < proof.leafCount` (`TxReceiptError::InvalidLeafHints`
    if `leafIndex >= leafCount`).
-4. Open `txPath` against `tx_root` with the proof's `leafIndex`, `leafCount`,
-   transaction fields, and the trusted geometry's chunk size to obtain
+4. Derive `data_commitment(geometry, data_root, data_size)` and open `txPath`
+   against `tx_root` with the proof's `leafIndex`, `leafCount`, transaction
+   fields, and the trusted `Geometry` to obtain
    `(block_chunk_range, total_width)`.
 5. Derive `previous_total_chunks = total_chunks - total_width` with checked
    subtraction (`BlockChunksExceedTotal` if `total_width > total_chunks`). The

@@ -8,7 +8,8 @@
 
 use crate::header_commitment::{HeaderCommitment, block_hash_from_parts, data_ledger_hash};
 use crate::{
-    Base64, DataLedger, DataRoot, H256, IrysBlockHeader, string_u64, verify_tx_root_proof,
+    Base64, DataCommitment, DataLedger, DataRoot, H256, IrysBlockHeader, string_u64,
+    verify_tx_root_proof,
 };
 use alloy_primitives::ChainId;
 use irys_data_tree::{
@@ -210,6 +211,7 @@ pub struct VerifiedTxReceipt {
     ledger_id: u32,
     tx_id: H256,
     data_root: DataRoot,
+    data_commitment: DataCommitment,
     data_size: u64,
     prefix_size: u64,
     metadata_format: u8,
@@ -232,6 +234,10 @@ impl VerifiedTxReceipt {
 
     pub fn data_root(&self) -> DataRoot {
         self.data_root
+    }
+
+    pub const fn data_commitment(&self) -> DataCommitment {
+        self.data_commitment
     }
 
     pub fn data_size(&self) -> u64 {
@@ -372,11 +378,13 @@ pub fn verify_tx_receipt(
         usize::try_from(proof.leaf_index).expect("u32 fits in usize on supported targets");
     let leaf_count =
         usize::try_from(proof.leaf_count).expect("u32 fits in usize on supported targets");
-    // Open the leaf and bind every proof field, block width, and chunk position to `tx_root`.
+    // Open the leaf and bind every proof field, geometry (via DataCommitment),
+    // block width, and chunk position to `tx_root`.
+    let commitment = crate::data_tree::data_commitment(geometry, proof.data_root, proof.data_size);
     let tx_entry = TxRootEntry {
         ledger_id: proof.ledger_id,
         tx_id: proof.tx_id.0,
-        data_root: proof.data_root.0.0,
+        data_commitment: commitment.into(),
         data_size: proof.data_size,
         prefix_size: proof.prefix_size,
         metadata_format: proof.metadata_format,
@@ -413,6 +421,7 @@ pub fn verify_tx_receipt(
         ledger_id: proof.ledger_id,
         tx_id: proof.tx_id,
         data_root: proof.data_root,
+        data_commitment: commitment,
         data_size: proof.data_size,
         prefix_size: proof.prefix_size,
         metadata_format: proof.metadata_format,
@@ -424,10 +433,12 @@ pub fn verify_tx_receipt(
 /// Open the chunk roots in `proof` for `[chunk_start, chunk_end)`.
 ///
 /// This function does no I/O. `verified` must come from [`verify_tx_receipt`],
-/// which does not check `chunk_range`. The commitment is derived from this
-/// receipt's data root and data size under `geometry`. The proof's
-/// `chunk_start` and `chunk_end` are compared with the requested range. An
-/// empty or inverted range is rejected before the proof is opened.
+/// which does not check `chunk_range`. Verification checks the opened chunk
+/// roots against the [`DataCommitment`] authenticated during
+/// [`verify_tx_receipt`], so passing a different `geometry` (even with the same
+/// chunk size) is rejected. The proof's `chunk_start` and `chunk_end` are
+/// compared with the requested range. An empty or inverted range is rejected
+/// before the proof is opened.
 pub fn verify_chunk_range_proof(
     verified: &VerifiedTxReceipt,
     proof: &ChunkRangeProof,
@@ -452,11 +463,9 @@ pub fn verify_chunk_range_proof(
         });
     }
     let count = chunk_end - chunk_start;
-    let commitment =
-        crate::data_tree::data_commitment(geometry, verified.data_root, verified.data_size);
     let roots = irys_data_tree::verify_chunk_root_range(
         geometry,
-        &commitment.into(),
+        &verified.data_commitment.into(),
         verified.data_size,
         chunk_start,
         count,
@@ -566,8 +575,7 @@ mod tests {
             })
             .collect();
         let lid = u32::from(ledger);
-        let (tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(lid, &txs, geo.chunk_size()).unwrap();
+        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(lid, &txs, geo).unwrap();
         let dtl = DataTransactionLedger {
             ledger_id: lid,
             tx_root,
@@ -789,11 +797,11 @@ mod tests {
 
         // Root built with half-sized chunks fails RootMismatch under Mainnet.
         let f = Fixture::two();
-        let half = GEO.chunk_size() / 2;
+        let half_geo = Geometry::new(GEO.chunk_size() / 2, GEO.segments_per_chunk()).unwrap();
         let entries: Vec<_> = f
             .txs
             .iter()
-            .map(|t| DataTransactionLedger::tx_root_entry(f.receipt.proof.ledger_id, t, half))
+            .map(|t| DataTransactionLedger::tx_root_entry(f.receipt.proof.ledger_id, t, &half_geo))
             .collect();
         let tree = TxRootTree::<TxRootDomain>::from_entries(&entries).unwrap();
         let (_, mut r) = f.resigned(f.receipt.clone(), |h| {
@@ -801,6 +809,17 @@ mod tests {
         });
         r.proof.tx_path = Base64(tree.proof(0).unwrap().into_bytes());
         assert_root_mismatch(v_proof(&r, r.proof.block_hash));
+
+        // Same chunk_size but different segments_per_chunk fails RootMismatch at Layer 2
+        // because tx_root commits DataCommitment (which binds both chunk_size and segments_per_chunk).
+        let wrong_seg_geo = Geometry::new(GEO.chunk_size(), GEO.segments_per_chunk() / 2).unwrap();
+        assert_root_mismatch(verify_tx_receipt(
+            f.txs[0].id,
+            Submit,
+            &f.receipt.proof,
+            f.receipt.proof.block_hash,
+            &wrong_seg_geo,
+        ));
     }
 
     #[test]
@@ -1271,6 +1290,7 @@ mod tests {
             ledger_id: 0,
             tx_id: H256::repeat_byte(3),
             data_root: DataRoot(H256(*tree.data_root().as_bytes())),
+            data_commitment: tree.data_commitment().into(),
             data_size: tree.data_size(),
             prefix_size: 0,
             metadata_format: 0,
@@ -1411,8 +1431,18 @@ mod tests {
         // A 3-chunk tree vs 1-chunk size changes depth; verified receipt fixes exact size.
         let mut wrong_size = base_verified.clone();
         wrong_size.data_size = Geometry::TESTING.chunk_size();
+        wrong_size.data_commitment = crate::data_tree::data_commitment(
+            &Geometry::TESTING,
+            wrong_size.data_root,
+            wrong_size.data_size,
+        );
         let mut wrong_data_root = base_verified.clone();
         wrong_data_root.data_root = DataRoot(H256::repeat_byte(9));
+        wrong_data_root.data_commitment = crate::data_tree::data_commitment(
+            &Geometry::TESTING,
+            wrong_data_root.data_root,
+            wrong_data_root.data_size,
+        );
 
         let one_proof = chunk_proof(&tree, 0, 1);
         let other_proof = chunk_proof(&other, 0, 2);
@@ -1602,12 +1632,15 @@ mod tests {
             |running, _| irys_data_tree::node(&sibling, &running),
         );
         let geometry = Geometry::MAINNET;
+        let data_root = DataRoot(H256(*data_root.as_bytes()));
+        let data_size = geometry.max_data_size();
         let verified = VerifiedTxReceipt {
             block_hash: H256::zero(),
             ledger_id: 0,
             tx_id: H256::zero(),
-            data_root: DataRoot(H256(*data_root.as_bytes())),
-            data_size: geometry.max_data_size(),
+            data_root,
+            data_commitment: crate::data_tree::data_commitment(&geometry, data_root, data_size),
+            data_size,
             prefix_size: 0,
             metadata_format: 0,
             block_chunk_range: 0..u64::from(chunk_count),
@@ -1721,8 +1754,7 @@ mod tests {
             let target_tx = &txs[target_idx];
             let submit_id = u32::from(Submit);
             let (tx_root, tx_proofs) =
-                DataTransactionLedger::merklize_tx_root(submit_id, &txs, geometry.chunk_size())
-                    .unwrap();
+                DataTransactionLedger::merklize_tx_root(submit_id, &txs, &geometry).unwrap();
             let block_chunks = u64::from(tx0_tree.chunk_count())
                 + u64::from(target_tree.chunk_count())
                 + u64::from(other_tree.chunk_count());
@@ -1833,12 +1865,7 @@ mod tests {
             assert_eq!(verified.block_chunk_range(), 1..4);
             assert_eq!(verified.ledger_chunk_offset(), PREV + 1);
 
-            let commitment: irys_data_tree::DataCommitment = crate::data_tree::data_commitment(
-                &geometry,
-                verified.data_root(),
-                verified.data_size(),
-            )
-            .into();
+            let commitment: irys_data_tree::DataCommitment = verified.data_commitment().into();
             assert_eq!(commitment, expected_commitment);
 
             // Verify chunk roots with zero chunk bytes.
@@ -1912,5 +1939,83 @@ mod tests {
                 Err(VerifyError::CommitmentMismatch)
             );
         }
+    }
+
+    /// A receipt verified under `(32, 4)` preserves its authenticated
+    /// `DataCommitment` so `verify_chunk_range_proof` rejects `(32, 2)` even
+    /// though both geometries share `chunk_size = 32` and the same chunk count.
+    #[test]
+    fn chunk_range_proof_rejects_same_chunk_size_different_segments_per_chunk() {
+        let geom_4 = Geometry::new(32, 4).unwrap();
+        let geom_2 = Geometry::new(32, 2).unwrap();
+        let payload: Vec<u8> = (0_u8..65).map(|i| i.wrapping_mul(17)).collect();
+        let tree = irys_data_tree::DataTree::from_bytes(geom_4, &payload).unwrap();
+        let data_root = DataRoot(H256(*tree.data_root().as_bytes()));
+
+        let mut tx = DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(1);
+        tx.data_root = data_root;
+        tx.data_size = payload.len() as u64;
+        tx.ledger_id = u32::from(DataLedger::Submit);
+
+        let submit_id = u32::from(DataLedger::Submit);
+        let (tx_root, tx_proofs) =
+            DataTransactionLedger::merklize_tx_root(submit_id, std::slice::from_ref(&tx), &geom_4)
+                .unwrap();
+
+        let IrysBlockHeader::V1(inner) = IrysBlockHeader::new_mock_header() else {
+            unreachable!()
+        };
+        let mut header = IrysBlockHeader::V2(inner);
+        header.height = 1;
+        let ledger = header
+            .data_ledgers
+            .iter_mut()
+            .find(|l| l.ledger_id == submit_id)
+            .unwrap();
+        ledger.tx_root = tx_root;
+        ledger.tx_ids = crate::H256List(vec![tx.id]);
+        ledger.total_chunks = u64::from(tree.chunk_count());
+        IrysSigner::random_signer(&ConsensusConfig::testing())
+            .sign_block_header(&mut header)
+            .unwrap();
+        let block_hash = header.block_hash();
+
+        let header_proof =
+            BlockHeaderProof::from_header(&header, DataLedger::Submit, chain_id()).unwrap();
+        let inclusion_proof = TxInclusionProof {
+            block_hash,
+            ledger_id: submit_id,
+            tx_id: tx.id,
+            leaf_index: 0,
+            leaf_count: 1,
+            data_root,
+            data_size: tx.data_size,
+            prefix_size: tx.prefix_size,
+            metadata_format: tx.metadata_format,
+            tx_path: Base64(tx_proofs[0].proof.clone()),
+            header_proof,
+        };
+        let verified = verify_tx_receipt(
+            tx.id,
+            DataLedger::Submit,
+            &inclusion_proof,
+            block_hash,
+            &geom_4,
+        )
+        .unwrap();
+        assert_eq!(verified.data_commitment(), tree.data_commitment().into());
+
+        let range_proof = chunk_proof(&tree, 0, 1);
+        assert_eq!(
+            opened_roots(&verified, &range_proof, 0, 1, &geom_4),
+            tree_roots(&tree, 0, 1)
+        );
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &range_proof, 0, 1, &geom_2),
+            Err(ChunkRangeProofError::InvalidProof(
+                VerifyError::CommitmentMismatch
+            ))
+        );
     }
 }

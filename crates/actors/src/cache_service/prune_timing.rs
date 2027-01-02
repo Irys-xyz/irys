@@ -298,7 +298,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
         let (tx_root, paths) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             &headers,
-            chunk_size,
+            &config.data_tree_geometry(),
         )?;
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = height;

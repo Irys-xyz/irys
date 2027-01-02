@@ -2,10 +2,9 @@
 //! The node has chunk paths and no bytes. The holder has only the two end chunks.
 
 use irys_data_tree::{
-    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, TxRoot, TxRootDomain,
-    TxRootEntry, TxRootError, TxRootPath, TxRootTree, TxRootVerifyError, VerifyError,
-    chunk_root_range_proof, data_commitment, segment_range_proof_from_chunk_range_part,
-    verify_tx_root_path,
+    DataPath, DataTree, Geometry, HASH_SIZE, TxRoot, TxRootDomain, TxRootEntry, TxRootError,
+    TxRootPath, TxRootTree, TxRootVerifyError, VerifyError, chunk_root_range_proof,
+    segment_range_proof_from_chunk_range_part, verify_tx_root_path,
 };
 
 use super::{verify_segment, verify_segment_range};
@@ -62,10 +61,6 @@ fn bodies(geometry: &Geometry) -> [Vec<u8>; 3] {
     [pattern(chunk), pattern(3 * chunk + 3), pattern(4 * chunk)]
 }
 
-fn commitment(geometry: &Geometry, entry: &TxRootEntry) -> DataCommitment {
-    data_commitment(geometry, &DataRoot::from(entry.data_root), entry.data_size)
-}
-
 fn span(geometry: &Geometry, first: u64, count: u64) -> (u32, u32) {
     let per_chunk = u64::from(geometry.segments_per_chunk());
     (
@@ -96,7 +91,7 @@ fn block_producer(geometry: Geometry, bodies: &[Vec<u8>]) -> Produced {
             TxRootEntry {
                 ledger_id: LEDGER,
                 tx_id: tx_id(index),
-                data_root: *tree.data_root().as_bytes(),
+                data_commitment: tree.data_commitment(),
                 data_size: tree.data_size(),
                 prefix_size: 0,
                 metadata_format: 0,
@@ -142,7 +137,7 @@ fn node(
     let covered = &paths[usize::try_from(start).expect("i")..=usize::try_from(last).expect("i")];
     let part = chunk_root_range_proof(
         geometry,
-        &commitment(geometry, &entry),
+        &entry.data_commitment,
         entry.data_size,
         start,
         covered,
@@ -168,7 +163,7 @@ fn holder(
 ) -> Result<DataPath, VerifyError> {
     segment_range_proof_from_chunk_range_part(
         geometry,
-        &commitment(geometry, &answer.entry),
+        &answer.entry.data_commitment,
         answer.entry.data_size,
         first,
         count,
@@ -185,8 +180,10 @@ fn reader(
     proof: &[u8],
 ) -> Result<(), Reject> {
     assert_eq!(answer.entry.tx_id, *trusted.tx_id);
-    // The entry hash does not include chunk size. The width comes from the
-    // geometry the caller trusts, not from the answer.
+    // This low-level example starts with an entry carrying `data_commitment`
+    // and overrides only the leaf-width input from `trusted.geometry`. The wire
+    // receipt verifier derives `data_commitment` from trusted geometry so both
+    // `chunk_size` and `segments_per_chunk` are bound by the entry hash.
     let mut entry = answer.entry;
     entry.chunk_size = trusted.geometry.chunk_size();
     let (_opened, total_width) = verify_tx_root_path::<TxRootDomain>(
@@ -198,7 +195,7 @@ fn reader(
     )
     .map_err(Reject::TxPath)?;
     assert_eq!(total_width, trusted.block_total);
-    let commitment = commitment(trusted.geometry, &entry);
+    let commitment = entry.data_commitment;
     verify_segment_range(
         trusted.geometry,
         &commitment,
@@ -329,11 +326,11 @@ fn check_cross_layer_binding(
         Err(Reject::Segment(VerifyError::CommitmentMismatch))
     );
 
-    // Chunk size is not in the entry hash. The reader takes the width from the
-    // trusted geometry. Testing data is 99 bytes (width 4 in testing, 1 in
-    // mainnet); mainnet data is 786,435 bytes (width 4 in mainnet, 24,577 in
-    // testing). The Merkle sum tree hashes leaf width directly into the leaf,
-    // so the wrong geometry fails root verification.
+    // Even when starting from an existing `data_commitment`, the reader takes
+    // the leaf-width chunk size from trusted geometry. Testing data is 99 bytes
+    // (width 4 in testing, 1 in mainnet); mainnet data is 786,435 bytes (width
+    // 4 in mainnet, 24,577 in testing). The Merkle sum tree hashes leaf width
+    // directly into the leaf, so the wrong geometry fails root verification.
     let other_geometry = if *geometry == Geometry::TESTING {
         Geometry::MAINNET
     } else {

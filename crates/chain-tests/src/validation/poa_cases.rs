@@ -92,7 +92,7 @@ async fn multi_slot_poa_test() -> eyre::Result<()> {
     let (tx_root, tx_path) = DataTransactionLedger::merklize_tx_root(
         DataLedger::Submit.get_id(),
         &sorted_headers,
-        chunk_size as u64,
+        &genesis_node.node_ctx.config.data_tree_geometry(),
     )?;
     assert_eq!(tx_root, new_block.data_ledgers[DataLedger::Submit].tx_root);
 
@@ -326,7 +326,7 @@ async fn data_poa_at_tip_validates_via_block_tree_fallback() -> eyre::Result<()>
     let (tx_root, tx_path) = DataTransactionLedger::merklize_tx_root(
         DataLedger::Submit.get_id(),
         &sorted_headers,
-        chunk_size as u64,
+        &genesis_node.node_ctx.config.data_tree_geometry(),
     )?;
     assert_eq!(
         tx_root,

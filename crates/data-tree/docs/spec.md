@@ -139,7 +139,7 @@ This table is the L1 data-tree name registry. The block header tags are in `docs
 | `irys/l1/ingress-root/v1/node` | `left ‖ right` (64 B) | every internal ingress-tree node |
 | `irys/l1/ingress-root/v1` | `range_root ‖ D ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_end)` (92 B) | final ingress root: range tree, commitment, signer and half-open range `[chunk_start, chunk_end)` (start inclusive, end exclusive) |
 | `irys/l1/ingress-proof/v2/signature` | `be64(chain_id) ‖ tx_id[32] ‖ D[32] ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root[32] ‖ anchor[32]` (144 B) | signing digest of one ingress proof (§12.9). Not a tree node |
-| `irys/l1/tx-root/v1/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger transaction entry |
+| `irys/l1/tx-root/v1/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ D[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger transaction entry |
 | `irys/l1/tx-root/v1/leaf` | `value ‖ be64(width)` (40 B) | node `tx_root` Merkle sum leaf (§13) |
 | `irys/l1/tx-root/v1/node` | `left_hash ‖ be64(left_width) ‖ right_hash ‖ be64(right_width)` (80 B) | node `tx_root` Merkle sum node (§13) |
 | `irys/l1/tx-root/v1/count` | `inner_root ‖ be32(N)` (36 B when `N > 0`) | node `tx_root` count root (§13) |
@@ -162,8 +162,9 @@ ingress_proof_signing_digest(G, chain_id, tx_id, data_root, data_size,
     be64(chain_id) ‖ tx_id ‖ D ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root ‖ anchor)
     where D = data_commitment(G, data_root, data_size)
 tx_entry(...) = tagged_hash("irys/l1/tx-root/v1/tx-entry",
-    be32(ledger_id) ‖ tx.id ‖ data_root ‖ be64(data_size)
+    be32(ledger_id) ‖ tx.id ‖ D ‖ be64(data_size)
       ‖ be64(prefix_size) ‖ u8(metadata_format))
+    where D = data_commitment(G, data_root, data_size)
 ```
 
 Every message has fixed-width fields followed by at most one variable-length field, so it has one reading. The data-commitment message is 50 bytes. `Geometry::new` requires `chunk_size` to fit in `u64` and `segments_per_chunk` to be at most 256, so neither field truncates. The commitment binds its geometry. It does not authenticate geometry chosen by a consumer; the consumer gets geometry from a trusted source such as consensus configuration (§6).
@@ -945,7 +946,7 @@ Each thing that a holder of a v1 path or root could do is listed here. "Provided
 | Open the signer-bound leaf hash of an ingress proof with no bytes | Provided by `verify_ingress_chunk_root`; `ingress_path_opens_the_signer_root_without_bytes` |
 | Check an ingress proof from the bytes of its range | Provided by `verify_ingress_proof` in `irys-types` (§12.8), which also proves that the bytes are the named data; `standalone_check_accepts_full_and_partial_ranges` |
 | Build every path up front | Provided by `DataTree::chunk_proof`, on demand; `every_chunk_verifies` |
-| Read the leaf hash from a stored transaction path | Rebuilt directly by the verifier from the complete transaction entry and trusted chunk size (`tx_root_leaf = tagged_hash("irys/l1/tx-root/v1/leaf", entry_hash ‖ be64(leaf_width))`, §13); the wire path carries only the `depth` 40-byte sibling steps (no redundant leaf step) |
+| Read the leaf hash from a stored transaction path | Rebuilt directly by the verifier from the complete transaction entry and trusted geometry (`tx_root_leaf = tagged_hash("irys/l1/tx-root/v1/leaf", entry_hash ‖ be64(leaf_width))`, §13); the wire path carries only the `depth` 40-byte sibling steps (no redundant leaf step) |
 | Non-overlapping ranges in `tx_root` | Provided structurally by `TxRootTree<TxRootDomain>` (§13), even without rebuilding the block |
 | Build an ingress segment path | No public function builds one. One can be added with no format change |
 

@@ -81,11 +81,12 @@ pub struct DerivedTxPath {
 
 impl DerivedTxPath {
     /// Return the entry hash that keys this proof in a submodule store.
-    pub fn tx_entry_hash(&self) -> H256 {
+    pub fn tx_entry_hash(&self, geometry: &Geometry) -> H256 {
+        let commitment = data_commitment(geometry, DataRoot(self.data_root), self.data_size);
         DataTransactionLedger::tx_entry_hash_fields(
             self.ledger.get_id(),
             self.tx_id,
-            DataRoot(self.data_root),
+            commitment,
             self.data_size,
             self.prefix_size,
             self.metadata_format,
@@ -163,15 +164,16 @@ pub fn ensure_offline_consensus_headers(db: &DatabaseEnv) -> eyre::Result<()> {
 /// Rebuild the tx path for the tx that owns `chunk_offset` in `ledger`.
 ///
 /// Checks the recomputed root against the block header's ledger `tx_root`, and
-/// checks the proof against the tx entry. `chunk_size` must be the chain chunk
-/// size because both the ledger span and the tree ranges count chunks.
+/// checks the proof against the tx entry. `geometry` must be the chain
+/// consensus geometry because both the ledger span and `DataCommitment` depend
+/// on it.
 pub fn derive_tx_path_at_offset(
     db: &DatabaseEnv,
     ledger: DataLedger,
     chunk_offset: u64,
-    chunk_size: u64,
+    geometry: &Geometry,
 ) -> eyre::Result<DerivedTxPath> {
-    derive_tx_path_at_offset_with(db, ledger, chunk_offset, chunk_size, None)
+    derive_tx_path_at_offset_with(db, ledger, chunk_offset, geometry, None)
 }
 
 /// [`derive_tx_path_at_offset`] with the tx-header reads spread over `pool`.
@@ -183,7 +185,7 @@ pub fn derive_tx_path_at_offset_with(
     db: &DatabaseEnv,
     ledger: DataLedger,
     chunk_offset: u64,
-    chunk_size: u64,
+    geometry: &Geometry,
     pool: Option<&rayon::ThreadPool>,
 ) -> eyre::Result<DerivedTxPath> {
     let span = tracing::info_span!(
@@ -194,7 +196,7 @@ pub fn derive_tx_path_at_offset_with(
         cpu_nanos = tracing::field::Empty,
     );
     let _entered = span.enter();
-    let derived = derive_tx_path_at_offset_timed(db, ledger, chunk_offset, chunk_size, pool)?;
+    let derived = derive_tx_path_at_offset_timed(db, ledger, chunk_offset, geometry, pool)?;
     span.record("db_nanos", derived.db_nanos);
     span.record("cpu_nanos", derived.cpu_nanos);
     Ok(derived)
@@ -234,10 +236,10 @@ fn derive_tx_path_at_offset_timed(
     db: &DatabaseEnv,
     ledger: DataLedger,
     chunk_offset: u64,
-    chunk_size: u64,
+    geometry: &Geometry,
     pool: Option<&rayon::ThreadPool>,
 ) -> eyre::Result<DerivedTxPath> {
-    eyre::ensure!(chunk_size > 0, "chunk size must be non-zero");
+    let chunk_size = geometry.chunk_size();
     let started = Instant::now();
     let cpu_nanos;
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
@@ -257,7 +259,7 @@ fn derive_tx_path_at_offset_timed(
         let (tx_index, tx_ledger_start) =
             assign_tx_index(&headers, &bounds, chunk_offset, chunk_size)?;
         let (tx_root, proof, block_total) =
-            build_tx_root_proof(ledger.get_id(), &headers, tx_index, chunk_size)?;
+            build_tx_root_proof(ledger.get_id(), &headers, tx_index, geometry)?;
         let committed = committed_tx_root(&header, ledger)?;
         eyre::ensure!(
             tx_root == committed,
@@ -300,7 +302,7 @@ struct LoadedBlock {
     headers: Vec<DataTransactionHeader>,
     tx_root: H256,
     root: TxRootTree<TxRootDomain>,
-    chunk_size: u64,
+    geometry: Geometry,
 }
 
 impl TxPathBlockCache {
@@ -321,18 +323,18 @@ pub fn derive_tx_path_at_offset_cached(
     cache: &mut TxPathBlockCache,
     ledger: DataLedger,
     chunk_offset: u64,
-    chunk_size: u64,
+    geometry: &Geometry,
 ) -> eyre::Result<DerivedTxPath> {
-    eyre::ensure!(chunk_size > 0, "chunk size must be non-zero");
+    let chunk_size = geometry.chunk_size();
     let started = Instant::now();
     let hit = cache.loaded.as_ref().is_some_and(|block| {
         block.ledger == ledger
-            && block.chunk_size == chunk_size
+            && block.geometry == *geometry
             && chunk_offset >= block.bounds.start
             && chunk_offset < block.bounds.end
     });
     if !hit {
-        cache.loaded = Some(load_block(db, ledger, chunk_offset, chunk_size)?);
+        cache.loaded = Some(load_block(db, ledger, chunk_offset, geometry)?);
     }
     let block = cache
         .loaded
@@ -355,7 +357,7 @@ pub fn derive_tx_path_at_offset_cached(
         tx_index,
         block.headers.len(),
         &proof,
-        &DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
+        &DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, geometry),
         block_chunk_start,
     )?;
     eyre::ensure!(
@@ -395,7 +397,7 @@ fn load_block(
     db: &DatabaseEnv,
     ledger: DataLedger,
     chunk_offset: u64,
-    chunk_size: u64,
+    geometry: &Geometry,
 ) -> eyre::Result<LoadedBlock> {
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
     require_index_end(&bounds, &header, ledger)?;
@@ -403,7 +405,7 @@ fn load_block(
         refuse_non_current_header_rows(tx)?;
         block_ledger_tx_headers(tx, &header, ledger)
     })?;
-    let root = tree_for_headers(ledger.get_id(), &headers, chunk_size)?;
+    let root = tree_for_headers(ledger.get_id(), &headers, geometry)?;
     let tx_root = H256(*root.root().as_bytes());
     let committed = committed_tx_root(&header, ledger)?;
     eyre::ensure!(
@@ -416,7 +418,7 @@ fn load_block(
         headers,
         tx_root,
         root,
-        chunk_size,
+        geometry: *geometry,
     })
 }
 
@@ -537,9 +539,9 @@ pub fn derive_tx_path_synthetic(
     tx_ids: &[H256],
     block_hash: &H256,
     leaf_index: usize,
-    chunk_size: u64,
+    geometry: &Geometry,
 ) -> eyre::Result<DerivedTxPath> {
-    derive_tx_path_synthetic_with(db, tx_ids, block_hash, leaf_index, chunk_size, None)
+    derive_tx_path_synthetic_with(db, tx_ids, block_hash, leaf_index, geometry, None)
 }
 
 /// [`derive_tx_path_synthetic`] with the tx-header reads spread over `pool`.
@@ -548,11 +550,11 @@ pub fn derive_tx_path_synthetic_with(
     tx_ids: &[H256],
     block_hash: &H256,
     leaf_index: usize,
-    chunk_size: u64,
+    geometry: &Geometry,
     pool: Option<&rayon::ThreadPool>,
 ) -> eyre::Result<DerivedTxPath> {
+    let chunk_size = geometry.chunk_size();
     eyre::ensure!(!tx_ids.is_empty(), "synthetic tx set is empty");
-    checked_tx_chunk_count(1, chunk_size)?;
     let started = Instant::now();
     let cpu_nanos;
     let block = db
@@ -564,12 +566,8 @@ pub fn derive_tx_path_synthetic_with(
     let headers = fetch_tx_headers(db, tx_ids, pool)?;
     let built = {
         let cpu_at = Instant::now();
-        let (tx_root, proof, block_chunks) = build_tx_root_proof(
-            DataLedger::Publish.get_id(),
-            &headers,
-            leaf_index,
-            chunk_size,
-        )?;
+        let (tx_root, proof, block_chunks) =
+            build_tx_root_proof(DataLedger::Publish.get_id(), &headers, leaf_index, geometry)?;
         cpu_nanos = fit_nanos(cpu_at.elapsed())?;
         let chosen = &headers[leaf_index];
         // The synthetic block's ledger starts at zero, so a later leaf's ledger
@@ -647,12 +645,12 @@ fn tx_chunk_start(
 fn tree_for_headers(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
-    chunk_size: u64,
+    geometry: &Geometry,
 ) -> eyre::Result<TxRootTree<TxRootDomain>> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
     let entries = headers
         .iter()
-        .map(|header| DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size))
+        .map(|header| DataTransactionLedger::tx_root_entry(ledger_id, header, geometry))
         .collect::<Vec<_>>();
     Ok(TxRootTree::<TxRootDomain>::from_entries(&entries)?)
 }
@@ -662,14 +660,15 @@ pub fn build_tx_root_proof(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
     index: usize,
-    chunk_size: u64,
+    geometry: &Geometry,
 ) -> eyre::Result<(H256, TxRootProof, u64)> {
+    let chunk_size = geometry.chunk_size();
     eyre::ensure!(
         index < headers.len(),
         "tx index {index} >= {}",
         headers.len()
     );
-    let tree = tree_for_headers(ledger_id, headers, chunk_size)?;
+    let tree = tree_for_headers(ledger_id, headers, geometry)?;
     let tx_root = H256(*tree.root().as_bytes());
     let chunk_total = tree.total_width();
     let (last_chunk_index, proof) = proof_at(&tree, headers, index, chunk_size)?;
@@ -680,7 +679,7 @@ pub fn build_tx_root_proof(
         index,
         headers.len(),
         &proof,
-        &DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size),
+        &DataTransactionLedger::tx_root_entry(ledger_id, header, geometry),
         tx_chunk_start(headers, index, chunk_size)?,
     )?;
     eyre::ensure!(
@@ -981,6 +980,8 @@ pub fn cross_check_derived(
             .map_err(|error| {
                 eyre!("derived tx path does not prove offset {ledger_offset}: {error}")
             })?;
+    let derived_commitment =
+        data_commitment(geometry, DataRoot(derived.data_root), derived.data_size);
     let (_opened, verified_total) = verify_tx_root_proof_at_offset(
         &TxRoot::<TxRootDomain>::from_header(derived.tx_root.0),
         derived.tx_index,
@@ -989,7 +990,7 @@ pub fn cross_check_derived(
         &TxRootEntry {
             ledger_id: derived.ledger.get_id(),
             tx_id: derived.tx_id.0,
-            data_root: derived.data_root.0,
+            data_commitment: derived_commitment.into(),
             data_size: derived.data_size,
             prefix_size: derived.prefix_size,
             metadata_format: derived.metadata_format,
@@ -1003,8 +1004,6 @@ pub fn cross_check_derived(
         "derived tx path total width {verified_total} does not match block_chunks {}",
         derived.block_chunks
     );
-    let derived_commitment =
-        data_commitment(geometry, DataRoot(derived.data_root), derived.data_size);
     verify_data_chunk(
         geometry,
         derived_commitment,
@@ -1082,6 +1081,7 @@ mod tests {
     use reth_db::transaction::DbTxMut as _;
 
     const CS: u64 = 32;
+    const GEO: Geometry = Geometry::TESTING;
 
     fn hid(n: u64) -> H256 {
         H256::from_low_u64_be(n)
@@ -1112,7 +1112,8 @@ mod tests {
         txs: &[DataTransactionHeader],
         total: u64,
     ) {
-        let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, CS).unwrap();
+        let (root, _) =
+            DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, &GEO).unwrap();
         let slot = block
             .data_ledgers
             .iter_mut()
@@ -1222,11 +1223,12 @@ mod tests {
         );
 
         let check_err = |db: &DatabaseEnv, off: u64, needle: &str| {
-            let err = derive_tx_path_at_offset(db, DataLedger::Publish, off, CS).unwrap_err();
+            let err = derive_tx_path_at_offset(db, DataLedger::Publish, off, &GEO).unwrap_err();
             assert!(err.to_string().contains(needle) && !consensus_is_behind(&err));
             let mut cache = TxPathBlockCache::new();
-            let err = derive_tx_path_at_offset_cached(db, &mut cache, DataLedger::Publish, off, CS)
-                .unwrap_err();
+            let err =
+                derive_tx_path_at_offset_cached(db, &mut cache, DataLedger::Publish, off, &GEO)
+                    .unwrap_err();
             assert!(err.to_string().contains(needle));
         };
 
@@ -1254,15 +1256,21 @@ mod tests {
         let mut cache = TxPathBlockCache::new();
         for (off, idx) in [(10_u64, 0_usize), (11, 1)] {
             assert_eq!(
-                derive_tx_path_at_offset(&honest, DataLedger::Publish, off, CS)
+                derive_tx_path_at_offset(&honest, DataLedger::Publish, off, &GEO)
                     .unwrap()
                     .tx_index,
                 idx
             );
             assert_eq!(
-                derive_tx_path_at_offset_cached(&honest, &mut cache, DataLedger::Publish, off, CS)
-                    .unwrap()
-                    .tx_index,
+                derive_tx_path_at_offset_cached(
+                    &honest,
+                    &mut cache,
+                    DataLedger::Publish,
+                    off,
+                    &GEO
+                )
+                .unwrap()
+                .tx_index,
                 idx
             );
         }
@@ -1297,16 +1305,16 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let empty = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, CS).unwrap_err();
+        let empty = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, &GEO).unwrap_err();
         assert!(consensus_is_behind(&empty) && empty.to_string().contains("block index is empty"));
 
         let block = block_with(0, &[], 4, &[], 0);
         write_chain(&db, &[], std::slice::from_ref(&block));
 
-        let past = derive_tx_path_at_offset(&db, DataLedger::Publish, 5, CS).unwrap_err();
+        let past = derive_tx_path_at_offset(&db, DataLedger::Publish, 5, &GEO).unwrap_err();
         assert!(consensus_is_behind(&past) && past.to_string().contains("is past ledger"));
 
-        let inactive = derive_tx_path_at_offset(&db, DataLedger::OneYear, 0, CS).unwrap_err();
+        let inactive = derive_tx_path_at_offset(&db, DataLedger::OneYear, 0, &GEO).unwrap_err();
         assert!(!consensus_is_behind(&inactive) && inactive.to_string().contains("inactive"));
 
         db.update_eyre(|tx| {
@@ -1314,7 +1322,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let missing = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, CS).unwrap_err();
+        let missing = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, &GEO).unwrap_err();
         assert!(
             consensus_is_behind(&missing)
                 && missing.to_string().contains("block header")
@@ -1334,7 +1342,7 @@ mod tests {
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&header),
             0,
-            CS,
+            &GEO,
         )
         .unwrap();
         let derived = make_derived(
@@ -1412,13 +1420,16 @@ mod tests {
             let headers: Vec<_> = (0..count)
                 .map(|i| tx_at(i as u64 + 1, 1 + ((i * 13) % 200) as u64))
                 .collect();
-            let (root, all) =
-                DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers, CS)
-                    .unwrap();
+            let (root, all) = DataTransactionLedger::merklize_tx_root(
+                DataLedger::Publish.get_id(),
+                &headers,
+                &GEO,
+            )
+            .unwrap();
             assert_eq!(all.len(), count);
             for (i, expected) in all.iter().enumerate() {
                 let (one_root, one, _) =
-                    build_tx_root_proof(DataLedger::Publish.get_id(), &headers, i, CS).unwrap();
+                    build_tx_root_proof(DataLedger::Publish.get_id(), &headers, i, &GEO).unwrap();
                 assert_eq!(
                     (one_root, &one),
                     (root, expected),
@@ -1469,15 +1480,22 @@ mod tests {
                 start,
                 end: start + chunk_total,
             };
-            let (merkle_root, merkle_proofs) =
-                DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers, CS)
-                    .unwrap();
+            let (merkle_root, merkle_proofs) = DataTransactionLedger::merklize_tx_root(
+                DataLedger::Publish.get_id(),
+                &headers,
+                &geometry,
+            )
+            .unwrap();
             let mut accepted = Vec::new();
             for offset in start..bounds.end {
                 let (tx_index, tx_start) = assign_tx_index(&headers, &bounds, offset, CS).unwrap();
-                let (tx_root, proof, block_total) =
-                    build_tx_root_proof(DataLedger::Publish.get_id(), &headers, tx_index, CS)
-                        .unwrap();
+                let (tx_root, proof, block_total) = build_tx_root_proof(
+                    DataLedger::Publish.get_id(),
+                    &headers,
+                    tx_index,
+                    &geometry,
+                )
+                .unwrap();
                 assert_eq!(
                     (block_total, tx_root),
                     (chunk_total, merkle_root),
@@ -1516,7 +1534,7 @@ mod tests {
                     &DataTransactionLedger::tx_root_entry(
                         DataLedger::Publish.get_id(),
                         &headers[tx_index],
-                        CS,
+                        &geometry,
                     ),
                     block_chunk_start,
                 )
@@ -1607,7 +1625,7 @@ mod tests {
                 (DataLedger::Publish, 4, 2, 0),
                 (DataLedger::Submit, 0, 1, 0),
             ] {
-                let derived = derive_tx_path_at_offset(&db, ledger, offset, CS).unwrap();
+                let derived = derive_tx_path_at_offset(&db, ledger, offset, &GEO).unwrap();
                 assert_eq!((derived.height, derived.tx_index), (height, tx_index));
                 let txs: &[DataTransactionHeader] = match (ledger, height) {
                     (DataLedger::Submit, _) => std::slice::from_ref(&s0),
@@ -1615,7 +1633,7 @@ mod tests {
                     _ => std::slice::from_ref(&p3),
                 };
                 let (root, proofs) =
-                    DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, CS).unwrap();
+                    DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, &GEO).unwrap();
                 assert_eq!(
                     (derived.tx_root, derived.proof),
                     (root, proofs[tx_index].clone())
@@ -1632,9 +1650,10 @@ mod tests {
         assert!(
             seen.db_nanos.lock().unwrap().is_some() && seen.cpu_nanos.lock().unwrap().is_some()
         );
-        assert!(derive_tx_path_at_offset(&db, DataLedger::Publish, 5, CS).is_err());
+        assert!(derive_tx_path_at_offset(&db, DataLedger::Publish, 5, &GEO).is_err());
+        let wide_geo = Geometry::new(64, 4).unwrap();
         assert!(
-            derive_tx_path_at_offset(&db, DataLedger::Publish, 0, 64)
+            derive_tx_path_at_offset(&db, DataLedger::Publish, 0, &wide_geo)
                 .unwrap_err()
                 .to_string()
                 .contains("index span")
@@ -1666,7 +1685,7 @@ mod tests {
 
         // Synthetic derivation skips block tx_root, computes tx_ledger_start, rejects bad inputs.
         let syn_ids: Vec<_> = headers[..3].iter().map(|h| h.id).collect();
-        let derived = derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 1, CS)?;
+        let derived = derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 1, &GEO)?;
         assert_eq!(
             derived.tx_ledger_start,
             derived.ledger_start + derived.tx_chunk_start
@@ -1674,18 +1693,13 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Publish.get_id(),
             &headers[..3],
-            CS,
+            &GEO,
         )?;
         assert_eq!(derived.proof, proofs[1]);
         assert_ne!(derived.tx_root, block.data_ledgers[0].tx_root);
-        assert!(
-            derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, 0)
-                .unwrap_err()
-                .to_string()
-                .contains("chunk_size")
-        );
+        assert!(derive_tx_path_synthetic(&db, &[], &block.block_hash, 0, &GEO).is_err());
         block.block_hash = hid(99);
-        assert!(derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, CS).is_err());
+        assert!(derive_tx_path_synthetic(&db, &syn_ids, &block.block_hash, 0, &GEO).is_err());
 
         // V5 block and data tx headers under CURRENT stamp derive the same path serially and in parallel.
         let (_v5_dir, v5_db) = open_db();
@@ -1696,10 +1710,10 @@ mod tests {
         ];
         write_chain(&v5_db, &txs, &blocks);
         ensure_offline_consensus_headers(&v5_db)?;
-        let serial = derive_tx_path_at_offset(&v5_db, DataLedger::Publish, 0, CS)?;
+        let serial = derive_tx_path_at_offset(&v5_db, DataLedger::Publish, 0, &GEO)?;
         let pool = tx_path_derive_pool(2)?;
         let parallel =
-            derive_tx_path_at_offset_with(&v5_db, DataLedger::Publish, 0, CS, Some(&pool))?;
+            derive_tx_path_at_offset_with(&v5_db, DataLedger::Publish, 0, &GEO, Some(&pool))?;
         assert_eq!(serial.tx_id, txs[0].id);
         assert_eq!(
             (
@@ -1815,7 +1829,7 @@ mod tests {
             .unwrap();
         assert_err_contains(fetch_tx_headers(&v4_db, &[h.id], None), "needs migration");
         assert_err_contains(
-            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, &GEO),
             "needs migration",
         );
 
@@ -1905,7 +1919,7 @@ mod tests {
         );
         assert_needs_migration(
             "derive_tx_path_at_offset (legacy 35B index row)",
-            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, &GEO),
         );
         assert_needs_migration(
             "collect_data_spans (legacy 35B index row)",
@@ -1933,7 +1947,7 @@ mod tests {
         );
         assert_needs_migration(
             "derive_tx_path_at_offset (undecodable 1B index row)",
-            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, CS),
+            derive_tx_path_at_offset(&v4_db, DataLedger::Publish, 0, &GEO),
         );
         assert_needs_migration(
             "collect_data_spans (undecodable 1B index row)",

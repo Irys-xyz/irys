@@ -1543,52 +1543,46 @@ mod differential {
         }
     }
 
-    #[test]
-    fn reference_matches_tx_root_domain_entries() {
-        let entry = |tx: u8, root: u8, data_size, prefix_size, metadata_format| TxRootEntry {
-            ledger_id: 0,
-            tx_id: [tx; 32],
-            data_root: [root; 32],
-            data_size,
-            prefix_size,
-            metadata_format,
-            chunk_size: 32,
-        };
-        let entries = [
-            entry(0x11, 0x22, 64, 0, 1),
-            entry(0x33, 0x44, 33, 16, 2), // partial final chunk -> width 2
-            entry(0x55, 0x66, 1, 7, 1),   // partial final chunk -> width 1
-        ];
-        let ref_leaves: Vec<(Hash, u64)> = entries
-            .iter()
-            .map(|e| {
-                let mut msg = Vec::with_capacity(85);
-                msg.extend_from_slice(&e.ledger_id.to_be_bytes());
-                msg.extend_from_slice(&e.tx_id);
-                msg.extend_from_slice(&e.data_root);
-                msg.extend_from_slice(&e.data_size.to_be_bytes());
-                msg.extend_from_slice(&e.prefix_size.to_be_bytes());
-                msg.push(e.metadata_format);
-                assert_eq!(msg.len(), 85);
-                (
-                    reference::tagged_hash("irys/l1/tx-root/v1/tx-entry", &msg),
-                    e.data_size.div_ceil(e.chunk_size),
-                )
-            })
-            .collect();
+    fn ref_tx_entry_leaf(
+        ledger_id: u32,
+        tx_id: &[u8; 32],
+        commitment: &Hash,
+        data_size: u64,
+        prefix_size: u64,
+        metadata_format: u8,
+        chunk_size: u64,
+    ) -> (Hash, u64) {
+        let mut msg = Vec::with_capacity(85);
+        msg.extend_from_slice(&ledger_id.to_be_bytes());
+        msg.extend_from_slice(tx_id);
+        msg.extend_from_slice(commitment);
+        msg.extend_from_slice(&data_size.to_be_bytes());
+        msg.extend_from_slice(&prefix_size.to_be_bytes());
+        msg.push(metadata_format);
+        assert_eq!(msg.len(), 85);
+        (
+            reference::tagged_hash("irys/l1/tx-root/v1/tx-entry", &msg),
+            data_size.div_ceil(chunk_size),
+        )
+    }
 
+    fn assert_tx_root_matches_reference(
+        entries: &[TxRootEntry],
+        ref_leaves: &[(Hash, u64)],
+        label: &str,
+    ) -> Hash {
         let dom = &reference::TEST_NOTED_DOMAIN;
-        let tree = TxRootTree::<TxRootDomain>::from_entries(&entries).expect("tx_root tree");
-        let ref_root = reference::noted_root(dom, &ref_leaves);
-        assert_eq!(tree.root().as_bytes(), &ref_root);
+        let tree = TxRootTree::<TxRootDomain>::from_entries(entries).expect("tx_root tree");
+        let ref_root = reference::noted_root(dom, ref_leaves);
+        assert_eq!(tree.root().as_bytes(), &ref_root, "{label}");
 
         let mut start = 0_u64;
         for (i, (val, width)) in ref_leaves.iter().enumerate() {
             let proof = tree.proof(i).expect("proof");
             assert_eq!(
                 proof.as_bytes(),
-                reference::noted_proof(dom, &ref_leaves, i).as_slice(),
-                "leaf {i}"
+                reference::noted_proof(dom, ref_leaves, i).as_slice(),
+                "{label} leaf {i}"
             );
             let end = start + width;
             assert_eq!(
@@ -1605,6 +1599,113 @@ mod differential {
             );
             start = end;
         }
+        assert_eq!(tree.total_width(), start);
+        ref_root
+    }
+
+    #[test]
+    fn reference_matches_tx_root_domain_entries() {
+        let entry = |tx: u8, root: u8, data_size, prefix_size, metadata_format| TxRootEntry {
+            ledger_id: 0,
+            tx_id: [tx; 32],
+            data_commitment: irys_data_tree::DataCommitment::from([root; 32]),
+            data_size,
+            prefix_size,
+            metadata_format,
+            chunk_size: 32,
+        };
+        let entries = [
+            entry(0x11, 0x22, 64, 0, 1),
+            entry(0x33, 0x44, 33, 16, 2), // partial final chunk -> width 2
+            entry(0x55, 0x66, 1, 7, 1),   // partial final chunk -> width 1
+        ];
+        let ref_leaves: Vec<(Hash, u64)> = entries
+            .iter()
+            .map(|e| {
+                ref_tx_entry_leaf(
+                    e.ledger_id,
+                    &e.tx_id,
+                    e.data_commitment.as_bytes(),
+                    e.data_size,
+                    e.prefix_size,
+                    e.metadata_format,
+                    e.chunk_size,
+                )
+            })
+            .collect();
+        assert_tx_root_matches_reference(&entries, &ref_leaves, "opaque entries");
+    }
+
+    #[test]
+    fn reference_matches_tx_root_full_data_commitment_chain() {
+        let txs = [
+            (0_u32, [0x11_u8; 32], 64_u64, 0_u64, 1_u8),
+            (0_u32, [0x33_u8; 32], 33_u64, 16_u64, 2_u8),
+            (0_u32, [0x55_u8; 32], 1_u64, 1_u64, 1_u8),
+        ];
+
+        let mut roots_by_geometry = Vec::new();
+        for (cs, spc) in [
+            (TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK),
+            (TESTING_CHUNK_SIZE, 2),
+        ] {
+            let pair = Pair::new(cs, spc);
+            let g = &pair.g;
+
+            let mut crate_entries = Vec::with_capacity(txs.len());
+            let mut ref_leaves = Vec::with_capacity(txs.len());
+            for (idx, &(ledger_id, tx_id, data_size, prefix_size, metadata_format)) in
+                txs.iter().enumerate()
+            {
+                let start_offset = u64::try_from(idx).unwrap() * 17;
+                let data = pattern_bytes(MOD251, start_offset, to_usize(data_size));
+
+                // Reference derivation: raw bytes -> chunk_roots -> data_root -> data_commitment -> tx-entry.
+                let chunk_roots: Vec<Hash> = data
+                    .chunks(to_usize(g.chunk_size))
+                    .map(|chunk| reference::chunk_root(g, chunk))
+                    .collect();
+                let chunk_leaves = reference::chunk_leaves(&chunk_roots);
+                let ref_data_root = reference::data_root(&chunk_leaves);
+                let ref_commitment = reference::data_commitment(g, &ref_data_root, data_size);
+                ref_leaves.push(ref_tx_entry_leaf(
+                    ledger_id,
+                    &tx_id,
+                    &ref_commitment,
+                    data_size,
+                    prefix_size,
+                    metadata_format,
+                    g.chunk_size,
+                ));
+
+                // Crate derivation: DataTree -> data_root -> data_commitment(geometry, data_root, data_size).
+                let data_tree = DataTree::from_bytes(pair.cg, &data).expect("crate data tree");
+                let derived_commitment =
+                    irys_data_tree::data_commitment(&pair.cg, &data_tree.data_root(), data_size);
+                assert_eq!(derived_commitment, data_tree.data_commitment());
+                assert_eq!(derived_commitment.as_bytes(), &ref_commitment);
+
+                crate_entries.push(TxRootEntry {
+                    ledger_id,
+                    tx_id,
+                    data_commitment: derived_commitment,
+                    data_size,
+                    prefix_size,
+                    metadata_format,
+                    chunk_size: pair.cg.chunk_size(),
+                });
+            }
+
+            let label = format!("cs={cs} spc={spc}");
+            roots_by_geometry.push(assert_tx_root_matches_reference(
+                &crate_entries,
+                &ref_leaves,
+                &label,
+            ));
+        }
+
+        // Changing segments_per_chunk with identical raw bytes must produce a distinct tx_root.
+        assert_ne!(roots_by_geometry[0], roots_by_geometry[1]);
     }
 
     enum GeometryPlan {

@@ -44,6 +44,7 @@ Rebuild one ledger tx path from consensus tables. Mining does not call this bina
 --prefetch LIST           Tx-header read threads per derive (rayon pool), e.g. 1,4,16,32. Default 1 (serial).
                           T>1 cold numbers are contention, not isolated cold reads.
 --chunk-size N            Ledger chunk size in bytes. Default 262144.
+--segments-per-chunk N    Data-tree segments per chunk (power of 2, 1..=256). Default 64.
 --ledgers LIST            publish,submit,one_year,thirty_day. Aliases: 0,1,10,20,one_month.
 --synthetic LIST          Tree widths. Default 10,100,1000,10000.
 --cold-only | --warm-only Default is both. Passing both flags is an error.
@@ -72,6 +73,8 @@ derive-real and derive-synthetic call the production derive.
 ";
 
 const DEFAULT_CHUNK: u64 = 262_144;
+const DEFAULT_SEGMENTS_PER_CHUNK: u32 =
+    irys_types::data_tree::Geometry::MAINNET.segments_per_chunk();
 const DEFAULT_SAMPLES: usize = 1000;
 const BUCKETS: [&str; 6] = ["1", "2-10", "11-100", "101-1000", "1001-10000", ">10000"];
 
@@ -88,6 +91,7 @@ struct Args {
     samples: usize,
     threads: usize,
     chunk_size: u64,
+    segments_per_chunk: u32,
     ledgers: Vec<DataLedger>,
     synthetic: Vec<usize>,
     /// Tx-header read threads per derive. 1 reads serially.
@@ -106,6 +110,7 @@ impl Default for Args {
             samples: DEFAULT_SAMPLES,
             threads: 1,
             chunk_size: DEFAULT_CHUNK,
+            segments_per_chunk: DEFAULT_SEGMENTS_PER_CHUNK,
             ledgers: vec![
                 DataLedger::Publish,
                 DataLedger::Submit,
@@ -140,7 +145,8 @@ fn entry() -> eyre::Result<i32> {
         return Ok(0);
     };
     if let Some(dir) = &args.prepare {
-        prepare_fixture(dir)?;
+        let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
+        prepare_fixture(dir, &geometry)?;
         return Ok(0);
     }
     run(&args)
@@ -179,10 +185,11 @@ fn run(args: &Args) -> eyre::Result<i32> {
         return Ok(2);
     }
     println!(
-        "samples={} threads={} chunk_size={} cold={} warm={}",
+        "samples={} threads={} chunk_size={} segments_per_chunk={} cold={} warm={}",
         args.samples,
         args.threads,
         args.chunk_size,
+        args.segments_per_chunk,
         u8::from(args.cold),
         u8::from(args.warm)
     );
@@ -240,6 +247,7 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
     if selected.is_empty() {
         eyre::bail!("no migrated data txs in the selected ledgers");
     }
+    let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
     let disk = device_for(db_path);
     let mut attempted = 0_usize;
     let mut succeeded = 0_usize;
@@ -249,7 +257,6 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
         let label = format!("derive-real prefetch={prefetch}");
         let phase = |cold: bool, shared: Option<&DatabaseEnv>| {
             let selected = &selected;
-            let chunk_size = args.chunk_size;
             measure(
                 &label,
                 cold,
@@ -269,7 +276,7 @@ fn run_real(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                         }
                     };
                     let derived =
-                        derive_tx_path_at_offset_with(db, ledger, offset, chunk_size, pool)?;
+                        derive_tx_path_at_offset_with(db, ledger, offset, &geometry, pool)?;
                     std::hint::black_box(derived.proof.proof.len());
                     Ok(core_from_derive(&derived))
                 },
@@ -336,6 +343,7 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
         eyre::bail!("consensus DB has no tx headers");
     }
     println!("tx headers available: {}", ids.len());
+    let geometry = bench_geometry(args.chunk_size, args.segments_per_chunk)?;
     let disk = device_for(db_path);
     let mut attempted = 0_usize;
     let mut succeeded = 0_usize;
@@ -378,7 +386,7 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                             chosen,
                             &block_hash,
                             leaf_index,
-                            args.chunk_size,
+                            &geometry,
                             pool,
                         )?;
                         std::hint::black_box(derived.proof.proof.len());
@@ -995,7 +1003,7 @@ fn require_copy_dir(path: &Path, kind: &str) -> eyre::Result<()> {
     Ok(())
 }
 
-fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
+fn prepare_fixture(dir: &Path, geometry: &irys_types::data_tree::Geometry) -> eyre::Result<()> {
     require_copy_dir(dir, "fixture directory")?;
     let consensus = dir.join("consensus");
     if consensus.join("mdbx.dat").is_file() {
@@ -1003,16 +1011,17 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     }
     fs::create_dir_all(&consensus)?;
     let mut next_id = 1_000_u64;
-    let publish_10 = make_txs(&mut next_id, 10);
-    let publish_100 = make_txs(&mut next_id, 100);
-    let publish_1000 = make_txs(&mut next_id, 1000);
-    let submit_10 = make_txs(&mut next_id, 10);
+    let chunk_size = geometry.chunk_size();
+    let publish_10 = make_txs(&mut next_id, 10, chunk_size);
+    let publish_100 = make_txs(&mut next_id, 100, chunk_size);
+    let publish_1000 = make_txs(&mut next_id, 1000, chunk_size);
+    let submit_10 = make_txs(&mut next_id, 10, chunk_size);
     let blocks = [
-        prepared_block(0, &[], 0, &[], 0),
-        prepared_block(1, &publish_10, 10, &[], 0),
-        prepared_block(2, &publish_100, 110, &[], 0),
-        prepared_block(3, &publish_1000, 1110, &[], 0),
-        prepared_block(4, &[], 1110, &submit_10, 10),
+        prepared_block(0, &[], 0, &[], 0, geometry),
+        prepared_block(1, &publish_10, 10, &[], 0, geometry),
+        prepared_block(2, &publish_100, 110, &[], 0, geometry),
+        prepared_block(3, &publish_1000, 1110, &[], 0, geometry),
+        prepared_block(4, &[], 1110, &submit_10, 10, geometry),
     ];
     let db = open_or_create_db(
         &consensus,
@@ -1034,21 +1043,37 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     })?;
     drop(db);
 
+    let suggested = suggested_run_args(&consensus, geometry);
     println!("prepared consensus {}", consensus.display());
     println!(
         "schema V5, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
     );
-    println!(
-        "run: tx-path-derive-bench --db {} --samples 30",
-        consensus.display(),
-    );
+    println!("run: tx-path-derive-bench {}", suggested.join(" "));
     Ok(())
 }
 
-fn make_txs(next_id: &mut u64, count: usize) -> Vec<DataTransactionHeader> {
+fn suggested_run_args(consensus: &Path, geometry: &irys_types::data_tree::Geometry) -> Vec<String> {
+    let mut args = vec![
+        "--db".to_owned(),
+        consensus.display().to_string(),
+        "--samples".to_owned(),
+        "30".to_owned(),
+    ];
+    if geometry.chunk_size() != DEFAULT_CHUNK {
+        args.push("--chunk-size".to_owned());
+        args.push(geometry.chunk_size().to_string());
+    }
+    if geometry.segments_per_chunk() != DEFAULT_SEGMENTS_PER_CHUNK {
+        args.push("--segments-per-chunk".to_owned());
+        args.push(geometry.segments_per_chunk().to_string());
+    }
+    args
+}
+
+fn make_txs(next_id: &mut u64, count: usize, chunk_size: u64) -> Vec<DataTransactionHeader> {
     let mut headers = Vec::with_capacity(count);
     for _ in 0..count {
-        headers.push(fixture_tx(*next_id, DEFAULT_CHUNK));
+        headers.push(fixture_tx(*next_id, chunk_size));
         *next_id += 1;
     }
     headers
@@ -1074,13 +1099,25 @@ fn prepared_block(
     publish_total: u64,
     submit: &[DataTransactionHeader],
     submit_total: u64,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> IrysBlockHeader {
     let mut block = IrysBlockHeader::new_mock_header();
     block.height = height;
     block.block_hash = hid(height.saturating_add(1));
-    set_fixture_ledger(&mut block, DataLedger::Publish, publish, publish_total);
-    set_fixture_ledger(&mut block, DataLedger::Submit, submit, submit_total);
+    for (ledger, txs, total) in [
+        (DataLedger::Publish, publish, publish_total),
+        (DataLedger::Submit, submit, submit_total),
+    ] {
+        set_fixture_ledger(&mut block, ledger, txs, total, geometry);
+    }
     block
+}
+
+fn bench_geometry(
+    chunk_size: u64,
+    segments_per_chunk: u32,
+) -> eyre::Result<irys_types::data_tree::Geometry> {
+    irys_types::data_tree::Geometry::new(chunk_size, segments_per_chunk).map_err(eyre::Report::new)
 }
 
 fn set_fixture_ledger(
@@ -1088,8 +1125,9 @@ fn set_fixture_ledger(
     ledger: DataLedger,
     txs: &[DataTransactionHeader],
     total: u64,
+    geometry: &irys_types::data_tree::Geometry,
 ) {
-    let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, DEFAULT_CHUNK)
+    let root = DataTransactionLedger::compute_tx_root(ledger.get_id(), txs, geometry)
         .expect("fixture txs have positive sizes");
     let slot = block
         .data_ledgers
@@ -1361,6 +1399,10 @@ fn apply_flag(
             mark_once(seen, "--chunk-size")?;
             args.chunk_size = parse_int(next_value(raw, index_at, flag)?, flag)?;
         }
+        "--segments-per-chunk" => {
+            mark_once(seen, "--segments-per-chunk")?;
+            args.segments_per_chunk = parse_int(next_value(raw, index_at, flag)?, flag)?;
+        }
         "--ledgers" => {
             mark_once(seen, "--ledgers")?;
             args.ledgers = parse_ledgers(next_value(raw, index_at, flag)?)?;
@@ -1478,6 +1520,7 @@ fn validate(args: &Args) -> eyre::Result<()> {
     if args.chunk_size == 0 {
         eyre::bail!("--chunk-size must be >= 1");
     }
+    bench_geometry(args.chunk_size, args.segments_per_chunk)?;
     Ok(())
 }
 
@@ -1565,7 +1608,8 @@ mod tests {
         let tmp = temp();
         let (real, link) = live_link(tmp.path());
         let path = link.join("fixture.copy");
-        let err = super::prepare_fixture(&path).unwrap_err();
+        let err =
+            super::prepare_fixture(&path, &irys_types::data_tree::Geometry::MAINNET).unwrap_err();
         assert!(
             !real.join("fixture.copy").exists(),
             "prepare created a directory through the symlink"
@@ -1580,11 +1624,77 @@ mod tests {
     fn prepare_fixture_refuses_a_name_without_copy() {
         let tmp = temp();
         let path = tmp.path().join("fixture");
-        let err = super::prepare_fixture(&path).unwrap_err();
+        let err =
+            super::prepare_fixture(&path, &irys_types::data_tree::Geometry::MAINNET).unwrap_err();
         assert!(!path.exists());
         assert!(!path.join("consensus").exists());
         let text = format!("{err:#}");
         assert!(text.contains("copy"), "{text}");
+    }
+
+    #[test]
+    fn prepare_fixture_and_derive_match_with_custom_geometry() {
+        let tmp = temp();
+        let fixture_dir = tmp.path().join("custom.copy");
+        let custom_geometry =
+            super::bench_geometry(super::DEFAULT_CHUNK, 32).expect("custom geometry");
+        super::prepare_fixture(&fixture_dir, &custom_geometry).expect("prepare custom fixture");
+
+        let db = super::open_consensus_ro(&fixture_dir.join("consensus")).expect("open ro");
+        let derived = irys_database::tx_path_derive::derive_tx_path_at_offset_with(
+            &db,
+            irys_types::DataLedger::Publish,
+            0,
+            &custom_geometry,
+            None,
+        )
+        .expect("derive with matching custom geometry must succeed");
+        assert_eq!(derived.tx_count, 10);
+
+        let mismatch = irys_database::tx_path_derive::derive_tx_path_at_offset_with(
+            &db,
+            irys_types::DataLedger::Publish,
+            0,
+            &irys_types::data_tree::Geometry::MAINNET,
+            None,
+        );
+        assert!(
+            mismatch.is_err(),
+            "deriving a custom-geometry fixture with MAINNET geometry must fail root check"
+        );
+    }
+
+    #[test]
+    fn suggested_run_args_round_trip_geometry() {
+        let consensus = std::path::Path::new("/tmp/fixture.copy/consensus");
+        for (chunk_size, segments_per_chunk, expect_chunk_flag, expect_seg_flag) in [
+            (
+                super::DEFAULT_CHUNK,
+                super::DEFAULT_SEGMENTS_PER_CHUNK,
+                false,
+                false,
+            ),
+            (super::DEFAULT_CHUNK, 32, false, true),
+            (4096, super::DEFAULT_SEGMENTS_PER_CHUNK, true, false),
+            (32, 4, true, true),
+        ] {
+            let geometry = super::bench_geometry(chunk_size, segments_per_chunk).expect("geometry");
+            let raw = super::suggested_run_args(consensus, &geometry);
+            assert_eq!(
+                raw.iter().any(|arg| arg == "--chunk-size"),
+                expect_chunk_flag
+            );
+            assert_eq!(
+                raw.iter().any(|arg| arg == "--segments-per-chunk"),
+                expect_seg_flag
+            );
+            let parsed = parse_args(&raw).expect("parse").expect("not help");
+            assert_eq!(parsed.db.as_deref(), Some(consensus));
+            assert_eq!(parsed.samples, 30);
+            let recovered = super::bench_geometry(parsed.chunk_size, parsed.segments_per_chunk)
+                .expect("recovered geometry");
+            assert_eq!(recovered, geometry);
+        }
     }
 
     fn args(parts: &[&str]) -> super::Args {
@@ -1634,6 +1744,8 @@ mod tests {
             vec!["--db", "/tmp/db", "--threads", "0"],
             vec!["--db", "/tmp/db", "--samples", "0"],
             vec!["--db", "/tmp/db", "--chunk-size", "0"],
+            vec!["--db", "/tmp/db", "--segments-per-chunk", "0"],
+            vec!["--db", "/tmp/db", "--segments-per-chunk", "3"],
             vec!["--db", "/tmp/a", "--db", "/tmp/b"],
             vec!["--not-a-flag"],
         ];
