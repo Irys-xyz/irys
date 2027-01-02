@@ -2308,6 +2308,10 @@ mod tests {
     fn soft_internal_reason_tags_are_stable_classified_and_unique() {
         let distinct_cases: &[(ValidationError, &'static str)] = &[
             (
+                ValidationError::ExecutionLayerTimeout("Request timeout".into()),
+                "execution_layer_timeout",
+            ),
+            (
                 ValidationError::ExecutionPayloadCacheEvicted {
                     evm_block_hash: irys_types::EvmBlockHash::ZERO,
                 },
@@ -3150,6 +3154,51 @@ mod tests {
         assert_eq!(lru.len(), 4);
         assert!(lru.get(&hashes[0]).is_none() && lru.get(&hashes[1]).is_none());
         assert!(hashes[2..].iter().all(|hash| lru.get(hash).is_some()));
+    }
+
+    /// An EL `RequestTimeout` maps to `ValidationError::ExecutionLayerTimeout`
+    /// (`SoftInternal`) and must discard the block via the soft-internal path
+    /// without panicking `on_block_validation_finished`.
+    #[tokio::test]
+    async fn execution_layer_timeout_discards_as_soft_internal_without_panicking() {
+        let mut h = DiscardHarness::new();
+        let parent = h.genesis();
+        let block = h.add_child_block(&parent, 10, true);
+        let block_hash = block.block_hash;
+
+        let timeout_result: ValidationResult =
+            ValidationError::ExecutionLayerTimeout("Request timeout".into()).into();
+        h.inner
+            .on_block_validation_finished(block_hash, timeout_result)
+            .await
+            .expect("execution layer timeout must be handled as soft-internal without panicking");
+
+        assert!(
+            h.inner
+                .cache
+                .read()
+                .expect("cache lock")
+                .get_block(&block_hash)
+                .is_none(),
+            "timed-out block should be removed from block_tree cache for gossip retry"
+        );
+        assert_eq!(
+            h.inner.recent_soft_internal_discards.get(&block_hash),
+            Some(&"execution_layer_timeout")
+        );
+        let evs = h.collect_broadcasts();
+        assert_eq!(evs.len(), 1);
+        assert!(evs[0].discarded && evs[0].block_hash == block_hash);
+        match &evs[0].validation_result {
+            ValidationResult::InternalFailure(inner) => {
+                assert!(!inner.is_node_fault());
+                assert!(matches!(
+                    inner.err(),
+                    ValidationError::ExecutionLayerTimeout(_)
+                ));
+            }
+            other => panic!("expected soft InternalFailure broadcast, got {other:?}"),
+        }
     }
 
     /// Cache-miss Valid preserves the recovery LRU and emits a sentinel broadcast;
